@@ -404,6 +404,21 @@ pass. DRM discovery failure is actually exercised on a Linux descriptor.
 A DRM master, real GPU/atomic commit, output discovery and framebuffer
 imports remain pending.
 
+## Stage 22 — Original HDR connector contract and atomic property request
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_properties.h/.cpp (DrmHdrProperties, makeHdr10Metadata) | src/backend/drm/drm_properties.rs | Original mutable typed metadata/Colorspace/max-bpc validation, driver-enumerated values, range/previous transport cap, SDR restoration and partial inherited BT.2020 signaling reset. Exactly 32 native-endian UAPI bytes for PQ/BT.2020/D65 metadata with zero unused fields and padding; drm-sys ABI offsets checked at compile time. |
+| src/backend/drm/drm_device_api.h (AtomicProperty/AtomicRequest) | src/backend/drm/drm_device_api.rs | Original ordered raw property list skips absent IDs and converts to actual drm-rs AtomicModeReq builder; reject zero object/invalid property IDs; no new kernel array builder. Event-token and OUT_FENCE_PTR lifetimes require the native controller integration, not yet implemented. |
+| tests/drm_properties_test.cpp | tests/drm_hdr_properties.rs | 6 original/additional regressions for HDR/SDR enum and range gating, exact metadata bytes, retained max-bpc cap, partial inherited/immutable signaling, atomic request conversion and actual TEST_ONLY ioctl failure on non-DRM descriptor. |
+
+Validation: 266 locked tests pass (6 new); locked offline check and fmt
+pass. HDR metadata is generated, not presented on a native output. Actual
+KMS controller, hardware validation and output color pipeline remain pending.
+The pinned DRM builder lacks page-flip user_data in its atomic_commit API;
+preserve the original event-token model or an equivalent CRTC-aware
+dispatch when integrating the real controller.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

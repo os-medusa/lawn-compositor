@@ -123,3 +123,163 @@ impl DrmPropertyMap {
         self.properties.is_empty()
     }
 }
+
+use super::drm_device_api::AtomicRequest;
+use drm_ffi::{DRM_MODE_PROP_BLOB, DRM_MODE_PROP_IMMUTABLE};
+
+/// RGB HDR10 signaling is possible only with all three mutable driver
+/// properties and their original expected value types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmHdrProperties {
+    pub metadata_property: u32,
+    pub colorspace_property: u32,
+    pub max_bpc_property: u32,
+    pub default_colorspace: u64,
+    pub bt2020_colorspace: u64,
+    pub previous_max_bpc: u64,
+}
+
+impl DrmHdrProperties {
+    pub fn from_connector(properties: &DrmPropertyMap) -> Option<Self> {
+        let metadata = properties.find("HDR_OUTPUT_METADATA")?;
+        let color = properties.find("Colorspace")?;
+        let bpc = properties.find("max bpc")?;
+        let writable = |p: &Property, flag| {
+            p.id != 0 && p.flags & flag != 0 && p.flags & DRM_MODE_PROP_IMMUTABLE == 0
+        };
+        let (min, max) = bpc.range?;
+        if !writable(metadata, DRM_MODE_PROP_BLOB)
+            || !writable(color, DRM_MODE_PROP_ENUM)
+            || !writable(bpc, DRM_MODE_PROP_RANGE)
+            || max < 10
+            || bpc.value < min
+            || bpc.value > max
+        {
+            return None;
+        }
+        Some(Self {
+            metadata_property: metadata.id,
+            colorspace_property: color.id,
+            max_bpc_property: bpc.id,
+            default_colorspace: *color.enums.get("Default")?,
+            bt2020_colorspace: *color.enums.get("BT2020_RGB")?,
+            previous_max_bpc: bpc.value,
+        })
+    }
+
+    pub fn needs_sdr_reset(properties: &DrmPropertyMap) -> bool {
+        if properties
+            .find("HDR_OUTPUT_METADATA")
+            .is_some_and(|metadata| {
+                metadata.value != 0
+                    && metadata.flags & DRM_MODE_PROP_BLOB != 0
+                    && metadata.flags & DRM_MODE_PROP_IMMUTABLE == 0
+            })
+        {
+            return true;
+        }
+        let Some(color) = properties.find("Colorspace") else {
+            return false;
+        };
+        if color.flags & DRM_MODE_PROP_ENUM == 0
+            || color.flags & DRM_MODE_PROP_IMMUTABLE != 0
+            || !color.enums.contains_key("Default")
+        {
+            return false;
+        }
+        ["BT2020_RGB", "BT2020_YCC", "BT2020_CYCC"]
+            .iter()
+            .any(|name| {
+                color
+                    .enums
+                    .get(*name)
+                    .is_some_and(|value| *value == color.value)
+            })
+    }
+
+    /// A previous master may leave HDR signaling even on a partially capable
+    /// connector. Clear only the mutable metadata and known default color
+    /// properties; do not change a bpc cap we never altered.
+    pub fn clear_for_sdr(request: &mut AtomicRequest, connector: u32, properties: &DrmPropertyMap) {
+        if let Some(metadata) = properties.find("HDR_OUTPUT_METADATA") {
+            if metadata.flags & DRM_MODE_PROP_BLOB != 0
+                && metadata.flags & DRM_MODE_PROP_IMMUTABLE == 0
+            {
+                request.add(connector, metadata.id, 0);
+            }
+        }
+        if let Some(color) = properties.find("Colorspace") {
+            if color.flags & DRM_MODE_PROP_ENUM != 0 && color.flags & DRM_MODE_PROP_IMMUTABLE == 0 {
+                if let Some(default) = color.enums.get("Default") {
+                    request.add(connector, color.id, *default);
+                }
+            }
+        }
+    }
+
+    pub fn add_to(&self, request: &mut AtomicRequest, connector: u32, metadata_blob: u32) {
+        let hdr = metadata_blob != 0;
+        request.add(connector, self.metadata_property, u64::from(metadata_blob));
+        request.add(
+            connector,
+            self.colorspace_property,
+            if hdr {
+                self.bt2020_colorspace
+            } else {
+                self.default_colorspace
+            },
+        );
+        request.add(
+            connector,
+            self.max_bpc_property,
+            if hdr {
+                10.max(self.previous_max_bpc)
+            } else {
+                self.previous_max_bpc
+            },
+        );
+    }
+}
+
+/// Exact CTA static metadata Type 1, ST 2084, BT.2020 / D65. Serialize
+/// native-endian UAPI bytes with all unused fields and tail padding zero.
+/// drm-sys exposes this ABI as a union, so do not read arbitrary struct
+/// padding through a raw pointer when creating the property blob.
+pub const HDR_METADATA_SIZE: usize = std::mem::size_of::<drm_ffi::hdr_output_metadata>();
+const INFO: usize = std::mem::offset_of!(drm_ffi::hdr_output_metadata, __bindgen_anon_1);
+const _: () = {
+    assert!(HDR_METADATA_SIZE == 32);
+    assert!(INFO == 4);
+    assert!(std::mem::size_of::<drm_ffi::hdr_metadata_infoframe>() == 26);
+    assert!(std::mem::offset_of!(drm_ffi::hdr_metadata_infoframe, display_primaries) == 2);
+    assert!(std::mem::offset_of!(drm_ffi::hdr_metadata_infoframe, white_point) == 14);
+    assert!(
+        std::mem::offset_of!(
+            drm_ffi::hdr_metadata_infoframe,
+            max_display_mastering_luminance
+        ) == 18
+    );
+};
+pub fn make_hdr10_metadata(mastering_peak_nits: u16) -> [u8; HDR_METADATA_SIZE] {
+    let mut result = [0; HDR_METADATA_SIZE];
+    result[INFO] = 2; // ST 2084 (PQ)
+    for (i, value) in [
+        35400u16,
+        14600,
+        8500,
+        39850,
+        6550,
+        2300,
+        15635,
+        16450,
+        mastering_peak_nits,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = INFO + 2 + i * 2;
+        result[offset..offset + 2].copy_from_slice(&value.to_ne_bytes());
+    }
+    // No per-frame MaxCLL or MaxFALL measurements are available.
+    result
+}
