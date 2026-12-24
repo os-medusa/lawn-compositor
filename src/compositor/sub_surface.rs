@@ -242,6 +242,13 @@ impl SurfaceHierarchy {
                     state.surface.content_size(),
                 ));
                 SurfaceNode::set_opaque(node, state.surface.is_fully_opaque());
+                SurfaceNode::set_background_blur(node, state.surface.scene_background_blur());
+                SurfaceNode::set_subsurface_blur(node, state.surface.scene_subsurface_blur());
+                SurfaceNode::set_content_glass(
+                    node,
+                    state.surface.content_glass_items(),
+                    *state.surface.content_glass(),
+                );
             });
         }
     }

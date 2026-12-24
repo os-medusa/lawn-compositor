@@ -13,15 +13,20 @@ use super::{
 };
 use crate::render::{
     color_description::ColorDescription,
+    glass::{BackdropItem, GlassParams},
     presentation::{PresentationContent, PresentationResult, PresentationSubmission},
     sync_fence::SyncFence,
     texture::PixelFormat,
 };
+use crate::scene::surface_node::{Blur, SubsurfaceBlur};
 use lawn_toolkit::base::{
     geometry::{Point, Rect, RectF, Size},
     region::Region,
 };
-use lawn_toolkit::ui::path::Path;
+use lawn_toolkit::ui::{
+    geometry::RectF as UiRectF,
+    path::{FillRule, Path},
+};
 use std::{
     collections::VecDeque,
     rc::{Rc, Weak},
@@ -90,6 +95,11 @@ struct State {
     opaque_region: Region,
     input_region: Option<Region>,
     color_description: ColorDescription,
+    background_blur: Blur,
+    blur_region: Option<Region>,
+    subsurface_blur: SubsurfaceBlur,
+    content_glass_items: Vec<BackdropItem>,
+    content_glass: GlassParams,
 }
 
 /// Weak, so destroying a committed wl_buffer does not erase the size.
@@ -228,6 +238,90 @@ pub enum ResizeAnchor {
     #[default]
     TopLeft,
     Center,
+}
+
+fn ui_rect(rect: Rect) -> UiRectF {
+    UiRectF {
+        x: f64::from(rect.x()),
+        y: f64::from(rect.y()),
+        width: f64::from(rect.width()),
+        height: f64::from(rect.height()),
+    }
+}
+
+// Same fill intersection as the source's Skia Path::intersected. Reuse a
+// curve-preserving boolean library on Toolkit's existing Kurbo verbs, rather
+// than polygonizing Beziers or adding a second path representation.
+fn clipped_blur_shape(rect: Rect, shape: &Path, keep_glass_shape: bool) -> Path {
+    if rect.is_empty() || shape.is_empty() {
+        return Path::new();
+    }
+    let outer = ui_rect(rect);
+    let inner = shape.control_point_rect();
+    if keep_glass_shape
+        || (inner.width != 0.
+            && inner.height != 0.
+            && inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.right() <= outer.right()
+            && inner.bottom() <= outer.bottom())
+    {
+        return shape.clone();
+    }
+    let raw = shape.to_bez_path();
+    let mut closed = kurbo::BezPath::new();
+    let mut open = false;
+    // Filling implicitly closes each subpath (the source SkPathOp also does).
+    for &verb in raw.elements() {
+        use kurbo::PathEl::*;
+        let finite = match verb {
+            MoveTo(p) | LineTo(p) => p.is_finite(),
+            QuadTo(a, b) => a.is_finite() && b.is_finite(),
+            CurveTo(a, b, c) => a.is_finite() && b.is_finite() && c.is_finite(),
+            ClosePath => true,
+        };
+        if !finite {
+            return Path::new();
+        }
+        match verb {
+            MoveTo(_) => {
+                if open {
+                    closed.close_path();
+                }
+                closed.push(verb);
+                open = true;
+            }
+            ClosePath => {
+                if open {
+                    closed.close_path();
+                }
+                open = false;
+            }
+            _ => closed.push(verb),
+        }
+    }
+    if open {
+        closed.close_path();
+    }
+    let mut bounds = Path::new();
+    bounds.add_rect(outer);
+    let fill = match shape.fill_rule {
+        FillRule::Winding => linesweeper::FillRule::NonZero,
+        FillRule::EvenOdd => linesweeper::FillRule::EvenOdd,
+    };
+    let Ok(contours) = linesweeper::binary_op(
+        &closed,
+        &bounds.to_bez_path(),
+        fill,
+        linesweeper::BinaryOp::Intersection,
+    ) else {
+        return Path::new();
+    };
+    let mut result = Path::new();
+    for contour in contours.into_contours() {
+        result.add_path(&Path::from_bez_path(contour.path, FillRule::Winding));
+    }
+    result
 }
 
 pub struct Surface {
@@ -453,6 +547,152 @@ impl Surface {
             }
         }
         self.pending.release = release;
+    }
+
+    // Original protocols accumulate these requests in pending BasicState.
+    pub fn set_background_blur(&mut self, rect: Rect, radius: i32) {
+        let state = &mut self.pending.basic;
+        state.background_blur.rect = rect;
+        state.background_blur.radius = radius;
+        state.blur_region = None;
+        state.background_blur.items.clear();
+    }
+    pub fn set_background_blur_region(&mut self, region: &Region) {
+        self.set_background_blur(region.bounding_rect(), 0);
+        self.pending.basic.background_blur.shape = Path::new();
+        self.pending.basic.blur_region = Some(region.clone());
+    }
+    pub fn set_background_blur_shape(&mut self, shape: Path) {
+        self.pending.basic.background_blur.shape = shape;
+    }
+    pub fn set_background_blur_items(&mut self, items: &[BackdropItem], room: RectF) {
+        let state = &mut self.pending.basic;
+        state.background_blur.items = items.to_vec();
+        state.background_blur.radius = 0;
+        state.background_blur.shape = Path::new();
+        state.blur_region = None;
+        let mut bounds = room;
+        for item in items {
+            if item.opacity <= 0.001 || item.rect.is_empty() {
+                continue;
+            }
+            let visible = if item.clip.is_empty() {
+                item.rect
+            } else {
+                item.rect.intersected(item.clip)
+            };
+            if visible.is_empty() {
+                continue;
+            }
+            bounds = if bounds.is_empty() {
+                visible
+            } else {
+                bounds.united(visible)
+            };
+        }
+        let spread = f64::from(state.background_blur.glass.aura_spread).max(0.);
+        if !bounds.is_empty() && spread > 0. {
+            bounds = bounds.adjusted(-spread, -spread, spread, spread);
+        }
+        state.background_blur.rect = if bounds.is_empty() {
+            Rect::default()
+        } else {
+            bounds.to_enclosing_rect()
+        };
+    }
+    pub fn set_glass(&mut self, glass: GlassParams) {
+        self.pending.basic.background_blur.glass = glass;
+    }
+    pub fn pending_glass(&self) -> &GlassParams {
+        &self.pending.basic.background_blur.glass
+    }
+    pub fn glass(&self) -> &GlassParams {
+        &self.current.basic.background_blur.glass
+    }
+    pub fn background_blur_is_region(&self) -> bool {
+        self.current.basic.blur_region.is_some()
+    }
+    pub fn background_blur_rect(&self) -> Rect {
+        self.current.basic.background_blur.rect
+    }
+    pub fn background_blur_radius(&self) -> i32 {
+        self.current.basic.background_blur.radius
+    }
+    pub fn background_blur_items(&self) -> &[BackdropItem] {
+        &self.current.basic.background_blur.items
+    }
+    pub fn background_blur_shape(&self) -> Path {
+        let blur = &self.current.basic.background_blur;
+        clipped_blur_shape(blur.rect, &blur.shape, blur.glass.enabled)
+    }
+    pub fn set_subsurface_blur(&mut self, rect: Rect, radius: i32) {
+        self.pending.basic.subsurface_blur.rect = rect;
+        self.pending.basic.subsurface_blur.radius = radius;
+    }
+    pub fn set_subsurface_blur_shape(&mut self, shape: Path) {
+        self.pending.basic.subsurface_blur.shape = shape;
+    }
+    pub fn set_subsurface_blur_fill(&mut self, fill: GlassParams) {
+        self.pending.basic.subsurface_blur.glass = fill;
+    }
+    pub fn subsurface_blur_rect(&self) -> Rect {
+        self.current.basic.subsurface_blur.rect
+    }
+    pub fn subsurface_blur_radius(&self) -> i32 {
+        self.current.basic.subsurface_blur.radius
+    }
+    pub fn subsurface_blur_fill(&self) -> &GlassParams {
+        &self.current.basic.subsurface_blur.glass
+    }
+    pub fn subsurface_blur_shape(&self) -> Path {
+        let blur = &self.current.basic.subsurface_blur;
+        clipped_blur_shape(blur.rect, &blur.shape, false)
+    }
+    pub fn set_content_glass(&mut self, items: &[BackdropItem], glass: GlassParams) {
+        self.pending.basic.content_glass_items = items.to_vec();
+        self.pending.basic.content_glass = glass;
+    }
+    pub fn content_glass_items(&self) -> &[BackdropItem] {
+        &self.current.basic.content_glass_items
+    }
+    pub fn content_glass(&self) -> &GlassParams {
+        &self.current.basic.content_glass
+    }
+    fn apply_background_blur_region(&mut self) {
+        // Preserve the raw client region; recompute at each applied commit so
+        // it follows content size even if the client hasn't sent a new region.
+        let content = Region::from(Rect::from_origin_size(
+            Point::default(),
+            self.content_size(),
+        ));
+        let state = &mut self.current.basic;
+        let Some(region) = &state.blur_region else {
+            return;
+        };
+        let region = region.intersected(&content);
+        state.background_blur.rect = region.bounding_rect();
+        let mut shape = Path::new();
+        if (2..=256).contains(&region.rect_count()) {
+            shape.fill_rule = FillRule::Winding;
+            for &rect in &region {
+                shape.add_rect(ui_rect(rect));
+            }
+        }
+        state.background_blur.shape = shape;
+    }
+    pub(super) fn scene_background_blur(&self) -> Blur {
+        let mut blur = self.current.basic.background_blur.clone();
+        blur.shape = self.background_blur_shape();
+        blur
+    }
+    pub(super) fn scene_subsurface_blur(&self) -> SubsurfaceBlur {
+        let mut blur = self.current.basic.subsurface_blur.clone();
+        blur.shape = self.subsurface_blur_shape();
+        blur.rect = blur.rect.intersected(Rect::from_origin_size(
+            Point::default(),
+            self.content_size(),
+        ));
+        blur
     }
 
     pub fn set_crop(&mut self, crop: Option<RectF>) {
@@ -809,6 +1049,7 @@ impl Surface {
         self.cached.full_damage = false;
         self.current.damage = self.damage_region();
         self.current.buffer_damage = Region::default();
+        self.apply_background_blur_region();
         self.update_hit_test_region();
         if !self.has_contents() {
             self.current_presentation = None;

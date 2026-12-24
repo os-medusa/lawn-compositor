@@ -1122,3 +1122,14 @@ Blur/region/glass pending-state metadata, menu metadata, Window and its visual
 controller, and protocol bindings are separate remaining work. These hints
 are not incorrectly applied directly to the SurfaceNode: the original Window
 visual controller consumes them.
+
+## Stage 64 — Committed Surface backdrop metadata and source scene binding
+
+| Source | Rust | Status |
+|---|---|---|
+| src/compositor/surface.h/.cpp (pending blur, region, shape, glass, below-subsurface and content glass; applyBackgroundBlurRegion; applyCachedState; setPosition) | src/compositor/surface.rs; src/compositor/sub_surface.rs | Original persistent BasicState snapshot across pending/cached/current, including held fences and synchronized children. Region preserves raw client extent, reclips to committed content every time, builds Winding mask only for 2–256 normalized rectangles. Item bounds union room and visible clipped items at request time (threshold 0.001), expand by pending aura spread; preserve item list even when invisible. Original rectangle setter clears region/items but not shape/material. Background shape clipped on read except enabled glass (keeps full lens); subsurface shape clips independently and its actual node rectangle is intersected with content. Below-surface fill and content glass are separate states. Committed geometry/material reaches the existing SurfaceNode before observer callbacks and on movement. |
+| src/ui/path.cpp (Path::intersected, SkPathOp) | src/compositor/surface.rs (clipped_blur_shape) | Existing Toolkit Kurbo 0.13.2 verbs retained, exact source inclusive control-point-rectangle early return, fills close implicit subpaths. Pinned pure Rust linesweeper 0.5.0 (MIT OR Apache-2.0) does Bezier-preserving intersection rather than a custom clipper or polygon flattening; reuses already locked kurbo/polycool, adds rustc-hash. Expected filled geometry and curve preservation tested, not claimed to reproduce Skia's exact internal verb ordering or every pathological numerical case. Source failure returns empty path. |
+| tests/surface_test.cpp; tests/surface_blur_protocol_test.cpp (model contracts) | tests/surface_scene.rs; tests/backdrop_filter.rs | Eight added tests: exact persistent blur fixture; clipped region growth/shrink and 256/257 cap; original cubic/clip/glass fixture; holes and implicit closure; room/items and request ordering; independent subsurface/content state and real node clipping; held/synchronized commits; native actual SHM upload and EGL render of disjoint blur bands with untouched gap and commit/unset pixel equivalence. Protocol validation/transport is separate remaining work. |
+
+Source GLSL and existing native compositor renderer unchanged. Only Mesa
+software EGL is verified, not live Wayland or KMS.

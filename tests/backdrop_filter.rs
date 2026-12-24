@@ -1032,3 +1032,65 @@ fn source_cached_shape_masks_and_scratch_match_fresh_draw() {
         );
     }
 }
+
+#[test]
+fn native_committed_surface_region_blurs_only_region_pixels() {
+    use lawn_compositor::compositor::{
+        shm_pool::ShmPool, sub_surface::SurfaceHierarchy, surface::SurfaceBuffer,
+    };
+    use lawn_toolkit::base::{geometry::Point, region::Region};
+    use std::{fs::File, os::fd::FromRawFd};
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(160, 120);
+    let mut f = Frame::new(size, 8);
+    let scene = Scene::default();
+    add_color(&scene, BLACK, Rect::new(0, 0, 80, 120));
+    add_color(&scene, WHITE, Rect::new(80, 0, 80, 120));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let id = tree.create_surface();
+    let fd = unsafe { libc::memfd_create(c"surface-blur-native".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_len((size.width * size.height * 4) as u64).unwrap();
+    let pool = ShmPool::create(file.into(), size.width * size.height * 4).unwrap();
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+        pool.create_buffer(size, 0, size.width * 4, PixelFormat::Bgra8888)
+            .unwrap(),
+    );
+    let surface = tree.surface_mut(id).unwrap();
+    surface.attach(Some(&buffer), Point::default());
+    tree.commit(id);
+    assert!(tree.update_surface_texture(id, &mut f.renderer));
+    let pristine = f.renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(channel(&pristine, 79, 25, 0), 0);
+    assert_eq!(channel(&pristine, 80, 25, 0), 255);
+    let surface = tree.surface_mut(id).unwrap();
+    surface.set_background_blur_region(&Region::from_rects(&[
+        Rect::new(28, 10, 104, 32),
+        Rect::new(28, 78, 104, 32),
+    ]));
+    // Uncommitted state must not affect a real rendered frame.
+    let pending = f.renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(pending.bits(), pristine.bits());
+    tree.commit(id);
+    let applied = f.renderer.capture_frame(|r| scene.render(r));
+    for y in [25, 95] {
+        let dark = channel(&applied, 79, y, 0);
+        let light = channel(&applied, 80, y, 0);
+        assert!(
+            dark > 20 && dark < 230 && light > 20 && light < 235,
+            "{dark} {light}"
+        );
+    }
+    assert_eq!(channel(&applied, 79, 60, 0), 0);
+    assert_eq!(channel(&applied, 80, 60, 0), 255);
+    // Unsetting is also a commit boundary.
+    tree.surface_mut(id)
+        .unwrap()
+        .set_background_blur(Rect::default(), 0);
+    let pending = f.renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(pending.bits(), applied.bits());
+    tree.commit(id);
+    let cleared = f.renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(cleared.bits(), pristine.bits());
+}
