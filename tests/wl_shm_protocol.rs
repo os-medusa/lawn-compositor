@@ -1,0 +1,393 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+use lawn_compositor::{
+    compositor::{fence_watch::SurfaceDispatcher, surface::SurfaceBuffer},
+    core::main_loop::MainLoop,
+    render::{sync_fence::SyncFence, texture::PixelFormat},
+    wayland::{
+        protocols::{ProtocolState, wl_shm::create_shm_global},
+        server::Server,
+    },
+};
+use lawn_toolkit::base::geometry::Size;
+use std::{
+    fs::File,
+    os::{
+        fd::AsFd,
+        unix::{fs::FileExt, net::UnixStream},
+    },
+    rc::Rc,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, QueueHandle, WEnum,
+    backend::WaylandError,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool},
+};
+#[derive(Default)]
+struct ClientState {
+    formats: Vec<wl_shm::Format>,
+    releases: u32,
+}
+impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl wayland_client::Dispatch<wl_shm::WlShm, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format {
+            format: WEnum::Value(format),
+        } = event
+        {
+            state.formats.push(format);
+        }
+    }
+}
+impl wayland_client::Dispatch<wl_shm_pool::WlShmPool, ()> for ClientState {
+    fn event(
+        _: &mut Self,
+        _: &wl_shm_pool::WlShmPool,
+        _: wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl wayland_client::Dispatch<wl_buffer::WlBuffer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            state.releases += 1;
+        }
+    }
+}
+struct Fixture {
+    _main: MainLoop,
+    server: Rc<Server<ProtocolState>>,
+}
+impl Fixture {
+    fn new(rgb10: bool) -> Self {
+        let main = MainLoop::new().unwrap();
+        let surfaces = SurfaceDispatcher::new(main.event_loop().clone());
+        let server = ProtocolState::create_server(surfaces, rgb10).unwrap();
+        create_shm_global(&server.handle());
+        Self {
+            _main: main,
+            server,
+        }
+    }
+    fn peer(&self) -> UnixStream {
+        let (s, c) = UnixStream::pair().unwrap();
+        self.server.insert_client(s).unwrap();
+        c
+    }
+    fn pump(&self) {
+        self.server.dispatch(Duration::ZERO).unwrap();
+        self.server.flush().unwrap();
+    }
+    fn recv<T>(&self, rx: &Receiver<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match rx.try_recv() {
+                Ok(v) => return v,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("peer failed"),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(Instant::now() < until, "real SHM protocol deadline");
+            self.pump();
+            thread::yield_now();
+        }
+    }
+    fn buffers(&self) -> Vec<Rc<dyn SurfaceBuffer>> {
+        self.server
+            .with_state(|s| s.buffers().into_iter().map(|(_, b)| b).collect())
+            .unwrap()
+    }
+}
+fn file(size: u64) -> File {
+    let fd = rustix::fs::memfd_create("lawn-shm-wire", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    let file = File::from(fd);
+    file.set_len(size).unwrap();
+    file
+}
+#[test]
+fn real_shm_formats_pool_resize_buffer_outlives_pool_and_native_release() {
+    let fixture = Fixture::new(true);
+    let peer = fixture.peer();
+    let (backed, ready) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (destroyed, done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        f.set_len(8192).unwrap();
+        pool.resize(8192);
+        f.write_at(&[11, 22, 33, 44], 4096).unwrap();
+        let buffer = pool.create_buffer(4096, 1, 1, 4, wl_shm::Format::Argb8888, &q.handle(), ());
+        pool.destroy();
+        q.roundtrip(&mut state).unwrap();
+        backed.send(state.formats.clone()).unwrap();
+        permit.recv().unwrap();
+        while state.releases == 0 {
+            q.blocking_dispatch(&mut state).unwrap();
+        }
+        assert_eq!(state.releases, 1);
+        buffer.destroy();
+        q.roundtrip(&mut state).unwrap();
+        destroyed.send(()).unwrap();
+    });
+    let formats = fixture.recv(&ready);
+    let expected = if cfg!(target_endian = "little") {
+        vec![
+            wl_shm::Format::Xrgb8888,
+            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb2101010,
+        ]
+    } else {
+        vec![wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888]
+    };
+    assert_eq!(formats, expected);
+    assert_eq!(
+        fixture.server.with_state(|s| s.shm_pool_count()).unwrap(),
+        0
+    );
+    let buffer = fixture.buffers().pop().unwrap();
+    assert_eq!(buffer.size(), Size::new(1, 1));
+    assert_eq!(buffer.stride(), 4);
+    assert_eq!(buffer.format(), PixelFormat::Bgra8888);
+    assert_eq!(
+        buffer.with_pixel_access(&mut |ptr, len| {
+            assert_eq!(len, 4);
+            // Copy only while actual guarded mapping is borrowed.
+            #[allow(unsafe_code)]
+            unsafe {
+                let mut bytes = [0u8; 4];
+                std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), 4);
+                assert_eq!(bytes, [11, 22, 33, 44]);
+            }
+        }),
+        Some(true)
+    );
+    buffer.buffer().on_attach(false);
+    buffer.buffer().on_contents_consumed(SyncFence::default());
+    go.send(()).unwrap();
+    fixture.recv(&done);
+    assert!(fixture.buffers().is_empty());
+    // A compositor reference can survive the client destroying its native
+    // wl_buffer. The release/fault callbacks have both been cleared.
+    buffer.buffer().on_detach(false);
+    buffer.buffer().on_attach(false);
+    buffer.buffer().on_contents_consumed(SyncFence::default());
+    buffer.buffer().report_fault();
+    client.join().unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Invalid {
+    Unsupported,
+    Disabled10,
+    Geometry,
+    Shrink,
+    ShortFd,
+}
+fn protocol_error(error: WaylandError) -> u32 {
+    match error {
+        WaylandError::Protocol(error) => error.code,
+        other => panic!("expected protocol error, got {other:?}"),
+    }
+}
+#[test]
+fn original_invalid_format_geometry_resize_and_fd_post_fatal_wire_errors() {
+    for case in [
+        Invalid::Unsupported,
+        Invalid::Disabled10,
+        Invalid::Geometry,
+        Invalid::Shrink,
+        Invalid::ShortFd,
+    ] {
+        let fixture = Fixture::new(false);
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(
+                state.formats,
+                [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888]
+            );
+            let f = file(4096);
+            let pool = shm.create_pool(
+                f.as_fd(),
+                if matches!(case, Invalid::ShortFd) {
+                    8192
+                } else {
+                    4096
+                },
+                &q.handle(),
+                (),
+            );
+            match case {
+                Invalid::Unsupported => {
+                    pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Rgb565, &q.handle(), ());
+                }
+                Invalid::Disabled10 => {
+                    pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb2101010, &q.handle(), ());
+                }
+                Invalid::Geometry => {
+                    pool.create_buffer(4092, 2, 1, 8, wl_shm::Format::Argb8888, &q.handle(), ());
+                }
+                Invalid::Shrink => {
+                    pool.resize(2048);
+                }
+                Invalid::ShortFd => {}
+            }
+            // A fatal protocol error may be returned via event queue; the
+            // connection retains the actual native protocol error record.
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            tx.send(protocol_error(
+                conn.protocol_error().map(WaylandError::Protocol).unwrap(),
+            ))
+            .unwrap();
+        });
+        let actual = fixture.recv(&rx);
+        let expected = match case {
+            Invalid::Unsupported | Invalid::Disabled10 => {
+                wayland_server::protocol::wl_shm::Error::InvalidFormat
+            }
+            Invalid::Geometry => wayland_server::protocol::wl_shm::Error::InvalidStride,
+            _ => wayland_server::protocol::wl_shm::Error::InvalidFd,
+        };
+        assert_eq!(actual, expected as u32, "{case:?}");
+        client.join().unwrap();
+        fixture.pump();
+        assert!(fixture.buffers().is_empty());
+        assert_eq!(fixture.server.tracked_client_count(), 0);
+    }
+}
+
+#[test]
+fn real_backing_file_fault_reports_invalid_fd_once_through_existing_guard() {
+    let fixture = Fixture::new(false);
+    let peer = fixture.peer();
+    let f = file(8192);
+    let sender = f.try_clone().unwrap();
+    let (ready, received) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        let pool = shm.create_pool(sender.as_fd(), 8192, &q.handle(), ());
+        let _buffer = pool.create_buffer(4096, 1, 1, 4, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        pool.destroy();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(()).unwrap();
+        permit.recv().unwrap();
+        let _ = q.roundtrip(&mut state).unwrap_err();
+        tx.send(conn.protocol_error().unwrap().code).unwrap();
+    });
+    fixture.recv(&received);
+    let buffer = fixture.buffers().pop().unwrap();
+    f.set_len(0).unwrap();
+    let ok = buffer.with_pixel_access(&mut |ptr, _| {
+        // This is the same real truncated mmap read as the source guard.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::hint::black_box(std::ptr::read_volatile(ptr));
+        }
+    });
+    assert_eq!(ok, Some(false));
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        wayland_server::protocol::wl_shm::Error::InvalidFd as u32
+    );
+    client.join().unwrap();
+    fixture.pump();
+    assert_eq!(fixture.server.tracked_client_count(), 0);
+}
+
+#[cfg(target_endian = "little")]
+#[test]
+fn packed_rgb10_is_captured_when_native_pool_is_created() {
+    let fixture = Fixture::new(true);
+    let peer = fixture.peer();
+    let (created, first) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (published, second) = mpsc::channel();
+    let (continue_test, next) = mpsc::channel();
+    let (error, done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.formats.contains(&wl_shm::Format::Xrgb2101010));
+        let f = file(4096);
+        let old = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        q.roundtrip(&mut state).unwrap();
+        created.send(()).unwrap();
+        permit.recv().unwrap();
+        let _buffer = old.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb2101010, &q.handle(), ());
+        q.roundtrip(&mut state).unwrap();
+        published.send(()).unwrap();
+        next.recv().unwrap();
+        let new = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        new.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb2101010, &q.handle(), ());
+        let _ = q.roundtrip(&mut state).unwrap_err();
+        error.send(conn.protocol_error().unwrap().code).unwrap();
+    });
+    fixture.recv(&first);
+    fixture
+        .server
+        .with_state_mut(|s| s.set_packed_rgb10_shm(false))
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&second);
+    assert_eq!(fixture.buffers()[0].format(), PixelFormat::Xrgb2101010);
+    continue_test.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&done),
+        wayland_server::protocol::wl_shm::Error::InvalidFormat as u32
+    );
+    client.join().unwrap();
+    fixture.pump();
+    assert!(fixture.buffers().is_empty());
+}

@@ -369,6 +369,22 @@ impl<S: 'static> Server<S> {
         self.remove_dead_clients();
         Ok(())
     }
+    pub fn flush_client(&self, client: &ClientId) -> io::Result<()> {
+        if self.closed.get() || self.is_client_destroyed(client) {
+            return Ok(());
+        }
+        if self.dispatching.get() || self.flushing.get() {
+            self.flush_requested.set(true);
+            return Ok(());
+        }
+        self.flushing.set(true);
+        let _flush = ScopeGuard::new(|| self.flushing.set(false));
+        let mut handle = self.display_handle.backend_handle();
+        match handle.flush(Some(client.clone())) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.watch_write(client, true),
+            _ => self.watch_write(client, false),
+        }
+    }
     pub fn shutdown(&self) -> io::Result<()> {
         if self.closed.get() {
             return Ok(());

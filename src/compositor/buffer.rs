@@ -118,6 +118,10 @@ impl Buffer {
         self.inner.state.borrow_mut().fault_callback = Some(Rc::new(callback));
     }
 
+    pub fn clear_fault_callback(&self) {
+        self.inner.state.borrow_mut().fault_callback = None;
+    }
+
     pub fn report_fault(&self) {
         let callback = self.inner.state.borrow_mut().fault_callback.take();
         if let Some(callback) = callback {

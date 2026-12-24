@@ -1351,3 +1351,14 @@ attached. No live system compositor is launched.
 | tests/serial_tracker_test.cpp; tests/wayland_server_test.cpp (client rect); activation/popup source contracts | tests/serial_tracker.rs; native serial_tracker unit tests | Nine executed tests: original event types, ordering/aging, cached key/shutdown and formatting, actual wrap including zero, real native resource IDs, device/surface destroy and identity, ring replacement, exact five-second activation/popup boundaries, touch end and monotonic popup time, cross-display/client rejection and safe geometry. Existing real server transport tests rerun. |
 
 Wayland protocol resource bindings are next; no live compositor claimed.
+
+## Stage 84 — Actual wl_shm and wl_buffer wire protocol
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_shm.h/.cpp | src/wayland/protocols/wl_shm.rs; src/wayland/protocols/mod.rs | Real Wayland v1 global and pool/buffer requests with native FD ownership, original XRGB/ARGB byte-order mapping and little-endian packed RGB10 capability captured per pool. Original InvalidFormat, InvalidStride, InvalidFd protocol errors sent on the requesting resource; pool grow/invalid shrink/geometry validation reuses existing native ShmPool/ShmBuffer and single SIGBUS guard, not Smithay's independent SHM state. Real wl_buffer resource owns one Rc<dyn SurfaceBuffer> in compositor-thread state, pool destruction leaves buffer storage alive, surfaces will use the same buffer identity. Actual release event and per-client flush; weak native resource fault callback posts InvalidFd; buffer destruction clears both callbacks even when compositor retains buffer. ProtocolState holds the existing SurfaceDispatcher, not another hierarchy. |
+| tests/wl_shm_protocol.rs | tests/wl_shm_protocol.rs | Four real Wayland client/server wire tests: advertised formats and native pool FD growth/data contents, buffer outlives pool and actual release callback/destroy, invalid geometry/format/disabled RGB10/resize/file errors, actual truncated backing mmap read and single InvalidFd through existing SIGBUS guard, old/new pool packed RGB10 capability snapshot. |
+
+The actual surface attach/commit and subcompositor resources are next and
+will use this same SHM/buffer registry. Native named socket bind remains
+unverified in restricted cloud; isolated socketpairs exercise the protocol.

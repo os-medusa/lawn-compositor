@@ -731,8 +731,8 @@ src/wayland/protocols/wl_output.cpp	pending	-
 src/wayland/protocols/wl_output.h	pending	-
 src/wayland/protocols/wl_seat.cpp	pending	-
 src/wayland/protocols/wl_seat.h	pending	-
-src/wayland/protocols/wl_shm.cpp	pending	-
-src/wayland/protocols/wl_shm.h	pending	-
+src/wayland/protocols/wl_shm.cpp	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
+src/wayland/protocols/wl_shm.h	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
 src/wayland/protocols/wl_subcompositor.cpp	pending	-
 src/wayland/protocols/wl_subcompositor.h	pending	-
 src/wayland/protocols/wp_fractional_scale.cpp	pending	-
