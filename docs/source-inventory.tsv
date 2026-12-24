@@ -217,8 +217,8 @@ src/display/recommended_scale.h	pending	-
 src/input/cursor_shape.h	implemented	src/input/cursor_shape.rs — source semantic cursor shape enum, hidden internal
 src/input/dbus_export.cpp	pending	-
 src/input/dbus_export.h	pending	-
-src/input/drag.cpp	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; return/vanish animation and Wayland adapter pending
-src/input/drag.h	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; return/vanish animation and Wayland adapter pending
+src/input/drag.cpp	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; Stage 81 original return/vanish texture scene animation; top-level frame scheduler and Wayland adapter pending
+src/input/drag.h	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; Stage 81 original return/vanish texture scene animation; top-level frame scheduler and Wayland adapter pending
 src/input/event_sink.h	implemented	src/input/event_sink.rs — original consumption/default callbacks
 src/input/gesture_filter.h	pending	-
 src/input/hit_test.cpp	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate

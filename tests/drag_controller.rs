@@ -568,3 +568,178 @@ fn invalidating_selected_offer_falls_back_to_last_still_eligible_destination() {
     assert_eq!(first.state(), DragOfferState::Dropped);
     assert!(first.finish());
 }
+
+#[derive(Default)]
+struct SnapshotTexture(lawn_compositor::render::texture::TextureMetadata);
+impl lawn_compositor::render::texture::Texture for SnapshotTexture {
+    fn size(&self) -> Size {
+        Size::new(100, 100)
+    }
+    fn metadata(&self) -> &lawn_compositor::render::texture::TextureMetadata {
+        &self.0
+    }
+}
+fn attach_snapshot(
+    tree: &SurfaceHierarchy,
+    icon: SurfaceId,
+) -> Rc<dyn lawn_compositor::render::texture::Texture> {
+    let texture: Rc<dyn lawn_compositor::render::texture::Texture> =
+        Rc::new(SnapshotTexture::default());
+    let t = texture.clone();
+    tree.surface_node(icon).unwrap().with(|node| {
+        SurfaceNode::set_texture(
+            node,
+            Some(lawn_compositor::scene::surface_node::SurfaceTexture::Texture(t)),
+        )
+    });
+    texture
+}
+fn alpha(node: &NodeRef) -> f32 {
+    node.with(|n| n.behavior::<SurfaceNode>().unwrap().alpha())
+        .unwrap()
+}
+fn icon_children(f: &Fixture) -> Vec<NodeRef> {
+    f.icon_layer.with(NodeView::children).unwrap()
+}
+
+#[test]
+fn source_return_home_moves_actual_texture_to_retained_scene_node() {
+    let mut f = Fixture::new();
+    let o = f.surface(0, 0);
+    let icon = f.surface(500, 500);
+    let texture = attach_snapshot(&f.tree, icon);
+    let (s, _) = source();
+    f.motion(1, 10., 10.);
+    assert!(f.start(o, Some(icon), Some(s.clone())));
+    let drag = f.seat.drag().clone();
+    drag.set_returns_home(true);
+    drag.set_home(p(25., 35.));
+    drag.set_icon_opacity(&mut f.tree, 0.4);
+    f.motion(2, 210., 110.);
+    let returned = Rc::new(Cell::new(0));
+    let count = returned.clone();
+    let _returned = drag.returned.connect(move |_| count.set(count.get() + 1));
+    let frames = Rc::new(Cell::new(0));
+    let count = frames.clone();
+    let _frame = drag
+        .repaint_requested
+        .connect(move |_| count.set(count.get() + 1));
+    drag.cancel(&mut f.tree);
+    assert!(drag.is_returning());
+    assert!(!drag.active() && !drag.busy());
+    assert!(!f.tree.has_role(icon));
+    assert!(
+        f.tree
+            .surface_node(icon)
+            .unwrap()
+            .with(|n| n.behavior::<SurfaceNode>().unwrap().texture().is_none())
+            .unwrap()
+    );
+    let snapshots = icon_children(&f);
+    assert_eq!(snapshots.len(), 1);
+    let snapshot = snapshots[0].clone();
+    assert!(
+        snapshot
+            .with(
+                |node| match node.behavior::<SurfaceNode>().unwrap().texture().unwrap() {
+                    lawn_compositor::scene::surface_node::SurfaceTexture::Texture(t) =>
+                        Rc::ptr_eq(&t, &texture),
+                    _ => false,
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        snapshot.with(NodeView::position),
+        Some(Point::new(210, 110))
+    );
+    assert!((alpha(&snapshot) - 0.4).abs() < 0.001);
+    drag.advance_frame(1000.);
+    drag.advance_frame(1125.);
+    let c = lawn_compositor::scene::motion::ACCEL_20_DECEL_100;
+    let eased = lawn_compositor::scene::motion::cubic_bezier(c.x1, c.y1, c.x2, c.y2, 0.5);
+    let pos = Point::new(
+        210 + (-185. * eased).round() as i32,
+        110 + (-75. * eased).round() as i32,
+    );
+    assert_eq!(snapshot.with(NodeView::position), Some(pos));
+    assert!((alpha(&snapshot) - (0.4 + 0.6 * eased as f32)).abs() < 0.001);
+    drag.advance_frame(1250.);
+    assert_eq!(snapshot.with(NodeView::position), Some(Point::new(25, 35)));
+    assert!((alpha(&snapshot) - 1.).abs() < 0.001);
+    assert!(!drag.is_returning());
+    assert_eq!(returned.get(), 1);
+    assert!(frames.get() >= 3);
+    assert!(snapshot.is_alive()); // source retains returned icon until releaseReturn
+    drag.release_return();
+    assert!(!snapshot.is_alive());
+    assert!(icon_children(&f).is_empty());
+    assert_eq!(returned.get(), 1);
+}
+#[test]
+fn source_vanish_shrinks_actual_texture_about_centre_and_finishes_at_200ms() {
+    let mut f = Fixture::new();
+    let o = f.surface(0, 0);
+    let icon = f.surface(500, 500);
+    let _texture = attach_snapshot(&f.tree, icon);
+    let (s, _) = source();
+    f.motion(1, 20., 30.);
+    assert!(f.start(o, Some(icon), Some(s)));
+    let drag = f.seat.drag().clone();
+    drag.set_icon_opacity(&mut f.tree, 0.75);
+    drag.set_vanishes_on_drop(true);
+    let offer = drag.create_offer(false).unwrap();
+    offer.accept(Some(b"text/plain"));
+    offer.set_actions(1, 1);
+    drag.perform_drop(&mut f.tree);
+    assert!(drag.is_vanishing());
+    assert!(offer.finish());
+    let snapshot = icon_children(&f)[0].clone();
+    drag.advance_frame(1000.);
+    drag.advance_frame(1100.);
+    let c = lawn_compositor::scene::motion::ACCEL_20_DECEL_100;
+    let left = 1. - lawn_compositor::scene::motion::cubic_bezier(c.x1, c.y1, c.x2, c.y2, 0.5);
+    let expected = lawn_toolkit::base::geometry::Rect::from_edges(
+        (70. - 50. * left).round() as i32,
+        (80. - 50. * left).round() as i32,
+        (70. + 50. * left).round() as i32,
+        (80. + 50. * left).round() as i32,
+    );
+    assert_eq!(snapshot.with(NodeView::geometry), Some(expected));
+    assert!((alpha(&snapshot) - 0.75 * left as f32).abs() < 0.001);
+    drag.advance_frame(1199.);
+    assert!(drag.is_vanishing());
+    drag.advance_frame(1200.);
+    assert!(!drag.is_vanishing());
+    assert!(!snapshot.is_alive());
+    assert!(icon_children(&f).is_empty());
+}
+#[test]
+fn source_return_without_texture_signals_after_ended_and_new_drag_releases_previous_snapshot() {
+    let mut f = Fixture::new();
+    let o = f.surface(0, 0);
+    let icon = f.surface(500, 500);
+    f.motion(1, 5., 5.);
+    let drag = f.seat.drag().clone();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let log = events.clone();
+    let _ended = drag.ended.connect(move |_| log.borrow_mut().push("ended"));
+    let log = events.clone();
+    let _returned = drag
+        .returned
+        .connect(move |_| log.borrow_mut().push("returned"));
+    assert!(f.start(o, Some(icon), None));
+    drag.set_returns_home(true);
+    drag.cancel(&mut f.tree);
+    assert_eq!(*events.borrow(), ["ended", "returned"]);
+    let _texture = attach_snapshot(&f.tree, icon);
+    assert!(f.start(o, Some(icon), None));
+    drag.set_returns_home(true);
+    drag.cancel(&mut f.tree);
+    assert!(drag.is_returning());
+    let snapshot = icon_children(&f)[0].clone();
+    assert!(f.start(o, None, None));
+    assert!(!drag.is_returning() && !snapshot.is_alive());
+    f.seat.shutdown(&mut f.tree);
+    assert!(icon_children(&f).is_empty());
+}

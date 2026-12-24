@@ -24,10 +24,14 @@ use crate::{
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface_observer::{ObserverId, SurfaceObserver},
     },
-    scene::{node::NodeRef, surface_node::SurfaceNode},
+    scene::{
+        motion::{ACCEL_20_DECEL_100, cubic_bezier},
+        node::{Node, NodeRef, NodeView},
+        surface_node::SurfaceNode,
+    },
 };
 use lawn_toolkit::base::{
-    geometry::PointF,
+    geometry::{Point, PointF, Rect, RectF, SizeF, round_to_int},
     signal::{Signal, Subscription},
 };
 use std::{
@@ -48,6 +52,24 @@ struct OfferEntry {
     _feedback: Subscription,
 }
 
+#[derive(Clone)]
+struct ReturnIcon {
+    node: NodeRef,
+    from: Point,
+    to: Point,
+    opacity: f32,
+    started: Option<f64>,
+}
+#[derive(Clone)]
+struct VanishIcon {
+    node: NodeRef,
+    from: RectF,
+    opacity: f32,
+    started: Option<f64>,
+}
+const RETURN_DURATION_MS: f64 = 250.0;
+const VANISH_DURATION_MS: f64 = 200.0;
+
 pub struct DragController {
     this: Weak<Self>,
     seat: Weak<Seat>,
@@ -61,6 +83,12 @@ pub struct DragController {
     actions: Cell<u32>,
     icon_opacity: Cell<f32>,
     plain_idle_cursor: Cell<bool>,
+    returns_home: Cell<bool>,
+    home: Cell<PointF>,
+    returning: Cell<bool>,
+    return_icon: RefCell<Option<ReturnIcon>>,
+    vanishes_on_drop: Cell<bool>,
+    vanish_icon: RefCell<Option<VanishIcon>>,
     button: Cell<ButtonFlags>,
     touch_id: Cell<Option<i32>>,
     window: RefCell<Option<Weak<dyn DragWindowDelegate>>>,
@@ -77,6 +105,10 @@ pub struct DragController {
     pub location_changed: Signal<PointF>,
     pub left: Signal<()>,
     pub released: Signal<()>,
+    pub returned: Signal<()>,
+    /// Top-level compositor frame scheduler subscribes to this, and calls
+    /// advance_frame with its real frameStarted timestamp.
+    pub repaint_requested: Signal<()>,
     pub dropped: Signal<Rc<DragOffer>>,
     pub ended: Signal<()>,
 }
@@ -95,6 +127,12 @@ impl DragController {
             actions: Cell::new(0),
             icon_opacity: Cell::new(1.0),
             plain_idle_cursor: Cell::new(false),
+            returns_home: Cell::new(false),
+            home: Cell::new(PointF::default()),
+            returning: Cell::new(false),
+            return_icon: RefCell::default(),
+            vanishes_on_drop: Cell::new(false),
+            vanish_icon: RefCell::default(),
             button: Cell::new(0),
             touch_id: Cell::new(None),
             window: RefCell::default(),
@@ -110,6 +148,8 @@ impl DragController {
             location_changed: Signal::default(),
             left: Signal::default(),
             released: Signal::default(),
+            returned: Signal::default(),
+            repaint_requested: Signal::default(),
             dropped: Signal::default(),
             ended: Signal::default(),
         })
@@ -219,6 +259,13 @@ impl DragController {
         if !self.permitted(seat, tree, origin, icon, source.as_ref()) {
             return false;
         }
+        if !external {
+            self.release_return();
+            self.finish_vanish();
+            if !self.permitted(seat, tree, origin, icon, source.as_ref()) {
+                return false;
+            }
+        }
         self.advance();
         self.external.set(external);
         self.cancel_requested.set(false);
@@ -229,6 +276,7 @@ impl DragController {
         self.icon.set(icon);
         self.actions.set(actions);
         self.location.set(location);
+        self.home.set(location);
         *self.source.borrow_mut() = source.clone();
         self.observe(tree, origin);
         if let Some(source) = source {
@@ -605,6 +653,14 @@ impl DragController {
         if !self.current(generation) {
             return;
         }
+        if self.vanishes_on_drop.get() {
+            let icon = self.take_icon(tree, "drag-vanish");
+            self.start_vanish(icon);
+            self.flush_pending(tree);
+            if !self.current(generation) {
+                return;
+            }
+        }
         let selected = self.selected_offer().filter(|o| o.can_drop());
         if let Some(selected) = selected {
             let window = self.window.borrow_mut().take().and_then(|w| w.upgrade());
@@ -669,6 +725,13 @@ impl DragController {
         if self.origin.get().is_none() {
             return;
         }
+        let returns =
+            self.returns_home.get() && self.seat.upgrade().is_some_and(|seat| !seat.was_shutdown());
+        let home = if returns {
+            self.take_icon(tree, "drag-return")
+        } else {
+            None
+        };
         let window = self.window.borrow_mut().take().and_then(|w| w.upgrade());
         self.finishing.set(true);
         let source = self.source.borrow_mut().take();
@@ -690,7 +753,13 @@ impl DragController {
         if let Some(window) = window {
             window.drag_ended(released);
         }
+        if returns {
+            self.start_return(home);
+        }
         self.ended.emit(());
+        if self.is_returning() && self.return_icon.borrow().is_none() {
+            self.finish_return();
+        }
     }
     fn detach(&self, tree: &mut SurfaceHierarchy) {
         self.advance();
@@ -703,6 +772,8 @@ impl DragController {
         self.unobserve_unused(tree, origin);
         self.icon_opacity.set(1.0);
         self.plain_idle_cursor.set(false);
+        self.returns_home.set(false);
+        self.vanishes_on_drop.set(false);
         if let Some(icon) = icon {
             if let Some(node) = tree.surface_node(icon) {
                 Self::set_subtree_alpha(&node, 1.0);
@@ -716,6 +787,192 @@ impl DragController {
                 seat.set_cursor_override(None);
             }
         }
+    }
+    pub fn set_returns_home(&self, returns: bool) {
+        if self.active() && !self.is_external() {
+            self.returns_home.set(returns);
+        }
+    }
+    pub fn set_home(&self, home: PointF) {
+        if self.active() && !self.is_external() {
+            self.home.set(home);
+        }
+    }
+    pub fn is_returning(&self) -> bool {
+        self.returning.get()
+    }
+    pub fn set_vanishes_on_drop(&self, vanishes: bool) {
+        if self.active() && !self.is_external() {
+            self.vanishes_on_drop.set(vanishes);
+        }
+    }
+    pub fn is_vanishing(&self) -> bool {
+        self.vanish_icon.borrow().is_some()
+    }
+    fn take_icon(&self, tree: &SurfaceHierarchy, name: &str) -> Option<Node> {
+        let seat = self.seat.upgrade()?;
+        seat.drag_icon_container()?;
+        let icon = tree.surface_node(self.icon.get()?)?;
+        icon.with(|icon| {
+            let behavior = icon.behavior::<SurfaceNode>()?;
+            behavior.texture()?;
+            let node = SurfaceNode::create(name);
+            node.set_geometry(icon.geometry());
+            SurfaceNode::set_texture_mapping(&node, behavior.texture_mapping());
+            SurfaceNode::set_alpha(&node, self.icon_opacity());
+            SurfaceNode::set_texture(&node, SurfaceNode::take_texture(icon));
+            Some(node)
+        })
+        .flatten()
+    }
+    fn insert_icon(&self, node: Node) -> Option<NodeRef> {
+        self.seat
+            .upgrade()?
+            .drag_icon_container()?
+            .with(|parent| parent.add_child(node))?
+            .ok()
+    }
+    fn remove_icon(node: &NodeRef) {
+        if let Some(parent) = node.with(NodeView::parent).flatten() {
+            parent.with(|parent| parent.remove_child(node));
+        }
+    }
+    fn start_return(&self, node: Option<Node>) {
+        self.returning.set(true);
+        let Some(node) = node else {
+            return;
+        };
+        let from = node.position();
+        let to = from + (self.home.get() - self.location()).to_point();
+        let opacity = node.behavior::<SurfaceNode>().unwrap().alpha();
+        let Some(node) = self.insert_icon(node) else {
+            return;
+        };
+        *self.return_icon.borrow_mut() = Some(ReturnIcon {
+            node,
+            from,
+            to,
+            opacity,
+            started: None,
+        });
+        self.repaint_requested.emit(());
+    }
+    fn finish_return(&self) {
+        if self.returning.replace(false) {
+            self.returned.emit(());
+        }
+    }
+    pub fn release_return(&self) {
+        self.finish_return();
+        let node = self.return_icon.borrow_mut().take();
+        if let Some(icon) = node {
+            Self::remove_icon(&icon.node);
+        }
+    }
+    fn start_vanish(&self, node: Option<Node>) {
+        self.finish_vanish();
+        let Some(node) = node else {
+            return;
+        };
+        let from = RectF::from(node.geometry());
+        let opacity = node.behavior::<SurfaceNode>().unwrap().alpha();
+        let Some(node) = self.insert_icon(node) else {
+            return;
+        };
+        *self.vanish_icon.borrow_mut() = Some(VanishIcon {
+            node,
+            from,
+            opacity,
+            started: None,
+        });
+        self.repaint_requested.emit(());
+    }
+    fn finish_vanish(&self) {
+        let node = self.vanish_icon.borrow_mut().take();
+        if let Some(icon) = node {
+            Self::remove_icon(&icon.node);
+        }
+    }
+    fn eased(t: f64) -> f64 {
+        let c = ACCEL_20_DECEL_100;
+        cubic_bezier(c.x1, c.y1, c.x2, c.y2, t)
+    }
+    /// Called from the compositor's frameStarted event. Exact original
+    /// durations, first-frame start, easing, rounded logical geometry, opacity.
+    pub fn advance_frame(&self, frame_time_ms: f64) {
+        if self.is_returning() {
+            let state = {
+                let mut icon = self.return_icon.borrow_mut();
+                icon.as_mut().map(|icon| {
+                    let started = *icon.started.get_or_insert(frame_time_ms);
+                    (
+                        icon.clone(),
+                        ((frame_time_ms - started) / RETURN_DURATION_MS).clamp(0., 1.),
+                    )
+                })
+            };
+            if let Some((icon, t)) = state {
+                let eased = Self::eased(t);
+                let travel = icon.to - icon.from;
+                icon.node.with(|node| {
+                    node.set_position(
+                        icon.from
+                            + Point::new(
+                                round_to_int(f64::from(travel.x) * eased),
+                                round_to_int(f64::from(travel.y) * eased),
+                            ),
+                    );
+                    SurfaceNode::set_alpha(
+                        node,
+                        icon.opacity + (1.0 - icon.opacity) * eased as f32,
+                    );
+                });
+                if t >= 1.0 {
+                    self.finish_return();
+                } else {
+                    self.repaint_requested.emit(());
+                }
+            }
+        }
+        let state = {
+            let mut icon = self.vanish_icon.borrow_mut();
+            icon.as_mut().map(|icon| {
+                let started = *icon.started.get_or_insert(frame_time_ms);
+                (
+                    icon.clone(),
+                    ((frame_time_ms - started) / VANISH_DURATION_MS).clamp(0., 1.),
+                )
+            })
+        };
+        if let Some((icon, t)) = state {
+            let left = 1.0 - Self::eased(t);
+            if t >= 1.0 || left <= 0.0 {
+                self.finish_vanish();
+            } else {
+                let size = SizeF::new(icon.from.width() * left, icon.from.height() * left);
+                let rect = RectF::from_origin_size(
+                    icon.from.center() - PointF::new(size.width / 2., size.height / 2.),
+                    size,
+                );
+                icon.node.with(|node| {
+                    node.set_geometry(Rect::from_edges(
+                        round_to_int(rect.x()),
+                        round_to_int(rect.y()),
+                        round_to_int(rect.right()),
+                        round_to_int(rect.bottom()),
+                    ));
+                    SurfaceNode::set_alpha(node, icon.opacity * left as f32);
+                });
+                self.repaint_requested.emit(());
+            }
+        }
+    }
+    pub fn shutdown(&self, tree: &mut SurfaceHierarchy) {
+        self.returns_home.set(false);
+        self.vanishes_on_drop.set(false);
+        self.cancel(tree);
+        self.release_return();
+        self.finish_vanish();
     }
     pub fn modifier_action(&self) -> u32 {
         let Some(seat) = self.seat.upgrade() else {
@@ -813,6 +1070,12 @@ impl Drop for DragController {
         // The actual Seat shutdown owns scene cleanup. If an owner is
         // dropped without it, still invalidate all data transfers.
         self.source_connection.get_mut().reset();
+        if let Some(icon) = self.return_icon.get_mut().take() {
+            Self::remove_icon(&icon.node);
+        }
+        if let Some(icon) = self.vanish_icon.get_mut().take() {
+            Self::remove_icon(&icon.node);
+        }
         for entry in self.offers.get_mut().drain(..) {
             if let Some(offer) = entry.offer.upgrade() {
                 offer.invalidate();

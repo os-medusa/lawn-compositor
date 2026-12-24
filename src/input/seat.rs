@@ -176,7 +176,7 @@ impl Seat {
         if self.was_shutdown.replace(true) {
             return;
         }
-        self.drag.cancel(tree);
+        self.drag.shutdown(tree);
         self.primary_selection.set_recipient(None);
         self.primary_selection.set_source(None);
         self.selection.set_recipient(None);

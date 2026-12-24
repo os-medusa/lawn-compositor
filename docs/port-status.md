@@ -1320,3 +1320,14 @@ must use this boundary rather than directly mutating a second scene or
 allowing stale transfers. Return-home and vanish icon animation, top-level
 frame hookup, native Wayland drag protocol validation (including client and
 serial identity), and Xwayland bridge remain separate.
+
+## Stage 81 — Drag icon return and vanish animation
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/drag.h/.cpp (return/vanish and frame handling) | src/input/drag_controller.rs | Original texture ownership move (not a duplicate render or icon copy), actual drag-layer SurfaceNode with copied geometry, texture mapping and opacity. Return-home uses source 250ms accel20/decel100 curve from current icon position plus home-minus-location with exact integer rounding and alpha recovery, retains completed node until releaseReturn; no texture still emits returned after ended. Vanish uses source 200ms curve, centred shrink with rounded edges and alpha fade, removes scene node on completion. New internal drag releases old return/vanish, shutdown prevents a return and releases retained nodes. Uses existing scene motion curve and actual SurfaceNode; no custom renderer. Exposes frame timestamp consumer and repaint request signal for the eventual actual top-level compositor frame hookup. |
+| tests/xdg_toplevel_drag_protocol_test.cpp (icon animation model/scene paths) | tests/drag_controller.rs | Three added source tests with actual mapped SHM scene, texture slot handle identity and real snapshot node ownership: return midpoint/duration/retained node, exact vanish midpoint/200ms removal, missing texture signal sequence/new drag cleanup and shutdown. Full controller tests rerun. |
+
+Top-level compositor frame-scheduler connection and protocol transport
+are still pending; animation geometry and texture ownership are verified
+with supplied frame times, not a live rendered desktop session.
