@@ -1,0 +1,15 @@
+[package]
+name = "lawn-compositor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "BSD-3-Clause"
+description = "Lawn Wayland compositor and window manager for Medusa OS"
+repository = "https://github.com/os-medusa/lawn-compositor"
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

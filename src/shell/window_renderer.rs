@@ -1,0 +1,169 @@
+// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Faithful scheduling port of src/shell/window_renderer.{h,cpp}.
+//!
+//! A shell window's identity replaces the original borrowed ShellWindow
+//! pointer. The owner must cancel an identity before destroying its window
+//! and must not reuse an identity while the renderer can still reference it.
+//! The host seam supplies the original compositor, renderer and toolkit
+//! operations; it is not a replacement ShellWindow implementation.
+
+use crate::compositor::content_producer::ContentProducer;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShellWindowId(u64);
+
+impl ShellWindowId {
+    pub const fn new(identity: u64) -> Self {
+        Self(identity)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// The existing Cutefish operations used by WindowRenderer, expressed without
+/// raw self-referential pointers. An actual host supplies a Lawn Toolkit Rect
+/// as Viewport, the compositor renderer, and ShellWindow::produce_frame.
+///
+/// A window's render callback may schedule or cancel windows in the same pass
+/// using the supplied WindowRenderer. The host must keep the original
+/// PanelBatch lifetime around the closure (including cleanup on unwind).
+pub trait WindowRendererHost {
+    type Renderer;
+    type Viewport;
+
+    fn schedule_repaint(&mut self);
+    fn drawn_bounds_intersects(&self, window: ShellWindowId, viewport: &Self::Viewport) -> bool;
+    fn frame_time_ms(renderer: &Self::Renderer) -> f64;
+    fn with_panel_batch<T>(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        produce: impl FnOnce(&mut Self, &mut Self::Renderer) -> T,
+    ) -> T
+    where
+        Self: Sized;
+    fn produce_frame(
+        &mut self,
+        windows: &mut WindowRenderer,
+        renderer: &mut Self::Renderer,
+        window: ShellWindowId,
+        frame_time_ns: u64,
+    );
+}
+
+/// Original pending queue, current pass and previous pass. No independent
+/// timers: the compositor's output frame drives production of all scheduled
+/// windows, regardless of which output requested the frame.
+#[derive(Debug, Default)]
+pub struct WindowRenderer {
+    scheduled: Vec<ShellWindowId>,
+    pass: Vec<ShellWindowId>,
+    last_pass: Vec<ShellWindowId>,
+    pass_count: u64,
+}
+
+impl WindowRenderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn schedule_render<H: WindowRendererHost>(&mut self, host: &mut H, window: ShellWindowId) {
+        if !self.is_scheduled(window) {
+            self.scheduled.push(window);
+        }
+        // As in Cutefish, even a duplicate is a repaint request.
+        host.schedule_repaint();
+    }
+
+    pub fn cancel(&mut self, window: ShellWindowId) {
+        self.scheduled.retain(|&entry| entry != window);
+        self.pass.retain(|&entry| entry != window);
+        self.last_pass.retain(|&entry| entry != window);
+    }
+
+    pub fn is_scheduled(&self, window: ShellWindowId) -> bool {
+        self.scheduled.contains(&window)
+    }
+
+    pub fn pass_count(&self) -> u64 {
+        self.pass_count
+    }
+
+    pub fn last_pass(&self) -> &[ShellWindowId] {
+        &self.last_pass
+    }
+
+    pub fn has_pending_content<H: WindowRendererHost>(
+        &self,
+        host: &H,
+        viewport: &H::Viewport,
+    ) -> bool {
+        self.scheduled
+            .iter()
+            .any(|&window| host.drawn_bounds_intersects(window, viewport))
+    }
+
+    pub fn produce_content<H: WindowRendererHost>(
+        &mut self,
+        host: &mut H,
+        renderer: &mut H::Renderer,
+    ) {
+        if self.scheduled.is_empty() {
+            return;
+        }
+
+        // Every scheduled window renders, whichever output's frame this is:
+        // the outputs share the textures.
+        std::mem::swap(&mut self.pass, &mut self.scheduled);
+        self.last_pass.clear();
+        let frame_time_ms = H::frame_time_ms(renderer);
+        let frame_time_ns = if frame_time_ms >= 0.0 {
+            (frame_time_ms * 1e6) as u64
+        } else {
+            0
+        };
+
+        host.with_panel_batch(renderer, |host, renderer| {
+            while !self.pass.is_empty() {
+                // Taken out first: rendering may destroy or hide any window
+                // of the pass.
+                let window = self.pass.remove(0);
+                self.last_pass.push(window);
+                host.produce_frame(self, renderer, window, frame_time_ns);
+
+                // A window this render changed is drawn in this pass too, or
+                // the frame shows its new state without its pixels. A window
+                // that already rendered stays scheduled for the next frame.
+                let mut i = 0;
+                while i < self.scheduled.len() {
+                    let pending = self.scheduled[i];
+                    if self.last_pass.contains(&pending) {
+                        i += 1;
+                        continue;
+                    }
+                    if !self.pass.contains(&pending) {
+                        self.pass.push(pending);
+                    }
+                    self.scheduled.remove(i);
+                }
+            }
+        });
+        self.pass_count += 1;
+    }
+}
+
+impl<H: WindowRendererHost> ContentProducer<H> for WindowRenderer {
+    type Renderer = H::Renderer;
+    type Viewport = H::Viewport;
+
+    fn has_pending_content(&self, host: &H, viewport: &Self::Viewport) -> bool {
+        self.has_pending_content(host, viewport)
+    }
+
+    fn produce_content(&mut self, host: &mut H, renderer: &mut Self::Renderer) {
+        self.produce_content(host, renderer)
+    }
+}
