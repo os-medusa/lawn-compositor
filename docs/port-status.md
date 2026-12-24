@@ -1290,3 +1290,14 @@ Toolkit signals and loop instead of duplicating ownership in a second seat.
 The actual Wayland data-device/primary/data-control adapters, session
 teardown hookup and client transport tests remain pending; no live
 clipboard/session verified.
+
+## Stage 79 — DragOffer negotiation and completion
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/drag.h/.cpp (DragOffer) | src/input/drag.rs | Source-matching Hover/Dropped/Finished/Cancelled, source/destination action intersection, modifier over preference over lowest action bit, legacy initial Copy, opaque snapshot MIME acceptance and receipt independent of accepted MIME. Source-less drag may drop but cannot finish; ASK can be negotiated only after drop, modifier then discarded. Destination notified before source dropPerformed, reentrant finish during destination drop deferred until after performed; invalidation of dropped offer cancels only once, legacy dropped destruction finishes, modern cancels. OwnedFd consumes every receive whether eligible or refused. Source and feedback callbacks use real ported DataSource and Toolkit signals, not a parallel Smithay selection state. |
+| tests/clipboard_protocol_test.cpp and drag protocol paths (model only) | tests/drag_offer.rs | Six source-contract tests: modifier/preferred/fallback, MIME and source lifetime, destination-finish ordering, post-drop ASK resolution, reentrant drop invalidation, legacy and modern destruction, source-less drop and exact native fd receipt. |
+
+DragController is the next owner: active grab, actual scene targets, icon
+role/animations, source invalidation and the actual Seat drag interceptions.
+Wayland DnD wire resources and live desktop behavior remain pending.
