@@ -1551,3 +1551,19 @@ and must be probed on the target machine.
 
 This is the actual positioner calculation model used by the upcoming
 xdg-shell native popup/resource adapter. No incomplete shell global is advertised.
+
+## Stage 102 — Window lifetime, state and visual policy
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window.h/.cpp | src/wm/window.rs | Native Window object with stable identity, actual SurfaceHierarchy observer/lifetime, animation and visual node ownership, root reparenting, requested/presented/content geometry, frame and insets, client hints, visibility and presentation offsets, callbacks, shell roles, dock minimize target and handoff. Weak host/observer/transient references replace raw pointers; explicit shutdown supplies the live hierarchy and fail-safe Drop returns native surface ownership. Source WindowManager policy, output selection, shell placement and real decoration provider are not yet connected. |
+| src/wm/window_state.h/.cpp | src/wm/window_state.rs | Original ordered restore history, snap/maximize/fullscreen/minimize/restore, work-area updates and requested geometry, resizability, visibility and hide/minimize independence, existing scene animation/snapshot/hold and deferred callbacks. Host supplies original manager areas, repaint/restack and effect preferences; actual manager/timer integration remains pending. |
+| src/wm/window_visual_controller.h/.cpp | src/wm/window_visual_controller.rs | Original evaluate and native WindowVisualNode updates through actual WindowObserver, CSD/server frame/normal/sheet/shell/popup ownership and geometry, rounded shape and outline, explicit body and blur paths/rect/rim, dim for modal or unresponsive, active theme. Real theme/provider and manager-wide updates remain integration work. |
+| src/wm/window_frame.h, window_observer.h | src/wm/window_frame.rs, window_observer.rs | Source abstract frame and provider methods, weak lifetime-safe observer registration and source order with membership recheck, mutable live surface hierarchy for synchronous callbacks. Concrete DecorationProvider remains separate. |
+| src/wm/transient_manager.h/.cpp | src/wm/transient_manager.rs | Original cycle refusal, detach/reparent ordered children, observer callbacks and host restack/modality hook, orphan children on destruction. Weak links prevent ownership cycles. Manager-level policy remains separate. |
+| src/wm/window_modality_controller.h/.cpp | src/wm/window_modality_controller.rs | Source modal-in-effect and deepest first-eligible modal transient queries. Actual activation/event controller and native WindowManager policy remain pending. |
+| tests/wm_test.cpp; tests/window_visual_test.cpp | tests/wm_window.rs | Source state and restore sequences, snap becoming unavailable, work-area change, hidden minimize/restore, dock geometries and clipping, transient reparent/cycles/destruction, frame ownership and visual policy, native surface/scene ownership and hints, observer mutation and actual animation types. Original manager-owned behaviors are not claimed: the fixture supplies areas, ownership and records callbacks. |
+
+This stage does not advertise an incomplete xdg-shell/WM global or claim a
+running desktop. Actual activation, stacking, output/work-area ownership,
+frame provider, shell role geometry and protocol binding are subsequent work.

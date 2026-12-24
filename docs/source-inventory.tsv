@@ -834,20 +834,20 @@ src/wm/toplevel_drag.cpp	pending	-
 src/wm/toplevel_drag.h	pending	-
 src/wm/toplevel_event_handler.cpp	pending	-
 src/wm/toplevel_event_handler.h	pending	-
-src/wm/transient_manager.cpp	pending	-
-src/wm/transient_manager.h	pending	-
+src/wm/transient_manager.cpp	partial	src/wm/transient_manager.rs — source ordered weak links, cycle checks, detach and observer hooks; real manager integration pending
+src/wm/transient_manager.h	partial	src/wm/transient_manager.rs — source ordered weak links, cycle checks, detach and observer hooks; real manager integration pending
 src/wm/types.cpp	implemented	src/wm/types.rs — original WM type/role/edge labels
 src/wm/types.h	implemented	src/wm/types.rs — source WM state, role, focus, resize and insets using Toolkit geometry
-src/wm/window.cpp	pending	-
-src/wm/window.h	pending	-
+src/wm/window.cpp	partial	src/wm/window.rs — source Window lifetime, geometry, actual scene/surface and observer callbacks; WindowManager policy/frame provider pending
+src/wm/window.h	partial	src/wm/window.rs — source Window lifetime, geometry, actual scene/surface and observer callbacks; WindowManager policy/frame provider pending
 src/wm/window_cycle_controller.cpp	pending	-
 src/wm/window_cycle_controller.h	pending	-
-src/wm/window_frame.h	pending	-
+src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
 src/wm/window_manager.cpp	pending	-
 src/wm/window_manager.h	pending	-
-src/wm/window_modality_controller.cpp	pending	-
-src/wm/window_modality_controller.h	pending	-
-src/wm/window_observer.h	pending	-
+src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — source modal queries; activation and event controller pending
+src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — source modal queries; activation and event controller pending
+src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
 src/wm/window_positioner.cpp	pending	-
 src/wm/window_positioner.h	pending	-
 src/wm/window_resizer.cpp	pending	-
@@ -855,10 +855,10 @@ src/wm/window_resizer.h	pending	-
 src/wm/window_shadow.h	pending	-
 src/wm/window_snap.cpp	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
 src/wm/window_snap.h	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
-src/wm/window_state.cpp	pending	-
-src/wm/window_state.h	pending	-
-src/wm/window_visual_controller.cpp	pending	-
-src/wm/window_visual_controller.h	pending	-
+src/wm/window_state.cpp	partial	src/wm/window_state.rs — original state/restore geometry and real scene animation; manager/timers/effect preferences integration pending
+src/wm/window_state.h	partial	src/wm/window_state.rs — original state/restore geometry and real scene animation; manager/timers/effect preferences integration pending
+src/wm/window_visual_controller.cpp	partial	src/wm/window_visual_controller.rs — original visual policy and real scene observer update; manager/theme integration pending
+src/wm/window_visual_controller.h	partial	src/wm/window_visual_controller.rs — original visual policy and real scene observer update; manager/theme integration pending
 src/wm/wm_event.cpp	implemented	src/wm/wm_event.rs — typed source event variants and requested bounds payload
 src/wm/wm_event.h	implemented	src/wm/wm_event.rs — typed source event variants and requested bounds payload
 src/wm/wm_shadow_controller_delegate.cpp	pending	-
@@ -1111,9 +1111,9 @@ tests/window_debug_service_test.cpp	pending	-
 tests/window_hints_protocol_test.cpp	pending	-
 tests/window_icon_test.cpp	pending	-
 tests/window_visual_pixel_test.cpp	partial	tests/window_visual_node.rs — original physical hairline five scales, native clip/dim/snap/cache; WM integration pending
-tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs — continuous/circular shape, unchanged revision, actual style and visual node; WM controller pending
+tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs, tests/wm_window.rs — continuous/circular shape, revision and actual Window visual geometry, frame, modality and role policy; concrete manager and theme integration pending
 tests/window_visual_toolkit_test.cpp	pending	-
-tests/wm_test.cpp	partial	tests/wm_geometry.rs — original offset placement, anchor flips/slides and snap edge cases; Window/WM integration pending
+tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs — original placement, snap, state/restore, dock geometry, transient, callback and scene ownership cases; full manager/input/activation integration pending
 tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-
