@@ -607,3 +607,20 @@ fn native_nested_render_to_image_and_capture_unwind_restore_source_state() {
     assert_eq!(box_, [2, 3, 4, 5]);
     assert_eq!(f.pixel(0, 0), [255, 0, 0, 255]);
 }
+
+#[test]
+fn native_renderer_drawn_mark_tracks_active_frame_only() {
+    let mut f = Frame::new(Size::new(4, 4));
+    f.renderer.clear(RED);
+    let mark = f.renderer.mark_drawn();
+    assert_eq!(mark.is_valid(), f.renderer.marks_drawn());
+    assert!(f.renderer.end_frame(&f.target));
+    assert!(!f.renderer.mark_drawn().is_valid());
+    if mark.is_valid() {
+        assert!(f.context.finish());
+        // Native disjoint or unavailable result is deliberately allowed.
+        let _actual = f.renderer.drawn_at(&mark);
+    } else {
+        assert_eq!(f.renderer.drawn_at(&mark), None);
+    }
+}

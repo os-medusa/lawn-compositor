@@ -2446,6 +2446,7 @@ impl OutputDrawHost for DrawHost {
             presentation,
             composited: None,
             drawn_at: None,
+            drawn_mark: Default::default(),
             drawn_fence: SyncFence::default(),
             secure_content: true,
         })

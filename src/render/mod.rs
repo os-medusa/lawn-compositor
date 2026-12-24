@@ -13,6 +13,7 @@ pub mod gl_program;
 pub mod gl_render_pass;
 pub mod gl_texture;
 pub mod glass;
+pub mod gpu_timer;
 pub mod output_render_context;
 pub mod output_scheduler;
 pub mod presentation;

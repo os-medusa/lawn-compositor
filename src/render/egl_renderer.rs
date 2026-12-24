@@ -13,6 +13,7 @@ use super::{
     gl_program::{GlProgram, ProgramError, clipped_fragment},
     gl_render_pass::GlRenderPass,
     gl_texture::GlTextureUploader,
+    gpu_timer::{GpuMark, GpuTimer},
     output_render_context::OutputRenderContext,
     renderer::{RenderState, TextureUploader},
     rounded_shape::RoundedShape,
@@ -225,6 +226,7 @@ pub struct EglRenderer {
     pub(super) texture_uniforms: RefCell<BTreeMap<glow::Program, TextureUniformState>>,
     pub(super) uploader: GlTextureUploader,
     pub(super) fences: EglFence,
+    timer: GpuTimer,
     pub(super) swap_state: EglSwapState,
     pub(super) grid_indices: Vec<u16>,
     pub(super) grid_dimensions: (i32, i32),
@@ -235,6 +237,7 @@ impl EglRenderer {
         Self {
             uploader: GlTextureUploader::new(context.clone()),
             fences: EglFence::new(context.clone()),
+            timer: GpuTimer::new(context.clone()),
             context,
             state: RenderState::default(),
             current: None,
@@ -258,6 +261,19 @@ impl EglRenderer {
     }
     pub fn uploader(&mut self) -> &mut GlTextureUploader {
         &mut self.uploader
+    }
+    pub fn marks_drawn(&self) -> bool {
+        self.timer.available()
+    }
+    pub fn mark_drawn(&self) -> GpuMark {
+        if self.current.is_some() {
+            self.timer.mark()
+        } else {
+            GpuMark::default()
+        }
+    }
+    pub fn drawn_at(&self, mark: &GpuMark) -> Option<super::output_scheduler::Time> {
+        self.timer.reached(mark)
     }
     pub fn create_release_fence(&self) -> super::sync_fence::SyncFence {
         self.fences.release(self.current.is_some())

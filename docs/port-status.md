@@ -745,6 +745,18 @@ Validation: 455 locked tests pass (3 new), locked offline check and fmt
 pass. GPU timer, EGLImage DMA-BUF importer, managed color and actual
 DRM/Wayland integration remain.
 
+## Stage 48 — Original native GPU timer and submitted-frame timestamp
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/gpu_timer.cpp/.h | src/render/gpu_timer.rs; egl_renderer.rs | Source GLES3 + GL_EXT_disjoint_timer_query capability gate and exact four EXT entry points, pooled query names returned on mark drop (including in-flight), native readiness before result, disjoint rejection and GPU timestamp mapped to actual Linux monotonic nanoseconds. Last pool owner retires native query names in their owning context. Actual markDrawn/drawnAt/marksDrawn renderer methods. |
+| src/backend/drm/drm_output.cpp (drawnMark, finishFlip) | src/backend/drm/drm_output_frames.rs; submitted_frame.rs | Prepared/queued/pending frame retains actual unique GPU mark, resolves it once before scheduler draw accounting at the matched flip, then existing timestamp/fence fallback; direct/failed/retired mark drops return query to pool. No fake timestamp on unsupported hardware. |
+| GPU timer regression coverage | gpu_timer.rs; tests/egl_renderer.rs | Five tests: signed clock calibration, recording readiness/disjoint/pool reclamation, exact submitted-frame one-time resolution, native Mesa extension/conditional query and actual renderer active-frame gating. |
+
+Validation: 460 locked tests pass (5 new), fmt/check pass. Successful
+hardware-native timing not claimed. Actual EGLImage DMA-BUF importer and
+managed HDR, effects, live Wayland remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

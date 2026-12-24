@@ -10,6 +10,7 @@ use super::{
     scanout_controller::PlaneContent,
 };
 use crate::render::{
+    gpu_timer::GpuMark,
     presentation::{PresentationOutput, PresentationSubmission},
     sync_fence::SyncFence,
 };
@@ -26,6 +27,7 @@ pub struct SubmittedFrame {
     composited: Option<Box<dyn CompositedFrameStorage>>,
     release_fence: SyncFence,
     drawn_at: Option<i64>,
+    drawn_mark: GpuMark,
     drawn_fence: SyncFence,
     pub secure: bool,
 }
@@ -51,6 +53,7 @@ impl SubmittedFrame {
             composited,
             release_fence: SyncFence::default(),
             drawn_at: None,
+            drawn_mark: GpuMark::default(),
             drawn_fence: SyncFence::default(),
             secure,
         }
@@ -65,11 +68,17 @@ impl SubmittedFrame {
         self.drawn_at = drawn_at;
         self.drawn_fence = drawn_fence;
     }
+    pub fn set_drawn_mark(&mut self, mark: GpuMark) {
+        self.drawn_mark = mark;
+    }
     fn take_drawn_time(&mut self) -> Option<i64> {
-        let done = self
-            .drawn_at
-            .take()
+        let mark = std::mem::take(&mut self.drawn_mark);
+        let timestamp = self.drawn_at.take();
+        let done = mark
+            .reached()
+            .or(timestamp)
             .or_else(|| self.drawn_fence.signal_time_ns());
+        drop(mark);
         self.drawn_fence.reset();
         done
     }

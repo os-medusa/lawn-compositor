@@ -292,7 +292,7 @@ src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extensio
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; managed color, GPU timer and effects pending; EGL native fences integrated; real guarded SHM create/update integrated
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; managed color and effects pending; EGL native fences and GPU timer integrated; real guarded SHM create/update integrated
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
 src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed and backdrop effects pending
 src/render/gaussian_kernel.cpp	pending	-
@@ -305,8 +305,8 @@ src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — native pass
 src/render/gl_texture.cpp	implemented	src/render/gl_texture.rs — native texture ownership, usage, guarded SHM raw/native and owned padded/damaged upload, mipmap reset
 src/render/gl_texture.h	implemented	src/render/gl_texture.rs
 src/render/glass.h	ported	src/render/glass.rs
-src/render/gpu_timer.cpp	pending	-
-src/render/gpu_timer.h	pending	-
+src/render/gpu_timer.cpp	implemented	src/render/gpu_timer.rs — native EXT timestamp query, nonblocking readiness/disjoint, monotonic calibration and owned pool
+src/render/gpu_timer.h	implemented	src/render/gpu_timer.rs
 src/render/hdr_color.h	pending	-
 src/render/output_render_context.h	ported	src/render/output_render_context.rs
 src/render/output_scheduler.cpp	ported	src/render/output_scheduler.rs — original demand/vblank/latency/budget/backoff scheduler

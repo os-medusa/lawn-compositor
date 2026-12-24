@@ -42,6 +42,7 @@ pub struct PreparedFrame {
     pub presentation: PresentationSubmission,
     pub composited: Option<Box<dyn CompositedFrameStorage>>,
     pub drawn_at: Option<Time>,
+    pub drawn_mark: crate::render::gpu_timer::GpuMark,
     pub drawn_fence: SyncFence,
     pub secure_content: bool,
 }
@@ -409,6 +410,7 @@ impl DrmOutputFrames {
             secure,
         );
         submitted.set_drawn(result.drawn_at, result.drawn_fence);
+        submitted.set_drawn_mark(result.drawn_mark);
         if queue {
             if let Some(stale) = self.frames.queue(submitted) {
                 self.discard(stale);
