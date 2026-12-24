@@ -282,8 +282,8 @@ impl Drop for EglSurface {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CurrentBinding {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CurrentBinding {
     display: Option<egl::Display>,
     context: Option<egl::Context>,
     draw: Option<egl::Surface>,
@@ -478,6 +478,14 @@ impl EglContext {
             *self.gl_info.borrow_mut() = gl_info(&self.owner.api);
         }
         Ok(())
+    }
+    pub(super) fn current_binding(&self) -> CurrentBinding {
+        CurrentBinding::capture(&self.owner.api)
+    }
+    pub(super) fn restore_binding(&self, binding: CurrentBinding) {
+        if self.current_binding() != binding {
+            binding.restore(&self.owner);
+        }
     }
     pub fn scoped_current(&self) -> Result<ScopedEglCurrent<'_>, EglError> {
         let previous = CurrentBinding::capture(&self.owner.api);

@@ -709,6 +709,19 @@ Native Mesa SDR output verified. Nested capture/offscreen, full managed
 color, backdrop/shadow effects, SHM/DMA-BUF import integration, physical
 GBM/KMS and live Wayland remain.
 
+## Stage 45 — Original native offscreen render passes and capture
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/gl_render_pass.cpp/.h (ScopedGlState, RendererState, Framebuffer, captureTexture, snapshot, captureImage, readBack, renderToImage, render, mipmaps) | src/render/gl_render_pass.rs | Actual GLES FBO allocation and per-depth cache; save/restore framebuffer/read FBO, viewport, scissor and owning EGL binding, clear transfer PBO bindings, scoped original renderer context/scale/color/presentation/capture/backdrop/paint state. Native SDR capture plus source letterbox/rotation, inverted snapshot, exact Toolkit Bitmap top-down conversion, delayed GLES3 pixel-pack buffer collection cached across sessions. Fractional offscreen allocation/texture reuse, clipped partial repaint, native backdrop source stack, content pixels and mipmap invalidation/LOD. Managed color and DMA-BUF capture remain explicitly unavailable. |
+| src/render/egl_renderer.cpp (captureFrame, captureImage, Later, renderToImage/Texture) | src/render/gl_render_pass.rs EglRenderer methods | Source public frame/image/offscreen entry points use the actual active native renderer, not a test-only renderer. Native RAII restoration including unwinding paint. |
+| tests/capture_pixel_test.cpp; tests/damage_pixel_test.cpp | tests/egl_renderer.rs | Six native Mesa regression cases including original IndependentTargetAndRepeatedFrames (20 captures), NativeLetterboxAndTransform (four rotations), AReadbackCollectedLaterMatchesTheWaitingCapture, PartialFramesMatchCompleteCaptureAcrossScaleAndRotation (192 real pixel comparisons: four scales, four rotations, 12 frames, hide/show); fractional reuse/partial/mipmap, nested capture and unwind. |
+
+Validation: 449 locked tests pass (6 new), fmt/check pass. Real source
+capture and scene damage pixels match on software Mesa; no hardware buffer
+age or live Wayland claim. EGLImage DMA-BUF capture/import, managed HDR,
+backdrop/shadow effects and GPU sync remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

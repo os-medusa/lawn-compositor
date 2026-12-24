@@ -283,3 +283,327 @@ fn native_tagged_sdr_and_unavailable_hdr_fail_instead_of_rendering_wrong_colors(
     assert!(!f.renderer.begin_frame(f.target.clone()));
     assert!(!f.renderer.in_frame());
 }
+
+use lawn_compositor::{
+    render::{
+        gl_texture::GlTexture,
+        presentation::{PresentationContent, PresentationSubmission},
+        texture::Texture,
+    },
+    scene::damage_tracker::DamageTracker,
+};
+use lawn_toolkit::ui::bitmap::{Bitmap, Format};
+
+fn read_output(frame: &Frame) -> Bitmap<'static> {
+    let size = frame.size;
+    let mut bitmap = Bitmap::new(size.width, size.height, Format::Rgba8888Premultiplied);
+    let gl = frame.context.gl().unwrap();
+    unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            size.width,
+            size.height,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(bitmap.bits_mut())),
+        );
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    bitmap
+        .mirrored(false, true)
+        .converted(Format::Argb32Premultiplied)
+}
+
+#[test]
+fn capture_pixels_independent_target_and_repeated_frames_source_case() {
+    let mut f = Frame::new(Size::new(64, 48));
+    let mut ctx = f.renderer.state().output_context().clone();
+    ctx.logical_viewport = Rect::new(100, 50, 64, 48);
+    ctx.frame = 1;
+    f.renderer.set_output_context(ctx);
+    f.renderer.clear(RED);
+    let participant = Rc::new(PresentationContent::default());
+    let excluded = Rc::new(PresentationContent::default());
+    let mut submission = PresentationSubmission::default();
+    submission.add(Some(&participant), false);
+    f.renderer.state_mut().presentation_submission = Some(submission);
+    let gl = f.context.gl().unwrap();
+    let mut viewport = [0; 4];
+    let framebuffer = unsafe {
+        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(20, 20, 2, 2);
+        gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING)
+    };
+    for frame in 0..20 {
+        let image = f.renderer.capture_frame(|r| {
+            assert!(r.state().presentation_submission.is_none());
+            assert!(r.state().capturing);
+            r.record_presentation(Some(&excluded), Rect::new(100, 50, 4, 4));
+            r.clear(BLUE);
+            r.fill_rect(Rect::new(100 + frame, 50, 4, 4), GREEN);
+        });
+        assert_eq!(image.size(), Size::new(64, 48));
+        assert_eq!(image.pixel(frame, 0), 0xff00ff00);
+        assert_eq!(image.pixel(frame, 47), 0xff0000ff);
+        let submission = f.renderer.state().presentation_submission.as_ref().unwrap();
+        assert!(submission.contains(Some(&participant)));
+        assert!(!submission.contains(Some(&excluded)));
+        assert!(!f.renderer.state().capturing);
+        unsafe {
+            let (mut v, mut scissor) = ([0; 4], [0; 4]);
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut v);
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
+            assert_eq!(v, viewport);
+            assert_eq!(scissor, [20, 20, 2, 2]);
+            assert_eq!(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING), framebuffer);
+            assert!(gl.is_enabled(glow::SCISSOR_TEST));
+        }
+        assert_eq!(f.pixel(0, 47), [255, 0, 0, 255]);
+    }
+    f.renderer.cancel_frame();
+}
+
+#[test]
+fn damage_pixels_partial_frames_match_complete_capture_source_case() {
+    let size = Size::new(100, 100);
+    let mut f = Frame::new(size);
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        for rotation in 0..4 {
+            let scene = Scene::default();
+            scene.set_size(Size::new(200, 200));
+            let moving = scene
+                .root()
+                .add_child(ColorNode::create(RED, "moving"))
+                .ok()
+                .unwrap();
+            let glass = ColorNode::create(Color { a: 0.5, ..GREEN }, "translucent");
+            glass.set_geometry(Rect::new(-30, 20, 40, 40));
+            scene.root().add_child(glass).ok().unwrap();
+            let ctx = OutputRenderContext {
+                output_id: "test".into(),
+                logical_viewport: Rect::new(-40, 10, 100, 100),
+                native_target_size: size,
+                scale,
+                transform: rotation,
+                ..Default::default()
+            };
+            f.renderer.set_output_context(ctx.clone());
+            assert!(f.renderer.begin_frame(f.target.clone()));
+            let mut tracker = DamageTracker::default();
+            for frame in 0..12 {
+                moving
+                    .with(|node| {
+                        node.set_geometry(Rect::new(-35 + frame, 15 + frame, 10 + frame, 15));
+                        if frame == 5 {
+                            node.set_visible(false);
+                        }
+                        if frame == 6 {
+                            node.set_visible(true);
+                        }
+                    })
+                    .unwrap();
+                let damage =
+                    tracker.update(scene.root(), ctx.logical_viewport, scale, rotation, None);
+                let physical = physical_damage(&damage, &ctx, size);
+                f.renderer.apply_repaint(physical);
+                f.renderer.clear(scene.background());
+                scene.root().render(&mut f.renderer);
+                let partial = read_output(&f);
+                let complete = f.renderer.capture_frame(|r| scene.render(r));
+                assert_eq!(
+                    partial.bits(),
+                    complete.bits(),
+                    "scale={scale} rotation={rotation} frame={frame}"
+                );
+                assert!(unsafe { f.context.gl().unwrap().is_enabled(glow::SCISSOR_TEST) });
+            }
+            f.renderer.cancel_frame();
+        }
+    }
+}
+
+#[test]
+fn capture_pixels_letterbox_transform_source_case() {
+    let size = Size::new(64, 48);
+    let mut f = Frame::new(size);
+    for transform in 0..4 {
+        let logical = if transform % 2 != 0 {
+            Size::new(32, 48)
+        } else {
+            Size::new(48, 32)
+        };
+        f.renderer.set_output_context(OutputRenderContext {
+            output_id: "test".into(),
+            logical_viewport: Rect::from(logical),
+            native_target_size: size,
+            scale: 1.,
+            transform,
+            native_content_rect: Rect::new(8, 8, 48, 32),
+            ..Default::default()
+        });
+        let image = f.renderer.capture_frame(|r| {
+            r.clear(BLACK);
+            r.fill_rect(Rect::from(logical), GREEN);
+            r.fill_rect(Rect::new(0, 0, 3, 3), RED);
+        });
+        let turned = |x: i32, y: i32| match transform {
+            1 => image.pixel(y, size.height - 1 - x),
+            2 => image.pixel(size.width - 1 - x, size.height - 1 - y),
+            3 => image.pixel(size.width - 1 - y, x),
+            _ => image.pixel(x, y),
+        };
+        assert_eq!(image.size(), size);
+        assert_eq!(image.pixel(0, 0), 0xff000000);
+        assert_eq!(turned(8, 8), 0xffff0000);
+        assert_eq!(turned(12, 12), 0xff00ff00);
+        assert_eq!(image.pixel(56, 40), 0xff000000);
+    }
+}
+#[test]
+fn capture_pixels_delayed_readback_matches_waiting_capture_source_case() {
+    let mut f = Frame::new(Size::new(64, 48));
+    let mut ctx = f.renderer.state().output_context().clone();
+    ctx.logical_viewport = Rect::new(100, 50, 64, 48);
+    ctx.transform = 1;
+    ctx.frame = 1;
+    f.renderer.set_output_context(ctx);
+    let paint = |r: &mut EglRenderer| {
+        r.clear(BLACK);
+        r.fill_rect(Rect::new(110, 55, 20, 6), GREEN);
+        r.fill_rect(Rect::new(150, 80, 8, 12), RED);
+    };
+    let immediate = f.renderer.capture_frame(paint);
+    if f.context.info().version.starts_with("OpenGL ES 3") {
+        let pending = f
+            .renderer
+            .capture_frame_later(paint)
+            .expect("GLES3 PBO readback");
+        let other = EglContext::create_surfaceless(8).unwrap();
+        assert!(other.is_current());
+        let later = pending.take();
+        assert_eq!(later.bits(), immediate.bits());
+        assert!(other.is_current());
+        assert_eq!(pending.take().bits(), immediate.bits());
+        drop(pending);
+        assert!(other.is_current());
+        f.context
+            .make_current(Some(f.target.borrow().surface()))
+            .unwrap();
+    }
+}
+
+#[test]
+fn native_fractional_offscreen_texture_reuse_partial_and_nested_source() {
+    let mut f = Frame::new(Size::new(40, 40));
+    let mut ctx = f.renderer.state().output_context().clone();
+    ctx.logical_viewport = Rect::new(100, 50, 40, 40);
+    ctx.scale = 1.25;
+    f.renderer.set_output_context(ctx.clone());
+    f.renderer.clear(BLUE);
+    let mut texture: Option<Box<dyn Texture>> = None;
+    let bounds = Rect::new(101, 51, 4, 4);
+    assert!(
+        f.renderer
+            .render_to_texture(&mut texture, bounds, Rect::default(), |r| {
+                let sources = r.backdrop_sources();
+                assert_eq!(sources.len(), 2);
+                assert!(sources[0].texture.is_none());
+                assert!(sources[1].texture.is_some());
+                r.fill_rect(bounds, RED);
+            })
+    );
+    let t = texture
+        .as_deref()
+        .unwrap()
+        .downcast_ref::<GlTexture>()
+        .unwrap();
+    assert_eq!(t.size(), Size::new(6, 6));
+    assert_eq!(
+        t.properties().content_pixels.get(),
+        RectF::new(0.25, 0.25, 5., 5.)
+    );
+    assert!(t.properties().inverted.get());
+    let name = t.name();
+    f.renderer.generate_mipmaps(t);
+    assert!(t.properties().mipmapped.get());
+    f.renderer.limit_mipmap_level(t, 1);
+    assert!(
+        f.renderer
+            .render_to_texture(&mut texture, bounds, Rect::new(101, 51, 1, 1), |r| {
+                assert!(r.state().paint_clip.is_some());
+                r.fill_rect(bounds, GREEN);
+            })
+    );
+    let t = texture
+        .as_deref()
+        .unwrap()
+        .downcast_ref::<GlTexture>()
+        .unwrap();
+    assert_eq!(t.name(), name);
+    assert!(!t.properties().mipmapped.get());
+    assert_eq!(f.renderer.state().output_context(), &ctx);
+    let captured = f.renderer.capture_frame(|r| {
+        r.clear(BLACK);
+        r.draw_texture(t, bounds, 1.);
+    });
+    let mut counts = [0, 0];
+    for y in 0..captured.height() {
+        for x in 0..captured.width() {
+            let p = captured.pixel(x, y);
+            if p == 0xffff0000 {
+                counts[0] += 1;
+            }
+            if p == 0xff00ff00 {
+                counts[1] += 1;
+            }
+        }
+    }
+    assert!(
+        counts[0] > 0 && counts[1] > 0,
+        "red/green counts {counts:?}"
+    );
+    assert_eq!(f.pixel(0, 39), [0, 0, 255, 255]);
+}
+
+#[test]
+fn native_nested_render_to_image_and_capture_unwind_restore_source_state() {
+    let mut f = Frame::new(Size::new(16, 16));
+    f.renderer.clear(RED);
+    let context = f.renderer.state().output_context().clone();
+    let image = f.renderer.capture_frame(|r| {
+        let nested = r.render_to_image(Size::new(4, 4), |r| {
+            assert!(r.state().presentation_submission.is_none());
+            r.clear(GREEN);
+            r.fill_rect(Rect::new(0, 0, 1, 1), BLUE);
+        });
+        assert_eq!(nested.pixel(0, 0), 0xff0000ff);
+        assert_eq!(nested.pixel(3, 3), 0xff00ff00);
+        assert!(r.state().capturing);
+        r.clear(BLUE);
+    });
+    assert_eq!(image.pixel(0, 0), 0xff0000ff);
+    assert_eq!(f.pixel(0, 0), [255, 0, 0, 255]);
+    let gl = f.context.gl().unwrap();
+    unsafe {
+        gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(2, 3, 4, 5);
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.renderer.capture_frame(|r| {
+            r.clear(GREEN);
+            panic!("paint canceled");
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(f.renderer.state().output_context(), &context);
+    assert!(!f.renderer.state().capturing);
+    let mut box_ = [0; 4];
+    unsafe {
+        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut box_);
+        assert!(gl.is_enabled(glow::SCISSOR_TEST));
+    }
+    assert_eq!(box_, [2, 3, 4, 5]);
+    assert_eq!(f.pixel(0, 0), [255, 0, 0, 255]);
+}

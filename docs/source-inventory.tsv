@@ -292,7 +292,7 @@ src/render/egl_fence.cpp	pending	-
 src/render/egl_fence.h	pending	-
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; captures, managed color, GPU sync and effects pending
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; managed color, GPU sync and effects pending
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
 src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed and backdrop effects pending
 src/render/gaussian_kernel.cpp	pending	-
@@ -300,8 +300,8 @@ src/render/gaussian_kernel.h	pending	-
 src/render/gl_hdr_color.h	pending	-
 src/render/gl_program.cpp	implemented	src/render/gl_program.rs — native GLSL compile/link, fixed attributes, cached locations and source assembly
 src/render/gl_program.h	implemented	src/render/gl_program.rs
-src/render/gl_render_pass.cpp	pending	-
-src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — source pass geometry and blend contract; native nested passes pending
+src/render/gl_render_pass.cpp	partial	src/render/gl_render_pass.rs — native FBO/capture/readback/offscreen/mipmap/state pass; managed resolve and DMA-BUF capture pending
+src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — native pass geometry, FBO/cache, scoped state, capture, PBO and fractional offscreen
 src/render/gl_texture.cpp	implemented	src/render/gl_texture.rs — native texture ownership, usage, padded/damaged upload and mipmap reset
 src/render/gl_texture.h	implemented	src/render/gl_texture.rs
 src/render/glass.h	ported	src/render/glass.rs
@@ -896,7 +896,7 @@ tests/auth_controller_test.cpp	pending	-
 tests/auth_ui_test.cpp	pending	-
 tests/buffer_test.cpp	partial	tests/buffer.rs — attachment/copy/release lifecycle; actual Surface integration pending
 tests/capture_dmabuf_gbm_test.cpp	pending	-
-tests/capture_pixel_test.cpp	pending	-
+tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture repetition, letterbox/transform and delayed readback; remaining cases forthcoming
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-
 tests/client_tracker_test.cpp	pending	-
@@ -908,7 +908,7 @@ tests/computer_control_test.cpp	pending	-
 tests/core_test.cpp	pending	-
 tests/cursor_test.cpp	pending	-
 tests/damage_gbm_test.cpp	pending	-
-tests/damage_pixel_test.cpp	pending	-
+tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial/full pixel comparisons and missing buffer-age full repaint; remaining texture/effect cases pending
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
 tests/data_control_protocol_test.cpp	pending	-
 tests/decoration_look_test.cpp	pending	-

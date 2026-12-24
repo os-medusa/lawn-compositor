@@ -2,9 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Source render-pass geometry and blend contract. Native nested capture,
-//! framebuffer/state guards, backdrop sources and readback are added here.
-use lawn_toolkit::base::geometry::{PointF, Size};
+//! Source render-pass geometry, framebuffer/state guards, native nested
+//! SDR capture and delayed readback. GPU-backed textures and GLES dispatch
+//! reuse the actual native texture/context owners.
+#![allow(unsafe_code)]
+use super::{
+    color_description::{ColorDescription, OutputColorMode},
+    egl_context::{CurrentBinding, EglContext},
+    egl_renderer::EglRenderer,
+    gl_texture::GlTexture,
+    output_render_context::OutputRenderContext,
+    presentation::PresentationSubmission,
+    renderer::{Color, Renderer},
+    rounded_shape::RoundedShape,
+    texture::{PixelFormat, Texture},
+};
+use glow::HasContext;
+use lawn_toolkit::{
+    base::geometry::{PointF, Rect, RectF, Size},
+    ui::bitmap::{Bitmap, Format},
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlendMode {
@@ -13,11 +34,74 @@ pub enum BlendMode {
     Copy,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropSource {
+    pub framebuffer: Option<glow::Framebuffer>,
+    pub size: Size,
+    pub offset: PointF,
+    pub transform: u32,
+    pub texture: Option<glow::Texture>,
+}
+impl BackdropSource {
+    pub fn oriented(&self) -> Size {
+        if self.transform % 2 != 0 {
+            self.size.transposed()
+        } else {
+            self.size
+        }
+    }
+    pub fn framebuffer_rect(&self, rect: Rect) -> Rect {
+        let layout = self.oriented();
+        let r = rect.translated(
+            -(self.offset.x.round() as i32),
+            -(self.offset.y.round() as i32),
+        );
+        let turned = match self.transform {
+            1 => Rect::new(
+                r.y(),
+                layout.width - r.x() - r.width(),
+                r.height(),
+                r.width(),
+            ),
+            2 => Rect::new(
+                layout.width - r.x() - r.width(),
+                layout.height - r.y() - r.height(),
+                r.width(),
+                r.height(),
+            ),
+            3 => Rect::new(
+                layout.height - r.y() - r.height(),
+                r.x(),
+                r.height(),
+                r.width(),
+            ),
+            _ => r,
+        };
+        Rect::new(
+            turned.x(),
+            self.size.height - turned.y() - turned.height(),
+            turned.width(),
+            turned.height(),
+        )
+    }
+}
+#[derive(Clone, Copy)]
+struct PassSnapshot {
+    viewport: Size,
+    offset: PointF,
+    blend_mode: BlendMode,
+    target_texture: Option<glow::Texture>,
+    depth: usize,
+}
+#[derive(Default)]
 pub struct GlRenderPass {
     viewport: Size,
     offset: PointF,
     blend_mode: BlendMode,
+    target_texture: Option<glow::Texture>,
+    sources: Vec<BackdropSource>,
+    framebuffers: Vec<GlFramebuffer>,
+    max_texture_size: i32,
 }
 impl GlRenderPass {
     pub fn viewport(&self) -> Size {
@@ -35,5 +119,850 @@ impl GlRenderPass {
     }
     pub fn set_blend_mode(&mut self, mode: BlendMode) {
         self.blend_mode = mode;
+    }
+    fn snapshot(&self) -> PassSnapshot {
+        PassSnapshot {
+            viewport: self.viewport,
+            offset: self.offset,
+            blend_mode: self.blend_mode,
+            target_texture: self.target_texture,
+            depth: self.sources.len(),
+        }
+    }
+    fn restore(&mut self, saved: PassSnapshot) {
+        self.viewport = saved.viewport;
+        self.offset = saved.offset;
+        self.blend_mode = saved.blend_mode;
+        self.target_texture = saved.target_texture;
+        self.sources.truncate(saved.depth);
+    }
+    fn max_texture_size(&mut self, gl: &glow::Context) -> i32 {
+        if self.max_texture_size == 0 {
+            self.max_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+        }
+        self.max_texture_size
+    }
+    fn push_source(&mut self, framebuffer: Option<glow::Framebuffer>, transform: u32) {
+        self.sources.push(BackdropSource {
+            framebuffer,
+            size: self.viewport,
+            offset: self.offset,
+            transform,
+            texture: self.target_texture,
+        });
+    }
+    pub fn backdrop_sources(
+        &self,
+        context: &EglContext,
+        scale: f64,
+        transform: u32,
+    ) -> Vec<BackdropSource> {
+        let mut sources = self.sources.clone();
+        if let Some(gl) = context.gl() {
+            let framebuffer = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
+            sources.push(BackdropSource {
+                framebuffer,
+                size: self.viewport,
+                offset: self.offset,
+                transform,
+                texture: self.target_texture,
+            });
+        }
+        for source in &mut sources {
+            source.offset = source.offset * scale;
+        }
+        sources
+    }
+    fn attach_cached_framebuffer(
+        &mut self,
+        context: &Rc<EglContext>,
+        texture: glow::Texture,
+    ) -> bool {
+        let depth = self.sources.len();
+        while self.framebuffers.len() <= depth {
+            let Some(framebuffer) = GlFramebuffer::new(context) else {
+                return false;
+            };
+            self.framebuffers.push(framebuffer);
+        }
+        self.framebuffers[depth].attach(texture)
+    }
+}
+
+fn es3(context: &EglContext) -> bool {
+    context.info().version.starts_with("OpenGL ES 3")
+}
+
+/// Original source saves only framebuffer (including read FBO on GLES3),
+/// viewport and scissor. Pixel transfer buffer bindings are cleared.
+struct ScopedGlState {
+    context: Rc<EglContext>,
+    binding: CurrentBinding,
+    es3: bool,
+    framebuffer: Option<glow::Framebuffer>,
+    read_framebuffer: Option<glow::Framebuffer>,
+    viewport: [i32; 4],
+    scissor: [i32; 4],
+    scissored: bool,
+}
+impl ScopedGlState {
+    fn new(context: Rc<EglContext>) -> Option<Self> {
+        let gl = context.gl()?;
+        let binding = context.current_binding();
+        let es3 = es3(&context);
+        let mut viewport = [0; 4];
+        let mut scissor = [0; 4];
+        let (framebuffer, read_framebuffer, scissored) = unsafe {
+            let framebuffer = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+            let read = if es3 {
+                let read = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                read
+            } else {
+                None
+            };
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
+            let enabled = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+            (framebuffer, read, enabled)
+        };
+        Some(Self {
+            context,
+            binding,
+            es3,
+            framebuffer,
+            read_framebuffer,
+            viewport,
+            scissor,
+            scissored,
+        })
+    }
+}
+impl Drop for ScopedGlState {
+    fn drop(&mut self) {
+        self.context.restore_binding(self.binding);
+        if let Some(gl) = self.context.gl() {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, self.framebuffer);
+                if self.es3 {
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.read_framebuffer);
+                }
+                gl.viewport(
+                    self.viewport[0],
+                    self.viewport[1],
+                    self.viewport[2],
+                    self.viewport[3],
+                );
+                gl.scissor(
+                    self.scissor[0],
+                    self.scissor[1],
+                    self.scissor[2],
+                    self.scissor[3],
+                );
+                if self.scissored {
+                    gl.enable(glow::SCISSOR_TEST);
+                } else {
+                    gl.disable(glow::SCISSOR_TEST);
+                }
+            }
+        }
+    }
+}
+struct GlFramebuffer {
+    context: Rc<EglContext>,
+    name: glow::Framebuffer,
+}
+impl GlFramebuffer {
+    fn new(context: &Rc<EglContext>) -> Option<Self> {
+        let gl = context.gl()?;
+        Some(Self {
+            context: context.clone(),
+            name: unsafe { gl.create_framebuffer().ok()? },
+        })
+    }
+    fn attach(&self, texture: glow::Texture) -> bool {
+        let Some(gl) = self.context.gl() else {
+            return false;
+        };
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.name));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
+        }
+    }
+}
+impl Drop for GlFramebuffer {
+    fn drop(&mut self) {
+        if let Ok(_scope) = self.context.scoped_current() {
+            if let Some(gl) = self.context.gl() {
+                unsafe {
+                    gl.delete_framebuffer(self.name);
+                }
+            }
+        }
+    }
+}
+fn allocate(context: &Rc<EglContext>, size: Size, filter: u32) -> Option<Box<GlTexture>> {
+    let gl = context.gl()?;
+    let name = unsafe { gl.create_texture().ok()? };
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(name));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA as i32,
+            size.width,
+            size.height,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        Some(Box::new(GlTexture::from_owned_name(
+            context.clone(),
+            name,
+            size,
+            PixelFormat::Rgba8888,
+            glow::TEXTURE_2D,
+        )))
+    }
+}
+const TRANSPARENT: Color = Color {
+    r: 0.,
+    g: 0.,
+    b: 0.,
+    a: 0.,
+};
+
+/// Original RendererState and the scoped pass geometry/clip values. Restore
+/// on early return/unwind as well as successful paint. No capture records
+/// presentation or changes the output damage tracker.
+struct RendererStateGuard<'a> {
+    renderer: &'a mut EglRenderer,
+    context: OutputRenderContext,
+    source_color: ColorDescription,
+    scale: f64,
+    submission: Option<PresentationSubmission>,
+    capturing: bool,
+    backdrop_scope: u64,
+    paint_clip: Option<Rect>,
+    pass: PassSnapshot,
+    clips: Option<Vec<RoundedShape>>,
+}
+impl<'a> RendererStateGuard<'a> {
+    fn new(renderer: &'a mut EglRenderer, clear_clips: bool) -> Self {
+        let context = renderer.state.output_context().clone();
+        let source_color = renderer.state.source_color_description();
+        let scale = renderer.state.raster_scale();
+        let submission = renderer.state.presentation_submission.take();
+        let capturing = renderer.state.capturing;
+        let backdrop_scope = std::mem::take(&mut renderer.state.backdrop_scope);
+        let paint_clip = renderer.state.paint_clip.take();
+        let pass = renderer.pass.snapshot();
+        let clips = clear_clips.then(|| renderer.state.replace_rounded_clips(Vec::new()));
+        renderer
+            .state
+            .set_source_color_description(ColorDescription::default());
+        Self {
+            renderer,
+            context,
+            source_color,
+            scale,
+            submission,
+            capturing,
+            backdrop_scope,
+            paint_clip,
+            pass,
+            clips,
+        }
+    }
+    fn renderer(&mut self) -> &mut EglRenderer {
+        self.renderer
+    }
+}
+impl Drop for RendererStateGuard<'_> {
+    fn drop(&mut self) {
+        self.renderer.state.set_output_context(self.context.clone());
+        self.renderer.state.set_raster_scale(self.scale);
+        self.renderer
+            .state
+            .set_source_color_description(self.source_color);
+        self.renderer.state.presentation_submission = self.submission.take();
+        self.renderer.state.capturing = self.capturing;
+        self.renderer.state.backdrop_scope = self.backdrop_scope;
+        self.renderer.state.paint_clip = self.paint_clip;
+        self.renderer.pass.restore(self.pass);
+        if let Some(clips) = self.clips.take() {
+            self.renderer.state.replace_rounded_clips(clips);
+        }
+    }
+}
+
+fn capture_texture(
+    renderer: &mut EglRenderer,
+    context: &Rc<EglContext>,
+    output: &OutputRenderContext,
+    size: Size,
+    paint: impl FnOnce(&mut EglRenderer),
+) -> Option<Box<GlTexture>> {
+    if size.is_empty()
+        || renderer.state.color_managed()
+        || output.has_hdr_content
+        || output.color_mode != OutputColorMode::Sdr
+    {
+        return None;
+    }
+    let gl = context.gl()?;
+    let limit = renderer.pass.max_texture_size(gl);
+    if size.width > limit || size.height > limit {
+        return None;
+    }
+    let texture = allocate(context, size, glow::NEAREST)?;
+    let framebuffer = GlFramebuffer::new(context)?;
+    if !framebuffer.attach(texture.name()) {
+        return None;
+    }
+    let mut sdr = output.clone();
+    sdr.color_mode = OutputColorMode::Sdr;
+    sdr.has_hdr_content = false;
+    renderer.state.set_output_context(sdr);
+    let content = if output.native_content_rect.is_empty() {
+        Rect::from(size)
+    } else {
+        output.native_content_rect
+    };
+    let origin = output.logical_viewport.top_left();
+    renderer.pass.set_geometry(
+        content.size(),
+        PointF::new(origin.x as f64, origin.y as f64),
+    );
+    renderer.pass.target_texture = None;
+    unsafe {
+        gl.viewport(
+            content.x(),
+            size.height - content.y() - content.height(),
+            content.width(),
+            content.height(),
+        );
+        gl.disable(glow::SCISSOR_TEST);
+    }
+    renderer.state.capturing = true;
+    renderer.clear(TRANSPARENT);
+    paint(renderer);
+    texture.properties().inverted.set(true);
+    Some(texture)
+}
+fn bitmap_size(size: Size) -> Option<i32> {
+    let bytes = i64::from(size.width)
+        .checked_mul(i64::from(size.height))?
+        .checked_mul(4)?;
+    (bytes > 0 && bytes <= 256 * 1024 * 1024).then_some(bytes as i32)
+}
+fn pack_alignment(gl: &glow::Context, es3: bool) {
+    unsafe {
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+        if es3 {
+            // Source renderer assumes these zero; ensure bounds of the Rust
+            // readback allocation even if a previous caller changed them.
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+        }
+    }
+}
+fn read_image(context: &EglContext, size: Size) -> Bitmap<'static> {
+    let mut bitmap = Bitmap::new(size.width, size.height, Format::Rgba8888Premultiplied);
+    if bitmap.is_null() {
+        return bitmap;
+    }
+    let Some(gl) = context.gl() else {
+        return Bitmap::default();
+    };
+    pack_alignment(gl, es3(context));
+    unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            size.width,
+            size.height,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(bitmap.bits_mut())),
+        );
+        if gl.get_error() != glow::NO_ERROR {
+            return Bitmap::default();
+        }
+    }
+    bitmap
+        .mirrored(false, true)
+        .converted(Format::Argb32Premultiplied)
+}
+
+/// Source delayed GL pixel-pack buffer. Several output sessions may take the
+/// same cached image; collect exactly once, with the originating context.
+pub struct GlPendingImage {
+    context: Rc<EglContext>,
+    buffer: glow::Buffer,
+    size: Size,
+    taken: Cell<bool>,
+    image: RefCell<Bitmap<'static>>,
+}
+impl GlPendingImage {
+    pub fn take(&self) -> Bitmap<'static> {
+        if self.taken.replace(true) {
+            return self.image.borrow().clone();
+        }
+        let Ok(_scope) = self.context.scoped_current() else {
+            return Bitmap::default();
+        };
+        let Some(gl) = self.context.gl() else {
+            return Bitmap::default();
+        };
+        let Some(bytes) = bitmap_size(self.size) else {
+            return Bitmap::default();
+        };
+        let mut bitmap = Bitmap::new(
+            self.size.width,
+            self.size.height,
+            Format::Rgba8888Premultiplied,
+        );
+        if bitmap.is_null() {
+            return bitmap;
+        }
+        unsafe {
+            let previous = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffer));
+            let pixels = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, bytes, glow::MAP_READ_BIT);
+            if !pixels.is_null() {
+                std::ptr::copy_nonoverlapping(
+                    pixels,
+                    bitmap.bits_mut().as_mut_ptr(),
+                    bytes as usize,
+                );
+                gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, previous);
+            if !pixels.is_null() {
+                *self.image.borrow_mut() = bitmap
+                    .mirrored(false, true)
+                    .converted(Format::Argb32Premultiplied);
+            }
+        }
+        self.image.borrow().clone()
+    }
+}
+impl Drop for GlPendingImage {
+    fn drop(&mut self) {
+        if let Ok(_scope) = self.context.scoped_current() {
+            if let Some(gl) = self.context.gl() {
+                unsafe {
+                    gl.delete_buffer(self.buffer);
+                }
+            }
+        }
+    }
+}
+
+impl EglRenderer {
+    pub fn capture_frame(&mut self, paint: impl FnOnce(&mut Self)) -> Bitmap<'static> {
+        let Some(target) = self.current.as_ref() else {
+            return Bitmap::default();
+        };
+        if self.pass.viewport().is_empty() {
+            return Bitmap::default();
+        }
+        let size = target.borrow().size();
+        self.capture_image_impl(&self.state.output_context().clone(), size, false, paint)
+    }
+    pub fn capture_image(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        paint: impl FnOnce(&mut Self),
+    ) -> Bitmap<'static> {
+        self.capture_image_impl(output, size, true, paint)
+    }
+    fn capture_image_impl(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        clear_clips: bool,
+        paint: impl FnOnce(&mut Self),
+    ) -> Bitmap<'static> {
+        if self.current.is_none() || bitmap_size(size).is_none() {
+            return Bitmap::default();
+        }
+        let context = self.context.clone();
+        let Some(_state) = ScopedGlState::new(context.clone()) else {
+            return Bitmap::default();
+        };
+        let mut guard = RendererStateGuard::new(self, clear_clips);
+        let renderer = guard.renderer();
+        let Some(texture) = capture_texture(renderer, &context, output, size, paint) else {
+            return Bitmap::default();
+        };
+        let Some(framebuffer) = GlFramebuffer::new(&context) else {
+            return Bitmap::default();
+        };
+        if !framebuffer.attach(texture.name()) {
+            return Bitmap::default();
+        }
+        read_image(&context, size)
+    }
+    /// Original GlRenderPass::snapshot, returning the inverted native texture.
+    pub fn snapshot(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<Box<GlTexture>> {
+        self.current.as_ref()?;
+        let context = self.context.clone();
+        let Some(_state) = ScopedGlState::new(context.clone()) else {
+            return None;
+        };
+        let mut guard = RendererStateGuard::new(self, false);
+        capture_texture(guard.renderer(), &context, output, size, paint)
+    }
+    pub fn capture_frame_later(
+        &mut self,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<Rc<GlPendingImage>> {
+        let size = self.current.as_ref()?.borrow().size();
+        if self.pass.viewport().is_empty() {
+            return None;
+        }
+        self.readback_impl(&self.state.output_context().clone(), size, false, paint)
+    }
+    pub fn capture_image_later(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<Rc<GlPendingImage>> {
+        self.readback_impl(output, size, true, paint)
+    }
+    fn readback_impl(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        clear_clips: bool,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<Rc<GlPendingImage>> {
+        self.current.as_ref()?;
+        let context = self.context.clone();
+        if !es3(&context) {
+            return None;
+        }
+        let bytes = bitmap_size(size)?;
+        let _state = ScopedGlState::new(context.clone())?;
+        let mut guard = RendererStateGuard::new(self, clear_clips);
+        let texture = capture_texture(guard.renderer(), &context, output, size, paint)?;
+        let framebuffer = GlFramebuffer::new(&context)?;
+        if !framebuffer.attach(texture.name()) {
+            return None;
+        }
+        let gl = context.gl()?;
+        let buffer = unsafe { gl.create_buffer().ok()? };
+        let pending = Rc::new(GlPendingImage {
+            context: context.clone(),
+            buffer,
+            size,
+            taken: Cell::new(false),
+            image: RefCell::default(),
+        });
+        unsafe {
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
+            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, bytes, glow::STREAM_READ);
+            pack_alignment(gl, true);
+            gl.read_pixels(
+                0,
+                0,
+                size.width,
+                size.height,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::BufferOffset(0),
+            );
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            if gl.get_error() != glow::NO_ERROR {
+                return None;
+            }
+        }
+        Some(pending)
+    }
+    pub fn render_to_image(
+        &mut self,
+        size: Size,
+        paint: impl FnOnce(&mut Self),
+    ) -> Bitmap<'static> {
+        if self.current.is_none() || bitmap_size(size).is_none() || self.state.color_managed() {
+            return Bitmap::default();
+        }
+        let context = self.context.clone();
+        let Some(_state) = ScopedGlState::new(context.clone()) else {
+            return Bitmap::default();
+        };
+        let mut guard = RendererStateGuard::new(self, true);
+        let renderer = guard.renderer();
+        let Some(gl) = context.gl() else {
+            return Bitmap::default();
+        };
+        let limit = renderer.pass.max_texture_size(gl);
+        if size.width > limit || size.height > limit {
+            return Bitmap::default();
+        }
+        let Some(texture) = allocate(&context, size, glow::NEAREST) else {
+            return Bitmap::default();
+        };
+        let previous = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
+        let Some(framebuffer) = GlFramebuffer::new(&context) else {
+            return Bitmap::default();
+        };
+        if !framebuffer.attach(texture.name()) {
+            return Bitmap::default();
+        }
+        renderer
+            .pass
+            .push_source(previous, renderer.state.output_context().transform);
+        renderer.pass.target_texture = None;
+        let mut output = renderer.state.output_context().clone();
+        output.transform = 0;
+        output.scale = 1.;
+        output.logical_viewport = Rect::from(size);
+        output.native_content_rect = Rect::from(size);
+        renderer.state.set_output_context(output);
+        renderer.pass.set_geometry(size, PointF::new(0., 0.));
+        unsafe {
+            gl.viewport(0, 0, size.width, size.height);
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        renderer.clear(TRANSPARENT);
+        paint(renderer);
+        read_image(&context, size)
+    }
+    /// Original fractional offscreen allocation/partial repaint, one FBO
+    /// per nesting depth. Texture stores only actual native GL contents.
+    pub fn render_to_texture(
+        &mut self,
+        texture: &mut Option<Box<dyn Texture>>,
+        bounds: Rect,
+        repaint: Rect,
+        paint: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self.current.is_none() || bounds.is_empty() || self.state.color_managed() {
+            return false;
+        }
+        let context = self.context.clone();
+        let Some(_state) = ScopedGlState::new(context.clone()) else {
+            return false;
+        };
+        let mut guard = RendererStateGuard::new(self, false);
+        let renderer = guard.renderer();
+        let scale = renderer.state.raster_scale();
+        if !scale.is_finite() || scale <= 0. {
+            return false;
+        }
+        let origin = renderer.state.output_context().logical_viewport.top_left();
+        let origin = PointF::new(origin.x as f64, origin.y as f64);
+        let device = RectF::new(
+            (bounds.x() as f64 - origin.x) * scale,
+            (bounds.y() as f64 - origin.y) * scale,
+            bounds.width() as f64 * scale,
+            bounds.height() as f64 * scale,
+        );
+        let coverage = device.to_enclosing_rect();
+        let fractional = i32::from(scale != scale.floor());
+        let Some(width) = ((bounds.width() as f64 * scale).ceil() as i32).checked_add(fractional)
+        else {
+            return false;
+        };
+        let Some(height) = ((bounds.height() as f64 * scale).ceil() as i32).checked_add(fractional)
+        else {
+            return false;
+        };
+        let allocation = Size::new(width, height);
+        let Some(gl) = context.gl() else {
+            return false;
+        };
+        let limit = renderer.pass.max_texture_size(gl);
+        if allocation.is_empty() || allocation.width > limit || allocation.height > limit {
+            return false;
+        }
+        let compatible = texture
+            .as_deref()
+            .and_then(|t| t.downcast_ref::<GlTexture>())
+            .is_some_and(|t| {
+                t.size() == allocation
+                    && Rc::ptr_eq(t.context(), &context)
+                    && t.properties().working_color.get().is_none()
+                    && t.target() == glow::TEXTURE_2D
+            });
+        let mut scissor = Rect::default();
+        if !compatible {
+            let Some(new) = allocate(&context, allocation, glow::LINEAR) else {
+                return false;
+            };
+            new.properties().inverted.set(true);
+            *texture = Some(new);
+        } else if !repaint.is_empty() {
+            scissor = RectF::new(
+                (repaint.x() as f64 - origin.x) * scale,
+                (repaint.y() as f64 - origin.y) * scale,
+                repaint.width() as f64 * scale,
+                repaint.height() as f64 * scale,
+            )
+            .to_enclosing_rect()
+            .translated(-coverage.x(), -coverage.y())
+            .intersected(Rect::from(allocation));
+        }
+        let Some(target) = texture
+            .as_deref()
+            .and_then(|t| t.downcast_ref::<GlTexture>())
+        else {
+            return false;
+        };
+        if target.properties().mipmapped.replace(false) {
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(target.name()));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+            }
+        }
+        target
+            .properties()
+            .content_pixels
+            .set(device.translated(-coverage.x() as f64, -coverage.y() as f64));
+        let previous = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
+        if !renderer
+            .pass
+            .attach_cached_framebuffer(&context, target.name())
+        {
+            return false;
+        }
+        renderer
+            .pass
+            .push_source(previous, renderer.state.output_context().transform);
+        renderer.pass.target_texture = Some(target.name());
+        let mut output = renderer.state.output_context().clone();
+        output.transform = 0;
+        output.scale = scale;
+        renderer.state.set_output_context(output);
+        renderer.pass.set_geometry(
+            allocation,
+            origin + PointF::new(coverage.x() as f64 / scale, coverage.y() as f64 / scale),
+        );
+        unsafe {
+            gl.viewport(0, 0, allocation.width, allocation.height);
+            if scissor.is_empty() {
+                gl.disable(glow::SCISSOR_TEST);
+            } else {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    scissor.x(),
+                    allocation.height - scissor.y() - scissor.height(),
+                    scissor.width(),
+                    scissor.height(),
+                );
+            }
+        }
+        renderer.state.paint_clip = Some(if scissor.is_empty() {
+            bounds
+        } else {
+            bounds.intersected(repaint.adjusted(-1, -1, 1, 1))
+        });
+        renderer.clear(TRANSPARENT);
+        paint(renderer);
+        true
+    }
+    pub fn backdrop_sources(&self) -> Vec<BackdropSource> {
+        self.pass.backdrop_sources(
+            &self.context,
+            self.state.raster_scale(),
+            self.state.output_context().transform,
+        )
+    }
+    pub fn generate_mipmaps(&mut self, texture: &dyn Texture) {
+        if self.current.is_none() {
+            return;
+        }
+        let Some(t) = texture.downcast_ref::<GlTexture>() else {
+            return;
+        };
+        if t.properties().mipmapped.get()
+            || t.target() != glow::TEXTURE_2D
+            || !Rc::ptr_eq(t.context(), &self.context)
+            || (!es3(&self.context) && !self.context.supports_gl("GL_OES_texture_npot"))
+        {
+            return;
+        }
+        let Some(gl) = self.context.gl() else {
+            return;
+        };
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.name()));
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR_MIPMAP_LINEAR as i32,
+            );
+            let ok = gl.get_error() == glow::NO_ERROR;
+            t.properties().mipmapped.set(ok);
+            if !ok {
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+    pub fn limit_mipmap_level(&mut self, texture: &dyn Texture, level: i32) {
+        if self.current.is_none() || !es3(&self.context) {
+            return;
+        }
+        let Some(t) = texture.downcast_ref::<GlTexture>() else {
+            return;
+        };
+        if !t.properties().mipmapped.get() || !Rc::ptr_eq(t.context(), &self.context) {
+            return;
+        }
+        let Some(gl) = self.context.gl() else {
+            return;
+        };
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.name()));
+            gl.tex_parameter_f32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAX_LOD,
+                if level < 0 { 1000. } else { level as f32 },
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
     }
 }

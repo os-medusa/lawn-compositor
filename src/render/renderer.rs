@@ -137,6 +137,9 @@ impl RenderState {
     pub fn rounded_clips(&self) -> &[RoundedShape] {
         &self.rounded_clips
     }
+    pub(super) fn replace_rounded_clips(&mut self, clips: Vec<RoundedShape>) -> Vec<RoundedShape> {
+        std::mem::replace(&mut self.rounded_clips, clips)
+    }
     pub fn draws_into(&self, logical: Rect) -> bool {
         self.paint_clip.is_none_or(|clip| clip.intersects(logical))
     }
