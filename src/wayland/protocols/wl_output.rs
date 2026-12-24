@@ -45,6 +45,7 @@ pub struct OutputId(u64);
 #[derive(Clone, Copy)]
 pub struct OutputData(OutputId);
 struct Binding {
+    sequence: u64,
     reference: ResourceReference,
     resource: WlWeak<wl_output::WlOutput>,
     members: RefCell<BTreeMap<SurfaceId, WlWeak<wl_surface::WlSurface>>>,
@@ -58,6 +59,13 @@ struct OutputState {
     removal: Cell<Option<u64>>,
     event_loop: Weak<EventLoop>,
 }
+impl OutputState {
+    fn ordered_bindings(&self) -> Vec<Rc<Binding>> {
+        let mut bindings = self.bindings.borrow().values().cloned().collect::<Vec<_>>();
+        bindings.sort_by_key(|binding| binding.sequence);
+        bindings
+    }
+}
 impl Drop for OutputState {
     fn drop(&mut self) {
         if let (Some(id), Some(ev)) = (self.removal.take(), self.event_loop.upgrade()) {
@@ -68,6 +76,7 @@ impl Drop for OutputState {
 #[derive(Default)]
 struct RegistryState {
     next: u64,
+    next_binding: u64,
     outputs: BTreeMap<OutputId, Rc<OutputState>>,
 }
 #[derive(Clone, Default)]
@@ -118,13 +127,7 @@ impl OutputRegistry {
             return false;
         };
         *output.metrics.borrow_mut() = metrics;
-        for binding in output
-            .bindings
-            .borrow()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+        for binding in output.ordered_bindings() {
             send_metrics(server, &output, &binding, false);
         }
         true
@@ -138,13 +141,7 @@ impl OutputRegistry {
         let Some(output) = self.get(id).filter(|o| o.active.get()) else {
             return;
         };
-        for binding in output
-            .bindings
-            .borrow()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+        for binding in output.ordered_bindings() {
             update_membership(&output, &binding, dispatcher, resources);
         }
     }
@@ -158,13 +155,7 @@ impl OutputRegistry {
         let Some(output) = self.get(id).filter(|o| o.active.get()) else {
             return;
         };
-        for binding in output
-            .bindings
-            .borrow()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+        for binding in output.ordered_bindings() {
             binding
                 .members
                 .borrow_mut()
@@ -222,13 +213,7 @@ impl OutputRegistry {
         })?;
         output.removal.set(Some(timer));
         output.active.set(false);
-        for binding in output
-            .bindings
-            .borrow()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+        for binding in output.ordered_bindings() {
             if let Ok(resource) = binding.resource.upgrade() {
                 for (_, surface) in std::mem::take(&mut *binding.members.borrow_mut()) {
                     if let Ok(surface) = surface.upgrade() {
@@ -268,23 +253,24 @@ impl OutputRegistry {
             .filter(|o| o.active.get())
             .cloned()
             .collect::<Vec<_>>();
+        let mut bindings = Vec::new();
         for output in outputs {
             if !Rc::ptr_eq(&output.metrics.borrow().presentation, presentation) {
                 continue;
             }
-            for binding in output
-                .bindings
-                .borrow()
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-            {
+            for binding in output.ordered_bindings() {
                 if let Ok(resource) = binding.resource.upgrade() {
                     if resource.client().is_some_and(|c| c.id() == *client) {
-                        callback(resource);
+                        bindings.push((binding.sequence, resource));
                     }
                 }
             }
+        }
+        // Original wl_client_for_each_resource order, including multiple
+        // bindings of the same output or shared presentation identity.
+        bindings.sort_by_key(|(sequence, _)| *sequence);
+        for (_, resource) in bindings {
+            callback(resource);
         }
     }
     pub(super) fn clear(&self) {
@@ -482,7 +468,16 @@ impl GlobalDispatch<wl_output::WlOutput, OutputData> for ProtocolState {
         let Some(output) = state.outputs.get(data.0) else {
             return;
         };
+        let sequence = {
+            let mut registry = state.outputs.0.borrow_mut();
+            registry.next_binding = registry
+                .next_binding
+                .checked_add(1)
+                .expect("output binding identity exhaustion");
+            registry.next_binding
+        };
         let binding = Rc::new(Binding {
+            sequence,
             reference: ResourceReference::new(&resource),
             resource: resource.downgrade(),
             members: RefCell::default(),

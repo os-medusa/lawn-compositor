@@ -38,6 +38,8 @@ struct ClientState {
     frames: Vec<u32>,
     preferred_scales: Vec<u32>,
     output_events: Vec<OutputEvent>,
+    presentation_clock: Option<u32>,
+    presentation_events: Vec<FeedbackEvent>,
     surface_outputs: Vec<bool>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -2127,4 +2129,379 @@ fn original_xdg_output_withdrawn_binding_and_released_core_stay_inert() {
     go.send(()).unwrap();
     assert!(fixture.recv(&rx).is_empty());
     client.join().unwrap();
+}
+
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FeedbackEvent {
+    SyncOutput(u32, u32),
+    Presented(u32, [u32; 7]),
+    Discarded(u32),
+}
+impl wayland_client::Dispatch<wp_presentation::WpPresentation, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_clock = Some(clk_id);
+        }
+    }
+}
+impl wayland_client::Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32>
+    for ClientState
+{
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::Proxy;
+        let event = match event {
+            wp_presentation_feedback::Event::SyncOutput { output } => {
+                FeedbackEvent::SyncOutput(*tag, output.id().protocol_id())
+            }
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => FeedbackEvent::Presented(
+                *tag,
+                [
+                    tv_sec_hi,
+                    tv_sec_lo,
+                    tv_nsec,
+                    refresh,
+                    seq_hi,
+                    seq_lo,
+                    flags.into(),
+                ],
+            ),
+            wp_presentation_feedback::Event::Discarded => FeedbackEvent::Discarded(*tag),
+            _ => return,
+        };
+        state.presentation_events.push(event);
+    }
+}
+fn presentation_fixture() -> (Fixture, lawn_compositor::compositor::output::Output) {
+    use lawn_compositor::{
+        compositor::output::Output,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wp_presentation::create_presentation_global,
+        },
+    };
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_presentation_global(&fixture.server.handle());
+    let output = Output {
+        pixel_size: Size::new(1920, 1080),
+        refresh_milli_hz: 75000,
+        ..Output::default()
+    };
+    fixture
+        .server
+        .with_state(|s| {
+            s.outputs.create(
+                &fixture.server.handle(),
+                output.clone(),
+                fixture._main.event_loop(),
+            )
+        })
+        .unwrap();
+    (fixture, output)
+}
+fn current_feedback(
+    fixture: &Fixture,
+) -> Rc<lawn_compositor::render::presentation::PresentationContent> {
+    fixture
+        .server
+        .with_state(|s| {
+            let id = s.surface_resources.surfaces()[0];
+            s.surfaces.read(|tree| {
+                tree.surface(id)
+                    .unwrap()
+                    .presentation_content()
+                    .unwrap()
+                    .clone()
+            })
+        })
+        .unwrap()
+}
+#[test]
+fn original_presentation_exact_wire_high_words_multiple_bindings_and_manager_destroy() {
+    use lawn_compositor::render::presentation::PresentationResult;
+    use wayland_client::Proxy;
+    let (fixture, output) = presentation_fixture();
+    let peer = fixture.peer();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (tx, done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_presentation::WpPresentation =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let first: wl_output::WlOutput = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 16, 16, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        pool.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        let _a = manager.feedback(&surface, &q.handle(), 1);
+        let _b = manager.feedback(&surface, &q.handle(), 2);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.presentation_clock, Some(libc::CLOCK_MONOTONIC as u32));
+        manager.destroy();
+        let late: wl_output::WlOutput = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.presentation_events.is_empty());
+        ready
+            .send((first.id().protocol_id(), late.id().protocol_id()))
+            .unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(state.presentation_events).unwrap();
+    });
+    let (first, late) = fixture.recv(&rx);
+    let content = current_feedback(&fixture);
+    let result = PresentationResult {
+        presented: true,
+        seconds: (7u64 << 32) | 123,
+        nanoseconds: 456789000,
+        refresh: 13333333,
+        sequence: (9u64 << 32) | 42,
+        flags: 31,
+        output: Some(output.presentation.clone()),
+    };
+    content.complete(&result);
+    assert!(!content.is_pending());
+    content.complete(&result);
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&done),
+        [
+            FeedbackEvent::SyncOutput(1, first),
+            FeedbackEvent::SyncOutput(1, late),
+            FeedbackEvent::Presented(1, [7, 123, 456789000, 13333333, 9, 42, 15]),
+            FeedbackEvent::SyncOutput(2, first),
+            FeedbackEvent::SyncOutput(2, late),
+            FeedbackEvent::Presented(2, [7, 123, 456789000, 13333333, 9, 42, 15])
+        ]
+    );
+    client.join().unwrap();
+}
+#[test]
+fn original_presentation_separate_commits_superseded_and_late_destroy() {
+    use lawn_compositor::{
+        backend::drm::presentation_tracker::PresentationTracker,
+        render::presentation::PresentationSubmission,
+    };
+    let (fixture, output) = presentation_fixture();
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_presentation::WpPresentation =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 16, 16, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        pool.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        let mut state = ClientState::default();
+        let qh = q.handle();
+        let mut step = |n: u32| {
+            q.roundtrip(&mut state).unwrap();
+            tx.send((n, std::mem::take(&mut state.presentation_events)))
+                .unwrap();
+            permit.recv().unwrap();
+        };
+        let _a = manager.feedback(&surface, &qh, 1);
+        surface.commit();
+        step(0);
+        let _b = manager.feedback(&surface, &qh, 2);
+        surface.commit();
+        step(1);
+        let _c = manager.feedback(&surface, &qh, 3);
+        surface.commit();
+        step(2);
+        step(3); // A completed by actual DRM tracker's token
+        surface.destroy();
+        step(4); // discard current even though submitted
+        step(5); // late completion must not duplicate
+    });
+    assert_eq!(fixture.recv(&rx), (0, Vec::new()));
+    let mut tracker = PresentationTracker::default();
+    let content = current_feedback(&fixture);
+    let mut submission = PresentationSubmission::default();
+    submission.add(Some(&content), false);
+    drop(content);
+    tracker.submitted(1, submission);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), (1, Vec::new()));
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), (2, vec![FeedbackEvent::Discarded(2)]));
+    assert!(tracker.complete(1, 123, 456789, 42, true, 75., Some(&output.presentation)));
+    let content = current_feedback(&fixture);
+    let mut submission = PresentationSubmission::default();
+    submission.add(Some(&content), false);
+    drop(content);
+    tracker.submitted(2, submission);
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        (
+            3,
+            vec![FeedbackEvent::Presented(
+                1,
+                [0, 123, 456789000, 13333333, 0, 42, 7]
+            )]
+        )
+    );
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), (4, vec![FeedbackEvent::Discarded(3)]));
+    assert!(tracker.complete(2, 123, 456789, 43, true, 75., Some(&output.presentation)));
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), (5, Vec::new()));
+    go.send(()).unwrap();
+    client.join().unwrap();
+}
+#[test]
+fn original_presentation_other_clients_output_and_released_binding_never_sync() {
+    use lawn_compositor::render::presentation::PresentationResult;
+    let (fixture, output) = presentation_fixture();
+    let other = fixture.peer();
+    let (ready_other, rx_other) = mpsc::channel();
+    let (go_other, permit_other) = mpsc::channel();
+    let other_client = thread::spawn(move || {
+        let conn = Connection::from_socket(other).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let _output: wl_output::WlOutput = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        ready_other.send(()).unwrap();
+        permit_other.recv().unwrap();
+    });
+    fixture.recv(&rx_other);
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (done, rx_done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_presentation::WpPresentation =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let released: wl_output::WlOutput = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        released.release();
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 16, 16, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        let _feedback = manager.feedback(&surface, &q.handle(), 1);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        done.send(state.presentation_events).unwrap();
+    });
+    fixture.recv(&rx);
+    current_feedback(&fixture).complete(&PresentationResult {
+        presented: true,
+        seconds: 12,
+        nanoseconds: 34,
+        sequence: 99,
+        output: Some(output.presentation),
+        ..PresentationResult::default()
+    });
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx_done),
+        [FeedbackEvent::Presented(1, [0, 12, 34, 0, 0, 99, 0])]
+    );
+    client.join().unwrap();
+    go_other.send(()).unwrap();
+    other_client.join().unwrap();
+}
+
+#[test]
+fn original_presentation_proxy_drop_and_client_disconnect_before_late_completion() {
+    use lawn_compositor::{
+        backend::drm::presentation_tracker::PresentationTracker,
+        render::presentation::PresentationSubmission,
+    };
+    use wayland_client::Proxy;
+    use wayland_server::Resource;
+    let (fixture, output) = presentation_fixture();
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = fixture.server.insert_client(s).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_presentation::WpPresentation =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 16, 16, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        let feedback = manager.feedback(&surface, &q.handle(), 1);
+        let id = feedback.id().protocol_id();
+        drop(feedback);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(id).unwrap();
+        permit.recv().unwrap();
+    });
+    let id = fixture.recv(&rx);
+    let resource=native.object_from_protocol_id::<wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::WpPresentationFeedback>(&fixture.server.handle(),id).unwrap();
+    let weak = resource.downgrade();
+    assert!(weak.upgrade().is_ok()); // dropping local proxy is not a native request
+    let mut tracker = PresentationTracker::default();
+    let mut submission = PresentationSubmission::default();
+    let content = current_feedback(&fixture);
+    submission.add(Some(&content), false);
+    tracker.submitted(1, submission);
+    go.send(()).unwrap();
+    client.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.server.tracked_client_count() != 0 {
+        assert!(Instant::now() < deadline);
+        fixture.pump();
+        thread::yield_now();
+    }
+    assert!(weak.upgrade().is_err());
+    assert!(!content.is_pending());
+    assert!(tracker.complete(1, 123, 456789, 42, true, 75., Some(&output.presentation)));
 }

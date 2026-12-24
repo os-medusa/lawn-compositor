@@ -1424,3 +1424,13 @@ are supplied to the same actual hierarchy by the host, as in the source.
 | tests/fractional_scale_protocol_test.cpp and tests/subsurface_output_protocol_test.cpp (xdg-output cases) | tests/wl_shm_protocol.rs | Two real wire tests, including nine core/extension version combinations, exact ordered event stream, duplicate extensions, update after manager destroy and extension destroy, client scaling, inert core release, late global withdrawal and native 3s removal. |
 
 Output color/capture state and actual presentation-feedback protocol follow.
+
+## Stage 91 — Native wp_presentation v1 feedback
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wp_presentation.h/.cpp | src/wayland/protocols/wp_presentation.rs; wl_output.rs | Actual v1 global with CLOCK_MONOTONIC and weak native feedback resource attached to existing Surface::request_presentation_callback/PresentationContent. Original valid/discarded contract, sync_output for actual active same-client presentation output bindings in source binding order (now stable across the registry), exact seconds/sequence high+low words, nanoseconds/refresh and allowed flags mask. Native presented/discarded destructor event, manager independent, disconnected resource suppresses late completion. No invented frame clock, actual original DRM PresentationTracker/Submission used. |
+| tests/presentation_protocol_test.cpp; presentation_wire_fixture.h | tests/wl_shm_protocol.rs | Four real wire tests cover multiple first/late output bindings and manager destroyed, high seconds and sequence, flags mask, separate superseded/held and destroyed surface commits with actual tracker completion, other client/released output not sent, local proxy drop and native disconnect before late token completion. Existing source presentation and DRM tests rerun. |
+
+Protocol feedback is wired to the existing rendering submission path; live
+hardware page flips/actual desktop still require backend integration.

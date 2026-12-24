@@ -7,6 +7,7 @@ pub mod wl_output;
 pub mod wl_shm;
 pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
+pub mod wp_presentation;
 pub mod wp_viewporter;
 
 use crate::{
