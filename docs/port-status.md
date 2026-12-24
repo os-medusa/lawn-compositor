@@ -1175,3 +1175,15 @@ Overview controller and scene node are separate remaining work.
 
 Actual server-side resize event dispatch and Wayland cursor-shape transport
 remain separate work.
+
+## Stage 69 — Pointer acceleration, input types and keyboard identity
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/pointer_acceleration.h/.cpp | src/input/pointer_acceleration.rs | Source ten-curve generic HID table, physical hand-speed calibration, polynomial/tangent/root continuity, exact slider interpolation and 64-point libinput custom profile with DPI on X axis, source udev MOUSE_DPI starred/default decimal prefix. Preserved Apple APSL 2.0 notice and LICENSE.apsl; safe invalid NaN slider/decimal-overflow handling. The standard libinput/Smithay default curve is not equivalent and does not replace the source custom profile. Native backend profile application remains pending. |
+| src/input/types.h/.cpp | src/input/types.rs | Original evdev button flag mapping, Linux CLOCK_MONOTONIC timestamp in existing scheduler nanoseconds, XKB modifier serialization/LED bits, keyboard layout/convention and key-repeat defaults, reused Toolkit fuzzy geometry. |
+| src/input/keyboard_modifier_layout.h/.cpp | src/input/keyboard_modifier_layout.rs | Original vendor/name token matching for Apple keyboard (including dot separators), kernel swap, QEMU Apple-host rule and aarch64 compile-time default, Toolkit case comparison. |
+| tests/pointer_acceleration_test.cpp; tests/keyboard_modifier_layout_test.cpp | tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv; tests/fixtures/pointer_acceleration_oracle.cpp | Eight added tests: original gain/continuity/slider/DPI/interpolation/keyboard cases, typed input flags, and direct original C++ oracle for 325 gains, 150 profile steps and 9,600 custom trajectory points at 25 slider values and six DPI inputs, relative/absolute tolerance 1e-12. |
+
+No physical mouse/keyboard or live Wayland test claimed. The port supplies
+the original calculation; future libinput backend uses the actual profile.

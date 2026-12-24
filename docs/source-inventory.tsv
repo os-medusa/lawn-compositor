@@ -232,16 +232,16 @@ src/input/key_translator.h	pending	-
 src/input/keyboard.cpp	pending	-
 src/input/keyboard.h	pending	-
 src/input/keyboard_delegate.h	pending	-
-src/input/keyboard_modifier_layout.cpp	pending	-
-src/input/keyboard_modifier_layout.h	pending	-
+src/input/keyboard_modifier_layout.cpp	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
+src/input/keyboard_modifier_layout.h	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
 src/input/keyboard_settings.cpp	pending	-
 src/input/keyboard_settings.h	pending	-
 src/input/mouse_settings.cpp	pending	-
 src/input/mouse_settings.h	pending	-
 src/input/pointer.cpp	pending	-
 src/input/pointer.h	pending	-
-src/input/pointer_acceleration.cpp	pending	-
-src/input/pointer_acceleration.h	pending	-
+src/input/pointer_acceleration.cpp	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
+src/input/pointer_acceleration.h	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
 src/input/pointer_constraint_delegate.h	pending	-
 src/input/pointer_constraints.cpp	pending	-
 src/input/pointer_constraints.h	pending	-
@@ -263,8 +263,8 @@ src/input/touchpad_settings.cpp	pending	-
 src/input/touchpad_settings.h	pending	-
 src/input/touchscreen_settings.cpp	pending	-
 src/input/touchscreen_settings.h	pending	-
-src/input/types.cpp	pending	-
-src/input/types.h	pending	-
+src/input/types.cpp	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
+src/input/types.h	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
 src/input/xkb_tracker.cpp	pending	-
 src/input/xkb_tracker.h	pending	-
 src/ipc/display_config_service.cpp	pending	-
@@ -981,7 +981,7 @@ tests/isolate.py	pending	-
 tests/isolate_test.py	pending	-
 tests/kept_blur_pixel_test.cpp	partial	tests/backdrop_filter.rs — original kept/partly redone blur compare full capture at fractional scales; further reflection/movement/stacked cases pending
 tests/key_translator_test.cpp	pending	-
-tests/keyboard_modifier_layout_test.cpp	pending	-
+tests/keyboard_modifier_layout_test.cpp	ported	tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv — all source cases and 325 gain / 150*64 profile oracle values
 tests/keyboard_settings_test.cpp	pending	-
 tests/libseat_session_test.cpp	pending	-
 tests/lock_wallpaper_test.cpp	pending	-
@@ -1017,7 +1017,7 @@ tests/panel_gpu_pixel_test.cpp	pending	-
 tests/pipewire_reconnect_test.cpp	pending	-
 tests/pixel_test_util.h	pending	-
 tests/plane_assignment_test.cpp	ported	tests/drm_plane_assignment.rs — all original format/CRTC/assignment cases plus checked IN_FORMATS
-tests/pointer_acceleration_test.cpp	pending	-
+tests/pointer_acceleration_test.cpp	ported	tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv — all source cases and 325 gain / 150*64 profile oracle values
 tests/power_button_test.cpp	pending	-
 tests/presentation_protocol_test.cpp	pending	-
 tests/presentation_test.cpp	partial	tests/presentation.rs; tests/sub_surface.rs; tests/scene_damage.rs — numeric, callbacks, scene occlusion; actual output/KMS/Wayland pending
