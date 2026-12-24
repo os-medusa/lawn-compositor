@@ -1,18 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Original root/size/background and scene traversal contracts. DamageTracker
-//! and full output frame integration will attach to this exact owned root.
-use super::node::{Node, NodeView};
+//! Original scene root/size, per-output damage and draw traversal.
+use super::{
+    damage_tracker::DamageTracker,
+    node::{Node, NodeView},
+    overlay_candidate::remove_occluded_presentation,
+};
 use crate::render::{
     output_render_context::OutputRenderContext,
-    renderer::{Color, Renderer},
+    renderer::{BackdropPass, Color, Renderer},
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
+use std::{cell::RefCell, collections::BTreeMap};
 
 pub struct Scene {
     root: Node,
     background: Color,
+    damage_trackers: RefCell<BTreeMap<String, DamageTracker>>,
 }
 
 impl Default for Scene {
@@ -20,6 +25,7 @@ impl Default for Scene {
         Self {
             root: Node::new("root"),
             background: Color::default(),
+            damage_trackers: RefCell::default(),
         }
     }
 }
@@ -87,16 +93,74 @@ impl Scene {
         self.root.collect_retired();
     }
 
-    /// The original Scene::render's drawing portion. The caller still owns
-    /// damage preparation and presentation removal until the full frame
-    /// path is connected; this does not implicitly submit a GPU frame.
-    pub fn draw_tree(&self, renderer: &mut dyn Renderer) {
+    pub fn has_damage(&self, context: &OutputRenderContext) -> bool {
+        self.damage_trackers
+            .borrow()
+            .get(&context.output_id)
+            .is_none_or(|tracker| {
+                tracker.has_damage(
+                    &self.root,
+                    self.viewport_for(context),
+                    context.scale,
+                    context.transform,
+                )
+            })
+    }
+
+    fn paint_tree(&self, renderer: &mut dyn Renderer) {
         if !self.root.subtree_occludes_output(renderer) {
             renderer.clear(self.background);
         }
         self.root.render(renderer);
+    }
+
+    /// Drawing-only helper; render is the full output damage/presentation pass.
+    pub fn draw_tree(&self, renderer: &mut dyn Renderer) {
+        self.paint_tree(renderer);
         if !renderer.state().capturing {
             self.root.collect_retired();
         }
+    }
+
+    fn render_tree_and_finish(&self, renderer: &mut dyn Renderer) {
+        self.paint_tree(renderer);
+        if let Some(submission) = &mut renderer.state_mut().presentation_submission {
+            remove_occluded_presentation(&self.root, self.size(), submission);
+        }
+        if !renderer.state().capturing {
+            self.root.collect_retired();
+        }
+    }
+
+    /// Original Scene::render. Capture neither changes per-output damage
+    /// history nor drops retained scene nodes. Renderer owns frame submission.
+    pub fn render(&self, renderer: &mut dyn Renderer) {
+        if renderer.state().capturing {
+            self.render_tree_and_finish(renderer);
+            return;
+        }
+        let context = renderer.state().output_context().clone();
+        let (damage, samples, scope, kept) = {
+            let mut trackers = self.damage_trackers.borrow_mut();
+            let tracker = trackers.entry(context.output_id.clone()).or_default();
+            let damage = tracker.update(
+                &self.root,
+                self.viewport_for(&context),
+                context.scale,
+                context.transform,
+                None,
+            );
+            let scope = tracker.scope();
+            let keeps = |owner| renderer.keeps_backdrop(scope, owner);
+            (
+                damage,
+                tracker.samples(Some(&keeps)),
+                scope,
+                tracker.kept_backdrops(&keeps),
+            )
+        };
+        renderer.prepare_damage(&damage, &samples);
+        let mut pass = BackdropPass::new(renderer, scope, &kept);
+        self.render_tree_and_finish(pass.renderer());
     }
 }

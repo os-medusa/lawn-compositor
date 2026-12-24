@@ -13,10 +13,11 @@ This is an incremental port, **not a runnable compositor yet**. Checked
 modules implement the embedded-window frame queue, buffer and fence
 lifetimes, native Linux SHM, surface mapping and commit state, sub-surface
 hierarchy, presentation tracking, Toolkit event-loop fence watches, original
-glass/damage parameters, and parent-owned scene nodes. Smithay 0.7.1
+glass/damage parameters, parent-owned scene nodes and surface-to-scene
+texture updates, per-output damage and presentation occlusion. Smithay 0.7.1
 ([MIT license](LICENSE.smithay), default features disabled) supplies the
 recognized DMA-BUF plane ownership and DRM FourCC types. Production
-scene rendering, EGL import, native GPUI host and live Wayland backend
+GPU rendering, EGL import, native GPUI host and live Wayland backend
 remain incomplete; reuse Smithay components where they preserve the original
 behavior.
 

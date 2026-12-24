@@ -1,0 +1,487 @@
+// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Original scene/damage_tracker.h; coverage history follows Chromium
+//! cc/trees/damage_tracker at revision 7acd40ddefff.
+use super::{
+    node::{DamageId, Node, NodeView},
+    surface_node::SurfaceNode,
+};
+use crate::render::{
+    damage::{
+        BackdropReach, K_BACKDROP_BLUR_SUPPORT, backdrop_reach, backdrop_reach_with_items,
+        backdrop_support,
+    },
+    renderer::{KeptBackdrop, opaque_backdrop},
+};
+use lawn_toolkit::base::{
+    geometry::{Point, Rect, RectF},
+    region::Region,
+    transform::AffineTransform,
+};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
+pub type BackdropChanged<'a> = dyn Fn(u64, Rect) -> Rect + 'a;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    bounds: Rect,
+    revision: u64,
+    content_revision: u64,
+    content_glass_revision: u64,
+}
+struct Blur {
+    sampled: Rect,
+    owner: u64,
+    stale: bool,
+    reach: BackdropReach,
+    changed: Rect,
+    read: Rect,
+    outside: Rect,
+}
+#[derive(Default)]
+struct Frame {
+    damage: Region,
+    history: BTreeMap<DamageId, Entry>,
+    blurs: Vec<Blur>,
+}
+struct Cached {
+    mutations: u64,
+    root: DamageId,
+    viewport: Rect,
+    scale: f64,
+    transform: u32,
+    opaque_backdrop: bool,
+    frame: Frame,
+}
+impl Cached {
+    fn matches(&self, root: &NodeView, viewport: Rect, scale: f64, transform: u32) -> bool {
+        self.mutations == Node::mutations()
+            && self.root == root.damage_id()
+            && self.viewport == viewport
+            && self.scale == scale
+            && self.transform == transform
+            && self.opaque_backdrop == opaque_backdrop().is_some()
+    }
+}
+enum Step {
+    Damage(Region),
+    Blur { blurred: Rect, index: usize },
+}
+
+/// History is stored relative to this output's logical origin, independently
+/// of other outputs and of look-ahead has_damage checks.
+pub struct DamageTracker {
+    scope: u64,
+    root_is_viewport: bool,
+    child_begin: usize,
+    child_end: usize,
+    history: BTreeMap<DamageId, Entry>,
+    viewport: Rect,
+    scale: f64,
+    transform: u32,
+    blurs: Vec<Blur>,
+    cached: RefCell<Option<Cached>>,
+}
+impl Default for DamageTracker {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+impl DamageTracker {
+    pub fn new(root_is_viewport: bool) -> Self {
+        Self {
+            scope: NEXT_SCOPE.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+            root_is_viewport,
+            child_begin: 0,
+            child_end: usize::MAX,
+            history: BTreeMap::new(),
+            viewport: Rect::default(),
+            scale: 1.0,
+            transform: 0,
+            blurs: Vec::new(),
+            cached: RefCell::new(None),
+        }
+    }
+    /// Source scopes are the stable address of a tracker in an output map;
+    /// a monotonic identity avoids stale pointer reuse if the Rust map moves.
+    pub fn scope(&self) -> u64 {
+        self.scope
+    }
+    pub fn set_child_range(&mut self, begin: usize, end: usize) {
+        self.child_begin = begin;
+        self.child_end = end;
+        self.cached.get_mut().take();
+    }
+    pub fn update(
+        &mut self,
+        root: &NodeView,
+        viewport: Rect,
+        scale: f64,
+        transform: u32,
+        backdrop_changed: Option<&BackdropChanged<'_>>,
+    ) -> Region {
+        let cached = self.cached.get_mut().take();
+        let frame = match cached {
+            Some(cached)
+                if backdrop_changed.is_none()
+                    && cached.matches(root, viewport, scale, transform) =>
+            {
+                cached.frame
+            }
+            _ => self.collect(root, viewport, scale, transform, backdrop_changed),
+        };
+        self.history = frame.history;
+        self.viewport = viewport;
+        self.scale = scale;
+        self.transform = transform;
+        self.blurs = frame.blurs;
+        frame.damage
+    }
+    pub fn has_damage(&self, root: &NodeView, viewport: Rect, scale: f64, transform: u32) -> bool {
+        let frame = self.collect(root, viewport, scale, transform, None);
+        let damaged = !frame.damage.is_empty();
+        *self.cached.borrow_mut() = Some(Cached {
+            mutations: Node::mutations(),
+            root: root.damage_id(),
+            viewport,
+            scale,
+            transform,
+            opaque_backdrop: opaque_backdrop().is_some(),
+            frame,
+        });
+        damaged
+    }
+    pub fn samples(&self, kept: Option<&dyn Fn(u64) -> bool>) -> Vec<Rect> {
+        let mut result = Vec::new();
+        for blur in &self.blurs {
+            if blur.stale || !kept.is_some_and(|kept| kept(blur.owner)) {
+                result.push(blur.sampled);
+            } else if !blur.read.is_empty() {
+                result.push(blur.read);
+            }
+        }
+        result
+    }
+    pub fn kept_backdrops(&self, kept: &dyn Fn(u64) -> bool) -> Vec<KeptBackdrop> {
+        self.blurs
+            .iter()
+            .filter(|blur| kept(blur.owner))
+            .map(|blur| KeptBackdrop {
+                owner: blur.owner,
+                changed: if blur.stale {
+                    Rect::default()
+                } else {
+                    blur.changed
+                },
+                stale: blur.stale,
+            })
+            .collect()
+    }
+    fn collect(
+        &self,
+        root: &NodeView,
+        viewport: Rect,
+        scale: f64,
+        transform: u32,
+        backdrop_changed: Option<&BackdropChanged<'_>>,
+    ) -> Frame {
+        let mut collector = Collector {
+            tracker: self,
+            root: root.damage_id(),
+            viewport,
+            origin: viewport.top_left(),
+            scale,
+            transform,
+            backdrop_changed,
+            frame: Frame::default(),
+            steps: Vec::new(),
+            filtered: false,
+        };
+        collector.visit(root, false, false, false);
+        collector.finish()
+    }
+}
+
+fn local(rect: Rect, origin: Point) -> Rect {
+    rect.translated(origin.x.saturating_neg(), origin.y.saturating_neg())
+}
+fn absolute(rect: Rect, origin: Point) -> Rect {
+    rect.translated(origin.x, origin.y)
+}
+fn grown(rect: Rect, by: i32) -> Rect {
+    rect.adjusted(by.saturating_neg(), by.saturating_neg(), by, by)
+}
+
+struct Collector<'a> {
+    tracker: &'a DamageTracker,
+    root: DamageId,
+    viewport: Rect,
+    origin: Point,
+    scale: f64,
+    transform: u32,
+    backdrop_changed: Option<&'a BackdropChanged<'a>>,
+    frame: Frame,
+    steps: Vec<Step>,
+    filtered: bool,
+}
+
+impl Collector<'_> {
+    fn push_blur(
+        &mut self,
+        blurred: Rect,
+        sampled: Rect,
+        owner: u64,
+        stale: bool,
+        reach: BackdropReach,
+    ) {
+        let outside = self.backdrop_changed.map_or(Rect::default(), |changed| {
+            changed(owner, sampled).intersected(sampled)
+        });
+        self.steps.push(Step::Blur {
+            blurred: grown(blurred, 1),
+            index: self.frame.blurs.len(),
+        });
+        self.frame.blurs.push(Blur {
+            sampled,
+            owner,
+            stale: stale || outside == sampled,
+            reach,
+            changed: Rect::default(),
+            read: Rect::default(),
+            outside,
+        });
+    }
+
+    fn visit(&mut self, node: &NodeView, ancestor_changed: bool, redrawn: bool, hidden: bool) {
+        if !node.is_visible() && !node.paints_when_hidden() {
+            return;
+        }
+        let children = node.children();
+        if self.tracker.root_is_viewport && node.damage_id() == self.root {
+            for child in children
+                .iter()
+                .take(self.tracker.child_end)
+                .skip(self.tracker.child_begin)
+            {
+                child.with(|node| self.visit(node, false, false, false));
+            }
+            return;
+        }
+        let bounds = node.absolute_paint_bounds();
+        let surface = node.behavior::<SurfaceNode>();
+        let current = Entry {
+            bounds: local(bounds, self.origin),
+            revision: node.revision(),
+            content_revision: node.content_revision(),
+            content_glass_revision: surface
+                .as_ref()
+                .map_or(0, |surface| surface.content_glass_revision()),
+        };
+        let previous = self.tracker.history.get(&node.damage_id()).copied();
+        let changed = ancestor_changed
+            || previous
+                .is_none_or(|old| old.bounds != current.bounds || old.revision != current.revision);
+        let mut damage = Region::default();
+        if changed {
+            damage += Region::from(current.bounds);
+            if let Some(old) = previous {
+                damage += Region::from(old.bounds);
+            }
+        } else {
+            let offset = node.absolute_position() - self.origin;
+            damage += expanded_content_damage(
+                node,
+                &node.damage_since(previous.expect("unchanged previous").content_revision),
+            )
+            .translated(offset.x, offset.y);
+        }
+        self.frame.history.insert(node.damage_id(), current);
+        self.filtered |=
+            !hidden && node.requires_full_repaint() && bounds.intersects(self.viewport);
+        let redraws_children = redrawn
+            || (node.damage_id() != self.root && node.redraws_subtree(self.viewport, self.scale));
+        let split = node.children_below_parent().min(children.len());
+        let first = children
+            .iter()
+            .rposition(|child| {
+                child
+                    .with(|n| n.is_visible() && n.occludes_viewport(self.viewport))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(0);
+        for (i, child) in children.iter().enumerate().take(split) {
+            child.with(|n| self.visit(n, changed, redraws_children, hidden || i < first));
+        }
+
+        if !hidden {
+            if let Some(surface) = &surface {
+                if surface.reads_subsurface_blur() {
+                    if self.transform != 0 || self.scale <= 0.0 {
+                        self.filtered |= bounds.intersects(self.viewport);
+                    } else {
+                        let blur = surface.subsurface_blur();
+                        let blurred = absolute(blur.rect, node.absolute_position());
+                        let halo = K_BACKDROP_BLUR_SUPPORT
+                            .saturating_add((2.0 / self.scale).ceil() as i32);
+                        self.push_blur(
+                            blurred,
+                            grown(blurred, halo),
+                            surface.subsurface_blur_id(),
+                            changed || redrawn,
+                            backdrop_reach(&blur.glass, self.scale),
+                        );
+                    }
+                }
+                if surface.reads_background_blur() {
+                    let blur = surface.background_blur();
+                    let position = node.absolute_position();
+                    let blurred = absolute(blur.rect, position)
+                        .united(
+                            RectF::from(blur.shape.bounding_rect())
+                                .translated(f64::from(position.x), f64::from(position.y))
+                                .to_enclosing_rect(),
+                        )
+                        .intersected(bounds);
+                    if !blurred.is_empty() {
+                        if self.transform != 0 || self.scale <= 0.0 {
+                            self.filtered |= blurred.intersects(self.viewport);
+                        } else {
+                            let halo = K_BACKDROP_BLUR_SUPPORT
+                                .saturating_add((2.0 / self.scale).ceil() as i32);
+                            self.push_blur(
+                                blurred,
+                                grown(blurred, halo),
+                                node.damage_id().value(),
+                                changed || redrawn,
+                                backdrop_reach_with_items(&blur.glass, &blur.items, self.scale),
+                            );
+                        }
+                    }
+                }
+            }
+            self.steps.push(Step::Damage(damage));
+            if let Some(surface) = &surface {
+                if surface.reads_content_glass() {
+                    if self.transform != 0 || self.scale <= 0.0 {
+                        self.filtered |= bounds.intersects(self.viewport);
+                    } else {
+                        let glass = surface.content_glass();
+                        let lens = absolute(glass.rect, node.absolute_position());
+                        let halo = (backdrop_support(&glass.glass).ceil() as i32)
+                            .saturating_add((2.0 / self.scale).ceil() as i32);
+                        let remade = previous.is_none_or(|old| {
+                            old.content_glass_revision != surface.content_glass_revision()
+                        });
+                        self.push_blur(
+                            lens,
+                            grown(lens, halo),
+                            surface.content_glass_id(),
+                            changed || remade || redrawn,
+                            backdrop_reach(&glass.glass, self.scale),
+                        );
+                    }
+                }
+            }
+        }
+        for (i, child) in children.iter().enumerate().skip(split) {
+            child.with(|n| self.visit(n, changed, redraws_children, hidden || i < first));
+        }
+    }
+
+    fn finish(mut self) -> Frame {
+        let damage = &mut self.frame.damage;
+        for (id, previous) in &self.tracker.history {
+            if !self.frame.history.contains_key(id) {
+                *damage += Region::from(previous.bounds);
+            }
+        }
+        let full = self.tracker.history.is_empty()
+            || self.viewport != self.tracker.viewport
+            || self.scale != self.tracker.scale
+            || self.transform != self.tracker.transform;
+        for step in self.steps {
+            match step {
+                Step::Damage(region) => *damage += region,
+                Step::Blur { blurred, index } => {
+                    let blur = &mut self.frame.blurs[index];
+                    let sampled = local(blur.sampled, self.origin);
+                    blur.stale |= full;
+                    if blur.stale {
+                        *damage += Region::from(local(blurred, self.origin));
+                        continue;
+                    }
+                    let changed = damage
+                        .intersected(&Region::from(sampled))
+                        .bounding_rect()
+                        .united(local(blur.outside, self.origin));
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    let redone =
+                        grown(changed, blur.reach.shown).intersected(local(blurred, self.origin));
+                    if redone.is_empty() {
+                        continue;
+                    }
+                    blur.changed = absolute(changed, self.origin);
+                    blur.read = absolute(
+                        grown(changed, blur.reach.read).intersected(sampled),
+                        self.origin,
+                    );
+                    *damage += Region::from(redone);
+                }
+            }
+        }
+        let local_viewport = Region::from(Rect::from(self.viewport.size()));
+        *damage = damage.intersected(&local_viewport);
+        if full || (self.filtered && !damage.is_empty()) {
+            *damage = local_viewport;
+            for blur in &mut self.frame.blurs {
+                blur.stale = true;
+            }
+        }
+        *damage = damage.translated(self.origin.x, self.origin.y);
+        self.frame
+    }
+}
+
+fn expanded_content_damage(node: &NodeView, damage: &Region) -> Region {
+    let Some(surface) = node.behavior::<SurfaceNode>() else {
+        return damage.clone();
+    };
+    let Some(texture) = surface.texture() else {
+        return damage.clone();
+    };
+    if node.geometry().is_empty() || damage.is_empty() {
+        return damage.clone();
+    }
+    let size = node.geometry().size();
+    let pixels = texture.texture().size();
+    let to_buffer =
+        AffineTransform::from_scale(1.0 / f64::from(size.width), 1.0 / f64::from(size.height))
+            * surface.texture_mapping()
+            * AffineTransform::from_scale(f64::from(pixels.width), f64::from(pixels.height));
+    let (to_surface, invertible) = to_buffer.inverted();
+    let bounds = Rect::from(size);
+    if !invertible {
+        return Region::from(bounds);
+    }
+    let mut result = Region::default();
+    for rect in damage.intersected(&Region::from(bounds)).rects() {
+        let source = to_buffer
+            .map_rect_f(RectF::from(*rect))
+            .adjusted(-1.0, -1.0, 1.0, 1.0);
+        result += Region::from(
+            to_surface
+                .map_rect_f(source)
+                .to_enclosing_rect()
+                .intersected(bounds),
+        );
+    }
+    result
+}

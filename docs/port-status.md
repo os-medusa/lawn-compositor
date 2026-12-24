@@ -340,9 +340,25 @@ on a truncated SHM fd and Smithay owns the known DMA-BUF plane handles;
 hardware image import, rendering and KMS remain unverified. ContentProducer
 host binding and output-dependent visibility remain pending.
 
+## Stage 18 — Original per-output DamageTracker and Scene::render
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/scene/damage_tracker.h | src/scene/damage_tracker.rs | Source output-relative coverage history, Node revisions and content history, ancestor/stacking damage, hidden and occluded history, retained subtree range, texture-space linear-sampling expansion using Toolkit affine transforms. Original ordered backdrop/subsurface/content-glass capture, partial/outside damage, retained texture state, material-only vs remade lenses, transform/full repaint fallback and cached hasDamage that does not consume history. Stable tracker scope identity replaces address cast. |
+| src/scene/scene.h/.cpp; src/render/renderer.h (BackdropPass) | src/scene/scene.rs; src/render/renderer.rs | Full original Scene::render frame contract: independent output history, prepareDamage with complete/retained samples, scoped backdrop pass restores parent scope, paint/clear and retirement, capture does not advance output damage. Renderer retains original virtual API. Real hardware backdrop caching and native renderer remain pending. |
+| src/scene/overlay_candidate.h/.cpp (flatten, removeOccludedPresentation) | src/scene/overlay_candidate.rs | Original scene encounter order, output clipping and opaque coverage remove fully occluded presentation participants. Actual overlay plane proposals/scanout imports still pending. |
+| tests/damage_test.cpp; tests/scene_test.cpp | tests/scene_damage.rs | 26 new original/contract regressions: coverage movement/stacking/history across outputs, complete blur sampling and draw order, partial and outside samples, retained redraw, opaque backdrop, occlusion/rotation/full repaint, lens/material changes, cached peek/capture, stable output backdrop scopes, actual synchronized SHM scene damage and all five subsurface aggregation/commit/reorder/removal cases. The covering-window test exercises generic source occlusion hook, not yet the original WindowAnimation implementation. |
+
+Validation: 227 locked tests pass (26 new); locked offline check and fmt
+pass. Original math and scene hierarchy now exercise actual Surface
+texture-update state with a recording uploader. Full native EGL/GLES
+pixels, WindowAnimation/WM, hardware overlay plan/import, output frame
+submission and live Wayland remain pending. This stage does not claim a
+runnable compositor.
+
 ## Next work
 
-1. Port full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Port overlay candidate policy, scanout import cache and native output presentation/visibility; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and

@@ -86,6 +86,7 @@ pub struct RenderState {
     pub capturing: bool,
     pub frame_time: f64,
     pub frame_period: f64,
+    pub backdrop_scope: u64,
 }
 impl Default for RenderState {
     fn default() -> Self {
@@ -105,6 +106,7 @@ impl Default for RenderState {
             capturing: false,
             frame_time: -1.0,
             frame_period: 0.0,
+            backdrop_scope: 0,
         }
     }
 }
@@ -294,6 +296,14 @@ pub trait Renderer {
     }
     fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {}
 
+    fn keeps_backdrop(&self, _scope: u64, _owner: u64) -> bool {
+        false
+    }
+    fn kept_backdrop_change(&self, _scope: u64, _owner: u64) -> Option<Rect> {
+        None
+    }
+    fn begin_backdrop_pass(&mut self, _scope: u64, _kept: &[KeptBackdrop]) {}
+
     fn draw_background_blur(
         &mut self,
         _: Rect,
@@ -368,4 +378,27 @@ pub trait TextureUploader {
         format: PixelFormat,
         damage: &Region,
     ) -> bool;
+}
+
+/// Original nested BackdropPass. The renderer sees the pass scope during
+/// draw commands; even an unwinding draw restores its former scope.
+pub struct BackdropPass<'a> {
+    renderer: &'a mut dyn Renderer,
+    saved: u64,
+}
+impl<'a> BackdropPass<'a> {
+    pub fn new(renderer: &'a mut dyn Renderer, scope: u64, kept: &[KeptBackdrop]) -> Self {
+        let saved = std::mem::replace(&mut renderer.state_mut().backdrop_scope, scope);
+        let pass = Self { renderer, saved };
+        pass.renderer.begin_backdrop_pass(scope, kept);
+        pass
+    }
+    pub fn renderer(&mut self) -> &mut dyn Renderer {
+        &mut *self.renderer
+    }
+}
+impl Drop for BackdropPass<'_> {
+    fn drop(&mut self) {
+        self.renderer.state_mut().backdrop_scope = self.saved;
+    }
 }
