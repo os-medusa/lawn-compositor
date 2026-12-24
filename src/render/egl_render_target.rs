@@ -279,6 +279,8 @@ pub struct EglGbmTarget<D: AsFd + 'static> {
 impl<D: AsFd + 'static> EglGbmTarget<D> {
     pub fn create(context: &EglContext, gbm: Rc<DrmGbmSurface<D>>) -> Result<Self, EglError> {
         let surface = context.create_window(gbm.clone())?;
+        context.make_current(Some(&surface))?;
+        context.set_swap_interval(1);
         Ok(Self {
             target: EglRenderTarget::new(context, surface),
             gbm,

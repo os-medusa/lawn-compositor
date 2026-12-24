@@ -696,6 +696,19 @@ pass; actual Mesa software GLES compilation/draw/upload/readback verified.
 EGLImage DMA-BUF imports, native render pass and complete EglRenderer scene
 draw/effects remain.
 
+## Stage 44 — Actual native SDR scene renderer and GBM frame handoff
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/egl_renderer.cpp/.h (frame setup, damage, cancel/end) | src/render/egl_renderer.rs | Actual native EGL target ownership, source logical/native viewport offset, rotation/scale, physical repaint and logical clip, original begin/prepare/cancel/end state. Mandatory original shaders and optional external program, renderer-wide swap fallback, concrete GBM frame end followed by the safe swap token acquisition. Native GLES context and streaming vertex/index buffers, not a new scene. Managed/HDR paths explicitly fail until their working framebuffer and resolve are ported. |
+| src/render/egl_renderer_draw.cpp (SDR) | src/render/egl_renderer_draw.rs; gl_render_pass.rs | Source rectangle/quad geometry, premultiplied solid colors, exact rounded (incl. excluded) clips and outline uniforms/caching, texture content rectangle/inversion/mapped pixel alignment, 16-quad batches, indexed grid, crossfade, BGR/XRGB alpha and opaque dimming blend semantics. Actual original shaders from stage 43. |
+| Native Mesa pixels | tests/egl_renderer.rs | Six real GLES tests: all rotations and offsets, actual existing Scene color-node traversal plus blending/round clip/overflow, mapped BGR texture and dimming, indexed grid/crossfade, missing age complete repaint and cancel, tagged/HDR failure instead of wrong colors. |
+
+Validation: 443 locked tests pass (6 new); locked offline check and fmt pass.
+Native Mesa SDR output verified. Nested capture/offscreen, full managed
+color, backdrop/shadow effects, SHM/DMA-BUF import integration, physical
+GBM/KMS and live Wayland remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

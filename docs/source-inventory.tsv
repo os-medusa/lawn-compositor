@@ -292,16 +292,16 @@ src/render/egl_fence.cpp	pending	-
 src/render/egl_fence.h	pending	-
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	pending	-
-src/render/egl_renderer.h	pending	-
-src/render/egl_renderer_draw.cpp	pending	-
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; captures, managed color, GPU sync and effects pending
+src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
+src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed and backdrop effects pending
 src/render/gaussian_kernel.cpp	pending	-
 src/render/gaussian_kernel.h	pending	-
 src/render/gl_hdr_color.h	pending	-
 src/render/gl_program.cpp	implemented	src/render/gl_program.rs — native GLSL compile/link, fixed attributes, cached locations and source assembly
 src/render/gl_program.h	implemented	src/render/gl_program.rs
 src/render/gl_render_pass.cpp	pending	-
-src/render/gl_render_pass.h	pending	-
+src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — source pass geometry and blend contract; native nested passes pending
 src/render/gl_texture.cpp	implemented	src/render/gl_texture.rs — native texture ownership, usage, padded/damaged upload and mipmap reset
 src/render/gl_texture.h	implemented	src/render/gl_texture.rs
 src/render/glass.h	ported	src/render/glass.rs

@@ -601,6 +601,9 @@ impl EglContext {
             }
         }))
     }
+    pub(super) fn set_swap_interval(&self, interval: i32) {
+        let _ = self.owner.api.swap_interval(self.owner.display, interval);
+    }
     pub fn flush(&self) -> bool {
         let Some(gl) = self.gl() else {
             return false;

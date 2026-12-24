@@ -1,0 +1,460 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Original native EGL renderer frame state and SDR scene drawing. Programs
+//! and pixel ownership use the separately ported native glow/EGL modules.
+#![allow(unsafe_code)]
+use super::{
+    damage::{logical_repaint, physical_damage},
+    egl_context::EglContext,
+    egl_render_target::{EglGbmTarget, EglRenderTarget, EglSwapState},
+    gl_program::{GlProgram, ProgramError, clipped_fragment},
+    gl_render_pass::GlRenderPass,
+    gl_texture::GlTextureUploader,
+    output_render_context::OutputRenderContext,
+    renderer::RenderState,
+    rounded_shape::RoundedShape,
+    shaders,
+};
+use crate::backend::drm::{
+    composited_buffer::{CompositedBuffer, CompositedTransferState},
+    drm_framebuffer::DrmFramebufferImporter,
+};
+use glow::HasContext;
+use lawn_toolkit::base::{
+    geometry::{PointF, Rect, Size},
+    region::Region,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    os::fd::AsFd,
+    rc::Rc,
+};
+
+/// Only the source target operations needed during drawing. The concrete
+/// owner performs swap afterward, preserving the native GBM swap token.
+pub trait SceneRenderTarget {
+    fn size(&self) -> Size;
+    fn begin_frame(&mut self, context: &EglContext) -> bool;
+    fn damage_prepared(&self) -> bool;
+    fn prepare_damage(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+    ) -> Rect;
+    fn invalidate(&mut self);
+}
+impl SceneRenderTarget for EglRenderTarget {
+    fn size(&self) -> Size {
+        self.size()
+    }
+    fn begin_frame(&mut self, context: &EglContext) -> bool {
+        self.begin_frame(context).is_ok()
+    }
+    fn damage_prepared(&self) -> bool {
+        self.damage_prepared()
+    }
+    fn prepare_damage(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+    ) -> Rect {
+        self.prepare_damage(damage, samples, context)
+    }
+    fn invalidate(&mut self) {
+        self.invalidate();
+    }
+}
+impl<D: AsFd + 'static> SceneRenderTarget for EglGbmTarget<D> {
+    fn size(&self) -> Size {
+        self.size()
+    }
+    fn begin_frame(&mut self, context: &EglContext) -> bool {
+        self.begin_frame(context).is_ok()
+    }
+    fn damage_prepared(&self) -> bool {
+        self.damage_prepared()
+    }
+    fn prepare_damage(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+    ) -> Rect {
+        self.prepare_damage(damage, samples, context)
+    }
+    fn invalidate(&mut self) {
+        self.invalidate();
+    }
+}
+
+pub(super) struct Programs {
+    pub color: GlProgram,
+    pub texture: GlProgram,
+    pub cross_fade: GlProgram,
+    pub external: Option<GlProgram>,
+}
+impl Programs {
+    fn create(context: &Rc<EglContext>) -> Result<Self, ProgramError> {
+        let clipped = |vertex, body, extensions| {
+            GlProgram::create(
+                context.clone(),
+                vertex,
+                &clipped_fragment(context, body, extensions),
+            )
+        };
+        let color = clipped(
+            shaders::COLOR_VERTEX_SHADER,
+            shaders::COLOR_FRAGMENT_SHADER,
+            "",
+        )?;
+        let texture = clipped(
+            shaders::TEXTURE_VERTEX_SHADER,
+            shaders::TEXTURE_FRAGMENT_SHADER,
+            "",
+        )?;
+        let cross_fade = clipped(
+            shaders::TEXTURE_VERTEX_SHADER,
+            shaders::CROSSFADE_FRAGMENT_SHADER,
+            "",
+        )?;
+        let external = clipped(
+            shaders::TEXTURE_VERTEX_SHADER,
+            shaders::EXTERNAL_FRAGMENT_SHADER,
+            shaders::EXTERNAL_EXTENSION,
+        )
+        .ok();
+        // Source sampler uniforms always read texture unit 0, crossfade 0/1.
+        let gl = context.gl().ok_or(ProgramError::Context)?;
+        unsafe {
+            for program in std::iter::once(&texture).chain(external.iter()) {
+                gl.use_program(program.name());
+                gl.uniform_1_i32(program.uniform("uTexture").as_ref(), 0);
+            }
+            gl.use_program(cross_fade.name());
+            gl.uniform_1_i32(cross_fade.uniform("uFromTexture").as_ref(), 0);
+            gl.uniform_1_i32(cross_fade.uniform("uToTexture").as_ref(), 1);
+        }
+        Ok(Self {
+            color,
+            texture,
+            cross_fade,
+            external,
+        })
+    }
+}
+
+pub(super) struct DrawBuffers {
+    context: Rc<EglContext>,
+    pub vertex: glow::Buffer,
+    pub indices: glow::Buffer,
+    pub scratch: RefCell<Vec<u8>>,
+}
+impl DrawBuffers {
+    fn new(context: &Rc<EglContext>) -> Option<Self> {
+        let gl = context.gl()?;
+        let vertex = unsafe { gl.create_buffer().ok()? };
+        let indices = match unsafe { gl.create_buffer() } {
+            Ok(buffer) => buffer,
+            Err(_) => {
+                unsafe {
+                    gl.delete_buffer(vertex);
+                }
+                return None;
+            }
+        };
+        Some(Self {
+            context: context.clone(),
+            vertex,
+            indices,
+            scratch: RefCell::default(),
+        })
+    }
+}
+impl Drop for DrawBuffers {
+    fn drop(&mut self) {
+        if let Ok(_scope) = self.context.scoped_current() {
+            if let Some(gl) = self.context.gl() {
+                unsafe {
+                    gl.delete_buffer(self.vertex);
+                    gl.delete_buffer(self.indices);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ClipState {
+    pub count: i32,
+    pub viewport: [i32; 4],
+    pub transform: i32,
+    pub bounds: [f32; 64],
+    pub radii: [f32; 32],
+    pub outline: [f32; 4],
+    pub outline_radii: [f32; 2],
+    pub outline_width: f32,
+    pub continuous: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TextureUniformState {
+    pub alpha: f32,
+    pub swizzle: f32,
+    pub has_alpha: f32,
+}
+
+pub struct EglRenderer {
+    pub(super) context: Rc<EglContext>,
+    pub(super) state: RenderState,
+    pub(super) pass: GlRenderPass,
+    pub(super) current: Option<Rc<RefCell<dyn SceneRenderTarget>>>,
+    pub(super) programs: Option<Programs>,
+    pub(super) buffers: Option<DrawBuffers>,
+    pub(super) frame_failed: bool,
+    pub(super) repaint: Option<Rect>,
+    pub(super) outline_shape: RoundedShape,
+    pub(super) outline_width: f64,
+    pub(super) clip_uniforms: RefCell<BTreeMap<glow::Program, ClipState>>,
+    pub(super) texture_uniforms: RefCell<BTreeMap<glow::Program, TextureUniformState>>,
+    pub(super) uploader: GlTextureUploader,
+    pub(super) swap_state: EglSwapState,
+    pub(super) grid_indices: Vec<u16>,
+    pub(super) grid_dimensions: (i32, i32),
+    frames_ended: Cell<u64>,
+}
+impl EglRenderer {
+    pub fn new(context: Rc<EglContext>) -> Self {
+        Self {
+            uploader: GlTextureUploader::new(context.clone()),
+            context,
+            state: RenderState::default(),
+            current: None,
+            programs: None,
+            buffers: None,
+            pass: GlRenderPass::default(),
+            frame_failed: false,
+            repaint: None,
+            outline_shape: RoundedShape::default(),
+            outline_width: 0.,
+            clip_uniforms: RefCell::default(),
+            texture_uniforms: RefCell::default(),
+            swap_state: EglSwapState::default(),
+            grid_indices: Vec::new(),
+            grid_dimensions: (0, 0),
+            frames_ended: Cell::new(0),
+        }
+    }
+    pub fn context(&self) -> &Rc<EglContext> {
+        &self.context
+    }
+    pub fn uploader(&mut self) -> &mut GlTextureUploader {
+        &mut self.uploader
+    }
+    pub fn frame_failed(&self) -> bool {
+        self.frame_failed
+    }
+    pub fn frames_ended(&self) -> u64 {
+        self.frames_ended.get()
+    }
+    pub fn in_frame(&self) -> bool {
+        self.current.is_some()
+    }
+    pub fn begin_frame<T: SceneRenderTarget + 'static>(&mut self, target: Rc<RefCell<T>>) -> bool {
+        self.begin_frame_erased(target)
+    }
+    fn begin_frame_erased(&mut self, target: Rc<RefCell<dyn SceneRenderTarget>>) -> bool {
+        let size = {
+            let Ok(mut guard) = target.try_borrow_mut() else {
+                return false;
+            };
+            if !guard.begin_frame(&self.context) {
+                return false;
+            }
+            guard.size()
+        };
+        self.current = Some(target);
+        self.frame_failed = false;
+        // Managed frames require the original absolute BT.2020 working FBO
+        // and resolve; never silently render tagged/HDR content as SDR.
+        if self.state.color_managed() {
+            self.frame_failed = true;
+            self.cancel_frame();
+            return false;
+        }
+        if self.programs.is_none() {
+            let Ok(programs) = Programs::create(&self.context) else {
+                self.cancel_frame();
+                return false;
+            };
+            let Some(buffers) = DrawBuffers::new(&self.context) else {
+                self.cancel_frame();
+                return false;
+            };
+            self.programs = Some(programs);
+            self.buffers = Some(buffers);
+            self.clip_uniforms.get_mut().clear();
+            self.texture_uniforms.get_mut().clear();
+        }
+        let ctx = self.state.output_context();
+        let content = if ctx.native_content_rect.is_empty() {
+            Rect::from(size)
+        } else {
+            ctx.native_content_rect
+        };
+        let p = ctx.logical_viewport.top_left();
+        self.pass
+            .set_geometry(content.size(), PointF::new(p.x as f64, p.y as f64));
+        let Some(gl) = self.context.gl() else {
+            self.cancel_frame();
+            return false;
+        };
+        unsafe {
+            gl.viewport(
+                content.x(),
+                size.height - content.y() - content.height(),
+                content.width(),
+                content.height(),
+            );
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        self.repaint = None;
+        self.state.paint_clip = None;
+        true
+    }
+    pub fn apply_repaint(&mut self, repaint: Rect) {
+        let Some(target) = &self.current else {
+            return;
+        };
+        let size = target.borrow().size();
+        self.repaint = Some(repaint);
+        self.state.paint_clip = logical_repaint(repaint, self.state.output_context(), size);
+        if let Some(gl) = self.context.gl() {
+            unsafe {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    repaint.x(),
+                    size.height - repaint.y() - repaint.height(),
+                    repaint.width(),
+                    repaint.height(),
+                );
+            }
+        }
+    }
+    pub fn invalidate_frame(&mut self) {
+        if let Some(target) = &self.current {
+            target.borrow_mut().invalidate();
+        }
+    }
+    fn same_target<T: SceneRenderTarget + 'static>(&self, target: &Rc<RefCell<T>>) -> bool {
+        let erased: Rc<RefCell<dyn SceneRenderTarget>> = target.clone();
+        self.current
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, &erased))
+    }
+    fn end_cleanup(&mut self) {
+        if let Some(gl) = self.context.gl() {
+            unsafe {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+        }
+        self.frames_ended.set(self.frames_ended.get() + 1);
+        self.repaint = None;
+        self.state.paint_clip = None;
+        self.current = None;
+    }
+    pub fn end_frame(&mut self, target: &Rc<RefCell<EglRenderTarget>>) -> bool {
+        if !self.same_target(target) {
+            return false;
+        }
+        if self.frame_failed {
+            self.cancel_frame();
+            return false;
+        }
+        let ok = target
+            .borrow_mut()
+            .swap(&self.context, &mut self.swap_state);
+        self.end_cleanup();
+        ok
+    }
+    pub fn end_gbm_frame<D: AsFd + 'static>(
+        &mut self,
+        target: &Rc<RefCell<EglGbmTarget<D>>>,
+        importer: &DrmFramebufferImporter,
+        primary_plane: u32,
+        transfer: &mut CompositedTransferState,
+    ) -> Option<CompositedBuffer> {
+        if !self.same_target(target) {
+            return None;
+        }
+        if self.frame_failed {
+            self.cancel_frame();
+            return None;
+        }
+        let context = self.context.clone();
+        let mut guard = target.borrow_mut();
+        let swap = guard.swap(&context, &mut self.swap_state);
+        self.end_cleanup();
+        swap?.acquire(importer, primary_plane, transfer)
+    }
+    pub fn cancel_frame(&mut self) {
+        if let Some(gl) = self.context.gl() {
+            unsafe {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+        }
+        self.repaint = None;
+        self.state.paint_clip = None;
+        if let Some(target) = self.current.take() {
+            target.borrow_mut().invalidate();
+        }
+    }
+    pub(super) fn set_context(&mut self, context: OutputRenderContext) {
+        self.state.set_output_context(context);
+        if let Some(current) = self.current.clone() {
+            if !self.begin_frame_erased(current) {
+                self.frame_failed = true;
+            }
+        }
+    }
+    pub(super) fn prepare_frame_damage(&mut self, damage: &Region, samples: &[Rect]) {
+        if self.state.capturing {
+            return;
+        }
+        let Some(target) = &self.current else {
+            return;
+        };
+        let repaint = {
+            let mut guard = target.borrow_mut();
+            if guard.damage_prepared() {
+                return;
+            }
+            guard.prepare_damage(damage, samples, self.state.output_context())
+        };
+        self.apply_repaint(repaint);
+    }
+    pub(super) fn frame_repaints(&self, logical: Rect) -> bool {
+        if self.state.capturing {
+            return true;
+        }
+        match (&self.current, self.repaint) {
+            (Some(target), Some(repaint)) => repaint.intersects(physical_damage(
+                &Region::from(logical),
+                self.state.output_context(),
+                target.borrow().size(),
+            )),
+            _ => true,
+        }
+    }
+}
+impl Drop for EglRenderer {
+    fn drop(&mut self) {
+        self.cancel_frame();
+        // Program/buffer RAII releases only in this renderer's actual context.
+    }
+}

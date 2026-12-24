@@ -1,0 +1,790 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Source EglRenderer SDR geometry, clips and draw calls. Keep original
+//! shaders and blend semantics; use a small streaming VBO to give glow
+//! bounded Rust-owned vertex slices rather than raw client array pointers.
+#![allow(unsafe_code)]
+use super::{
+    color_description::ColorDescription,
+    egl_renderer::{ClipState, EglRenderer, TextureUniformState},
+    gl_program::{GlProgram, POSITION_ATTRIBUTE, TEX_COORD_ATTRIBUTE},
+    gl_render_pass::BlendMode,
+    gl_texture::GlTexture,
+    output_render_context::OutputRenderContext,
+    renderer::{Color, MappedRect, RenderState, Renderer},
+    rounded_shape::{RoundedShape, continuous_corners},
+    texture::Texture,
+};
+use glow::HasContext;
+use lawn_toolkit::base::{
+    geometry::{PointF, Rect, RectF, Size},
+    region::Region,
+    transform::AffineTransform,
+};
+use std::rc::Rc;
+
+const QUAD_TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
+const UV: [f32; 8] = [0., 0., 1., 0., 0., 1., 1., 1.];
+
+impl EglRenderer {
+    fn current_draw(&self) -> bool {
+        self.current.is_some()
+            && !self.frame_failed
+            && self.context.is_current()
+            && self.programs.is_some()
+    }
+    fn quad_for(&self, corners: [PointF; 4]) -> [f32; 8] {
+        let mut out = [0.; 8];
+        let size = self.pass.viewport();
+        let turn = self.state.output_context().transform;
+        let scale = self.state.raster_scale();
+        let (w, h) = if turn == 1 || turn == 3 {
+            (size.height, size.width)
+        } else {
+            (size.width, size.height)
+        };
+        let w = (w as f64 / scale) as f32;
+        let h = (h as f64 / scale) as f32;
+        if w <= 0. || h <= 0. || !w.is_finite() || !h.is_finite() {
+            return out;
+        }
+        for (i, point) in corners.into_iter().enumerate() {
+            let (x, y) = (point.x / f64::from(w), point.y / f64::from(h));
+            let (x, y) = match turn {
+                1 => (y, 1. - x),
+                2 => (1. - x, 1. - y),
+                3 => (1. - y, x),
+                _ => (x, y),
+            };
+            out[2 * i] = (2. * x - 1.) as f32;
+            out[2 * i + 1] = (1. - 2. * y) as f32;
+        }
+        out
+    }
+    fn quad_rect(&self, rect: RectF) -> [f32; 8] {
+        let offset = self.pass.offset();
+        self.quad_for([
+            rect.top_left() - offset,
+            rect.top_right() - offset,
+            rect.bottom_left() - offset,
+            rect.bottom_right() - offset,
+        ])
+    }
+    fn clip_state(&self, gl: &glow::Context) -> ClipState {
+        let mut viewport = [0; 4];
+        unsafe {
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        }
+        let mut state = ClipState {
+            count: 0,
+            viewport,
+            transform: self.state.output_context().transform as i32,
+            bounds: [0.; 64],
+            radii: [0.; 32],
+            outline: [0.; 4],
+            outline_radii: [0.; 2],
+            outline_width: self.outline_width as f32,
+            continuous: f32::from(continuous_corners()),
+        };
+        let scale = self.state.raster_scale();
+        let offset = self.pass.offset();
+        let device = |shape: &RoundedShape| {
+            [
+                (shape.bounds.x() - offset.x) * scale,
+                (shape.bounds.y() - offset.y) * scale,
+                shape.bounds.width() * scale,
+                shape.bounds.height() * scale,
+            ]
+        };
+        let rounded = self.state.rounded_clips();
+        let mut emitted = 0;
+        for shape in rounded.iter().take(16) {
+            let r = device(shape);
+            if shape.excluded && (r[2] <= 0. || r[3] <= 0.) {
+                continue;
+            }
+            state.bounds[emitted * 4..emitted * 4 + 4].copy_from_slice(&[
+                r[0] as f32,
+                r[1] as f32,
+                if shape.excluded {
+                    -r[2] as f32
+                } else {
+                    r[2] as f32
+                },
+                r[3] as f32,
+            ]);
+            state.radii[2 * emitted] = (shape.radius * shape.radius_scale.width * scale) as f32;
+            state.radii[2 * emitted + 1] =
+                (shape.radius * shape.radius_scale.height * scale) as f32;
+            emitted += 1;
+        }
+        state.count = if rounded.len() > 16 {
+            rounded.len().min(i32::MAX as usize) as i32
+        } else {
+            emitted as i32
+        };
+        state.outline = device(&self.outline_shape).map(|x| x as f32);
+        state.outline_radii = [
+            (self.outline_shape.radius * self.outline_shape.radius_scale.width * scale) as f32,
+            (self.outline_shape.radius * self.outline_shape.radius_scale.height * scale) as f32,
+        ];
+        state
+    }
+    fn apply_rounded_clip(&self, gl: &glow::Context, program: &GlProgram) {
+        let state = self.clip_state(gl);
+        let Some(name) = program.name() else {
+            return;
+        };
+        let mut cache = self.clip_uniforms.borrow_mut();
+        let previous = cache.get(&name);
+        if previous == Some(&state) {
+            return;
+        }
+        let clips_changed =
+            previous.is_none_or(|p| p.bounds != state.bounds || p.radii != state.radii);
+        unsafe {
+            gl.uniform_1_i32(program.uniform("uClipCount").as_ref(), state.count);
+            gl.uniform_4_f32_slice(
+                program.uniform("uViewportRect").as_ref(),
+                &state.viewport.map(|x| x as f32),
+            );
+            gl.uniform_1_i32(
+                program.uniform("uOutputTransform").as_ref(),
+                state.transform,
+            );
+            if clips_changed {
+                gl.uniform_4_f32_slice(program.uniform("uClips").as_ref(), &state.bounds);
+                gl.uniform_2_f32_slice(program.uniform("uClipRadii").as_ref(), &state.radii);
+            }
+            gl.uniform_4_f32_slice(program.uniform("uOutlineBounds").as_ref(), &state.outline);
+            gl.uniform_2_f32_slice(
+                program.uniform("uOutlineRadius").as_ref(),
+                &state.outline_radii,
+            );
+            gl.uniform_1_f32(
+                program.uniform("uOutlineWidth").as_ref(),
+                state.outline_width,
+            );
+            gl.uniform_1_f32(
+                program.uniform("uContinuousCorners").as_ref(),
+                state.continuous,
+            );
+        }
+        cache.insert(name, state);
+    }
+    fn draw_arrays(
+        &self,
+        gl: &glow::Context,
+        vertices: &[f32],
+        uv: Option<&[f32]>,
+        indices: Option<&[u16]>,
+        mode: u32,
+    ) {
+        let Some(buffers) = &self.buffers else {
+            return;
+        };
+        let mut scratch = buffers.scratch.borrow_mut();
+        scratch.clear();
+        scratch.extend(vertices.iter().flat_map(|v| v.to_ne_bytes()));
+        let uv_offset = scratch.len();
+        if let Some(uv) = uv {
+            scratch.extend(uv.iter().flat_map(|v| v.to_ne_bytes()));
+        }
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffers.vertex));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &scratch, glow::STREAM_DRAW);
+            gl.vertex_attrib_pointer_f32(POSITION_ATTRIBUTE, 2, glow::FLOAT, false, 0, 0);
+            gl.enable_vertex_attrib_array(POSITION_ATTRIBUTE);
+            if uv.is_some() {
+                gl.vertex_attrib_pointer_f32(
+                    TEX_COORD_ATTRIBUTE,
+                    2,
+                    glow::FLOAT,
+                    false,
+                    0,
+                    uv_offset as i32,
+                );
+                gl.enable_vertex_attrib_array(TEX_COORD_ATTRIBUTE);
+            }
+            if let Some(indices) = indices {
+                scratch.clear();
+                scratch.extend(indices.iter().flat_map(|v| v.to_ne_bytes()));
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffers.indices));
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &scratch, glow::STREAM_DRAW);
+                gl.draw_elements(mode, indices.len() as i32, glow::UNSIGNED_SHORT, 0);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+            } else {
+                gl.draw_arrays(mode, 0, (vertices.len() / 2) as i32);
+            }
+            gl.disable_vertex_attrib_array(POSITION_ATTRIBUTE);
+            if uv.is_some() {
+                gl.disable_vertex_attrib_array(TEX_COORD_ATTRIBUTE);
+            }
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+    fn fill_color_rects(&self, rects: &[RectF], color: Color) {
+        if !self.current_draw() {
+            return;
+        }
+        let mut vertices = Vec::with_capacity(rects.len() * 12);
+        for &rect in rects {
+            if rect.is_empty() {
+                continue;
+            }
+            let quad = self.quad_rect(rect);
+            for i in QUAD_TRIANGLES {
+                vertices.extend_from_slice(&quad[2 * i..2 * i + 2]);
+            }
+        }
+        if vertices.is_empty() {
+            return;
+        }
+        let gl = self.context.gl().unwrap();
+        let program = &self.programs.as_ref().unwrap().color;
+        unsafe {
+            gl.use_program(program.name());
+            self.apply_rounded_clip(gl, program);
+            gl.uniform_4_f32(
+                program.uniform("uColor").as_ref(),
+                color.r * color.a,
+                color.g * color.a,
+                color.b * color.a,
+                color.a,
+            );
+            if color.a < 1. || !self.state.rounded_clips().is_empty() || self.outline_width > 0. {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+        }
+        self.draw_arrays(gl, &vertices, None, None, glow::TRIANGLES);
+        unsafe {
+            gl.disable(glow::BLEND);
+        }
+    }
+    fn texture_mapping(texture: &GlTexture) -> AffineTransform {
+        let mut mapping = AffineTransform::default();
+        let content = texture.properties().content_pixels.get();
+        if !content.is_empty() {
+            let size = texture.size();
+            mapping.translate(
+                content.x() / size.width as f64,
+                content.y() / size.height as f64,
+            );
+            mapping.scale(
+                content.width() / size.width as f64,
+                content.height() / size.height as f64,
+            );
+        }
+        mapping
+    }
+    fn align_texture_draw(
+        &self,
+        texture: &GlTexture,
+        target: RectF,
+        mapping: &AffineTransform,
+    ) -> (RectF, AffineTransform) {
+        let scale = self.state.raster_scale();
+        let mut aligned = target;
+        let mut texel = mapping.clone();
+        if scale > 0. {
+            let size = texture.size();
+            let point = |p| {
+                let uv = mapping.map(p);
+                PointF::new(uv.x * size.width as f64, uv.y * size.height as f64)
+            };
+            let source = point(PointF::new(0., 0.));
+            let horizontal = point(PointF::new(1., 0.)) - source;
+            let vertical = point(PointF::new(0., 1.)) - source;
+            let sw = horizontal.x.hypot(horizontal.y);
+            let sh = vertical.x.hypot(vertical.y);
+            let dw = (target.width() * scale).round();
+            let dh = (target.height() * scale).round();
+            let equal = |a: f64, b: f64| (a - b).abs() < 0.001;
+            let near = |a: f64, b: f64| equal(a, a.round()) && (a - b).abs() < 1.001;
+            if sw > 0.
+                && sh > 0.
+                && near(sw, dw)
+                && near(sh, dh)
+                && equal(source.x, source.x.round())
+                && equal(source.y, source.y.round())
+            {
+                if !equal(sw, dw) || !equal(sh, dh) {
+                    texel = AffineTransform::from_scale(dw / sw, dh / sh) * mapping.clone();
+                }
+                let top = self.state.pixel_aligned(target.top_left());
+                return (RectF::new(top.x, top.y, dw / scale, dh / scale), texel);
+            }
+            if mapping.m12() == 0.
+                && mapping.m21() == 0.
+                && target.width() > 0.
+                && target.height() > 0.
+            {
+                let outer = self.state.pixels_around(target);
+                let to_target = AffineTransform::new(
+                    outer.width() / target.width(),
+                    0.,
+                    0.,
+                    outer.height() / target.height(),
+                    (outer.x() - target.x()) / target.width(),
+                    (outer.y() - target.y()) / target.height(),
+                );
+                texel = to_target * mapping.clone();
+                aligned = outer;
+            }
+        }
+        (aligned, texel)
+    }
+    fn texture_quad(
+        &self,
+        texture: &GlTexture,
+        target: RectF,
+        mapping: &AffineTransform,
+        geometry: &AffineTransform,
+    ) -> ([f32; 8], [f32; 8]) {
+        let corner = |point| geometry.map(point) - self.pass.offset();
+        let vertices = self.quad_for([
+            corner(target.top_left()),
+            corner(target.top_right()),
+            corner(target.bottom_left()),
+            corner(target.bottom_right()),
+        ]);
+        let mut coords = [0.; 8];
+        for i in 0..4 {
+            let uv = mapping.map(PointF::new((i % 2) as f64, (i / 2) as f64));
+            coords[2 * i] = uv.x as f32;
+            coords[2 * i + 1] = if texture.properties().inverted.get() {
+                (1. - uv.y) as f32
+            } else {
+                uv.y as f32
+            };
+        }
+        (vertices, coords)
+    }
+    fn texture_triangles(
+        &mut self,
+        texture: &GlTexture,
+        vertices: &[f32],
+        coords: &[f32],
+        indices: Option<&[u16]>,
+        alpha: f32,
+    ) {
+        if !self.current_draw() || !Rc::ptr_eq(texture.context(), &self.context) {
+            return;
+        }
+        let tagged = self.state.source_color_description() != ColorDescription::default();
+        if !texture.properties().named_color_rgb.get() && tagged {
+            texture.properties().warned_unsupported_color.set(true);
+            return;
+        }
+        if tagged || texture.properties().working_color.get().is_some() {
+            self.frame_failed = true;
+            return;
+        }
+        let gl = self.context.gl().unwrap();
+        let programs = self.programs.as_ref().unwrap();
+        let external = texture.target() != glow::TEXTURE_2D;
+        let program = if external {
+            let Some(program) = &programs.external else {
+                return;
+            };
+            program
+        } else {
+            &programs.texture
+        };
+        let has_alpha = texture.format().has_alpha() && !texture.metadata().content_opaque.get();
+        let opaque = !has_alpha
+            && (alpha >= 1. || self.state.overwrite_opaque)
+            && self.state.rounded_clips().is_empty()
+            && self.outline_width <= 0.;
+        let darkened = opaque && alpha < 1. && self.pass.blend_mode() != BlendMode::Copy;
+        let uniforms = TextureUniformState {
+            alpha: if darkened { 1. } else { alpha },
+            swizzle: f32::from(!external && texture.format().is_bgr()),
+            has_alpha: f32::from(has_alpha),
+        };
+        unsafe {
+            gl.use_program(program.name());
+            self.apply_rounded_clip(gl, program);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(texture.target(), Some(texture.name()));
+            let name = program.name().unwrap();
+            let mut cache = self.texture_uniforms.borrow_mut();
+            let previous = cache.get(&name);
+            if previous.is_none_or(|v| v.alpha != uniforms.alpha) {
+                gl.uniform_1_f32(program.uniform("uAlpha").as_ref(), uniforms.alpha);
+            }
+            if !external && previous.is_none_or(|v| v.swizzle != uniforms.swizzle) {
+                gl.uniform_1_f32(program.uniform("uSwizzle").as_ref(), uniforms.swizzle);
+            }
+            if previous.is_none_or(|v| v.has_alpha != uniforms.has_alpha) {
+                gl.uniform_1_f32(program.uniform("uHasAlpha").as_ref(), uniforms.has_alpha);
+            }
+            cache.insert(name, uniforms);
+            if darkened {
+                gl.enable(glow::BLEND);
+                gl.blend_color(alpha, alpha, alpha, 1.);
+                gl.blend_func_separate(glow::CONSTANT_COLOR, glow::ZERO, glow::ONE, glow::ZERO);
+            } else if self.pass.blend_mode() == BlendMode::Copy || opaque {
+                gl.disable(glow::BLEND);
+            } else {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+        }
+        self.draw_arrays(gl, vertices, Some(coords), indices, glow::TRIANGLES);
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.bind_texture(texture.target(), None);
+        }
+    }
+    fn draw_texture_quad(
+        &mut self,
+        texture: &GlTexture,
+        target: RectF,
+        mapping: &AffineTransform,
+        geometry: &AffineTransform,
+        alpha: f32,
+    ) {
+        if target.is_empty() {
+            return;
+        }
+        let (vertices, coords) = self.texture_quad(texture, target, mapping, geometry);
+        let mut v = [0.; 12];
+        let mut t = [0.; 12];
+        for (n, i) in QUAD_TRIANGLES.into_iter().enumerate() {
+            v[2 * n..2 * n + 2].copy_from_slice(&vertices[2 * i..2 * i + 2]);
+            t[2 * n..2 * n + 2].copy_from_slice(&coords[2 * i..2 * i + 2]);
+        }
+        self.texture_triangles(texture, &v, &t, None, alpha);
+    }
+}
+impl Renderer for EglRenderer {
+    fn state(&self) -> &RenderState {
+        &self.state
+    }
+    fn state_mut(&mut self) -> &mut RenderState {
+        &mut self.state
+    }
+    fn viewport_size(&self) -> Size {
+        self.pass.viewport()
+    }
+    fn clear(&mut self, color: Color) {
+        if let Some(gl) = self.context.gl().filter(|_| self.current_draw()) {
+            unsafe {
+                gl.clear_color(color.r, color.g, color.b, color.a);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+        }
+    }
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        self.fill_rect_f(RectF::from(rect), color);
+    }
+    fn fill_rect_f(&mut self, rect: RectF, color: Color) {
+        self.fill_color_rects(&[rect], color);
+    }
+    fn draw_rounded_outline(&mut self, shape: RoundedShape, color: Color, width: f64) {
+        if width <= 0. || self.state.raster_scale() <= 0. {
+            return;
+        }
+        self.outline_shape = shape;
+        self.outline_width = width;
+        let scale = self.state.raster_scale();
+        let fringe = 0.5 / scale;
+        let bounds = shape.bounds.adjusted(-fringe, -fringe, fringe, fringe);
+        let bx = (bounds.width() / 2.)
+            .min((shape.radius * shape.radius_scale.width).max(width / scale) + 2. * fringe);
+        let by = (bounds.height() / 2.)
+            .min((shape.radius * shape.radius_scale.height).max(width / scale) + 2. * fringe);
+        self.fill_color_rects(
+            &[
+                RectF::new(bounds.x(), bounds.y(), bounds.width(), by),
+                RectF::new(bounds.x(), bounds.bottom() - by, bounds.width(), by),
+                RectF::new(bounds.x(), bounds.y() + by, bx, bounds.height() - 2. * by),
+                RectF::new(
+                    bounds.right() - bx,
+                    bounds.y() + by,
+                    bx,
+                    bounds.height() - 2. * by,
+                ),
+            ],
+            color,
+        );
+        self.outline_width = 0.;
+    }
+    fn draw_texture(&mut self, texture: &dyn Texture, target: Rect, alpha: f32) {
+        self.draw_texture_f(texture, RectF::from(target), alpha);
+    }
+    fn draw_texture_f(&mut self, texture: &dyn Texture, target: RectF, alpha: f32) {
+        self.draw_texture_transformed(texture, target, &AffineTransform::default(), alpha)
+    }
+    fn draw_texture_transformed(
+        &mut self,
+        texture: &dyn Texture,
+        target: RectF,
+        transform: &AffineTransform,
+        alpha: f32,
+    ) {
+        let Some(texture) = texture.downcast_ref::<GlTexture>() else {
+            return;
+        };
+        self.draw_texture_quad(
+            texture,
+            target,
+            &Self::texture_mapping(texture),
+            transform,
+            alpha,
+        );
+    }
+    fn draw_texture_mapped(
+        &mut self,
+        texture: &dyn Texture,
+        target: Rect,
+        alpha: f32,
+        mapping: &AffineTransform,
+    ) {
+        let Some(texture) = texture.downcast_ref::<GlTexture>() else {
+            return;
+        };
+        let (target, mapping) = self.align_texture_draw(texture, RectF::from(target), mapping);
+        self.draw_texture_quad(
+            texture,
+            target,
+            &mapping,
+            &AffineTransform::default(),
+            alpha,
+        );
+    }
+    fn draw_texture_mapped_rects(
+        &mut self,
+        texture: &dyn Texture,
+        rects: &[MappedRect],
+        alpha: f32,
+    ) {
+        let Some(texture) = texture.downcast_ref::<GlTexture>() else {
+            return;
+        };
+        for batch in rects.chunks(16) {
+            let mut vertices = Vec::with_capacity(192);
+            let mut coords = Vec::with_capacity(192);
+            for rect in batch {
+                let (target, mapping) =
+                    self.align_texture_draw(texture, rect.target, &rect.mapping);
+                if target.is_empty() {
+                    continue;
+                }
+                let (v, t) =
+                    self.texture_quad(texture, target, &mapping, &AffineTransform::default());
+                for i in QUAD_TRIANGLES {
+                    vertices.extend_from_slice(&v[2 * i..2 * i + 2]);
+                    coords.extend_from_slice(&t[2 * i..2 * i + 2]);
+                }
+            }
+            if !vertices.is_empty() {
+                self.texture_triangles(texture, &vertices, &coords, None, alpha);
+            }
+        }
+    }
+    fn draw_cross_fade(
+        &mut self,
+        from: &dyn Texture,
+        from_target: RectF,
+        to: &dyn Texture,
+        to_target: RectF,
+        blend: f32,
+        alpha: f32,
+    ) {
+        let pair = from
+            .downcast_ref::<GlTexture>()
+            .zip(to.downcast_ref::<GlTexture>());
+        let Some((from_gl, to_gl)) = pair.filter(|(from, to)| {
+            from.target() == glow::TEXTURE_2D
+                && to.target() == glow::TEXTURE_2D
+                && !from_target.is_empty()
+                && !to_target.is_empty()
+                && Rc::ptr_eq(from.context(), &self.context)
+                && Rc::ptr_eq(to.context(), &self.context)
+        }) else {
+            self.draw_texture_f(to, to_target, alpha);
+            if blend < 1. {
+                self.draw_texture_f(from, from_target, alpha * (1. - blend));
+            }
+            return;
+        };
+        if !self.current_draw() {
+            return;
+        }
+        if self.state.source_color_description() != ColorDescription::default()
+            || from_gl.properties().working_color.get().is_some()
+            || to_gl.properties().working_color.get().is_some()
+        {
+            self.frame_failed = true;
+            return;
+        }
+        let bounds = from_target.united(to_target);
+        if bounds.is_empty() {
+            return;
+        }
+        let layer = |tex: &GlTexture, target: RectF| {
+            let mut cx = 0.;
+            let mut cy = 0.;
+            let mut cw = 1.;
+            let mut ch = 1.;
+            let content = tex.properties().content_pixels.get();
+            let size = tex.size();
+            if !content.is_empty() {
+                cx = (content.x() / size.width as f64) as f32;
+                cy = (content.y() / size.height as f64) as f32;
+                cw = (content.width() / size.width as f64) as f32;
+                ch = (content.height() / size.height as f64) as f32;
+            }
+            let sx = (bounds.width() / target.width()) as f32 * cw;
+            let ox = ((bounds.x() - target.x()) / target.width()) as f32 * cw + cx;
+            let sy = (bounds.height() / target.height()) as f32 * ch;
+            let oy = ((bounds.y() - target.y()) / target.height()) as f32 * ch + cy;
+            if tex.properties().inverted.get() {
+                (
+                    [sx, -sy, ox, 1. - oy],
+                    [cx, 1. - (cy + ch), cx + cw, 1. - cy],
+                )
+            } else {
+                ([sx, sy, ox, oy], [cx, cy, cx + cw, cy + ch])
+            }
+        };
+        let (ft, fb) = layer(from_gl, from_target);
+        let (tt, tb) = layer(to_gl, to_target);
+        let vertices = self.quad_rect(bounds);
+        let gl = self.context.gl().unwrap();
+        let program = &self.programs.as_ref().unwrap().cross_fade;
+        unsafe {
+            gl.use_program(program.name());
+            self.apply_rounded_clip(gl, program);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(from_gl.name()));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(to_gl.name()));
+            gl.uniform_4_f32_slice(program.uniform("uFromTransform").as_ref(), &ft);
+            gl.uniform_4_f32_slice(program.uniform("uToTransform").as_ref(), &tt);
+            gl.uniform_4_f32_slice(program.uniform("uFromBounds").as_ref(), &fb);
+            gl.uniform_4_f32_slice(program.uniform("uToBounds").as_ref(), &tb);
+            gl.uniform_4_f32(
+                program.uniform("uFlags").as_ref(),
+                f32::from(from_gl.format().is_bgr()),
+                f32::from(from_gl.format().has_alpha() && !from_gl.metadata().content_opaque.get()),
+                f32::from(to_gl.format().is_bgr()),
+                f32::from(to_gl.format().has_alpha() && !to_gl.metadata().content_opaque.get()),
+            );
+            gl.uniform_1_f32(program.uniform("uBlend").as_ref(), blend.clamp(0., 1.));
+            gl.uniform_1_f32(program.uniform("uAlpha").as_ref(), alpha);
+            if self.pass.blend_mode() == BlendMode::Copy {
+                gl.disable(glow::BLEND);
+            } else {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+        }
+        self.draw_arrays(gl, &vertices, Some(&UV), None, glow::TRIANGLE_STRIP);
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+    fn draw_texture_grid(
+        &mut self,
+        texture: &dyn Texture,
+        points: &[PointF],
+        columns: i32,
+        rows: i32,
+        alpha: f32,
+    ) {
+        let Some(texture) = texture.downcast_ref::<GlTexture>() else {
+            return;
+        };
+        if !self.current_draw() || columns < 1 || rows < 1 {
+            return;
+        }
+        let Some(count) = (columns as usize + 1)
+            .checked_mul(rows as usize + 1)
+            .filter(|&n| n == points.len())
+        else {
+            return;
+        };
+        if count > u16::MAX as usize {
+            let (mut left, mut right, mut top, mut bottom) =
+                (points[0].x, points[0].x, points[0].y, points[0].y);
+            for p in points {
+                left = left.min(p.x);
+                right = right.max(p.x);
+                top = top.min(p.y);
+                bottom = bottom.max(p.y);
+            }
+            self.draw_texture_f(texture, RectF::from_edges(left, top, right, bottom), alpha);
+            return;
+        }
+        let mapping = Self::texture_mapping(texture);
+        let mut vertices = Vec::with_capacity(count * 2);
+        for i in (0..count).step_by(4) {
+            let corners =
+                std::array::from_fn(|j| points[(i + j).min(count - 1)] - self.pass.offset());
+            let quad = self.quad_for(corners);
+            vertices.extend_from_slice(&quad[..8.min((count - i) * 2)]);
+        }
+        let mut coords = Vec::with_capacity(count * 2);
+        for row in 0..=rows {
+            for column in 0..=columns {
+                let uv = mapping.map(PointF::new(
+                    column as f64 / columns as f64,
+                    row as f64 / rows as f64,
+                ));
+                coords.extend([
+                    uv.x as f32,
+                    if texture.properties().inverted.get() {
+                        (1. - uv.y) as f32
+                    } else {
+                        uv.y as f32
+                    },
+                ]);
+            }
+        }
+        if self.grid_dimensions != (columns, rows) {
+            self.grid_dimensions = (columns, rows);
+            self.grid_indices.clear();
+            self.grid_indices
+                .reserve(columns as usize * rows as usize * 6);
+            for row in 0..rows {
+                for column in 0..columns {
+                    let at = |c, r| (r * (columns + 1) + c) as u16;
+                    self.grid_indices.extend([
+                        at(column, row),
+                        at(column + 1, row),
+                        at(column, row + 1),
+                        at(column, row + 1),
+                        at(column + 1, row),
+                        at(column + 1, row + 1),
+                    ]);
+                }
+            }
+        }
+        let indices = std::mem::take(&mut self.grid_indices);
+        self.texture_triangles(texture, &vertices, &coords, Some(&indices), alpha);
+        self.grid_indices = indices;
+    }
+    fn set_output_context(&mut self, context: OutputRenderContext) {
+        self.set_context(context);
+    }
+    fn prepare_damage(&mut self, damage: &Region, samples: &[Rect]) {
+        self.prepare_frame_damage(damage, samples);
+    }
+    fn repaints(&self, logical: Rect) -> bool {
+        self.frame_repaints(logical)
+    }
+    fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
+        texture.downcast_ref::<GlTexture>().is_some_and(|gl| {
+            Rc::ptr_eq(gl.context(), &self.context) && gl.properties().working_color.get().is_none()
+        })
+    }
+}
