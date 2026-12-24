@@ -25,6 +25,8 @@ pub struct SubmittedFrame {
     presentation: PresentationSubmission,
     composited: Option<Box<dyn CompositedFrameStorage>>,
     release_fence: SyncFence,
+    drawn_at: Option<i64>,
+    drawn_fence: SyncFence,
     pub secure: bool,
 }
 impl SubmittedFrame {
@@ -48,6 +50,8 @@ impl SubmittedFrame {
             presentation,
             composited,
             release_fence: SyncFence::default(),
+            drawn_at: None,
+            drawn_fence: SyncFence::default(),
             secure,
         }
     }
@@ -56,6 +60,18 @@ impl SubmittedFrame {
     }
     pub fn presentation(&self) -> &PresentationSubmission {
         &self.presentation
+    }
+    pub fn set_drawn(&mut self, drawn_at: Option<i64>, drawn_fence: SyncFence) {
+        self.drawn_at = drawn_at;
+        self.drawn_fence = drawn_fence;
+    }
+    fn take_drawn_time(&mut self) -> Option<i64> {
+        let done = self
+            .drawn_at
+            .take()
+            .or_else(|| self.drawn_fence.signal_time_ns());
+        self.drawn_fence.reset();
+        done
     }
     fn release(&mut self, fence: &SyncFence) {
         let planes = std::mem::take(&mut self.planes);
@@ -134,6 +150,80 @@ impl OutputFrames {
         self.last_presented_secure = frame.secure;
         self.scanout = Some(frame);
     }
+    pub fn retained_planes(&self) -> Option<&[PlaneContent]> {
+        self.pending
+            .as_ref()
+            .filter(|p| !p.planes.is_empty())
+            .or_else(|| self.scanout.as_ref().filter(|p| !p.planes.is_empty()))
+            .map(SubmittedFrame::planes)
+    }
+    /// Resume uses a blocking modeset of the retained newest buffer, without
+    /// acquiring client storage a second time.
+    pub fn resumed_modeset(&mut self, frame: u64) -> bool {
+        let Some(retained) = self
+            .pending
+            .as_ref()
+            .filter(|p| !p.planes.is_empty())
+            .or_else(|| self.scanout.as_ref().filter(|p| !p.planes.is_empty()))
+        else {
+            return false;
+        };
+        self.presentations.discontinuity();
+        self.presentations
+            .submitted(frame, retained.presentation.clone());
+        if self.pending.as_ref().is_some_and(|p| !p.planes.is_empty()) {
+            self.scanout = self.pending.take();
+        }
+        true
+    }
+    pub fn withdraw_secure(&mut self) {
+        self.last_presented_secure = false;
+    }
+    pub fn abandon_frame(&mut self, frame: u64) {
+        self.presentations.abandon_token(frame);
+    }
+    pub fn pending_drawn_time(&mut self, frame: u64) -> Option<i64> {
+        self.pending
+            .as_mut()
+            .filter(|p| p.frame == frame)
+            .and_then(SubmittedFrame::take_drawn_time)
+    }
+    /// The actual output can use the same buffer advancement for a confirmed
+    /// event or the source's explicit lost-flip timeout path.
+    pub fn advance_scanout(&mut self, frame: u64) -> bool {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.frame == frame && !p.planes.is_empty())
+        {
+            return false;
+        }
+        let pending = self.pending.take().expect("matching frame");
+        let old = self.scanout.replace(pending);
+        self.last_presented_secure = self.scanout.as_ref().unwrap().secure;
+        if let Some(old) = old {
+            old.retire(&self.scanout.as_ref().unwrap().release_fence);
+        }
+        true
+    }
+    pub fn complete_presentation(
+        &mut self,
+        frame: u64,
+        event: PageFlipEvent,
+        monotonic: bool,
+        refresh_hz: f64,
+        output: Option<&Rc<PresentationOutput>>,
+    ) -> bool {
+        self.presentations.complete(
+            frame,
+            event.seconds,
+            event.microseconds,
+            event.sequence,
+            monotonic,
+            refresh_hz,
+            output,
+        )
+    }
     /// Called by the original per-flip callback (event token maps to frame).
     /// Other valid old tokens may finish presentation without releasing a
     /// newer pending/current frame. The outer output commits queued next.
@@ -145,31 +235,10 @@ impl OutputFrames {
         refresh_hz: f64,
         output: Option<&Rc<PresentationOutput>>,
     ) -> bool {
-        if !self.presentations.complete(
-            frame,
-            event.seconds,
-            event.microseconds,
-            event.sequence,
-            monotonic,
-            refresh_hz,
-            output,
-        ) {
+        if !self.complete_presentation(frame, event, monotonic, refresh_hz, output) {
             return false;
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.frame == frame && !pending.planes.is_empty())
-        {
-            let pending = self.pending.take().expect("matching frame");
-            let old = self.scanout.replace(pending);
-            self.last_presented_secure = self.scanout.as_ref().unwrap().secure;
-            // It is the NEW frame's commit fence that stopped reads from the
-            // PREVIOUS frame, not the previous commit's out-fence.
-            if let Some(old) = old {
-                old.retire(&self.scanout.as_ref().unwrap().release_fence);
-            }
-        }
+        self.advance_scanout(frame);
         true
     }
     /// Call after successfully disabling/replacing the route; inactive VT

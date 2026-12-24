@@ -624,6 +624,20 @@ Validation: 399 locked tests pass (27 new); locked offline check and fmt
 pass. The output scheduler is now source-faithful; connect its lifecycle
 to native DRM output, real rendering and surface frame callbacks next.
 
+## Stage 38 — Original DRM frame driver, scheduler and event orchestration
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_output.cpp (enable, scheduleFrame, wakeup, renderFrame fallback, commitQueued, onPageFlip/finishFlip/onFlipTimeout, disable) | src/backend/drm/drm_output_frames.rs; submitted_frame.rs | Actual OutputScheduler, ScanoutController, OutputFrames and token-preserving native source share one frame lifecycle. Initial/resumed blocking modeset, reuse retained pending frame without reacquiring third BO, queue/commit next before presentation report, fail/retry full repaint, promotion retry once with same prepare state, skip/no-spurious redraw, matched completion and explicit lost-event timeout, native stamp/sequence and original 60 Hz unsynced fallback, discard queued and preserve in-flight ownership when session inactive, disable and retire tokens on drop. Frame event queue exposes source draw/present/discard signals outside mutable runtime access. |
+| Source renderer handoff/DrmOutput::renderAttempt | OutputDrawHost/PreparedFrame | Explicit render host contract with native controller access; draw, validated planes, presentation content, composited storage guard, GPU timestamp/fence and secure-content decision. No fabricated production renderer. Native renderer target/swap and mode blob ownership, Scene/Wayland callbacks, Toolkit wakeup timers and remaining DPMS/HDR/route orchestration follow. |
+| tests/drm_output_test.cpp (frame driver subset) | tests/drm_framebuffer.rs | 9 regressions exercise the actual driver+native epoll dispatch with recording KMS/renderer: first measured flip, queued commit, failed queued retry, explicit lost-event timeout, resume old/new exact cookies, direct rejection and composited wire flags, skip and compositor-change signal, sequence-zero pacing and inactive-disable preservation. |
+
+Validation: 408 locked tests pass (9 new); locked offline check and fmt
+pass. This frame driver is a preparation for the real output owner; it
+currently takes an existing mode blob ID and host, and the owner drives
+wakeup/dispatch/timeout calls. Physical display and live Wayland are not
+verified.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

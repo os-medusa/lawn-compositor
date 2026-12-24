@@ -2380,3 +2380,381 @@ fn config_coordinator_native_test_failure_does_not_publish_state() {
     assert_eq!(drm_commit_message(status), "Combined DRM TEST_ONLY failed");
     assert!(c.applied_request().is_none());
 }
+
+use lawn_compositor::{
+    backend::drm::{
+        drm_output_frames::{
+            DrawRequest, DrmOutputFrames, OutputDrawHost, OutputFrameEvent, PreparedFrame,
+        },
+        page_flip_events::DrmPageFlipSource,
+    },
+    core::main_loop::MainLoop,
+    render::output_scheduler::{MILLISECOND, Reason, SECOND as NS_SECOND},
+};
+use std::os::unix::net::UnixDatagram;
+#[derive(Default)]
+struct DrawHost {
+    attempts: Vec<(u64, bool, bool, bool)>, // frame,promotion,retry,already prepared
+    drawn: usize,
+    skip: bool,
+    reject_draw: bool,
+    direct: Option<Rc<dyn SurfaceBuffer>>,
+    next_presentation: Option<Rc<PresentationContent>>,
+    submit_count: usize,
+}
+impl OutputDrawHost for DrawHost {
+    fn begin_frame(&mut self, _: i64) -> bool {
+        !self.skip
+    }
+    fn render_attempt(
+        &mut self,
+        req: DrawRequest,
+        prepared: &mut bool,
+        controller: &mut ScanoutController,
+    ) -> Option<PreparedFrame> {
+        self.attempts
+            .push((req.frame, req.allow_promotion, req.retry, *prepared));
+        *prepared = true;
+        if self.reject_draw {
+            return None;
+        }
+        self.drawn += 1;
+        let mut planes = vec![composed(55 + self.drawn as u32)];
+        if req.allow_promotion {
+            if let Some(buffer) = &self.direct {
+                let plan = OverlayPlan {
+                    primary: Some(OverlayCandidate {
+                        buffer: buffer.clone(),
+                        acquire_fence: SyncFence::default(),
+                        display_rect: Rect::from(SIZE),
+                        source_rect: Rect::from(SIZE),
+                        opaque: true,
+                        z_order: 0,
+                        node: Node::new("direct").reference(),
+                    }),
+                    overlays: Vec::new(),
+                };
+                planes = controller.validate(&plan, &planes[0], 77);
+            }
+        }
+        let mut presentation = PresentationSubmission::default();
+        if let Some(content) = &self.next_presentation {
+            presentation.add(Some(content), planes[0].is_direct_scanout());
+        }
+        Some(PreparedFrame {
+            planes,
+            presentation,
+            composited: None,
+            drawn_at: None,
+            drawn_fence: SyncFence::default(),
+            secure_content: true,
+        })
+    }
+    fn presentation_submitted(&mut self, _: &PresentationSubmission) {
+        self.submit_count += 1;
+    }
+}
+struct OutputFixture {
+    main: MainLoop,
+    writer: UnixDatagram,
+    driver: DrmOutputFrames,
+    host: DrawHost,
+    now: Rc<Cell<i64>>,
+    device: Rc<FakeDevice>,
+    session_active: Rc<Cell<bool>>,
+}
+impl OutputFixture {
+    fn new(monotonic: bool, marks: bool) -> Self {
+        let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
+        let controller =
+            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
+        let main = MainLoop::new().unwrap();
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let source =
+            Rc::new(DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap());
+        let now = Rc::new(Cell::new(0));
+        let session_active = Rc::new(Cell::new(true));
+        let driver = DrmOutputFrames::new(
+            controller,
+            source,
+            77,
+            100.,
+            {
+                let now = now.clone();
+                move || now.get()
+            },
+            monotonic,
+            marks,
+            {
+                let session_active = session_active.clone();
+                move || session_active.get()
+            },
+        );
+        Self {
+            main,
+            writer,
+            driver,
+            host: DrawHost::default(),
+            now,
+            device,
+            session_active,
+        }
+    }
+    fn enable(&mut self) {
+        assert!(self.driver.enable(&mut self.host));
+    }
+    fn request(&mut self) {
+        self.driver.schedule_frame(Reason::Scene, false);
+    }
+    fn draw_due(&mut self) {
+        self.now.set(self.driver.scheduler().deadline().unwrap());
+        self.driver.wakeup(&mut self.host);
+    }
+    fn send(&mut self, token: u64, sequence: u32) {
+        let now = self.now.get();
+        let mut bytes = Vec::new();
+        bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        bytes.extend(32u32.to_ne_bytes());
+        bytes.extend(token.to_ne_bytes());
+        for value in [
+            (now / NS_SECOND) as u32,
+            ((now % NS_SECOND) / 1000) as u32,
+            sequence,
+            CRTC,
+        ] {
+            bytes.extend(value.to_ne_bytes());
+        }
+        self.writer.send(&bytes).unwrap();
+        self.main.event_loop().dispatch().unwrap();
+        self.driver.dispatch_events();
+    }
+    fn flip(&mut self, frame: u64, sequence: u32) {
+        let token = self.driver.token_for_frame(frame).expect("submitted frame");
+        self.send(token, sequence);
+    }
+    fn feedback(&mut self) -> Rc<RefCell<Vec<PresentationResult>>> {
+        let result = Rc::new(RefCell::new(Vec::new()));
+        let content = Rc::new(PresentationContent::default());
+        content.add({
+            let result = result.clone();
+            move |r| result.borrow_mut().push(r.clone())
+        });
+        self.host.next_presentation = Some(content);
+        result
+    }
+}
+#[test]
+fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time() {
+    let mut f = OutputFixture::new(true, true);
+    let results = f.feedback();
+    f.enable();
+    assert_eq!(f.host.drawn, 1);
+    assert!(results.borrow().is_empty());
+    assert_eq!(commits(&f.device)[0].1, ALLOW_MODESET | FLIP_EVENT);
+    assert!(f.driver.events.contains(&OutputFrameEvent::Drawn {
+        frame: 1,
+        aimed_ns: 10_000_000
+    }));
+    f.now.set(10 * MILLISECOND);
+    f.flip(1, 42);
+    assert_eq!(results.borrow().len(), 1);
+    assert!(results.borrow()[0].valid());
+    assert_eq!(results.borrow()[0].nanoseconds, 10_000_000);
+    assert!(f.driver.events.contains(&OutputFrameEvent::ImagePresented {
+        frame: 1,
+        monotonic_ns: 10_000_000
+    }));
+    assert_eq!(f.driver.scheduler().deadline(), None);
+}
+#[test]
+fn output_driver_queues_second_flip_and_commits_it_before_reporting_previous() {
+    let mut f = OutputFixture::new(false, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    f.request();
+    f.draw_due();
+    assert_eq!(f.driver.frames().queued_frame(), Some(3));
+    assert_eq!(commits(&f.device).len(), 2);
+    f.flip(2, 2);
+    assert_eq!(commits(&f.device).len(), 3);
+    assert_eq!(f.driver.frames().pending_frame(), Some(3));
+    assert_eq!(f.driver.frames().queued_frame(), None);
+    assert!(
+        f.driver
+            .events
+            .iter()
+            .any(|e| matches!(e, OutputFrameEvent::Presented { frame: 2, .. }))
+    );
+    f.flip(3, 3);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(3));
+}
+#[test]
+fn output_driver_refused_queued_commit_retries_without_new_scene_damage() {
+    let mut f = OutputFixture::new(false, true);
+    f.device
+        .real_results
+        .borrow_mut()
+        .extend([true, true, false, true]);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    f.request();
+    f.draw_due();
+    assert_eq!(f.driver.frames().queued_frame(), Some(3));
+    f.flip(2, 2);
+    assert!(
+        f.driver
+            .events
+            .contains(&OutputFrameEvent::Discarded { frame: 3 })
+    );
+    assert_eq!(f.driver.scheduler().stats().failures, 1);
+    assert_eq!(f.driver.frames().queued_frame(), None);
+    f.draw_due();
+    assert_eq!(f.driver.frames().pending_frame(), Some(4));
+    assert_eq!(f.host.attempts.last().unwrap().0, 4);
+}
+#[test]
+fn output_driver_lost_event_timeout_abandons_feedback_and_releases_later_frames() {
+    let mut f = OutputFixture::new(true, true);
+    let results = f.feedback();
+    f.enable();
+    let stale = f.driver.token_for_frame(1).unwrap();
+    f.request();
+    // Time alone or a wrong event cannot present the committed content.
+    f.now.set(100 * MILLISECOND);
+    f.send(stale + 1000, 2);
+    assert!(results.borrow().is_empty());
+    f.driver.on_flip_timeout();
+    assert!(results.borrow().is_empty());
+    f.now.set(NS_SECOND);
+    f.driver.on_flip_timeout();
+    assert_eq!(results.borrow().len(), 1);
+    assert!(!results.borrow()[0].valid());
+    assert!(f.driver.token_for_frame(1).is_none());
+    f.send(stale, 3);
+    assert_eq!(results.borrow().len(), 1);
+    assert!(f.driver.scheduler().deadline().is_some());
+}
+#[test]
+fn output_driver_resume_retains_pending_and_old_token_independent() {
+    let mut f = OutputFixture::new(false, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    let old = f.driver.token_for_frame(2).unwrap();
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    f.session_active.set(false);
+    f.driver.disable(); // inactive session still owns both frames
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    let before = f.host.drawn;
+    f.session_active.set(true);
+    f.enable(); // no third buffer is required
+    assert_eq!(f.host.drawn, before);
+    let fresh = f.driver.token_for_frame(3).unwrap();
+    assert_ne!(old, fresh);
+    f.send(fresh, 3);
+    f.send(old, 2);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(2)); // retained storage
+    assert!(
+        f.driver
+            .events
+            .iter()
+            .any(|e| matches!(e, OutputFrameEvent::Presented { frame: 3, .. }))
+    );
+    assert!(
+        !f.driver
+            .events
+            .iter()
+            .any(|e| matches!(e, OutputFrameEvent::Presented { frame: 2, .. }))
+    );
+}
+#[test]
+fn output_driver_rejected_promotion_retries_once_without_repreparation_and_wire_flags() {
+    let mut f = OutputFixture::new(true, true);
+    f.device.real_results.borrow_mut().extend([false, true]);
+    f.host.direct = Some(buffer(XRGB, 0, 1));
+    let result = f.feedback();
+    f.enable();
+    assert_eq!(
+        f.host.attempts,
+        vec![(1, true, false, false), (1, false, true, true)]
+    );
+    assert_eq!(f.host.submit_count, 1);
+    assert!(result.borrow().is_empty());
+    f.now.set(10 * MILLISECOND);
+    f.flip(1, 1);
+    assert_eq!(result.borrow().len(), 1);
+    assert_eq!(result.borrow()[0].flags & PresentationResult::ZERO_COPY, 0);
+}
+#[test]
+fn output_driver_skip_and_compositor_change_only_report_drawn_frames() {
+    let mut f = OutputFixture::new(false, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    f.flip(2, 2); // clears startup force flag
+    f.host.skip = true;
+    let before = f.host.drawn;
+    f.driver.note_compositor_change();
+    f.request();
+    f.draw_due();
+    assert_eq!(f.host.drawn, before);
+    assert_eq!(f.driver.scheduler().stats().skips, 1);
+    assert!(
+        !f.driver
+            .events
+            .contains(&OutputFrameEvent::CompositorFrameDrawn)
+    );
+    f.host.skip = false;
+    f.driver.note_compositor_change();
+    f.request();
+    f.draw_due();
+    assert!(
+        f.driver
+            .events
+            .contains(&OutputFrameEvent::CompositorFrameDrawn)
+    );
+}
+#[test]
+fn output_driver_no_vblank_switches_only_on_original_capability() {
+    for marks in [false, true] {
+        let mut f = OutputFixture::new(true, marks);
+        f.enable();
+        f.now.set(10 * MILLISECOND);
+        f.flip(1, 0);
+        f.request();
+        f.draw_due();
+        f.now
+            .set(f.driver.scheduler().frame_time() + 10 * MILLISECOND);
+        f.flip(2, 0);
+        assert_eq!(f.driver.pacing_rate(), if marks { 100. } else { 60. });
+    }
+}
+#[test]
+fn output_driver_disable_discards_queued_and_keeps_scanout_if_session_inactive() {
+    let mut f = OutputFixture::new(false, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    f.request();
+    f.draw_due();
+    assert_eq!(f.driver.frames().queued_frame(), Some(3));
+    f.session_active.set(false);
+    f.driver.disable();
+    assert_eq!(f.driver.frames().queued_frame(), None);
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    assert!(
+        f.driver
+            .events
+            .contains(&OutputFrameEvent::Discarded { frame: 3 })
+    );
+    assert!(f.driver.last_presented_secure());
+}

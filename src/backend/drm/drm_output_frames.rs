@@ -1,0 +1,533 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Original DrmOutput scheduling and KMS frame submission/retirement
+//! orchestration. Drawing itself is supplied by the original renderer host;
+//! this module owns no alternate scene or renderer.
+use super::{
+    page_flip_events::{DrmPageFlipSource, PageFlipEvent},
+    scanout_controller::{PlaneContent, ScanoutController},
+    submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
+};
+use crate::render::{
+    output_scheduler::{Duration, MILLISECOND, OutputScheduler, Reason, SECOND, Time},
+    presentation::{PresentationOutput, PresentationSubmission},
+    sync_fence::SyncFence,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
+
+pub fn frame_period(hz: f64) -> Duration {
+    (1e9 / if hz.is_finite() && hz > 0. { hz } else { 60. })
+        .round()
+        .max(1.) as Duration
+}
+pub struct DrawRequest {
+    pub frame: u64,
+    pub sample_time: Time,
+    pub period: Duration,
+    pub modeset: bool,
+    pub allow_promotion: bool,
+    pub retry: bool,
+    pub force_full_repaint: bool,
+}
+/// The result of source renderAttempt, before acceptance into an output slot.
+pub struct PreparedFrame {
+    pub planes: Vec<PlaneContent>,
+    pub presentation: PresentationSubmission,
+    pub composited: Option<Box<dyn CompositedFrameStorage>>,
+    pub drawn_at: Option<Time>,
+    pub drawn_fence: SyncFence,
+    pub secure_content: bool,
+}
+/// Native renderer/scene host fills the exact source frame preparation
+/// contract; it can keep geometry prepared across a promotion fallback.
+pub trait OutputDrawHost {
+    fn begin_frame(&mut self, _sample_time: Time) -> bool {
+        true
+    }
+    fn render_attempt(
+        &mut self,
+        request: DrawRequest,
+        prepared: &mut bool,
+        controller: &mut ScanoutController,
+    ) -> Option<PreparedFrame>;
+    fn presentation_submitted(&mut self, _submission: &PresentationSubmission) {}
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFrameEvent {
+    Drawn { frame: u64, aimed_ns: u64 },
+    Discarded { frame: u64 },
+    ImagePresented { frame: u64, monotonic_ns: u64 },
+    Presented { frame: u64, time_ms: u32 },
+    CompositorFrameDrawn,
+    HdrRenderFailed,
+}
+/// Source DrmOutput frame-state core. Native page-flip callbacks queue the
+/// exact record; the owning main loop calls dispatch_events outside an
+/// output state borrow (including after nested renderer/event processing).
+pub struct DrmOutputFrames {
+    controller: ScanoutController,
+    scheduler: OutputScheduler,
+    frames: OutputFrames,
+    source: Rc<DrmPageFlipSource>,
+    incoming: Rc<RefCell<VecDeque<(u64, PageFlipEvent)>>>,
+    tokens: BTreeMap<u64, u64>,
+    outstanding: Vec<u64>,
+    pub events: Vec<OutputFrameEvent>,
+    presentation_output: Option<Rc<PresentationOutput>>,
+    now: Rc<dyn Fn() -> Time>,
+    session_active: Box<dyn Fn() -> bool>,
+    mode_blob: u32,
+    refresh_hz: f64,
+    monotonic: bool,
+    flip_times_mark_refresh: bool,
+    unsynced: bool,
+    last_sequence: u32,
+    completions: u64,
+    enabled: bool,
+    blanked: bool,
+    force_frame: bool,
+    retry_full_repaint: bool,
+    compositor_change: bool,
+    direct_scanout: bool,
+    secure_scanout: bool,
+    hdr_metadata: Option<u32>,
+    hdr_failures: u32,
+    flip_timeout: Duration,
+    timeout_deadline: Option<Time>,
+}
+impl DrmOutputFrames {
+    pub fn new(
+        controller: ScanoutController,
+        source: Rc<DrmPageFlipSource>,
+        mode_blob: u32,
+        refresh_hz: f64,
+        now: impl Fn() -> Time + 'static,
+        monotonic: bool,
+        flip_times_mark_refresh: bool,
+        session_active: impl Fn() -> bool + 'static,
+    ) -> Self {
+        let now: Rc<dyn Fn() -> Time> = Rc::new(now);
+        let mut scheduler = OutputScheduler::new(frame_period(refresh_hz), {
+            let now = now.clone();
+            move || now()
+        })
+        .expect("positive mode period");
+        scheduler.set_max_pending_frames(2);
+        Self {
+            controller,
+            scheduler,
+            frames: OutputFrames::default(),
+            source,
+            incoming: Rc::default(),
+            tokens: BTreeMap::new(),
+            outstanding: Vec::new(),
+            events: Vec::new(),
+            presentation_output: None,
+            now,
+            session_active: Box::new(session_active),
+            mode_blob,
+            refresh_hz,
+            monotonic,
+            flip_times_mark_refresh,
+            unsynced: false,
+            last_sequence: 0,
+            completions: 0,
+            enabled: false,
+            blanked: false,
+            force_frame: true,
+            retry_full_repaint: false,
+            compositor_change: false,
+            direct_scanout: true,
+            secure_scanout: false,
+            hdr_metadata: None,
+            hdr_failures: 0,
+            flip_timeout: SECOND,
+            timeout_deadline: None,
+        }
+    }
+    pub fn take_events(&mut self) -> Vec<OutputFrameEvent> {
+        std::mem::take(&mut self.events)
+    }
+    pub fn scheduler(&self) -> &OutputScheduler {
+        &self.scheduler
+    }
+    pub fn frames(&self) -> &OutputFrames {
+        &self.frames
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    pub fn set_presentation_output(&mut self, output: Option<Rc<PresentationOutput>>) {
+        self.presentation_output = output;
+    }
+    pub fn set_direct_scanout(&mut self, enabled: bool) {
+        self.direct_scanout = enabled;
+    }
+    pub fn set_secure_scanout(&mut self, enabled: bool) {
+        self.secure_scanout = enabled;
+        self.frames.withdraw_secure();
+    }
+    pub fn last_presented_secure(&self) -> bool {
+        !self.enabled || self.blanked || self.frames.last_presented_secure()
+    }
+    pub fn set_hdr_metadata(&mut self, metadata: Option<u32>) {
+        self.hdr_metadata = metadata;
+    }
+    pub fn set_flip_timeout(&mut self, timeout: Duration) {
+        if timeout > 0 {
+            self.flip_timeout = timeout;
+        }
+    }
+    pub fn flip_timeout_deadline(&self) -> Option<Time> {
+        self.timeout_deadline
+    }
+    pub fn token_for_frame(&self, frame: u64) -> Option<u64> {
+        self.tokens.get(&frame).copied()
+    }
+    pub fn pacing_rate(&self) -> f64 {
+        if self.unsynced { 60. } else { self.refresh_hz }
+    }
+    pub fn note_compositor_change(&mut self) {
+        self.compositor_change = true;
+    }
+    pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
+        if self.blanked {
+            return;
+        }
+        if matches!(reason, Reason::Startup | Reason::Resume) {
+            self.force_frame = true;
+        }
+        self.scheduler.request(reason, full_repaint);
+    }
+    pub fn warm_up(&mut self) {
+        if !self.blanked {
+            self.force_frame = true;
+            self.schedule_frame(Reason::Scene, false);
+        }
+    }
+    fn hdr_active(&self) -> bool {
+        self.hdr_metadata.unwrap_or(0) != 0
+    }
+    fn note_hdr_failure(&mut self) {
+        if self.hdr_active() {
+            self.hdr_failures += 1;
+            if self.hdr_failures == 3 {
+                self.events.push(OutputFrameEvent::HdrRenderFailed);
+            }
+        }
+    }
+    fn aimed_ns(&self) -> u64 {
+        (self.scheduler.frame_time() + self.scheduler.period()) as u64
+    }
+    fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
+        let mut fence = SyncFence::default();
+        let incoming = self.incoming.clone();
+        let token = self.source.submit(
+            move |event| incoming.borrow_mut().push_back((frame, event)),
+            |token| {
+                self.controller.commit(
+                    planes,
+                    modeset,
+                    Some(token),
+                    self.mode_blob,
+                    if modeset { None } else { Some(&mut fence) },
+                    self.secure_scanout,
+                    self.hdr_metadata,
+                )
+            },
+        )?;
+        self.tokens.insert(frame, token);
+        if self.timeout_deadline.is_none() {
+            self.timeout_deadline = Some((self.now)() + self.flip_timeout);
+        }
+        if modeset && self.hdr_metadata == Some(0) {
+            self.hdr_metadata = None;
+        }
+        if self.hdr_active() {
+            self.hdr_failures = 0;
+        }
+        Some(fence)
+    }
+    pub fn enable(&mut self, host: &mut impl OutputDrawHost) -> bool {
+        if self.enabled {
+            return true;
+        }
+        if self.mode_blob == 0 {
+            return false;
+        }
+        if let Some(retained) = self.frames.retained_planes().map(<[PlaneContent]>::to_vec) {
+            self.scheduler.resume();
+            let frame = self.scheduler.begin();
+            if frame == 0 || self.commit(&retained, true, frame).is_none() {
+                self.scheduler.suspend();
+                return false;
+            }
+            self.frames.resumed_modeset(frame);
+            self.enabled = true;
+            self.outstanding.push(frame);
+            self.scheduler.submitted(frame);
+            self.schedule_frame(Reason::Resume, false);
+            return true;
+        }
+        self.enabled = true;
+        self.scheduler.resume();
+        let frame = self.scheduler.begin();
+        if frame == 0 || !self.render_frame(frame, true, host) {
+            if frame != 0 {
+                self.discard(frame);
+            }
+            self.enabled = false;
+            self.scheduler.suspend();
+            return false;
+        }
+        self.scheduler.submitted(frame);
+        self.events.push(OutputFrameEvent::Drawn {
+            frame,
+            aimed_ns: self.aimed_ns(),
+        });
+        true
+    }
+    fn discard(&mut self, frame: u64) {
+        self.outstanding.retain(|f| *f != frame);
+        self.events.push(OutputFrameEvent::Discarded { frame });
+    }
+    fn attempt(
+        &mut self,
+        frame: u64,
+        modeset: bool,
+        allow_promotion: bool,
+        retry: bool,
+        prepared: &mut bool,
+        host: &mut impl OutputDrawHost,
+    ) -> bool {
+        if !self.enabled || self.blanked {
+            return false;
+        }
+        let request = DrawRequest {
+            frame,
+            sample_time: self.scheduler.sample_time(),
+            period: self.scheduler.period(),
+            modeset,
+            allow_promotion,
+            retry,
+            force_full_repaint: self.retry_full_repaint || retry,
+        };
+        let result = host.render_attempt(request, prepared, &mut self.controller);
+        if *prepared && !self.outstanding.contains(&frame) {
+            self.outstanding.push(frame);
+        }
+        let Some(result) = result else {
+            return false;
+        };
+        let queue = !modeset && self.frames.pending_frame().is_some();
+        let fence = if queue {
+            SyncFence::default()
+        } else {
+            let Some(fence) = self.commit(&result.planes, modeset, frame) else {
+                return false;
+            };
+            fence
+        };
+        host.presentation_submitted(&result.presentation);
+        let secure = self.secure_scanout
+            && result.planes.len() == 1
+            && !result.planes[0].is_direct_scanout()
+            && result.secure_content;
+        let mut submitted = SubmittedFrame::accepted(
+            frame,
+            result.planes,
+            result.presentation,
+            result.composited,
+            secure,
+        );
+        submitted.set_drawn(result.drawn_at, result.drawn_fence);
+        if queue {
+            if let Some(stale) = self.frames.queue(submitted) {
+                self.discard(stale);
+                self.scheduler.failed(stale);
+            }
+        } else if modeset {
+            self.frames.modeset_committed(submitted);
+        } else {
+            self.frames.committed(submitted, fence);
+        }
+        true
+    }
+    fn render_frame(&mut self, frame: u64, modeset: bool, host: &mut impl OutputDrawHost) -> bool {
+        let mut prepared = false;
+        let promotion = self.direct_scanout && !self.hdr_active() && !self.secure_scanout;
+        if self.attempt(frame, modeset, promotion, false, &mut prepared, host) {
+            return true;
+        }
+        if !self.direct_scanout || self.hdr_active() || !self.enabled {
+            return false;
+        }
+        self.attempt(frame, modeset, false, true, &mut prepared, host)
+    }
+    pub fn wakeup(&mut self, host: &mut impl OutputDrawHost) {
+        let frame = self.scheduler.begin();
+        if frame == 0 {
+            return;
+        }
+        let compositor_change = std::mem::take(&mut self.compositor_change);
+        let draw = host.begin_frame(self.scheduler.sample_time()) || self.force_frame;
+        if !draw {
+            self.scheduler.skipped(frame);
+            return;
+        }
+        if self.render_frame(frame, false, host) {
+            self.force_frame = false;
+            self.retry_full_repaint = false;
+            self.scheduler.submitted(frame);
+            self.events.push(OutputFrameEvent::Drawn {
+                frame,
+                aimed_ns: self.aimed_ns(),
+            });
+            if compositor_change {
+                self.events.push(OutputFrameEvent::CompositorFrameDrawn);
+            }
+        } else {
+            self.discard(frame);
+            self.scheduler.failed(frame);
+            if self.hdr_active() {
+                self.force_frame = true;
+                self.note_hdr_failure();
+            }
+        }
+    }
+    fn commit_queued(&mut self) {
+        let Some(queued) = self.frames.take_queued() else {
+            return;
+        };
+        let frame = queued.frame;
+        let fence = if self.enabled && !self.blanked {
+            self.commit(queued.planes(), false, frame)
+        } else {
+            None
+        };
+        if let Some(fence) = fence {
+            self.frames.committed(queued, fence);
+        } else {
+            drop(queued);
+            self.discard(frame);
+            self.scheduler.failed(frame);
+            if self.enabled && !self.blanked {
+                self.force_frame = true;
+                self.retry_full_repaint = true;
+                self.scheduler.request(Reason::Scene, true);
+                self.note_hdr_failure();
+            }
+        }
+    }
+    /// Native source queues records by the original per-frame token. Calling
+    /// this after epoll dispatch does not hold a renderer/client borrow.
+    pub fn dispatch_events(&mut self) {
+        loop {
+            let next = self.incoming.borrow_mut().pop_front();
+            let Some((frame, event)) = next else {
+                break;
+            };
+            self.on_page_flip(frame, event);
+        }
+    }
+    fn on_page_flip(&mut self, frame: u64, event: PageFlipEvent) {
+        if self.tokens.get(&frame) != Some(&event.token) {
+            return;
+        }
+        self.tokens.remove(&frame);
+        if !self.unsynced
+            && event.sequence == 0
+            && self.last_sequence == 0
+            && self.completions > 0
+            && !self.flip_times_mark_refresh
+        {
+            self.unsynced = true;
+            self.scheduler.set_period(frame_period(self.pacing_rate()));
+        }
+        self.frames.complete_presentation(
+            frame,
+            event,
+            self.monotonic,
+            self.pacing_rate(),
+            self.presentation_output.as_ref(),
+        );
+        self.completions += 1;
+        self.last_sequence = event.sequence;
+        let time_ms = event
+            .seconds
+            .wrapping_mul(1000)
+            .wrapping_add(event.microseconds / 1000);
+        let presented = (self.monotonic && event.microseconds < 1_000_000)
+            .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
+        self.finish_flip(frame, time_ms, presented);
+    }
+    fn finish_flip(&mut self, frame: u64, time_ms: u32, presented: Option<Time>) {
+        self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
+        if let Some(done) = self.frames.pending_drawn_time(frame) {
+            self.scheduler.drawn(frame, done);
+        }
+        if self.frames.advance_scanout(frame) {
+            self.commit_queued();
+        }
+        if self
+            .scheduler
+            .complete(frame, if self.unsynced { None } else { presented })
+        {
+            self.outstanding.retain(|f| *f != frame);
+            self.events.push(OutputFrameEvent::ImagePresented {
+                frame,
+                monotonic_ns: presented.unwrap_or(0) as u64,
+            });
+            self.events
+                .push(OutputFrameEvent::Presented { frame, time_ms });
+        }
+    }
+    /// Only the explicit source timer can abandon a lost flip. Ordinary
+    /// elapsed time or an unrelated cookie must never finish another frame.
+    pub fn on_flip_timeout(&mut self) {
+        if self
+            .timeout_deadline
+            .is_none_or(|deadline| (self.now)() < deadline)
+        {
+            return;
+        }
+        let Some((&frame, &token)) = self.tokens.first_key_value() else {
+            return;
+        };
+        self.source.retire(token);
+        self.tokens.remove(&frame);
+        self.frames.abandon_frame(frame);
+        self.finish_flip(frame, ((self.now)() / MILLISECOND) as u32, None);
+    }
+    pub fn disable(&mut self) {
+        let session_active = (self.session_active)();
+        self.timeout_deadline = None;
+        self.scheduler.suspend();
+        self.frames.discard_queued();
+        for frame in std::mem::take(&mut self.outstanding) {
+            self.events.push(OutputFrameEvent::Discarded { frame });
+        }
+        if self.enabled && session_active && self.controller.disable(self.hdr_active().then_some(0))
+        {
+            self.frames.release_scanout_buffers();
+            self.hdr_metadata = None;
+        }
+        self.enabled = false;
+        self.frames.withdraw_secure();
+    }
+}
+impl Drop for DrmOutputFrames {
+    fn drop(&mut self) {
+        self.disable();
+        for token in std::mem::take(&mut self.tokens).into_values() {
+            self.source.retire(token);
+        }
+        // Frames are dropped after disable and event retirement, as the source.
+    }
+}
