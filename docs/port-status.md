@@ -1459,3 +1459,14 @@ top-level window-management integration are not implied by isolated wire tests.
 Regular native wl_data_device and drag-and-drop remain separate. Wayland
 generated Rust strings expose valid UTF-8 MIME names; the existing headless
 selection core retains opaque byte semantics.
+
+## Stage 94 — Native wl_data_device_manager v3 and source drag/drop
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_data_device_manager.h/.cpp | src/wayland/protocols/wl_data_device_manager.rs | Actual v3 native core manager, same-seat/device/source identity, source MIME/action setup/error/version contract and source claim for future xdg-toplevel-drag. Uses existing SelectionController authorization, DataSource and DataOffer, native ordered offer/MIME/selection and exact focus-only delivery (no new null on loss), descriptor ownership and weak client references. Existing DragController/DragOffer own pointer/touch serial/grab, target selection, icon role, actions/ASK/finish, source cancellation; native per-client enter/motion/leave/drop, action events and source target/action/finished/drop-performed. Native offer lifetime independent of device but becomes ineligible on its destruction. Deferred hierarchy cancellation after origin device/source teardown. |
+| tests/clipboard_protocol_test.cpp (regular selection and drag subset) | tests/wl_shm_protocol.rs | Six real socketpair wire tests cover v1/v2/v3 selection, late multiple devices, actual binary FD forwarding and duplicate MIME, stale/focus/replacement/source/device lifetime and ignored repeat, cross-client recipient serial isolation, different-seat rejection, nine exact source/device/offer error interface/code/object IDs, no-grab cancellation, cross-client native v2/v3 pointer and v3 touch drag action/enter/motion/drop/leave/legacy or explicit finish, source/owner-device destruction while dragging. Existing source selection/DragOffer/DragController tests rerun. |
+
+Generated Rust Wayland strings expose valid UTF-8 names; existing core
+retains opaque byte semantics. Real desktop clipboard manager, system drag
+integration and xdg-toplevel-drag protocol are separate.

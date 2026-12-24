@@ -7,6 +7,7 @@ mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
 mod wayland_touch_delegate;
 pub mod wl_compositor;
+pub mod wl_data_device_manager;
 pub mod wl_output;
 pub mod wl_seat;
 pub mod wl_shm;
@@ -43,6 +44,9 @@ pub struct ProtocolState {
     primary_sources: HashMap<ObjectId, primary_selection::PrimarySource>,
     primary_devices: HashMap<primary_selection::DeviceId, Rc<primary_selection::PrimaryDevice>>,
     next_primary_device: u64,
+    data_sources: HashMap<ObjectId, Rc<wl_data_device_manager::SourceBinding>>,
+    data_devices: HashMap<ObjectId, Rc<wl_data_device_manager::DeviceBinding>>,
+    data_offers: wl_data_device_manager::Offers,
     server: Weak<Server<Self>>,
     packed_rgb10_shm: bool,
     buffers: HashMap<ObjectId, BufferBinding>,
@@ -66,6 +70,9 @@ impl ProtocolState {
             primary_sources: HashMap::new(),
             primary_devices: HashMap::new(),
             next_primary_device: 0,
+            data_sources: HashMap::new(),
+            data_devices: HashMap::new(),
+            data_offers: Default::default(),
             server: Weak::new(),
             packed_rgb10_shm,
             buffers: HashMap::new(),

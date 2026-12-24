@@ -725,8 +725,8 @@ src/wayland/protocols/window_placement.cpp	pending	-
 src/wayland/protocols/window_placement.h	pending	-
 src/wayland/protocols/wl_compositor.cpp	ported	src/wayland/protocols/wl_compositor.rs — actual v4 wl_surface/region/buffer/commit/frame/scale and lifecycle
 src/wayland/protocols/wl_compositor.h	ported	src/wayland/protocols/wl_compositor.rs — actual v4 wl_surface/region/buffer/commit/frame/scale and lifecycle
-src/wayland/protocols/wl_data_device_manager.cpp	pending	-
-src/wayland/protocols/wl_data_device_manager.h	pending	-
+src/wayland/protocols/wl_data_device_manager.cpp	ported	src/wayland/protocols/wl_data_device_manager.rs — actual native v3 manager/source/device/offer, selection authorization/ownership/focus/FD, existing DragController/DragOffer actions/serial/grab/lifetime, xdg drag source claim
+src/wayland/protocols/wl_data_device_manager.h	ported	src/wayland/protocols/wl_data_device_manager.rs — actual native v3 manager/source/device/offer, selection authorization/ownership/focus/FD, existing DragController/DragOffer actions/serial/grab/lifetime, xdg drag source claim
 src/wayland/protocols/wl_output.cpp	partial	src/wayland/protocols/wl_output.rs — real native v4 metrics/version gates/membership/withdrawal grace/presentation identity; Stage 90 xdg-output manager v3, extension versions and lifetime; capture/color hooks pending
 src/wayland/protocols/wl_output.h	partial	src/wayland/protocols/wl_output.rs — real native v4 metrics/version gates/membership/withdrawal grace/presentation identity; Stage 90 xdg-output manager v3, extension versions and lifetime; capture/color hooks pending
 src/wayland/protocols/wl_seat.cpp	ported	src/wayland/protocols/wl_seat.rs — native v8 binding to actual Seat, capability/focus observation, native child resources, source cursor enter serial and safe deferred teardown
@@ -900,7 +900,7 @@ tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-
 tests/client_tracker_test.cpp	partial	tests/wayland_server.rs — native lifecycle and destruction order verified; clientRect tests ported Stage 83
-tests/clipboard_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — native primary selection separate serial ordering, stale/invalid cancellation, binary fd transfer and offer lifetime; regular wl_data_device and drag-and-drop pending
+tests/clipboard_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — native primary and regular selection ordering, real FD transfer, focus and cross-client/seat serial policy, late/device/source lifetime, old v1–v3, exact fatal errors, pointer/touch DnD and teardown; slow producer/disconnect and remaining original subcases not individually repeated on native wire
 tests/clipboard_test_util.h	pending	-
 tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
 tests/commit_readiness_test.cpp	partial	tests/surface.rs; tests/sub_surface.rs; tests/fence_watch.rs (native poll/epoll, root-local ordering, detach, held role-state/observer lifecycle; DRM timeline pending)

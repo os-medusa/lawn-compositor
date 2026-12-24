@@ -44,6 +44,9 @@ struct ClientState {
     input: Vec<InputEvent>,
     primary_events: Vec<PrimaryEvent>,
     primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
+    data_events: Vec<DataEvent>,
+    data_selection: Option<wl_data_offer::WlDataOffer>,
+    data_drag: Option<wl_data_offer::WlDataOffer>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -3429,4 +3432,1222 @@ fn real_primary_selection_native_source_offer_fd_focus_and_device_lifetime() {
     fixture.recv(&rx);
     client.join().unwrap();
     assert!(seat.primary_selection().source().is_none());
+}
+
+use wayland_client::protocol::{
+    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+};
+#[derive(Clone, Debug, PartialEq)]
+enum DataEvent {
+    Offer,
+    Mime(String),
+    Selection(bool),
+    Send(String),
+    Cancelled,
+    Target(Option<String>),
+    SourceAction(u32),
+    SourceActions(u32),
+    OfferAction(u32),
+    DropPerformed,
+    Finished,
+    Enter(u32, f64, f64, bool),
+    Motion(u32, f64, f64),
+    Leave,
+    Drop,
+}
+input_dispatch!(
+    wl_data_device_manager,
+    WlDataDeviceManager,
+    event,
+    match event {
+        _ => None,
+    }
+);
+impl wayland_client::Dispatch<wl_data_device::WlDataDevice, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { .. } => state.data_events.push(DataEvent::Offer),
+            wl_data_device::Event::Selection { id } => {
+                state.data_events.push(DataEvent::Selection(id.is_some()));
+                state.data_selection = id;
+            }
+            wl_data_device::Event::Enter {
+                serial, x, y, id, ..
+            } => {
+                state
+                    .data_events
+                    .push(DataEvent::Enter(serial, x, y, id.is_some()));
+                state.data_drag = id;
+            }
+            wl_data_device::Event::Motion { time, x, y } => {
+                state.data_events.push(DataEvent::Motion(time, x, y))
+            }
+            wl_data_device::Event::Leave => state.data_events.push(DataEvent::Leave),
+            wl_data_device::Event::Drop => state.data_events.push(DataEvent::Drop),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(ClientState,wl_data_device::WlDataDevice,[
+        0 => (wl_data_offer::WlDataOffer, ())
+    ]);
+}
+impl wayland_client::Dispatch<wl_data_offer::WlDataOffer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                state.data_events.push(DataEvent::Mime(mime_type))
+            }
+            wl_data_offer::Event::SourceActions { source_actions } => state
+                .data_events
+                .push(DataEvent::SourceActions(source_actions.into())),
+            wl_data_offer::Event::Action { dnd_action } => state
+                .data_events
+                .push(DataEvent::OfferAction(dnd_action.into())),
+            _ => {}
+        }
+    }
+}
+impl wayland_client::Dispatch<wl_data_source::WlDataSource, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                use std::io::Write;
+                File::from(fd).write_all(b"clipboard\x00data").unwrap();
+                state.data_events.push(DataEvent::Send(mime_type));
+            }
+            wl_data_source::Event::Cancelled => state.data_events.push(DataEvent::Cancelled),
+            wl_data_source::Event::Target { mime_type } => {
+                state.data_events.push(DataEvent::Target(mime_type))
+            }
+            wl_data_source::Event::Action { dnd_action } => state
+                .data_events
+                .push(DataEvent::SourceAction(dnd_action.into())),
+            wl_data_source::Event::DndDropPerformed => {
+                state.data_events.push(DataEvent::DropPerformed)
+            }
+            wl_data_source::Event::DndFinished => state.data_events.push(DataEvent::Finished),
+            _ => {}
+        }
+    }
+}
+fn receive_data(
+    q: &mut wayland_client::EventQueue<ClientState>,
+    state: &mut ClientState,
+    offer: &wl_data_offer::WlDataOffer,
+    mime: &str,
+) -> Vec<u8> {
+    use std::io::Read;
+    let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+    offer.receive(mime.into(), write.as_fd());
+    drop(write);
+    q.roundtrip(state).unwrap();
+    q.roundtrip(state).unwrap();
+    let mut bytes = Vec::new();
+    File::from(read).read_to_end(&mut bytes).unwrap();
+    bytes
+}
+#[test]
+fn real_wl_data_device_selection_versions_focus_and_stale_native_offers() {
+    use lawn_compositor::{
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global, wl_seat::create_seat_global,
+        },
+    };
+    for version in [1, 2, 3] {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        let seat = Seat::new();
+        create_seat_global(&server, seat.clone()).unwrap();
+        create_data_device_manager_global(&server, &seat).unwrap();
+        let fixture = Fixture {
+            _main: main,
+            server,
+        };
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+            let kb = seat.get_keyboard(&q.handle(), ());
+            let manager: wl_data_device_manager::WlDataDeviceManager =
+                globals.bind(&q.handle(), version..=version, ()).unwrap();
+            let dev = manager.get_data_device(&seat, &q.handle(), ());
+            let refused = manager.create_data_source(&q.handle(), ());
+            refused.offer("bad".into());
+            dev.set_selection(Some(&refused), 0);
+            let source = manager.create_data_source(&q.handle(), ());
+            source.offer("text/plain".into());
+            source.offer("text/plain".into());
+            source.offer("opaque format".into());
+            let surface = comp.create_surface(&q.handle(), ());
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.data_events, [DataEvent::Cancelled]);
+            state.data_events.clear();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            let serial = state
+                .input
+                .iter()
+                .find_map(|e| match e {
+                    InputEvent::KEnter(s, _) => Some(*s),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(state.data_events, [DataEvent::Selection(false)]);
+            state.data_events.clear();
+            dev.set_selection(Some(&source), serial);
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(
+                state.data_events,
+                [
+                    DataEvent::Offer,
+                    DataEvent::Mime("text/plain".into()),
+                    DataEvent::Mime("opaque format".into()),
+                    DataEvent::Selection(true)
+                ]
+            );
+            let first = state.data_selection.clone().unwrap();
+            state.data_events.clear();
+            // Repeated GTK set_selection of the used source is ignored.
+            dev.set_selection(Some(&source), serial);
+            q.roundtrip(&mut state).unwrap();
+            assert!(state.data_events.is_empty());
+            assert_eq!(
+                receive_data(&mut q, &mut state, &first, "opaque format"),
+                b"clipboard\x00data"
+            );
+            assert_eq!(
+                receive_data(&mut q, &mut state, &first, "text/plain"),
+                b"clipboard\x00data"
+            );
+            assert!(receive_data(&mut q, &mut state, &first, "unknown").is_empty());
+            // A late second device gets an independently owned offer immediately.
+            state.data_events.clear();
+            let late = manager.get_data_device(&seat, &q.handle(), ());
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(
+                state.data_events,
+                [
+                    DataEvent::Offer,
+                    DataEvent::Mime("text/plain".into()),
+                    DataEvent::Mime("opaque format".into()),
+                    DataEvent::Selection(true)
+                ]
+            );
+            let second = state.data_selection.clone().unwrap();
+            if version >= 2 {
+                late.release();
+                q.roundtrip(&mut state).unwrap();
+                assert!(receive_data(&mut q, &mut state, &second, "text/plain").is_empty());
+            }
+            assert_eq!(
+                receive_data(&mut q, &mut state, &first, "text/plain"),
+                b"clipboard\x00data"
+            );
+            state.data_events.clear();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            // Unlike primary selection, original wl_data_device sends no null event on focus loss.
+            assert!(state.data_events.is_empty());
+            assert!(receive_data(&mut q, &mut state, &first, "text/plain").is_empty());
+            state.data_events.clear();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            let expected = if version == 1 { 2 } else { 1 };
+            assert_eq!(
+                state
+                    .data_events
+                    .iter()
+                    .filter(|e| matches!(e, DataEvent::Selection(true)))
+                    .count(),
+                expected
+            );
+            let fresh = state.data_selection.clone().unwrap();
+            assert!(receive_data(&mut q, &mut state, &first, "text/plain").is_empty());
+            assert_eq!(
+                receive_data(&mut q, &mut state, &fresh, "text/plain"),
+                b"clipboard\x00data"
+            );
+            state.data_events.clear();
+            source.destroy();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(
+                state
+                    .data_events
+                    .iter()
+                    .filter(|e| matches!(e, DataEvent::Selection(false)))
+                    .count(),
+                expected
+            );
+            assert!(receive_data(&mut q, &mut state, &fresh, "text/plain").is_empty());
+            first.destroy();
+            second.destroy();
+            fresh.destroy();
+            refused.destroy();
+            if version >= 2 {
+                dev.release();
+            }
+            kb.release();
+            seat.release();
+            surface.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+        });
+        fixture.recv(&rx);
+        let id = fixture
+            .server
+            .with_state(|s| s.surface_resources.surfaces()[0])
+            .unwrap();
+        dispatcher
+            .mutate(|t| seat.set_focused_surface(t, Some(id), false))
+            .unwrap();
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        assert!(seat.selection().source().is_some());
+        dispatcher
+            .mutate(|t| seat.set_focused_surface(t, None, false))
+            .unwrap();
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        assert!(seat.selection().source().is_some());
+        dispatcher
+            .mutate(|t| seat.set_focused_surface(t, Some(id), false))
+            .unwrap();
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        client.join().unwrap();
+        assert!(seat.selection().source().is_none());
+    }
+}
+
+#[derive(Debug)]
+enum DragCommand {
+    Sync,
+    Start(u32),
+    SetSelection(u32),
+    ReceiveSelection,
+    DestroySource,
+    Accept(u32),
+    Receive,
+    Finish,
+    Release,
+    Stop,
+}
+struct DragResponse {
+    input: Vec<InputEvent>,
+    data: Vec<DataEvent>,
+    read: Option<std::os::fd::OwnedFd>,
+}
+fn drag_peer(
+    fixture: &Fixture,
+    version: u32,
+) -> (
+    wayland_server::backend::ClientId,
+    mpsc::Sender<DragCommand>,
+    Receiver<DragResponse>,
+    thread::JoinHandle<()>,
+) {
+    let (s, peer) = UnixStream::pair().unwrap();
+    let id = fixture.server.insert_client(s).unwrap().id();
+    let (commands, cmd) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let task = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let pointer = seat.get_pointer(&q.handle(), ());
+        let touch = seat.get_touch(&q.handle(), ());
+        let manager: wl_data_device_manager::WlDataDeviceManager =
+            globals.bind(&q.handle(), version..=version, ()).unwrap();
+        let dev = manager.get_data_device(&seat, &q.handle(), ());
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(20 * 20 * 4);
+        let pool = shm.create_pool(f.as_fd(), 20 * 20 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 20, 20, 80, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        let mut source: Option<wl_data_source::WlDataSource> = None;
+        let mut released = false;
+        let mut read = None;
+        let mut stop = false;
+        loop {
+            q.roundtrip(&mut state).unwrap();
+            tx.send(DragResponse {
+                input: std::mem::take(&mut state.input),
+                data: std::mem::take(&mut state.data_events),
+                read: read.take(),
+            })
+            .unwrap();
+            if stop {
+                break;
+            }
+            match cmd.recv().unwrap() {
+                DragCommand::Sync => {}
+                DragCommand::Start(serial) => {
+                    if let Some(source) = source.take() {
+                        source.destroy();
+                    }
+                    let new = manager.create_data_source(&q.handle(), ());
+                    new.offer("text/plain".into());
+                    if version >= 3 {
+                        new.set_actions(
+                            wl_data_device_manager::DndAction::Copy
+                                | wl_data_device_manager::DndAction::Move,
+                        );
+                    }
+                    dev.start_drag(Some(&new), &surface, None, serial);
+                    source = Some(new);
+                }
+                DragCommand::SetSelection(serial) => {
+                    if let Some(source) = source.take() {
+                        source.destroy();
+                    }
+                    let new = manager.create_data_source(&q.handle(), ());
+                    new.offer("text/plain".into());
+                    dev.set_selection(Some(&new), serial);
+                    source = Some(new);
+                }
+                DragCommand::ReceiveSelection => {
+                    let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+                    state
+                        .data_selection
+                        .as_ref()
+                        .unwrap()
+                        .receive("text/plain".into(), w.as_fd());
+                    drop(w);
+                    read = Some(r);
+                }
+                DragCommand::DestroySource => {
+                    if let Some(source) = source.take() {
+                        source.destroy();
+                    }
+                }
+                DragCommand::Accept(serial) => {
+                    let offer = state.data_drag.as_ref().unwrap();
+                    offer.accept(serial, Some("text/plain".into()));
+                    if version >= 3 {
+                        offer.set_actions(
+                            wl_data_device_manager::DndAction::Copy
+                                | wl_data_device_manager::DndAction::Move,
+                            wl_data_device_manager::DndAction::Move,
+                        );
+                    }
+                }
+                DragCommand::Receive => {
+                    let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+                    state
+                        .data_drag
+                        .as_ref()
+                        .unwrap()
+                        .receive("text/plain".into(), w.as_fd());
+                    drop(w);
+                    read = Some(r);
+                }
+                DragCommand::Finish => {
+                    let offer = state.data_drag.take().unwrap();
+                    if version >= 3 {
+                        offer.finish();
+                    }
+                    offer.destroy();
+                }
+                DragCommand::Release => {
+                    dev.release();
+                    released = true;
+                }
+                DragCommand::Stop => {
+                    if !released && version >= 2 {
+                        dev.release();
+                    }
+                    if let Some(offer) = state.data_drag.take() {
+                        offer.destroy();
+                    }
+                    if let Some(source) = source.take() {
+                        source.destroy();
+                    }
+                    pointer.release();
+                    touch.release();
+                    seat.release();
+                    surface.destroy();
+                    buffer.destroy();
+                    pool.destroy();
+                    stop = true;
+                }
+            }
+        }
+    });
+    fixture.recv(&rx);
+    (id, commands, rx, task)
+}
+#[test]
+fn real_wl_data_device_cross_client_pointer_and_touch_drag_drop_finish() {
+    use lawn_compositor::{
+        input::{evdev_codes as ev, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global, wl_seat::create_seat_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    use std::io::Read;
+    use wayland_server::Resource;
+    for (version, touch) in [(2, false), (3, false), (3, true)] {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        create_shm_global(&server.handle());
+        let seat = Seat::new();
+        seat.set_has_touch(true);
+        create_seat_global(&server, seat.clone()).unwrap();
+        create_data_device_manager_global(&server, &seat).unwrap();
+        let fixture = Fixture {
+            _main: main,
+            server,
+        };
+        let a = drag_peer(&fixture, version);
+        let b = drag_peer(&fixture, version);
+        let resources = fixture
+            .server
+            .with_state(|s| s.surface_resources.clone())
+            .unwrap();
+        let ids: Vec<_> = [&a.0, &b.0]
+            .into_iter()
+            .map(|owner| {
+                resources
+                    .surfaces()
+                    .into_iter()
+                    .find(|id| {
+                        resources
+                            .resource_for_surface(*id)
+                            .unwrap()
+                            .client()
+                            .unwrap()
+                            .id()
+                            == *owner
+                    })
+                    .unwrap()
+            })
+            .collect();
+        dispatcher
+            .mutate(|tree| {
+                for (i, &id) in ids.iter().enumerate() {
+                    tree.reparent_surface_node(id, Some(&scene.root().reference()));
+                    tree.set_surface_position(id, Point::new((i * 40) as i32, 0));
+                }
+            })
+            .unwrap();
+        // A drag without a pressed pointer/touch serial cancels but doesn't
+        // disconnect or change the regular selection.
+        a.1.send(DragCommand::Start(0)).unwrap();
+        assert!(fixture.recv(&a.2).data.contains(&DataEvent::Cancelled));
+        assert!(!seat.drag().active());
+        dispatcher
+            .mutate(|tree| {
+                if touch {
+                    seat.on_touch_down(tree, 1_000_000, 17, PointF::new(4., 5.));
+                    seat.on_touch_frame();
+                } else {
+                    seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+                    seat.on_pointer_button(
+                        tree,
+                        2_000_000,
+                        PointF::new(4., 5.),
+                        ev::BTN_LEFT,
+                        true,
+                    );
+                }
+            })
+            .unwrap();
+        a.1.send(DragCommand::Sync).unwrap();
+        let a_input = fixture.recv(&a.2).input;
+        let serial = a_input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Down(s, 1, 17, 4., 5.) if touch => Some(*s),
+                InputEvent::Button(s, 2, ev::BTN_LEFT, true) if !touch => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        a.1.send(DragCommand::Start(serial)).unwrap();
+        let start = fixture.recv(&a.2).data;
+        assert!(
+            start
+                .iter()
+                .any(|e| matches!(e, DataEvent::Enter(_, 4., 5., true))),
+            "{start:?}"
+        );
+        assert!(seat.drag().active());
+        assert_eq!(seat.drag().origin(), Some(ids[0]));
+        dispatcher
+            .mutate(|tree| {
+                if touch {
+                    seat.route_touch_motion(tree, 3_000_000, 17, PointF::new(45., 6.));
+                } else {
+                    seat.on_pointer_motion(tree, 3_000_000, PointF::new(45., 6.), None);
+                }
+            })
+            .unwrap();
+        a.1.send(DragCommand::Sync).unwrap();
+        let from = fixture.recv(&a.2).data;
+        assert!(from.contains(&DataEvent::Leave));
+        b.1.send(DragCommand::Sync).unwrap();
+        let events = fixture.recv(&b.2).data;
+        assert!(
+            events.starts_with(&[DataEvent::Offer, DataEvent::Mime("text/plain".into())]),
+            "{events:?}"
+        );
+        let enter = events
+            .iter()
+            .find_map(|e| match e {
+                DataEvent::Enter(s, 5., 6., true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert!(events.contains(&DataEvent::Motion(3, 5., 6.)));
+        assert_eq!(events.contains(&DataEvent::SourceActions(3)), version >= 3);
+        b.1.send(DragCommand::Accept(enter)).unwrap();
+        let accepted = fixture.recv(&b.2).data;
+        if version >= 3 {
+            assert!(accepted.contains(&DataEvent::OfferAction(2)));
+        }
+        a.1.send(DragCommand::Sync).unwrap();
+        let feedback = fixture.recv(&a.2).data;
+        assert!(
+            feedback.contains(&DataEvent::Target(Some("text/plain".into()))),
+            "{feedback:?}"
+        );
+        assert_eq!(feedback.contains(&DataEvent::SourceAction(2)), version >= 3);
+        // Actual binary FD forwarding between two distinct real clients.
+        b.1.send(DragCommand::Receive).unwrap();
+        let mut read = File::from(fixture.recv(&b.2).read.unwrap());
+        a.1.send(DragCommand::Sync).unwrap();
+        assert!(
+            fixture
+                .recv(&a.2)
+                .data
+                .contains(&DataEvent::Send("text/plain".into()))
+        );
+        let mut bytes = Vec::new();
+        read.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"clipboard\x00data");
+        assert!(seat.drag().target_accepts_drop());
+        dispatcher
+            .mutate(|tree| {
+                if touch {
+                    seat.on_touch_up(tree, 4_000_000, 17);
+                } else {
+                    seat.on_pointer_button(
+                        tree,
+                        4_000_000,
+                        PointF::new(45., 6.),
+                        ev::BTN_LEFT,
+                        false,
+                    );
+                }
+            })
+            .unwrap();
+        b.1.send(DragCommand::Sync).unwrap();
+        let dropped = fixture.recv(&b.2).data;
+        assert_eq!(dropped, [DataEvent::Drop, DataEvent::Leave]);
+        a.1.send(DragCommand::Sync).unwrap();
+        let src = fixture.recv(&a.2).data;
+        assert_eq!(src.contains(&DataEvent::DropPerformed), version >= 3);
+        assert!(!seat.drag().active());
+        b.1.send(DragCommand::Finish).unwrap();
+        fixture.recv(&b.2);
+        a.1.send(DragCommand::Sync).unwrap();
+        let finished = fixture.recv(&a.2).data;
+        assert_eq!(finished.contains(&DataEvent::Finished), version >= 3);
+        assert!(!finished.contains(&DataEvent::Cancelled));
+        for (_, commands, rx, task) in [a, b] {
+            commands.send(DragCommand::Stop).unwrap();
+            fixture.recv(&rx);
+            task.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn real_wl_data_device_source_and_selection_offer_errors_have_exact_objects() {
+    use lawn_compositor::{
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global, wl_seat::create_seat_global,
+        },
+    };
+    use wayland_client::Proxy;
+    use wl_data_device_manager::DndAction as A;
+    for case in 0..9 {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        let seat = Seat::new();
+        create_seat_global(&server, seat.clone()).unwrap();
+        create_data_device_manager_global(&server, &seat).unwrap();
+        let fixture = Fixture {
+            _main: main,
+            server,
+        };
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+            let keyboard = seat.get_keyboard(&q.handle(), ());
+            let manager: wl_data_device_manager::WlDataDeviceManager =
+                globals.bind(&q.handle(), 3..=3, ()).unwrap();
+            let dev = manager.get_data_device(&seat, &q.handle(), ());
+            let source = manager.create_data_source(&q.handle(), ());
+            source.offer("text/plain".into());
+            let surface = comp.create_surface(&q.handle(), ());
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            tx.send((0, String::new(), 0, 0)).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            let serial = state
+                .input
+                .iter()
+                .find_map(|e| match e {
+                    InputEvent::KEnter(s, _) => Some(*s),
+                    _ => None,
+                })
+                .unwrap();
+            let expected_id;
+            match case {
+                0 => {
+                    expected_id = source.id().protocol_id();
+                    source.set_actions(A::from_bits_retain(8));
+                }
+                1 => {
+                    expected_id = source.id().protocol_id();
+                    source.set_actions(A::Copy);
+                    source.set_actions(A::Move);
+                }
+                2 => {
+                    expected_id = source.id().protocol_id();
+                    source.set_actions(A::Copy);
+                    dev.set_selection(Some(&source), serial);
+                }
+                3 => {
+                    expected_id = dev.id().protocol_id();
+                    dev.start_drag(Some(&source), &surface, None, 0);
+                    q.roundtrip(&mut state).unwrap();
+                    assert!(state.data_events.contains(&DataEvent::Cancelled));
+                    dev.start_drag(Some(&source), &surface, None, 0);
+                }
+                _ => {
+                    dev.set_selection(Some(&source), serial);
+                    q.roundtrip(&mut state).unwrap();
+                    let offer = state.data_selection.clone().unwrap();
+                    expected_id = offer.id().protocol_id();
+                    match case {
+                        4 => offer.finish(),
+                        5 => offer.set_actions(A::Copy, A::Copy),
+                        6 => offer.set_actions(A::from_bits_retain(8), A::empty()),
+                        7 => offer.set_actions(A::Copy, A::Move),
+                        8 => offer.set_actions(A::Copy | A::Move, A::Copy | A::Move),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let error = conn.protocol_error().unwrap();
+            tx.send((
+                error.code,
+                error.object_interface,
+                error.object_id,
+                expected_id,
+            ))
+            .unwrap();
+            drop(keyboard);
+        });
+        fixture.recv(&rx);
+        let id = fixture
+            .server
+            .with_state(|s| s.surface_resources.surfaces()[0])
+            .unwrap();
+        dispatcher
+            .mutate(|t| seat.set_focused_surface(t, Some(id), false))
+            .unwrap();
+        go.send(()).unwrap();
+        let (code, interface, id, expected_id) = fixture.recv(&rx);
+        let (expected_code, expected_interface) = match case {
+            0 => (
+                wl_data_source::Error::InvalidActionMask as u32,
+                "wl_data_source",
+            ),
+            1 | 2 => (
+                wl_data_source::Error::InvalidSource as u32,
+                "wl_data_source",
+            ),
+            3 => (wl_data_device::Error::UsedSource as u32, "wl_data_device"),
+            4 => (wl_data_offer::Error::InvalidFinish as u32, "wl_data_offer"),
+            5 => (wl_data_offer::Error::InvalidOffer as u32, "wl_data_offer"),
+            6 => (
+                wl_data_offer::Error::InvalidActionMask as u32,
+                "wl_data_offer",
+            ),
+            7 | 8 => (wl_data_offer::Error::InvalidAction as u32, "wl_data_offer"),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            (code, interface.as_str(), id),
+            (expected_code, expected_interface, expected_id),
+            "case {case}"
+        );
+        client.join().unwrap();
+    }
+}
+
+#[test]
+fn real_wl_data_device_drag_origin_release_cancels_and_invalidates_target() {
+    use lawn_compositor::{
+        input::{evdev_codes as ev, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global, wl_seat::create_seat_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    use std::io::Read;
+    use wayland_server::Resource;
+    for destroy_source in [false, true] {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        create_shm_global(&server.handle());
+        let seat = Seat::new();
+        create_seat_global(&server, seat.clone()).unwrap();
+        create_data_device_manager_global(&server, &seat).unwrap();
+        let fixture = Fixture {
+            _main: main,
+            server,
+        };
+        let a = drag_peer(&fixture, 3);
+        let b = drag_peer(&fixture, 3);
+        let resources = fixture
+            .server
+            .with_state(|s| s.surface_resources.clone())
+            .unwrap();
+        let ids: Vec<_> = [&a.0, &b.0]
+            .into_iter()
+            .map(|owner| {
+                resources
+                    .surfaces()
+                    .into_iter()
+                    .find(|id| {
+                        resources
+                            .resource_for_surface(*id)
+                            .unwrap()
+                            .client()
+                            .unwrap()
+                            .id()
+                            == *owner
+                    })
+                    .unwrap()
+            })
+            .collect();
+        dispatcher
+            .mutate(|tree| {
+                for (i, &id) in ids.iter().enumerate() {
+                    tree.reparent_surface_node(id, Some(&scene.root().reference()));
+                    tree.set_surface_position(id, Point::new((i * 40) as i32, 0));
+                }
+                seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+                seat.on_pointer_button(tree, 2_000_000, PointF::new(4., 5.), ev::BTN_LEFT, true);
+            })
+            .unwrap();
+        a.1.send(DragCommand::Sync).unwrap();
+        let serial = fixture
+            .recv(&a.2)
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Button(s, 2, ev::BTN_LEFT, true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        a.1.send(DragCommand::Start(serial)).unwrap();
+        fixture.recv(&a.2);
+        assert!(seat.drag().active());
+        dispatcher
+            .mutate(|tree| seat.on_pointer_motion(tree, 3_000_000, PointF::new(45., 6.), None))
+            .unwrap();
+        b.1.send(DragCommand::Sync).unwrap();
+        let enter = fixture
+            .recv(&b.2)
+            .data
+            .iter()
+            .find_map(|e| match e {
+                DataEvent::Enter(s, 5., 6., true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        b.1.send(DragCommand::Accept(enter)).unwrap();
+        fixture.recv(&b.2);
+        assert!(seat.drag().target_accepts_drop());
+        a.1.send(if destroy_source {
+            DragCommand::DestroySource
+        } else {
+            DragCommand::Release
+        })
+        .unwrap();
+        let a_events = fixture.recv(&a.2).data;
+        assert_eq!(a_events.contains(&DataEvent::Cancelled), !destroy_source);
+        assert!(!seat.drag().active());
+        assert!(!seat.drag().busy());
+        b.1.send(DragCommand::Sync).unwrap();
+        assert!(fixture.recv(&b.2).data.contains(&DataEvent::Leave));
+        b.1.send(DragCommand::Receive).unwrap();
+        let mut fd = File::from(fixture.recv(&b.2).read.unwrap());
+        let mut bytes = Vec::new();
+        fd.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+        dispatcher
+            .mutate(|tree| {
+                seat.on_pointer_button(tree, 4_000_000, PointF::new(45., 6.), ev::BTN_LEFT, false)
+            })
+            .unwrap();
+        for (_, commands, rx, task) in [a, b] {
+            commands.send(DragCommand::Stop).unwrap();
+            fixture.recv(&rx);
+            task.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn real_wl_data_device_cross_client_selection_focus_serial_and_fd_security() {
+    use lawn_compositor::{
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global, wl_seat::create_seat_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    use std::io::Read;
+    use wayland_server::Resource;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_data_device_manager_global(&server, &seat).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let a = drag_peer(&fixture, 3);
+    let b = drag_peer(&fixture, 3);
+    let resources = fixture
+        .server
+        .with_state(|s| s.surface_resources.clone())
+        .unwrap();
+    let ids: Vec<_> = [&a.0, &b.0]
+        .into_iter()
+        .map(|owner| {
+            resources
+                .surfaces()
+                .into_iter()
+                .find(|id| {
+                    resources
+                        .resource_for_surface(*id)
+                        .unwrap()
+                        .client()
+                        .unwrap()
+                        .id()
+                        == *owner
+                })
+                .unwrap()
+        })
+        .collect();
+    dispatcher
+        .mutate(|tree| {
+            for (i, &id) in ids.iter().enumerate() {
+                tree.reparent_surface_node(id, Some(&scene.root().reference()));
+                tree.set_surface_position(id, Point::new((i * 40) as i32, 0));
+            }
+            seat.set_focused_surface(tree, Some(ids[0]), false);
+            seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+        })
+        .unwrap();
+    a.1.send(DragCommand::Sync).unwrap();
+    let serial = fixture
+        .recv(&a.2)
+        .input
+        .iter()
+        .find_map(|e| match e {
+            InputEvent::PEnter(s, 4., 5.) => Some(*s),
+            _ => None,
+        })
+        .unwrap();
+    a.1.send(DragCommand::SetSelection(serial)).unwrap();
+    assert!(
+        fixture
+            .recv(&a.2)
+            .data
+            .contains(&DataEvent::Selection(true))
+    );
+    let source = seat.selection().source().unwrap();
+    b.1.send(DragCommand::Sync).unwrap();
+    assert!(fixture.recv(&b.2).data.is_empty());
+    dispatcher
+        .mutate(|tree| {
+            seat.set_focused_surface(tree, Some(ids[1]), false);
+            seat.on_pointer_motion(tree, 2_000_000, PointF::new(45., 6.), None);
+        })
+        .unwrap();
+    b.1.send(DragCommand::Sync).unwrap();
+    let events = fixture.recv(&b.2);
+    let new_serial = events
+        .input
+        .iter()
+        .find_map(|e| match e {
+            InputEvent::PEnter(s, 5., 6.) => Some(*s),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        events.data,
+        [
+            DataEvent::Offer,
+            DataEvent::Mime("text/plain".into()),
+            DataEvent::Selection(true)
+        ]
+    );
+    b.1.send(DragCommand::SetSelection(serial)).unwrap();
+    assert!(fixture.recv(&b.2).data.contains(&DataEvent::Cancelled));
+    assert!(Rc::ptr_eq(&seat.selection().source().unwrap(), &source));
+    a.1.send(DragCommand::ReceiveSelection).unwrap();
+    let old = fixture.recv(&a.2);
+    assert!(!old.data.iter().any(|e| matches!(e, DataEvent::Send(_))));
+    let mut bytes = Vec::new();
+    File::from(old.read.unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.is_empty());
+    b.1.send(DragCommand::ReceiveSelection).unwrap();
+    let new = fixture.recv(&b.2);
+    a.1.send(DragCommand::Sync).unwrap();
+    assert!(
+        fixture
+            .recv(&a.2)
+            .data
+            .contains(&DataEvent::Send("text/plain".into()))
+    );
+    File::from(new.read.unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"clipboard\x00data");
+    b.1.send(DragCommand::SetSelection(new_serial)).unwrap();
+    assert!(
+        fixture
+            .recv(&b.2)
+            .data
+            .contains(&DataEvent::Selection(true))
+    );
+    assert!(!Rc::ptr_eq(&seat.selection().source().unwrap(), &source));
+    a.1.send(DragCommand::Sync).unwrap();
+    assert!(fixture.recv(&a.2).data.contains(&DataEvent::Cancelled));
+    for (_, commands, rx, task) in [a, b] {
+        commands.send(DragCommand::Stop).unwrap();
+        fixture.recv(&rx);
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn real_wl_data_device_manager_refuses_a_different_native_seat() {
+    use lawn_compositor::{
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global, wl_seat::create_seat_global,
+        },
+    };
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    let first = Seat::new();
+    let second = Seat::new();
+    create_seat_global(&server, first.clone()).unwrap();
+    create_seat_global(&server, second.clone()).unwrap();
+    create_data_device_manager_global(&server, &first).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let names: Vec<_> = globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_seat")
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names.len(), 2);
+        let first: wl_seat::WlSeat = globals.registry().bind(names[0], 8, &q.handle(), ());
+        let second: wl_seat::WlSeat = globals.registry().bind(names[1], 8, &q.handle(), ());
+        let k1 = first.get_keyboard(&q.handle(), ());
+        let k2 = second.get_keyboard(&q.handle(), ());
+        let manager: wl_data_device_manager::WlDataDeviceManager =
+            globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let correct = manager.get_data_device(&first, &q.handle(), ());
+        let wrong = manager.get_data_device(&second, &q.handle(), ());
+        let bad = manager.create_data_source(&q.handle(), ());
+        bad.offer("text/plain".into());
+        let good = manager.create_data_source(&q.handle(), ());
+        good.offer("text/plain".into());
+        let surface = comp.create_surface(&q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        let serial = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::KEnter(s, _) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert!(state.data_events.is_empty());
+        wrong.set_selection(Some(&bad), serial);
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.data_events, [DataEvent::Cancelled]);
+        state.data_events.clear();
+        state.input.clear();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.data_events, [DataEvent::Selection(false)]);
+        let serial = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::KEnter(s, _) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        state.data_events.clear();
+        correct.set_selection(Some(&good), serial);
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(
+            state.data_events,
+            [
+                DataEvent::Offer,
+                DataEvent::Mime("text/plain".into()),
+                DataEvent::Selection(true)
+            ]
+        );
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        correct.release();
+        wrong.release();
+        good.destroy();
+        bad.destroy();
+        k1.release();
+        k2.release();
+        first.release();
+        second.release();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+    });
+    fixture.recv(&rx);
+    let id = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    dispatcher
+        .mutate(|t| second.set_focused_surface(t, Some(id), false))
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(first.selection().source().is_none());
+    assert!(second.selection().source().is_none());
+    dispatcher
+        .mutate(|t| {
+            second.set_focused_surface(t, None, false);
+            first.set_focused_surface(t, Some(id), false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(first.selection().source().is_some());
+    assert!(second.selection().source().is_none());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    client.join().unwrap();
 }
