@@ -683,6 +683,19 @@ Validation: 429 locked tests pass (9 new), fmt/check pass; software Mesa
 real EGL/GLES pixels verified. Native drawer/shaders, color managed working
 space, scene/Wayland integration remain.
 
+## Stage 43 — Original native GLSL programs and GL texture uploader
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/gl_program.cpp/.h | src/render/gl_program.rs | Native glow compile/link and cleanup, original fixed position/texture locations 0/1, cached uniform/attribute hits and misses, actual fragment highp query, byte-identical embedded GLSL combined in original order for clipped/managed layers. Owning EGL context selected for retirement. |
+| src/render/gl_texture.cpp/.h | src/render/gl_texture.rs; texture.rs | Typed native GL texture ownership and source metadata, thread-local weak usage registry (original size classes, label grouping, mipmapped bytes and imported split); original RGBA/BGRA/raw packed 10-bit uploads, ES3/EXT row length or scratch repack, clipped damage with <=16 rectangles or bounding box, invalidated mipmaps; checked byte spans and source-required safe unpack state. Wrong-context/external textures are not uploaded. |
+| Native Mesa GLES regression tests | tests/gl_program_texture.rs | Eight tests: original color/texture/crossfade/managed/resolve GLSL compile and native color draw/clip overflow pixels, failed compile and owner retirement, padded stride and repack exact texture reads, damage/mipmap reset/bounding box, usage/retirement, packed 10-bit raw layout, safe stale unpack state. External shader tested if supported by Mesa. |
+
+Validation: 437 locked tests pass (8 new), locked offline check and fmt
+pass; actual Mesa software GLES compilation/draw/upload/readback verified.
+EGLImage DMA-BUF imports, native render pass and complete EglRenderer scene
+draw/effects remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

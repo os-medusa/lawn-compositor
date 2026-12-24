@@ -32,13 +32,15 @@ pub struct TextureMetadata {
     pub label: std::cell::Cell<Option<&'static str>>,
 }
 
-pub trait Texture {
+pub trait Texture: downcast_rs::Downcast {
     fn metadata(&self) -> &TextureMetadata;
     fn size(&self) -> lawn_toolkit::base::geometry::Size;
     fn format(&self) -> PixelFormat {
         PixelFormat::Rgba8888
     }
 }
+
+downcast_rs::impl_downcast!(Texture);
 
 pub fn labelled(
     texture: Option<Box<dyn Texture>>,

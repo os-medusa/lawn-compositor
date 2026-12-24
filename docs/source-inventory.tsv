@@ -298,12 +298,12 @@ src/render/egl_renderer_draw.cpp	pending	-
 src/render/gaussian_kernel.cpp	pending	-
 src/render/gaussian_kernel.h	pending	-
 src/render/gl_hdr_color.h	pending	-
-src/render/gl_program.cpp	pending	-
-src/render/gl_program.h	pending	-
+src/render/gl_program.cpp	implemented	src/render/gl_program.rs — native GLSL compile/link, fixed attributes, cached locations and source assembly
+src/render/gl_program.h	implemented	src/render/gl_program.rs
 src/render/gl_render_pass.cpp	pending	-
 src/render/gl_render_pass.h	pending	-
-src/render/gl_texture.cpp	pending	-
-src/render/gl_texture.h	pending	-
+src/render/gl_texture.cpp	implemented	src/render/gl_texture.rs — native texture ownership, usage, padded/damaged upload and mipmap reset
+src/render/gl_texture.h	implemented	src/render/gl_texture.rs
 src/render/glass.h	ported	src/render/glass.rs
 src/render/gpu_timer.cpp	pending	-
 src/render/gpu_timer.h	pending	-
