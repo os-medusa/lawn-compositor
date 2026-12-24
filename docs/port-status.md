@@ -1228,3 +1228,14 @@ No live desktop/hardware input verification claimed.
 
 Live Seat, Wayland pointer-constraint protocol objects and physical pointer
 warp delivery remain separate integration work; no live test claimed.
+
+## Stage 74 — Touch device and shortcuts inhibition
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/shortcuts_inhibition.h/.cpp | src/input/shortcuts_inhibition.rs | Source single inhibitor per surface, follows keyboard focus rather than pointer, refuses restricted/shutdown sessions; user break only when active and remains disallowed until click on focused inhibitor's root window. Source duplicate refusal, removal without inactive event, active destruction emits inactive. Uses same Seat projection/root helper and actual weak SurfaceHierarchy registrations; no alternate focus state. |
+| src/input/touch.h/.cpp; src/input/touch_delegate.h | src/input/touch.rs; src/input/touch_delegate.rs | Original per-client contact id and original target surface, motion relative to current target origin wherever pointer moves, accepted-owner filtering, per-surface count and real observer registration, one cancel ends all points, exact frame pending flag and destruction of one targeted surface cancels entire device session. Delegate ownership and explicit shutdown are safe Rust equivalents of source destruction callback/removal, weak expiry prevents dangling observers. |
+| tests/touch_test.cpp; tests/seat_protocol_test.cpp (model contracts) | tests/touch_and_inhibition.rs | Six combined original fixture tests, real committed SHM/scene surfaces and hierarchy observer: contact down/up/motion/frames/cancel/multiple surfaces/subsurface/ownership/destruction, inhibitor focus/gate/break/click/duplicate/shutdown/destroy. |
+
+Seat resource registry and routing, live wl_touch/inhibitor transport, drag
+and real input device dispatch remain separate.

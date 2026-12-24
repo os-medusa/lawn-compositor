@@ -48,7 +48,7 @@ pub struct PointerConstraints {
     pub active_changed: Signal<()>,
     warp: RefCell<Option<Warp>>,
 }
-fn root_surface(tree: &SurfaceHierarchy, mut surface: SurfaceId) -> SurfaceId {
+pub(super) fn root_surface(tree: &SurfaceHierarchy, mut surface: SurfaceId) -> SurfaceId {
     while let Some(parent) = tree.parent_surface(surface) {
         surface = parent;
     }

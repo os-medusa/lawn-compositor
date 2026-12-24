@@ -252,11 +252,11 @@ src/input/seat.cpp	pending	-
 src/input/seat.h	pending	-
 src/input/seat_observer.h	pending	-
 src/input/session_gate.h	implemented	src/input/session_gate.rs — original restricted root/focus/activation/secure sink interface
-src/input/shortcuts_inhibition.cpp	pending	-
-src/input/shortcuts_inhibition.h	pending	-
-src/input/touch.cpp	pending	-
-src/input/touch.h	pending	-
-src/input/touch_delegate.h	pending	-
+src/input/shortcuts_inhibition.cpp	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
+src/input/shortcuts_inhibition.h	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
+src/input/touch.cpp	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat/transport pending
+src/input/touch.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat/transport pending
+src/input/touch_delegate.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat/transport pending
 src/input/touchpad_click.cpp	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
 src/input/touchpad_click.h	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
 src/input/touchpad_settings.cpp	pending	-
@@ -1093,7 +1093,7 @@ tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture group
 tests/temporary_directory.h	pending	-
 tests/text_test.cpp	pending	-
 tests/texture_grid_test.cpp	pending	-
-tests/touch_test.cpp	pending	-
+tests/touch_test.cpp	partial	tests/touch_and_inhibition.rs — original device-level contact/frame/cancel, ownership and actual hit subsurface; Seat contact tracking, drag/secure dispatch pending
 tests/touchpad_click_test.cpp	ported	tests/touchpad_click.rs — original recorded two-finger cases, ellipse, moving/resting thumb and palm edge
 tests/touchpad_settings_test.cpp	pending	-
 tests/touchscreen_settings_test.cpp	pending	-
