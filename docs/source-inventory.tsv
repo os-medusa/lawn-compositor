@@ -727,8 +727,8 @@ src/wayland/protocols/wl_compositor.cpp	ported	src/wayland/protocols/wl_composit
 src/wayland/protocols/wl_compositor.h	ported	src/wayland/protocols/wl_compositor.rs — actual v4 wl_surface/region/buffer/commit/frame/scale and lifecycle
 src/wayland/protocols/wl_data_device_manager.cpp	pending	-
 src/wayland/protocols/wl_data_device_manager.h	pending	-
-src/wayland/protocols/wl_output.cpp	pending	-
-src/wayland/protocols/wl_output.h	pending	-
+src/wayland/protocols/wl_output.cpp	partial	src/wayland/protocols/wl_output.rs — real native v4 metrics/version gates/membership/withdrawal grace/presentation identity; xdg-output and capture/color hooks pending
+src/wayland/protocols/wl_output.h	partial	src/wayland/protocols/wl_output.rs — real native v4 metrics/version gates/membership/withdrawal grace/presentation identity; xdg-output and capture/color hooks pending
 src/wayland/protocols/wl_seat.cpp	pending	-
 src/wayland/protocols/wl_seat.h	pending	-
 src/wayland/protocols/wl_shm.cpp	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
@@ -953,7 +953,7 @@ tests/fake_native_display_delegate.h	pending	-
 tests/fake_renderer.h	pending	-
 tests/foreign_toplevel_list_test.cpp	pending	-
 tests/fractional_scale_pixel_test.cpp	pending	-
-tests/fractional_scale_protocol_test.cpp	partial	tests/wl_shm_protocol.rs; tests/output_metrics.rs — real preferred_scale initial/live views/unmapped/moved, manager/duplicate/child roles; wl_output and xdg-output cases pending
+tests/fractional_scale_protocol_test.cpp	partial	tests/wl_shm_protocol.rs; tests/output_metrics.rs — real preferred_scale initial/live views/unmapped/moved, manager/duplicate/child roles; core wl_output wired Stage 89; xdg-output cases pending
 tests/genie_test.cpp	implemented	tests/genie.rs — source geometry, envelope, reverse and actual native grid pixel test
 tests/gpu_boost_policy_test.cpp	pending	-
 tests/greetd_backend_test.cpp	pending	-
@@ -1084,7 +1084,7 @@ tests/show_desktop_test.cpp	pending	-
 tests/sleep_lock_test.cpp	pending	-
 tests/status_item_protocol_test.cpp	pending	-
 tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs — role/layout/hierarchy, real scene node ownership and visibility, SHM fixtures; live rendering pending
-tests/subsurface_output_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — original native sync/desync/position/stack/inert roles and all eight invalid relationship errors; output protocol and rendered presentation pending
+tests/subsurface_output_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — original native sync/desync/position/stack/inert roles and all eight invalid relationship errors; native core output metrics/version/membership/withdrawal wired Stage 89; xdg-output and rendered presentation pending
 tests/surface_blur_protocol_test.cpp	pending	-
 tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs; tests/surface_observer.rs; tests/surface_scene.rs; tests/surface_texture.rs — state, real SHM upload/fault, mapping, scene, visibility and lifecycle; native GPU/protocol pending
 tests/switcher_gpu_pixel_test.cpp	pending	-

@@ -1404,3 +1404,14 @@ and source validation drive all resource errors.
 
 Actual wl_output/xdg-output metric advertisements, membership and native display
 backend supply remain next; source scale calculator now exists on same hierarchy.
+
+## Stage 89 — Native core wl_output v4
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_output.h/.cpp (core output subset) | src/wayland/protocols/wl_output.rs | Real native global with source selected mode/physical metrics, client-scaled origin, transform/subpixel, preferred/current flags, integer scale and versioned name/description/done. Actual per-client native binding with presentation-output Rc identity and weak actual surface membership (logical geometry/visibility), full and moved-only enter/leave updates. Updates omit initial-only names. Withdrawal marks inactive, sends leaves, disables native global, retains it three seconds for late bind, then removes native global/state on existing Toolkit timer; old resources become inert. Output owner teardown stops timers. |
+| tests/subsurface_output_protocol_test.cpp and tests/fractional_scale_protocol_test.cpp (core output subset) | tests/wl_shm_protocol.rs | Two real wire tests: all four versions and source per-client scaled origin/update event order, presentation identity; actual mapped scene surface membership/leave and moved-only refresh, delayed withdrawal allows late bind while inert and existing/late resources release safely after timer. |
+
+Source xdg-output extension ordering, output color/capture state and actual
+display-backend/top-level frame integration remain separate. Output views
+are supplied to the same actual hierarchy by the host, as in the source.

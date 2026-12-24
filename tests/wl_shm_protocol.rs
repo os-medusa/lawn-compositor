@@ -37,6 +37,8 @@ struct ClientState {
     releases: u32,
     frames: Vec<u32>,
     preferred_scales: Vec<u32>,
+    output_events: Vec<OutputEvent>,
+    surface_outputs: Vec<bool>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -413,7 +415,22 @@ macro_rules! empty_dispatch {
     };
 }
 empty_dispatch!(wl_compositor::WlCompositor, wl_compositor::Event);
-empty_dispatch!(wl_surface::WlSurface, wl_surface::Event);
+impl wayland_client::Dispatch<wl_surface::WlSurface, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { .. } => state.surface_outputs.push(true),
+            wl_surface::Event::Leave { .. } => state.surface_outputs.push(false),
+            _ => {}
+        }
+    }
+}
 empty_dispatch!(wl_region::WlRegion, wl_region::Event);
 impl wayland_client::Dispatch<wl_callback::WlCallback, ()> for ClientState {
     fn event(
@@ -1588,5 +1605,250 @@ fn original_fractional_scale_child_created_before_parent_role_gets_recommendatio
         fixture.pump();
         thread::yield_now();
     }
+    client.join().unwrap();
+}
+
+use wayland_client::protocol::wl_output;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutputEvent {
+    Geometry(i32, i32, i32, i32, String, String),
+    Mode(u32, i32, i32, i32),
+    Scale(i32),
+    Name(String),
+    Description(String),
+    Done,
+}
+impl wayland_client::Dispatch<wl_output::WlOutput, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            wl_output::Event::Geometry {
+                x,
+                y,
+                physical_width,
+                physical_height,
+                make,
+                model,
+                ..
+            } => OutputEvent::Geometry(x, y, physical_width, physical_height, make, model),
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } => OutputEvent::Mode(flags.into(), width, height, refresh),
+            wl_output::Event::Scale { factor } => OutputEvent::Scale(factor),
+            wl_output::Event::Name { name } => OutputEvent::Name(name),
+            wl_output::Event::Description { description } => OutputEvent::Description(description),
+            wl_output::Event::Done => OutputEvent::Done,
+            _ => return,
+        };
+        state.output_events.push(event);
+    }
+}
+#[test]
+fn original_native_output_metrics_versions_updates_and_scaled_client() {
+    use lawn_compositor::compositor::{
+        output::{Output, OutputTransform, Subpixel},
+        output_scale::OutputScale,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    for version in 1..=4 {
+        let fixture = Fixture::new(false);
+        let mut metrics = Output {
+            position: Point::new(20, 30),
+            physical_size_mm: Size::new(600, 340),
+            pixel_size: Size::new(1920, 1080),
+            make: "Medusa".into(),
+            model: "Panel".into(),
+            refresh_milli_hz: 60000,
+            preferred: true,
+            subpixel: Subpixel::HorizontalRgb,
+            scale: OutputScale::from_numerator(180).unwrap(),
+            name: "Lawn-1".into(),
+            description: "Display".into(),
+            transform: OutputTransform::Rotate90,
+            ..Output::default()
+        };
+        let registry = fixture.server.with_state(|s| s.outputs.clone()).unwrap();
+        let id = registry.create(
+            &fixture.server.handle(),
+            metrics.clone(),
+            fixture._main.event_loop(),
+        );
+        let (s, peer) = UnixStream::pair().unwrap();
+        let client_id = fixture.server.insert_client(s).unwrap().id();
+        fixture.server.set_client_scale(&client_id, 2.0);
+        fixture
+            .server
+            .set_output_origin(&client_id, Some(Rc::new(|| Point::new(5, 10))));
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let _output: wl_output::WlOutput =
+                globals.bind(&q.handle(), version..=version, ()).unwrap();
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.output_events)).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(state.output_events).unwrap();
+            permit.recv().unwrap();
+        });
+        let mut expected = vec![
+            OutputEvent::Geometry(30, 40, 600, 340, "Medusa".into(), "Panel".into()),
+            OutputEvent::Mode(3, 1920, 1080, 60000),
+        ];
+        if version >= 2 {
+            expected.push(OutputEvent::Scale(2));
+        }
+        if version >= 4 {
+            expected.push(OutputEvent::Name("Lawn-1".into()));
+            expected.push(OutputEvent::Description("Display".into()));
+        }
+        if version >= 2 {
+            expected.push(OutputEvent::Done);
+        }
+        assert_eq!(fixture.recv(&rx), expected, "version {version}");
+        let mut bound = 0;
+        registry.for_each_output_binding(&client_id, &metrics.presentation, |resource| {
+            bound += 1;
+            assert_eq!(
+                registry.output_name_from_resource(&resource).as_deref(),
+                Some("Lawn-1")
+            );
+        });
+        assert_eq!(bound, 1);
+        metrics.position = Point::new(30, 50);
+        metrics.scale = OutputScale::from_numerator(120).unwrap();
+        metrics.preferred = false;
+        metrics.refresh_milli_hz = 75000;
+        assert!(registry.update(&fixture.server, id, metrics));
+        go.send(()).unwrap();
+        let mut updated = vec![
+            OutputEvent::Geometry(50, 80, 600, 340, "Medusa".into(), "Panel".into()),
+            OutputEvent::Mode(1, 1920, 1080, 75000),
+        ];
+        if version >= 2 {
+            updated.push(OutputEvent::Scale(1));
+            updated.push(OutputEvent::Done);
+        }
+        assert_eq!(fixture.recv(&rx), updated, "version {version}");
+        go.send(()).unwrap();
+        client.join().unwrap();
+    }
+}
+#[test]
+fn original_native_output_membership_moved_surface_and_withdrawal_grace() {
+    use lawn_compositor::{
+        compositor::output::Output, scene::scene::Scene,
+        wayland::protocols::wl_compositor::create_compositor_global,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let registry = server.with_state(|s| s.outputs.clone()).unwrap();
+    let id = registry.create(
+        &server.handle(),
+        Output {
+            pixel_size: Size::new(100, 100),
+            name: "test-output".into(),
+            ..Output::default()
+        },
+        main.event_loop(),
+    );
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let output: wl_output::WlOutput = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let stale = globals
+            .contents()
+            .clone_list()
+            .iter()
+            .find(|g| g.interface == "wl_output")
+            .unwrap()
+            .name;
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(20 * 20 * 4);
+        let pool = shm.create_pool(f.as_fd(), 20 * 20 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 20, 20, 80, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        for _ in 0..4 {
+            q.roundtrip(&mut state).unwrap();
+            tx.send(state.surface_outputs.clone()).unwrap();
+            permit.recv().unwrap();
+        }
+        let count = state.output_events.len();
+        let late: wl_output::WlOutput = globals.registry().bind(stale, 4, &q.handle(), ());
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.output_events.len(), count); // withdrawn, not yet destroyed, stays inert
+        tx.send(state.surface_outputs.clone()).unwrap();
+        permit.recv().unwrap();
+        late.release();
+        output.release();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(state.surface_outputs).unwrap();
+    });
+    assert!(fixture.recv(&rx).is_empty());
+    let resources = fixture
+        .server
+        .with_state(|s| s.surface_resources.clone())
+        .unwrap();
+    let surface = resources.surfaces()[0];
+    dispatcher
+        .mutate(|tree| tree.reparent_surface_node(surface, Some(&scene.root().reference())))
+        .unwrap();
+    registry.update_membership(id, &dispatcher, &resources);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [true]);
+    dispatcher
+        .mutate(|tree| tree.set_surface_position(surface, Point::new(200, 200)))
+        .unwrap();
+    registry.update_moved_membership(id, &dispatcher, &resources, &[surface]);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [true, false]);
+    dispatcher
+        .mutate(|tree| tree.set_surface_position(surface, Point::new(10, 10)))
+        .unwrap();
+    registry.update_moved_membership(id, &dispatcher, &resources, &[surface]);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [true, false, true]);
+    assert!(registry.remove(&fixture.server.handle(), id).unwrap());
+    assert!(registry.contains(id) && registry.metrics(id).is_none());
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [true, false, true, false]);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while registry.contains(id) {
+        assert!(Instant::now() < deadline, "output grace timer");
+        fixture._main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [true, false, true, false]);
     client.join().unwrap();
 }

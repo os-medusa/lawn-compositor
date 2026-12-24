@@ -3,6 +3,7 @@
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
 pub mod wl_compositor;
+pub mod wl_output;
 pub mod wl_shm;
 pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
@@ -29,6 +30,7 @@ struct BufferBinding {
 pub struct ProtocolState {
     pub surfaces: SurfaceDispatcher,
     pub surface_resources: wl_compositor::SurfaceResources,
+    pub outputs: wl_output::OutputRegistry,
     surface_error: RefCell<Option<io::Error>>,
     server: Weak<Server<Self>>,
     packed_rgb10_shm: bool,
@@ -46,6 +48,7 @@ impl ProtocolState {
         let server = Server::new(Self {
             surfaces,
             surface_resources: wl_compositor::SurfaceResources::default(),
+            outputs: wl_output::OutputRegistry::default(),
             surface_error: RefCell::default(),
             server: Weak::new(),
             packed_rgb10_shm,
@@ -131,5 +134,11 @@ impl ProtocolState {
             binding.buffer.buffer().clear_release_callback();
             binding.buffer.buffer().clear_fault_callback();
         }
+    }
+}
+
+impl Drop for ProtocolState {
+    fn drop(&mut self) {
+        self.outputs.clear(); // cancel removed-output timers even if host retained registry
     }
 }
