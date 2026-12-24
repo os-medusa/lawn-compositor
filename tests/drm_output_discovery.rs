@@ -1,0 +1,284 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! QueryOutputs source branch coverage, using real drm-rs native mode types
+//! and recording resource snapshots. Native hardware is not exposed.
+use drm_ffi::{DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY, drm_mode_modeinfo};
+use lawn_compositor::backend::drm::{
+    drm_output_discovery::*,
+    drm_plane::DrmPlane,
+    drm_properties::{DrmPropertyMap, Property},
+    drm_selection::ConnectorInfo,
+};
+use lawn_toolkit::base::geometry::Size;
+use smithay::{
+    backend::allocator::Fourcc,
+    reexports::drm::{
+        self,
+        control::{
+            Mode,
+            connector::{Interface, State, SubPixel},
+        },
+    },
+};
+use std::{
+    collections::BTreeMap,
+    os::fd::{AsFd, BorrowedFd},
+    os::unix::net::UnixStream,
+};
+const XRGB: u32 = Fourcc::Xrgb8888 as u32;
+const ARGB: u32 = Fourcc::Argb8888 as u32;
+
+fn mode(clock: u32, preferred: bool) -> Mode {
+    drm_mode_modeinfo {
+        hdisplay: 1920,
+        vdisplay: 1080,
+        htotal: 2200,
+        vtotal: 1125,
+        clock,
+        type_: if preferred {
+            drm_ffi::DRM_MODE_TYPE_PREFERRED
+        } else {
+            0
+        },
+        ..Default::default()
+    }
+    .into()
+}
+fn props(names: &[&str]) -> DrmPropertyMap {
+    let mut props = DrmPropertyMap::default();
+    for (i, name) in names.iter().enumerate() {
+        props.insert(*name, i as u32 + 1, 0);
+    }
+    props
+}
+fn connector(id: u32, type_id: u32, mask: u32, current: u32) -> ConnectorSnapshot {
+    ConnectorSnapshot {
+        info: ConnectorInfo {
+            id,
+            interface: Interface::DisplayPort,
+            type_id,
+            connection: State::Connected,
+            mode_count: 2,
+            non_desktop: false,
+        },
+        modes: vec![mode(148500, false), mode(297000, true)],
+        possible_crtcs: mask,
+        current_crtc: current,
+        physical_size_mm: Size::new(600, 340),
+        subpixel: SubPixel::HorizontalRgb,
+        properties: props(&["CRTC_ID"]),
+        edid: vec![0xff, 0, 0xff],
+        path: Vec::new(),
+    }
+}
+fn plane(id: u32, kind: u32, mask: u32, formats: &[u32]) -> DrmPlane {
+    DrmPlane {
+        id,
+        plane_type: kind,
+        possible_crtcs: mask,
+        properties: props(DrmPlane::REQUIRED_PROPERTIES),
+        formats: formats
+            .iter()
+            .map(|&f| (f, vec![0]))
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+fn snapshot() -> DrmProbeSnapshot {
+    DrmProbeSnapshot {
+        connectors: vec![connector(20, 2, 0b11, 200), connector(10, 1, 0b01, 100)],
+        crtcs: vec![
+            CrtcSnapshot {
+                id: 100,
+                index: 0,
+                properties: props(&["MODE_ID", "ACTIVE"]),
+            },
+            CrtcSnapshot {
+                id: 200,
+                index: 1,
+                properties: props(&["MODE_ID", "ACTIVE"]),
+            },
+        ],
+        planes: vec![
+            plane(50, DRM_PLANE_TYPE_OVERLAY, 0b11, &[XRGB]),
+            plane(1000, DRM_PLANE_TYPE_PRIMARY, 0b01, &[XRGB, ARGB]),
+            plane(2000, DRM_PLANE_TYPE_PRIMARY, 0b10, &[XRGB, ARGB]),
+        ],
+    }
+}
+#[test]
+fn discovery_preserves_connected_enumeration_modes_and_claims_shared_plane_once() {
+    let s = snapshot();
+    let result = discover_outputs(&s, &[], XRGB, 0, true);
+    assert!(result.succeeded);
+    assert_eq!(result.outputs.len(), 2);
+    assert_eq!(result.outputs[0].scanout.connector_id, 20);
+    assert_eq!(result.outputs[0].scanout.crtc_id, 200);
+    assert_eq!(result.outputs[0].primary_plane_id, 2000);
+    assert_eq!(
+        result.outputs[0]
+            .scanout
+            .planes
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![2000, 50]
+    );
+    assert_eq!(
+        result.outputs[1]
+            .scanout
+            .planes
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        vec![1000]
+    );
+    assert_eq!(result.outputs[0].mode.clock(), 297000);
+    assert_eq!(result.outputs[0].modes.len(), 2);
+    assert_eq!(result.outputs[0].scanout.mode_size, Size::new(1920, 1080));
+    assert_eq!(result.outputs[0].physical_size_mm, Size::new(600, 340));
+    assert_eq!(result.outputs[0].subpixel, SubPixel::HorizontalRgb);
+    assert!(result.outputs[0].allow_hdr);
+}
+#[test]
+fn primary_format_fallback_only_when_every_primary_supports_argb() {
+    let mut s = snapshot();
+    s.planes[1].formats.remove(&XRGB);
+    assert_eq!(discover_outputs(&s, &[], XRGB, 0, false).format, ARGB);
+    s.planes[2].formats.remove(&ARGB);
+    assert_eq!(discover_outputs(&s, &[], XRGB, 0, false).format, XRGB);
+    assert_eq!(discover_outputs(&s, &[], ARGB, 0, false).format, ARGB);
+}
+#[test]
+fn mst_path_uses_base_connector_name_latin1_and_preserves_original_hdr_cap() {
+    let mut s = snapshot();
+    let mut base = connector(99, 7, 0, 0);
+    base.info.connection = State::Disconnected;
+    s.connectors.push(base);
+    s.connectors[0].path = b"mst:99-2-\xe9\0ignored".to_vec();
+    s.connectors[0].properties.insert_property(
+        "max bpc",
+        Property {
+            id: 99,
+            value: 12,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE,
+            range: Some((8, 12)),
+            ..Default::default()
+        },
+    );
+    let previous = [PreviousOutput {
+        connector_id: 20,
+        crtc_id: 200,
+        primary_plane_id: 2000,
+        enabled: true,
+        hdr_original_max_bpc: Some(8),
+    }];
+    let result = discover_outputs(&s, &previous, ARGB, 0, false);
+    assert!(result.succeeded);
+    let first = &result.outputs[0];
+    assert_eq!(first.name, "DP-2");
+    assert_eq!(first.port_path, "DP-7-2-é");
+    assert_eq!(first.edid, vec![0xff, 0, 0xff]);
+    assert_eq!(first.scanout.connector_properties.value("max bpc"), 8);
+    assert!(!first.allow_hdr);
+    s.connectors[0].path = b"mst:invalid-2".to_vec();
+    assert_eq!(
+        discover_outputs(&s, &[], ARGB, 0, false).outputs[0].port_path,
+        "DP-2"
+    );
+}
+#[test]
+fn discovery_retains_enabled_route_and_omits_unroutable_and_vr_heads() {
+    let mut s = snapshot();
+    s.connectors.insert(0, connector(30, 3, 0b11, 0));
+    let mut vr = connector(40, 4, 0b11, 0);
+    vr.info.non_desktop = true;
+    s.connectors.push(vr);
+    let previous = [
+        PreviousOutput {
+            connector_id: 20,
+            crtc_id: 200,
+            primary_plane_id: 2000,
+            enabled: true,
+            ..Default::default()
+        },
+        PreviousOutput {
+            connector_id: 10,
+            crtc_id: 100,
+            primary_plane_id: 1000,
+            enabled: true,
+            ..Default::default()
+        },
+    ];
+    let result = discover_outputs(&s, &previous, XRGB, 0, false);
+    assert!(result.succeeded);
+    assert_eq!(
+        result
+            .outputs
+            .iter()
+            .map(|o| o.scanout.connector_id)
+            .collect::<Vec<_>>(),
+        vec![20, 10]
+    );
+    assert_eq!(
+        result.rejected,
+        vec![("DP-3".into(), OutputRejection::NoFreeRoute)]
+    );
+}
+#[test]
+fn discovery_rejects_missing_properties_and_invalid_refresh() {
+    let mut s = snapshot();
+    s.connectors[0].properties = DrmPropertyMap::default();
+    s.crtcs[1].properties = DrmPropertyMap::default();
+    let result = discover_outputs(&s, &[], XRGB, 0, false);
+    assert!(!result.succeeded);
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(
+        result.rejected,
+        vec![(
+            "DP-2".into(),
+            OutputRejection::MissingAtomicProperties(vec![
+                "CRTC_ID".into(),
+                "MODE_ID".into(),
+                "ACTIVE".into()
+            ])
+        )]
+    );
+    s.connectors[0].modes = vec![
+        drm_mode_modeinfo {
+            hdisplay: 1920,
+            vdisplay: 1080,
+            ..Default::default()
+        }
+        .into(),
+    ];
+    let result = discover_outputs(&s, &[], XRGB, 0, false);
+    assert!(!result.succeeded);
+    assert_eq!(
+        result.rejected,
+        vec![("DP-2".into(), OutputRejection::InvalidRefresh)]
+    );
+}
+#[test]
+fn empty_topology_and_no_compatible_route_distinguished() {
+    let mut s = snapshot();
+    s.planes.clear();
+    assert!(!discover_outputs(&s, &[], XRGB, 0, false).succeeded);
+    s.connectors.clear();
+    assert!(discover_outputs(&s, &[], XRGB, 0, false).succeeded);
+    assert!(!discover_outputs(&s, &[], XRGB, 1, false).succeeded);
+}
+#[test]
+fn native_resource_read_failure_is_not_a_successful_empty_topology() {
+    struct TestDevice(UnixStream);
+    impl AsFd for TestDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+    impl drm::Device for TestDevice {}
+    impl drm::control::Device for TestDevice {}
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    assert!(read_drm_snapshot(&TestDevice(fd)).is_err());
+}

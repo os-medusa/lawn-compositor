@@ -61,7 +61,7 @@ src/auth/pam_backend.h	pending	-
 src/auth/secret.h	pending	-
 src/backend/drm/amdgpu_boost.cpp	pending	-
 src/backend/drm/amdgpu_boost.h	pending	-
-src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, single token-preserving pageflip source; backend/output creation pending
+src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, token-preserving pageflip and queryOutputs native resource discovery; actual backend/output creation pending
 src/backend/drm/drm_backend.h	pending	-
 src/backend/drm/drm_commit_coordinator.cpp	ported	src/backend/drm/drm_commit_coordinator.rs — original two-phase TEST_ONLY and commit publication, revision and invalidation
 src/backend/drm/drm_commit_coordinator.h	ported	src/backend/drm/drm_commit_coordinator.rs — original statuses and diagnostic strings
@@ -81,7 +81,7 @@ src/backend/drm/drm_mode_fallback_planner.h	ported	src/backend/drm/drm_mode_fall
 src/backend/drm/drm_multi_device_planner.cpp	ported	src/backend/drm/drm_multi_device_planner.rs — original device transaction rollback, cross-GPU choice, tiled grouping and clone eligibility
 src/backend/drm/drm_multi_device_planner.h	ported	src/backend/drm/drm_multi_device_planner.rs — source policy and shared CPU copy bound
 src/backend/drm/drm_output.cpp	partial	src/backend/drm/submitted_frame.rs — original queued/pending/current frame ownership and release fences, matching flip presentation; actual output scheduler/render/native GBM pending
-src/backend/drm/drm_output.h	partial	src/backend/drm/submitted_frame.rs — submitted/queued frame contract and safe storage guards; remaining output lifecycle pending
+src/backend/drm/drm_output.h	partial	src/backend/drm/submitted_frame.rs — submitted/queued frame ownership and prepared native output config; remaining output lifecycle pending
 src/backend/drm/drm_plane.cpp	ported	src/backend/drm/drm_plane.rs — original format/modifier and CRTC compatibility
 src/backend/drm/drm_plane.h	ported	src/backend/drm/drm_plane.rs — original raw properties and capabilities
 src/backend/drm/drm_properties.cpp	ported	src/backend/drm/drm_properties.rs — native property flags/range/enums, original HDR/SDR connector contract and HDR10 bytes

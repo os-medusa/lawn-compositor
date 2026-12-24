@@ -601,6 +601,18 @@ Validation: 365 locked tests pass (7 new); locked offline check and fmt
 pass. Native connector enumeration and display publication will use these
 policies, the original route planner and the existing native plane reader.
 
+## Stage 36 — Native DRM output discovery and prepared routes
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_backend.cpp (queryOutputs), drm_output.h (Config) | src/backend/drm/drm_output_discovery.rs | Actual drm-rs resource_handles, forced connector probe, encoder masks in resource order, current CRTC, mode and physical/subpixel properties; raw connector/CRTC properties and EDID/PATH blobs. Distinguish unreadable resources from empty topology. Source primary-format fallback, previous enabled/primary priority and route alternatives, original connector order and claim non-primary planes once, original HDR max-bpc cap and Latin1 MST base path, validate refresh and required properties before exposing prepared config. |
+| Original queryOutputs branches | tests/drm_output_discovery.rs | 7 regressions exercise recording resource snapshots: shared overlay ownership, preferred mode, format fallback, prior route priority, EDID/Latin1 MST/HDR cap, invalid refresh/missing properties and unroutable vs disconnected/non-desktop. Actual native resource query fails correctly on a non-DRM descriptor. |
+
+Validation: 372 locked tests pass (7 new); locked offline check and fmt
+pass. The produced NativeOutputConfig is a real typed preparation result;
+actual DrmOutput creation, resource generation/hotplug, rendering scheduler,
+and device hardware verification remain pending.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
