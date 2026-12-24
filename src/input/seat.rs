@@ -9,12 +9,17 @@
 //! Seat's native keyboard, focus/observer and shared input policy. Pointer and
 //! touch dispatch, drag/selection and device/protocol binding are other source
 //! sections; they must use this same Seat, never another keyboard state.
+use super::types::fuzzy_equal;
 use super::{
     cursor_shape::CursorShape,
+    hit_test::{TargetSurface, find_target_surface_in},
     key_translator::{DeliveredKeys, KeyTranslator},
     keyboard::Keyboard,
     keyboard_delegate::PressedKeys,
+    pointer::Pointer,
     pointer_constraints::{PointerConstraintSeat, PointerConstraints},
+    pointer_gesture_delegate::{GestureType, GestureUpdate},
+    relative_pointer_delegate::RelativeMotion,
     seat_observer::{SeatObserver, SeatObserverId},
     session_gate::SessionGate,
     shortcuts_inhibition::ShortcutsInhibition,
@@ -28,6 +33,7 @@ use crate::compositor::{
     sub_surface::{SurfaceHierarchy, SurfaceId},
     surface_observer::{ObserverId, SurfaceObserver},
 };
+use crate::scene::node::NodeRef;
 use lawn_toolkit::base::geometry::PointF;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
@@ -35,6 +41,11 @@ use std::{
     rc::{Rc, Weak},
 };
 type KeyFilter = Rc<dyn Fn(Timestamp, u32, bool) -> bool>;
+struct PointerTarget {
+    root: Option<NodeRef>,
+    location: PointF,
+    target: Option<TargetSurface>,
+}
 struct ObserverEntry {
     id: SeatObserverId,
     observer: Weak<dyn SeatObserver>,
@@ -51,6 +62,12 @@ pub struct Seat {
     observers: RefCell<Vec<ObserverEntry>>,
     next_observer: Cell<u64>,
     keyboards: RefCell<Vec<Weak<Keyboard>>>,
+    pointers: RefCell<Vec<Weak<Pointer>>>,
+    cursor_container: RefCell<Option<NodeRef>>,
+    pointer_location: Cell<PointF>,
+    in_pointer_motion: Cell<bool>,
+    pointer_target: RefCell<Option<PointerTarget>>,
+    cursor_hidden_by_touch: Cell<bool>,
     session_gate: RefCell<Option<Rc<dyn SessionGate>>>,
     focused_surface: Cell<Option<SurfaceId>>,
     focus_borrowed: Cell<bool>,
@@ -96,6 +113,12 @@ impl Seat {
                 observers: RefCell::default(),
                 next_observer: Cell::new(0),
                 keyboards: RefCell::default(),
+                pointers: RefCell::default(),
+                cursor_container: RefCell::default(),
+                pointer_location: Cell::new(PointF::default()),
+                in_pointer_motion: Cell::new(false),
+                pointer_target: RefCell::default(),
+                cursor_hidden_by_touch: Cell::new(false),
                 session_gate: RefCell::default(),
                 focused_surface: Cell::new(None),
                 focus_borrowed: Cell::new(false),
@@ -463,11 +486,13 @@ impl Seat {
     pub fn cursor_position(&self) -> PointF {
         self.cursor_position.get()
     }
-    pub fn update_cursor_position(&self, position: PointF) {
+    pub fn update_cursor_position(&self, tree: &mut SurfaceHierarchy, position: PointF) {
         if self.was_shutdown() {
             return;
         }
         self.cursor_position.set(position);
+        self.for_pointers(|p| p.set_cursor_position(tree, position));
+        self.finish_pointer_resource_destruction(tree);
         self.notify_observers(|o| o.on_cursor_position_changed(self));
     }
     pub fn compositor_cursor_shape(&self) -> CursorShape {
@@ -489,6 +514,288 @@ impl Seat {
     pub fn notify_cursor_changed(&self) {
         self.notify_observers(|o| o.on_cursor_changed(self));
     }
+
+    pub(super) fn add_pointer(&self, pointer: &Rc<Pointer>) {
+        let weak = Rc::downgrade(pointer);
+        let mut pointers = self.pointers.borrow_mut();
+        pointers.retain(|p| p.strong_count() != 0);
+        if !pointers.iter().any(|p| p.ptr_eq(&weak)) {
+            pointers.push(weak);
+        }
+    }
+    pub(super) fn remove_pointer(&self, pointer: &Weak<Pointer>) {
+        self.pointers.borrow_mut().retain(|p| !p.ptr_eq(pointer));
+    }
+    fn for_pointers(&self, mut callback: impl FnMut(&Pointer)) {
+        let snapshot = self.pointers.borrow().clone();
+        for key in snapshot {
+            let live = self.pointers.borrow().iter().any(|p| p.ptr_eq(&key));
+            if live {
+                if let Some(pointer) = key.upgrade() {
+                    callback(&pointer);
+                }
+            }
+        }
+    }
+    pub fn finish_pointer_resource_destruction(&self, tree: &mut SurfaceHierarchy) {
+        self.for_pointers(|pointer| {
+            if pointer.destruction_requested() {
+                pointer.shutdown(tree);
+            }
+        });
+    }
+    pub fn pointer_focus(&self) -> Option<SurfaceId> {
+        self.pointers
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|p| p.focused_surface())
+    }
+    pub fn cursor_container(&self) -> Option<NodeRef> {
+        self.cursor_container.borrow().clone()
+    }
+    pub fn set_cursor_container(&self, container: Option<NodeRef>) {
+        *self.cursor_container.borrow_mut() = container;
+    }
+    pub fn has_client_cursor(&self) -> bool {
+        self.pointers
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|p| p.cursor_surface().is_some())
+    }
+    pub fn has_client_cursor_request(&self) -> bool {
+        self.pointers
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|p| p.has_cursor_request())
+    }
+    pub fn client_cursor_shape(&self) -> Option<CursorShape> {
+        self.pointers
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|p| p.has_cursor_request())
+            .and_then(|p| p.cursor_shape())
+    }
+    pub fn cursor_hidden_by_touch(&self) -> bool {
+        self.cursor_hidden_by_touch.get()
+    }
+    pub fn set_cursor_hidden_by_touch(&self, tree: &mut SurfaceHierarchy, hidden: bool) {
+        if self.cursor_hidden_by_touch.replace(hidden) == hidden {
+            return;
+        }
+        if hidden {
+            self.clear_pointer_focus(tree);
+        }
+        self.notify_cursor_changed();
+    }
+    pub fn clear_pointer_focus(&self, tree: &mut SurfaceHierarchy) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.for_pointers(|p| p.clear_focus(tree));
+        self.finish_pointer_resource_destruction(tree);
+        self.pointer_constraints.update(tree, self);
+    }
+    pub fn pointer_location(&self) -> PointF {
+        self.pointer_location.get()
+    }
+    pub fn begin_pointer_motion(&self) {
+        self.in_pointer_motion.set(true);
+        self.pointer_target.borrow_mut().take();
+    }
+    pub fn end_pointer_motion(&self) {
+        self.in_pointer_motion.set(false);
+        self.pointer_target.borrow_mut().take();
+    }
+    pub fn pointer_target_at(
+        &self,
+        tree: &SurfaceHierarchy,
+        root: Option<&NodeRef>,
+        location: PointF,
+    ) -> Option<TargetSurface> {
+        if self.in_pointer_motion.get() {
+            if let Some(cached) = self.pointer_target.borrow().as_ref() {
+                if cached.root.as_ref() == root
+                    && fuzzy_equal(cached.location, location)
+                    && cached
+                        .target
+                        .is_none_or(|t| tree.surface(t.surface).is_some())
+                {
+                    return cached.target;
+                }
+            }
+        }
+        let target = find_target_surface_in(tree, root, location);
+        if self.in_pointer_motion.get() {
+            *self.pointer_target.borrow_mut() = Some(PointerTarget {
+                root: root.cloned(),
+                location,
+                target,
+            });
+        }
+        target
+    }
+    pub fn on_pointer_motion(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        location: PointF,
+        relative: Option<&RelativeMotion>,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.pointer_location.set(location);
+        self.for_pointers(|p| p.on_pointer_motion(tree, timestamp, location, relative));
+        self.finish_pointer_resource_destruction(tree);
+        self.pointer_constraints.update(tree, self);
+    }
+    pub fn on_pointer_button(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        location: PointF,
+        button: u32,
+        pressed: bool,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.pointer_location.set(location);
+        if pressed {
+            self.key_translator.borrow_mut().flush_modifiers(timestamp);
+        }
+        let changed = button_flag_from_evdev(button);
+        if changed == 0 {
+            return;
+        }
+        self.update_pointer_button_state(button, pressed);
+        if pressed && self.pointer_grab_surface.get().is_none() {
+            // Use the actual input root when restricted so an activation or
+            // implicit grab cannot inspect or retain a desktop surface.
+            let gate = self.session_gate();
+            let root = super::hit_test::input_root_for(Some(tree), gate.as_deref());
+            let target = find_target_surface_in(tree, root.as_ref(), location)
+                .map(|t| t.surface)
+                .filter(|&s| self.allows_focus(Some(s)));
+            self.set_pointer_grab_surface(tree, target);
+        }
+        self.for_pointers(|p| {
+            p.on_pointer_button(
+                tree,
+                timestamp,
+                self.pointer_location.get(),
+                changed,
+                pressed,
+            )
+        });
+        self.finish_pointer_resource_destruction(tree);
+        if pressed {
+            self.shortcuts_inhibition.on_pointer_pressed(
+                tree,
+                self,
+                self.pointer_grab_surface.get(),
+            );
+            self.pointer_constraints.on_pointer_pressed(
+                tree,
+                self,
+                self.pointer_grab_surface.get(),
+            );
+        }
+        self.pointer_constraints.update(tree, self);
+        self.end_pointer_grab_if_released(tree);
+    }
+    pub fn release_pointer_button(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        button: u32,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        let changed = button_flag_from_evdev(button);
+        self.update_pointer_button_state(button, false);
+        self.for_pointers(|p| p.release_pressed_buttons(timestamp, changed));
+        self.finish_pointer_resource_destruction(tree);
+        self.end_pointer_grab_if_released(tree);
+    }
+    pub fn on_pointer_axis(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        location: PointF,
+        offset: PointF,
+        discrete: bool,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.pointer_location.set(location);
+        self.key_translator.borrow_mut().flush_modifiers(timestamp);
+        self.for_pointers(|p| {
+            p.on_pointer_axis(
+                tree,
+                timestamp,
+                self.pointer_location.get(),
+                offset,
+                discrete,
+            )
+        });
+        self.finish_pointer_resource_destruction(tree);
+        self.pointer_constraints.update(tree, self);
+    }
+    pub fn on_pointer_axis_stop(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        location: PointF,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.pointer_location.set(location);
+        self.for_pointers(|p| p.on_pointer_axis_stop(tree, timestamp, self.pointer_location.get()));
+        self.finish_pointer_resource_destruction(tree);
+    }
+    pub fn on_pointer_gesture_begin(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        location: PointF,
+        kind: GestureType,
+        fingers: u32,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.pointer_location.set(location);
+        self.for_pointers(|p| {
+            p.on_pointer_gesture_begin(tree, timestamp, self.pointer_location.get(), kind, fingers)
+        });
+        self.finish_pointer_resource_destruction(tree);
+    }
+    pub fn on_pointer_gesture_update(
+        &self,
+        timestamp: Timestamp,
+        kind: GestureType,
+        update: &GestureUpdate,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.for_pointers(|p| p.on_pointer_gesture_update(timestamp, kind, update));
+    }
+    pub fn on_pointer_gesture_end(&self, timestamp: Timestamp, kind: GestureType, cancelled: bool) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.for_pointers(|p| p.on_pointer_gesture_end(timestamp, kind, cancelled));
+    }
+
     pub fn pressed_buttons(&self) -> ButtonFlags {
         self.pressed_buttons.get()
     }
@@ -574,8 +881,7 @@ impl PointerConstraintSeat for Seat {
     fn was_shutdown(&self) -> bool {
         self.was_shutdown()
     }
-    // These original fields become live when DragController and Pointer
-    // resource registries are ported. No active pointer can be invented here.
+    // DragController is the next original owner to wire into this seat.
     fn drag_grabs_input(&self) -> bool {
         false
     }
@@ -584,7 +890,7 @@ impl PointerConstraintSeat for Seat {
             .is_some_and(|gate| gate.restricts_input())
     }
     fn pointer_focus(&self) -> Option<SurfaceId> {
-        None
+        self.pointer_focus()
     }
     fn focused_surface(&self) -> Option<SurfaceId> {
         self.focused_surface()

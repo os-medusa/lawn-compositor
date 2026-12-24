@@ -238,18 +238,18 @@ src/input/keyboard_settings.cpp	pending	-
 src/input/keyboard_settings.h	pending	-
 src/input/mouse_settings.cpp	pending	-
 src/input/mouse_settings.h	pending	-
-src/input/pointer.cpp	pending	-
-src/input/pointer.h	pending	-
+src/input/pointer.cpp	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
+src/input/pointer.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/pointer_acceleration.cpp	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
 src/input/pointer_acceleration.h	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
 src/input/pointer_constraint_delegate.h	implemented	src/input/pointer_constraint_delegate.rs — original lock/confine delegate interface and persistent lifecycle
 src/input/pointer_constraints.cpp	implemented	src/input/pointer_constraints.rs — original state policy, actual SurfaceHierarchy observer, region clamp, hint warp, one-shot/persistent lifetime; Seat context connection pending
 src/input/pointer_constraints.h	implemented	src/input/pointer_constraints.rs — original state policy, actual SurfaceHierarchy observer, region clamp, hint warp, one-shot/persistent lifetime; Seat context connection pending
-src/input/pointer_delegate.h	pending	-
-src/input/pointer_gesture_delegate.h	pending	-
-src/input/relative_pointer_delegate.h	pending	-
-src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/touch/drag/selection/device/transport pending
-src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/touch/drag/selection/device/transport pending
+src/input/pointer_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
+src/input/pointer_gesture_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
+src/input/relative_pointer_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
+src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; seat touch/drag/selection/device/transport pending
+src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; seat touch/drag/selection/device/transport pending
 src/input/seat_observer.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
 src/input/session_gate.h	implemented	src/input/session_gate.rs — original restricted root/focus/activation/secure sink interface
 src/input/shortcuts_inhibition.cpp	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
@@ -975,7 +975,7 @@ tests/input_method/launched_client.cpp	pending	-
 tests/input_method_launcher_test.cpp	pending	-
 tests/input_method_protocol_test.cpp	pending	-
 tests/input_method_settings_test.cpp	pending	-
-tests/input_test.cpp	partial	tests/seat_keyboard.rs; tests/input_hit_test.rs — source focus/keyboard/layout/borrow/repeat/native modifier and hit testing; pointer/touch/full Seat and transport pending
+tests/input_test.cpp	partial	tests/seat_keyboard.rs; tests/input_hit_test.rs — source focus/keyboard/layout/borrow/repeat/native modifier and hit testing; pointer model cases covered in tests/seat_pointer.rs; touch/full Seat and transport pending
 tests/input_test_util.h	pending	-
 tests/isolate.py	pending	-
 tests/isolate_test.py	pending	-

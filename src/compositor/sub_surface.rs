@@ -307,6 +307,32 @@ impl SurfaceHierarchy {
         }
     }
 
+    /// Original Surface::reparentNode; keeps the detached native node owned
+    /// by the surface when no scene parent is provided.
+    pub fn reparent_surface_node(&mut self, id: SurfaceId, parent: Option<&NodeRef>) {
+        let Some(reference) = self.surface_node(id) else {
+            return;
+        };
+        if parent.is_some() && reference.with(NodeView::parent).flatten().as_ref() == parent {
+            return;
+        }
+        let mut owner = self.take_scene_node(id);
+        if owner.is_none() {
+            return;
+        }
+        if let Some(parent) = parent {
+            if let Some(Err(node)) = parent.with(|n| n.add_child(owner.take().expect("node owner")))
+            {
+                owner = Some(node);
+            }
+        }
+        if let Some(node) = owner {
+            if let Some(state) = self.surfaces.get_mut(&id) {
+                state.detached_node = Some(node);
+            }
+        }
+    }
+
     fn detach_scene_node(&mut self, id: SurfaceId) {
         if let Some(node) = self.take_scene_node(id) {
             node.set_visible(false);

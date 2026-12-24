@@ -1251,3 +1251,14 @@ and real input device dispatch remain separate.
 This is the real Seat keyboard subset, not a complete Wayland seat; native
 input-manager, Pointer/Touch routing, DragController/selection and actual
 Wayland keyboard objects remain separate.
+
+## Stage 76 — Actual Seat/Pointer routing and client cursor surface
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/pointer.h/.cpp; pointer_delegate.h; pointer_gesture_delegate.h; relative_pointer_delegate.h | src/input/pointer.rs and delegate modules | Original per-client focus ownership, enter/leave/frame and precise local motion, implicit grab outside original surface, same-location epsilon suppresses absolute motion but relative motion still delivered, button/axis/stop and gesture begin/update/end/cancel on focus loss. Exact client cursor request/explicit null/shape ownership, actual cursor-surface role conflict, reparent to actual cursor container, previous cursor detached rather than restored as normal window, hotspot round and physical positioning, destruction observer. Weak relative/gesture registrations checked before callbacks; callback-driven pointer destruction is marked immediately so no trailing paired-release frame, drained safely with hierarchy after dispatch. |
+| src/input/seat.cpp (pointer routing, cursor and grab); src/compositor/surface.cpp (reparentNode) | src/input/seat.rs; src/compositor/sub_surface.rs | Actual weak pointer resource registry and first focused pointer, one-motion hit cache by root/fuzzy location/live surface, original grab, pressed state before button dispatch, modifier flush and paired release only when sent, gestures, cursor presentation independent of focus, touch-hide focus clear, pointer constraint update after all resources and inhibitor repermission. Restricted session uses its actual input root also for implicit grab, and refuses denied targets (fail-closed adaptation to normal-root grab path). Surface reparent retains source owned detached Node rather than creating a second node. |
+| tests/input_test.cpp; tests/seat_protocol_test.cpp (pointer model cases) | tests/seat_pointer.rs | Ten tests on actual SHM, hierarchy, Seat, pointer resources, XKB: local viewport/motion suppression, one hit search, cross-client implicit grab, held buttons and paired release, cursor role/reparent/hotspot/explicit hide/physical motion and destruction, actual relative/gesture lifetime, callback-driven paired resource destruction, secure root, active actual Seat pointer constraint and user break/repermit. |
+
+Source DragController, Seat touch routing, selection and actual native
+Wayland protocol resources and input-manager/backend are not yet wired.
