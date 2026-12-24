@@ -1383,3 +1383,13 @@ Subsurface/viewport/shell roles and real output presentation are next.
 
 The output/presentation cases of the original tests are separate. Actual
 new protocols use the same hierarchy and shared wl_buffer registry.
+
+## Stage 87 — Native wp_viewporter v1
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wp_viewporter.h/.cpp | src/wayland/protocols/wp_viewporter.rs; src/compositor/surface.rs | Native generated wayland-protocols 0.32.8 (Smithay's version range, MIT same LICENSE.wayland-rs), actual surface observer and source hasViewport flag. One source Surface owns pending/cached/applied crop and destination; no Smithay parallel commit state. Exact unset sentinel/BadValue, duplicate error on manager, NoSurface after surface destruction. Destination client-scale rounding, unchanged source crop buffer units. Observer validates cached viewport at actual hierarchy application (including synchronized child), with BadSize/OutOfBuffer on viewport resource; replaces earlier cached commits exactly. Manager lifetime independent; viewport destruction clears pending values/flag and observer without changing committed state before next commit. |
+| tests/viewporter_protocol_test.cpp | tests/wl_shm_protocol.rs | Five additional real wire tests: original manager/pending/source/destination/destruction behavior, 15 fatal argument/relationship/application cases with exact resource interface/code/id, cached synchronized replacement/recreation, effective attachment/scale/transform and boundary crop, null/remap and scaled destination. Existing core viewport geometry/pixel tests rerun. |
+
+No duplicate renderer or Wayland SHM handler; actual existing surface commit
+and source validation drive all resource errors.

@@ -5,6 +5,7 @@
 pub mod wl_compositor;
 pub mod wl_shm;
 pub mod wl_subcompositor;
+pub mod wp_viewporter;
 
 use crate::{
     compositor::{
@@ -32,6 +33,7 @@ pub struct ProtocolState {
     packed_rgb10_shm: bool,
     buffers: HashMap<ObjectId, BufferBinding>,
     shm_pools: HashMap<ObjectId, wl_shm::PoolBinding>,
+    viewports: HashMap<ObjectId, Rc<wp_viewporter::ViewportBinding>>,
 }
 impl ProtocolState {
     pub fn create_server(
@@ -47,6 +49,7 @@ impl ProtocolState {
             packed_rgb10_shm,
             buffers: HashMap::new(),
             shm_pools: HashMap::new(),
+            viewports: HashMap::new(),
         })?;
         server.with_state_mut(|state| state.server = Rc::downgrade(&server))?;
         server.set_dispatch_guard(move || guard_surfaces.can_mutate_now());

@@ -361,6 +361,7 @@ pub struct Surface {
     opacity: f32,
     fullscreen_bars: Option<i32>,
     fullscreen_bars_push: bool,
+    has_viewport: bool,
     pending: ExtendedState,
     cached: ExtendedState,
     current: ExtendedState,
@@ -407,6 +408,7 @@ impl Default for Surface {
             opacity: 1.0,
             fullscreen_bars: None,
             fullscreen_bars_push: false,
+            has_viewport: false,
             pending: ExtendedState::default(),
             cached: ExtendedState::default(),
             current: ExtendedState::default(),
@@ -788,6 +790,12 @@ impl Surface {
         blur
     }
 
+    pub fn has_viewport(&self) -> bool {
+        self.has_viewport
+    }
+    pub fn set_has_viewport(&mut self, value: bool) {
+        self.has_viewport = value;
+    }
     pub fn set_crop(&mut self, crop: Option<RectF>) {
         self.pending.basic.mapping.crop = crop;
     }

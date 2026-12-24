@@ -876,3 +876,443 @@ fn original_eight_invalid_relationships_post_specific_native_object_error() {
         );
     }
 }
+
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+empty_dispatch!(wp_viewporter::WpViewporter, wp_viewporter::Event);
+empty_dispatch!(wp_viewport::WpViewport, wp_viewport::Event);
+
+#[test]
+fn original_viewport_discovery_pending_state_manager_lifetime_and_recreation() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wp_viewporter::create_viewporter_global,
+    };
+    use lawn_toolkit::base::geometry::RectF;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_viewporter_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_viewporter::WpViewporter = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let viewport = manager.get_viewport(&surface, &q.handle(), ());
+        let f = file(400 * 200 * 4);
+        let pool = shm.create_pool(f.as_fd(), 400 * 200 * 4, &q.handle(), ());
+        let buffer =
+            pool.create_buffer(0, 400, 200, 1600, wl_shm::Format::Argb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.set_buffer_scale(2);
+        viewport.set_source(25., 10., 100., 50.);
+        viewport.set_destination(200, 100);
+        let mut state = ClientState::default();
+        let mut step = |n: u32| {
+            q.roundtrip(&mut state).unwrap();
+            ready.send(n).unwrap();
+            permit.recv().unwrap();
+        };
+        step(0);
+        surface.commit();
+        step(1);
+        manager.destroy();
+        viewport.set_destination(-1, -1);
+        surface.commit();
+        step(2);
+        viewport.set_source(-1., -1., -1., -1.);
+        viewport.set_destination(80, 30);
+        surface.commit();
+        step(3);
+        surface.commit();
+        step(4);
+        viewport.destroy();
+        step(5);
+        surface.commit();
+        step(6);
+        surface.destroy();
+        buffer.destroy();
+        pool.destroy();
+        step(7);
+    });
+    let (dispatcher, resources) = fixture
+        .server
+        .with_state(|s| (s.surfaces.clone(), s.surface_resources.clone()))
+        .unwrap();
+    assert_eq!(fixture.recv(&rx), 0);
+    let id = resources.surfaces()[0];
+    for step in 0..=7 {
+        if step > 0 {
+            assert_eq!(fixture.recv(&rx), step);
+        }
+        dispatcher.read(|tree| {
+            if step == 7 {
+                assert!(tree.surface(id).is_none());
+                return;
+            }
+            let s = tree.surface(id).unwrap();
+            let mapping = s.mapping();
+            assert_eq!(s.has_viewport(), step < 5);
+            match step {
+                0 => {
+                    assert_eq!(mapping.crop, None);
+                    assert_eq!(mapping.viewport, None);
+                    assert!(!tree.has_role(id));
+                }
+                1 => {
+                    assert_eq!(mapping.crop, Some(RectF::new(25., 10., 100., 50.)));
+                    assert_eq!(s.content_size(), Size::new(200, 100));
+                }
+                2 => {
+                    assert!(mapping.crop.is_some());
+                    assert_eq!(s.content_size(), Size::new(100, 50));
+                }
+                3 | 4 | 5 => {
+                    assert_eq!(mapping.crop, None);
+                    assert_eq!(s.content_size(), Size::new(80, 30));
+                }
+                6 => {
+                    assert_eq!(mapping.viewport, None);
+                    assert_eq!(s.content_size(), Size::new(200, 100));
+                }
+                _ => unreachable!(),
+            }
+        });
+        go.send(()).unwrap();
+    }
+    client.join().unwrap();
+}
+
+#[test]
+fn original_viewport_bad_values_duplicate_no_surface_and_application_errors() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+        wp_viewporter::create_viewporter_global,
+    };
+    use wayland_client::Proxy;
+    use wayland_protocols::wp::viewporter::server::{
+        wp_viewport as viewport_error, wp_viewporter as manager_error,
+    };
+    for case in 0..15 {
+        let fixture = Fixture::new(false);
+        create_compositor_global(&fixture.server.handle());
+        create_subcompositor_global(&fixture.server.handle());
+        create_viewporter_global(&fixture.server.handle());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let manager: wp_viewporter::WpViewporter =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let sub: wl_subcompositor::WlSubcompositor =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            let viewport = manager.get_viewport(&surface, &q.handle(), ());
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            let expected_id = if case == 0 {
+                manager.id().protocol_id()
+            } else {
+                viewport.id().protocol_id()
+            };
+            match case {
+                0 => {
+                    manager.get_viewport(&surface, &q.handle(), ());
+                }
+                1 => viewport.set_source(-1., 0., 10., 10.),
+                2 => viewport.set_source(0., -0.25, 10., 10.),
+                3 => viewport.set_source(0., 0., 0., 1.),
+                4 => viewport.set_source(0., 0., 1., -1.),
+                5 => viewport.set_source(-1., -1., -1., 1.),
+                6 => viewport.set_destination(-1, 3),
+                7 => viewport.set_destination(3, -1),
+                8 => viewport.set_destination(0, 3),
+                9 => viewport.set_destination(3, 0),
+                10 => {
+                    viewport.set_source(0.25, 0.5, 5.5, 8.);
+                    q.roundtrip(&mut state).unwrap(); // only invalid at application
+                    surface.commit();
+                }
+                11 | 14 => {
+                    let f = file(16 * 8 * 4);
+                    let pool = shm.create_pool(f.as_fd(), 16 * 8 * 4, &q.handle(), ());
+                    let buffer =
+                        pool.create_buffer(0, 16, 8, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
+                    surface.attach(Some(&buffer), 0, 0);
+                    let parent = comp.create_surface(&q.handle(), ());
+                    let _role = (case == 14)
+                        .then(|| sub.get_subsurface(&surface, &parent, &q.handle(), ()));
+                    viewport.set_source(10., 0., 7., 8.);
+                    q.roundtrip(&mut state).unwrap();
+                    surface.commit();
+                    if case == 14 {
+                        q.roundtrip(&mut state).unwrap();
+                        parent.commit();
+                    }
+                }
+                12 | 13 => {
+                    surface.destroy();
+                    q.roundtrip(&mut state).unwrap();
+                    if case == 12 {
+                        viewport.set_source(-1., -1., -1., -1.);
+                    } else {
+                        viewport.set_destination(-1, -1);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let error = conn.protocol_error().unwrap();
+            tx.send((
+                error.code,
+                error.object_interface,
+                error.object_id,
+                expected_id,
+            ))
+            .unwrap();
+        });
+        let (code, interface, id, expected_id) = fixture.recv(&rx);
+        let expected = match case {
+            0 => manager_error::Error::ViewportExists as u32,
+            10 => viewport_error::Error::BadSize as u32,
+            11 | 14 => viewport_error::Error::OutOfBuffer as u32,
+            12 | 13 => viewport_error::Error::NoSurface as u32,
+            _ => viewport_error::Error::BadValue as u32,
+        };
+        assert_eq!(code, expected, "case {case}");
+        assert_eq!(
+            interface,
+            if case == 0 {
+                "wp_viewporter"
+            } else {
+                "wp_viewport"
+            },
+            "case {case}"
+        );
+        assert_eq!(id, expected_id, "case {case}");
+        client.join().unwrap();
+        fixture.pump();
+    }
+}
+#[test]
+fn original_viewport_cached_commits_replace_invalid_old_snapshot_and_recreation() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+        wp_viewporter::create_viewporter_global,
+    };
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_subcompositor_global(&fixture.server.handle());
+    create_viewporter_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_viewporter::WpViewporter = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let sub: wl_subcompositor::WlSubcompositor = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let parent = comp.create_surface(&q.handle(), ());
+        let surface = comp.create_surface(&q.handle(), ());
+        let role = sub.get_subsurface(&surface, &parent, &q.handle(), ());
+        let viewport = manager.get_viewport(&surface, &q.handle(), ());
+        let f = file(16 * 8 * 4);
+        let pool = shm.create_pool(f.as_fd(), 16 * 8 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 16, 8, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        viewport.set_source(0., 0., 20., 8.);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap(); // invalid cached state not applied
+        viewport.set_source(1., 1., 10., 5.);
+        viewport.set_destination(30, 20);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(0).unwrap();
+        permit.recv().unwrap();
+        parent.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(1).unwrap();
+        permit.recv().unwrap();
+        viewport.destroy();
+        let viewport = manager.get_viewport(&surface, &q.handle(), ());
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(2).unwrap();
+        permit.recv().unwrap();
+        parent.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(3).unwrap();
+        permit.recv().unwrap();
+        role.set_desync();
+        viewport.set_destination(25, 11);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(4).unwrap();
+        permit.recv().unwrap();
+    });
+    assert_eq!(fixture.recv(&rx), 0);
+    let (dispatcher, resources) = fixture
+        .server
+        .with_state(|s| (s.surfaces.clone(), s.surface_resources.clone()))
+        .unwrap();
+    let id = resources.surfaces()[1];
+    for step in 0..=4 {
+        if step > 0 {
+            assert_eq!(fixture.recv(&rx), step);
+        }
+        dispatcher.read(|tree| {
+            let surface = tree.surface(id).unwrap();
+            let size = surface.content_size();
+            match step {
+                0 => assert!(size.is_empty()),
+                1 | 2 => assert_eq!(size, Size::new(30, 20)),
+                3 => assert_eq!(size, Size::new(16, 8)),
+                4 => assert_eq!(size, Size::new(25, 11)),
+                _ => unreachable!(),
+            }
+        });
+        go.send(()).unwrap();
+    }
+    client.join().unwrap();
+}
+
+#[test]
+fn original_viewport_effective_attach_scale_transform_one_snapshot() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wp_viewporter::create_viewporter_global,
+    };
+    use wayland_client::protocol::wl_output;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_viewporter_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (error, done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_viewporter::WpViewporter = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let viewport = manager.get_viewport(&surface, &q.handle(), ());
+        let f = file(400 * 200 * 4);
+        let pool = shm.create_pool(f.as_fd(), 400 * 200 * 4, &q.handle(), ());
+        let small = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &q.handle(), ());
+        let big = pool.create_buffer(0, 400, 200, 1600, wl_shm::Format::Argb8888, &q.handle(), ());
+        surface.attach(Some(&small), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        surface.attach(Some(&big), 0, 0);
+        surface.set_buffer_scale(2);
+        surface.set_buffer_transform(wl_output::Transform::_90);
+        viewport.set_source(25.25, 10.5, 74.75, 189.5);
+        viewport.set_destination(200, 100);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(()).unwrap();
+        permit.recv().unwrap();
+        viewport.set_source(25.25, 10.5, 75., 189.5);
+        surface.commit();
+        let _ = q.roundtrip(&mut state).unwrap_err();
+        error.send(conn.protocol_error().unwrap().code).unwrap();
+    });
+    fixture.recv(&rx);
+    fixture
+        .server
+        .with_state(|s| {
+            let id = s.surface_resources.surfaces()[0];
+            s.surfaces.read(|tree| {
+                assert_eq!(
+                    tree.surface(id).unwrap().content_size(),
+                    Size::new(200, 100)
+                )
+            });
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&done),
+        wayland_protocols::wp::viewporter::server::wp_viewport::Error::OutOfBuffer as u32
+    );
+    client.join().unwrap();
+}
+#[test]
+fn original_viewport_null_buffer_remaps_and_destination_uses_client_scale() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wp_viewporter::create_viewporter_global,
+    };
+    use lawn_toolkit::base::geometry::RectF;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_viewporter_global(&fixture.server.handle());
+    let (s, peer) = UnixStream::pair().unwrap();
+    let id = fixture.server.insert_client(s).unwrap().id();
+    fixture.server.set_client_scale(&id, 2.);
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_viewporter::WpViewporter = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let viewport = manager.get_viewport(&surface, &q.handle(), ());
+        viewport.set_source(100., 100., 10., 10.);
+        viewport.set_destination(50, 50);
+        surface.commit();
+        let f = file(200 * 200 * 4);
+        let pool = shm.create_pool(f.as_fd(), 200 * 200 * 4, &q.handle(), ());
+        let buffer =
+            pool.create_buffer(0, 200, 200, 800, wl_shm::Format::Argb8888, &q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(0).unwrap();
+        permit.recv().unwrap();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(1).unwrap();
+        permit.recv().unwrap();
+        surface.attach(None, 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(2).unwrap();
+        permit.recv().unwrap();
+    });
+    for step in 0..=2 {
+        assert_eq!(fixture.recv(&rx), step);
+        fixture
+            .server
+            .with_state(|s| {
+                let id = s.surface_resources.surfaces()[0];
+                s.surfaces.read(|tree| {
+                    let surface = tree.surface(id).unwrap();
+                    assert_eq!(
+                        surface.mapping().crop,
+                        Some(RectF::new(100., 100., 10., 10.))
+                    );
+                    assert_eq!(surface.mapping().viewport, Some(Size::new(25, 25)));
+                    if step == 1 {
+                        assert_eq!(surface.content_size(), Size::new(25, 25));
+                    } else {
+                        assert!(surface.content_size().is_empty());
+                    }
+                });
+            })
+            .unwrap();
+        go.send(()).unwrap();
+    }
+    client.join().unwrap();
+}

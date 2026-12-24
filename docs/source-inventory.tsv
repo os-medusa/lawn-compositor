@@ -739,8 +739,8 @@ src/wayland/protocols/wp_fractional_scale.cpp	pending	-
 src/wayland/protocols/wp_fractional_scale.h	pending	-
 src/wayland/protocols/wp_presentation.cpp	pending	-
 src/wayland/protocols/wp_presentation.h	pending	-
-src/wayland/protocols/wp_viewporter.cpp	pending	-
-src/wayland/protocols/wp_viewporter.h	pending	-
+src/wayland/protocols/wp_viewporter.cpp	ported	src/wayland/protocols/wp_viewporter.rs — actual v1 viewport observer and native application-time error, source committed crop/destination, manager/surface lifecycle
+src/wayland/protocols/wp_viewporter.h	ported	src/wayland/protocols/wp_viewporter.rs — actual v1 viewport observer and native application-time error, source committed crop/destination, manager/surface lifecycle
 src/wayland/protocols/xdg_activation.cpp	pending	-
 src/wayland/protocols/xdg_activation.h	pending	-
 src/wayland/protocols/xdg_decoration.cpp	pending	-
@@ -1098,7 +1098,7 @@ tests/touchpad_click_test.cpp	ported	tests/touchpad_click.rs — original record
 tests/touchpad_settings_test.cpp	pending	-
 tests/touchscreen_settings_test.cpp	pending	-
 tests/viewporter_pixel_test.cpp	pending	-
-tests/viewporter_protocol_test.cpp	pending	-
+tests/viewporter_protocol_test.cpp	ported	tests/wl_shm_protocol.rs — actual viewport v1 manager/crop/destination and all error types, transform/scale, synced and replaced cached commit, no surface, recreation/null buffer/client scale
 tests/viewporter_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs (mapping and cached state; roles/scene/renderer pending)
 tests/visuals/electron_client.js	pending	-
 tests/visuals/toolkit_client.cpp	pending	-
