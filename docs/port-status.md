@@ -180,7 +180,8 @@ previous 126-test result is unchanged, not a new test run.
 
 ## Smithay integration boundary
 
-Smithay is not currently linked. Evaluate it as modular infrastructure for
+At the source-baseline refresh Smithay was not linked (stage 12 below introduces
+the first integration). Use it as modular infrastructure for
 compatible native Wayland, DRM/GBM and input/session work, not as a replacement
 compositor architecture. Preserve the existing original-derived Surface,
 Buffer, SHM, held-commit, hierarchy and fence semantics and the pinned Toolkit
@@ -224,6 +225,25 @@ SurfaceNode, render resource retirement and DamageTracker remain pending.
 Smithay's desktop Space is not a substitute for the original nested node
 tree and retained effect/subsurface ordering: use Smithay for compatible
 protocol/backend functionality when those modules are integrated.
+
+## Stage 12 — Smithay-backed DMA-BUF description and retained buffer lifetime
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/dmabuf.h | src/render/dmabuf.rs | Actual Smithay 0.7.1 Dmabuf (default features disabled) owns the recognized format's plane fds, dimensions, modifier and Y-invert flag; original raw u32 FourCC fallback only where the upstream type cannot represent the description. Preserves the device import and main/scanout device contracts. No duplicate SHM global or event loop. |
+| src/render/dmabuf_color_formats.h | src/render/dmabuf_color_formats.rs | Exact original named RGB and unconverted sRGB scanout whitelist with Smithay Fourcc. drm-fourcc 2.2.0 lacks the four newer integer 16-bit RGB layouts; retain their exact UAPI values instead of silently excluding them. |
+| src/compositor/dmabuf_buffer.h/.cpp; src/compositor/surface.h/.cpp; src/render/texture.h | src/compositor/dmabuf_buffer.rs; src/compositor/surface.rs; src/render/texture.rs | Single pre-resource import, original retained-client Buffer state, no CPU pixels, stride, explicit-sync capability, actual Linux DMA_BUF_IOCTL_EXPORT_SYNC_FILE with read access and EINTR/EAGAIN retry. Imported texture and plane ownership travel together; viewport-only commits retain the import. Actual EGL texture implementation, scanout hardware and Wayland protocol validation remain pending. |
+| tests/dmabuf_test.cpp | tests/dmabuf_buffer.rs | Eight original/subset and ownership regressions: actual Smithay multi-plane descriptor ownership, raw FourCC and modifier preservation, failed/no-device import closes descriptors, retained texture and release through detach/scanout, viewport commits, color policy. Recording importer and socket descriptors exercise real fd lifetime, not a DMA-BUF-capable GPU. |
+
+Validation: 155 locked tests pass (8 added); locked offline check and fmt pass.
+Smithay 0.7.1 is pinned at crates.io with its MIT license (LICENSE.smithay).
+The headless build now links real system xkbcommon; no DRM, EGL or Wayland
+feature is enabled yet. The native export ioctl is only verified to produce
+no fence on non-DMA-BUF descriptors; real GPU sync_file export, EGL DMA-BUF
+import and KMS remain unverified. This is actual use of Smithay's ownership
+API, not an unused dependency or replacement of Cutefish policy. The
+original driver's import-failure warning, native render resources and all
+wire-level errors are pending their respective integration.
 
 ## Next work
 

@@ -113,8 +113,8 @@ src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle a
 src/compositor/capture_source.h	pending	-
 src/compositor/compositor.cpp	pending	-
 src/compositor/compositor.h	partial	src/compositor/content_producer.rs — ContentProducer subset only
-src/compositor/dmabuf_buffer.cpp	pending	-
-src/compositor/dmabuf_buffer.h	pending	-
+src/compositor/dmabuf_buffer.cpp	partial	src/compositor/dmabuf_buffer.rs — single import, retained storage, native read-fence export; EGL and hardware verification pending
+src/compositor/dmabuf_buffer.h	partial	src/compositor/dmabuf_buffer.rs — imported texture lifetime, buffer metadata and sync; actual ScanoutBuffer/DRM integration pending
 src/compositor/menu_model.h	pending	-
 src/compositor/output.h	pending	-
 src/compositor/output_scale.h	ported	src/compositor/output_scale.rs — geometry/parsing algorithm; actual output/input integration pending
@@ -122,8 +122,8 @@ src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mma
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
 src/compositor/sub_surface.cpp	partial	src/compositor/sub_surface.rs (role, hierarchy, position/stacking, sync; scene/protocol integration pending)
 src/compositor/sub_surface.h	partial	src/compositor/sub_surface.rs (stable role identity and lifecycle)
-src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs (state, mapping, hierarchy, epoll readiness, damage, feedback; observers, scene, GPU, protocol pending)
-src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs (partial Surface, coordinates, hierarchy)
+src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs (state, mapping, hierarchy, epoll readiness, damage, feedback; observers, scene, GPU, protocol pending); DMA-BUF imported texture and scanout attribute accessors
+src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs (partial Surface, coordinates, hierarchy); DMA-BUF imported texture and scanout attribute accessors
 src/compositor/surface_observer.h	pending	-
 src/computer_control/controller.cpp	pending	-
 src/computer_control/controller.h	pending	-
@@ -278,8 +278,8 @@ src/render/color_description.h	ported	src/render/color_description.rs
 src/render/color_transform.h	pending	-
 src/render/cursor_sink.h	pending	-
 src/render/damage.h	ported	src/render/damage.rs
-src/render/dmabuf.h	pending	-
-src/render/dmabuf_color_formats.h	pending	-
+src/render/dmabuf.h	ported	src/render/dmabuf.rs — Smithay storage, raw fallback for unrecognized EGL FourCCs, importing device contract
+src/render/dmabuf_color_formats.h	ported	src/render/dmabuf_color_formats.rs — exact whitelist using Smithay Fourcc and four newer raw formats
 src/render/drm_syncobj.cpp	pending	-
 src/render/drm_syncobj.h	pending	-
 src/render/drop_shadow.cpp	pending	-
@@ -337,7 +337,7 @@ src/render/shape_mask.cpp	pending	-
 src/render/shape_mask.h	pending	-
 src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
 src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UAPI and fd lifetime; real DRM sync files not tested
-src/render/texture.h	partial	src/render/texture.rs — PixelFormat and predicates; Texture interface pending
+src/render/texture.h	partial	src/render/texture.rs — PixelFormat, predicates and virtual size/format; native implementation, opacity and label pending
 src/scene/animation_types.h	pending	-
 src/scene/damage_tracker.h	pending	-
 src/scene/desk_switch_node.cpp	pending	-
@@ -928,7 +928,7 @@ tests/display_types_test.cpp	pending	-
 tests/displayctl_pty.py	pending	-
 tests/displayctl_tool_test.cpp	pending	-
 tests/dmabuf_format_gbm_test.cpp	pending	-
-tests/dmabuf_test.cpp	pending	-
+tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs — direct buffer and viewport ownership tests with recording importer; protocol and real GPU tests pending
 tests/dnd/gtk_client.py	pending	-
 tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-

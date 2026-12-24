@@ -24,3 +24,12 @@ impl PixelFormat {
         matches!(self, Self::Bgra8888 | Self::Bgrx8888 | Self::Xrgb2101010)
     }
 }
+
+/// Original Texture virtual metadata used by importers. Native rendering and
+/// the opacity/debug label state are connected with the actual renderer.
+pub trait Texture {
+    fn size(&self) -> lawn_toolkit::base::geometry::Size;
+    fn format(&self) -> PixelFormat {
+        PixelFormat::Rgba8888
+    }
+}

@@ -41,6 +41,12 @@ pub trait SurfaceBuffer {
     fn supports_explicit_sync(&self) -> bool {
         false
     }
+    fn imported_texture(&self) -> Option<Rc<super::dmabuf_buffer::ImportedTexture>> {
+        None
+    }
+    fn scanout_attributes(&self) -> Option<&crate::render::dmabuf::DmaBufAttributes> {
+        None
+    }
 }
 
 impl SurfaceBuffer for ShmBuffer {

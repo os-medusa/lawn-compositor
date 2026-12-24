@@ -9,18 +9,23 @@ The exact original license files remain in this repository, including the
 Chromium, sommelier and APSL notices that apply to their corresponding
 source modules.
 
-This is an incremental port, **not a runnable compositor yet**. Checked modules implement the embedded-window frame queue, buffer and fence
+This is an incremental port, **not a runnable compositor yet**. Checked
+modules implement the embedded-window frame queue, buffer and fence
 lifetimes, native Linux SHM, surface mapping and commit state, sub-surface
-hierarchy, presentation tracking and native Toolkit event-loop fence watches.
-Production scene, EGL renderer, native GPUI host and live Wayland backend
-remain incomplete. Smithay is not a dependency yet; use its compatible
-low-level components selectively without replacing the original architecture.
+hierarchy, presentation tracking, Toolkit event-loop fence watches, original
+glass/damage parameters, and parent-owned scene nodes. Smithay 0.7.1
+([MIT license](LICENSE.smithay), default features disabled) supplies the
+recognized DMA-BUF plane ownership and DRM FourCC types. Production
+scene rendering, EGL import, native GPUI host and live Wayland backend
+remain incomplete; reuse Smithay components where they preserve the original
+behavior.
 
 ## Check the current slice
 
 The crate depends on the private Lawn Toolkit repository at revision
 `6e6d8d84eb244cd2f2b67abc627f556a378a10b1` with GUI features disabled.
 Configure access to the private repository using your normal Git credentials.
+Smithay also links the system xkbcommon library (Debian: libxkbcommon-dev).
 
 ```sh
 cargo test --locked
