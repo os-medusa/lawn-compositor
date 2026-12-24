@@ -2434,7 +2434,7 @@ impl OutputDrawHost for DrawHost {
                     }),
                     overlays: Vec::new(),
                 };
-                planes = controller.validate(&plan, &planes[0], 77);
+                planes = controller.validate(&plan, &planes[0], req.mode_blob);
             }
         }
         let mut presentation = PresentationSubmission::default();
@@ -2465,6 +2465,9 @@ struct OutputFixture {
 }
 impl OutputFixture {
     fn new(monotonic: bool, marks: bool) -> Self {
+        Self::with_mode(monotonic, marks, None)
+    }
+    fn with_mode(monotonic: bool, marks: bool, mode: Option<drm::control::Mode>) -> Self {
         let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
         let controller =
             ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
@@ -2475,22 +2478,19 @@ impl OutputFixture {
             Rc::new(DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap());
         let now = Rc::new(Cell::new(0));
         let session_active = Rc::new(Cell::new(true));
-        let driver = DrmOutputFrames::new(
-            controller,
-            source,
-            77,
-            100.,
-            {
-                let now = now.clone();
-                move || now.get()
-            },
-            monotonic,
-            marks,
-            {
-                let session_active = session_active.clone();
-                move || session_active.get()
-            },
-        );
+        let time = {
+            let now = now.clone();
+            move || now.get()
+        };
+        let active = {
+            let session_active = session_active.clone();
+            move || session_active.get()
+        };
+        let driver = if let Some(mode) = mode {
+            DrmOutputFrames::new_native(controller, source, mode, time, monotonic, marks, active)
+        } else {
+            DrmOutputFrames::new(controller, source, 77, 100., time, monotonic, marks, active)
+        };
         Self {
             main,
             writer,
@@ -2985,4 +2985,100 @@ fn runtime_disable_cancels_timers_and_drop_ignores_late_kernel_cookie() {
     writer.send(&bytes).unwrap();
     main.event_loop().dispatch().unwrap();
     assert_eq!(count.get(), before);
+}
+
+fn native_test_mode() -> drm::control::Mode {
+    let mut raw = drm_ffi::drm_mode_modeinfo {
+        clock: 420,
+        hdisplay: 64,
+        hsync_start: 70,
+        hsync_end: 72,
+        htotal: 84,
+        hskew: 3,
+        vdisplay: 48,
+        vsync_start: 49,
+        vsync_end: 50,
+        vtotal: 50,
+        vscan: 1,
+        vrefresh: 100,
+        flags: 0x80000000,
+        type_: 0x40000000,
+        ..Default::default()
+    };
+    for (dst, c) in raw.name.iter_mut().zip(b"64x48\0") {
+        *dst = *c as _;
+    }
+    raw.name[31] = 0xffu8 as _;
+    raw.into()
+}
+#[test]
+fn native_mode_blob_exact_abi_lifetime_and_resume() {
+    let mut f = OutputFixture::with_mode(true, true, Some(native_test_mode()));
+    f.enable();
+    let mut expected = Vec::new();
+    expected.extend(420u32.to_ne_bytes());
+    for n in [64u16, 70, 72, 84, 3, 48, 49, 50, 50, 1] {
+        expected.extend(n.to_ne_bytes());
+    }
+    for n in [100u32, 0x80000000, 0x40000000] {
+        expected.extend(n.to_ne_bytes());
+    }
+    let mut name = [0u8; 32];
+    name[..5].copy_from_slice(b"64x48");
+    name[31] = 255;
+    expected.extend(name);
+    assert_eq!(expected.len(), 68);
+    assert!(
+        f.device
+            .events()
+            .contains(&Event::Blob(1000, expected.clone()))
+    );
+    assert_eq!(prop(&commits(&f.device)[0].0, CRTC, MODE_ID), Some(1000));
+    f.enable(); // already enabled: no extra blob
+    f.session_active.set(false);
+    f.driver.disable(); // buffer retained, but userspace mode blob released
+    assert!(f.device.events().contains(&Event::DestroyBlob(1000)));
+    f.session_active.set(true);
+    let drawn = f.host.drawn;
+    f.enable();
+    assert_eq!(f.host.drawn, drawn);
+    assert_eq!(prop(&commits(&f.device)[1].0, CRTC, MODE_ID), Some(1001));
+    assert!(f.device.events().contains(&Event::Blob(1001, expected)));
+    let device = f.device.clone();
+    drop(f);
+    for id in [1000, 1001] {
+        assert_eq!(
+            device
+                .events()
+                .iter()
+                .filter(|e| **e == Event::DestroyBlob(id))
+                .count(),
+            1
+        );
+    }
+}
+#[test]
+fn native_mode_blob_failure_prevents_draw_and_retry_destroys_previous() {
+    let mut f = OutputFixture::with_mode(true, true, Some(native_test_mode()));
+    f.device.fail_blob.set(true);
+    assert!(!f.driver.enable(&mut f.host));
+    assert_eq!(f.host.drawn, 0);
+    assert!(commits(&f.device).is_empty());
+    f.device.fail_blob.set(false);
+    f.host.reject_draw = true;
+    assert!(!f.driver.enable(&mut f.host));
+    assert!(!f.device.events().contains(&Event::DestroyBlob(1000)));
+    f.host.reject_draw = false;
+    f.enable();
+    let events = f.device.events();
+    let destroyed = events
+        .iter()
+        .position(|e| *e == Event::DestroyBlob(1000))
+        .unwrap();
+    let created = events
+        .iter()
+        .position(|e| matches!(e, Event::Blob(1001, _)))
+        .unwrap();
+    assert!(destroyed < created);
+    assert_eq!(prop(&commits(&f.device)[0].0, CRTC, MODE_ID), Some(1001));
 }

@@ -158,6 +158,37 @@ impl ScanoutController {
             import_failures: 0,
         }
     }
+    /// Source mode blob uses the native drmModeModeInfo ABI. Serialize the
+    /// typed drm-rs mode with all raw flags and name bytes, without an unsafe
+    /// struct-to-byte cast or loss of unknown bits.
+    pub(super) fn create_mode_blob(
+        &self,
+        mode: smithay::reexports::drm::control::Mode,
+    ) -> Option<super::drm_framebuffer::PropertyBlob> {
+        let raw: drm_ffi::drm_mode_modeinfo = mode.into();
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(&raw));
+        bytes.extend(raw.clock.to_ne_bytes());
+        for field in [
+            raw.hdisplay,
+            raw.hsync_start,
+            raw.hsync_end,
+            raw.htotal,
+            raw.hskew,
+            raw.vdisplay,
+            raw.vsync_start,
+            raw.vsync_end,
+            raw.vtotal,
+            raw.vscan,
+        ] {
+            bytes.extend(field.to_ne_bytes());
+        }
+        for field in [raw.vrefresh, raw.flags, raw.type_] {
+            bytes.extend(field.to_ne_bytes());
+        }
+        bytes.extend(raw.name.map(|c| c as u8));
+        debug_assert_eq!(bytes.len(), std::mem::size_of_val(&raw));
+        self.importer.create_property_blob(&mut bytes)
+    }
     pub fn has_primary_plane(&self) -> bool {
         self.primary_plane.is_some()
     }

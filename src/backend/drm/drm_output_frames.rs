@@ -27,6 +27,7 @@ pub fn frame_period(hz: f64) -> Duration {
         .max(1.) as Duration
 }
 pub struct DrawRequest {
+    pub mode_blob: u32,
     pub frame: u64,
     pub sample_time: Time,
     pub period: Duration,
@@ -84,6 +85,8 @@ pub struct DrmOutputFrames {
     now: Rc<dyn Fn() -> Time>,
     session_active: Box<dyn Fn() -> bool>,
     mode_blob: u32,
+    native_mode: Option<smithay::reexports::drm::control::Mode>,
+    owned_mode_blob: Option<super::drm_framebuffer::PropertyBlob>,
     refresh_hz: f64,
     monotonic: bool,
     flip_times_mark_refresh: bool,
@@ -134,6 +137,8 @@ impl DrmOutputFrames {
             now,
             session_active: Box::new(session_active),
             mode_blob,
+            native_mode: None,
+            owned_mode_blob: None,
             refresh_hz,
             monotonic,
             flip_times_mark_refresh,
@@ -151,6 +156,48 @@ impl DrmOutputFrames {
             hdr_failures: 0,
             flip_timeout: SECOND,
             timeout_deadline: None,
+        }
+    }
+    /// Construct from the typed mode discovered by the actual native backend.
+    /// The output creates/destroys its own blob on enable/disable, including
+    /// session-loss resume. A borrowed ID passed to new is not destroyed here.
+    pub fn new_native(
+        controller: ScanoutController,
+        source: Rc<DrmPageFlipSource>,
+        mode: smithay::reexports::drm::control::Mode,
+        now: impl Fn() -> Time + 'static,
+        monotonic: bool,
+        flip_times_mark_refresh: bool,
+        session_active: impl Fn() -> bool + 'static,
+    ) -> Self {
+        let mut output = Self::new(
+            controller,
+            source,
+            0,
+            super::drm_selection::refresh_rate(mode),
+            now,
+            monotonic,
+            flip_times_mark_refresh,
+            session_active,
+        );
+        output.native_mode = Some(mode);
+        output
+    }
+    fn create_mode_blob(&mut self) -> bool {
+        if let Some(mode) = self.native_mode {
+            self.destroy_mode_blob();
+            let Some(blob) = self.controller.create_mode_blob(mode) else {
+                return false;
+            };
+            self.mode_blob = blob.id();
+            self.owned_mode_blob = Some(blob);
+        }
+        self.mode_blob != 0
+    }
+    fn destroy_mode_blob(&mut self) {
+        if self.native_mode.is_some() {
+            self.owned_mode_blob = None;
+            self.mode_blob = 0;
         }
     }
     pub fn now_time(&self) -> Time {
@@ -272,7 +319,7 @@ impl DrmOutputFrames {
         if self.enabled {
             return true;
         }
-        if self.mode_blob == 0 {
+        if !self.create_mode_blob() {
             return false;
         }
         if let Some(retained) = self.frames.retained_planes().map(<[PlaneContent]>::to_vec) {
@@ -324,6 +371,7 @@ impl DrmOutputFrames {
             return false;
         }
         let request = DrawRequest {
+            mode_blob: self.mode_blob,
             frame,
             sample_time: self.scheduler.sample_time(),
             period: self.scheduler.period(),
@@ -539,6 +587,7 @@ impl DrmOutputFrames {
         }
         self.enabled = false;
         self.frames.withdraw_secure();
+        self.destroy_mode_blob();
     }
 }
 impl Drop for DrmOutputFrames {

@@ -649,6 +649,17 @@ Validation: 412 locked tests pass (4 new); locked offline check and fmt
 pass. The runtime now drives the frame scheduler without manual timer calls.
 Actual mode blob ownership, output renderer/swap and Wayland integration remain.
 
+## Stage 40 — Native DRM mode property ownership
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_output.cpp (createModeBlob, destroyModeBlob, enable/disable/resume) | src/backend/drm/drm_output_frames.rs; scanout_controller.rs | Native typed drm-rs Mode converted to full 68-byte DRM ABI with native endianness, raw flags/type and name bytes preserved. Existing importer property-blob RAII owns the native kernel ID; destroy before retry/recreation, on disable (even for inactive session) and Drop. Retained-buffer resume uses the fresh mode ID; draw host receives exact ID for scanout validation. Borrowed-ID constructor does not take ownership. |
+| tests/drm_output_test.cpp (mode lifecycle) | tests/drm_framebuffer.rs | Exact byte ABI, KMS MODE_ID writes, active enable idempotence, inactive disable/retained resume and Drop; failed create prevents drawing and failed draw retry destroys old blob before new allocation. Recording KMS only; actual successful ioctl requires DRM hardware. |
+
+Validation: 414 locked tests pass (2 new); locked offline check and fmt
+pass. Native renderer target lifecycle, configuration transactions and actual
+Wayland integration remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
