@@ -280,8 +280,8 @@ src/render/cursor_sink.h	pending	-
 src/render/damage.h	ported	src/render/damage.rs
 src/render/dmabuf.h	ported	src/render/dmabuf.rs — Smithay storage, raw fallback for unrecognized EGL FourCCs, importing device contract
 src/render/dmabuf_color_formats.h	ported	src/render/dmabuf_color_formats.rs — exact whitelist using Smithay Fourcc and four newer raw formats
-src/render/drm_syncobj.cpp	pending	-
-src/render/drm_syncobj.h	pending	-
+src/render/drm_syncobj.cpp	ported	src/render/drm_syncobj.rs — existing drm-ffi syncobj handle/import/export/wait/eventfd/signal, scoped owned fd/handle and exact existing-binary import UAPI; native device probe, hardware not verified
+src/render/drm_syncobj.h	ported	src/render/drm_syncobj.rs — existing drm-ffi syncobj handle/import/export/wait/eventfd/signal, scoped owned fd/handle and exact existing-binary import UAPI; native device probe, hardware not verified
 src/render/drop_shadow.cpp	implemented	src/render/drop_shadow.rs — native offscreen caster, halved levels, separable source GLSL Gaussian, lobe compositing and aperture
 src/render/drop_shadow.h	implemented	src/render/drop_shadow.rs — native RAII shadow program
 src/render/egl_context.cpp	partial	src/render/egl_context.rs — actual EGL/GBM and surfaceless config selection, context/display lifetime; native typed GBM capture allocation; native hardware validation pending
@@ -701,8 +701,8 @@ src/wayland/protocols/input_method.cpp	pending	-
 src/wayland/protocols/input_method.h	pending	-
 src/wayland/protocols/linux_dmabuf.cpp	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
 src/wayland/protocols/linux_dmabuf.h	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
-src/wayland/protocols/linux_drm_syncobj.cpp	pending	-
-src/wayland/protocols/linux_drm_syncobj.h	pending	-
+src/wayland/protocols/linux_drm_syncobj.cpp	ported	src/wayland/protocols/linux_drm_syncobj.rs; compositor/surface.rs — generated native v1, actual pending/held timeline acquire, exactly-once release and validation, source probe and resource lifetime
+src/wayland/protocols/linux_drm_syncobj.h	ported	src/wayland/protocols/linux_drm_syncobj.rs; compositor/surface.rs — generated native v1, actual pending/held timeline acquire, exactly-once release and validation, source probe and resource lifetime
 src/wayland/protocols/main_menu.cpp	pending	-
 src/wayland/protocols/main_menu.h	pending	-
 src/wayland/protocols/primary_selection.cpp	ported	src/wayland/protocols/primary_selection.rs — real generated native manager, source/device/offer, actual selection focus/generation and regular authorization ledger, owned fd transfer
@@ -903,7 +903,7 @@ tests/client_tracker_test.cpp	partial	tests/wayland_server.rs — native lifecyc
 tests/clipboard_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — native primary and regular selection ordering, real FD transfer, focus and cross-client/seat serial policy, late/device/source lifetime, old v1–v3, exact fatal errors, pointer/touch DnD and teardown; slow producer/disconnect and remaining original subcases not individually repeated on native wire
 tests/clipboard_test_util.h	pending	-
 tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
-tests/commit_readiness_test.cpp	partial	tests/surface.rs; tests/sub_surface.rs; tests/fence_watch.rs (native poll/epoll, root-local ordering, detach, held role-state/observer lifecycle; DRM timeline pending)
+tests/commit_readiness_test.cpp	partial	tests/fence_watch.rs; tests/linux_dmabuf_protocol.rs — actual held root/child fence queue and native explicit timeline eventfd/fallback/discard, release and eight exact errors with mock timelines; hardware syncobj not verified
 tests/computer_control_test.cpp	pending	-
 tests/core_test.cpp	pending	-
 tests/cursor_test.cpp	pending	-

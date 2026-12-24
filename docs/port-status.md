@@ -1529,3 +1529,15 @@ The existing Smithay-backed allocator attributes and original GLES native
 import path are reused. These wire imports use a mock device, not live
 DMA-BUF GPU hardware. The host must supply the actual renderer, primary-plane
 formats and fullscreen scanout policy; the WM adapter remains separate.
+
+## Stage 100 — Native linux-drm-syncobj v1 explicit synchronization
+
+| Source | Rust | Status |
+|---|---|---|
+| src/render/drm_syncobj.h/.cpp | src/render/drm_syncobj.rs | Existing pinned drm-ffi operations for create/import/transfer/materialization/wait/eventfd/export/signal, retained DRM file owner and scoped handles, imported existing binary sync-file via the missing exact Linux UAPI ioctl. No independent DRM master or allocator. Source runtime probe creates timeline, registers signal eventfd before submitted point, then signals; absent support omits global. |
+| src/wayland/protocols/linux_drm_syncobj.h/.cpp | src/wayland/protocols/linux_drm_syncobj.rs; compositor/surface.rs | Generated native v1 manager, per-surface unique synchronization extension and weak observer, high/low u64 points and original commit validation precedence. Pending actual timeline captured in original Surface commit: signal eventfd preferred, materialized sync-file fallback, no implicit fence when explicit timeline, failed wait discards unsafe attachment. Release objects own timeline and signal exactly once on consumption/detach/replacement/drop; native timeline/manager lifetimes independent of pending points. |
+| tests/commit_readiness_test.cpp (syncobj subset) | tests/linux_dmabuf_protocol.rs; tests/fence_watch.rs | Three additional tests: source 32 validation combinations, real non-DRM FD probe rejects and mock provider gate; native actual DMA-BUF Surface commit held by mock timeline eventfd and export fallback, failed acquire discard and release, high bits, point replacement and timeline destruction; eight exact manager/surface error codes on native resources. Existing root/child, fence and Buffer release tests rerun. |
+
+The test timeline uses real eventfds for the compositor's wait path but mock
+DRM operations. Physical DRM syncobj import/export/scanout remains unverified
+and must be probed on the target machine.

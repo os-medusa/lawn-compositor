@@ -14,6 +14,7 @@ use super::{
 };
 use crate::render::{
     color_description::ColorDescription,
+    drm_syncobj::SyncobjTimeline,
     glass::{BackdropItem, GlassParams},
     presentation::{PresentationContent, PresentationResult, PresentationSubmission},
     sync_fence::SyncFence,
@@ -131,6 +132,7 @@ struct ExtendedState {
     full_damage: bool,
     frame_callbacks: Vec<FrameCallback>,
     acquire_fence: SyncFence,
+    acquire_point: Option<(Rc<dyn SyncobjTimeline>, u64)>,
     release: Option<Rc<dyn BufferRelease>>,
 }
 
@@ -637,6 +639,10 @@ impl Surface {
         self.pending.acquire_fence = fence;
     }
 
+    pub fn set_acquire_point(&mut self, timeline: Rc<dyn SyncobjTimeline>, point: u64) {
+        self.pending.acquire_point = Some((timeline, point));
+    }
+
     pub fn set_buffer_release(&mut self, release: Option<Rc<dyn BufferRelease>>) {
         if let Some(old) = self.pending.release.take() {
             if !release.as_ref().is_some_and(|r| Rc::ptr_eq(r, &old)) {
@@ -982,7 +988,16 @@ impl Surface {
             presentation: self.pending_presentation.take(),
             wait_failed: false,
         };
+        let timeline = request.state.acquire_point.take();
         if let Some(buffer) = &request.buffer {
+            if let Some((timeline, point)) = &timeline {
+                if let Some(wait) = timeline.signal_event_fd(*point) {
+                    request.fences.push(SyncFence::new(wait));
+                } else {
+                    request.state.acquire_fence = timeline.export_fence(*point);
+                    request.wait_failed = !request.state.acquire_fence.is_valid();
+                }
+            }
             if request.state.acquire_fence.is_valid() {
                 let wait = request.state.acquire_fence.duplicate();
                 // A failed duplicate is not a completed acquire.
@@ -991,7 +1006,7 @@ impl Surface {
                 } else {
                     request.fences.push(wait);
                 }
-            } else {
+            } else if timeline.is_none() {
                 request.fences = buffer.implicit_fences();
             }
         }

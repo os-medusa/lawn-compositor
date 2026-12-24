@@ -1014,3 +1014,403 @@ fn native_dmabuf_global_destruction_inerts_live_feedback_and_candidate() {
     fixture.recv(&rx);
     task.join().unwrap();
 }
+
+use lawn_compositor::{
+    compositor::buffer::TimelineId,
+    render::{
+        drm_syncobj::{DrmSyncobjDevice, SyncobjDevice, SyncobjTimeline, new_timeline_id},
+        sync_fence::SyncFence,
+    },
+    wayland::protocols::linux_drm_syncobj::{
+        SyncobjCommit, TimelineRelease, create_linux_drm_syncobj_global, syncobj_commit_error,
+    },
+};
+use std::{cell::Cell, os::fd::OwnedFd};
+use wayland_client::protocol::{wl_shm, wl_shm_pool};
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+    wp_linux_drm_syncobj_manager_v1 as sync_manager,
+    wp_linux_drm_syncobj_surface_v1 as sync_surface,
+    wp_linux_drm_syncobj_timeline_v1 as sync_timeline,
+};
+no_events!(sync_manager, WpLinuxDrmSyncobjManagerV1);
+no_events!(sync_surface, WpLinuxDrmSyncobjSurfaceV1);
+no_events!(sync_timeline, WpLinuxDrmSyncobjTimelineV1);
+no_events!(wl_shm, WlShm);
+no_events!(wl_shm_pool, WlShmPool);
+struct MockTimeline {
+    id: TimelineId,
+    signaled: Cell<Option<u64>>,
+    eventfd_available: bool,
+    export_available: bool,
+    waits: RefCell<Vec<u64>>,
+    exports: RefCell<Vec<u64>>,
+    events: RefCell<std::collections::BTreeMap<u64, OwnedFd>>,
+    signals: RefCell<Vec<(u64, bool)>>,
+}
+impl MockTimeline {
+    fn new(eventfd_available: bool, export_available: bool) -> Self {
+        Self {
+            id: new_timeline_id(),
+            signaled: Cell::new(None),
+            eventfd_available,
+            export_available,
+            waits: RefCell::default(),
+            exports: RefCell::default(),
+            events: RefCell::default(),
+            signals: RefCell::default(),
+        }
+    }
+    fn wait_fd(&self, point: u64) -> OwnedFd {
+        let mut events = self.events.borrow_mut();
+        events
+            .entry(point)
+            .or_insert_with(|| {
+                rustix::event::eventfd(
+                    u32::from(self.signaled.get().is_some_and(|p| p >= point)),
+                    rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+                )
+                .unwrap()
+            })
+            .try_clone()
+            .unwrap()
+    }
+    fn mark(&self, point: u64) {
+        let old = self.signaled.get();
+        if old.is_some_and(|p| p >= point) {
+            return;
+        }
+        self.signaled.set(Some(point));
+        for (p, fd) in self.events.borrow().range(..=point) {
+            if old.is_none_or(|old| old < *p) {
+                rustix::io::write(fd, &1u64.to_ne_bytes()).unwrap();
+            }
+        }
+    }
+}
+impl SyncobjTimeline for MockTimeline {
+    fn id(&self) -> TimelineId {
+        self.id
+    }
+    fn signal_event_fd(&self, point: u64) -> Option<OwnedFd> {
+        self.waits.borrow_mut().push(point);
+        self.eventfd_available.then(|| self.wait_fd(point))
+    }
+    fn export_fence(&self, point: u64) -> SyncFence {
+        self.exports.borrow_mut().push(point);
+        if self.export_available {
+            SyncFence::new(self.wait_fd(point))
+        } else {
+            SyncFence::default()
+        }
+    }
+    fn signal(&self, point: u64, fence: &SyncFence) -> bool {
+        self.signals.borrow_mut().push((point, fence.is_valid()));
+        self.mark(point);
+        true
+    }
+}
+struct MockSyncDevice {
+    supported: bool,
+    fail: bool,
+    eventfd: bool,
+    export: bool,
+    timelines: RefCell<Vec<Rc<MockTimeline>>>,
+}
+impl MockSyncDevice {
+    fn new(supported: bool, fail: bool, eventfd: bool, export: bool) -> Rc<Self> {
+        Rc::new(Self {
+            supported,
+            fail,
+            eventfd,
+            export,
+            timelines: RefCell::default(),
+        })
+    }
+}
+impl SyncobjDevice for MockSyncDevice {
+    fn supports_timeline_wait_signal(&self) -> bool {
+        self.supported
+    }
+    fn import_timeline(&self, _: OwnedFd) -> Option<Rc<dyn SyncobjTimeline>> {
+        if self.fail {
+            return None;
+        }
+        let timeline = Rc::new(MockTimeline::new(self.eventfd, self.export));
+        self.timelines.borrow_mut().push(timeline.clone());
+        Some(timeline)
+    }
+}
+#[test]
+fn native_syncobj_probe_and_original_validation_order() {
+    use lawn_compositor::compositor::buffer::BufferRelease;
+    let fixture = Fixture::new(device(0, fixture_formats(), false));
+    assert!(
+        create_linux_drm_syncobj_global(
+            &fixture.server,
+            MockSyncDevice::new(false, false, true, true)
+        )
+        .unwrap()
+        .is_none()
+    );
+    let drm = Rc::new(DrmSyncobjDevice::new(file(64).into()));
+    assert!(
+        create_linux_drm_syncobj_global(&fixture.server, drm)
+            .unwrap()
+            .is_none()
+    );
+    for bits in 0..32 {
+        let c = SyncobjCommit {
+            buffer: bits & 1 != 0,
+            explicit_sync_buffer: bits & 2 != 0,
+            acquire: bits & 4 != 0,
+            release: bits & 8 != 0,
+            conflicting: bits & 16 != 0,
+        };
+        let expected = if !c.buffer {
+            if c.acquire || c.release {
+                Some(sync_surface::Error::NoBuffer as u32)
+            } else {
+                None
+            }
+        } else if !c.explicit_sync_buffer {
+            Some(sync_surface::Error::UnsupportedBuffer as u32)
+        } else if !c.acquire {
+            Some(sync_surface::Error::NoAcquirePoint as u32)
+        } else if !c.release {
+            Some(sync_surface::Error::NoReleasePoint as u32)
+        } else if c.conflicting {
+            Some(sync_surface::Error::ConflictingPoints as u32)
+        } else {
+            None
+        };
+        assert_eq!(syncobj_commit_error(c).map(|e| e as u32), expected);
+    }
+    let timeline = Rc::new(MockTimeline::new(true, true));
+    let release = TimelineRelease::new(timeline.clone(), 123);
+    release.signal(SyncFence::new(file(0).into()));
+    release.signal(SyncFence::default());
+    drop(release);
+    drop(TimelineRelease::new(timeline.clone(), 456));
+    assert_eq!(*timeline.signals.borrow(), [(123, true), (456, false)]);
+}
+#[test]
+fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
+    for (eventfd, export) in [(true, true), (false, true), (false, false)] {
+        let fixture = Fixture::new(device(0, fixture_formats(), false));
+        let mock = MockSyncDevice::new(true, false, eventfd, export);
+        create_linux_drm_syncobj_global(&fixture.server, mock.clone())
+            .unwrap()
+            .unwrap();
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let sync: sync_manager::WpLinuxDrmSyncobjManagerV1 =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            let extension = sync.get_surface(&surface, &q.handle(), ());
+            let f = file(8);
+            let timeline = sync.import_timeline(f.as_fd(), &q.handle(), ());
+            let replaced = sync.import_timeline(f.as_fd(), &q.handle(), ());
+            let p = dmabuf.create_params(&q.handle(), ());
+            let plane = file(128);
+            add(&p, &plane, 0, 0, 16, A);
+            let buffer = p.create_immed(4, 3, RGB, params::Flags::empty(), &q.handle(), ());
+            extension.set_acquire_point(&timeline, 1, 5);
+            extension.set_acquire_point(&timeline, 1, 2);
+            extension.set_release_point(&replaced, 1, 8);
+            extension.set_release_point(&timeline, 1, 9);
+            timeline.destroy();
+            replaced.destroy();
+            sync.destroy();
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            let mut state = State::default();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            surface.attach(None, 0, 0);
+            surface.commit();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            extension.destroy();
+            p.destroy();
+            buffer.destroy();
+            surface.destroy();
+            dmabuf.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+        });
+        fixture.recv(&rx);
+        let id = fixture.id();
+        let timeline = mock.timelines.borrow()[0].clone();
+        let hi = 1u64 << 32;
+        assert_eq!(
+            *mock.timelines.borrow()[1].signals.borrow(),
+            [(hi + 8, false)]
+        );
+        if eventfd || export {
+            assert!(timeline.signals.borrow().is_empty());
+        } else {
+            assert_eq!(*timeline.signals.borrow(), [(hi + 9, false)]);
+            assert!(
+                fixture
+                    .dispatcher
+                    .read(|tree| !tree.surface(id).unwrap().has_contents()
+                        && tree.held_commit_count(id) == 0)
+            );
+        }
+        assert_eq!(*timeline.waits.borrow(), [hi + 2]);
+        assert_eq!(
+            *timeline.exports.borrow(),
+            if eventfd { vec![] } else { vec![hi + 2] }
+        );
+        if eventfd || export {
+            assert_eq!(fixture.dispatcher.watch_count(), 1);
+            assert!(
+                !fixture
+                    .dispatcher
+                    .read(|tree| tree.surface(id).unwrap().has_contents())
+            );
+            timeline.mark(hi + 2);
+            fixture._main.event_loop().dispatch().unwrap();
+            assert!(
+                fixture
+                    .dispatcher
+                    .read(|tree| tree.surface(id).unwrap().has_contents())
+            );
+            assert_eq!(fixture.dispatcher.watch_count(), 0);
+            let buffer = fixture
+                .dispatcher
+                .read(|tree| tree.surface(id).unwrap().buffer().unwrap());
+            buffer.buffer().on_contents_consumed(SyncFence::default());
+            assert!(timeline.signals.borrow().is_empty());
+        } else {
+            assert_eq!(fixture.dispatcher.watch_count(), 0);
+        }
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        assert_eq!(*timeline.signals.borrow(), [(hi + 9, false)]);
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        task.join().unwrap();
+    }
+}
+#[test]
+fn native_syncobj_exact_errors_on_manager_and_surface() {
+    for case in 0..8 {
+        let fixture = Fixture::new(device(0, fixture_formats(), false));
+        lawn_compositor::wayland::protocols::wl_shm::create_shm_global(&fixture.server.handle());
+        let mock = MockSyncDevice::new(true, case == 1, true, true);
+        create_linux_drm_syncobj_global(&fixture.server, mock)
+            .unwrap()
+            .unwrap();
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let sync: sync_manager::WpLinuxDrmSyncobjManagerV1 =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            let extension = sync.get_surface(&surface, &q.handle(), ());
+            let f = file(128);
+            let mut state = State::default();
+            let expected;
+            if case == 0 {
+                sync.get_surface(&surface, &q.handle(), ());
+                expected = sync.id().protocol_id();
+            } else if case == 1 {
+                sync.import_timeline(f.as_fd(), &q.handle(), ());
+                expected = sync.id().protocol_id();
+            } else {
+                let timeline = sync.import_timeline(f.as_fd(), &q.handle(), ());
+                expected = extension.id().protocol_id();
+                match case {
+                    2 => {
+                        surface.destroy();
+                        q.roundtrip(&mut state).unwrap();
+                        extension.set_acquire_point(&timeline, 0, 1);
+                    }
+                    3 => {
+                        extension.set_release_point(&timeline, 0, 1);
+                        surface.commit();
+                    }
+                    4 => {
+                        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+                        let pool = shm.create_pool(f.as_fd(), 128, &q.handle(), ());
+                        let b = pool.create_buffer(
+                            0,
+                            4,
+                            3,
+                            16,
+                            wl_shm::Format::Argb8888,
+                            &q.handle(),
+                            (),
+                        );
+                        surface.attach(Some(&b), 0, 0);
+                        surface.commit();
+                    }
+                    _ => {
+                        let p = dmabuf.create_params(&q.handle(), ());
+                        add(&p, &f, 0, 0, 16, A);
+                        let b = p.create_immed(4, 3, RGB, params::Flags::empty(), &q.handle(), ());
+                        if case != 5 {
+                            extension.set_acquire_point(&timeline, 0, 3);
+                        }
+                        if case != 6 {
+                            extension.set_release_point(&timeline, 0, 3);
+                        }
+                        surface.attach(Some(&b), 0, 0);
+                        surface.commit();
+                    }
+                }
+            }
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let error = conn.protocol_error().unwrap();
+            tx.send((
+                error.code,
+                error.object_interface,
+                error.object_id,
+                expected,
+            ))
+            .unwrap();
+        });
+        let (code, interface, id, expected_id) = fixture.recv(&rx);
+        let expected = match case {
+            0 => sync_manager::Error::SurfaceExists as u32,
+            1 => sync_manager::Error::InvalidTimeline as u32,
+            2 => sync_surface::Error::NoSurface as u32,
+            3 => sync_surface::Error::NoBuffer as u32,
+            4 => sync_surface::Error::UnsupportedBuffer as u32,
+            5 => sync_surface::Error::NoAcquirePoint as u32,
+            6 => sync_surface::Error::NoReleasePoint as u32,
+            _ => sync_surface::Error::ConflictingPoints as u32,
+        };
+        assert_eq!(
+            (code, interface.as_str(), id),
+            (
+                expected,
+                if case < 2 {
+                    "wp_linux_drm_syncobj_manager_v1"
+                } else {
+                    "wp_linux_drm_syncobj_surface_v1"
+                },
+                expected_id
+            )
+        );
+        task.join().unwrap();
+    }
+}

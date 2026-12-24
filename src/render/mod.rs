@@ -6,6 +6,7 @@ pub mod color_transform;
 pub mod damage;
 pub mod dmabuf;
 pub mod dmabuf_color_formats;
+pub mod drm_syncobj;
 mod drop_shadow;
 pub mod egl_context;
 pub mod egl_dmabuf_importer;

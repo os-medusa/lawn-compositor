@@ -6,6 +6,7 @@ pub mod cursor_shape;
 pub mod dmabuf_feedback_manager;
 pub mod ext_background_effect;
 pub mod linux_dmabuf;
+pub mod linux_drm_syncobj;
 pub mod primary_selection;
 pub mod surface_blur;
 mod wayland_keyboard_delegate;
@@ -50,6 +51,13 @@ pub struct ProtocolState {
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
+    next_syncobj_device: u64,
+    syncobj_devices: HashMap<
+        linux_drm_syncobj::SyncobjDeviceId,
+        Rc<dyn crate::render::drm_syncobj::SyncobjDevice>,
+    >,
+    syncobj_surfaces: HashMap<ObjectId, Rc<linux_drm_syncobj::SyncobjSurface>>,
+    syncobj_timelines: HashMap<ObjectId, Rc<dyn crate::render::drm_syncobj::SyncobjTimeline>>,
     next_dmabuf_manager: u64,
     dmabuf_managers:
         HashMap<linux_dmabuf::ManagerId, Weak<dmabuf_feedback_manager::DmaBufFeedbackManager>>,
@@ -89,6 +97,10 @@ impl ProtocolState {
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
+            next_syncobj_device: 0,
+            syncobj_devices: HashMap::new(),
+            syncobj_surfaces: HashMap::new(),
+            syncobj_timelines: HashMap::new(),
             next_dmabuf_manager: 0,
             dmabuf_managers: HashMap::new(),
             dmabuf_bindings: HashMap::new(),
