@@ -1516,3 +1516,16 @@ Cutefish-specific surface-blur/glass protocol still need integration.
 
 No custom replacement GPU renderer or new GPUI effect implementation.
 Live hardware and integration of the remaining Wayland/WM/host modules remain pending.
+
+## Stage 99 — Native linux-dmabuf and feedback v1–4
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/linux_dmabuf.h/.cpp | src/wayland/protocols/linux_dmabuf.rs | Generated native Wayland protocol, no global without device formats; platform version 3 fallback or 4 with main-device sealed table. Original per-plane indices, duplication, dimensions, flags, format/modifier, stride/FD-range and one-use validation; immediate fatal versus async failed/imported created. Moves actual owned plane FDs into existing Smithay-backed DmaBufAttributes and original DmaBufBuffer/device importer and shared native wl_buffer ownership/release. Native global withdrawal retains only real bound/params owners, safe teardown. |
+| src/wayland/protocols/dmabuf_feedback_manager.h/.cpp | src/wayland/protocols/dmabuf_feedback_manager.rs | Original stable table and order (implicit first; Intel CCS and YVU420 QCOM blocklist), memfd sealed via Rustix, exact v1–3 formats/modifiers and native v4 feedback sequence/device bytes. Existing RGB and SDR scanout rules, managed RGB-only (including empty), explicit/implicit scanout tranche and provider update deduplication; actual surface color/destroy observer and shared multiple resources, safe global/device/feedback lifetime. Table index overflow safely falls back to v3. |
+| tests/dmabuf_test.cpp (wire and owned-buffer subset) | tests/linux_dmabuf_protocol.rs; tests/dmabuf_buffer.rs | Seven native wire tests: platform versions and empty global; sealed format table and exact event ordering; candidate/provider changes and implicit fallback, managed/unmanaged and YUV-only empty tranche, multiple feedback/lifetime; immediate/async imports with mock device and actual Surface/FD retention/release; 15 fatal native parameter object errors and nonfatal async failed; global withdrawal, resource and candidate/device destruction. Existing source buffer/scene/import tests rerun. |
+
+The existing Smithay-backed allocator attributes and original GLES native
+import path are reused. These wire imports use a mock device, not live
+DMA-BUF GPU hardware. The host must supply the actual renderer, primary-plane
+formats and fullscreen scanout policy; the WM adapter remains separate.

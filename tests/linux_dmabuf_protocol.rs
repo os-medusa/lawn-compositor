@@ -1,0 +1,1016 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+use lawn_compositor::{
+    compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceId},
+    core::main_loop::MainLoop,
+    render::{
+        dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats},
+        texture::{Texture, TextureMetadata},
+    },
+    wayland::{
+        protocols::{
+            ProtocolState,
+            dmabuf_feedback_manager::IMPLICIT_MODIFIER,
+            linux_dmabuf::{LinuxDmabufGlobal, create_linux_dmabuf_global},
+            wl_compositor::create_compositor_global,
+        },
+        server::Server,
+    },
+};
+use lawn_toolkit::base::geometry::Size;
+use std::{
+    cell::RefCell,
+    fs::File,
+    io::Read,
+    os::{
+        fd::AsFd,
+        unix::{fs::FileExt, net::UnixStream},
+    },
+    rc::Rc,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Proxy, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_buffer, wl_compositor, wl_registry, wl_surface},
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_feedback_v1 as feedback,
+    zwp_linux_dmabuf_v1 as dmabuf,
+};
+const RGB: u32 = u32::from_le_bytes(*b"XR24");
+const YUV: u32 = u32::from_le_bytes(*b"YV12");
+const A: u64 = 0x0000_0000_0000_0100;
+const B: u64 = 0x0200_0000_0000_1234;
+const CCS: u64 = 0x0100_0000_0000_0004;
+const QCOM: u64 = 0x0500_0000_0000_0001;
+struct TestTexture(Size, TextureMetadata);
+impl Texture for TestTexture {
+    fn metadata(&self) -> &TextureMetadata {
+        &self.1
+    }
+    fn size(&self) -> Size {
+        self.0
+    }
+}
+#[derive(Debug, PartialEq)]
+struct Imported {
+    size: Size,
+    format: u32,
+    modifier: u64,
+    invert: bool,
+    planes: Vec<(u32, u32)>,
+}
+struct Device {
+    formats: DmaBufFormats,
+    main: libc::dev_t,
+    scanout: libc::dev_t,
+    fail: bool,
+    imports: Vec<Imported>,
+}
+impl DmaBufDevice for Device {
+    fn dma_buf_formats(&self) -> &DmaBufFormats {
+        &self.formats
+    }
+    fn dma_buf_main_device(&self) -> libc::dev_t {
+        self.main
+    }
+    fn dma_buf_scanout_device(&self) -> libc::dev_t {
+        self.scanout
+    }
+    fn import_dma_buf(&mut self, attrs: &DmaBufAttributes) -> Option<Box<dyn Texture>> {
+        self.imports.push(Imported {
+            size: attrs.size(),
+            format: attrs.format(),
+            modifier: attrs.modifier(),
+            invert: attrs.y_inverted(),
+            planes: attrs.planes().map(|p| (p.offset, p.stride)).collect(),
+        });
+        (!self.fail).then(|| {
+            Box::new(TestTexture(attrs.size(), TextureMetadata::default())) as Box<dyn Texture>
+        })
+    }
+}
+fn device(main: libc::dev_t, formats: DmaBufFormats, fail: bool) -> Rc<RefCell<Device>> {
+    Rc::new(RefCell::new(Device {
+        formats,
+        main,
+        scanout: 42,
+        fail,
+        imports: vec![],
+    }))
+}
+fn fixture_formats() -> DmaBufFormats {
+    DmaBufFormats::from([
+        (RGB, vec![A, IMPLICIT_MODIFIER, CCS, B]),
+        (YUV, vec![QCOM, A]),
+    ])
+}
+struct Fixture {
+    _main: MainLoop,
+    server: Rc<Server<ProtocolState>>,
+    dispatcher: SurfaceDispatcher,
+    global: Option<LinuxDmabufGlobal>,
+}
+impl Fixture {
+    fn new(dev: Rc<RefCell<Device>>) -> Self {
+        let main = MainLoop::new().unwrap();
+        let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        let global = create_linux_dmabuf_global(&server, dev).unwrap();
+        Self {
+            _main: main,
+            server,
+            dispatcher,
+            global,
+        }
+    }
+    fn peer(&self) -> UnixStream {
+        let (s, c) = UnixStream::pair().unwrap();
+        self.server.insert_client(s).unwrap();
+        c
+    }
+    fn recv<T>(&self, rx: &Receiver<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(4);
+        loop {
+            match rx.try_recv() {
+                Ok(v) => return v,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("wire peer failed"),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(Instant::now() < end, "DMA-BUF wire deadline");
+            self.server.dispatch(Duration::ZERO).unwrap();
+            self.server.flush().unwrap();
+            thread::yield_now();
+        }
+    }
+    fn id(&self) -> SurfaceId {
+        self.server
+            .with_state(|s| s.surface_resources.surfaces()[0])
+            .unwrap()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Format(u32),
+    Modifier(u32, u64),
+    Created,
+    Failed,
+    Release,
+    Main(libc::dev_t),
+    Table(Vec<(u32, u32, u64)>),
+    Target(libc::dev_t),
+    Flags(u32),
+    Indices(Vec<u16>),
+    TrancheDone,
+    Done,
+}
+#[derive(Default)]
+struct State {
+    events: Vec<Event>,
+    feedback: Vec<(u32, Event)>,
+    created: Option<wl_buffer::WlBuffer>,
+}
+impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+macro_rules! no_events {
+    ($mod:ident,$ty:ident) => {
+        impl wayland_client::Dispatch<$mod::$ty, ()> for State {
+            fn event(
+                _: &mut Self,
+                _: &$mod::$ty,
+                _: $mod::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    };
+}
+no_events!(wl_compositor, WlCompositor);
+no_events!(wl_surface, WlSurface);
+impl wayland_client::Dispatch<dmabuf::ZwpLinuxDmabufV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &dmabuf::ZwpLinuxDmabufV1,
+        e: dmabuf::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            dmabuf::Event::Format { format } => s.events.push(Event::Format(format)),
+            dmabuf::Event::Modifier {
+                format,
+                modifier_hi,
+                modifier_lo,
+            } => s.events.push(Event::Modifier(
+                format,
+                (u64::from(modifier_hi) << 32) | u64::from(modifier_lo),
+            )),
+            _ => {}
+        }
+    }
+}
+impl wayland_client::Dispatch<params::ZwpLinuxBufferParamsV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &params::ZwpLinuxBufferParamsV1,
+        e: params::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            params::Event::Created { buffer } => {
+                s.created = Some(buffer);
+                s.events.push(Event::Created);
+            }
+            params::Event::Failed => s.events.push(Event::Failed),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(State,params::ZwpLinuxBufferParamsV1,[0=>(wl_buffer::WlBuffer,())]);
+}
+impl wayland_client::Dispatch<wl_buffer::WlBuffer, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        e: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(e, wl_buffer::Event::Release) {
+            s.events.push(Event::Release);
+        }
+    }
+}
+impl wayland_client::Dispatch<feedback::ZwpLinuxDmabufFeedbackV1, u32> for State {
+    fn event(
+        s: &mut Self,
+        _: &feedback::ZwpLinuxDmabufFeedbackV1,
+        e: feedback::Event,
+        id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match e {
+            feedback::Event::MainDevice { device } => {
+                Event::Main(libc::dev_t::from_ne_bytes(device.try_into().unwrap()))
+            }
+            feedback::Event::FormatTable { fd, size } => {
+                let f = File::from(fd);
+                assert!(rustix::fs::fcntl_get_seals(f.as_fd()).unwrap().contains(
+                    rustix::fs::SealFlags::SEAL
+                        | rustix::fs::SealFlags::GROW
+                        | rustix::fs::SealFlags::SHRINK
+                        | rustix::fs::SealFlags::WRITE
+                ));
+                assert_eq!(f.metadata().unwrap().len(), u64::from(size));
+                assert_eq!(size % 16, 0);
+                let mut bytes = vec![0; size as usize];
+                f.read_exact_at(&mut bytes, 0).unwrap();
+                Event::Table(
+                    bytes
+                        .chunks_exact(16)
+                        .map(|e| {
+                            (
+                                u32::from_ne_bytes(e[..4].try_into().unwrap()),
+                                u32::from_ne_bytes(e[4..8].try_into().unwrap()),
+                                u64::from_ne_bytes(e[8..16].try_into().unwrap()),
+                            )
+                        })
+                        .collect(),
+                )
+            }
+            feedback::Event::TrancheTargetDevice { device } => {
+                Event::Target(libc::dev_t::from_ne_bytes(device.try_into().unwrap()))
+            }
+            feedback::Event::TrancheFlags { flags } => Event::Flags(flags.into()),
+            feedback::Event::TrancheFormats { indices } => Event::Indices(
+                indices
+                    .chunks_exact(2)
+                    .map(|v| u16::from_ne_bytes(v.try_into().unwrap()))
+                    .collect(),
+            ),
+            feedback::Event::TrancheDone => Event::TrancheDone,
+            feedback::Event::Done => Event::Done,
+            _ => return,
+        };
+        s.feedback.push((*id, event));
+    }
+}
+fn file(size: u64) -> File {
+    let f = File::from(
+        rustix::fs::memfd_create("lawn-dmabuf-wire", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    f.set_len(size).unwrap();
+    f
+}
+fn add(
+    p: &params::ZwpLinuxBufferParamsV1,
+    f: &impl AsFd,
+    index: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+) {
+    p.add(
+        f.as_fd(),
+        index,
+        offset,
+        stride,
+        (modifier >> 32) as u32,
+        modifier as u32,
+    );
+}
+fn table() -> Vec<(u32, u32, u64)> {
+    // The source orders FourCC numerically, inserts implicit first, removes the block list.
+    let mut result = vec![];
+    for (format, mods) in BTreeFormats::from([
+        (RGB, vec![IMPLICIT_MODIFIER, A, B]),
+        (YUV, vec![IMPLICIT_MODIFIER, A]),
+    ]) {
+        result.extend(mods.into_iter().map(|m| (format, 0, m)));
+    }
+    result
+}
+type BTreeFormats = std::collections::BTreeMap<u32, Vec<u64>>;
+fn all_indices() -> Vec<u16> {
+    (0..table().len() as u16).collect()
+}
+fn rgb_indices() -> Vec<u16> {
+    table()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (f, _, _))| (*f == RGB).then_some(i as u16))
+        .collect()
+}
+fn scan_index(modifier: u64) -> u16 {
+    table()
+        .iter()
+        .position(|e| *e == (RGB, 0, modifier))
+        .unwrap() as u16
+}
+
+#[test]
+fn native_dmabuf_platform_versions_and_legacy_format_order() {
+    let empty = Fixture::new(device(0, DmaBufFormats::new(), false));
+    assert!(empty.global.is_none());
+    let fixture = Fixture::new(device(0, fixture_formats(), false));
+    assert_eq!(
+        fixture
+            .global
+            .as_ref()
+            .unwrap()
+            .manager()
+            .version_supported_by_platform(),
+        3
+    );
+    for version in 1..=3 {
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let global: dmabuf::ZwpLinuxDmabufV1 =
+                globals.bind(&q.handle(), version..=version, ()).unwrap();
+            let mut state = State::default();
+            q.roundtrip(&mut state).unwrap();
+            tx.send((global.version(), state.events)).unwrap();
+        });
+        let (v, events) = fixture.recv(&rx);
+        assert_eq!(v, version);
+        let mut expected = vec![];
+        for (fmt, _, modifier) in table() {
+            if modifier == IMPLICIT_MODIFIER {
+                expected.push(Event::Format(fmt));
+            }
+            if version >= 3 {
+                expected.push(Event::Modifier(fmt, modifier));
+            }
+        }
+        assert_eq!(events, expected);
+        task.join().unwrap();
+    }
+}
+#[test]
+fn native_dmabuf_feedback_table_tranches_managed_and_surface_lifecycle() {
+    use lawn_compositor::render::color_description::{ColorDescription, ColorPrimaries};
+    let fixture = Fixture::new(device(7, fixture_formats(), false));
+    let manager = fixture.global.as_ref().unwrap().manager().clone();
+    assert_eq!(manager.version_supported_by_platform(), 4);
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let task = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = compositor.create_surface(&q.handle(), ());
+        let default = dmabuf.get_default_feedback(&q.handle(), 0);
+        let first = dmabuf.get_surface_feedback(&surface, &q.handle(), 1);
+        let second = dmabuf.get_surface_feedback(&surface, &q.handle(), 2);
+        dmabuf.destroy();
+        let mut state = State::default();
+        let sync = |q: &mut wayland_client::EventQueue<State>, s: &mut State| {
+            q.roundtrip(s).unwrap();
+            assert!(s.events.is_empty());
+            tx.send(std::mem::take(&mut s.feedback)).unwrap();
+            permit.recv().unwrap();
+        };
+        sync(&mut q, &mut state); // initial 3
+        sync(&mut q, &mut state); // scanout
+        surface.commit();
+        sync(&mut q, &mut state); // managed
+        sync(&mut q, &mut state); // managed suppresses scanout refresh
+        surface.commit();
+        sync(&mut q, &mut state); // unmanaged again
+        first.destroy();
+        sync(&mut q, &mut state); // first removed
+        sync(&mut q, &mut state); // legacy plane implicit scanout
+        sync(&mut q, &mut state); // identical provider is quiet
+        sync(&mut q, &mut state); // scanout removed
+        surface.destroy();
+        sync(&mut q, &mut state); // no events
+        default.destroy();
+        second.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+    });
+    let expected = |id, managed: bool, scanout: Option<u64>| {
+        let mut events = vec![Event::Main(7), Event::Table(table())];
+        if let Some(modifier) = scanout {
+            events.extend([
+                Event::Target(42),
+                Event::Flags(1),
+                Event::Indices(vec![scan_index(modifier)]),
+                Event::TrancheDone,
+            ]);
+        }
+        events.extend([
+            Event::Target(7),
+            Event::Flags(0),
+            Event::Indices(if managed {
+                rgb_indices()
+            } else {
+                all_indices()
+            }),
+            Event::TrancheDone,
+            Event::Done,
+        ]);
+        events.into_iter().map(|e| (id, e)).collect::<Vec<_>>()
+    };
+    let mut initial = vec![];
+    for id in [0, 1, 2] {
+        initial.extend(expected(id, false, None));
+    }
+    assert_eq!(fixture.recv(&rx), initial);
+    assert_eq!(manager.surface_feedback_count(), 1);
+    let id = fixture.id();
+    manager.set_scanout_formats(Some(Rc::new(|| {
+        DmaBufFormats::from([(RGB, vec![B]), (YUV, vec![A])])
+    })));
+    fixture
+        .dispatcher
+        .mutate(|tree| manager.set_scanout_candidate(tree, id, true))
+        .unwrap();
+    go.send(()).unwrap();
+    let result = fixture.recv(&rx);
+    assert_eq!(
+        result,
+        [expected(1, false, Some(B)), expected(2, false, Some(B))].concat()
+    );
+    fixture
+        .dispatcher
+        .mutate(|tree| {
+            tree.surface_mut(id)
+                .unwrap()
+                .set_color_description(ColorDescription {
+                    primaries: ColorPrimaries::DisplayP3,
+                    ..Default::default()
+                })
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        [expected(1, true, None), expected(2, true, None)].concat()
+    );
+    manager.set_scanout_formats(Some(Rc::new(|| DmaBufFormats::from([(RGB, vec![A])]))));
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    fixture
+        .dispatcher
+        .mutate(|tree| {
+            tree.surface_mut(id)
+                .unwrap()
+                .set_color_description(ColorDescription::default())
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        [expected(1, false, Some(A)), expected(2, false, Some(A))].concat()
+    );
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert_eq!(manager.surface_feedback_count(), 1);
+    manager.set_scanout_formats(Some(Rc::new(|| DmaBufFormats::from([(RGB, vec![])]))));
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        expected(2, false, Some(IMPLICIT_MODIFIER))
+    );
+    manager.set_scanout_formats(Some(Rc::new(|| DmaBufFormats::from([(RGB, vec![])]))));
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    fixture
+        .dispatcher
+        .mutate(|tree| manager.set_scanout_candidate(tree, id, false))
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), expected(2, false, None));
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert_eq!(manager.surface_feedback_count(), 0);
+    assert!(!manager.is_scanout_candidate(id));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    task.join().unwrap();
+}
+
+#[test]
+fn native_dmabuf_create_immed_async_import_and_retained_buffer_fd() {
+    use lawn_compositor::render::sync_fence::SyncFence;
+    let dev = device(0, fixture_formats(), false);
+    let fixture = Fixture::new(dev.clone());
+    let peer = fixture.peer();
+    let (owned, mut observe) = UnixStream::pair().unwrap();
+    observe.set_nonblocking(true).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let task = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let immediate = dmabuf.create_params(&q.handle(), ());
+        add(&immediate, &owned, 0, 0, 16, B);
+        drop(owned);
+        let buffer = immediate.create_immed(4, 3, RGB, params::Flags::YInvert, &q.handle(), ());
+        immediate.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = State::default();
+        q.roundtrip(&mut state).unwrap();
+        state.events.clear();
+        tx.send(vec![]).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.events)).unwrap();
+        permit.recv().unwrap();
+        surface.attach(None, 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.events)).unwrap();
+        permit.recv().unwrap();
+        buffer.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+        permit.recv().unwrap();
+        let asynchronous = dmabuf.create_params(&q.handle(), ());
+        let luma = file(256);
+        let chroma = file(256);
+        add(&asynchronous, &chroma, 1, 8, 8, A);
+        add(&asynchronous, &luma, 0, 0, 16, A);
+        drop(luma);
+        drop(chroma);
+        asynchronous.create(4, 3, YUV, params::Flags::empty());
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.created.is_some());
+        tx.send(std::mem::take(&mut state.events)).unwrap();
+        permit.recv().unwrap();
+        state.created.take().unwrap().destroy();
+        asynchronous.destroy();
+        dmabuf.destroy();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+    });
+    fixture.recv(&rx);
+    assert_eq!(
+        dev.borrow().imports,
+        [Imported {
+            size: Size::new(4, 3),
+            format: RGB,
+            modifier: B,
+            invert: true,
+            planes: vec![(0, 16)]
+        }]
+    );
+    let buffer = fixture
+        .server
+        .with_state(|s| s.buffers()[0].1.clone())
+        .unwrap();
+    assert!(buffer.imported_texture().is_some());
+    assert!(buffer.supports_explicit_sync());
+    assert_eq!(
+        observe.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    buffer.buffer().on_contents_consumed(SyncFence::default());
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty()); // retained sampled GPU storage
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [Event::Release]);
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(
+        fixture
+            .server
+            .with_state(|s| s.buffers().is_empty())
+            .unwrap()
+    );
+    assert_eq!(
+        observe.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(buffer);
+    assert_eq!(observe.read(&mut [0]).unwrap(), 0); // native resource + model both released
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [Event::Created]);
+    assert_eq!(
+        dev.borrow().imports[1],
+        Imported {
+            size: Size::new(4, 3),
+            format: YUV,
+            modifier: A,
+            invert: false,
+            planes: vec![(0, 16), (8, 8)]
+        }
+    );
+    assert_eq!(fixture.server.with_state(|s| s.buffers().len()).unwrap(), 1);
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    task.join().unwrap();
+    assert!(
+        fixture
+            .server
+            .with_state(|s| s.buffers().is_empty())
+            .unwrap()
+    );
+}
+#[test]
+fn native_dmabuf_parameters_reject_exact_errors_and_failed_async_stays_live() {
+    for case in 0..16 {
+        let dev = device(0, fixture_formats(), case == 13 || case == 14 || case == 15);
+        let fixture = Fixture::new(dev.clone());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+            let p = dmabuf.create_params(&q.handle(), ());
+            let f = file(128);
+            let mut state = State::default();
+            let make = |p: &params::ZwpLinuxBufferParamsV1, width, height, fmt, flags| {
+                p.create(width, height, fmt, flags)
+            };
+            let normal = params::Flags::empty();
+            match case {
+                0 => add(&p, &f, 4, 0, 16, A),
+                1 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    add(&p, &f, 0, 0, 16, A);
+                }
+                2 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    make(&p, 4, 3, 0xfedcba98, normal);
+                }
+                3 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    p.create_immed(0, 3, RGB, normal, &q.handle(), ());
+                }
+                4 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    make(&p, 4, 3, RGB, params::Flags::Interlaced);
+                }
+                5 => make(&p, 4, 3, RGB, normal),
+                6 => {
+                    add(&p, &f, 1, 0, 16, A);
+                    make(&p, 4, 3, RGB, normal);
+                }
+                7 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    add(&p, &f, 1, 0, 16, B);
+                    make(&p, 4, 3, RGB, normal);
+                }
+                8 => {
+                    add(&p, &f, 0, 0, 0, A);
+                    make(&p, 4, 3, RGB, normal);
+                }
+                9 => {
+                    add(&p, &f, 0, 128, 16, A);
+                    make(&p, 4, 3, RGB, normal);
+                }
+                10 => {
+                    add(&p, &f, 0, 0, 48, A);
+                    make(&p, 4, 3, RGB, normal);
+                }
+                11 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    make(&p, 4, 3, RGB, normal);
+                    q.roundtrip(&mut state).unwrap();
+                    assert!(state.events.contains(&Event::Created));
+                    add(&p, &f, 1, 0, 16, A);
+                }
+                12 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    make(&p, 4, 3, RGB, normal);
+                    q.roundtrip(&mut state).unwrap();
+                    assert!(state.events.contains(&Event::Created));
+                    make(&p, 4, 3, RGB, normal);
+                }
+                13 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    p.create_immed(4, 3, RGB, normal, &q.handle(), ());
+                }
+                14 => {
+                    add(&p, &f, 0, 0, 16, A);
+                    make(&p, 4, 3, RGB, normal);
+                    q.roundtrip(&mut state).unwrap();
+                    assert!(state.events.contains(&Event::Failed));
+                    add(&p, &f, 1, 0, 16, A);
+                }
+                _ => {
+                    add(&p, &f, 0, 0, 16, A);
+                    make(&p, 4, 3, RGB, normal);
+                    q.roundtrip(&mut state).unwrap();
+                    assert!(state.events.contains(&Event::Failed));
+                    p.destroy();
+                    dmabuf.destroy();
+                    q.roundtrip(&mut state).unwrap();
+                    tx.send(None).unwrap();
+                    return;
+                }
+            }
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let error = conn.protocol_error().unwrap();
+            tx.send(Some((
+                error.code,
+                error.object_interface,
+                error.object_id,
+                p.id().protocol_id(),
+            )))
+            .unwrap();
+        });
+        let result = fixture.recv(&rx);
+        let expected = match case {
+            0 => params::Error::PlaneIdx,
+            1 => params::Error::PlaneSet,
+            2 | 7 => params::Error::InvalidFormat,
+            3 => params::Error::InvalidDimensions,
+            4 | 5 | 6 => params::Error::Incomplete,
+            8 | 9 | 10 => params::Error::OutOfBounds,
+            11 | 12 | 14 => params::Error::AlreadyUsed,
+            13 => params::Error::InvalidWlBuffer,
+            _ => {
+                assert!(result.is_none());
+                task.join().unwrap();
+                assert_eq!(dev.borrow().imports.len(), 1);
+                continue;
+            }
+        };
+        let (code, interface, id, expected_id) = result.unwrap();
+        assert_eq!(
+            (code, interface.as_str(), id),
+            (expected as u32, "zwp_linux_buffer_params_v1", expected_id),
+            "case {case}"
+        );
+        task.join().unwrap();
+        if case >= 11 {
+            assert_eq!(dev.borrow().imports.len(), 1)
+        } else {
+            assert!(dev.borrow().imports.is_empty());
+        }
+    }
+}
+
+#[test]
+fn native_dmabuf_yuv_only_managed_tranche_is_empty_and_feedback_can_recreate() {
+    use lawn_compositor::render::color_description::{ColorDescription, ColorPrimaries};
+    let fixture = Fixture::new(device(7, DmaBufFormats::from([(YUV, vec![A])]), false));
+    let manager = fixture.global.as_ref().unwrap().manager().clone();
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let task = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let first = dmabuf.get_surface_feedback(&surface, &q.handle(), 1);
+        let mut state = State::default();
+        let sync = |q: &mut wayland_client::EventQueue<State>, s: &mut State| {
+            q.roundtrip(s).unwrap();
+            tx.send(std::mem::take(&mut s.feedback)).unwrap();
+            permit.recv().unwrap();
+        };
+        sync(&mut q, &mut state);
+        surface.commit();
+        sync(&mut q, &mut state);
+        first.destroy();
+        sync(&mut q, &mut state);
+        let second = dmabuf.get_surface_feedback(&surface, &q.handle(), 2);
+        sync(&mut q, &mut state);
+        surface.commit();
+        sync(&mut q, &mut state);
+        second.destroy();
+        surface.destroy();
+        dmabuf.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+    });
+    let expected = |id, managed| {
+        vec![
+            Event::Main(7),
+            Event::Table(vec![(YUV, 0, IMPLICIT_MODIFIER), (YUV, 0, A)]),
+            Event::Target(7),
+            Event::Flags(0),
+            Event::Indices(if managed { vec![] } else { vec![0, 1] }),
+            Event::TrancheDone,
+            Event::Done,
+        ]
+        .into_iter()
+        .map(|e| (id, e))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(fixture.recv(&rx), expected(1, false));
+    let id = fixture.id();
+    fixture
+        .dispatcher
+        .mutate(|tree| {
+            tree.surface_mut(id)
+                .unwrap()
+                .set_color_description(ColorDescription {
+                    primaries: ColorPrimaries::Bt2020,
+                    ..Default::default()
+                })
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), expected(1, true));
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert_eq!(manager.surface_feedback_count(), 0);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), expected(2, true));
+    assert_eq!(manager.surface_feedback_count(), 1);
+    fixture
+        .dispatcher
+        .mutate(|tree| {
+            tree.surface_mut(id)
+                .unwrap()
+                .set_color_description(ColorDescription::default())
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), expected(2, false));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    task.join().unwrap();
+    assert_eq!(manager.surface_feedback_count(), 0);
+}
+
+#[test]
+fn native_dmabuf_withdrawn_global_keeps_existing_binding_until_release() {
+    let dev = device(0, fixture_formats(), false);
+    let mut fixture = Fixture::new(dev.clone());
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let task = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let mut state = State::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert!(
+            !globals
+                .contents()
+                .clone_list()
+                .iter()
+                .any(|g| g.interface == "zwp_linux_dmabuf_v1")
+        );
+        let p = dmabuf.create_params(&q.handle(), ());
+        let f = file(128);
+        add(&p, &f, 0, 0, 16, A);
+        dmabuf.destroy();
+        p.create(4, 3, RGB, params::Flags::empty());
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.events.contains(&Event::Created));
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        p.destroy();
+        state.created.take().unwrap().destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+    });
+    fixture.recv(&rx);
+    assert_eq!(Rc::strong_count(&dev), 2);
+    drop(fixture.global.take());
+    assert_eq!(Rc::strong_count(&dev), 2); // bound native resource owns manager
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(dev.borrow().imports.len(), 1);
+    assert_eq!(Rc::strong_count(&dev), 2); // params own manager
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    task.join().unwrap();
+    assert_eq!(Rc::strong_count(&dev), 1);
+}
+
+#[test]
+fn native_dmabuf_global_destruction_inerts_live_feedback_and_candidate() {
+    use lawn_compositor::render::color_description::{ColorDescription, ColorPrimaries};
+    let dev = device(7, fixture_formats(), false);
+    let mut fixture = Fixture::new(dev.clone());
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let task = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let feedback = dmabuf.get_surface_feedback(&surface, &q.handle(), 1);
+        dmabuf.destroy();
+        let mut state = State::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.feedback)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.feedback)).unwrap();
+        permit.recv().unwrap();
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.feedback)).unwrap();
+        permit.recv().unwrap();
+        feedback.destroy();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+    });
+    assert!(!fixture.recv(&rx).is_empty());
+    let id = fixture.id();
+    let manager = fixture.global.as_ref().unwrap().manager();
+    manager.set_scanout_formats(Some(Rc::new(|| DmaBufFormats::from([(RGB, vec![A])]))));
+    fixture
+        .dispatcher
+        .mutate(|tree| manager.set_scanout_candidate(tree, id, true))
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).iter().any(|(_, e)| *e == Event::Flags(1)));
+    drop(fixture.global.take());
+    assert_eq!(Rc::strong_count(&dev), 1);
+    fixture
+        .dispatcher
+        .mutate(|tree| {
+            tree.surface_mut(id)
+                .unwrap()
+                .set_color_description(ColorDescription {
+                    primaries: ColorPrimaries::DisplayP3,
+                    ..Default::default()
+                })
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    task.join().unwrap();
+}

@@ -3,7 +3,9 @@
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
 pub mod cursor_shape;
+pub mod dmabuf_feedback_manager;
 pub mod ext_background_effect;
+pub mod linux_dmabuf;
 pub mod primary_selection;
 pub mod surface_blur;
 mod wayland_keyboard_delegate;
@@ -48,6 +50,12 @@ pub struct ProtocolState {
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
+    next_dmabuf_manager: u64,
+    dmabuf_managers:
+        HashMap<linux_dmabuf::ManagerId, Weak<dmabuf_feedback_manager::DmaBufFeedbackManager>>,
+    dmabuf_bindings: HashMap<ObjectId, Rc<dmabuf_feedback_manager::DmaBufFeedbackManager>>,
+    dmabuf_params: HashMap<ObjectId, linux_dmabuf::LinuxBufferParams>,
+    dmabuf_feedback: HashMap<ObjectId, Rc<dmabuf_feedback_manager::SurfaceFeedback>>,
     background_effects: HashMap<ObjectId, Rc<ext_background_effect::BackgroundEffect>>,
     pointer_constraints: HashMap<ObjectId, Rc<zwp_pointer_constraints::ConstraintWire>>,
     shortcuts_inhibitors:
@@ -81,6 +89,11 @@ impl ProtocolState {
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
+            next_dmabuf_manager: 0,
+            dmabuf_managers: HashMap::new(),
+            dmabuf_bindings: HashMap::new(),
+            dmabuf_params: HashMap::new(),
+            dmabuf_feedback: HashMap::new(),
             background_effects: HashMap::new(),
             pointer_constraints: HashMap::new(),
             shortcuts_inhibitors: HashMap::new(),
