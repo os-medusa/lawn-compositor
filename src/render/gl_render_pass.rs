@@ -8,8 +8,10 @@
 #![allow(unsafe_code)]
 use super::{
     color_description::{ColorDescription, OutputColorMode},
+    color_transform::ColorTransform,
     egl_context::{CurrentBinding, EglContext},
     egl_renderer::EglRenderer,
+    gl_hdr_color::{requires_color_management, working_reference_white},
     gl_texture::GlTexture,
     output_render_context::OutputRenderContext,
     presentation::PresentationSubmission,
@@ -310,7 +312,12 @@ impl Drop for GlFramebuffer {
         }
     }
 }
-fn allocate(context: &Rc<EglContext>, size: Size, filter: u32) -> Option<Box<GlTexture>> {
+fn allocate(
+    context: &Rc<EglContext>,
+    size: Size,
+    filter: u32,
+    linear: bool,
+) -> Option<Box<GlTexture>> {
     let gl = context.gl()?;
     let name = unsafe { gl.create_texture().ok()? };
     unsafe {
@@ -330,12 +337,16 @@ fn allocate(context: &Rc<EglContext>, size: Size, filter: u32) -> Option<Box<GlT
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA as i32,
+            if linear { glow::RGBA16F } else { glow::RGBA } as i32,
             size.width,
             size.height,
             0,
             glow::RGBA,
-            glow::UNSIGNED_BYTE,
+            if linear {
+                glow::HALF_FLOAT
+            } else {
+                glow::UNSIGNED_BYTE
+            },
             glow::PixelUnpackData::Slice(None),
         );
         Some(Box::new(GlTexture::from_owned_name(
@@ -425,11 +436,11 @@ fn capture_texture(
     size: Size,
     paint: impl FnOnce(&mut EglRenderer),
 ) -> Option<Box<GlTexture>> {
-    if size.is_empty()
-        || renderer.state.color_managed()
-        || output.has_hdr_content
-        || output.color_mode != OutputColorMode::Sdr
-    {
+    if size.is_empty() {
+        return None;
+    }
+    let managed = renderer.state.color_managed() || requires_color_management(output);
+    if managed && renderer.managed.programs.is_none() {
         return None;
     }
     let gl = context.gl()?;
@@ -437,15 +448,15 @@ fn capture_texture(
     if size.width > limit || size.height > limit {
         return None;
     }
-    let texture = allocate(context, size, glow::NEAREST)?;
+    let mut texture = allocate(context, size, glow::NEAREST, managed)?;
     let framebuffer = GlFramebuffer::new(context)?;
     if !framebuffer.attach(texture.name()) {
         return None;
     }
     let mut sdr = output.clone();
     sdr.color_mode = OutputColorMode::Sdr;
-    sdr.has_hdr_content = false;
-    renderer.state.set_output_context(sdr);
+    sdr.has_hdr_content = managed;
+    renderer.state.set_output_context(sdr.clone());
     let content = if output.native_content_rect.is_empty() {
         Rect::from(size)
     } else {
@@ -469,6 +480,22 @@ fn capture_texture(
     renderer.state.capturing = true;
     renderer.clear(TRANSPARENT);
     paint(renderer);
+    if managed {
+        let encoded = allocate(context, size, glow::NEAREST, false)?;
+        let destination = GlFramebuffer::new(context)?;
+        if !destination.attach(encoded.name())
+            || !renderer.resolve_working_color(
+                texture.name(),
+                size,
+                &sdr,
+                ColorTransform::default(),
+                None,
+            )
+        {
+            return None;
+        }
+        texture = encoded;
+    }
     texture.properties().inverted.set(true);
     Some(texture)
 }
@@ -584,6 +611,60 @@ impl Drop for GlPendingImage {
 }
 
 impl EglRenderer {
+    pub fn supports_managed_sdr_capture(&mut self) -> bool {
+        self.supports_managed_color()
+    }
+    pub fn capture_transition_texture<T: super::egl_renderer::SceneRenderTarget + 'static>(
+        &mut self,
+        target: Rc<RefCell<T>>,
+        mut output: OutputRenderContext,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<Box<GlTexture>> {
+        if self.current.is_some() || output.logical_viewport.is_empty() {
+            return None;
+        }
+        let context = self.context.clone();
+        let _current = context.scoped_current().ok()?;
+        if !self.initialize_managed_color() {
+            return None;
+        }
+        let mut size = if output.native_content_rect.is_empty() {
+            target.borrow().size()
+        } else {
+            output.native_content_rect.size()
+        };
+        if output.transform % 2 != 0 {
+            size = size.transposed();
+        }
+        output.native_target_size = size;
+        output.native_content_rect = Rect::from(size);
+        output.transform = 0;
+        output.color_mode = OutputColorMode::Sdr;
+        output.has_hdr_content = true;
+        // The output is a geometry anchor, never bound as a new frame.
+        let previous_failed = self.frame_failed;
+        self.current = Some(target);
+        self.frame_failed = false;
+        struct Anchor<'a> {
+            renderer: &'a mut EglRenderer,
+            failed: bool,
+        }
+        impl Drop for Anchor<'_> {
+            fn drop(&mut self) {
+                self.renderer.current = None;
+                self.renderer.frame_failed = self.failed;
+            }
+        }
+        let anchor = Anchor {
+            renderer: self,
+            failed: previous_failed,
+        };
+        let _state = ScopedGlState::new(context.clone())?;
+        let mut guard = RendererStateGuard::new(anchor.renderer, true);
+        let renderer = guard.renderer();
+        let result = capture_texture(renderer, &context, &output, size, paint);
+        if renderer.frame_failed { None } else { result }
+    }
     pub fn capture_frame(&mut self, paint: impl FnOnce(&mut Self)) -> Bitmap<'static> {
         let Some(target) = self.current.as_ref() else {
             return Bitmap::default();
@@ -716,8 +797,17 @@ impl EglRenderer {
         size: Size,
         paint: impl FnOnce(&mut Self),
     ) -> Bitmap<'static> {
-        if self.current.is_none() || bitmap_size(size).is_none() || self.state.color_managed() {
+        if self.current.is_none() || bitmap_size(size).is_none() {
             return Bitmap::default();
+        }
+        if self.state.color_managed() {
+            let mut output = self.state.output_context().clone();
+            output.logical_viewport = Rect::from(size);
+            output.native_target_size = size;
+            output.native_content_rect = Rect::default();
+            output.transform = 0;
+            output.scale = 1.;
+            return self.capture_image(&output, size, paint);
         }
         let context = self.context.clone();
         let Some(_state) = ScopedGlState::new(context.clone()) else {
@@ -732,7 +822,7 @@ impl EglRenderer {
         if size.width > limit || size.height > limit {
             return Bitmap::default();
         }
-        let Some(texture) = allocate(&context, size, glow::NEAREST) else {
+        let Some(texture) = allocate(&context, size, glow::NEAREST, false) else {
             return Bitmap::default();
         };
         let previous = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
@@ -770,7 +860,7 @@ impl EglRenderer {
         repaint: Rect,
         paint: impl FnOnce(&mut Self),
     ) -> bool {
-        if self.current.is_none() || bounds.is_empty() || self.state.color_managed() {
+        if self.current.is_none() || bounds.is_empty() {
             return false;
         }
         let context = self.context.clone();
@@ -809,21 +899,39 @@ impl EglRenderer {
         if allocation.is_empty() || allocation.width > limit || allocation.height > limit {
             return false;
         }
+        let output = renderer.state.output_context();
+        let managed = renderer.state.color_managed();
+        if managed && renderer.managed.programs.is_none() {
+            return false;
+        }
+        let working = managed.then_some(output.color_mode);
+        let white = working_reference_white(output);
+        let peak = if output.color_mode == OutputColorMode::HdrPq {
+            output.peak_luminance
+        } else {
+            100.
+        };
         let compatible = texture
             .as_deref()
             .and_then(|t| t.downcast_ref::<GlTexture>())
             .is_some_and(|t| {
                 t.size() == allocation
                     && Rc::ptr_eq(t.context(), &context)
-                    && t.properties().working_color.get().is_none()
+                    && t.properties().working_color.get() == working
+                    && (!managed
+                        || (t.properties().working_white.get() == white
+                            && t.properties().working_peak.get() == peak))
                     && t.target() == glow::TEXTURE_2D
             });
         let mut scissor = Rect::default();
         if !compatible {
-            let Some(new) = allocate(&context, allocation, glow::LINEAR) else {
+            let Some(new) = allocate(&context, allocation, glow::LINEAR, managed) else {
                 return false;
             };
             new.properties().inverted.set(true);
+            new.properties().working_color.set(working);
+            new.properties().working_white.set(white);
+            new.properties().working_peak.set(peak);
             *texture = Some(new);
         } else if !repaint.is_empty() {
             scissor = RectF::new(

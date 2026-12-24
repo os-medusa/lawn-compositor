@@ -388,3 +388,200 @@ fn release_last_target_detaches_native_surface_after_managed_frame() {
     assert!(renderer.release_target(&target));
     assert!(!context.is_current_on(target.borrow().surface()));
 }
+
+#[test]
+fn pq_scene_resolves_to_srgb_without_changing_display_source_case() {
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_sdr_capture() {
+        return;
+    }
+    let size = Size::new(24, 8);
+    let target = target(&context, size);
+    let output = OutputRenderContext {
+        output_id: "display".into(),
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        frame: 35,
+        ..Default::default()
+    };
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(Color {
+        r: 1.,
+        g: 0.,
+        b: 0.,
+        a: 1.,
+    });
+    let dark = renderer
+        .uploader()
+        .create(
+            Size::new(1, 1),
+            &[76, 76, 76, 255],
+            4,
+            PixelFormat::Rgba8888,
+        )
+        .unwrap();
+    let bright = renderer
+        .uploader()
+        .create(
+            Size::new(1, 1),
+            &[192, 192, 192, 255],
+            4,
+            PixelFormat::Rgba8888,
+        )
+        .unwrap();
+    let mut capture = output.clone();
+    capture.color_mode = Mode::HdrPq;
+    let paint = |r: &mut EglRenderer| {
+        assert_eq!(r.state().output_context().color_mode, Mode::Sdr);
+        assert!(r.state().color_managed());
+        r.state_mut()
+            .set_source_color_description(desc(P::Bt2020, T::Pq));
+        r.draw_texture(dark.as_ref(), Rect::new(0, 0, 8, 8), 1.);
+        r.draw_texture(bright.as_ref(), Rect::new(8, 0, 8, 8), 1.);
+        r.state_mut()
+            .set_source_color_description(ColorDescription::default());
+        r.fill_rect(
+            Rect::new(16, 0, 8, 8),
+            Color {
+                r: 0.5,
+                g: 0.5,
+                b: 0.5,
+                a: 1.,
+            },
+        );
+    };
+    let image = renderer.capture_image(&capture, size, paint);
+    assert_eq!(image.size(), size);
+    for shift in [0, 8, 16] {
+        near(((image.pixel(4, 4) >> shift) & 255) as f64, 88., 4.);
+        assert!(((image.pixel(12, 4) >> shift) & 255) > 220);
+        near(((image.pixel(20, 4) >> shift) & 255) as f64, 128., 2.);
+    }
+    let pending = renderer.capture_image_later(&capture, size, paint).unwrap();
+    assert_eq!(pending.take().bits(), image.bits());
+    assert_eq!(renderer.state().output_context(), &output);
+    let gl = context.gl().unwrap();
+    let mut pixel = [0u8; 4];
+    unsafe {
+        gl.read_pixels(
+            2,
+            2,
+            1,
+            1,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut pixel)),
+        );
+    }
+    assert_eq!(pixel, [255, 0, 0, 255]);
+    renderer.cancel_frame();
+}
+
+#[test]
+fn managed_offscreen_retains_absolute_working_light_and_resolves_capture() {
+    use lawn_compositor::render::texture::Texture;
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_color() {
+        return;
+    }
+    let size = Size::new(8, 8);
+    let target = target(&context, size);
+    let output = context_for(size);
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target.clone()));
+    let mut texture: Option<Box<dyn Texture>> = None;
+    let gray = Color {
+        r: 0.5,
+        g: 0.5,
+        b: 0.5,
+        a: 1.,
+    };
+    assert!(renderer.render_to_texture(
+        &mut texture,
+        Rect::new(1, 1, 4, 4),
+        Rect::default(),
+        |r| {
+            assert!(r.state().color_managed());
+            r.fill_rect(Rect::new(1, 1, 4, 4), gray);
+        }
+    ));
+    let texture = texture
+        .as_deref()
+        .unwrap()
+        .downcast_ref::<GlTexture>()
+        .unwrap();
+    assert_eq!(texture.properties().working_color.get(), Some(Mode::Sdr));
+    assert_eq!(texture.properties().working_white.get(), 1.);
+    assert_eq!(texture.properties().working_peak.get(), 100.);
+    assert!(renderer.can_reuse_texture(texture));
+    let image = renderer.capture_frame(|r| {
+        r.clear(Color::default());
+        r.draw_texture(texture, Rect::new(0, 0, 8, 8), 1.);
+    });
+    for shift in [0, 8, 16] {
+        near(((image.pixel(4, 4) >> shift) & 255) as f64, 128., 2.);
+    }
+    let image2 = renderer.render_to_image(Size::new(4, 4), |r| r.clear(gray));
+    assert_eq!(image2.size(), Size::new(4, 4));
+    for shift in [0, 8, 16] {
+        near(((image2.pixel(2, 2) >> shift) & 255) as f64, 128., 2.);
+    }
+    renderer.cancel_frame();
+}
+
+#[test]
+fn managed_transition_snapshot_unrotates_letterbox_and_restores_frame_anchor() {
+    use lawn_compositor::render::texture::Texture;
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_color() {
+        return;
+    }
+    let source_target = target(&context, Size::new(64, 48));
+    let original = renderer.state().output_context().clone();
+    let output = OutputRenderContext {
+        output_id: "transition".into(),
+        logical_viewport: Rect::new(10, 20, 32, 48),
+        native_target_size: Size::new(64, 48),
+        native_content_rect: Rect::new(8, 8, 48, 32),
+        transform: 1,
+        color_mode: Mode::HdrPq,
+        ..Default::default()
+    };
+    assert!(!renderer.in_frame());
+    let snapshot = renderer
+        .capture_transition_texture(source_target, output, |r| {
+            assert!(r.state().capturing);
+            assert!(r.state().color_managed());
+            assert_eq!(r.state().output_context().transform, 0);
+            assert_eq!(r.state().output_context().color_mode, Mode::Sdr);
+            r.clear(Color {
+                r: 0.,
+                g: 1.,
+                b: 0.,
+                a: 1.,
+            });
+        })
+        .unwrap();
+    assert_eq!(snapshot.size(), Size::new(32, 48));
+    assert!(snapshot.properties().inverted.get());
+    assert_eq!(snapshot.properties().working_color.get(), None);
+    assert!(!renderer.in_frame());
+    assert!(!renderer.state().capturing);
+    assert_eq!(renderer.state().output_context(), &original);
+    let next = target(&context, Size::new(8, 8));
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: Rect::new(0, 0, 8, 8),
+        native_target_size: Size::new(8, 8),
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(next));
+    let image =
+        renderer.capture_frame(|r| r.draw_texture(snapshot.as_ref(), Rect::new(0, 0, 8, 8), 1.));
+    // FP16 matrix round-trip can leave one UNORM code of residual chroma.
+    let pixel = image.pixel(4, 4);
+    assert_eq!(pixel >> 24, 255);
+    near(((pixel >> 16) & 255) as f64, 0., 1.);
+    near(((pixel >> 8) & 255) as f64, 255., 1.);
+    near((pixel & 255) as f64, 0., 1.);
+}

@@ -782,6 +782,18 @@ and SDR resolve verified with actual Mesa; source PQ layer math tested
 inside working FBO, no PQ signal sent to an 8-bit pbuffer. Actual hardware
 HDR output, managed capture/offscreen, EGLImage capture and effects remain.
 
+## Stage 51 — Managed offscreen, HDR-to-SDR capture and transition texture
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/gl_render_pass.cpp (captureTexture, captureImage/readBack, renderToImage, render) | src/render/gl_render_pass.rs | Original managed capture selects RGBA16F absolute-light source, changes only the scoped capture context to SDR and resolves through real source GLSL into encoded sRGB texture; same synchronous/PBO readback path. Managed fractional offscreen targets retain workingColor/white/peak, reject incompatible retained texture encodings and reuse compatible FP16 allocations. Managed renderToImage uses source unrotated scale-one capture. |
+| src/render/egl_renderer.cpp (captureTransitionTexture) | gl_render_pass.rs | Source unrotated texture size from native content rect, omit letterbox margins and force SDR managed capture; temporary frame geometry anchor and failure/clip/current restoration, no PQ output to 8-bit display. Actual encoded texture sampled in another native frame. |
+| tests/capture_pixel_test.cpp (PqSceneResolvesToSrgbWithoutChangingTheDisplay) | tests/hdr_color_pipeline.rs | Three additional actual Mesa FP16 tests: original low/high PQ and ordinary SDR gray capture pixels, PBO equality and untouched red display; managed offscreen retained working light and SDR capture; unrotated transition snapshot, restored anchor/context, exact decoded color within one UNORM code. |
+
+Validation: 475 locked tests pass (3 new), fmt/check pass. Actual managed
+capture and offscreen FP16 on Mesa verified. Hardware DMA-BUF capture,
+physical HDR output and backdrop/shadow effects remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
