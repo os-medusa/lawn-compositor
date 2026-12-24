@@ -1434,3 +1434,17 @@ Output color/capture state and actual presentation-feedback protocol follow.
 
 Protocol feedback is wired to the existing rendering submission path; live
 hardware page flips/actual desktop still require backend integration.
+
+## Stage 92 — Native wl_seat v8 keyboard, pointer and touch
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_seat.h/.cpp | src/wayland/protocols/wl_seat.rs | Native v8 seat global and binding lifetime with original name, keyboard/pointer/touch capabilities and actual Seat observation for selection recipients. Resource-owned actual Keyboard/Pointer/Touch instances remain independent of seat binding release; same-client surface and pointer identity, exact cursor enter serial and client cursor scale, safe deferred hierarchy teardown. |
+| src/wayland/protocols/wayland_keyboard_delegate.h/.cpp | src/wayland/protocols/wayland_keyboard_delegate.rs | Actual versioned repeat, native XKB keymap memfd and advertised NUL, key/pressed array/modifier/focus events and original activation/selection/interaction serial ledger, monotonic timestamp conversion. |
+| src/wayland/protocols/wayland_pointer_delegate.h/.cpp | src/wayland/protocols/wayland_pointer_delegate.rs | Native pointer enter, leave, motion, button order, frame, scaled coordinates, original drag/activation/interaction/selection serials, discrete accumulating wheel with direction reset and v8 fractional value120, scroll source and stop gates. |
+| src/wayland/protocols/wayland_touch_delegate.h/.cpp | src/wayland/protocols/wayland_touch_delegate.rs | Actual touch ownership and scaled down/up/motion/frame/cancel delivery with original activation/interaction/selection serials. |
+| tests/seat_protocol_test.cpp (core seat cases) | tests/wl_shm_protocol.rs | Two real socketpair wire tests with four seat versions, keymap contents, repeat, capabilities, mapped source scene, pointer and touch coordinates/times, actual selection/drag serial authorization, wrong/valid cursor serials, fractional wheel and sign reversal; independent clients, focus transfer and held key array, touch remains on original client and cancels, seat release leaves native children usable, surface destruction clears focus. |
+
+Relative-pointer, cursor-shape, gestures/constraints, shortcuts inhibition and
+native data-device protocols remain separate; actual hardware input host and
+top-level window-management integration are not implied by isolated wire tests.

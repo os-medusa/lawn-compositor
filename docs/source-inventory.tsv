@@ -713,12 +713,12 @@ src/wayland/protocols/surface_blur.cpp	pending	-
 src/wayland/protocols/surface_blur.h	pending	-
 src/wayland/protocols/text_input.h	pending	-
 src/wayland/protocols/text_input_v3.cpp	pending	-
-src/wayland/protocols/wayland_keyboard_delegate.cpp	pending	-
-src/wayland/protocols/wayland_keyboard_delegate.h	pending	-
-src/wayland/protocols/wayland_pointer_delegate.cpp	pending	-
-src/wayland/protocols/wayland_pointer_delegate.h	pending	-
-src/wayland/protocols/wayland_touch_delegate.cpp	pending	-
-src/wayland/protocols/wayland_touch_delegate.h	pending	-
+src/wayland/protocols/wayland_keyboard_delegate.cpp	ported	src/wayland/protocols/wayland_keyboard_delegate.rs — native keymap memfd/NUL, repeat/pressed key array/modifiers, actual serial tracker, selection and focus
+src/wayland/protocols/wayland_keyboard_delegate.h	ported	src/wayland/protocols/wayland_keyboard_delegate.rs — native keymap memfd/NUL, repeat/pressed key array/modifiers, actual serial tracker, selection and focus
+src/wayland/protocols/wayland_pointer_delegate.cpp	ported	src/wayland/protocols/wayland_pointer_delegate.rs — native enter/leave/motion/buttons/frame/axis/value120/legacy accumulator and selection-interaction-drag serials
+src/wayland/protocols/wayland_pointer_delegate.h	ported	src/wayland/protocols/wayland_pointer_delegate.rs — native enter/leave/motion/buttons/frame/axis/value120/legacy accumulator and selection-interaction-drag serials
+src/wayland/protocols/wayland_touch_delegate.cpp	ported	src/wayland/protocols/wayland_touch_delegate.rs — native touch down/up/motion/frame/cancel, actual source touch owner, scaled coordinates and serial tracker
+src/wayland/protocols/wayland_touch_delegate.h	ported	src/wayland/protocols/wayland_touch_delegate.rs — native touch down/up/motion/frame/cancel, actual source touch owner, scaled coordinates and serial tracker
 src/wayland/protocols/window_hints.cpp	pending	-
 src/wayland/protocols/window_hints.h	pending	-
 src/wayland/protocols/window_placement.cpp	pending	-
@@ -729,8 +729,8 @@ src/wayland/protocols/wl_data_device_manager.cpp	pending	-
 src/wayland/protocols/wl_data_device_manager.h	pending	-
 src/wayland/protocols/wl_output.cpp	partial	src/wayland/protocols/wl_output.rs — real native v4 metrics/version gates/membership/withdrawal grace/presentation identity; Stage 90 xdg-output manager v3, extension versions and lifetime; capture/color hooks pending
 src/wayland/protocols/wl_output.h	partial	src/wayland/protocols/wl_output.rs — real native v4 metrics/version gates/membership/withdrawal grace/presentation identity; Stage 90 xdg-output manager v3, extension versions and lifetime; capture/color hooks pending
-src/wayland/protocols/wl_seat.cpp	pending	-
-src/wayland/protocols/wl_seat.h	pending	-
+src/wayland/protocols/wl_seat.cpp	ported	src/wayland/protocols/wl_seat.rs — native v8 binding to actual Seat, capability/focus observation, native child resources, source cursor enter serial and safe deferred teardown
+src/wayland/protocols/wl_seat.h	ported	src/wayland/protocols/wl_seat.rs — native v8 binding to actual Seat, capability/focus observation, native child resources, source cursor enter serial and safe deferred teardown
 src/wayland/protocols/wl_shm.cpp	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
 src/wayland/protocols/wl_shm.h	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
 src/wayland/protocols/wl_subcompositor.cpp	ported	src/wayland/protocols/wl_subcompositor.rs — native v1 resource maps same hierarchy role, original stacking/sync/errors/inert destruction
@@ -1034,7 +1034,7 @@ tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs 
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	ported	tests/screen_transitions.rs — source rotation state/geometry/easing/capture tests, actual native rotation/fade and slide-out pixels
-tests/seat_protocol_test.cpp	pending	-
+tests/seat_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — actual seat v3/v4/v7/v8 keymap/capability/serial/cursor/versioned wheel/touch and cross-client focus; cursor shape/relative/constraints/gestures/shortcuts extensions and top-level window behavior pending
 tests/selection_test.cpp	ported	tests/selection.rs — source ownership, reentrant cancel/destruction, opaque MIME and serial/focus/isolation; native pipe transfer and timeout
 tests/serial_tracker_test.cpp	ported	tests/serial_tracker.rs; src/wayland/serial_tracker.rs unit tests — event ring/wrap, key cache/shutdown, real resources activation/interaction owner/time/destruction
 tests/session_lock_test.cpp	pending	-

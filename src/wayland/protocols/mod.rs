@@ -2,8 +2,12 @@
 //! Native protocol adapter state. Wayland resources carry only stable
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
+mod wayland_keyboard_delegate;
+mod wayland_pointer_delegate;
+mod wayland_touch_delegate;
 pub mod wl_compositor;
 pub mod wl_output;
+pub mod wl_seat;
 pub mod wl_shm;
 pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
@@ -33,6 +37,8 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     surface_error: RefCell<Option<io::Error>>,
+    seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
+    next_seat: u64,
     server: Weak<Server<Self>>,
     packed_rgb10_shm: bool,
     buffers: HashMap<ObjectId, BufferBinding>,
@@ -51,6 +57,8 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             surface_error: RefCell::default(),
+            seats: HashMap::new(),
+            next_seat: 0,
             server: Weak::new(),
             packed_rgb10_shm,
             buffers: HashMap::new(),

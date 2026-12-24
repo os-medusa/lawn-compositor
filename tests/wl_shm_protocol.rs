@@ -41,6 +41,7 @@ struct ClientState {
     presentation_clock: Option<u32>,
     presentation_events: Vec<FeedbackEvent>,
     surface_outputs: Vec<bool>,
+    input: Vec<InputEvent>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -2504,4 +2505,644 @@ fn original_presentation_proxy_drop_and_client_disconnect_before_late_completion
     assert!(weak.upgrade().is_err());
     assert!(!content.is_pending());
     assert!(tracker.complete(1, 123, 456789, 42, true, 75., Some(&output.presentation)));
+}
+
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch};
+#[derive(Clone, Debug, PartialEq)]
+enum InputEvent {
+    Name(String),
+    Caps(u32),
+    Keymap,
+    Repeat(i32, i32),
+    KEnter(u32, Vec<u8>),
+    KLeave(u32),
+    Key(u32, u32, u32, bool),
+    Mods(u32, u32, u32, u32),
+    PEnter(u32, f64, f64),
+    PLeave,
+    Motion(u32, f64, f64),
+    Button(u32, u32, u32, bool),
+    AxisSource(u32),
+    Axis(u32, u32, f64),
+    Discrete(u32, i32),
+    Value120(u32, i32),
+    Stop(u32, u32),
+    PFrame,
+    Down(u32, u32, i32, f64, f64),
+    Up(u32, u32, i32),
+    TouchMotion(u32, i32, f64, f64),
+    TFrame,
+    Cancel,
+}
+macro_rules! input_dispatch {
+    ($module:ident,$ty:ident, $ev:ident, $body:expr) => {
+        impl wayland_client::Dispatch<$module::$ty, ()> for ClientState {
+            fn event(
+                state: &mut Self,
+                _: &$module::$ty,
+                $ev: $module::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let Some(event) = $body {
+                    state.input.push(event);
+                }
+            }
+        }
+    };
+}
+input_dispatch!(
+    wl_seat,
+    WlSeat,
+    event,
+    match event {
+        wl_seat::Event::Name { name } => Some(InputEvent::Name(name)),
+        wl_seat::Event::Capabilities { capabilities } =>
+            Some(InputEvent::Caps(capabilities.into())),
+        _ => None,
+    }
+);
+input_dispatch!(
+    wl_keyboard,
+    WlKeyboard,
+    event,
+    match event {
+        wl_keyboard::Event::Keymap { format, fd, size } => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            File::from(fd).read_to_end(&mut bytes).unwrap();
+            assert_eq!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1));
+            assert_eq!(bytes.len(), size as usize);
+            assert_eq!(bytes.last(), Some(&0));
+            assert!(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .starts_with("xkb_keymap")
+            );
+            Some(InputEvent::Keymap)
+        }
+        wl_keyboard::Event::RepeatInfo { rate, delay } => Some(InputEvent::Repeat(rate, delay)),
+        wl_keyboard::Event::Enter { serial, keys, .. } => Some(InputEvent::KEnter(serial, keys)),
+        wl_keyboard::Event::Leave { serial, .. } => Some(InputEvent::KLeave(serial)),
+        wl_keyboard::Event::Key {
+            serial,
+            time,
+            key,
+            state,
+        } => Some(InputEvent::Key(
+            serial,
+            time,
+            key,
+            state == WEnum::Value(wl_keyboard::KeyState::Pressed)
+        )),
+        wl_keyboard::Event::Modifiers {
+            mods_depressed,
+            mods_latched,
+            mods_locked,
+            group,
+            ..
+        } => Some(InputEvent::Mods(
+            mods_depressed,
+            mods_latched,
+            mods_locked,
+            group
+        )),
+        _ => None,
+    }
+);
+input_dispatch!(
+    wl_pointer,
+    WlPointer,
+    event,
+    match event {
+        wl_pointer::Event::Enter {
+            serial,
+            surface_x,
+            surface_y,
+            ..
+        } => Some(InputEvent::PEnter(serial, surface_x, surface_y)),
+        wl_pointer::Event::Leave { .. } => Some(InputEvent::PLeave),
+        wl_pointer::Event::Motion {
+            time,
+            surface_x,
+            surface_y,
+        } => Some(InputEvent::Motion(time, surface_x, surface_y)),
+        wl_pointer::Event::Button {
+            serial,
+            time,
+            button,
+            state,
+        } => Some(InputEvent::Button(
+            serial,
+            time,
+            button,
+            state == WEnum::Value(wl_pointer::ButtonState::Pressed)
+        )),
+        wl_pointer::Event::AxisSource { axis_source } =>
+            Some(InputEvent::AxisSource(axis_source.into())),
+        wl_pointer::Event::Axis { time, axis, value } =>
+            Some(InputEvent::Axis(time, axis.into(), value)),
+        wl_pointer::Event::AxisDiscrete { axis, discrete } =>
+            Some(InputEvent::Discrete(axis.into(), discrete)),
+        wl_pointer::Event::AxisValue120 { axis, value120 } =>
+            Some(InputEvent::Value120(axis.into(), value120)),
+        wl_pointer::Event::AxisStop { time, axis } => Some(InputEvent::Stop(time, axis.into())),
+        wl_pointer::Event::Frame => Some(InputEvent::PFrame),
+        _ => None,
+    }
+);
+input_dispatch!(
+    wl_touch,
+    WlTouch,
+    event,
+    match event {
+        wl_touch::Event::Down {
+            serial,
+            time,
+            id,
+            x,
+            y,
+            ..
+        } => Some(InputEvent::Down(serial, time, id, x, y)),
+        wl_touch::Event::Up { serial, time, id } => Some(InputEvent::Up(serial, time, id)),
+        wl_touch::Event::Motion { time, id, x, y } => Some(InputEvent::TouchMotion(time, id, x, y)),
+        wl_touch::Event::Frame => Some(InputEvent::TFrame),
+        wl_touch::Event::Cancel => Some(InputEvent::Cancel),
+        _ => None,
+    }
+);
+
+#[test]
+fn real_seat_keymap_input_serials_cursor_and_versioned_wheel() {
+    use lawn_compositor::{
+        input::{
+            evdev_codes as ev,
+            seat::Seat,
+            types::{ButtonFlag, KeyRepeatSettings},
+        },
+        scene::scene::Scene,
+        wayland::{
+            protocols::{wl_compositor::create_compositor_global, wl_seat::create_seat_global},
+            serial_tracker::EventType,
+        },
+    };
+    use lawn_toolkit::base::geometry::PointF;
+    for version in [3, 4, 7, 8] {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        create_shm_global(&server.handle());
+        let seat = Seat::new();
+        seat.set_key_repeat_settings(KeyRepeatSettings {
+            enabled: true,
+            delay: Duration::from_millis(500),
+            interval: Duration::from_millis(2000),
+        });
+        create_seat_global(&server, seat.clone()).unwrap();
+        let fixture = Fixture {
+            _main: main,
+            server,
+        };
+        let (s, peer) = UnixStream::pair().unwrap();
+        let client_id = fixture.server.insert_client(s).unwrap().id();
+        fixture.server.set_client_scale(&client_id, 2.);
+        fixture.server.set_cursor_scale(&client_id, 1.5);
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let seat: wl_seat::WlSeat = globals.bind(&q.handle(), version..=version, ()).unwrap();
+            let keyboard = seat.get_keyboard(&q.handle(), ());
+            let pointer = seat.get_pointer(&q.handle(), ());
+            let touch = seat.get_touch(&q.handle(), ());
+            let surface = comp.create_surface(&q.handle(), ());
+            let cursor = comp.create_surface(&q.handle(), ());
+            let f = file(80 * 80 * 4);
+            let pool = shm.create_pool(f.as_fd(), 80 * 80 * 4, &q.handle(), ());
+            let buffer =
+                pool.create_buffer(0, 80, 80, 320, wl_shm::Format::Xrgb8888, &q.handle(), ());
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.input)).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            let enter = state
+                .input
+                .iter()
+                .find_map(|e| {
+                    if let InputEvent::PEnter(s, ..) = e {
+                        Some(*s)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            pointer.set_cursor(enter.wrapping_add(100), Some(&cursor), 3, 3);
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.input)).unwrap();
+            permit.recv().unwrap();
+            pointer.set_cursor(enter, Some(&cursor), 3, 3);
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.input)).unwrap();
+            permit.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.input)).unwrap();
+            permit.recv().unwrap();
+            if version >= 3 {
+                keyboard.release();
+                pointer.release();
+                touch.release();
+            }
+            if version >= 5 {
+                seat.release();
+            }
+            surface.destroy();
+            cursor.destroy();
+            buffer.destroy();
+            pool.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(Vec::new()).unwrap();
+        });
+        let init = fixture.recv(&rx);
+        assert_eq!(
+            &init[..2],
+            &[InputEvent::Name("default".into()), InputEvent::Caps(3)]
+        );
+        assert!(init.contains(&InputEvent::Keymap));
+        assert_eq!(init.contains(&InputEvent::Repeat(1, 500)), version >= 4);
+        let resources = fixture
+            .server
+            .with_state(|s| s.surface_resources.clone())
+            .unwrap();
+        let ids = resources.surfaces();
+        let (surface, cursor) = dispatcher
+            .mutate(|tree| {
+                let surface = *ids
+                    .iter()
+                    .find(|&&id| tree.surface(id).unwrap().has_contents())
+                    .unwrap();
+                let cursor = *ids.iter().find(|&&id| id != surface).unwrap();
+                tree.reparent_surface_node(surface, Some(&scene.root().reference()));
+                seat.set_focused_surface(tree, Some(surface), false);
+                seat.set_has_touch(true);
+                seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+                seat.on_pointer_motion(tree, 2_000_000, PointF::new(6., 7.), None);
+                seat.on_pointer_button(tree, 3_000_000, PointF::new(6., 7.), ev::BTN_LEFT, true);
+                seat.route_key(tree, 4_000_000, ev::KEY_A, true);
+                seat.on_touch_down(tree, 5_000_000, 9, PointF::new(8., 9.));
+                seat.on_touch_frame();
+                (surface, cursor)
+            })
+            .unwrap();
+        go.send(()).unwrap();
+        let events = fixture.recv(&rx);
+        assert!(events.contains(&InputEvent::Caps(7)), "{events:?}");
+        let enter = events
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::PEnter(s, 8., 10.) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        let button = events
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Button(s, 3, ev::BTN_LEFT, true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        let key = events
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Key(s, 4, ev::KEY_A, true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        let touch = events
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Down(s, 5, 9, 16., 18.) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert!(events.contains(&InputEvent::Motion(2, 12., 14.)));
+        assert!(events.contains(&InputEvent::TFrame));
+        assert_eq!(
+            fixture.server.serial_tracker().event_type(enter),
+            Some(EventType::PointerEnter)
+        );
+        assert_eq!(
+            fixture.server.serial_tracker().event_type(button),
+            Some(EventType::PointerLeftButtonDown)
+        );
+        assert_eq!(
+            fixture.server.serial_tracker().event_type(touch),
+            Some(EventType::TouchDown)
+        );
+        let recipient = fixture.server.recipient(&client_id).unwrap();
+        for serial in [enter, button, key, touch] {
+            assert!(seat.selection().authorize(recipient, serial));
+        }
+        assert_eq!(
+            seat.drag_serial(Some(surface), button),
+            ButtonFlag::LeftButton as u32
+        );
+        assert!(!dispatcher.mutate(|tree| tree.has_role(cursor)).unwrap());
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        assert!(dispatcher.mutate(|tree| tree.has_role(cursor)).unwrap());
+        dispatcher
+            .mutate(|tree| {
+                seat.on_pointer_button(tree, 6_000_000, PointF::new(6., 7.), ev::BTN_LEFT, false);
+                seat.route_key(tree, 7_000_000, ev::KEY_A, false);
+                seat.route_touch_motion(tree, 8_000_000, 9, PointF::new(10., 11.));
+                seat.on_touch_up(tree, 9_000_000, 9);
+                seat.on_touch_frame();
+                for i in 0..4 {
+                    seat.on_pointer_axis(
+                        tree,
+                        (10 + i) * 1_000_000,
+                        PointF::new(6., 7.),
+                        PointF::new(0., 2.5),
+                        true,
+                    );
+                }
+                for (i, amount) in [2.5, -2.5, -2.5, -2.5, -2.5].into_iter().enumerate() {
+                    seat.on_pointer_axis(
+                        tree,
+                        (14 + i as i64) * 1_000_000,
+                        PointF::new(6., 7.),
+                        PointF::new(0., amount),
+                        true,
+                    );
+                }
+                seat.on_pointer_axis_stop(tree, 19_000_000, PointF::new(6., 7.));
+                seat.set_focused_surface(tree, None, false);
+            })
+            .unwrap();
+        go.send(()).unwrap();
+        let events = fixture.recv(&rx);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, InputEvent::Button(_, 6, ev::BTN_LEFT, false)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, InputEvent::Key(_, 7, ev::KEY_A, false)))
+        );
+        assert!(events.contains(&InputEvent::TouchMotion(8, 9, 20., 22.)));
+        assert!(events.iter().any(|e| matches!(e, InputEvent::Up(_, 9, 9))));
+        assert!(events.iter().any(|e| matches!(e, InputEvent::KLeave(_))));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, InputEvent::Value120(0, 30)))
+                .count(),
+            if version >= 8 { 5 } else { 0 }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, InputEvent::Discrete(0, 1)))
+                .count(),
+            if version == 7 { 1 } else { 0 }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, InputEvent::Stop(19, _)))
+                .count(),
+            if version >= 5 { 2 } else { 0 }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, InputEvent::Value120(0, -30)))
+                .count(),
+            if version >= 8 { 4 } else { 0 }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, InputEvent::Discrete(0, -1)))
+                .count(),
+            if version == 7 { 1 } else { 0 }
+        );
+        for event in &events {
+            if version < 5 {
+                assert!(!matches!(
+                    event,
+                    InputEvent::PFrame | InputEvent::AxisSource(_) | InputEvent::Discrete(..)
+                ));
+            }
+        }
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        client.join().unwrap();
+    }
+}
+
+#[test]
+fn real_seat_focus_is_per_client_touch_stays_on_source_and_children_outlive_seat() {
+    use lawn_compositor::{
+        input::{evdev_codes as ev, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    seat.set_has_touch(true);
+    create_seat_global(&server, seat.clone()).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let (s, peer) = UnixStream::pair().unwrap();
+        let id = fixture.server.insert_client(s).unwrap().id();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+            let keyboard = seat.get_keyboard(&q.handle(), ());
+            let pointer = seat.get_pointer(&q.handle(), ());
+            let touch = seat.get_touch(&q.handle(), ());
+            let surface = comp.create_surface(&q.handle(), ());
+            let f = file(20 * 20 * 4);
+            let pool = shm.create_pool(f.as_fd(), 20 * 20 * 4, &q.handle(), ());
+            let buffer =
+                pool.create_buffer(0, 20, 20, 80, wl_shm::Format::Xrgb8888, &q.handle(), ());
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            let mut state = ClientState::default();
+            for i in 0..3 {
+                q.roundtrip(&mut state).unwrap();
+                if i == 0 {
+                    seat.release();
+                }
+                tx.send(std::mem::take(&mut state.input)).unwrap();
+                permit.recv().unwrap();
+            }
+            surface.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.input)).unwrap();
+            keyboard.release();
+            pointer.release();
+            touch.release();
+            buffer.destroy();
+            pool.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(Vec::new()).unwrap();
+        });
+        assert!(fixture.recv(&rx).contains(&InputEvent::Caps(7)));
+        clients.push((id, go, rx, task));
+    }
+    let resources = fixture
+        .server
+        .with_state(|s| s.surface_resources.clone())
+        .unwrap();
+    let ids: Vec<_> = clients
+        .iter()
+        .map(|(client, _, _, _)| {
+            use wayland_server::Resource;
+            resources
+                .surfaces()
+                .into_iter()
+                .find(|id| {
+                    resources
+                        .resource_for_surface(*id)
+                        .unwrap()
+                        .client()
+                        .unwrap()
+                        .id()
+                        == *client
+                })
+                .unwrap()
+        })
+        .collect();
+    dispatcher
+        .mutate(|tree| {
+            for (i, &id) in ids.iter().enumerate() {
+                tree.reparent_surface_node(id, Some(&scene.root().reference()));
+                tree.set_surface_position(id, Point::new((i * 40) as i32, 0));
+            }
+            seat.set_focused_surface(tree, Some(ids[0]), false);
+            seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+            seat.route_key(tree, 2_000_000, ev::KEY_A, true);
+            seat.on_touch_down(tree, 3_000_000, 11, PointF::new(4., 5.));
+            seat.on_touch_frame();
+        })
+        .unwrap();
+    for (_, go, _, _) in &clients {
+        go.send(()).unwrap();
+    }
+    let first = fixture.recv(&clients[0].2);
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, InputEvent::Key(_, 2, ev::KEY_A, true)))
+    );
+    let old_serial = first
+        .iter()
+        .find_map(|e| match e {
+            InputEvent::PEnter(s, 4., 5.) => Some(*s),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, InputEvent::Down(_, 3, 11, 4., 5.)))
+    );
+    assert!(fixture.recv(&clients[1].2).is_empty());
+    dispatcher
+        .mutate(|tree| {
+            seat.set_focused_surface(tree, Some(ids[1]), false);
+            seat.on_pointer_motion(tree, 4_000_000, PointF::new(45., 6.), None);
+            seat.route_touch_motion(tree, 5_000_000, 11, PointF::new(45., 6.));
+            seat.on_touch_frame();
+            seat.route_key(tree, 6_000_000, ev::KEY_A, false);
+            seat.on_touch_cancel(tree);
+        })
+        .unwrap();
+    for (_, go, _, _) in &clients {
+        go.send(()).unwrap();
+    }
+    let first = fixture.recv(&clients[0].2);
+    let second = fixture.recv(&clients[1].2);
+    assert!(first.contains(&InputEvent::PLeave));
+    assert!(first.contains(&InputEvent::TouchMotion(5, 11, 45., 6.)));
+    assert!(first.contains(&InputEvent::Cancel));
+    assert!(!first.iter().any(|e| matches!(e, InputEvent::Key(_, 6, ..))));
+    assert!(
+        second
+            .iter()
+            .any(|e| matches!(e,InputEvent::KEnter(_,keys) if keys == &ev::KEY_A.to_ne_bytes()))
+    );
+    let new_serial = second
+        .iter()
+        .find_map(|e| match e {
+            InputEvent::PEnter(s, 5., 6.) => Some(*s),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        second
+            .iter()
+            .any(|e| matches!(e, InputEvent::Key(_, 6, ev::KEY_A, false)))
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e, InputEvent::TouchMotion(..) | InputEvent::Cancel))
+    );
+    let r0 = fixture.server.recipient(&clients[0].0).unwrap();
+    let r1 = fixture.server.recipient(&clients[1].0).unwrap();
+    assert!(!seat.selection().authorize(r0, old_serial));
+    assert!(!seat.selection().authorize(r1, old_serial));
+    assert!(seat.selection().authorize(r1, new_serial));
+    for (_, go, _, _) in &clients {
+        go.send(()).unwrap();
+    }
+    let _ = fixture.recv(&clients[0].2);
+    let last = fixture.recv(&clients[1].2);
+    // The source clears focus when the actual surface disappears; the native
+    // resource may already be inert, so no synthetic leave is sent.
+    assert!(
+        last.is_empty()
+            || last.iter().all(|e| matches!(
+                e,
+                InputEvent::KLeave(_) | InputEvent::PLeave | InputEvent::PFrame
+            ))
+    );
+    assert_eq!(seat.focused_surface(), None);
+    for (_, _, rx, task) in clients {
+        fixture.recv(&rx);
+        task.join().unwrap();
+    }
 }
