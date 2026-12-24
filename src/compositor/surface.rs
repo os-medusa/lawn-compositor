@@ -11,7 +11,11 @@ use super::{
     buffer::{Buffer, BufferRelease, ShmBuffer},
     surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
 };
-use crate::render::{sync_fence::SyncFence, texture::PixelFormat};
+use crate::render::{
+    presentation::{PresentationContent, PresentationResult, PresentationSubmission},
+    sync_fence::SyncFence,
+    texture::PixelFormat,
+};
 use lawn_toolkit::base::{
     geometry::{Point, Rect, RectF, Size},
     region::Region,
@@ -117,6 +121,7 @@ struct CommitRequest {
     buffer: Option<Rc<dyn SurfaceBuffer>>,
     fences: Vec<SyncFence>,
     synchronized: bool,
+    presentation: Option<Rc<PresentationContent>>,
 }
 
 impl Drop for CommitRequest {
@@ -174,6 +179,11 @@ pub struct Surface {
     in_flight_frame_callbacks: Vec<FrameCallback>,
     frame_generation: u64,
     held_commits: VecDeque<CommitRequest>,
+    pending_presentation: Option<Rc<PresentationContent>>,
+    cached_presentation: Option<Rc<PresentationContent>>,
+    // The scene SurfaceNode will own applied content once scene integration lands.
+    current_presentation: Option<Rc<PresentationContent>>,
+    presentations: Vec<Weak<PresentationContent>>,
 }
 
 impl Default for Surface {
@@ -195,6 +205,10 @@ impl Default for Surface {
             in_flight_frame_callbacks: Vec::new(),
             frame_generation: 0,
             held_commits: VecDeque::new(),
+            pending_presentation: None,
+            cached_presentation: None,
+            current_presentation: None,
+            presentations: Vec::new(),
         }
     }
 }
@@ -259,6 +273,40 @@ impl Surface {
     }
     pub fn request_frame_callback(&mut self, callback: impl FnOnce(Option<u32>) + 'static) {
         self.pending.frame_callbacks.push(Box::new(callback));
+    }
+
+    pub fn request_presentation_callback(
+        &mut self,
+        callback: impl FnOnce(&PresentationResult) + 'static,
+    ) {
+        if self.pending_presentation.is_none() {
+            let content = Rc::new(PresentationContent::default());
+            self.presentations.retain(|item| item.strong_count() != 0);
+            self.presentations.push(Rc::downgrade(&content));
+            self.pending_presentation = Some(content);
+        }
+        self.pending_presentation
+            .as_ref()
+            .expect("created content")
+            .add(callback);
+    }
+
+    pub fn presentation_content(&self) -> Option<&Rc<PresentationContent>> {
+        self.current_presentation.as_ref()
+    }
+
+    /// The compositor calls this only for the relevant output.
+    pub fn abandon_unsubmitted_presentation(&mut self, submission: &PresentationSubmission) {
+        if !submission.contains(self.presentation_content()) {
+            self.current_presentation = None;
+        }
+    }
+
+    /// Called from scene mapping when the node becomes effectively invisible.
+    pub fn presentation_visibility_changed(&mut self, effectively_visible: bool) {
+        if !effectively_visible {
+            self.current_presentation = None;
+        }
     }
 
     pub fn mapping(&self) -> &SurfaceMapping {
@@ -351,6 +399,7 @@ impl Surface {
             buffer,
             fences: Vec::new(),
             synchronized,
+            presentation: self.pending_presentation.take(),
         };
         if let Some(buffer) = &request.buffer {
             if request.state.acquire_fence.is_valid() {
@@ -383,6 +432,10 @@ impl Surface {
 
     fn apply_commit(&mut self, request: &mut CommitRequest) {
         let incoming = &mut request.state;
+        // Keep the replaced content until the commit state is fully applied.
+        let _replaced_applied = self.current_presentation.clone();
+        let _replaced_cached =
+            std::mem::replace(&mut self.cached_presentation, request.presentation.take());
         self.needs_commit_surface = true;
         self.cached.full_damage |= self.cached.basic.mapping != incoming.basic.mapping
             || self
@@ -438,6 +491,10 @@ impl Surface {
             return;
         }
         self.needs_commit_surface = false;
+        let _replaced = std::mem::replace(
+            &mut self.current_presentation,
+            self.cached_presentation.take(),
+        );
         self.current.damage = self.damage_region();
         self.current.buffer_damage = Region::default();
         let old_size = self.content_size();
@@ -514,6 +571,9 @@ impl Surface {
         self.current.damage = self.damage_region();
         self.current.buffer_damage = Region::default();
         self.update_hit_test_region();
+        if !self.has_contents() {
+            self.current_presentation = None;
+        }
     }
 
     pub fn set_external_input_region(&mut self, region: Option<Region>) {
@@ -624,6 +684,11 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         self.held_commits.clear();
+        for content in std::mem::take(&mut self.presentations) {
+            if let Some(content) = content.upgrade() {
+                content.complete(&PresentationResult::default());
+            }
+        }
         if let Some(buffer) = self.cached_buffer.take() {
             buffer.buffer().on_detach(true);
         }

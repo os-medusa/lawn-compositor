@@ -123,6 +123,20 @@ path takes visibility from its caller; scene integration must supply it.
 Native renderer texture creation/import, scanout, presentation feedback,
 window metadata, color/blur/glass and actual hierarchy mapping remain open.
 
+## Stage 7 — Presentation feedback and DRM completion tracker
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/presentation.h | src/render/presentation.rs | Original result validity, wrapping frame timestamp, refresh interval, sequence extension and reset, shared content callbacks, last-owner discard, per-participant zero-copy aggregation, submission add/remove/contains/complete. |
+| src/backend/drm/presentation_tracker.h | src/backend/drm/presentation_tracker.rs | Original token-keyed completion, page-flip timestamp/flags, discontinuity epochs, delayed old epoch completions, abandon/teardown. Counter and submission logic only: no native page-flip FD or DRM device is wired yet. |
+| src/compositor/surface.h/.cpp (presentation state) | src/compositor/surface.rs | Pending/cached/current content, supersession and retained submission lifetime, last-owner discard, null attachment and visibility loss, explicit cancellation of late callbacks on Surface destruction. Current content belongs to Surface until SurfaceNode is ported. Actual visibility, output selection, hierarchy, role/observer reentry and occlusion are not yet implemented. |
+| tests/presentation_test.cpp | tests/presentation.rs | Original numerical and callback/DRM bookkeeping assertions, using actual Surface state and SHM fixture; caller submits applied content and supplies page-flip completion fields. Not a live KMS or Wayland protocol test. |
+
+Validation: 94 locked tests pass (13 new presentation tests).
+Native page-flip events, scene participants across multiple outputs,
+opaque occlusion, partial repaint participation and wp_presentation wire
+protocol remain pending; no hardware timestamp verification is claimed.
+
 ## Next work
 
 1. Port SubSurface, hierarchy commits, observer dispatch and original scene nodes.

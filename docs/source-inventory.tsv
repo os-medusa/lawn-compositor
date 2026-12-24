@@ -92,7 +92,7 @@ src/backend/drm/gpu_boost_policy.cpp	pending	-
 src/backend/drm/gpu_boost_policy.h	pending	-
 src/backend/drm/plane_assignment.cpp	pending	-
 src/backend/drm/plane_assignment.h	pending	-
-src/backend/drm/presentation_tracker.h	pending	-
+src/backend/drm/presentation_tracker.h	ported	src/backend/drm/presentation_tracker.rs (tracker logic; page-flip source pending)
 src/backend/drm/scanout_controller.cpp	pending	-
 src/backend/drm/scanout_controller.h	pending	-
 src/backend/headless/headless_backend.cpp	pending	-
@@ -122,8 +122,8 @@ src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mma
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
 src/compositor/sub_surface.cpp	pending	-
 src/compositor/sub_surface.h	pending	-
-src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs (state, lifetime, damage and frames; hierarchy, roles, scene, GPU and protocol pending)
-src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs (partial Surface and coordinate state)
+src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs (state, lifetime, damage, frames and feedback; hierarchy, roles, scene, GPU and protocol pending)
+src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs (partial Surface, coordinates, presentation)
 src/compositor/surface_observer.h	pending	-
 src/computer_control/controller.cpp	pending	-
 src/computer_control/controller.h	pending	-
@@ -311,7 +311,7 @@ src/render/hdr_color.h	pending	-
 src/render/output_render_context.h	pending	-
 src/render/output_scheduler.cpp	pending	-
 src/render/output_scheduler.h	pending	-
-src/render/presentation.h	pending	-
+src/render/presentation.h	ported	src/render/presentation.rs
 src/render/renderer.cpp	pending	-
 src/render/renderer.h	pending	-
 src/render/rounded_shape.cpp	pending	-
@@ -1019,7 +1019,7 @@ tests/plane_assignment_test.cpp	pending	-
 tests/pointer_acceleration_test.cpp	pending	-
 tests/power_button_test.cpp	pending	-
 tests/presentation_protocol_test.cpp	pending	-
-tests/presentation_test.cpp	pending	-
+tests/presentation_test.cpp	partial	tests/presentation.rs (numeric, callbacks, sequences; scene/KMS/Wayland pending)
 tests/presentation_wire_fixture.h	pending	-
 tests/private_shell_protocol_test.cpp	pending	-
 tests/process_test_util.h	pending	-
