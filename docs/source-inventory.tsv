@@ -72,8 +72,8 @@ src/backend/drm/drm_cursor.h	pending	-
 src/backend/drm/drm_device.cpp	partial	src/backend/drm/drm_device_api.rs — native PRIME/GEM/AddFB2/CLOSEFB/RMFB and shared GBM device; atomic commit/release fence and native dumb buffer; full device pending
 src/backend/drm/drm_device.h	pending	-
 src/backend/drm/drm_device_api.h	partial	src/backend/drm/drm_device_api.rs — atomic property collection/native builder and shared GBM/unshared PRIME device contract; native atomic commit token/out-fence and dumb buffer; full device pending
-src/backend/drm/drm_framebuffer.cpp	partial	src/backend/drm/drm_framebuffer.rs — PRIME and shared GBM import, per-device handle lifetime, native dumb CPU copy; renderer BO cache pending
-src/backend/drm/drm_framebuffer.h	partial	src/backend/drm/drm_framebuffer.rs — cached PRIME/GBM and native dumb framebuffer RAII; renderer BO cache pending
+src/backend/drm/drm_framebuffer.cpp	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs; gbm_import.rs; dumb_buffer.rs — original import/cache/copy paths and ownership; physical KMS verification pending
+src/backend/drm/drm_framebuffer.h	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs — native PRIME/GBM/dumb RAII and renderer BO user-data cache; actual display backend pending
 src/backend/drm/drm_hotplug_monitor.cpp	pending	-
 src/backend/drm/drm_hotplug_monitor.h	pending	-
 src/backend/drm/drm_mode_fallback_planner.cpp	pending	-
@@ -1030,7 +1030,7 @@ tests/protocol_interfaces.h	pending	-
 tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
-tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM validation and commit/controller tests; native events through epoll fixtures, shared GBM ownership; renderer BO cache tests pending; native dumb/copy tests; CTM/LUT tested
+tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM validation and commit/controller tests; native events through epoll fixtures, shared GBM ownership; renderer BO cache and dumb copy tested via recording BO/device; native hardware paths unverified; CTM/LUT tested
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-

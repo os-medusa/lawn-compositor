@@ -2010,3 +2010,243 @@ fn actual_native_dumb_create_rejects_non_drm_file() {
             .is_none()
     );
 }
+
+use lawn_compositor::backend::drm::{drm_framebuffer::DrmFramebuffer, renderer_bo::RendererBo};
+struct FakeRendererBo {
+    size: Size,
+    format: u32,
+    modifier: u64,
+    count: usize,
+    slot: Option<DrmFramebuffer>,
+    exports: Cell<u32>,
+    export_fails: bool,
+}
+impl FakeRendererBo {
+    fn new(size: Size, format: u32, count: usize) -> Self {
+        Self {
+            size,
+            format,
+            modifier: 0,
+            count,
+            slot: None,
+            exports: Cell::new(0),
+            export_fails: false,
+        }
+    }
+}
+impl RendererBo for FakeRendererBo {
+    fn size(&self) -> Size {
+        self.size
+    }
+    fn format(&self) -> u32 {
+        self.format
+    }
+    fn native_params(&self) -> Option<FramebufferParams> {
+        let mut p = FramebufferParams {
+            width: self.size.width as u32,
+            height: self.size.height as u32,
+            format: self.format,
+            modifier: self.modifier,
+            plane_count: self.count,
+            ..Default::default()
+        };
+        for i in 0..self.count {
+            p.handles[i] = 10 + i as u32;
+            p.strides[i] = self.size.width as u32 * 4 + i as u32 * 16;
+            p.offsets[i] = i as u32 * 128;
+        }
+        Some(p)
+    }
+    fn export_dma_buf(&self) -> Option<DmaBufAttributes> {
+        self.exports.set(self.exports.get() + 1);
+        if self.export_fails {
+            return None;
+        }
+        let params = self.native_params()?;
+        let planes = (0..self.count)
+            .map(|i| {
+                let (fd, _peer) = UnixStream::pair().unwrap();
+                DmaBufPlane {
+                    fd: fd.into(),
+                    offset: params.offsets[i],
+                    stride: params.strides[i],
+                }
+            })
+            .collect();
+        Some(DmaBufAttributes::new(
+            self.size,
+            self.format,
+            self.modifier,
+            false,
+            planes,
+        ))
+    }
+    fn framebuffer(&self) -> Option<&DrmFramebuffer> {
+        self.slot.as_ref()
+    }
+    fn framebuffer_mut(&mut self) -> Option<&mut DrmFramebuffer> {
+        self.slot.as_mut()
+    }
+    fn keep(&mut self, fb: DrmFramebuffer) {
+        drop(self.slot.take());
+        self.slot = Some(fb);
+    }
+}
+impl CompositedFrameStorage for FakeRendererBo {}
+
+#[test]
+fn renderer_native_bo_registers_once_uses_renderer_handles_and_retires_with_bo() {
+    let dev = FakeDevice::new(vec![]);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let mut bo = FakeRendererBo::new(Size::new(64, 48), Fourcc::Nv12 as u32, 2);
+    bo.modifier = TILED;
+    let first = importer.for_buffer(&mut bo).unwrap();
+    assert_eq!(importer.for_buffer(&mut bo), Some(first));
+    assert_eq!(bo.exports.get(), 0);
+    assert_eq!(
+        dev.events(),
+        vec![Event::Add(FramebufferParams {
+            width: 64,
+            height: 48,
+            format: Fourcc::Nv12 as u32,
+            modifier: TILED,
+            plane_count: 2,
+            handles: [10, 11, 0, 0],
+            strides: [256, 272, 0, 0],
+            offsets: [0, 128, 0, 0],
+        })]
+    );
+    drop(bo);
+    assert!(dev.events().ends_with(&[Event::Remove(100)]));
+    assert!(
+        !dev.events()
+            .iter()
+            .any(|e| matches!(e, Event::Prime | Event::Close(_)))
+    );
+}
+#[test]
+fn renderer_cross_device_import_reuses_same_target_and_replaces_old_per_bo_slot() {
+    let a = FakeDevice::new(vec![Some(7)]);
+    let b = FakeDevice::new(vec![Some(8)]);
+    let ia = DrmFramebufferImporter::new(a.clone());
+    let ib = DrmFramebufferImporter::new(b.clone());
+    let mut bo = FakeRendererBo::new(Size::new(64, 48), XRGB, 1);
+    let first = ia.import_for_buffer(&mut bo).unwrap();
+    assert_eq!(ia.import_for_buffer(&mut bo), Some(first));
+    assert_eq!(bo.exports.get(), 1);
+    assert!(ib.import_for_buffer(&mut bo).is_some());
+    assert_eq!(bo.exports.get(), 2);
+    assert_eq!(bo.framebuffer().unwrap().device_id(), ib.device_id());
+    assert!(a.events().ends_with(&[Event::Remove(100), Event::Close(7)]));
+    assert!(!b.events().contains(&Event::Remove(100)));
+    drop(bo);
+    assert!(b.events().ends_with(&[Event::Remove(100), Event::Close(8)]));
+}
+#[test]
+fn renderer_import_then_dumb_copy_replaces_slot_and_refills_without_reallocating() {
+    let dev = FakeDevice::new(vec![Some(7)]);
+    dev.dumb_info.set(Some(DumbBufferInfo {
+        handle: 8,
+        stride: 16,
+        size: 64,
+    }));
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let mut bo = FakeRendererBo::new(Size::new(4, 4), Fourcc::Argb8888 as u32, 1);
+    let original = importer.import_for_buffer(&mut bo).unwrap();
+    assert_eq!(original.id, 100);
+    let copy = importer.copy_for_buffer(&mut bo, &[7; 64], 16).unwrap();
+    assert_eq!(copy.id, 101);
+    assert_eq!(copy.format, Fourcc::Argb8888 as u32);
+    assert!(bo.framebuffer().unwrap().is_dumb());
+    assert!(
+        dev.events()
+            .ends_with(&[Event::Remove(100), Event::Close(7)])
+    );
+    let refill = importer.copy_for_buffer(&mut bo, &[9; 64], 16).unwrap();
+    assert_eq!(refill, copy);
+    assert_eq!(
+        dev.events()
+            .iter()
+            .filter(|e| matches!(e, Event::Add(_)))
+            .count(),
+        2
+    );
+    assert_eq!(dev.events().last(), Some(&Event::UnmapDumb(vec![9; 64])));
+    drop(bo);
+    assert!(
+        dev.events()
+            .ends_with(&[Event::Remove(101), Event::DestroyDumb(8)])
+    );
+}
+#[test]
+fn renderer_failed_reimport_or_copy_keeps_previous_cache_until_success() {
+    let a = FakeDevice::new(vec![Some(7)]);
+    let b = FakeDevice::new(vec![None, Some(8)]);
+    let ia = DrmFramebufferImporter::new(a.clone());
+    let ib = DrmFramebufferImporter::new(b.clone());
+    let mut bo = FakeRendererBo::new(Size::new(2, 2), XRGB, 1);
+    let original = ia.import_for_buffer(&mut bo).unwrap();
+    assert!(ib.import_for_buffer(&mut bo).is_none());
+    assert!(ib.copy_for_buffer(&mut bo, &[0; 16], 8).is_none());
+    assert_eq!(bo.framebuffer().unwrap().info(), original);
+    assert_eq!(bo.framebuffer().unwrap().device_id(), ia.device_id());
+    assert!(!a.events().contains(&Event::Remove(100)));
+    assert!(ib.import_for_buffer(&mut bo).is_some());
+    assert!(a.events().ends_with(&[Event::Remove(100), Event::Close(7)]));
+}
+#[test]
+fn renderer_cross_device_copy_same_device_only_and_failed_refill_keeps_dumb_slot() {
+    let a = FakeDevice::new(vec![]);
+    a.dumb_info.set(Some(DumbBufferInfo {
+        handle: 7,
+        stride: 8,
+        size: 16,
+    }));
+    let b = FakeDevice::new(vec![]);
+    b.dumb_info.set(Some(DumbBufferInfo {
+        handle: 8,
+        stride: 8,
+        size: 16,
+    }));
+    let ia = DrmFramebufferImporter::new(a.clone());
+    let ib = DrmFramebufferImporter::new(b.clone());
+    let mut bo = FakeRendererBo::new(Size::new(2, 2), XRGB, 1);
+    let original = ia.copy_for_buffer(&mut bo, &[0; 16], 8).unwrap();
+    assert!(ia.copy_for_buffer(&mut bo, &[0; 15], 8).is_none());
+    assert_eq!(bo.framebuffer().unwrap().info(), original);
+    assert!(!a.events().contains(&Event::Remove(100)));
+    assert!(ib.copy_for_buffer(&mut bo, &[1; 16], 8).is_some());
+    assert_eq!(bo.framebuffer().unwrap().device_id(), ib.device_id());
+    assert!(
+        a.events()
+            .ends_with(&[Event::Remove(100), Event::DestroyDumb(7)])
+    );
+}
+#[test]
+fn renderer_bo_owned_framebuffer_is_retired_by_submitted_frame_storage() {
+    let dev = FakeDevice::new(vec![]);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let mut bo = FakeRendererBo::new(Size::new(64, 48), XRGB, 1);
+    let fb = importer.for_buffer(&mut bo).unwrap();
+    let mut frames = OutputFrames::default();
+    frames.modeset_committed(SubmittedFrame::accepted(
+        1,
+        vec![composed(fb.id)],
+        PresentationSubmission::default(),
+        Some(Box::new(bo)),
+        false,
+    ));
+    frames.committed(
+        SubmittedFrame::accepted(
+            2,
+            vec![composed(101)],
+            PresentationSubmission::default(),
+            None,
+            false,
+        ),
+        SyncFence::default(),
+    );
+    assert!(!dev.events().contains(&Event::Remove(100)));
+    assert!(complete(&mut frames, 2));
+    assert!(dev.events().ends_with(&[Event::Remove(100)]));
+}

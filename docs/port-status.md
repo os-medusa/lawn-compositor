@@ -540,6 +540,19 @@ pass. Actual native dumb allocation/map requires DRM device (not exposed
 in the cloud). GBM renderer BO-owned cache, native front-buffer locking and
 full transfer planner are still pending, not a live compositor.
 
+## Stage 31 — Original renderer GBM BO-owned framebuffer cache
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_framebuffer.h/.cpp (forBuffer, importForBuffer, copyForBuffer, keep) | src/backend/drm/drm_framebuffer.rs; renderer_bo.rs | Direct BO registers native layout without importing/closing Mesa handles, exact single user-data slot, target device identity for cross-device import, compatible dumb copy refill, successful replacement only; previous cache retained on failure. Reuse actual gbm::BufferObject<DrmFramebuffer> typed userdata and fd_for_plane ownership. Raw format field read only because typed GBM format may panic for unknown FourCC. No global BO cache or duplicate handle ownership. |
+| src/backend/drm/drm_output.h (CompositedBuffer lifetime) | src/backend/drm/renderer_bo.rs; submitted_frame.rs | A native GBM locked front BO can be moved as the actual CompositedFrameStorage guard; the GBM crate's RAII releases the front-buffer lock, while its typed userdata belongs to the BO. Actual renderer surface acquisition not integrated yet. |
+| tests/scanout_test.cpp (renderer BO cache/cross-GPU) | tests/drm_framebuffer.rs | 6 more recording BO/device regressions, native layout, per-target import reuse/replacement, import→dumb and refill, failure preserving old storage, frame retirement releases BO ownership. |
+
+Validation: 334 locked tests pass (6 new); locked offline check and fmt
+pass. All DrmFramebuffer source branches now expressed; actual native
+GBM BO allocation, renderer surface lock/swap, cross-GPU display and KMS
+still require live device testing.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

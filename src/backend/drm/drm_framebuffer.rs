@@ -12,6 +12,7 @@ use super::drm_device_api::{
 };
 use super::dumb_buffer::DumbBufferStorage;
 use super::gbm_import::SharedGbmBuffer;
+use super::renderer_bo::RendererBo;
 use crate::render::{
     dmabuf::{DmaBufAttributes, MAX_DMABUF_PLANES},
     scanout::{ScanoutBuffer, ScanoutDeviceId, ScanoutImport},
@@ -309,6 +310,73 @@ impl DrmFramebufferImporter {
             return None;
         }
         Some(fb)
+    }
+    /// Original forBuffer: native GBM BO already belongs to this DRM file.
+    /// Only the framebuffer reference is ours; Mesa owns its GEM handles.
+    pub fn for_buffer(&self, bo: &mut impl RendererBo) -> Option<FramebufferInfo> {
+        if let Some(existing) = bo.framebuffer() {
+            return Some(existing.info());
+        }
+        let params = bo.native_params()?;
+        let id = self
+            .0
+            .device
+            .add_framebuffer(&params)
+            .filter(|id| *id != 0)?;
+        let fb = DrmFramebuffer {
+            info: FramebufferInfo {
+                id,
+                size: bo.size(),
+                format: params.format,
+                modifier: params.modifier,
+            },
+            _handles: Vec::new(),
+            _shared_bo: None,
+            dumb: None,
+            owner: self.0.clone(),
+        };
+        let info = fb.info();
+        bo.keep(fb);
+        Some(info)
+    }
+    /// Original importForBuffer: reuse only the BO's same-device native or
+    /// imported framebuffer. Failure does not discard the old cached FB.
+    pub fn import_for_buffer(&self, bo: &mut impl RendererBo) -> Option<FramebufferInfo> {
+        if let Some(existing) = bo.framebuffer() {
+            if existing.device_id() == self.device_id() && !existing.is_dumb() {
+                return Some(existing.info());
+            }
+        }
+        let attrs = bo.export_dma_buf()?;
+        let fb = self.from_dma_buf(&attrs)?;
+        let info = fb.info();
+        bo.keep(fb);
+        Some(info)
+    }
+    /// Original copyForBuffer: refill a compatible same-device dumb FB, or
+    /// create and replace after success. BO is handed out only once its last
+    /// scanout has retired, as required by the source.
+    pub fn copy_for_buffer(
+        &self,
+        bo: &mut impl RendererBo,
+        pixels: &[u8],
+        stride: u32,
+    ) -> Option<FramebufferInfo> {
+        let size = bo.size();
+        let format = bo.format();
+        if let Some(existing) = bo.framebuffer_mut() {
+            if existing.device_id() == self.device_id()
+                && existing.is_dumb()
+                && existing.info().size == size
+                && existing.info().format == format
+            {
+                return existing.fill(pixels, stride).then(|| existing.info());
+            }
+        }
+        let fb = self.from_pixels(size, pixels, stride, format)?;
+        let info = fb.info();
+        bo.keep(fb);
+        Some(info)
     }
     /// Source ScanoutController::framebufferFor: failed imports are cached
     /// as well as successful ones, and never disturb the renderer import.
