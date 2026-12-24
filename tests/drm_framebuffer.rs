@@ -15,6 +15,7 @@ use lawn_compositor::{
             FramebufferParams, NativeDrmDevice,
         },
         drm_framebuffer::DrmFramebufferImporter,
+        dumb_buffer::{DumbBufferInfo, DumbBufferStorage},
         gbm_import::{SharedGbmBuffer, SharedGbmDevice},
     },
     compositor::{dmabuf_buffer::DmaBufBuffer, surface::SurfaceBuffer},
@@ -50,6 +51,10 @@ enum Event {
     DestroyBlob(u32),
     GbmImport(u32, u64, usize),
     GbmDrop,
+    CreateDumb(i32, i32),
+    MapDumb,
+    UnmapDumb(Vec<u8>),
+    DestroyDumb(u32),
 }
 #[derive(Default)]
 struct FakeDevice {
@@ -63,6 +68,8 @@ struct FakeDevice {
     events: Rc<RefCell<Vec<Event>>>,
     shared_gbm: Cell<bool>,
     fail_gbm: Cell<bool>,
+    dumb_info: Cell<Option<DumbBufferInfo>>,
+    fail_dumb_map: Cell<bool>,
 }
 impl FakeDevice {
     fn new(handles: Vec<Option<u32>>) -> Rc<Self> {
@@ -112,6 +119,35 @@ impl SharedGbmDevice for FakeDevice {
             handles,
             events: self.events.clone(),
         }))
+    }
+}
+struct FakeDumb {
+    info: DumbBufferInfo,
+    bytes: Vec<u8>,
+    fail: bool,
+    events: Rc<RefCell<Vec<Event>>>,
+}
+impl DumbBufferStorage for FakeDumb {
+    fn info(&self) -> DumbBufferInfo {
+        self.info
+    }
+    fn with_mapping(&mut self, write: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        self.events.borrow_mut().push(Event::MapDumb);
+        if self.fail {
+            return false;
+        }
+        let result = write(&mut self.bytes);
+        self.events
+            .borrow_mut()
+            .push(Event::UnmapDumb(self.bytes.clone()));
+        result
+    }
+}
+impl Drop for FakeDumb {
+    fn drop(&mut self) {
+        self.events
+            .borrow_mut()
+            .push(Event::DestroyDumb(self.info.handle));
     }
 }
 impl DrmFramebufferDevice for FakeDevice {
@@ -172,6 +208,18 @@ impl DrmFramebufferDevice for FakeDevice {
     }
     fn destroy_property_blob(&self, id: u32) {
         self.events.borrow_mut().push(Event::DestroyBlob(id));
+    }
+    fn create_dumb_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        self.events
+            .borrow_mut()
+            .push(Event::CreateDumb(size.width, size.height));
+        let info = self.dumb_info.get()?;
+        Some(Box::new(FakeDumb {
+            info,
+            bytes: vec![0xaa; info.size as usize],
+            fail: self.fail_dumb_map.get(),
+            events: self.events.clone(),
+        }))
     }
     fn remove_framebuffer(&self, id: u32) -> bool {
         self.events.borrow_mut().push(Event::Remove(id));
@@ -1783,4 +1831,182 @@ fn actual_gbm_library_rejects_non_drm_file_or_its_invalid_dmabuf_planes() {
     } else {
         eprintln!("Native GBM rejected the non-DRM file");
     }
+}
+
+#[test]
+fn cpu_transfer_copies_rows_and_destroys_framebuffer_before_dumb_storage() {
+    let dev = FakeDevice::new(vec![]);
+    dev.dumb_info.set(Some(DumbBufferInfo {
+        handle: 7,
+        stride: 8,
+        size: 16,
+    }));
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let pixels = [
+        1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
+    ];
+    let fb = importer
+        .from_pixels(Size::new(2, 2), &pixels, 12, XRGB)
+        .unwrap();
+    assert!(fb.is_dumb());
+    assert_eq!(fb.info().format, XRGB);
+    assert_eq!(fb.info().modifier, 0);
+    assert_eq!(
+        dev.events(),
+        vec![
+            Event::CreateDumb(2, 2),
+            Event::Add(FramebufferParams {
+                width: 2,
+                height: 2,
+                format: XRGB,
+                modifier: 0,
+                plane_count: 1,
+                handles: [7, 0, 0, 0],
+                strides: [8, 0, 0, 0],
+                ..Default::default()
+            }),
+            Event::MapDumb,
+            Event::UnmapDumb((1..=16).collect())
+        ]
+    );
+    drop(fb);
+    assert!(
+        dev.events()
+            .ends_with(&[Event::Remove(100), Event::DestroyDumb(7)])
+    );
+}
+#[test]
+fn cpu_transfer_refill_keeps_framebuffer_and_preserves_destination_padding_and_argb() {
+    let dev = FakeDevice::new(vec![]);
+    dev.dumb_info.set(Some(DumbBufferInfo {
+        handle: 7,
+        stride: 12,
+        size: 24,
+    }));
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let px = [1u8; 16];
+    let mut fb = importer
+        .from_pixels(Size::new(2, 2), &px, 8, Fourcc::Argb8888 as u32)
+        .unwrap();
+    assert_eq!(fb.info().format, Fourcc::Argb8888 as u32);
+    let more = [9u8; 24];
+    assert!(fb.fill(&more, 12));
+    let expected = [
+        9, 9, 9, 9, 9, 9, 9, 9, 0xaa, 0xaa, 0xaa, 0xaa, 9, 9, 9, 9, 9, 9, 9, 9, 0xaa, 0xaa, 0xaa,
+        0xaa,
+    ];
+    assert_eq!(
+        dev.events().last(),
+        Some(&Event::UnmapDumb(expected.to_vec()))
+    );
+    assert_eq!(
+        dev.events()
+            .iter()
+            .filter(|e| matches!(e, Event::Add(_)))
+            .count(),
+        1
+    );
+    assert!(!fb.fill(&[1; 15], 8));
+    assert_eq!(
+        dev.events().last(),
+        Some(&Event::UnmapDumb(expected.to_vec()))
+    );
+}
+#[test]
+fn cpu_transfer_rejects_oversize_unsupported_format_and_short_rows_before_allocation() {
+    let dev = FakeDevice::new(vec![]);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    for (size, stride, format) in [
+        (Size::new(3841, 2160), 15364, XRGB),
+        (Size::new(0, 2), 8, XRGB),
+        (Size::new(2, 2), 7, XRGB),
+        (Size::new(2, 2), 8, Fourcc::Nv12 as u32),
+        (Size::new(2, 2), 8, Fourcc::Xrgb2101010 as u32),
+    ] {
+        assert!(
+            importer
+                .from_pixels(size, &[0; 16], stride, format)
+                .is_none()
+        );
+    }
+    assert!(
+        importer
+            .from_pixels(Size::new(2, 2), &[0; 15], 8, XRGB)
+            .is_none()
+    );
+    assert!(dev.events().is_empty());
+}
+#[test]
+fn cpu_transfer_rejects_invalid_driver_layout_before_registering_framebuffer() {
+    let dev = FakeDevice::new(vec![]);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    for (stride, size) in [(7, 16), (8, 15)] {
+        dev.dumb_info.set(Some(DumbBufferInfo {
+            handle: 7,
+            stride,
+            size,
+        }));
+        assert!(
+            importer
+                .from_pixels(Size::new(2, 2), &[0; 16], 8, XRGB)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        dev.events(),
+        vec![
+            Event::CreateDumb(2, 2),
+            Event::DestroyDumb(7),
+            Event::CreateDumb(2, 2),
+            Event::DestroyDumb(7)
+        ]
+    );
+}
+#[test]
+fn cpu_transfer_failed_add_or_map_cleans_up_in_original_order() {
+    let dev = FakeDevice::new(vec![]);
+    dev.dumb_info.set(Some(DumbBufferInfo {
+        handle: 7,
+        stride: 8,
+        size: 16,
+    }));
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    dev.fail_add.set(true);
+    assert!(
+        importer
+            .from_pixels(Size::new(2, 2), &[0; 16], 8, XRGB)
+            .is_none()
+    );
+    assert!(dev.events().ends_with(&[Event::DestroyDumb(7)]));
+    assert!(!dev.events().contains(&Event::MapDumb));
+    dev.fail_add.set(false);
+    dev.fail_dumb_map.set(true);
+    assert!(
+        importer
+            .from_pixels(Size::new(2, 2), &[0; 16], 8, XRGB)
+            .is_none()
+    );
+    assert!(
+        dev.events()
+            .ends_with(&[Event::MapDumb, Event::Remove(100), Event::DestroyDumb(7)])
+    );
+}
+#[test]
+fn actual_native_dumb_create_rejects_non_drm_file() {
+    struct TestDevice(UnixStream);
+    impl AsFd for TestDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+    impl drm::Device for TestDevice {}
+    impl drm::control::Device for TestDevice {}
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    let native = Rc::new(NativeDrmDevice::new_unshared(TestDevice(fd)));
+    let importer = DrmFramebufferImporter::new(native);
+    assert!(
+        importer
+            .from_pixels(Size::new(2, 2), &[1; 16], 8, XRGB)
+            .is_none()
+    );
 }

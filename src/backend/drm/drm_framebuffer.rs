@@ -10,12 +10,14 @@
 use super::drm_device_api::{
     AtomicCommitRequest, AtomicTestRequest, DrmFramebufferDevice, FramebufferParams,
 };
+use super::dumb_buffer::DumbBufferStorage;
 use super::gbm_import::SharedGbmBuffer;
 use crate::render::{
     dmabuf::{DmaBufAttributes, MAX_DMABUF_PLANES},
     scanout::{ScanoutBuffer, ScanoutDeviceId, ScanoutImport},
 };
 use lawn_toolkit::base::geometry::Size;
+use smithay::backend::allocator::Fourcc;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -72,12 +74,48 @@ pub struct DrmFramebuffer {
     info: FramebufferInfo,
     _handles: Vec<Rc<GemHandle>>,
     _shared_bo: Option<Box<dyn SharedGbmBuffer>>,
+    dumb: Option<Box<dyn DumbBufferStorage>>,
     // Drop last: typed gbm BufferObject keeps a GBM pointer, not the DRM fd owner.
     owner: Rc<Importer>,
 }
 impl DrmFramebuffer {
     pub fn info(&self) -> FramebufferInfo {
         self.info
+    }
+    pub fn device_id(&self) -> ScanoutDeviceId {
+        self.owner.id
+    }
+    pub fn is_dumb(&self) -> bool {
+        self.dumb.is_some()
+    }
+    /// Refill only after the previous scanout using this buffer is retired.
+    pub fn fill(&mut self, pixels: &[u8], stride: u32) -> bool {
+        let Some(dumb) = self.dumb.as_mut() else {
+            return false;
+        };
+        let size = self.info.size;
+        let info = dumb.info();
+        let Some((row, height)) = pixel_layout(size, pixels, stride, self.info.format) else {
+            return false;
+        };
+        let dst_stride = info.stride as usize;
+        let Some(dst_span) = dst_stride.checked_mul(height) else {
+            return false;
+        };
+        if dst_stride < row || (dst_span as u64) > info.size {
+            return false;
+        }
+        dumb.with_mapping(&mut |dst| {
+            if dst.len() < dst_span {
+                return false;
+            }
+            for y in 0..height {
+                let start = y * stride as usize;
+                let end = y * dst_stride;
+                dst[end..end + row].copy_from_slice(&pixels[start..start + row]);
+            }
+            true
+        })
     }
 }
 impl ScanoutImport for DrmFramebuffer {}
@@ -105,6 +143,28 @@ impl Drop for PropertyBlob {
     fn drop(&mut self) {
         self.owner.device.destroy_property_blob(self.id);
     }
+}
+
+// Original drm_multi_device_planner.h bound, shared by CPU transfer.
+pub const MAXIMUM_CPU_COPY_PIXELS: i64 = 3840 * 2160;
+fn pixel_layout(size: Size, pixels: &[u8], stride: u32, format: u32) -> Option<(usize, usize)> {
+    if size.is_empty()
+        || i64::from(size.width) * i64::from(size.height) > MAXIMUM_CPU_COPY_PIXELS
+        || !matches!(
+            Fourcc::try_from(format),
+            Ok(Fourcc::Xrgb8888 | Fourcc::Argb8888)
+        )
+    {
+        return None;
+    }
+    let row = (size.width as usize).checked_mul(4)?;
+    let height = size.height as usize;
+    let stride = stride as usize;
+    if stride < row {
+        return None;
+    }
+    let length = (height - 1).checked_mul(stride)?.checked_add(row)?;
+    (pixels.len() >= length).then_some((row, height))
 }
 
 /// Create one for each DRM file; clones share device identity and
@@ -198,9 +258,58 @@ impl DrmFramebufferImporter {
             },
             _handles: handles,
             _shared_bo: shared_bo,
+            dumb: None,
         })
     }
 
+    /// Source DrmFramebuffer::fromPixels: allocate a native dumb buffer,
+    /// validate its returned layout, register AddFB2, then copy only row
+    /// pixels. A failed map/copy destroys framebuffer before dumb handle.
+    pub fn from_pixels(
+        &self,
+        size: Size,
+        pixels: &[u8],
+        stride: u32,
+        format: u32,
+    ) -> Option<DrmFramebuffer> {
+        let (row, height) = pixel_layout(size, pixels, stride, format)?;
+        let dumb = self.0.device.create_dumb_buffer(size)?;
+        let info = dumb.info();
+        if (info.stride as usize) < row || info.size < u64::from(info.stride) * height as u64 {
+            return None;
+        }
+        let params = FramebufferParams {
+            width: size.width as u32,
+            height: size.height as u32,
+            format,
+            modifier: u64::from(smithay::backend::allocator::Modifier::Linear),
+            plane_count: 1,
+            handles: [info.handle, 0, 0, 0],
+            strides: [info.stride, 0, 0, 0],
+            ..Default::default()
+        };
+        let id = self
+            .0
+            .device
+            .add_framebuffer(&params)
+            .filter(|id| *id != 0)?;
+        let mut fb = DrmFramebuffer {
+            info: FramebufferInfo {
+                id,
+                size,
+                format,
+                modifier: params.modifier,
+            },
+            _handles: Vec::new(),
+            _shared_bo: None,
+            dumb: Some(dumb),
+            owner: self.0.clone(),
+        };
+        if !fb.fill(pixels, stride) {
+            return None;
+        }
+        Some(fb)
+    }
     /// Source ScanoutController::framebufferFor: failed imports are cached
     /// as well as successful ones, and never disturb the renderer import.
     pub fn framebuffer_for(&self, buffer: &dyn ScanoutBuffer) -> Option<FramebufferInfo> {

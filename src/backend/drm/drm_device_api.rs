@@ -7,8 +7,10 @@
 
 //! Original atomic property collection. Convert to the tested drm-rs builder
 //! used by Smithay for native requests without a page-flip user-data token.
+use super::dumb_buffer::{DumbBufferStorage, allocate_native};
 use super::gbm_import::{NativeSharedGbm, SharedGbmDevice};
 use crate::render::sync_fence::SyncFence;
+use lawn_toolkit::base::geometry::Size;
 use smithay::reexports::drm::control::{atomic::AtomicModeReq, from_u32};
 use std::{io, num::NonZeroU32};
 
@@ -168,6 +170,9 @@ pub trait DrmFramebufferDevice {
         None
     }
     fn destroy_property_blob(&self, _id: u32) {}
+    fn create_dumb_buffer(&self, _size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        None
+    }
 }
 
 /// Uses the actual Smithay DRM reexport and accepts a Smithay DrmDeviceFd.
@@ -253,6 +258,9 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
     }
     fn destroy_property_blob(&self, id: u32) {
         let _ = self.device.destroy_property_blob(u64::from(id));
+    }
+    fn create_dumb_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        allocate_native(self.device.as_fd(), size)
     }
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool {
         if framebuffer_id == 0 {

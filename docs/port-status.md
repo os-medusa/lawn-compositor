@@ -527,6 +527,19 @@ Validation: 322 locked tests pass (6 new); locked offline check and fmt
 pass. Renderer GBM BO-owned user-data/cache, cross-device BO import/copy,
 native dumb mapped buffer and actual display backend remain pending.
 
+## Stage 30 — Original native dumb framebuffer and CPU transfer
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_device.cpp (create/destroy/mapDumbBuffer) | src/backend/drm/dumb_buffer.rs; drm_device_api.rs | Actual drm-ffi safe native allocate/map/destroy with exact driver-returned pitch/size; reuse rustix mmap/munmap scoped RAII, unique writable mapping; native file duplicate keeps same DRM file description alive until allocation drops. drm-rs typed DumbBuffer hides reported length used by the source's pre-registration validation. |
+| src/backend/drm/drm_framebuffer.cpp (fromPixels, fill) | src/backend/drm/drm_framebuffer.rs | Original XRGB/ARGB8888 whitelist, 3840×2160 pixel bound, driver layout and source stride validation plus safe input slice span check. AddFB2 linear with original pitch, copy only row pixels, keep padding, reusable refill, all partial failure paths remove framebuffer before dumb handle. |
+| tests/scanout_test.cpp (CrossGpuScanout CPU transfer) | tests/drm_framebuffer.rs | 6 original/additional regressions: exact copied rows, destination padding, ARGB and refill without allocating, invalid format/oversize/short stride, invalid driver size, AddFB2/map failure and teardown order; actual native allocation rejected on non-DRM socket. |
+
+Validation: 328 locked tests pass (6 new); locked offline check and fmt
+pass. Actual native dumb allocation/map requires DRM device (not exposed
+in the cloud). GBM renderer BO-owned cache, native front-buffer locking and
+full transfer planner are still pending, not a live compositor.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
