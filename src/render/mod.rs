@@ -26,5 +26,6 @@ pub mod renderer;
 pub mod rounded_shape;
 pub mod scanout;
 pub mod shaders;
+pub mod shape_mask;
 pub mod sync_fence;
 pub mod texture;

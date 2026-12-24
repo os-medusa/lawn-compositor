@@ -18,7 +18,7 @@ use lawn_toolkit::base::{
     region::Region,
     transform::AffineTransform,
 };
-use std::{rc::Rc, sync::Mutex};
+use std::{collections::VecDeque, rc::Rc, sync::Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -78,11 +78,16 @@ impl Default for WindowCorners {
     }
 }
 
+pub type TextureSet = Vec<Option<Rc<dyn Texture>>>;
+pub const TEXTURE_CACHE_LIMIT: usize = 16;
+
 pub struct RenderState {
     output_context: OutputRenderContext,
     raster_scale: f64,
     source_color_description: ColorDescription,
     rounded_clips: Vec<RoundedShape>,
+    texture_cache: VecDeque<(String, TextureSet)>,
+    texture_cache_misses: u64,
     pub presentation_submission: Option<PresentationSubmission>,
     pub paint_clip: Option<Rect>,
     pub suppress_window_outlines: bool,
@@ -103,6 +108,8 @@ impl Default for RenderState {
             raster_scale: 1.0,
             source_color_description: ColorDescription::default(),
             rounded_clips: Vec::new(),
+            texture_cache: VecDeque::new(),
+            texture_cache_misses: 0,
             presentation_submission: None,
             paint_clip: None,
             suppress_window_outlines: false,
@@ -119,6 +126,15 @@ impl Default for RenderState {
     }
 }
 impl RenderState {
+    pub fn clear_texture_cache(&mut self) {
+        self.texture_cache.clear();
+    }
+    pub fn texture_cache_size(&self) -> usize {
+        self.texture_cache.len()
+    }
+    pub fn texture_cache_misses(&self) -> u64 {
+        self.texture_cache_misses
+    }
     pub fn output_context(&self) -> &OutputRenderContext {
         &self.output_context
     }
@@ -307,6 +323,15 @@ pub trait Renderer {
     }
     fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {}
 
+    fn create_owned_texture(
+        &mut self,
+        _size: Size,
+        _pixels: &[u8],
+        _stride: i32,
+        _format: PixelFormat,
+    ) -> Option<Box<dyn Texture>> {
+        None
+    }
     /// Paint the caster in an unclipped one-device-pixel coordinate system.
     fn render_shadow(
         &mut self,
@@ -365,6 +390,34 @@ pub trait Renderer {
             }
         }
     }
+}
+
+/// Original 16-entry LRU. A short-lived Rc snapshot allows callers to draw
+/// with the same mutable renderer without aliasing its cache or duplicating GPU
+/// ownership. The factory is invoked only on a miss, never while cache is borrowed.
+pub fn cached_texture_set(
+    renderer: &mut dyn Renderer,
+    key: String,
+    make: impl FnOnce(&mut dyn Renderer) -> Vec<Option<Box<dyn Texture>>>,
+) -> TextureSet {
+    let state = renderer.state_mut();
+    if let Some(i) = state.texture_cache.iter().position(|(k, _)| *k == key) {
+        let entry = state.texture_cache.remove(i).expect("cache position");
+        let result = entry.1.clone();
+        state.texture_cache.push_front(entry);
+        return result;
+    }
+    let textures: TextureSet = make(renderer)
+        .into_iter()
+        .map(|t| t.map(Rc::from))
+        .collect();
+    let state = renderer.state_mut();
+    state.texture_cache_misses += 1;
+    if state.texture_cache.len() == TEXTURE_CACHE_LIMIT {
+        state.texture_cache.pop_back();
+    }
+    state.texture_cache.push_front((key, textures.clone()));
+    textures
 }
 
 /// The original renderer's SHM texture upload methods. Implementations must

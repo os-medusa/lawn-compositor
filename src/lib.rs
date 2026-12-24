@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod compositor;
 pub mod core;
+pub mod decoration;
 pub mod render;
 pub mod scene;
 pub mod shell;

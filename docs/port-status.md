@@ -856,6 +856,37 @@ are separate original modules still pending.
 Validation: 481 locked tests pass (4 new), one hardware-only test remains
 ignored; fmt/check pass.
 
+## Stage 55 — Decoration raster, shape masks and shadow geometry/cache
+
+Source shape_mask.cpp mapped to Toolkit Path, BitmapPainter, SHA-1 and
+number formatting; exact field/key order and device-pixel transform,
+RGBA premultiplied coverage and physical stroke band composed with the
+original DestinationOut/DestinationIn operations. The original custom
+4x4 decoration supersampler (not replaced with generic AA) uses Toolkit
+bitmap storage, solid-pixel fast path, source continuous/circular
+corner extents, per-corner choice and premultiplied blend. Native Toolkit
+uses tiny-skia/kurbo rather than Skia; byte-identical arbitrary
+curved-mask/outline rasterization across the two engines is not claimed.
+
+Original Decoration ShadowGeometry: validated size/radius/lobes,
+offset margins, canonical stretch runs/silhouette, nine source/target
+rects, key including corner mode/scale/style, exact logical-to-physical
+lobes, native GPU rounded caster or uploaded cropped silhouette mask;
+draw source nine slices with aligned body edges, stretched slices split
+at body boundaries. Renderer base cache source 16-entry texture-set LRU
+with short-lived Rc ownership, cache miss count and actual native texture
+retirement before releaseTarget; no second texture pool.
+Source tests ported: tiny/large tiling, margins/scale/radius, silhouette
+runs, scaled lobes, resize/cache reuse, native per-pixel slice comparison
+at both scales and tiny sizes, stretched shadow, eviction/release, corner
+and arrow apertures; original decoration continuous raster test.
+The pinned Toolkit lacks boolean path union; arrow test uses equivalent
+winding-union coverage; arbitrary path boolean parity is separate.
+
+Validation: 491 locked tests pass (10 new), one hardware-only test
+ignored; fmt/check pass. Window manager shadow controller and visual
+integration remain pending. Native backdrop capture/cache/glass next.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

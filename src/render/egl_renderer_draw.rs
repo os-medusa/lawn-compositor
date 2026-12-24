@@ -909,6 +909,18 @@ impl Renderer for EglRenderer {
         self.texture_triangles(texture, &vertices, &coords, Some(&indices), alpha);
         self.grid_indices = indices;
     }
+    fn create_owned_texture(
+        &mut self,
+        size: Size,
+        pixels: &[u8],
+        stride: i32,
+        format: super::texture::PixelFormat,
+    ) -> Option<Box<dyn Texture>> {
+        self.current_draw().then_some(())?;
+        self.uploader
+            .create(size, pixels, stride, format)
+            .map(|texture| texture as Box<dyn Texture>)
+    }
     fn render_shadow(
         &mut self,
         size: Size,

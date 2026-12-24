@@ -387,6 +387,7 @@ impl EglRenderer {
         if !target.borrow().make_current_for_probe(&self.context) {
             return false;
         }
+        self.state.clear_texture_cache();
         self.cancel_frame();
         self.last_target = None;
         self.context.make_current(None).is_ok()
@@ -691,6 +692,7 @@ impl EglRenderer {
 impl Drop for EglRenderer {
     fn drop(&mut self) {
         self.cancel_frame();
+        self.state.clear_texture_cache();
         // Program/buffer RAII releases only in this renderer's actual context.
     }
 }

@@ -168,10 +168,10 @@ src/decoration/decoration_theme.cpp	pending	-
 src/decoration/decoration_theme.h	pending	-
 src/decoration/overview_window_frame.cpp	pending	-
 src/decoration/overview_window_frame.h	pending	-
-src/decoration/raster.cpp	pending	-
-src/decoration/raster.h	pending	-
-src/decoration/shadow.cpp	pending	-
-src/decoration/shadow.h	pending	-
+src/decoration/raster.cpp	implemented	src/decoration/raster.rs — exact original custom 4x4 coverage, solid-pixel fast path, circular/continuous rounding and premultiplied source-over using Toolkit Bitmap
+src/decoration/raster.h	implemented	src/decoration/raster.rs — Image and Corners
+src/decoration/shadow.cpp	implemented	src/decoration/shadow.rs — source geometry, silhouette straight runs and GPU mask, nine-slice and stretched-slice painting, source renderer cache; Toolkit arbitrary path raster parity caveat
+src/decoration/shadow.h	implemented	src/decoration/shadow.rs — ShadowLayer/Style/Geometry
 src/decoration/shadow_node.cpp	pending	-
 src/decoration/shadow_node.h	pending	-
 src/decoration/text.cpp	pending	-
@@ -312,8 +312,8 @@ src/render/output_render_context.h	ported	src/render/output_render_context.rs
 src/render/output_scheduler.cpp	ported	src/render/output_scheduler.rs — original demand/vblank/latency/budget/backoff scheduler
 src/render/output_scheduler.h	ported	src/render/output_scheduler.rs — Linux monotonic nanosecond clock and frame state
 src/render/presentation.h	ported	src/render/presentation.rs
-src/render/renderer.cpp	partial	src/render/renderer.rs — opaque backdrop state; texture-set LRU pending
-src/render/renderer.h	partial	src/render/renderer.rs — original draw/state, presentation, scoped backdrop pass, blur and guarded texture upload contract; native EGL/GLES renderer pending
+src/render/renderer.cpp	implemented	src/render/renderer.rs — opaque backdrop state and exact 16-entry texture-set LRU and misses
+src/render/renderer.h	partial	src/render/renderer.rs — original draw/state, presentation, scoped backdrop pass, shadow, texture-set LRU, native EGL/GLES renderer and upload; backdrop and remaining interfaces pending
 src/render/rounded_shape.cpp	ported	src/render/rounded_shape.rs
 src/render/rounded_shape.h	ported	src/render/rounded_shape.rs
 src/render/scanout.h	ported	src/render/scanout.rs — buffer-owned per-device successful/failed imports and storage-release hooks; native framebuffer backend pending
@@ -333,8 +333,8 @@ src/render/shaders/hdr_resolve_fragment_shader.glsl	ported	src/render/shaders/hd
 src/render/shaders/rounded_clip.glsl	ported	src/render/shaders/rounded_clip.glsl — byte-identical asset; runtime integration pending
 src/render/shaders/texture_fragment_shader.glsl	ported	src/render/shaders/texture_fragment_shader.glsl — byte-identical asset; runtime integration pending
 src/render/shaders/texture_vertex_shader.glsl	ported	src/render/shaders/texture_vertex_shader.glsl — byte-identical asset; runtime integration pending
-src/render/shape_mask.cpp	pending	-
-src/render/shape_mask.h	pending	-
+src/render/shape_mask.cpp	implemented	src/render/shape_mask.rs — original SHA-1 key, device raster and physical outlines via Toolkit Path/BitmapPainter; arbitrary Skia pixel parity not claimed
+src/render/shape_mask.h	implemented	src/render/shape_mask.rs — ShapeRaster and native Toolkit raster APIs
 src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
 src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UAPI and fd lifetime; real DRM sync files not tested
 src/render/texture.h	ported	src/render/texture.rs — PixelFormat, virtual size/format, content opacity, debug label and labelled helper; concrete implementation separate
@@ -912,7 +912,7 @@ tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
 tests/data_control_protocol_test.cpp	pending	-
 tests/decoration_look_test.cpp	pending	-
-tests/decoration_test.cpp	pending	-
+tests/decoration_test.cpp	partial	tests/shadow_geometry.rs — original continuous rounded raster coverage and premultiplied blending; theme/WM/input pending
 tests/desk_switch_node_test.cpp	pending	-
 tests/desk_switch_pixel_test.cpp	pending	-
 tests/desks_test.cpp	pending	-
@@ -1039,8 +1039,8 @@ tests/selection_test.cpp	pending	-
 tests/serial_tracker_test.cpp	pending	-
 tests/session_lock_test.cpp	pending	-
 tests/shadow_controller_test.cpp	pending	-
-tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs — native wide-lobe Gaussian/symmetry and clip/scale preservation source cases; decoration/blur/glass/WM tests pending
-tests/shadow_test.cpp	pending	-
+tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs — native wide-lobe Gaussian, clip/scale, nine-slice/stretched shadow, cache retirement, rounded/silhouette apertures; backdrop/glass/WM tests pending
+tests/shadow_test.cpp	partial	tests/shadow_geometry.rs — margins, bounded slices, silhouette geometry, scaled lobes, native cache reuse/retirement; source Toolkit boolean union caveat
 tests/shell/CMakeLists.txt	pending	-
 tests/shell/app_menus_test.cpp	pending	-
 tests/shell/clipboard_history_test.cpp	pending	-
