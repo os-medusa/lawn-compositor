@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod backdrop_capture;
 pub mod color_description;
 pub mod color_transform;
 pub mod damage;

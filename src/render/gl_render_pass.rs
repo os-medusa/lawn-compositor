@@ -38,13 +38,13 @@ pub enum BlendMode {
     Copy,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct BackdropSource {
     pub framebuffer: Option<glow::Framebuffer>,
     pub size: Size,
     pub offset: PointF,
     pub transform: u32,
-    pub texture: Option<glow::Texture>,
+    pub texture: Option<GlTexture>,
 }
 impl BackdropSource {
     pub fn oriented(&self) -> Size {
@@ -89,12 +89,12 @@ impl BackdropSource {
         )
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PassSnapshot {
     viewport: Size,
     offset: PointF,
     blend_mode: BlendMode,
-    target_texture: Option<glow::Texture>,
+    target_texture: Option<GlTexture>,
     depth: usize,
 }
 #[derive(Default)]
@@ -102,7 +102,7 @@ pub struct GlRenderPass {
     viewport: Size,
     offset: PointF,
     blend_mode: BlendMode,
-    target_texture: Option<glow::Texture>,
+    target_texture: Option<GlTexture>,
     sources: Vec<BackdropSource>,
     framebuffers: Vec<GlFramebuffer>,
     max_texture_size: i32,
@@ -129,7 +129,7 @@ impl GlRenderPass {
             viewport: self.viewport,
             offset: self.offset,
             blend_mode: self.blend_mode,
-            target_texture: self.target_texture,
+            target_texture: self.target_texture.clone(),
             depth: self.sources.len(),
         }
     }
@@ -152,7 +152,7 @@ impl GlRenderPass {
             size: self.viewport,
             offset: self.offset,
             transform,
-            texture: self.target_texture,
+            texture: self.target_texture.clone(),
         });
     }
     pub fn backdrop_sources(
@@ -169,7 +169,7 @@ impl GlRenderPass {
                 size: self.viewport,
                 offset: self.offset,
                 transform,
-                texture: self.target_texture,
+                texture: self.target_texture.clone(),
             });
         }
         for source in &mut sources {
@@ -424,7 +424,7 @@ impl Drop for RendererStateGuard<'_> {
         self.renderer.state.capturing = self.capturing;
         self.renderer.state.backdrop_scope = self.backdrop_scope;
         self.renderer.state.paint_clip = self.paint_clip;
-        self.renderer.pass.restore(self.pass);
+        self.renderer.pass.restore(self.pass.clone());
         if let Some(clips) = self.clips.take() {
             self.renderer.state.replace_rounded_clips(clips);
         }
@@ -1158,7 +1158,7 @@ impl EglRenderer {
         renderer
             .pass
             .push_source(previous, renderer.state.output_context().transform);
-        renderer.pass.target_texture = Some(target.name());
+        renderer.pass.target_texture = Some(target.clone());
         let mut output = renderer.state.output_context().clone();
         output.transform = 0;
         output.scale = scale;

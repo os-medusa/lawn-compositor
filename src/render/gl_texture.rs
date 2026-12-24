@@ -82,12 +82,18 @@ impl TextureState {
         .saturating_mul(4)
     }
 }
-pub struct GlTexture {
+struct NativeTextureOwner {
     context: Rc<EglContext>,
     image: Option<super::egl_dmabuf_importer::EglImage>,
     name: glow::Texture,
-    state: Rc<TextureState>,
     id: u64,
+}
+/// Retained handles in a nested backdrop pass share one GL name and state;
+/// the GPU resource is retired exactly once when its last handle drops.
+#[derive(Clone)]
+pub struct GlTexture {
+    owner: Rc<NativeTextureOwner>,
+    state: Rc<TextureState>,
 }
 impl GlTexture {
     /// Takes exclusive ownership of a native GL texture name from this
@@ -123,24 +129,28 @@ impl GlTexture {
         });
         TEXTURES.with(|textures| textures.borrow_mut().insert(id, Rc::downgrade(&state)));
         Self {
-            context,
-            image: None,
-            name,
+            owner: Rc::new(NativeTextureOwner {
+                context,
+                image: None,
+                name,
+                id,
+            }),
             state,
-            id,
         }
     }
     pub(super) fn own_image(&mut self, image: super::egl_dmabuf_importer::EglImage) {
-        self.image = Some(image);
+        Rc::get_mut(&mut self.owner)
+            .expect("new EGLImage texture")
+            .image = Some(image);
     }
     pub fn name(&self) -> glow::Texture {
-        self.name
+        self.owner.name
     }
     pub fn target(&self) -> u32 {
         self.state.target
     }
     pub fn context(&self) -> &Rc<EglContext> {
-        &self.context
+        &self.owner.context
     }
     pub fn properties(&self) -> &TextureState {
         &self.state
@@ -194,7 +204,7 @@ impl Texture for GlTexture {
         self.state.format
     }
 }
-impl Drop for GlTexture {
+impl Drop for NativeTextureOwner {
     fn drop(&mut self) {
         let _ = TEXTURES.try_with(|textures| textures.borrow_mut().remove(&self.id));
         // Original EglImageTexture destructor retires EGLImage before the

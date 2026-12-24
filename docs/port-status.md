@@ -887,6 +887,31 @@ Validation: 491 locked tests pass (10 new), one hardware-only test
 ignored; fmt/check pass. Window manager shadow controller and visual
 integration remain pending. Native backdrop capture/cache/glass next.
 
+## Stage 56 — Native multi-layer backdrop capture
+
+Original BackdropFilter::blitReduced/captureBackdrop source submodule:
+GLES3 framebuffer blit for contained unturned first source (nearest or
+linear reduction), native framebuffer-copy fallback for rotation,
+RGB-specific opaque framebuffer textures and RGBA transparent captures,
+correct upright rotation and source composition. Nested unturned
+offscreen sources sample their existing GL texture and contentPixels,
+not a second GPU copy. Retain the same native name and TextureState
+through Rc in a scoped BackdropSource (exact one EGLImage/GL retirement,
+no duplicate texture allocation/accounting); source partial redo copies
+the texel region plus linear sampling margin, keeps surrounding texels.
+Existing offscreen/GL state guards restore the caller. Encoded SDR
+only as in original backdrop draw.
+
+Native Mesa tests: every rotation and both RGBA/RGB pbuffer formats,
+nested transparent layer over opaque output, exact retained partial
+capture pixels outside the sampled region. Capture is a prerequisite for
+the remaining original BackdropFilter scratch/kept/mask cache,
+separable Gaussian, glass material and aura draw; no claim that
+production background blur/glass is complete.
+
+Validation: 494 locked tests pass (3 new), one hardware-only ignored;
+fmt/check pass.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

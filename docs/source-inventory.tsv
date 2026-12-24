@@ -272,8 +272,8 @@ src/ipc/display_config_service.h	pending	-
 src/ipc/display_dbus_types.cpp	pending	-
 src/ipc/display_dbus_types.h	pending	-
 src/main.cpp	pending	-
-src/render/backdrop_filter.cpp	pending	-
-src/render/backdrop_filter.h	pending	-
+src/render/backdrop_filter.cpp	partial	src/render/backdrop_capture.rs — original GPU blitReduced/captureBackdrop incl. nested source, rotation, RGB and partial redo; cache/filter/glass drawing pending
+src/render/backdrop_filter.h	partial	src/render/backdrop_capture.rs — native capture scratch textures; full cache/filter/mask users pending
 src/render/color_description.h	ported	src/render/color_description.rs
 src/render/color_transform.h	ported	src/render/color_transform.rs — original encoded-value RGB gains and identity
 src/render/cursor_sink.h	pending	-
@@ -292,7 +292,7 @@ src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extensio
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen, native output frame blit and EGLImage DMA-BUF capture with real GBM capability probe integrated; hardware capture unverified; native drop shadow integrated, backdrop pending; real guarded SHM create/update integrated
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen, native output frame blit and EGLImage DMA-BUF capture with real GBM capability probe integrated; hardware capture unverified; native drop shadow and backdrop capture integrated, backdrop draw pending; real guarded SHM create/update integrated
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
 src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed layer/crossfade and SDR tint integrated; backdrop effects pending
 src/render/gaussian_kernel.cpp	implemented	src/render/gaussian_kernel.rs — exact normalized discrete Gaussian, bilinear paired taps, GL uniforms and texel-center clamp
@@ -301,7 +301,7 @@ src/render/gl_hdr_color.h	implemented	src/render/gl_hdr_color.rs — original na
 src/render/gl_program.cpp	implemented	src/render/gl_program.rs — native GLSL compile/link, fixed attributes, cached locations and source assembly
 src/render/gl_program.h	implemented	src/render/gl_program.rs
 src/render/gl_render_pass.cpp	partial	src/render/gl_render_pass.rs — native FBO/capture/readback/offscreen/mipmap/state pass, managed FP16-to-SDR resolve; native EGLImage capture (top-down GPU copy), hardware DMA-BUF unverified
-src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — native pass geometry, FBO/cache, scoped state, capture, PBO and fractional offscreen
+src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — native pass geometry, FBO/cache, scoped state, capture, PBO, fractional offscreen and retained backdrop source handles
 src/render/gl_texture.cpp	implemented	src/render/gl_texture.rs — native texture ownership, usage, guarded SHM raw/native and owned padded/damaged upload, mipmap reset
 src/render/gl_texture.h	implemented	src/render/gl_texture.rs
 src/render/glass.h	ported	src/render/glass.rs
@@ -1039,7 +1039,7 @@ tests/selection_test.cpp	pending	-
 tests/serial_tracker_test.cpp	pending	-
 tests/session_lock_test.cpp	pending	-
 tests/shadow_controller_test.cpp	pending	-
-tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs — native wide-lobe Gaussian, clip/scale, nine-slice/stretched shadow, cache retirement, rounded/silhouette apertures; backdrop/glass/WM tests pending
+tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs — native wide-lobe Gaussian, clip/scale, nine-slice/stretched shadow, cache retirement, rounded/silhouette apertures; tests/backdrop_capture.rs native capture prerequisite; full backdrop/glass/WM tests pending
 tests/shadow_test.cpp	partial	tests/shadow_geometry.rs — margins, bounded slices, silhouette geometry, scaled lobes, native cache reuse/retirement; source Toolkit boolean union caveat
 tests/shell/CMakeLists.txt	pending	-
 tests/shell/app_menus_test.cpp	pending	-
