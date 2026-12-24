@@ -111,8 +111,8 @@ src/clipboard/stored_source.h	pending	-
 src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters, fences and native ShmBuffer; DMA-BUF/texture pending
 src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle and ShmBuffer; DMA-BUF storage and texture interfaces pending
 src/compositor/capture_source.h	pending	-
-src/compositor/compositor.cpp	pending	-
-src/compositor/compositor.h	partial	src/compositor/content_producer.rs — ContentProducer subset only
+src/compositor/compositor.cpp	partial	src/compositor/sub_surface.rs — original surface container/cascade, node identity lookup and destruction; producer/texture/output integration pending
+src/compositor/compositor.h	partial	src/compositor/content_producer.rs; src/compositor/sub_surface.rs — ContentProducer contract and Surface/Scene container association
 src/compositor/dmabuf_buffer.cpp	partial	src/compositor/dmabuf_buffer.rs — single import, retained storage, native read-fence export; EGL and hardware verification pending
 src/compositor/dmabuf_buffer.h	partial	src/compositor/dmabuf_buffer.rs — imported texture lifetime, buffer metadata and sync; actual ScanoutBuffer/DRM integration pending
 src/compositor/menu_model.h	pending	-
@@ -120,10 +120,10 @@ src/compositor/output.h	pending	-
 src/compositor/output_scale.h	ported	src/compositor/output_scale.rs — geometry/parsing algorithm; actual output/input integration pending
 src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mmap, resize, SIGBUS, fd writes and validated layout
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
-src/compositor/sub_surface.cpp	partial	src/compositor/sub_surface.rs (role, hierarchy, position/stacking, sync; scene/protocol integration pending)
-src/compositor/sub_surface.h	partial	src/compositor/sub_surface.rs (stable role identity and lifecycle)
-src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs (state, mapping, hierarchy, epoll readiness, damage, feedback and core observer dispatch; scene, metadata, GPU, protocol pending); DMA-BUF imported texture and scanout attribute accessors
-src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs (partial Surface, coordinates, hierarchy and color state/observer hooks); DMA-BUF imported texture and scanout attribute accessors
+src/compositor/sub_surface.cpp	partial	src/compositor/sub_surface.rs — role, hierarchy, relative position/stacking/sync, real scene parent ownership; Wayland protocol pending
+src/compositor/sub_surface.h	partial	src/compositor/sub_surface.rs — stable role identity and scene detach lifecycle
+src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs — state, mapping, hierarchy, actual scene geometry/color/damage/visibility, epoll, feedback and core observer dispatch; texture upload/metadata/GPU/protocol pending
+src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs — Surface, coordinates, scene binding, hierarchy/color/observer hooks, DMA-BUF accessors
 src/compositor/surface_observer.h	partial	src/compositor/surface_observer.rs; src/compositor/sub_surface.rs — requested/install/commit, veto, color, scale and destroying hooks; menu/bars/hints dispatch pending
 src/computer_control/controller.cpp	pending	-
 src/computer_control/controller.h	pending	-
@@ -1083,10 +1083,10 @@ tests/shm_test_util.h	ported	tests/shm_pool.rs — native memfd helper and pool 
 tests/show_desktop_test.cpp	pending	-
 tests/sleep_lock_test.cpp	pending	-
 tests/status_item_protocol_test.cpp	pending	-
-tests/sub_surface_test.cpp	partial	tests/sub_surface.rs (role/layout/hierarchy and native SHM fixtures; scene rendering pending)
+tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs — role/layout/hierarchy, real scene node ownership and visibility, SHM fixtures; live rendering pending
 tests/subsurface_output_protocol_test.cpp	pending	-
 tests/surface_blur_protocol_test.cpp	pending	-
-tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs; tests/surface_observer.rs (state, SHM, mapping, callbacks and destruction; GPU/scene/protocol pending)
+tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs; tests/surface_observer.rs; tests/surface_scene.rs — state, SHM, mapping, actual scene binding, visibility, lifecycle; GPU/protocol pending
 tests/switcher_gpu_pixel_test.cpp	pending	-
 tests/switcher_view_test.cpp	pending	-
 tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture groups and reentrant releases; hardware tests pending

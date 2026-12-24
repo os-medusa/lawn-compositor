@@ -309,9 +309,24 @@ property of its storage. Next wire actual Surface cached commits and texture
 update results into the scene and port the original per-output
 DamageTracker, rather than introducing an alternate scene or effects.
 
+## Stage 16 — Actual SurfaceHierarchy-to-Scene binding
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/compositor.h/.cpp (createSurfaceNode, surfaceForNode, surfaceDestroyed) | src/compositor/sub_surface.rs | Optional weak surface container supplied by the real Scene, source 40-pixel eight-step cascade, node-id-to-surface lookup removed before observer notification, parent-owned nodes or detached ownership. Default headless state-only owner remains for tests. |
+| src/compositor/surface.h/.cpp; src/compositor/sub_surface.h/.cpp (setPosition, add/removeSubSurface, updateSubSurfaceStacking, applyCachedState, updateMapping) | src/compositor/sub_surface.rs; src/compositor/surface.rs | Scene nodes are reparented/detached with the original role, preserved identity and parent sentinel split, source raise-in-list-order stacking. Applied geometry, texture mapping, opacity, color tag, damage and presentation are connected to actual nodes; include original color-only damage and effective visibility/discard. Parent destruction preserves detached protocol children, including observer reparenting to another live parent. Actual metadata blur-state binding and texture upload follow. |
+| src/compositor/fence_watch.rs | src/compositor/fence_watch.rs | SurfaceDispatcher optionally owns a hierarchy bound to the real surface container, reusing native Toolkit event loop. |
+| tests/surface_test.cpp; tests/sub_surface_test.cpp | tests/surface_scene.rs | Six new tests of real node allocation/lookup and source cascade, synchronized geometry and visibility, parent sentinel stacking, detached/reparented node identity/lifetime, color/mapping/damage before observer, presentation discard and callback-triggered reparenting during old parent destruction. Actual application state and SHM fixtures; not a live Wayland session. |
+
+Validation: 194 locked tests pass (6 new); locked offline check and fmt
+pass. Only native rendering/texture upload, precise output visibility and
+remaining original Surface metadata are not yet wired. Scene ownership is
+now real for an optionally supplied container; subsequent work must use
+that same scene rather than duplicating it.
+
 ## Next work
 
-1. Bind actual Surface/SurfaceHierarchy state and imported textures to SurfaceNode, port full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Bind actual texture upload (SHM and existing imported textures) to SurfaceNode and port full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and

@@ -10,7 +10,14 @@
 //! loop/observer dispatch are integrated separately.
 use super::surface::{CommitRequest, Surface};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
-use lawn_toolkit::base::{geometry::Point, region::Region};
+use crate::scene::{
+    node::{DamageId, Node, NodeRef, NodeView},
+    surface_node::SurfaceNode,
+};
+use lawn_toolkit::base::{
+    geometry::{Point, Rect},
+    region::Region,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -72,6 +79,8 @@ struct HierarchySurface {
     hit_test_region: Region,
     held: VecDeque<HeldCommit>,
     observers: Vec<ObserverEntry>,
+    node: Option<NodeRef>,
+    detached_node: Option<Node>,
 }
 
 impl HierarchySurface {
@@ -94,6 +103,8 @@ impl HierarchySurface {
             hit_test_region: Region::default(),
             held: VecDeque::new(),
             observers: Vec::new(),
+            node: None,
+            detached_node: None,
         }
     }
 }
@@ -109,14 +120,181 @@ pub struct SurfaceHierarchy {
     surfaces: BTreeMap<SurfaceId, HierarchySurface>,
     destroying: BTreeMap<SurfaceId, HierarchySurface>,
     roles: BTreeMap<SubSurfaceId, SubSurface>,
+    surface_container: Option<NodeRef>,
+    placement_index: usize,
+    surface_by_node: BTreeMap<DamageId, SurfaceId>,
 }
 
 impl SurfaceHierarchy {
+    /// Original Compositor optionally receives the scene's surface container.
+    /// It is parent-owned by the scene; the compositor retains a weak handle.
+    pub fn with_surface_container(container: &NodeView) -> Self {
+        let mut result = Self::default();
+        result.surface_container = Some(container.reference());
+        result
+    }
+
     pub fn create_surface(&mut self) -> SurfaceId {
         self.next_surface += 1;
         let id = SurfaceId(self.next_surface);
         self.surfaces.insert(id, HierarchySurface::new(id));
+        if let Some(container) = &self.surface_container {
+            if let Some(Ok(reference)) =
+                container.with(|parent| parent.add_child(SurfaceNode::create("surface")))
+            {
+                // Cutefish Compositor::createSurfaceNode: 40 px, eight steps.
+                let step = (self.placement_index % 8) as i32 * 40;
+                self.placement_index = self.placement_index.wrapping_add(1);
+                let state = self.surfaces.get_mut(&id).expect("live surface");
+                state.position = Point::new(step, step);
+                self.surface_by_node.insert(reference.damage_id(), id);
+                state.node = Some(reference);
+            }
+        }
+        self.update_scene_geometry(id);
         id
+    }
+
+    pub fn surface_node(&self, id: SurfaceId) -> Option<NodeRef> {
+        self.surfaces
+            .get(&id)?
+            .node
+            .clone()
+            .filter(NodeRef::is_alive)
+    }
+
+    pub fn surface_for_node(&self, node: &NodeRef) -> Option<SurfaceId> {
+        if !node.is_alive() {
+            return None;
+        }
+        self.surface_by_node.get(&node.damage_id()).copied()
+    }
+
+    pub fn set_surface_position(&mut self, id: SurfaceId, position: Point) {
+        if let Some(state) = self.surfaces.get_mut(&id) {
+            state.position = position;
+            self.update_scene_geometry(id);
+        }
+    }
+
+    fn update_scene_geometry(&self, id: SurfaceId) {
+        let Some(state) = self.surfaces.get(&id) else {
+            return;
+        };
+        if let Some(node) = &state.node {
+            node.with(|node| {
+                node.set_geometry(Rect::from_origin_size(
+                    state.position,
+                    state.surface.content_size(),
+                ));
+                SurfaceNode::set_opaque(node, state.surface.is_fully_opaque());
+            });
+        }
+    }
+
+    fn sync_applied_scene(&self, id: SurfaceId) {
+        let Some(state) = self.surfaces.get(&id) else {
+            return;
+        };
+        self.update_scene_geometry(id);
+        if let Some(node) = &state.node {
+            node.with(|node| {
+                SurfaceNode::set_texture_mapping(
+                    node,
+                    state
+                        .surface
+                        .mapping()
+                        .texture_mapping(state.surface.buffer_size()),
+                );
+                SurfaceNode::set_color_description(node, state.surface.color_description());
+                if let Some(surface_node) = node.behavior::<SurfaceNode>() {
+                    surface_node
+                        .set_presentation_content(state.surface.presentation_content().cloned());
+                }
+                node.notify_damage(&state.surface.damage_region());
+            });
+        }
+    }
+
+    fn take_scene_node(&mut self, id: SurfaceId) -> Option<Node> {
+        let state = self.surfaces.get_mut(&id)?;
+        let node = state.node.clone()?;
+        if let Some(parent) = node.with(NodeView::parent).flatten() {
+            parent.with(|parent| parent.remove_child(&node)).flatten()
+        } else {
+            state.detached_node.take()
+        }
+    }
+
+    fn detach_scene_node(&mut self, id: SurfaceId) {
+        if let Some(node) = self.take_scene_node(id) {
+            node.set_visible(false);
+            if let Some(state) = self.surfaces.get_mut(&id) {
+                state.detached_node = Some(node);
+            }
+        }
+    }
+
+    fn attach_scene_subsurface(&mut self, child: SurfaceId, parent: SurfaceId) {
+        let Some(parent_node) = self.surface_node(parent) else {
+            return;
+        };
+        let mut child_owner = self.take_scene_node(child);
+        if child_owner.is_none() {
+            return;
+        }
+        // Keep the detached owner if a weak parent expires before attachment.
+        if let Some(Err(owner)) =
+            parent_node.with(|parent| parent.add_child(child_owner.take().expect("child owner")))
+        {
+            child_owner = Some(owner);
+        }
+        if let Some(owner) = child_owner {
+            if let Some(state) = self.surfaces.get_mut(&child) {
+                state.detached_node = Some(owner);
+            }
+        }
+    }
+
+    fn update_subsurface_stacking(&mut self, id: SurfaceId) {
+        let Some(state) = self.surfaces.get(&id) else {
+            return;
+        };
+        let layout = state.layout.clone();
+        let parent_node = state.node.clone();
+        let order: Vec<_> = layout
+            .iter()
+            .filter(|e| e.surface != id)
+            .filter_map(|e| self.surface_node(e.surface))
+            .collect();
+        let reorder = parent_node
+            .as_ref()
+            .and_then(|node| node.with(NodeView::children))
+            .is_some_and(|children| children != order);
+        let mut below = 0;
+        let mut found_parent = false;
+        for entry in layout {
+            if entry.surface == id {
+                found_parent = true;
+                continue;
+            }
+            self.set_surface_position(entry.surface, entry.position);
+            // The original Surface::updateSubSurfaceStacking raises in
+            // list order (not the generic Node LIS reorder).
+            if reorder {
+                if let (Some(parent), Some(child)) =
+                    (&parent_node, self.surface_node(entry.surface))
+                {
+                    parent.with(|node| node.raise(&child));
+                }
+            }
+            if !found_parent {
+                below += 1;
+            }
+        }
+        if let Some(parent) = parent_node {
+            parent.with(|node| node.set_children_below_parent(below));
+        }
     }
     pub fn surface(&self, id: SurfaceId) -> Option<&Surface> {
         self.surfaces.get(&id).map(|s| &s.surface)
@@ -291,6 +469,8 @@ impl SurfaceHierarchy {
         p.pending_layout.push(entry);
         p.cached_layout.push(entry);
         p.layout.push(entry);
+        self.attach_scene_subsurface(child, parent);
+        self.update_scene_geometry(child);
         self.update_mapping(child);
         Some(id)
     }
@@ -301,6 +481,8 @@ impl SurfaceHierarchy {
             p.cached_layout.retain(|e| e.surface != child);
             p.layout.retain(|e| e.surface != child);
         }
+        self.detach_scene_node(child);
+        self.update_subsurface_stacking(parent);
         self.update_hit_regions(self.root_surface(parent));
     }
 
@@ -327,6 +509,9 @@ impl SurfaceHierarchy {
         };
         // Out of the compositor's live list before any callback. Membership
         // stays available until destruction observers have run.
+        if let Some(node) = &state.node {
+            self.surface_by_node.remove(&node.damage_id());
+        }
         self.destroying.insert(id, state);
         for observer in self.observer_ids(id) {
             if let Some(observer) = self.observer(id, observer) {
@@ -354,19 +539,40 @@ impl SurfaceHierarchy {
             }
         }
         for child in children {
+            let mut was_child = false;
             if let Some(role_id) = self.surfaces.get(&child).and_then(|s| s.role) {
                 if let Some(role) = self.roles.get_mut(&role_id) {
                     if role.parent == Some(id) {
                         role.parent = None;
+                        was_child = true;
                     }
                 }
             }
-            self.update_mapping(child);
+            // An observer may have detached and reparented this child while
+            // the old parent was being destroyed. Never detach the new role.
+            let still_owned = state.node.as_ref().is_some_and(|parent| {
+                self.surface_node(child)
+                    .and_then(|node| node.with(NodeView::parent).flatten())
+                    .as_ref()
+                    == Some(parent)
+            });
+            if was_child || still_owned {
+                self.detach_scene_node(child);
+                self.update_mapping(child);
+            }
         }
         // Dropping the held requests cancels outstanding fences, buffer
         // claims, releases and callbacks with the existing guards.
         state.held.clear();
+        // Surface's destructor cancels pending releases before removing its
+        // scene node. The parent retains the attached node through this drop.
+        let node = state.node.clone();
         drop(state);
+        if let Some(node) = &node {
+            if let Some(parent) = node.with(NodeView::parent).flatten() {
+                parent.with(|parent| parent.remove_child(node));
+            }
+        }
     }
 
     pub fn set_position(&mut self, role: SubSurfaceId, position: Point) {
@@ -407,11 +613,10 @@ impl SurfaceHierarchy {
         if child == reference {
             return false;
         }
-        let list = &mut self
-            .surfaces
-            .get_mut(&parent)
-            .expect("live parent")
-            .pending_layout;
+        let Some(parent_state) = self.surfaces.get_mut(&parent) else {
+            return true;
+        };
+        let list = &mut parent_state.pending_layout;
         let Some(index) = list.iter().position(|e| e.surface == child) else {
             return false;
         };
@@ -453,6 +658,13 @@ impl SurfaceHierarchy {
         let Some(s) = self.surfaces.get(&id) else {
             return false;
         };
+        if self.surface_container.is_some() {
+            return self.is_mapped(id)
+                && s.node
+                    .as_ref()
+                    .and_then(|node| node.with(NodeView::is_effectively_visible))
+                    .unwrap_or(false);
+        }
         self.is_mapped(id)
             && !s.hidden
             && self
@@ -468,6 +680,20 @@ impl SurfaceHierarchy {
     }
 
     fn update_mapping(&mut self, id: SurfaceId) {
+        let mapped = self.is_mapped(id);
+        if let Some(s) = self.surfaces.get(&id) {
+            if let Some(node) = &s.node {
+                node.with(|node| {
+                    node.set_visible(mapped && !s.hidden);
+                    if let Some(behavior) = node.behavior::<SurfaceNode>() {
+                        behavior.set_hidden_with_window(mapped && s.hidden);
+                        if !node.is_effectively_visible() {
+                            behavior.set_presentation_content(None);
+                        }
+                    }
+                });
+            }
+        }
         let visible = self.effectively_visible(id);
         let Some(s) = self.surfaces.get_mut(&id) else {
             return;
@@ -739,6 +965,8 @@ impl SurfaceHierarchy {
                     child.position = entry.position;
                 }
             }
+            self.update_subsurface_stacking(id);
+            self.sync_applied_scene(id);
             if colors_changed {
                 for observer in self.observer_ids(id) {
                     if !self.surfaces.contains_key(&id) {

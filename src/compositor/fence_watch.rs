@@ -125,8 +125,20 @@ impl Drop for Inner {
 pub struct SurfaceDispatcher(Rc<Inner>);
 impl SurfaceDispatcher {
     pub fn new(event_loop: Rc<EventLoop>) -> Self {
+        Self::from_hierarchy(event_loop, SurfaceHierarchy::default())
+    }
+    pub fn with_surface_container(
+        event_loop: Rc<EventLoop>,
+        container: &crate::scene::node::NodeView,
+    ) -> Self {
+        Self::from_hierarchy(
+            event_loop,
+            SurfaceHierarchy::with_surface_container(container),
+        )
+    }
+    fn from_hierarchy(event_loop: Rc<EventLoop>, hierarchy: SurfaceHierarchy) -> Self {
         Self(Rc::new(Inner {
-            tree: RefCell::new(SurfaceHierarchy::default()),
+            tree: RefCell::new(hierarchy),
             event_loop,
             watches: RefCell::default(),
             fired: RefCell::default(),

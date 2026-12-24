@@ -539,6 +539,8 @@ impl Surface {
         self.current.damage = self.damage_region();
         self.current.buffer_damage = Region::default();
         let old_size = self.content_size();
+        let colors_changed =
+            self.current.basic.color_description != self.cached.basic.color_description;
         let mapping_changed = self.current.basic.mapping != self.cached.basic.mapping;
         let offset = self.current.basic.offset + self.cached.basic.offset;
         self.current.basic = self.cached.basic.clone();
@@ -597,10 +599,11 @@ impl Surface {
         self.current
             .frame_callbacks
             .append(&mut self.cached.frame_callbacks);
-        if (mapping_changed || self.cached.full_damage)
-            && (!old_size.is_empty()
-                || self.mapping().crop.is_some()
-                || self.mapping().viewport.is_some())
+        if colors_changed
+            || ((mapping_changed || self.cached.full_damage)
+                && (!old_size.is_empty()
+                    || self.mapping().crop.is_some()
+                    || self.mapping().viewport.is_some()))
         {
             self.current.damage += Region::from(Rect::from_origin_size(Point::default(), old_size));
             self.current.damage += Region::from(Rect::from_origin_size(
