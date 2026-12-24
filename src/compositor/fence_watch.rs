@@ -12,12 +12,13 @@ use crate::core::client_work::ClientWorkScope;
 use lawn_toolkit::base::event_loop::EventLoop;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     os::fd::{AsRawFd, RawFd},
     rc::Rc,
 };
 
+type DeferredEdit = Box<dyn FnOnce(&mut SurfaceHierarchy)>;
 type FenceKey = (u64, RawFd); // commit sequence + owned fence fd, never a reused identity
 struct Inner {
     tree: RefCell<SurfaceHierarchy>,
@@ -26,6 +27,8 @@ struct Inner {
     fired: RefCell<BTreeSet<FenceKey>>,
     wake_posted: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
+    deferred: RefCell<VecDeque<DeferredEdit>>,
+    deferred_posted: Cell<bool>,
 }
 
 impl Inner {
@@ -78,6 +81,43 @@ impl Inner {
         Ok(())
     }
 
+    fn finish_deferred(self: &Rc<Self>) {
+        if self.deferred.borrow().is_empty() {
+            return;
+        }
+        let Ok(mut tree) = self.tree.try_borrow_mut() else {
+            // The outer read/mutation/advance will drain on releasing its
+            // borrow. Do not spin a nested event loop by reposting.
+            return;
+        };
+        let _client_work = ClientWorkScope::new();
+        loop {
+            let edit = self.deferred.borrow_mut().pop_front();
+            match edit {
+                Some(edit) => edit(&mut tree),
+                None => break,
+            }
+        }
+        drop(tree);
+        if let Err(err) = self.sync_watches() {
+            *self.last_error.borrow_mut() = Some(err);
+        }
+        if self.tree.borrow().has_held_commits() {
+            self.post_advance();
+        }
+    }
+    fn post_deferred(self: &Rc<Self>) {
+        if self.deferred_posted.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.event_loop.post(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.deferred_posted.set(false);
+                this.finish_deferred();
+            }
+        });
+    }
     fn advance(self: &Rc<Self>) {
         let _client_work = ClientWorkScope::new();
         let Ok(mut tree) = self.tree.try_borrow_mut() else {
@@ -88,6 +128,7 @@ impl Inner {
         };
         tree.apply_ready_commits();
         drop(tree);
+        self.finish_deferred();
         if let Err(err) = self.sync_watches() {
             *self.last_error.borrow_mut() = Some(err);
         }
@@ -144,10 +185,14 @@ impl SurfaceDispatcher {
             fired: RefCell::default(),
             wake_posted: Cell::new(false),
             last_error: RefCell::new(None),
+            deferred: RefCell::default(),
+            deferred_posted: Cell::new(false),
         }))
     }
     pub fn read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> T {
-        read(&self.0.tree.borrow())
+        let result = read(&self.0.tree.borrow());
+        self.0.finish_deferred();
+        result
     }
     pub fn try_read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> io::Result<T> {
         let tree = self
@@ -155,7 +200,10 @@ impl SurfaceDispatcher {
             .tree
             .try_borrow()
             .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-        Ok(read(&tree))
+        let result = read(&tree);
+        drop(tree);
+        self.0.finish_deferred();
+        Ok(result)
     }
     /// Watch installation errors are returned; the commit remains held and
     /// never samples client storage because a watch failed. Detach wakeup is
@@ -169,11 +217,28 @@ impl SurfaceDispatcher {
             .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         let result = edit(&mut tree);
         drop(tree);
+        self.0.finish_deferred();
         self.0.sync_watches()?;
         if self.0.tree.borrow().has_held_commits() {
             self.0.post_advance();
         }
         Ok(result)
+    }
+    /// Native transport may safely dispatch only while the source tree can
+    /// be mutably entered. Readiness is level triggered, so requests stay
+    /// on the socket during a nested compositor operation.
+    pub fn can_mutate_now(&self) -> bool {
+        self.0.tree.try_borrow_mut().is_ok()
+    }
+    /// Destruction cannot be lost just because shutdown occurs during a
+    /// nested scene callback. Keep the cleanup on this same dispatcher and
+    /// drain immediately once its outer operation releases the tree.
+    pub fn mutate_when_idle(&self, edit: impl FnOnce(&mut SurfaceHierarchy) + 'static) {
+        self.0.deferred.borrow_mut().push_back(Box::new(edit));
+        self.0.finish_deferred();
+        if !self.0.deferred.borrow().is_empty() {
+            self.0.post_deferred();
+        }
     }
     pub fn watch_count(&self) -> usize {
         self.0.watches.borrow().len()

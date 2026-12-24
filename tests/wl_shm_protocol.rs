@@ -26,12 +26,16 @@ use wayland_client::{
     Connection, QueueHandle, WEnum,
     backend::WaylandError,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool},
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool,
+        wl_surface,
+    },
 };
 #[derive(Default)]
 struct ClientState {
     formats: Vec<wl_shm::Format>,
     releases: u32,
+    frames: Vec<u32>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -390,4 +394,280 @@ fn packed_rgb10_is_captured_when_native_pool_is_created() {
     client.join().unwrap();
     fixture.pump();
     assert!(fixture.buffers().is_empty());
+}
+
+macro_rules! empty_dispatch {
+    ($iface:path, $event:path) => {
+        impl wayland_client::Dispatch<$iface, ()> for ClientState {
+            fn event(
+                _: &mut Self,
+                _: &$iface,
+                _: $event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    };
+}
+empty_dispatch!(wl_compositor::WlCompositor, wl_compositor::Event);
+empty_dispatch!(wl_surface::WlSurface, wl_surface::Event);
+empty_dispatch!(wl_region::WlRegion, wl_region::Event);
+impl wayland_client::Dispatch<wl_callback::WlCallback, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            state.frames.push(callback_data);
+        }
+    }
+}
+
+#[test]
+fn real_surface_uses_same_shm_buffer_scaled_region_snapshot_and_frame_callback() {
+    use lawn_compositor::{
+        scene::{node::NodeView, scene::Scene},
+        wayland::protocols::wl_compositor::create_compositor_global,
+    };
+    use lawn_toolkit::base::geometry::{Point, Rect};
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let surfaces =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(surfaces.clone(), false).unwrap();
+    create_shm_global(&server.handle());
+    create_compositor_global(&server.handle());
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let (accepted, peer) = UnixStream::pair().unwrap();
+    let id = fixture.server.insert_client(accepted).unwrap().id();
+    fixture.server.set_client_scale(&id, 2.);
+    fixture
+        .server
+        .set_client_surfaces_initially_hidden(&id, true);
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let region = comp.create_region(&q.handle(), ());
+        region.add(1, 1, 9, 9);
+        surface.set_opaque_region(Some(&region));
+        surface.set_input_region(Some(&region));
+        region.subtract(1, 1, 9, 9);
+        region.destroy();
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 40, 20, 160, wl_shm::Format::Argb8888, &q.handle(), ());
+        pool.destroy();
+        surface.attach(Some(&buffer), 2, 4);
+        surface.damage(0, 0, 40, 20);
+        let _frame = surface.frame(&q.handle(), ());
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.frames.is_empty());
+        ready.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.frames, [123]);
+        surface.destroy();
+        buffer.destroy();
+        q.roundtrip(&mut state).unwrap();
+        done.send(()).unwrap();
+    });
+    fixture.recv(&rx);
+    let mapped = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces())
+        .unwrap();
+    assert_eq!(mapped.len(), 1);
+    let surface = mapped[0];
+    surfaces.read(|tree| {
+        let s = tree.surface(surface).unwrap();
+        assert_eq!(s.buffer_size(), Size::new(40, 20));
+        assert_eq!(s.content_size(), Size::new(20, 10));
+        assert_eq!(s.offset(), Point::new(1, 2));
+        assert_eq!(s.opaque_region().rects(), &[Rect::new(1, 1, 4, 4)]);
+        assert_eq!(s.input_region().unwrap().rects(), &[Rect::new(0, 0, 5, 5)]);
+        assert!(tree.is_hidden(surface));
+        assert_eq!(
+            tree.surface_node(surface)
+                .unwrap()
+                .with(NodeView::parent)
+                .flatten(),
+            None
+        );
+        assert_eq!(s.committed_frame_callback_count(), 1);
+    });
+    surfaces
+        .mutate(|tree| {
+            tree.frame_submitted(surface, 0);
+            tree.surface_mut(surface).unwrap().frame_drawn(123, 0);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&finished);
+    assert!(surfaces.read(|tree| tree.surface(surface).is_none()));
+    assert!(
+        fixture
+            .server
+            .with_state(|s| s.surface_resources.surfaces().is_empty())
+            .unwrap()
+    );
+    client.join().unwrap();
+}
+
+#[test]
+fn real_surface_invalid_scale_and_transform_post_original_errors() {
+    use lawn_compositor::wayland::protocols::wl_compositor::create_compositor_global;
+    use wayland_client::Proxy;
+    for bad_scale in [true, false] {
+        let fixture = Fixture::new(false);
+        create_compositor_global(&fixture.server.handle());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            if bad_scale {
+                surface.set_buffer_scale(0);
+            } else {
+                surface
+                    .send_request(wl_surface::Request::SetBufferTransform {
+                        transform: WEnum::Unknown(99),
+                    })
+                    .unwrap();
+            }
+            let mut state = ClientState::default();
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            tx.send(conn.protocol_error().unwrap().code).unwrap();
+        });
+        assert_eq!(
+            fixture.recv(&rx),
+            if bad_scale {
+                wayland_server::protocol::wl_surface::Error::InvalidScale as u32
+            } else {
+                wayland_server::protocol::wl_surface::Error::InvalidTransform as u32
+            }
+        );
+        client.join().unwrap();
+        fixture.pump();
+        assert!(
+            fixture
+                .server
+                .with_state(|s| s.surface_resources.surfaces().is_empty())
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn real_frame_cancel_destroys_native_callback_without_done() {
+    use lawn_compositor::wayland::protocols::wl_compositor::create_compositor_global;
+    use wayland_client::Proxy;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    let (accepted, peer) = UnixStream::pair().unwrap();
+    let native = fixture.server.insert_client(accepted).unwrap();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let frame = surface.frame(&q.handle(), ());
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(frame.id().protocol_id()).unwrap();
+        permit.recv().unwrap();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        done.send(state.frames).unwrap();
+    });
+    let callback_id = fixture.recv(&rx);
+    let callback = native
+        .object_from_protocol_id::<wayland_server::protocol::wl_callback::WlCallback>(
+            &fixture.server.handle(),
+            callback_id,
+        )
+        .unwrap();
+    use wayland_server::Resource;
+    let weak = callback.downgrade();
+    assert!(weak.upgrade().is_ok());
+    go.send(()).unwrap();
+    assert!(fixture.recv(&finished).is_empty());
+    assert!(weak.upgrade().is_err());
+    assert!(
+        fixture
+            .server
+            .with_state(|s| s.surface_resources.surfaces().is_empty())
+            .unwrap()
+    );
+    client.join().unwrap();
+}
+
+#[test]
+fn native_dispatch_waits_for_outer_tree_and_shutdown_defers_surface_destruction() {
+    use lawn_compositor::wayland::protocols::wl_compositor::create_compositor_global;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let _frame = surface.frame(&q.handle(), ());
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        ready.send(()).unwrap();
+        permit.recv().unwrap();
+    });
+    let (dispatcher, resources) = fixture
+        .server
+        .with_state(|s| (s.surfaces.clone(), s.surface_resources.clone()))
+        .unwrap();
+    dispatcher
+        .mutate(|_| {
+            assert_eq!(
+                fixture.server.dispatch(Duration::ZERO).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        })
+        .unwrap();
+    fixture.recv(&rx);
+    let id = resources.surfaces()[0];
+    dispatcher
+        .mutate(|tree| {
+            assert!(tree.surface(id).is_some());
+            fixture.server.shutdown().unwrap();
+            assert!(tree.surface(id).is_some()); // native destructor queued
+            assert_eq!(resources.surfaces(), [id]);
+        })
+        .unwrap();
+    assert!(dispatcher.read(|tree| tree.surface(id).is_none()));
+    assert!(resources.surfaces().is_empty());
+    go.send(()).unwrap();
+    client.join().unwrap();
 }

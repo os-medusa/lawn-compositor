@@ -2,13 +2,17 @@
 //! Native protocol adapter state. Wayland resources carry only stable
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
+pub mod wl_compositor;
 pub mod wl_shm;
 
 use crate::{
-    compositor::{fence_watch::SurfaceDispatcher, surface::SurfaceBuffer},
+    compositor::{
+        fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy, surface::SurfaceBuffer,
+    },
     wayland::{resource_reference::ResourceReference, server::Server},
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io,
     rc::{Rc, Weak},
@@ -21,6 +25,8 @@ struct BufferBinding {
 }
 pub struct ProtocolState {
     pub surfaces: SurfaceDispatcher,
+    pub surface_resources: wl_compositor::SurfaceResources,
+    surface_error: RefCell<Option<io::Error>>,
     server: Weak<Server<Self>>,
     packed_rgb10_shm: bool,
     buffers: HashMap<ObjectId, BufferBinding>,
@@ -31,15 +37,32 @@ impl ProtocolState {
         surfaces: SurfaceDispatcher,
         packed_rgb10_shm: bool,
     ) -> io::Result<Rc<Server<Self>>> {
+        let guard_surfaces = surfaces.clone();
         let server = Server::new(Self {
             surfaces,
+            surface_resources: wl_compositor::SurfaceResources::default(),
+            surface_error: RefCell::default(),
             server: Weak::new(),
             packed_rgb10_shm,
             buffers: HashMap::new(),
             shm_pools: HashMap::new(),
         })?;
         server.with_state_mut(|state| state.server = Rc::downgrade(&server))?;
+        server.set_dispatch_guard(move || guard_surfaces.can_mutate_now());
         Ok(server)
+    }
+    /// Preserve results of performed mutations even if native fence watch
+    /// synchronization fails afterward. An unperformed edit is None; expose
+    /// the actual dispatcher error to the compositor instead of hiding it.
+    pub fn mutate_surfaces<R>(&self, edit: impl FnOnce(&mut SurfaceHierarchy) -> R) -> Option<R> {
+        let mut result = None;
+        if let Err(error) = self.surfaces.mutate(|tree| result = Some(edit(tree))) {
+            *self.surface_error.borrow_mut() = Some(error);
+        }
+        result
+    }
+    pub fn take_surface_error(&self) -> Option<io::Error> {
+        self.surface_error.borrow_mut().take()
     }
     pub fn server(&self) -> Option<Rc<Server<Self>>> {
         self.server.upgrade()

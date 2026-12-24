@@ -1362,3 +1362,14 @@ Wayland protocol resource bindings are next; no live compositor claimed.
 The actual surface attach/commit and subcompositor resources are next and
 will use this same SHM/buffer registry. Native named socket bind remains
 unverified in restricted cloud; isolated socketpairs exercise the protocol.
+
+## Stage 85 — Native wl_compositor v4, regions and wl_surface
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_compositor.h/.cpp | src/wayland/protocols/wl_compositor.rs | Actual v4 compositor, regions and surfaces use the existing source SurfaceDispatcher, real SurfaceId and weak generation-tagged native resource association. Roleless client surface immediately detached from scene, initial hidden and logical scale from real Server settings. Real buffer attach uses the existing wl_buffer lifetime, not a second state. Source damage/physical buffer damage, copied input/opaque regions (outward/inward scaling), buffer transform/scale errors, commit and release through the shared hierarchy. Frame callback native done/destructor, cancellation destroys native callback without emitting done. Actual surface destruction removes hierarchy state before association. |
+| Source native dispatcher/resource lifetime | src/compositor/fence_watch.rs; src/wayland/server.rs; protocols/mod.rs | Guard leaves native requests pending if an outer scene operation owns the mutable tree; no silently dropped nested requests. Destructor-only deferred mutations keep association until actual hierarchy destroy and drain at the outer read/edit boundary (including native shutdown in an existing scene operation). Native watch synchronization errors remain observable and do not discard already-applied edits. |
+| tests/wl_shm_protocol.rs (actual wl_surface wire tests) | tests/wl_shm_protocol.rs | Four added real wire tests: actual SHM buffer/scale/offset/region snapshot/hidden roleless site and manual presentation callback done; invalid scale and unknown transform errors on wire; pending frame cancellation; native dispatch guard and real client shutdown deferred while hierarchy borrowed. Existing four SHM tests rerun. |
+
+This binds the actual existing surface state, not a full visible desktop.
+Subsurface/viewport/shell roles and real output presentation are next.

@@ -91,6 +91,7 @@ pub struct Server<S: 'static> {
     flushing: Cell<bool>,
     flush_requested: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
+    dispatch_guard: RefCell<Option<Rc<dyn Fn() -> bool>>>,
 }
 impl<S: 'static> Server<S> {
     pub fn new(state: S) -> io::Result<Rc<Self>> {
@@ -127,6 +128,7 @@ impl<S: 'static> Server<S> {
             flushing: Cell::new(false),
             flush_requested: Cell::new(false),
             last_error: RefCell::default(),
+            dispatch_guard: RefCell::default(),
         }))
     }
     pub fn display(self: &Rc<Self>) -> DisplayReference<S> {
@@ -210,7 +212,9 @@ impl<S: 'static> Server<S> {
         let watch = event_loop.watch(&self.epoll, libc::EPOLLIN as u32, move |_, _| {
             if let Some(server) = weak.upgrade() {
                 if let Err(error) = server.dispatch(Duration::ZERO).and_then(|_| server.flush()) {
-                    *server.last_error.borrow_mut() = Some(error);
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        *server.last_error.borrow_mut() = Some(error);
+                    }
                 }
             }
         })?;
@@ -290,11 +294,19 @@ impl<S: 'static> Server<S> {
         }
         Ok(())
     }
+    /// Preserve queued native requests during reentrant scene operations.
+    pub fn set_dispatch_guard(&self, guard: impl Fn() -> bool + 'static) {
+        *self.dispatch_guard.borrow_mut() = Some(Rc::new(guard));
+    }
     pub fn dispatch(&self, timeout: Duration) -> io::Result<usize> {
         if self.closed.get() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if self.dispatching.get() || self.flushing.get() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let guard = self.dispatch_guard.borrow().clone();
+        if guard.is_some_and(|guard| !guard()) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let mut state = self
