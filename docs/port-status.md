@@ -1683,3 +1683,15 @@ The protocol global is explicitly registered in native integration fixtures.
 A running Medusa compositor host does not yet register it. Tests validate
 native wire behaviour and the real existing manager, not physical DRM or a
 complete desktop session.
+
+## Stage 113 — Native XDG Decoration and XDG Dialog
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/xdg_decoration.cpp/.h | src/wayland/protocols/xdg_decoration.rs; xdg_shell.rs | Source generated XDG decoration v1 global, default server-side mode, client-side preference/unset, suppression of duplicate configure, decoration configure before surface configure, live role/resource identities, duplicate/late-buffer/invalid-mode/orphan errors, manager destruction leaves decorations intact, client disconnect safe. Removing a decoration gives the source frame up on the next real surface commit. |
+| src/wayland/protocols/xdg_dialog.cpp/.h | src/wayland/protocols/xdg_dialog.rs | Source generated XDG dialog v1 global, one dialog per actual toplevel, modality applied to real ShellSurface/Window, clearing modality on dialog destruction and old dialog resource inert when its specific toplevel is destroyed or recreated. |
+| tests/xdg_decoration_protocol_test.cpp; tests/xdg_shell_protocol_test.cpp (dialog cases) | tests/xdg_shell_protocol.rs | Four additional native socketpair regressions covering decoration default and mode switching/order, geometry and maximized/fullscreen insets via the source-style test frame provider, removal on commit, four native decoration error cases, manager/client teardown; modal transient centering, actual activation redirection, modal state set/unset/destroy and duplicate/inert dialog lifecycle. Full painted production Decoration frame provider and actual outside modal/popup press/release routing remain separate. |
+
+Both globals are registered only in the native integration fixtures until the
+production compositor host is ported. Negotiated frame geometry is verified
+with a test frame provider, not a live desktop frame renderer.

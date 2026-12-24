@@ -815,7 +815,8 @@ impl Dispatch<top::XdgToplevel, ()> for ProtocolState {
         use top::Request::*;
         let x = state.xdg_toplevels.get(&r.id()).and_then(Weak::upgrade);
         match request {
-            Destroy | ShowWindowMenu { .. } => {}
+            Destroy => state.check_xdg_decoration_orphan(r),
+            ShowWindowMenu { .. } => {}
             Resize {
                 seat,
                 serial,

@@ -9,20 +9,23 @@
 use lawn_compositor::{
     compositor::fence_watch::SurfaceDispatcher,
     core::main_loop::MainLoop,
-    input::{evdev_codes as ev, seat::Seat},
+    input::{evdev_codes as ev, seat::Seat, types::Timestamp},
     scene::scene::Scene,
     wayland::{
         protocols::{
             ProtocolState, wl_compositor::create_compositor_global, wl_seat::create_seat_global,
             wl_shm::create_shm_global, wl_subcompositor::create_subcompositor_global,
+            xdg_decoration::create_xdg_decoration_global, xdg_dialog::create_xdg_dialog_global,
             xdg_shell::create_xdg_shell_global,
         },
         server::Server,
     },
     wm::{
-        types::{ResizeEdge, WindowStateType},
+        types::{Insets, InsetsExt, ResizeEdge, WindowStateType, center_pixel},
         window::Window,
+        window_frame::{FrameArea, FrameProvider, WindowFrame},
         window_manager::WindowManager,
+        window_modality_controller::modal_transient,
     },
 };
 use lawn_toolkit::base::geometry::{PointF, Rect, Size};
@@ -47,6 +50,12 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup as popup, xdg_positioner as pos, xdg_surface as xs, xdg_toplevel as top,
     xdg_wm_base as base,
 };
+use wayland_protocols::xdg::{
+    decoration::zv1::client::{
+        zxdg_decoration_manager_v1 as dec_manager, zxdg_toplevel_decoration_v1 as dec,
+    },
+    dialog::v1::client::{xdg_dialog_v1 as dialog, xdg_wm_dialog_v1 as dialog_manager},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
@@ -62,6 +71,7 @@ enum Event {
     Enter(u32),
     Press(u32),
     Touch(u32, i32),
+    Decoration(u32, u32),
 }
 #[derive(Default)]
 struct State {
@@ -102,6 +112,24 @@ no_events!(wl_subcompositor, WlSubcompositor);
 no_events!(wl_subsurface, WlSubsurface);
 no_events!(pos, XdgPositioner);
 no_events!(wl_seat, WlSeat);
+no_events!(dec_manager, ZxdgDecorationManagerV1);
+no_events!(dialog_manager, XdgWmDialogV1);
+no_events!(dialog, XdgDialogV1);
+impl Dispatch<dec::ZxdgToplevelDecorationV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &dec::ZxdgToplevelDecorationV1,
+        e: dec::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let dec::Event::Configure { mode } = e {
+            s.events
+                .push(Event::Decoration(r.id().protocol_id(), mode.into()));
+        }
+    }
+}
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(
         s: &mut Self,
@@ -228,6 +256,8 @@ struct Client {
     base: base::XdgWmBase,
     sub: wl_subcompositor::WlSubcompositor,
     seat: wl_seat::WlSeat,
+    decorations: dec_manager::ZxdgDecorationManagerV1,
+    dialogs: dialog_manager::XdgWmDialogV1,
 }
 struct Top {
     surface: wl_surface::WlSurface,
@@ -247,6 +277,8 @@ impl Client {
             base: g.bind(&qh, 6..=6, ()).unwrap(),
             sub: g.bind(&qh, 1..=1, ()).unwrap(),
             seat: g.bind(&qh, 7..=7, ()).unwrap(),
+            decorations: g.bind(&qh, 1..=1, ()).unwrap(),
+            dialogs: g.bind(&qh, 1..=1, ()).unwrap(),
         }
     }
     fn sync(&mut self) {
@@ -360,6 +392,8 @@ impl Fixture {
         create_subcompositor_global(&server.handle());
         create_seat_global(&server, seat.clone()).unwrap();
         create_xdg_shell_global(&server, &manager, Duration::from_millis(30)).unwrap();
+        create_xdg_decoration_global(&server.handle());
+        create_xdg_dialog_global(&server.handle());
         Self {
             main,
             server,
@@ -1178,6 +1212,324 @@ fn native_parentless_popup_waits_for_real_shell_adoption() {
             .bounds(),
         Rect::new(135, 150, 100, 90)
     );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+// The original protocol test uses a test frame provider to check negotiated
+// server decorations without depending on the desktop's eventual renderer.
+struct ProtocolTestFrame(std::rc::Weak<Window>);
+impl WindowFrame for ProtocolTestFrame {
+    fn extents(&self) -> Insets {
+        if self
+            .0
+            .upgrade()
+            .is_some_and(|w| w.state_type() == WindowStateType::Maximized)
+        {
+            Insets::new(0, 28, 0, 0)
+        } else {
+            Insets::new(4, 28, 4, 4)
+        }
+    }
+    fn input_bounds(&self) -> Rect {
+        Rect::default()
+    }
+    fn area_at(&self, _: PointF) -> FrameArea {
+        FrameArea::None
+    }
+    fn on_pointer_motion(&self, _: Timestamp, _: PointF) -> bool {
+        false
+    }
+    fn on_pointer_button(&self, _: Timestamp, _: PointF, _: bool) -> bool {
+        false
+    }
+    fn on_pointer_leave(&self) {}
+    fn is_tracking_press(&self) -> bool {
+        false
+    }
+}
+struct ProtocolTestFrameProvider;
+impl FrameProvider for ProtocolTestFrameProvider {
+    fn create_frame(&self, window: &Window) -> Option<Rc<dyn WindowFrame>> {
+        Some(Rc::new(ProtocolTestFrame(window.reference())))
+    }
+    fn default_extents(&self) -> Insets {
+        Insets::new(4, 28, 4, 4)
+    }
+}
+#[test]
+fn native_decoration_negotiation_order_geometry_and_commit_removal() {
+    let f = Fixture::new();
+    f.manager
+        .set_frame_provider(Some(Rc::new(ProtocolTestFrameProvider)));
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.top();
+        let d = c
+            .decorations
+            .get_toplevel_decoration(&t.t, &c.q.handle(), ());
+        let did = d.id().protocol_id();
+        c.checkpoint(&tx, &permit);
+        assert_eq!(
+            c.state.events,
+            vec![Event::Decoration(did, dec::Mode::ServerSide as u32)]
+        );
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 400, 300);
+        c.checkpoint(&tx, &permit);
+        let start = c.state.events.len();
+        d.set_mode(dec::Mode::ClientSide);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(
+            c.state.events[start],
+            Event::Decoration(did, dec::Mode::ClientSide as u32)
+        );
+        assert!(matches!(c.state.events.last(), Some(Event::Configure(..))));
+        assert_eq!(c.top_state(&t.t).0, 400);
+        let start = c.state.events.len();
+        d.set_mode(dec::Mode::ClientSide);
+        c.sync();
+        assert_eq!(start, c.state.events.len());
+        d.unset_mode();
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::Decoration(did, dec::Mode::ServerSide as u32))
+        );
+        t.t.set_maximized();
+        c.checkpoint(&tx, &permit);
+        assert_eq!(c.top_state(&t.t).1, 800 - 28);
+        t.t.set_fullscreen(None);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(c.top_state(&t.t).1, 800);
+        t.t.unset_fullscreen();
+        t.t.unset_maximized();
+        c.sync();
+        d.destroy();
+        c.checkpoint(&tx, &permit);
+        t.surface.commit();
+        c.checkpoint(&tx, &permit);
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let w = f.only();
+    assert!(w.frame().is_some());
+    assert_eq!(w.content_bounds().size(), Size::new(400, 300));
+    assert_eq!(w.bounds().size(), Size::new(408, 332));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(w.frame().is_none());
+    assert_eq!(w.bounds().size(), Size::new(400, 300));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(w.frame().is_some());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.state_type(), WindowStateType::Maximized);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.state_type(), WindowStateType::Fullscreen);
+    assert!(w.frame_insets().is_null());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(w.frame().is_some());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(w.frame().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_decoration_duplicate_late_buffer_orphan_and_disconnect() {
+    for (case, expected) in [
+        (0, dec::Error::AlreadyConstructed as u32),
+        (1, dec::Error::UnconfiguredBuffer as u32),
+        (2, dec::Error::Orphaned as u32),
+        (3, dec::Error::InvalidMode as u32),
+    ] {
+        let f = Fixture::new();
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let t = if case == 1 { c.map(200, 100) } else { c.top() };
+            let _d = c
+                .decorations
+                .get_toplevel_decoration(&t.t, &c.q.handle(), ());
+            if case == 0 {
+                let _second = c
+                    .decorations
+                    .get_toplevel_decoration(&t.t, &c.q.handle(), ());
+            }
+            if case == 2 {
+                c.sync();
+                t.t.destroy();
+            }
+            if case == 3 {
+                c.sync();
+                _d.send_request(dec::Request::SetMode {
+                    mode: wayland_client::WEnum::Unknown(42),
+                })
+                .unwrap();
+            }
+            tx.send(c.error()).unwrap();
+        });
+        assert_eq!(f.recv(&rx), expected);
+        client.join().unwrap();
+        f.drain();
+        assert!(f.manager.windows().is_empty());
+    }
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.top();
+        let _d = c
+            .decorations
+            .get_toplevel_decoration(&t.t, &c.q.handle(), ());
+        c.decorations.destroy();
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 200, 100);
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(f.manager.windows().is_empty());
+}
+#[test]
+fn native_modal_dialog_center_activation_and_destroy_release() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let parent = c.map(400, 300);
+        let child = c.top();
+        child.t.set_title("dialog".into());
+        child.t.set_parent(Some(&parent.t));
+        let d = c.dialogs.get_xdg_dialog(&child.t, &c.q.handle(), ());
+        d.set_modal();
+        child.surface.commit();
+        c.sync();
+        c.ack_attach(&child.surface, &child.x, 200, 100);
+        c.checkpoint(&tx, &permit);
+        d.unset_modal();
+        c.checkpoint(&tx, &permit);
+        d.set_modal();
+        c.checkpoint(&tx, &permit);
+        c.dialogs.destroy();
+        d.destroy();
+        c.checkpoint(&tx, &permit);
+        child.t.destroy();
+        child.x.destroy();
+        child.surface.destroy();
+        parent.t.destroy();
+        parent.x.destroy();
+        parent.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    assert_eq!(ws.len(), 2);
+    let child = ws.iter().find(|w| w.title() == "dialog").unwrap();
+    let p = ws.iter().find(|w| w.title() != "dialog").unwrap();
+    assert!(child.is_modal());
+    assert_eq!(modal_transient(p).unwrap().id(), child.id());
+    assert_eq!(center_pixel(p.bounds()), center_pixel(child.bounds()));
+    assert!(child.is_active());
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(p)))
+        .unwrap();
+    assert!(child.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!child.is_modal());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(child.is_modal());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!child.is_modal());
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(p)))
+        .unwrap();
+    assert!(p.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_dialog_duplicate_and_inert_after_toplevel_recreated() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.top();
+        let _first = c.dialogs.get_xdg_dialog(&t.t, &c.q.handle(), ());
+        let _second = c.dialogs.get_xdg_dialog(&t.t, &c.q.handle(), ());
+        tx.send(c.error()).unwrap();
+    });
+    assert_eq!(f.recv(&rx), dialog_manager::Error::AlreadyUsed as u32);
+    client.join().unwrap();
+    f.drain();
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let mut t = c.map(200, 100);
+        let old = c.dialogs.get_xdg_dialog(&t.t, &c.q.handle(), ());
+        t.t.destroy();
+        old.set_modal();
+        c.sync();
+        t.t = t.x.get_toplevel(&c.q.handle(), ());
+        let new = c.dialogs.get_xdg_dialog(&t.t, &c.q.handle(), ());
+        t.surface.attach(None, 0, 0);
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 200, 100);
+        new.set_modal();
+        old.destroy();
+        c.checkpoint(&tx, &permit);
+        new.destroy();
+        c.checkpoint(&tx, &permit);
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    assert!(f.only().is_modal());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!f.only().is_modal());
     go.send(()).unwrap();
     f.recv(&rx);
     client.join().unwrap();

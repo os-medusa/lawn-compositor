@@ -23,6 +23,8 @@ pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
 pub mod wp_presentation;
 pub mod wp_viewporter;
+pub mod xdg_decoration;
+pub mod xdg_dialog;
 pub mod xdg_positioner;
 pub mod xdg_shell;
 pub mod zwp_keyboard_shortcuts_inhibit_manager;
@@ -53,6 +55,8 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    xdg_decorations: HashMap<ObjectId, xdg_decoration::Decoration>,
+    xdg_dialogs: HashMap<ObjectId, xdg_dialog::Dialog>,
     next_xdg_global: u64,
     xdg_globals: HashMap<u64, xdg_shell::Global>,
     xdg_bases: HashMap<ObjectId, Rc<xdg_shell::WmBase>>,
@@ -110,6 +114,8 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            xdg_decorations: HashMap::new(),
+            xdg_dialogs: HashMap::new(),
             next_xdg_global: 0,
             xdg_globals: HashMap::new(),
             xdg_bases: HashMap::new(),
