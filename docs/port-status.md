@@ -1373,3 +1373,13 @@ unverified in restricted cloud; isolated socketpairs exercise the protocol.
 
 This binds the actual existing surface state, not a full visible desktop.
 Subsurface/viewport/shell roles and real output presentation are next.
+
+## Stage 86 — Native wl_subcompositor v1 and subsurface roles
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_subcompositor.h/.cpp | src/wayland/protocols/wl_subcompositor.rs | Actual v1 globals and role resource use the same native SurfaceResources map and existing SurfaceHierarchy::create_subsurface/position/stack/sync/desync, never a second subtree or buffer state. Source BadSurface on the actual subcompositor/subsurface resource for duplicate/self/cyclic/unrelated relationships. Parent or child destruction leaves role inert as source; role destruction removes the same real role via dispatcher deferred destruction boundary when necessary. |
+| tests/subsurface_output_protocol_test.cpp (relationship and sync cases) | tests/wl_shm_protocol.rs | Two new real wire tests: original nested sync inheritance, pending position/scale until parent commit, desync release, parent-sentinel above/below ordering and inert requests after parent/child destruction; all eight original invalid relationship cases verify exact native error code, interface and object ID. |
+
+The output/presentation cases of the original tests are separate. Actual
+new protocols use the same hierarchy and shared wl_buffer registry.

@@ -4,6 +4,7 @@
 //! the same compositor thread as the existing SurfaceDispatcher.
 pub mod wl_compositor;
 pub mod wl_shm;
+pub mod wl_subcompositor;
 
 use crate::{
     compositor::{

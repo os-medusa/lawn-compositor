@@ -733,8 +733,8 @@ src/wayland/protocols/wl_seat.cpp	pending	-
 src/wayland/protocols/wl_seat.h	pending	-
 src/wayland/protocols/wl_shm.cpp	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
 src/wayland/protocols/wl_shm.h	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
-src/wayland/protocols/wl_subcompositor.cpp	pending	-
-src/wayland/protocols/wl_subcompositor.h	pending	-
+src/wayland/protocols/wl_subcompositor.cpp	ported	src/wayland/protocols/wl_subcompositor.rs — native v1 resource maps same hierarchy role, original stacking/sync/errors/inert destruction
+src/wayland/protocols/wl_subcompositor.h	ported	src/wayland/protocols/wl_subcompositor.rs — native v1 resource maps same hierarchy role, original stacking/sync/errors/inert destruction
 src/wayland/protocols/wp_fractional_scale.cpp	pending	-
 src/wayland/protocols/wp_fractional_scale.h	pending	-
 src/wayland/protocols/wp_presentation.cpp	pending	-
@@ -1084,7 +1084,7 @@ tests/show_desktop_test.cpp	pending	-
 tests/sleep_lock_test.cpp	pending	-
 tests/status_item_protocol_test.cpp	pending	-
 tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs — role/layout/hierarchy, real scene node ownership and visibility, SHM fixtures; live rendering pending
-tests/subsurface_output_protocol_test.cpp	pending	-
+tests/subsurface_output_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — original native sync/desync/position/stack/inert roles and all eight invalid relationship errors; output protocol and rendered presentation pending
 tests/surface_blur_protocol_test.cpp	pending	-
 tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs; tests/surface_observer.rs; tests/surface_scene.rs; tests/surface_texture.rs — state, real SHM upload/fault, mapping, scene, visibility and lifecycle; native GPU/protocol pending
 tests/switcher_gpu_pixel_test.cpp	pending	-

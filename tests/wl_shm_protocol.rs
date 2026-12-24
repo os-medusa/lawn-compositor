@@ -671,3 +671,208 @@ fn native_dispatch_waits_for_outer_tree_and_shutdown_defers_surface_destruction(
     go.send(()).unwrap();
     client.join().unwrap();
 }
+
+use wayland_client::protocol::{wl_subcompositor, wl_subsurface};
+empty_dispatch!(wl_subcompositor::WlSubcompositor, wl_subcompositor::Event);
+empty_dispatch!(wl_subsurface::WlSubsurface, wl_subsurface::Event);
+
+#[test]
+fn original_native_subsurface_sync_desync_position_stacking_and_inert_roles() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_subcompositor_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let sub: wl_subcompositor::WlSubcompositor = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let mut state = ClientState::default();
+        let p = comp.create_surface(&q.handle(), ());
+        let a = comp.create_surface(&q.handle(), ());
+        let b = comp.create_surface(&q.handle(), ());
+        let sa = sub.get_subsurface(&a, &p, &q.handle(), ());
+        let sb = sub.get_subsurface(&b, &a, &q.handle(), ());
+        sb.set_desync();
+        b.set_buffer_scale(3);
+        b.commit();
+        sa.set_position(30, 40);
+        a.commit();
+        let mut step = |n: u32| {
+            q.roundtrip(&mut state).unwrap();
+            ready.send(n).unwrap();
+            permit.recv().unwrap();
+        };
+        step(0);
+        p.commit();
+        step(1);
+        a.set_buffer_scale(2);
+        a.commit();
+        step(2);
+        sa.set_desync();
+        step(3);
+        sa.set_sync();
+        b.set_buffer_scale(4);
+        b.commit();
+        step(4);
+        sa.place_below(&p);
+        p.commit();
+        step(5);
+        sa.place_above(&p);
+        p.commit();
+        step(6);
+        p.destroy();
+        step(7);
+        sa.set_position(1, 2);
+        sa.set_desync();
+        step(8);
+        a.destroy();
+        sa.set_sync();
+        sa.destroy();
+        b.destroy();
+        sb.destroy();
+        step(9);
+    });
+    let (dispatcher, resources) = fixture
+        .server
+        .with_state(|s| (s.surfaces.clone(), s.surface_resources.clone()))
+        .unwrap();
+    assert_eq!(fixture.recv(&rx), 0);
+    let ids = resources.surfaces();
+    let (p, a, b) = (ids[0], ids[1], ids[2]);
+    for step in 0..=9 {
+        if step != 0 {
+            assert_eq!(fixture.recv(&rx), step);
+        }
+        dispatcher.read(|tree| {
+            let scale = |id| tree.surface(id).unwrap().mapping().buffer_scale;
+            match step {
+                0 => {
+                    assert_eq!(scale(b), 1);
+                    assert_eq!(tree.position(a), Some(Point::default()));
+                    assert!(tree.is_synchronized(b));
+                    assert_eq!(tree.parent_surface(a), Some(p));
+                }
+                1 => {
+                    assert_eq!(scale(b), 3);
+                    assert_eq!(tree.position(a), Some(Point::new(30, 40)));
+                }
+                2 => assert_eq!(scale(a), 1),
+                3 => assert_eq!(scale(a), 2),
+                4 => assert_eq!(scale(b), 3),
+                5 => {
+                    assert_eq!(scale(b), 4);
+                    assert_eq!(
+                        tree.sub_surface_stack(p)
+                            .unwrap()
+                            .iter()
+                            .map(|e| e.surface)
+                            .collect::<Vec<_>>(),
+                        [a, p]
+                    );
+                }
+                6 => assert_eq!(
+                    tree.sub_surface_stack(p)
+                        .unwrap()
+                        .iter()
+                        .map(|e| e.surface)
+                        .collect::<Vec<_>>(),
+                    [p, a]
+                ),
+                7 => {
+                    assert!(tree.surface(p).is_none());
+                    assert_eq!(tree.parent_surface(a), None);
+                }
+                8 => assert!(tree.surface(a).is_some()),
+                9 => {
+                    assert!(tree.surface(a).is_none() && tree.surface(b).is_none());
+                    assert!(resources.surfaces().is_empty());
+                }
+                _ => unreachable!(),
+            }
+        });
+        go.send(()).unwrap();
+    }
+    client.join().unwrap();
+}
+#[test]
+fn original_eight_invalid_relationships_post_specific_native_object_error() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+    };
+    use wayland_client::Proxy;
+    for case in 0..8 {
+        let fixture = Fixture::new(false);
+        create_compositor_global(&fixture.server.handle());
+        create_subcompositor_global(&fixture.server.handle());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let sub: wl_subcompositor::WlSubcompositor =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let p = comp.create_surface(&q.handle(), ());
+            let a = comp.create_surface(&q.handle(), ());
+            let b = comp.create_surface(&q.handle(), ());
+            let sa = sub.get_subsurface(&a, &p, &q.handle(), ());
+            let expected_id = if case < 4 {
+                sub.id().protocol_id()
+            } else {
+                sa.id().protocol_id()
+            };
+            match case {
+                0 => {
+                    sub.get_subsurface(&p, &p, &q.handle(), ());
+                }
+                1 => {
+                    sub.get_subsurface(&a, &b, &q.handle(), ());
+                }
+                2 => {
+                    sub.get_subsurface(&p, &a, &q.handle(), ());
+                }
+                3 => {
+                    sub.get_subsurface(&b, &a, &q.handle(), ());
+                    sub.get_subsurface(&p, &b, &q.handle(), ());
+                }
+                4 => sa.place_above(&a),
+                5 => sa.place_below(&a),
+                6 => sa.place_above(&b),
+                7 => sa.place_below(&b),
+                _ => unreachable!(),
+            }
+            let mut state = ClientState::default();
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let err = conn.protocol_error().unwrap();
+            tx.send((err.code, err.object_interface, err.object_id, expected_id))
+                .unwrap();
+        });
+        let (code, interface, id, expected_id) = fixture.recv(&rx);
+        assert_eq!(code, 0, "case {case}");
+        assert_eq!(
+            interface,
+            if case < 4 {
+                "wl_subcompositor"
+            } else {
+                "wl_subsurface"
+            },
+            "case {case}"
+        );
+        assert_eq!(id, expected_id, "case {case}");
+        client.join().unwrap();
+        fixture.pump();
+        assert!(
+            fixture
+                .server
+                .with_state(|s| s.surface_resources.surfaces().is_empty())
+                .unwrap()
+        );
+    }
+}
