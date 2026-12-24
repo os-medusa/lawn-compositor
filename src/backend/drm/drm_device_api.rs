@@ -62,23 +62,33 @@ impl AtomicRequest {
 /// borrowed acquire-fence descriptor numbers. No OUT_FENCE_PTR or event token.
 pub struct AtomicTestRequest<'a> {
     request: &'a AtomicRequest,
-    allow_modeset: bool,
+    flags: u32,
 }
 impl<'a> AtomicTestRequest<'a> {
     pub(super) fn new(request: &'a AtomicRequest) -> Self {
         Self {
             request,
-            allow_modeset: false,
+            flags: drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY,
         }
     }
     pub(super) fn with_modeset(request: &'a AtomicRequest) -> Self {
         Self {
             request,
-            allow_modeset: true,
+            flags: drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY | drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET,
         }
     }
+    pub(super) fn with_flags(request: &'a AtomicRequest, flags: u32) -> Self {
+        Self {
+            request,
+            flags: (flags & !drm_ffi::DRM_MODE_PAGE_FLIP_EVENT)
+                | drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY,
+        }
+    }
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
     pub fn allows_modeset(&self) -> bool {
-        self.allow_modeset
+        self.flags & drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET != 0
     }
     pub fn properties(&self) -> &[AtomicProperty] {
         &self.request.properties
@@ -239,10 +249,7 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
     }
     fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
         use smithay::reexports::drm::control::AtomicCommitFlags as Flags;
-        let mut flags = Flags::TEST_ONLY;
-        if request.allows_modeset() {
-            flags |= Flags::ALLOW_MODESET;
-        }
+        let flags = Flags::from_bits_retain(request.flags());
         request
             .to_native()
             .is_ok_and(|req| self.device.atomic_commit(flags, req).is_ok())

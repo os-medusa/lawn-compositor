@@ -45,7 +45,7 @@ enum Event {
     Add(FramebufferParams),
     Remove(u32),
     Close(u32),
-    Test(Vec<AtomicProperty>, bool),
+    Test(Vec<AtomicProperty>, u32),
     Commit(Vec<AtomicProperty>, u32, u64, Option<(u32, u32)>),
     Blob(u32, Vec<u8>),
     DestroyBlob(u32),
@@ -172,10 +172,9 @@ impl DrmFramebufferDevice for FakeDevice {
         Some(id)
     }
     fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
-        self.events.borrow_mut().push(Event::Test(
-            request.properties().to_vec(),
-            request.allows_modeset(),
-        ));
+        self.events
+            .borrow_mut()
+            .push(Event::Test(request.properties().to_vec(), request.flags()));
         self.test_results.borrow_mut().pop_front().unwrap_or(true)
     }
     fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
@@ -1119,7 +1118,7 @@ fn controller_hdr_revalidates_blocking_modeset_and_restores_sdr() {
         device
             .events()
             .iter()
-            .filter(|e| matches!(e, Event::Test(_, true)))
+            .filter(|e| matches!(e, Event::Test(_, flags) if flags & ALLOW_MODESET != 0))
             .count()
             == 3
     );
@@ -2249,4 +2248,135 @@ fn renderer_bo_owned_framebuffer_is_retired_by_submitted_frame_storage() {
     assert!(!dev.events().contains(&Event::Remove(100)));
     assert!(complete(&mut frames, 2));
     assert!(dev.events().ends_with(&[Event::Remove(100)]));
+}
+
+use lawn_compositor::backend::drm::{
+    drm_commit_coordinator::{DrmCommitCoordinator, DrmCommitStatus, drm_commit_message},
+    drm_device_api::AtomicRequest,
+};
+fn atomic_value(object: u32, property: u32, value: u64) -> AtomicRequest {
+    let mut req = AtomicRequest::default();
+    req.add(object, property, value);
+    req
+}
+#[test]
+fn config_coordinator_only_publishes_after_test_and_real_commit() {
+    let device = FakeDevice::new(vec![]);
+    let mut coordinator =
+        DrmCommitCoordinator::new(Some(DrmFramebufferImporter::new(device.clone())));
+    let first = atomic_value(1, 2, 3);
+    assert!(coordinator.test_and_commit(&first, ALLOW_MODESET, None));
+    assert_eq!(coordinator.revision(), 1);
+    assert_eq!(coordinator.applied_request(), Some(&first));
+    device.test_results.borrow_mut().push_back(false);
+    let rejected = atomic_value(4, 5, 6);
+    assert!(!coordinator.test_and_commit(&rejected, ALLOW_MODESET, None));
+    assert_eq!(coordinator.revision(), 1);
+    assert_eq!(coordinator.applied_request(), Some(&first));
+    assert_eq!(commits(&device).len(), 1);
+    assert_eq!(tests(&device).len(), 2);
+}
+#[test]
+fn config_coordinator_real_commit_failure_does_not_publish() {
+    let device = FakeDevice::new(vec![]);
+    device.real_results.borrow_mut().push_back(false);
+    let mut c = DrmCommitCoordinator::new(Some(DrmFramebufferImporter::new(device.clone())));
+    assert!(!c.test_and_commit(&atomic_value(1, 2, 3), 0, None));
+    assert!(c.applied_request().is_none());
+    assert_eq!(c.revision(), 0);
+    assert_eq!(tests(&device).len(), 1);
+    assert_eq!(commits(&device).len(), 1);
+}
+#[test]
+fn config_coordinator_invalidation_after_test_retains_previous_commit() {
+    let device = FakeDevice::new(vec![]);
+    let mut c = DrmCommitCoordinator::new(Some(DrmFramebufferImporter::new(device.clone())));
+    let first = atomic_value(1, 2, 3);
+    assert!(c.test_and_commit(&first, 0, None));
+    let calls = Cell::new(0);
+    let result = c.execute(
+        &atomic_value(1, 2, 4),
+        false,
+        0,
+        None,
+        Some(&mut || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        }),
+    );
+    assert_eq!(result, DrmCommitStatus::Invalidated);
+    assert_eq!(commits(&device).len(), 1);
+    assert_eq!(c.revision(), 1);
+    assert_eq!(c.applied_request(), Some(&first));
+}
+#[test]
+fn config_coordinator_conflicting_properties_empty_and_illegal_flags_rejected_before_test() {
+    let device = FakeDevice::new(vec![]);
+    let mut c = DrmCommitCoordinator::new(Some(DrmFramebufferImporter::new(device.clone())));
+    let mut conflict = atomic_value(1, 2, 3);
+    conflict.add(1, 2, 4);
+    assert_eq!(
+        c.execute(&conflict, false, 0, None, None),
+        DrmCommitStatus::InvalidRequest
+    );
+    assert_eq!(
+        c.execute(&AtomicRequest::default(), false, 0, None, None),
+        DrmCommitStatus::InvalidRequest
+    );
+    let req = atomic_value(1, 2, 3);
+    for flags in [NONBLOCK, drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY] {
+        assert_eq!(
+            c.execute(&req, false, flags, None, None),
+            DrmCommitStatus::InvalidRequest
+        );
+    }
+    let invalid = atomic_value(0, 2, 3);
+    assert_eq!(
+        c.execute(&invalid, false, 0, None, None),
+        DrmCommitStatus::InvalidRequest
+    );
+    assert!(device.events().is_empty());
+    let mut duplicate = req.clone();
+    duplicate.add(1, 2, 3);
+    assert!(c.test_and_commit(&duplicate, 0, None));
+}
+#[test]
+fn config_coordinator_test_only_strips_event_flag_and_does_not_publish() {
+    let device = FakeDevice::new(vec![]);
+    let mut c = DrmCommitCoordinator::new(Some(DrmFramebufferImporter::new(device.clone())));
+    let req = atomic_value(1, 2, 3);
+    assert_eq!(
+        c.execute(&req, true, FLIP_EVENT | ALLOW_MODESET, Some(42), None),
+        DrmCommitStatus::Success
+    );
+    assert!(c.applied_request().is_none());
+    assert_eq!(c.revision(), 0);
+    assert_eq!(
+        device.events(),
+        vec![Event::Test(
+            req.properties.clone(),
+            ALLOW_MODESET | drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY
+        )]
+    );
+    assert!(c.test_and_commit(&req, FLIP_EVENT | ALLOW_MODESET, Some(42)));
+    assert_eq!(commits(&device)[0].1, FLIP_EVENT | ALLOW_MODESET);
+    assert_eq!(commits(&device)[0].2, 42);
+}
+#[test]
+fn config_coordinator_native_test_failure_does_not_publish_state() {
+    struct TestDevice(UnixStream);
+    impl AsFd for TestDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+    impl drm::Device for TestDevice {}
+    impl drm::control::Device for TestDevice {}
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    let native = Rc::new(NativeDrmDevice::new_unshared(TestDevice(fd)));
+    let mut c = DrmCommitCoordinator::new(Some(DrmFramebufferImporter::new(native)));
+    let status = c.execute(&atomic_value(1, 2, 3), false, ALLOW_MODESET, None, None);
+    assert_eq!(status, DrmCommitStatus::TestFailed);
+    assert_eq!(drm_commit_message(status), "Combined DRM TEST_ONLY failed");
+    assert!(c.applied_request().is_none());
 }

@@ -63,8 +63,8 @@ src/backend/drm/amdgpu_boost.cpp	pending	-
 src/backend/drm/amdgpu_boost.h	pending	-
 src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, single token-preserving pageflip source; backend/output creation pending
 src/backend/drm/drm_backend.h	pending	-
-src/backend/drm/drm_commit_coordinator.cpp	pending	-
-src/backend/drm/drm_commit_coordinator.h	pending	-
+src/backend/drm/drm_commit_coordinator.cpp	ported	src/backend/drm/drm_commit_coordinator.rs — original two-phase TEST_ONLY and commit publication, revision and invalidation
+src/backend/drm/drm_commit_coordinator.h	ported	src/backend/drm/drm_commit_coordinator.rs — original statuses and diagnostic strings
 src/backend/drm/drm_configuration_planner.cpp	ported	src/backend/drm/drm_configuration_planner.rs — original preferred route search and unit-capacity maximum subset
 src/backend/drm/drm_configuration_planner.h	ported	src/backend/drm/drm_configuration_planner.rs — original CRTC/connector/plane contract
 src/backend/drm/drm_cursor.cpp	pending	-
@@ -933,7 +933,7 @@ tests/dnd/gtk_client.py	pending	-
 tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-
 tests/dock_layout_test.cpp	pending	-
-tests/drm_configuration_planner_test.cpp	partial	tests/drm_configuration_planner.rs — original route/fallback tests and exhaustive subset oracle; commit coordinator tests pending
+tests/drm_configuration_planner_test.cpp	ported	tests/drm_configuration_planner.rs; tests/drm_framebuffer.rs — original route/fallback and commit coordinator cases, exhaustive subset oracle
 tests/drm_hotplug_monitor_test.cpp	pending	-
 tests/drm_multi_device_planner_test.cpp	ported	tests/drm_multi_device_planner.rs — original cases and invalid/overflow boundaries
 tests/drm_output_test.cpp	partial	tests/drm_page_flip_events.rs — exact event token, reverse resume, hotplug/stale handling at dispatch/presentation seam; actual frame ownership and release in tests/drm_framebuffer.rs; full scheduler/timeout/render pending

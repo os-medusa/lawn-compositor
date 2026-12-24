@@ -578,6 +578,18 @@ pass. Actual display discovery/atomic configuration must feed the route
 and fallback planners. DrmCommitCoordinator and remaining output orchestration
 are still pending.
 
+## Stage 34 — Original native display configuration commit coordinator
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_commit_coordinator.h/.cpp | src/backend/drm/drm_commit_coordinator.rs | Original blocking two-phase configuration, reject missing device/empty request/zero IDs/conflicting properties and TEST_ONLY or NONBLOCK input flags. Validity callback before and after test, strip exactly PAGE_FLIP_EVENT from test flags, preserve real event token, only successful real commit publishes request and increments revision. Original status/diagnostic strings. |
+| src/backend/drm/drm_device_api.h/.cpp | src/backend/drm/drm_device_api.rs | Reuse same native device/importer and atomic builder. The TEST_ONLY seam now carries original flags with event flag removed, real submission uses existing token-preserving path. Coordinator does not add an OUT_FENCE_PTR; that remains exclusive to the scoped scanout commit. |
+| tests/drm_configuration_planner_test.cpp (coordinator cases) | tests/drm_framebuffer.rs | 6 original/additional tests for test/commit failure, previously published state, invalidation, conflict rejection/equal duplicates, test-only flag stripping and native negative ioctl. |
+
+Validation: 358 locked tests pass (6 new); locked offline check and fmt
+pass. Native display configuration preparation and real device generation
+orchestration remain pending, including hardware success and output publication.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

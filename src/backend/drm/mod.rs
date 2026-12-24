@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod drm_commit_coordinator;
 pub mod drm_configuration_planner;
 pub mod drm_device_api;
 pub mod drm_framebuffer;
