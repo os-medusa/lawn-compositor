@@ -82,6 +82,7 @@ pub struct ShellSurface {
     maximum_size: Cell<Size>,
     initial_state: Cell<State>,
     initial_output: Cell<Rect>,
+    fullscreen_output_name: RefCell<String>,
     initial_configure_sent: Cell<bool>,
     scoped: Cell<bool>,
     needs_configure: Cell<bool>,
@@ -143,6 +144,7 @@ impl ShellSurface {
             maximum_size: Cell::default(),
             initial_state: Cell::default(),
             initial_output: Cell::default(),
+            fullscreen_output_name: RefCell::default(),
             initial_configure_sent: Cell::new(false),
             scoped: Cell::new(false),
             needs_configure: Cell::new(false),
@@ -253,6 +255,7 @@ impl ShellSurface {
         self.reset_configure_state(t);
         self.initial_state.set(State::Normal);
         self.initial_output.set(Rect::default());
+        self.fullscreen_output_name.borrow_mut().clear();
     }
     pub fn shutdown(&self, t: &mut SurfaceHierarchy) {
         if self.retired.replace(true) {
@@ -497,7 +500,18 @@ impl ShellSurface {
             self.initial_state.set(State::Minimized);
         }
     }
+    /// Preserve the requested native output identity. Current manager uses the
+    /// single-output fallback until the source DisplayManager is integrated.
+    pub fn set_fullscreen_output(&self, _t: &mut SurfaceHierarchy, name: String) {
+        self.fullscreen_output_name.replace(name);
+    }
+    pub fn fullscreen_output_name(&self) -> String {
+        self.fullscreen_output_name.borrow().clone()
+    }
     pub fn set_fullscreen(&self, t: &mut SurfaceHierarchy, fullscreen: bool) {
+        if !fullscreen {
+            self.fullscreen_output_name.borrow_mut().clear();
+        }
         if let Some(w) = self.window() {
             self.scope(t, false, |t| w.set_fullscreen(t, fullscreen));
         } else if fullscreen {

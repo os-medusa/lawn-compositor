@@ -751,8 +751,8 @@ src/wayland/protocols/xdg_foreign.cpp	pending	-
 src/wayland/protocols/xdg_foreign.h	pending	-
 src/wayland/protocols/xdg_positioner.cpp	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
 src/wayland/protocols/xdg_positioner.h	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
-src/wayland/protocols/xdg_shell.cpp	pending	-
-src/wayland/protocols/xdg_shell.h	pending	-
+src/wayland/protocols/xdg_shell.cpp	partial	src/wayland/protocols/xdg_shell.rs — generated native XDG v6, source role/positioner/configure/ping/serial/drag/popup/grab and parentless adoption; full display/host registration pending
+src/wayland/protocols/xdg_shell.h	partial	src/wayland/protocols/xdg_shell.rs — generated native XDG v6, source role/positioner/configure/ping/serial/drag/popup/grab and parentless adoption; full display/host registration pending
 src/wayland/protocols/xdg_toplevel_drag.cpp	pending	-
 src/wayland/protocols/xdg_toplevel_drag.h	pending	-
 src/wayland/protocols/zwp_idle_inhibit_manager.cpp	pending	-
@@ -818,8 +818,8 @@ src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
 src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
 src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
-src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize; XDG native and named output pending
-src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize; XDG native and named output pending
+src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize and native XDG adapter; named output manager and production host pending
+src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize and native XDG adapter; named output manager and production host pending
 src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag pending
 src/wm/shell_surface_popup.cpp	implemented	src/wm/shell_surface.rs — original popup parent/child geometry, configure/reposition, lifecycle and manager grabs
 src/wm/show_desktop_controller.cpp	pending	-
@@ -1118,7 +1118,7 @@ tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-
 tests/xdg_positioner_test.cpp	implemented	tests/xdg_positioner.rs — all ten source cases grouped in six tests with exact results and anchor offset
-tests/xdg_shell_protocol_test.cpp	pending	-
+tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; activation/dialog/multi-output/full input routing pending
 tests/xdg_toplevel_drag_protocol_test.cpp	pending	-
 tests/xkb_tracker_test.cpp	ported	tests/xkb_tracker.rs — actual libxkbcommon native layouts, environment ignore, modifier/lock/group and keystroke cases; shared map preparation and held lock release
 tests/xwayland/x11_client.cpp	pending	-

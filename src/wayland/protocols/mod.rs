@@ -24,6 +24,7 @@ pub mod wp_fractional_scale;
 pub mod wp_presentation;
 pub mod wp_viewporter;
 pub mod xdg_positioner;
+pub mod xdg_shell;
 pub mod zwp_keyboard_shortcuts_inhibit_manager;
 pub mod zwp_pointer_constraints;
 pub mod zwp_pointer_gestures;
@@ -52,6 +53,13 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    next_xdg_global: u64,
+    xdg_globals: HashMap<u64, xdg_shell::Global>,
+    xdg_bases: HashMap<ObjectId, Rc<xdg_shell::WmBase>>,
+    xdg_surfaces: HashMap<ObjectId, Rc<xdg_shell::XdgSurface>>,
+    xdg_toplevels: HashMap<ObjectId, Weak<xdg_shell::XdgSurface>>,
+    xdg_popups: HashMap<ObjectId, Rc<xdg_shell::Popup>>,
+    xdg_positioners: HashMap<ObjectId, xdg_positioner::WaylandPositioner>,
     next_shell_global: u64,
     shell_globals: HashMap<u64, cutefish_shell::ShellGlobal>,
     shell_surfaces: HashMap<ObjectId, Rc<cutefish_shell::ShellSurface>>,
@@ -102,6 +110,13 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            next_xdg_global: 0,
+            xdg_globals: HashMap::new(),
+            xdg_bases: HashMap::new(),
+            xdg_surfaces: HashMap::new(),
+            xdg_toplevels: HashMap::new(),
+            xdg_popups: HashMap::new(),
+            xdg_positioners: HashMap::new(),
             next_shell_global: 0,
             shell_globals: HashMap::new(),
             shell_surfaces: HashMap::new(),

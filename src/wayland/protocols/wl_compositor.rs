@@ -221,7 +221,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
             .map(|s| s.client_scale(&client.id()))
             .unwrap_or(1.);
         match request {
-            wl_surface::Request::Destroy => {}
+            wl_surface::Request::Destroy => state.check_xdg_surface_destroy(id),
             wl_surface::Request::Attach { buffer, x, y } => {
                 let buffer = buffer.as_ref().and_then(|b| state.buffer_from_resource(b));
                 let offset = client_point_to_logical(Point::new(x, y), scale);

@@ -1,0 +1,1185 @@
+// Copyright 2018 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+// Upstream: chromium/src/components/exo/wayland/shell_unittest.cc and
+// chromium/src/components/exo/xdg_shell_surface_unittest.cc, through a real
+// Wayland native socketpair rather than Exo's test client.
+// Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
+// Native socketpair regression of Cutefish's xdg_shell_protocol_test.cpp.
+use lawn_compositor::{
+    compositor::fence_watch::SurfaceDispatcher,
+    core::main_loop::MainLoop,
+    input::{evdev_codes as ev, seat::Seat},
+    scene::scene::Scene,
+    wayland::{
+        protocols::{
+            ProtocolState, wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+            wl_shm::create_shm_global, wl_subcompositor::create_subcompositor_global,
+            xdg_shell::create_xdg_shell_global,
+        },
+        server::Server,
+    },
+    wm::{
+        types::{ResizeEdge, WindowStateType},
+        window::Window,
+        window_manager::WindowManager,
+    },
+};
+use lawn_toolkit::base::geometry::{PointF, Rect, Size};
+use std::{
+    fs::File,
+    os::{fd::AsFd, unix::net::UnixStream},
+    rc::Rc,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    backend::WaylandError,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
+    },
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup as popup, xdg_positioner as pos, xdg_surface as xs, xdg_toplevel as top,
+    xdg_wm_base as base,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Ping(u32),
+    Configure(u32, u32),
+    Top(u32, i32, i32, Vec<u32>),
+    Bounds(u32, i32, i32),
+    Caps(u32, Vec<u32>),
+    Close(u32),
+    Popup(u32, i32, i32, i32, i32),
+    Repositioned(u32, u32),
+    Done(u32),
+    Enter(u32),
+    Press(u32),
+    Touch(u32, i32),
+}
+#[derive(Default)]
+struct State {
+    events: Vec<Event>,
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+macro_rules! no_events {
+    ($m:ident,$t:ident) => {
+        impl Dispatch<$m::$t, ()> for State {
+            fn event(
+                _: &mut Self,
+                _: &$m::$t,
+                _: $m::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    };
+}
+no_events!(wl_compositor, WlCompositor);
+no_events!(wl_surface, WlSurface);
+no_events!(wl_shm, WlShm);
+no_events!(wl_shm_pool, WlShmPool);
+no_events!(wl_buffer, WlBuffer);
+no_events!(wl_subcompositor, WlSubcompositor);
+no_events!(wl_subsurface, WlSubsurface);
+no_events!(pos, XdgPositioner);
+no_events!(wl_seat, WlSeat);
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_pointer::WlPointer,
+        e: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            wl_pointer::Event::Enter { serial, .. } => s.events.push(Event::Enter(serial)),
+            wl_pointer::Event::Button {
+                serial,
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => s.events.push(Event::Press(serial)),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_touch::WlTouch, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_touch::WlTouch,
+        e: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_touch::Event::Down { serial, id, .. } = e {
+            s.events.push(Event::Touch(serial, id));
+        }
+    }
+}
+fn words(v: Vec<u8>) -> Vec<u32> {
+    v.chunks_exact(4)
+        .map(|x| u32::from_ne_bytes(x.try_into().unwrap()))
+        .collect()
+}
+impl Dispatch<base::XdgWmBase, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &base::XdgWmBase,
+        e: base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let base::Event::Ping { serial } = e {
+            s.events.push(Event::Ping(serial));
+        }
+    }
+}
+impl Dispatch<xs::XdgSurface, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &xs::XdgSurface,
+        e: xs::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xs::Event::Configure { serial } = e {
+            s.events
+                .push(Event::Configure(r.id().protocol_id(), serial));
+        }
+    }
+}
+impl Dispatch<top::XdgToplevel, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &top::XdgToplevel,
+        e: top::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = r.id().protocol_id();
+        match e {
+            top::Event::Configure {
+                width,
+                height,
+                states,
+            } => s.events.push(Event::Top(id, width, height, words(states))),
+            top::Event::ConfigureBounds { width, height } => {
+                s.events.push(Event::Bounds(id, width, height))
+            }
+            top::Event::WmCapabilities { capabilities } => {
+                s.events.push(Event::Caps(id, words(capabilities)))
+            }
+            top::Event::Close => s.events.push(Event::Close(id)),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<popup::XdgPopup, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &popup::XdgPopup,
+        e: popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = r.id().protocol_id();
+        match e {
+            popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => s.events.push(Event::Popup(id, x, y, width, height)),
+            popup::Event::Repositioned { token } => s.events.push(Event::Repositioned(id, token)),
+            popup::Event::PopupDone => s.events.push(Event::Done(id)),
+            _ => {}
+        }
+    }
+}
+struct Client {
+    q: EventQueue<State>,
+    state: State,
+    co: wl_compositor::WlCompositor,
+    shm: wl_shm::WlShm,
+    base: base::XdgWmBase,
+    sub: wl_subcompositor::WlSubcompositor,
+    seat: wl_seat::WlSeat,
+}
+struct Top {
+    surface: wl_surface::WlSurface,
+    x: xs::XdgSurface,
+    t: top::XdgToplevel,
+}
+impl Client {
+    fn new(peer: UnixStream) -> Self {
+        let con = Connection::from_socket(peer).unwrap();
+        let (g, q) = registry_queue_init::<State>(&con).unwrap();
+        let qh = q.handle();
+        Self {
+            q,
+            state: State::default(),
+            co: g.bind(&qh, 4..=4, ()).unwrap(),
+            shm: g.bind(&qh, 1..=1, ()).unwrap(),
+            base: g.bind(&qh, 6..=6, ()).unwrap(),
+            sub: g.bind(&qh, 1..=1, ()).unwrap(),
+            seat: g.bind(&qh, 7..=7, ()).unwrap(),
+        }
+    }
+    fn sync(&mut self) {
+        self.q.roundtrip(&mut self.state).unwrap();
+    }
+    fn error(&mut self) -> u32 {
+        match self.q.roundtrip(&mut self.state) {
+            Err(wayland_client::DispatchError::Backend(WaylandError::Protocol(e))) => e.code,
+            e => panic!("expected protocol error, got {e:?}"),
+        }
+    }
+    fn make_surface(&self) -> (wl_surface::WlSurface, xs::XdgSurface) {
+        let s = self.co.create_surface(&self.q.handle(), ());
+        let x = self.base.get_xdg_surface(&s, &self.q.handle(), ());
+        (s, x)
+    }
+    fn top(&self) -> Top {
+        let (surface, x) = self.make_surface();
+        let t = x.get_toplevel(&self.q.handle(), ());
+        Top { surface, x, t }
+    }
+    fn serial(&self, x: &xs::XdgSurface) -> u32 {
+        let wanted = x.id().protocol_id();
+        self.state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Configure(id, s) if *id == wanted => Some(*s),
+                _ => None,
+            })
+            .unwrap()
+    }
+    fn top_state(&self, t: &top::XdgToplevel) -> (i32, i32, Vec<u32>) {
+        let wanted = t.id().protocol_id();
+        self.state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Top(id, w, h, s) if *id == wanted => Some((*w, *h, s.clone())),
+                _ => None,
+            })
+            .unwrap()
+    }
+    fn buffer(&self, w: i32, h: i32) -> wl_buffer::WlBuffer {
+        let len = w * h * 4;
+        let fd =
+            rustix::fs::memfd_create("xdg-shell-wire", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let f = File::from(fd);
+        f.set_len(len as u64).unwrap();
+        let qh = self.q.handle();
+        let p = self.shm.create_pool(f.as_fd(), len, &qh, ());
+        let b = p.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, &qh, ());
+        p.destroy();
+        b
+    }
+    fn ack_attach(&mut self, s: &wl_surface::WlSurface, x: &xs::XdgSurface, w: i32, h: i32) {
+        x.ack_configure(self.serial(x));
+        let b = self.buffer(w, h);
+        s.attach(Some(&b), 0, 0);
+        s.damage(0, 0, w, h);
+        s.commit();
+        self.sync();
+    }
+    fn map(&mut self, w: i32, h: i32) -> Top {
+        let t = self.top();
+        t.surface.commit();
+        self.sync();
+        self.ack_attach(&t.surface, &t.x, w, h);
+        t
+    }
+    fn checkpoint(&mut self, tx: &Sender<()>, go: &Receiver<()>) {
+        self.sync();
+        tx.send(()).unwrap();
+        go.recv().unwrap();
+    }
+}
+struct Fixture {
+    main: MainLoop,
+    server: Rc<Server<ProtocolState>>,
+    dispatcher: SurfaceDispatcher,
+    manager: Rc<WindowManager>,
+    seat: Rc<Seat>,
+    _scene: Option<Scene>,
+}
+impl Fixture {
+    fn new() -> Self {
+        Self::with_scene(false)
+    }
+    fn with_scene(scene: bool) -> Self {
+        let main = MainLoop::new().unwrap();
+        let scene = scene.then(Scene::default);
+        let dispatcher = if let Some(scene) = &scene {
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root())
+        } else {
+            SurfaceDispatcher::new(main.event_loop().clone())
+        };
+        let seat = Seat::new();
+        let manager = WindowManager::new(
+            dispatcher.clone(),
+            main.event_loop().clone(),
+            Some(seat.clone()),
+        );
+        dispatcher
+            .mutate(|t| manager.set_output_bounds(t, Rect::new(0, 0, 1280, 800)))
+            .unwrap();
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        create_shm_global(&server.handle());
+        create_subcompositor_global(&server.handle());
+        create_seat_global(&server, seat.clone()).unwrap();
+        create_xdg_shell_global(&server, &manager, Duration::from_millis(30)).unwrap();
+        Self {
+            main,
+            server,
+            dispatcher,
+            manager,
+            seat,
+            _scene: scene,
+        }
+    }
+    fn peer(&self) -> UnixStream {
+        let (s, c) = UnixStream::pair().unwrap();
+        self.server.insert_client(s).unwrap();
+        c
+    }
+    fn tick(&self) {
+        self.server.dispatch(Duration::ZERO).unwrap();
+        self.server.flush().unwrap();
+        self.main.event_loop().dispatch().unwrap();
+        thread::yield_now();
+    }
+    fn recv<T>(&self, rx: &Receiver<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.try_recv() {
+                Ok(v) => return v,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("wire peer failed"),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(Instant::now() < until, "wire timeout");
+            self.tick();
+        }
+    }
+    fn only(&self) -> Rc<Window> {
+        let w = self.manager.windows();
+        assert_eq!(w.len(), 1);
+        w[0].clone()
+    }
+    fn drain(&self) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while self.server.tracked_client_count() != 0 {
+            assert!(Instant::now() < until);
+            self.tick();
+        }
+    }
+}
+#[test]
+fn native_initial_configure_capability_order_map_metadata_and_state() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.top();
+        let id = t.t.id().protocol_id();
+        let xid = t.x.id().protocol_id();
+        assert_eq!(c.base.version(), 6);
+        t.t.set_title("Document".into());
+        t.t.set_app_id("org.medusa.test".into());
+        t.surface.commit();
+        c.checkpoint(&tx, &permit);
+        assert_eq!(
+            c.state.events[..3],
+            [
+                Event::Caps(id, vec![2, 3, 4]),
+                Event::Bounds(id, 1280, 800),
+                Event::Top(id, 0, 0, vec![])
+            ]
+        );
+        assert!(matches!(c.state.events[3],Event::Configure(i,_) if i==xid));
+        c.ack_attach(&t.surface, &t.x, 300, 200);
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.top_state(&t.t)
+                .2
+                .contains(&(top::State::Activated as u32))
+        );
+        t.t.set_min_size(300, 200);
+        t.t.set_max_size(300, 200);
+        t.surface.commit();
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::Caps(id, vec![3, 4])));
+        t.t.set_max_size(0, 0);
+        t.surface.commit();
+        c.sync();
+        t.t.set_maximized();
+        c.checkpoint(&tx, &permit);
+        assert_eq!(c.top_state(&t.t).0, 1280);
+        assert!(
+            c.top_state(&t.t)
+                .2
+                .contains(&(top::State::Maximized as u32))
+        );
+        t.t.set_fullscreen(None);
+        c.checkpoint(&tx, &permit);
+        let s = c.top_state(&t.t).2;
+        assert!(
+            s.contains(&(top::State::Fullscreen as u32))
+                && s.contains(&(top::State::Maximized as u32))
+        );
+        t.t.unset_fullscreen();
+        c.sync();
+        assert!(
+            c.top_state(&t.t)
+                .2
+                .contains(&(top::State::Maximized as u32))
+        );
+        t.t.set_minimized();
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.top_state(&t.t)
+                .2
+                .contains(&(top::State::Suspended as u32))
+        );
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.base.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let w = f.only();
+    assert_eq!(w.bounds().size(), Size::new(300, 200));
+    assert!(w.is_active());
+    assert_eq!(w.title(), "Document");
+    assert_eq!(w.application_id(), "org.medusa.test");
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.minimum_size(), Size::new(300, 200));
+    assert_eq!(w.maximum_size(), Size::new(300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.state_type(), WindowStateType::Maximized);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.state_type(), WindowStateType::Fullscreen);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.state_type(), WindowStateType::Minimized);
+    assert!(!w.is_visible());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_popup_relative_configure_reposition_ack_and_parent_lifetime() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let parent = c.map(400, 300);
+        c.checkpoint(&tx, &permit);
+        let (s, x) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(120, 90);
+        p.set_anchor_rect(20, 40, 1, 1);
+        p.set_anchor(pos::Anchor::BottomLeft);
+        p.set_gravity(pos::Gravity::BottomRight);
+        let popup = x.get_popup(Some(&parent.x), &p, &c.q.handle(), ());
+        let id = popup.id().protocol_id();
+        c.sync();
+        assert!(c.state.events.contains(&Event::Popup(id, 20, 41, 120, 90)));
+        c.ack_attach(&s, &x, 120, 90);
+        c.checkpoint(&tx, &permit);
+        p.set_anchor_rect(50, 60, 1, 1);
+        popup.reposition(&p, 77);
+        p.destroy();
+        c.checkpoint(&tx, &permit);
+        let events = &c.state.events;
+        let index = events
+            .iter()
+            .position(|e| *e == Event::Repositioned(id, 77))
+            .unwrap();
+        assert_eq!(events[index + 1], Event::Popup(id, 50, 61, 120, 90));
+        x.ack_configure(c.serial(&x));
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        parent.t.destroy();
+        parent.x.destroy();
+        parent.surface.destroy();
+        c.checkpoint(&tx, &permit);
+        popup.destroy();
+        x.destroy();
+        s.destroy();
+        c.base.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let parent = f.only();
+    f.dispatcher
+        .mutate(|t| parent.set_bounds(t, Rect::new(100, 100, 400, 300)))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let pop = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.is_popup())
+        .unwrap();
+    assert_eq!(pop.bounds(), Rect::new(120, 141, 120, 90));
+    assert_eq!(pop.transient_parent().unwrap().id(), parent.id());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(pop.bounds(), Rect::new(120, 141, 120, 90));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(pop.bounds(), Rect::new(150, 161, 120, 90));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_role_validation_serial_errors_and_teardown() {
+    for (case, expected) in [
+        (0, base::Error::Role as u32),
+        (1, xs::Error::AlreadyConstructed as u32),
+        (2, xs::Error::DefunctRoleObject as u32),
+        (3, xs::Error::InvalidSerial as u32),
+        (4, top::Error::InvalidSize as u32),
+        (5, base::Error::DefunctSurfaces as u32),
+        (6, xs::Error::DefunctRoleObject as u32),
+        (7, base::Error::InvalidPositioner as u32),
+        (8, xs::Error::InvalidSize as u32),
+        (9, top::Error::InvalidResizeEdge as u32),
+        (10, xs::Error::InvalidSerial as u32),
+    ] {
+        let f = Fixture::new();
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            match case {
+                0 => {
+                    let parent = c.co.create_surface(&c.q.handle(), ());
+                    let s = c.co.create_surface(&c.q.handle(), ());
+                    let _sub = c.sub.get_subsurface(&s, &parent, &c.q.handle(), ());
+                    let _x = c.base.get_xdg_surface(&s, &c.q.handle(), ());
+                }
+                1 => {
+                    let t = c.top();
+                    let _second = t.x.get_toplevel(&c.q.handle(), ());
+                }
+                2 => {
+                    let t = c.top();
+                    t.x.destroy();
+                }
+                3 => {
+                    let t = c.top();
+                    t.surface.commit();
+                    c.sync();
+                    t.x.ack_configure(c.serial(&t.x) + 12345);
+                }
+                4 => {
+                    let t = c.top();
+                    t.t.set_min_size(-1, 3);
+                }
+                5 => {
+                    let _t = c.map(100, 100);
+                    c.base.destroy();
+                }
+                6 => {
+                    let t = c.map(100, 100);
+                    t.surface.destroy();
+                }
+                7 => {
+                    let t = c.map(100, 100);
+                    let (_s, x) = c.make_surface();
+                    let p = c.base.create_positioner(&c.q.handle(), ());
+                    let _p = x.get_popup(Some(&t.x), &p, &c.q.handle(), ());
+                }
+                8 => {
+                    let t = c.top();
+                    t.x.set_window_geometry(0, 0, -1, 3);
+                }
+                9 => {
+                    let t = c.top();
+                    t.t.resize(&c.seat, 1, top::ResizeEdge::None);
+                }
+                10 => {
+                    let t = c.map(100, 100);
+                    let old = c.serial(&t.x);
+                    t.t.set_maximized();
+                    c.sync();
+                    t.x.ack_configure(c.serial(&t.x));
+                    t.x.ack_configure(old);
+                }
+                _ => unreachable!(),
+            }
+            tx.send(c.error()).unwrap();
+        });
+        assert_eq!(f.recv(&rx), expected, "case {case}");
+        client.join().unwrap();
+        f.drain();
+        assert!(f.manager.windows().is_empty(), "case {case}");
+    }
+}
+#[test]
+fn native_ping_group_timeout_late_pong_and_close_event() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t1 = c.map(300, 200);
+        let t2 = c.map(200, 100);
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        let pings: Vec<_> = c
+            .state
+            .events
+            .iter()
+            .filter_map(|e| {
+                if let Event::Ping(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(pings.len(), 1);
+        c.base.pong(pings[0].wrapping_add(1));
+        c.checkpoint(&tx, &permit);
+        c.base.pong(pings[0]);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::Close(t1.t.id().protocol_id()))
+                || c.state
+                    .events
+                    .contains(&Event::Close(t2.t.id().protocol_id()))
+        );
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let wins = f.manager.windows();
+    assert_eq!(wins.len(), 2);
+    assert!(wins.iter().all(|w| w.is_responsive()));
+    wins[0].ping();
+    wins[1].ping();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let until = Instant::now() + Duration::from_secs(2);
+    while wins.iter().any(|w| w.is_responsive()) {
+        assert!(Instant::now() < until, "ping expiry");
+        f.tick();
+    }
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(wins.iter().all(|w| !w.is_responsive()));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(wins.iter().all(|w| w.is_responsive()));
+    wins[0].request_close();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(f.manager.windows().is_empty());
+}
+
+#[test]
+fn native_null_buffer_unmap_remap_and_role_recreation() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let mut t = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        t.surface.attach(None, 0, 0);
+        t.surface.commit();
+        c.checkpoint(&tx, &permit);
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 200, 150);
+        c.checkpoint(&tx, &permit);
+        t.t.destroy();
+        c.checkpoint(&tx, &permit);
+        t.t = t.x.get_toplevel(&c.q.handle(), ());
+        t.surface.attach(None, 0, 0);
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 100, 90);
+        c.checkpoint(&tx, &permit);
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.base.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    assert_eq!(f.only().bounds().size(), Size::new(300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.only().bounds().size(), Size::new(200, 150));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.only().bounds().size(), Size::new(100, 90));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_pointer_drag_and_resize_authenticate_live_press_serial() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let t = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let enter = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::Enter(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let press = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::Press(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        t.t._move(&c.seat, enter);
+        c.checkpoint(&tx, &permit);
+        t.t._move(&c.seat, press);
+        c.checkpoint(&tx, &permit);
+        t.t.resize(&c.seat, press, top::ResizeEdge::BottomRight);
+        c.checkpoint(&tx, &permit); // released serial cannot be reused
+        c.sync();
+        let press = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| {
+                if let Event::Press(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        t.t.resize(&c.seat, press, top::ResizeEdge::BottomRight);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(c.top_state(&t.t).2.contains(&(top::State::Resizing as u32)));
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    let handler = f.manager.event_handler();
+    f.dispatcher
+        .mutate(|t| {
+            w.set_bounds(t, Rect::new(100, 100, 300, 200));
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(120., 120.), None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, PointF::new(120., 120.), ev::BTN_LEFT, true);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!handler.is_dragging());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(handler.is_dragging());
+    assert_eq!(handler.dragged_edge(), ResizeEdge::None);
+    f.dispatcher
+        .mutate(|t| {
+            handler.on_pointer_motion(t, PointF::new(170., 160.));
+            handler.on_pointer_button_released(t);
+            f.seat
+                .on_pointer_button(t, 3_000_000, PointF::new(170., 160.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert_eq!(w.bounds(), Rect::new(150, 140, 300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!handler.is_dragging());
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 4_000_000, PointF::new(190., 180.), None);
+            f.seat
+                .on_pointer_button(t, 5_000_000, PointF::new(190., 180.), ev::BTN_LEFT, true);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(handler.is_dragging());
+    assert_eq!(handler.dragged_edge(), ResizeEdge::BottomRight);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(!handler.is_dragging());
+}
+#[test]
+fn native_touch_move_authenticates_contact_and_uses_actual_handler() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _t = c.seat.get_touch(&c.q.handle(), ());
+        let top = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::Touch(s, 9) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        top.t._move(&c.seat, serial);
+        c.checkpoint(&tx, &permit);
+        tx.send(()).unwrap();
+    });
+    f.seat.set_has_touch(true);
+    f.recv(&rx);
+    let w = f.only();
+    let handler = f.manager.event_handler();
+    f.dispatcher
+        .mutate(|t| {
+            w.set_bounds(t, Rect::new(100, 100, 300, 200));
+            f.seat
+                .on_touch_down(t, 1_000_000, 9, PointF::new(120., 120.));
+            f.seat.on_touch_frame();
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(handler.is_touch_drag());
+    f.dispatcher
+        .mutate(|t| {
+            assert!(!handler.on_touch_motion(t, 8, PointF::new(200., 200.)));
+            assert!(handler.on_touch_motion(t, 9, PointF::new(180., 160.)));
+            handler.on_touch_up(t, 9);
+        })
+        .unwrap();
+    assert_eq!(w.bounds(), Rect::new(160, 140, 300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_nested_popup_grab_reuses_only_parent_proven_serial() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _pointer = c.seat.get_pointer(&c.q.handle(), ());
+        let t = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::Press(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let (s, x) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(100, 90);
+        p.set_anchor_rect(10, 10, 1, 1);
+        p.set_anchor(pos::Anchor::TopLeft);
+        p.set_gravity(pos::Gravity::BottomRight);
+        let pop = x.get_popup(Some(&t.x), &p, &c.q.handle(), ());
+        pop.grab(&c.seat, serial);
+        c.sync();
+        c.ack_attach(&s, &x, 100, 90);
+        c.checkpoint(&tx, &permit);
+        let (s2, x2) = c.make_surface();
+        let pop2 = x2.get_popup(Some(&x), &p, &c.q.handle(), ());
+        pop2.grab(&c.seat, serial);
+        c.sync();
+        c.ack_attach(&s2, &x2, 100, 90);
+        c.checkpoint(&tx, &permit);
+        let (s3, x3) = c.make_surface();
+        let pop3 = x3.get_popup(Some(&t.x), &p, &c.q.handle(), ());
+        pop3.grab(&c.seat, serial);
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::Done(pop3.id().protocol_id()))
+        );
+        pop3.destroy();
+        x3.destroy();
+        s3.destroy();
+        pop2.destroy();
+        x2.destroy();
+        s2.destroy();
+        pop.destroy();
+        x.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    f.dispatcher
+        .mutate(|t| {
+            w.set_bounds(t, Rect::new(100, 100, 300, 200));
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(120., 120.), None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, PointF::new(120., 120.), ev::BTN_LEFT, true);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.popup_grabs().len(), 1);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.popup_grabs().len(), 2);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.popup_grabs().len(), 2);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.popup_grabs().is_empty());
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_window_geometry_and_transient_parent_follow_source_commit() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let parent = c.map(400, 300);
+        let child = c.top();
+        child.t.set_title("child".into());
+        child.t.set_parent(Some(&parent.t));
+        child.x.set_window_geometry(10, 15, 250, 180);
+        child.surface.commit();
+        c.sync();
+        c.ack_attach(&child.surface, &child.x, 270, 210);
+        c.checkpoint(&tx, &permit);
+        child.t.set_parent(None);
+        c.checkpoint(&tx, &permit);
+        parent.t.destroy();
+        parent.x.destroy();
+        parent.surface.destroy();
+        child.t.destroy();
+        child.x.destroy();
+        child.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    assert_eq!(ws.len(), 2);
+    let child = ws.iter().find(|w| w.title() == "child").unwrap();
+    let parent = ws.iter().find(|w| w.title() != "child").unwrap();
+    assert_eq!(child.bounds().size(), Size::new(250, 180));
+    assert_eq!(child.transient_parent().unwrap().id(), parent.id());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(child.transient_parent().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_parentless_popup_waits_for_real_shell_adoption() {
+    use lawn_compositor::wayland::protocols::xdg_shell::ParentlessPopupResult;
+    use lawn_toolkit::base::geometry::Point;
+    use wayland_server::Resource;
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.map(300, 200);
+        let (s, x) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(100, 90);
+        p.set_anchor_rect(10, 20, 1, 1);
+        p.set_anchor(pos::Anchor::TopLeft);
+        p.set_gravity(pos::Gravity::BottomRight);
+        let popup = x.get_popup(None, &p, &c.q.handle(), ());
+        let id = popup.id().protocol_id();
+        p.destroy();
+        c.sync();
+        assert!(!c.state.events.iter().any(|e| matches!(e, Event::Popup(..))));
+        tx.send((t.surface.id().protocol_id(), id)).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        assert!(c.state.events.contains(&Event::Popup(id, 35, 50, 100, 90)));
+        c.ack_attach(&s, &x, 100, 90);
+        tx.send((0, 0)).unwrap();
+        permit.recv().unwrap();
+        popup.destroy();
+        x.destroy();
+        s.destroy();
+        c.sync();
+        tx.send((0, 0)).unwrap();
+    });
+    let (parent_id, popup_id) = f.recv(&rx);
+    let parent = f.only();
+    f.dispatcher
+        .mutate(|t| parent.set_bounds(t, Rect::new(100, 100, 300, 200)))
+        .unwrap();
+    let native_parent = f
+        .server
+        .with_state(|s| {
+            s.surface_resources
+                .resource_for_surface(parent.root_surface().unwrap())
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(native_parent.id().protocol_id(), parent_id);
+    let cl = native_parent.client().unwrap();
+    let native_popup: wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup = cl
+        .object_from_protocol_id(&f.server.handle(), popup_id)
+        .unwrap();
+    f.server
+        .with_state(|s| {
+            let p = s
+                .toplevel_shell_surface_for_surface(&native_parent)
+                .unwrap();
+            assert_eq!(
+                s.adopt_parentless_popup(
+                    &native_popup,
+                    Some(&p),
+                    Point::new(25, 30),
+                    |shell, bounds| s.mutate_surfaces(|t| shell.set_popup(t, &p, bounds))
+                        == Some(true)
+                ),
+                ParentlessPopupResult::Adopted
+            );
+            assert_eq!(
+                s.adopt_parentless_popup(&native_popup, Some(&p), Point::default(), |_, _| panic!(
+                    "already adopted"
+                )),
+                ParentlessPopupResult::HasParent
+            );
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(
+        f.manager
+            .windows()
+            .into_iter()
+            .find(|w| w.is_popup())
+            .unwrap()
+            .bounds(),
+        Rect::new(135, 150, 100, 90)
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
