@@ -11,7 +11,10 @@ use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex, Weak},
 };
-use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use wayland_server::{
+    Client,
+    backend::{ClientData, ClientId, DisconnectReason, Handle},
+};
 
 #[derive(Default)]
 struct State {
@@ -22,7 +25,7 @@ struct State {
 /// Real wayland-rs client lifecycle callback. A client is removed before
 /// any of its protocol objects' destruction handlers run. Client IDs are
 /// native backend identities, not numeric wire object IDs or addresses.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ClientTracker {
     state: Arc<Mutex<State>>,
 }
@@ -41,6 +44,22 @@ impl ClientTracker {
     }
     pub fn clients(&self) -> Vec<ClientId> {
         self.state.lock().unwrap().clients.keys().cloned().collect()
+    }
+    /// A wayland-rs ClientId is backend-scoped; verify the actual
+    /// ClientData's owner as well as the numeric identity.
+    pub fn owns_client(&self, client: &Client) -> bool {
+        !self.is_client_destroyed(&client.id())
+            && client
+                .get_data::<TrackedClientData>()
+                .is_some_and(|data| Weak::ptr_eq(&data.tracker, &Arc::downgrade(&self.state)))
+    }
+    pub(crate) fn owns_backend_client(&self, handle: &Handle, id: &ClientId) -> bool {
+        !self.is_client_destroyed(id)
+            && handle
+                .get_client_data(id.clone())
+                .ok()
+                .and_then(|data| data.downcast_arc::<TrackedClientData>().ok())
+                .is_some_and(|data| Weak::ptr_eq(&data.tracker, &Arc::downgrade(&self.state)))
     }
     /// Called for every insertion into the native Display. The weak tracker
     /// preserves the source contract that clients may outlive their tracker.

@@ -1341,3 +1341,13 @@ with supplied frame times, not a live rendered desktop session.
 
 Wire globals for actual compositor/Seat and serial tracker remain to be
 attached. No live system compositor is launched.
+
+## Stage 83 — Native resource references, serial authorization and geometry
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/resource_reference.h; serial_tracker.h/.cpp | src/wayland/resource_reference.rs; src/wayland/serial_tracker.rs | Actual generation-tagged native ObjectId and weak backend reference replace raw wl_resource listener, validate native liveness and distinguish same numerical ID in different displays via real ClientData owner. Single source per-display counter and 1024-event circular range, exact u32 wrap including zero (Smithay generic SerialCounter skips zero), separate cached keyboard serial and shutdown. Activation serial tied to live recipient and correct native client, 1024-entry replacement ring, five-second inclusive boundary, one-use. Interaction 256-entry source ring stores actual device/surface and touch identity, completed touch usable for popup only, popup monotonic last-used and ≤5 seconds, clear by device and resource death. Server owns tracker and shuts it down before native clients, ownership checks prevent cross-display/client substitution. Protocol callers still must record serials actually sent. |
+| src/wayland/server_util.h/.cpp (geometry/time subset) | src/wayland/server_util.rs | Source CLOCK_MONOTONIC milliseconds truncated to u32, safe saturating rect edges within ±2^24 and negative size empty, outward logical scaling preserving pixels, source rounded coordinate conversion and logical-to-client float scaling. Surface association, concrete resource adapters still pending. |
+| tests/serial_tracker_test.cpp; tests/wayland_server_test.cpp (client rect); activation/popup source contracts | tests/serial_tracker.rs; native serial_tracker unit tests | Nine executed tests: original event types, ordering/aging, cached key/shutdown and formatting, actual wrap including zero, real native resource IDs, device/surface destroy and identity, ring replacement, exact five-second activation/popup boundaries, touch end and monotonic popup time, cross-display/client rejection and safe geometry. Existing real server transport tests rerun. |
+
+Wayland protocol resource bindings are next; no live compositor claimed.

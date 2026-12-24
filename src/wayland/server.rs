@@ -10,7 +10,7 @@
 //! Uses Smithay's wayland-rs Display/socket/resource ownership, not a second
 //! compositor, Seat or SHM implementation. The aggregate readiness fd carries
 //! both native Display and listening sockets, just like wl_event_loop_get_fd.
-use super::client_tracker::ClientTracker;
+use super::{client_tracker::ClientTracker, serial_tracker::SerialTracker};
 use crate::{clipboard::selection::Recipient, core::client_work::ClientWorkScope};
 use lawn_toolkit::base::{auto_reset::ScopeGuard, event_loop::EventLoop, geometry::Point};
 use rustix::{event::epoll, time::Timespec};
@@ -77,6 +77,7 @@ pub struct Server<S: 'static> {
     // Display drops before the tracker/settings, while child resources die.
     display: RefCell<Display<S>>,
     tracker: ClientTracker,
+    serial_tracker: SerialTracker,
     state: RefCell<S>,
     display_handle: DisplayHandle,
     epoll: std::os::fd::OwnedFd,
@@ -107,9 +108,12 @@ impl<S: 'static> Server<S> {
             epoll::EventData::new_u64(0),
             epoll::EventFlags::IN,
         )?;
+        let tracker = ClientTracker::new();
+        let serial_tracker = SerialTracker::new(tracker.clone());
         Ok(Rc::new(Self {
             display: RefCell::new(display),
-            tracker: ClientTracker::new(),
+            tracker,
+            serial_tracker,
             state: RefCell::new(state),
             display_handle,
             epoll,
@@ -382,6 +386,7 @@ impl<S: 'static> Server<S> {
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         self.closed.set(true);
         self.stop();
+        self.serial_tracker.shutdown();
         self.sockets.borrow_mut().clear();
         self.writes.borrow_mut().clear();
         let clients = self.tracker.clients();
@@ -397,6 +402,9 @@ impl<S: 'static> Server<S> {
         }
         self.settings.borrow_mut().clear();
         Ok(())
+    }
+    pub fn serial_tracker(&self) -> &SerialTracker {
+        &self.serial_tracker
     }
     pub fn tracked_client_count(&self) -> usize {
         self.tracker.tracked_client_count()

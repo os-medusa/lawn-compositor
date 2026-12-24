@@ -1,3 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod client_tracker;
+pub mod resource_reference;
+pub mod serial_tracker;
 pub mod server;
+pub mod server_util;

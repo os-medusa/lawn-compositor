@@ -766,16 +766,16 @@ src/wayland/protocols/zwp_pointer_gestures.h	pending	-
 src/wayland/protocols/zwp_relative_pointer_manager.cpp	pending	-
 src/wayland/protocols/zwp_relative_pointer_manager.h	pending	-
 src/wayland/protocols/zwp_text_input_v1.cpp	pending	-
-src/wayland/resource_reference.h	pending	-
+src/wayland/resource_reference.h	ported	src/wayland/resource_reference.rs — weak backend and generation-tagged native ObjectId, live checkout with no raw listener
 src/wayland/scoped_wl.h	partial	wayland-rs Display/ListeningSocket/resource handles and native Rust owned FDs replace raw manual Wayland destruction; other protocol types not yet integrated
 src/wayland/security_delegate.cpp	pending	-
 src/wayland/security_delegate.h	pending	-
-src/wayland/serial_tracker.cpp	pending	-
-src/wayland/serial_tracker.h	pending	-
-src/wayland/server.cpp	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker and real named socket test pending
-src/wayland/server.h	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker and real named socket test pending
-src/wayland/server_util.cpp	pending	-
-src/wayland/server_util.h	pending	-
+src/wayland/serial_tracker.cpp	ported	src/wayland/serial_tracker.rs — one per Display, exact wrap and typed ring, activation/interaction native resource/client security and popup time
+src/wayland/serial_tracker.h	ported	src/wayland/serial_tracker.rs — one per Display, exact wrap and typed ring, activation/interaction native resource/client security and popup time
+src/wayland/server.cpp	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker attached Stage 83; real named socket test pending
+src/wayland/server.h	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker attached Stage 83; real named socket test pending
+src/wayland/server_util.cpp	partial	src/wayland/server_util.rs — source monotonic timestamp and bounded client-rect/scale rounding; native surface association and protocol dispatch pending
+src/wayland/server_util.h	partial	src/wayland/server_util.rs — source monotonic timestamp and bounded client-rect/scale rounding; native surface association and protocol dispatch pending
 src/wayland/shell_control_channel.cpp	pending	-
 src/wayland/shell_control_channel.h	pending	-
 src/wm/activation.cpp	pending	-
@@ -899,7 +899,7 @@ tests/capture_dmabuf_gbm_test.cpp	partial	src/render/gl_render_pass.rs — four 
 tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture repetition, letterbox/transform and delayed readback; tests/hdr_color_pipeline.rs includes original PQ scene SDR capture; copied output source case also tested; remaining cases forthcoming
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-
-tests/client_tracker_test.cpp	partial	tests/wayland_server.rs — native lifecycle and destruction order verified; clientRect to be ported with server_util
+tests/client_tracker_test.cpp	partial	tests/wayland_server.rs — native lifecycle and destruction order verified; clientRect tests ported Stage 83
 tests/clipboard_protocol_test.cpp	pending	-
 tests/clipboard_test_util.h	pending	-
 tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
@@ -1036,7 +1036,7 @@ tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	ported	tests/screen_transitions.rs — source rotation state/geometry/easing/capture tests, actual native rotation/fade and slide-out pixels
 tests/seat_protocol_test.cpp	pending	-
 tests/selection_test.cpp	ported	tests/selection.rs — source ownership, reentrant cancel/destruction, opaque MIME and serial/focus/isolation; native pipe transfer and timeout
-tests/serial_tracker_test.cpp	pending	-
+tests/serial_tracker_test.cpp	ported	tests/serial_tracker.rs; src/wayland/serial_tracker.rs unit tests — event ring/wrap, key cache/shutdown, real resources activation/interaction owner/time/destruction
 tests/session_lock_test.cpp	pending	-
 tests/shadow_controller_test.cpp	pending	-
 tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs, tests/backdrop_filter.rs — native Gaussian, shadows, cache retirement, plain/glass, opaque backdrop, refraction, parent backdrop, contour/frost/joined aura and item material; WM tests pending
