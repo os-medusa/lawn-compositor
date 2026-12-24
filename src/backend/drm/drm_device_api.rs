@@ -7,6 +7,7 @@
 
 //! Original atomic property collection. Convert to the tested drm-rs builder
 //! used by Smithay for native requests without a page-flip user-data token.
+use super::gbm_import::{NativeSharedGbm, SharedGbmDevice};
 use crate::render::sync_fence::SyncFence;
 use smithay::reexports::drm::control::{atomic::AtomicModeReq, from_u32};
 use std::{io, num::NonZeroU32};
@@ -146,9 +147,12 @@ impl FramebufferParams {
     }
 }
 
-/// The non-GBM-shared file's native GEM/FB operations. The GBM-shared path
-/// requires a separate import that lets Mesa keep ownership of its handles.
-pub trait PrimeFramebufferDevice {
+/// The original DRM device contract. Shared GBM exposes its importer,
+/// and never closes Mesa-owned GEM handles through PRIME.
+pub trait DrmFramebufferDevice {
+    fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
+        None
+    }
     fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32>;
     fn close_handle(&self, handle: u32) -> bool;
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32>;
@@ -167,20 +171,44 @@ pub trait PrimeFramebufferDevice {
 }
 
 /// Uses the actual Smithay DRM reexport and accepts a Smithay DrmDeviceFd.
-/// Construct only for a DRM file that does NOT share GEM handles with Mesa/GBM.
-pub struct NativePrimeDevice<D: smithay::reexports::drm::control::Device> {
+/// Construct for either the unshared file or the original renderer-shared GBM device.
+pub struct NativeDrmDevice<D: smithay::reexports::drm::control::Device> {
     device: D,
+    shared_gbm: Option<Box<dyn SharedGbmDevice>>,
 }
-impl<D: smithay::reexports::drm::control::Device> NativePrimeDevice<D> {
+impl<D: smithay::reexports::drm::control::Device> NativeDrmDevice<D> {
     pub fn new_unshared(device: D) -> Self {
-        Self { device }
+        Self {
+            device,
+            shared_gbm: None,
+        }
     }
 }
-impl<D: smithay::reexports::drm::control::Device> PrimeFramebufferDevice for NativePrimeDevice<D> {
+impl<D: smithay::reexports::drm::control::Device + Clone + 'static>
+    NativeDrmDevice<smithay::reexports::gbm::Device<D>>
+{
+    /// Both operations use the same GBM/DRM file owner. The clone retains
+    /// the same native GBM device, rather than opening or duplicating a file.
+    pub fn new_shared_gbm(device: smithay::reexports::gbm::Device<D>) -> Self {
+        let shared_gbm =
+            Some(Box::new(NativeSharedGbm::new(device.clone())) as Box<dyn SharedGbmDevice>);
+        Self { device, shared_gbm }
+    }
+}
+impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for NativeDrmDevice<D> {
+    fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
+        self.shared_gbm.as_deref()
+    }
     fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+        if self.shared_gbm.is_some() {
+            return None;
+        }
         self.device.prime_fd_to_buffer(fd).ok().map(u32::from)
     }
     fn close_handle(&self, handle: u32) -> bool {
+        if self.shared_gbm.is_some() {
+            return false;
+        }
         from_u32(handle).is_some_and(|handle| self.device.close_buffer(handle).is_ok())
     }
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32> {

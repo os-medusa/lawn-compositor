@@ -16,7 +16,7 @@
 //! Native CRTC color transform and driver rejection fallback.
 use super::{
     drm_device_api::{AtomicCommitRequest, AtomicRequest, AtomicTestRequest},
-    drm_framebuffer::{PrimeFramebufferImporter, PropertyBlob},
+    drm_framebuffer::{DrmFramebufferImporter, PropertyBlob},
     drm_plane::DrmPlane,
     drm_properties::{DrmHdrProperties, DrmPropertyMap},
     plane_assignment::{PlaneRequest, assign_planes},
@@ -113,7 +113,7 @@ struct ColorPipeline {
 }
 
 pub struct ScanoutController {
-    importer: PrimeFramebufferImporter,
+    importer: DrmFramebufferImporter,
     config: ScanoutConfig,
     primary_plane: Option<u32>,
     overlay_planes: Vec<u32>,
@@ -127,7 +127,7 @@ pub struct ScanoutController {
     import_failures: u64,
 }
 impl ScanoutController {
-    pub fn new(importer: PrimeFramebufferImporter, config: ScanoutConfig) -> Self {
+    pub fn new(importer: DrmFramebufferImporter, config: ScanoutConfig) -> Self {
         let mut primary_plane = None;
         let mut overlay_planes = Vec::new();
         let mut cursor_planes = Vec::new();

@@ -509,6 +509,24 @@ Only call release_scanout_buffers after successful route disable/replacement
 or final teardown (as the source). The outer output integration must keep
 external presentation/release callbacks outside incompatible RefCell borrows.
 
+## Stage 29 — Native renderer-shared GBM DMA-BUF import
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_framebuffer.cpp (importThroughGbm, fromDmaBuf shared-file branch) | src/backend/drm/gbm_import.rs; drm_framebuffer.rs | Original GBM_BO_IMPORT_FD_MODIFIER and SCANOUT even for implicit modifier; client strides/offsets, positive signed GEM handle validation. Reuse Smithay's actual gbm 0.18.0 reexport for known FourCC; only raw unrepresentable driver FourCC use exact gbm-sys import with owned BO. Remove framebuffer before BO destruction and keep the real file owner alive until BO drops. Never PRIME-import or GEM-close Mesa handles. |
+| src/backend/drm/drm_device_api.h; scanout_controller.cpp | src/backend/drm/drm_device_api.rs; drm_framebuffer.rs; scanout_controller.rs | Same native device owner and framebuffer/cache abstraction for shared GBM and unshared PRIME; explicit shared importer selection, failed import stays cached and does not fall back to PRIME. Source controller policy unchanged. |
+| tests/scanout_test.cpp (SharedFileScanout and import subsets) | tests/drm_framebuffer.rs; gbm_import internal test | 6 regressions include precise layout, repeated cache, no PRIME or GEM-close, invalid positive handle/FB failure, original controller selection on shared file, and actual system GBM device-creation failure on non-DRM socket. Typed/raw import success not tested on hardware. |
+
+Smithay backend_gbm now enabled with actual gbm 0.18.0 and gbm-sys 0.4.0
+locked (MIT, LICENSE.gbm). The cloud runtime libgbm is linked through a local
+development symlink to the actual system libgbm.so.1 because no dev symlink
+is installed; no fake library. Native socket device creation was rejected
+by GBM. No GPU or DRM master is available.
+
+Validation: 322 locked tests pass (6 new); locked offline check and fmt
+pass. Renderer GBM BO-owned user-data/cache, cross-device BO import/copy,
+native dumb mapped buffer and actual display backend remain pending.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

@@ -11,10 +11,11 @@
 use lawn_compositor::{
     backend::drm::{
         drm_device_api::{
-            AtomicCommitRequest, AtomicProperty, AtomicTestRequest, FramebufferParams,
-            NativePrimeDevice, PrimeFramebufferDevice,
+            AtomicCommitRequest, AtomicProperty, AtomicTestRequest, DrmFramebufferDevice,
+            FramebufferParams, NativeDrmDevice,
         },
-        drm_framebuffer::PrimeFramebufferImporter,
+        drm_framebuffer::DrmFramebufferImporter,
+        gbm_import::{SharedGbmBuffer, SharedGbmDevice},
     },
     compositor::{dmabuf_buffer::DmaBufBuffer, surface::SurfaceBuffer},
     render::{
@@ -47,6 +48,8 @@ enum Event {
     Commit(Vec<AtomicProperty>, u32, u64, Option<(u32, u32)>),
     Blob(u32, Vec<u8>),
     DestroyBlob(u32),
+    GbmImport(u32, u64, usize),
+    GbmDrop,
 }
 #[derive(Default)]
 struct FakeDevice {
@@ -57,7 +60,9 @@ struct FakeDevice {
     real_results: RefCell<VecDeque<bool>>,
     next_blob: Cell<u32>,
     fail_blob: Cell<bool>,
-    events: RefCell<Vec<Event>>,
+    events: Rc<RefCell<Vec<Event>>>,
+    shared_gbm: Cell<bool>,
+    fail_gbm: Cell<bool>,
 }
 impl FakeDevice {
     fn new(handles: Vec<Option<u32>>) -> Rc<Self> {
@@ -72,7 +77,47 @@ impl FakeDevice {
         self.events.borrow().clone()
     }
 }
-impl PrimeFramebufferDevice for FakeDevice {
+struct FakeBo {
+    handles: Vec<Option<u32>>,
+    events: Rc<RefCell<Vec<Event>>>,
+}
+impl SharedGbmBuffer for FakeBo {
+    fn plane_handle(&self, plane: usize) -> Option<u32> {
+        self.handles
+            .get(plane)
+            .copied()
+            .flatten()
+            .filter(|v| *v > 0 && *v <= i32::MAX as u32)
+    }
+}
+impl Drop for FakeBo {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push(Event::GbmDrop);
+    }
+}
+impl SharedGbmDevice for FakeDevice {
+    fn import(&self, attrs: &DmaBufAttributes) -> Option<Box<dyn SharedGbmBuffer>> {
+        self.events.borrow_mut().push(Event::GbmImport(
+            attrs.format(),
+            attrs.modifier(),
+            attrs.plane_count(),
+        ));
+        if self.fail_gbm.get() {
+            return None;
+        }
+        let handles = (0..attrs.plane_count())
+            .map(|_| self.handles.borrow_mut().pop_front().flatten())
+            .collect();
+        Some(Box::new(FakeBo {
+            handles,
+            events: self.events.clone(),
+        }))
+    }
+}
+impl DrmFramebufferDevice for FakeDevice {
+    fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
+        self.shared_gbm.get().then_some(self)
+    }
     fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
         self.events.borrow_mut().push(Event::Prime);
         self.handles.borrow_mut().pop_front().flatten()
@@ -184,7 +229,7 @@ fn buffer(format: u32, modifier: u64, planes: usize) -> Rc<dyn SurfaceBuffer> {
 #[test]
 fn import_preserves_format_modifier_and_plane_layout() {
     let device = FakeDevice::new(vec![Some(7), Some(8)]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let buffer = buffer(Fourcc::Nv12 as u32, TILED, 2);
     let info = importer
         .framebuffer_for(buffer.scanout_buffer().unwrap())
@@ -220,7 +265,7 @@ fn import_preserves_format_modifier_and_plane_layout() {
 #[test]
 fn repeated_frame_uses_same_import_and_failed_import_is_not_retried() {
     let device = FakeDevice::new(vec![Some(7), None]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let good = buffer(Fourcc::Xrgb8888 as u32, TILED, 1);
     let bad = buffer(Fourcc::Xrgb8888 as u32, TILED, 1);
     let first = importer
@@ -268,7 +313,7 @@ fn repeated_frame_uses_same_import_and_failed_import_is_not_retried() {
 #[test]
 fn two_framebuffers_and_duplicate_planes_share_one_gem_handle() {
     let device = FakeDevice::new(vec![Some(7), Some(7), Some(7)]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let a = buffer(Fourcc::Nv12 as u32, TILED, 2);
     let b = buffer(Fourcc::Xrgb8888 as u32, TILED, 1);
     assert_eq!(
@@ -306,7 +351,7 @@ fn two_framebuffers_and_duplicate_planes_share_one_gem_handle() {
 #[test]
 fn prime_partial_failure_and_add_failure_release_owned_handles_once() {
     let device = FakeDevice::new(vec![Some(7), None, Some(8), Some(8)]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let a = buffer(Fourcc::Nv12 as u32, TILED, 2);
     assert!(
         importer
@@ -345,8 +390,8 @@ fn prime_partial_failure_and_add_failure_release_owned_handles_once() {
 fn distinct_devices_do_not_share_failed_marker_or_gem_handle() {
     let a = FakeDevice::new(vec![None]);
     let b = FakeDevice::new(vec![Some(7)]);
-    let importer_a = PrimeFramebufferImporter::new_unshared(a.clone());
-    let importer_b = PrimeFramebufferImporter::new_unshared(b.clone());
+    let importer_a = DrmFramebufferImporter::new(a.clone());
+    let importer_b = DrmFramebufferImporter::new(b.clone());
     let buffer = buffer(Fourcc::Xrgb8888 as u32, TILED, 1);
     let scanout = buffer.scanout_buffer().unwrap();
     assert!(importer_a.framebuffer_for(scanout).is_none());
@@ -359,7 +404,7 @@ fn distinct_devices_do_not_share_failed_marker_or_gem_handle() {
 #[test]
 fn invalid_plane_count_or_dimensions_rejected_before_prime_import() {
     let device = FakeDevice::new(vec![]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     for count in [0, 5] {
         assert!(
             importer
@@ -412,8 +457,8 @@ fn real_native_prime_addfb2_and_closefb_failure_on_non_drm_file() {
     impl drm::Device for TestDevice {}
     impl drm::control::Device for TestDevice {}
     let (socket, _peer) = UnixStream::pair().unwrap();
-    let native = Rc::new(NativePrimeDevice::new_unshared(TestDevice(socket)));
-    let importer = PrimeFramebufferImporter::new_unshared(native.clone());
+    let native = Rc::new(NativeDrmDevice::new_unshared(TestDevice(socket)));
+    let importer = DrmFramebufferImporter::new(native.clone());
     let buffer = buffer(Fourcc::Xrgb8888 as u32, TILED, 1);
     assert!(
         importer
@@ -566,7 +611,7 @@ fn prop(req: &[AtomicProperty], object: u32, id: u32) -> Option<u64> {
 #[test]
 fn controller_plane_counts_and_fullscreen_candidate() {
     let device = FakeDevice::new(vec![Some(7)]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let mut ctl = ScanoutController::new(importer.clone(), config(2));
     assert!(ctl.has_primary_plane());
     assert_eq!(ctl.max_overlays(), 2);
@@ -588,10 +633,7 @@ fn controller_plane_counts_and_fullscreen_candidate() {
 #[test]
 fn controller_unsupported_format_never_imports_and_unsupported_modifier_never_tests() {
     let device = FakeDevice::new(vec![Some(7)]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        config(2),
-    );
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
     for format in [Fourcc::Nv12 as u32, Fourcc::Xrgb2101010 as u32] {
         let plan = primary_candidate(format, 0);
         let p = ctl.validate(&plan, &composed(55), 0);
@@ -607,7 +649,7 @@ fn controller_unsupported_format_never_imports_and_unsupported_modifier_never_te
 #[test]
 fn controller_failed_import_is_cached_and_other_controller_does_not_count_it_again() {
     let device = FakeDevice::new(vec![None]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let mut ctl = ScanoutController::new(importer.clone(), config(2));
     let plan = primary_candidate(XRGB, 0);
     for _ in 0..3 {
@@ -626,10 +668,7 @@ fn controller_failed_import_is_cached_and_other_controller_does_not_count_it_aga
 fn controller_failed_atomic_falls_back_and_cached_import_survives() {
     let device = FakeDevice::new(vec![Some(7)]);
     device.test_results.borrow_mut().extend([false, true]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        config(2),
-    );
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
     let plan = primary_candidate(XRGB, 0);
     assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
     assert_eq!(ctl.test_failures(), 1);
@@ -648,10 +687,7 @@ fn controller_failed_atomic_falls_back_and_cached_import_survives() {
 fn controller_drops_topmost_overlay_until_atomic_test_passes() {
     let device = FakeDevice::new(vec![Some(7), Some(8)]);
     device.test_results.borrow_mut().extend([false, true]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        config(2),
-    );
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
     let plan = OverlayPlan {
         primary: None,
         overlays: vec![overlay_candidate(1), overlay_candidate(2)],
@@ -673,10 +709,7 @@ fn controller_drops_topmost_overlay_until_atomic_test_passes() {
 #[test]
 fn controller_direct_scanout_survives_bad_overlay_and_no_composed_frame_blocks_overlays() {
     let device = FakeDevice::new(vec![Some(7), None]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        config(2),
-    );
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
     let mut plan = primary_candidate(XRGB, 0);
     plan.overlays.push(overlay_candidate(1));
     let p = ctl.validate(&plan, &composed(55), 0);
@@ -688,7 +721,7 @@ fn controller_direct_scanout_survives_bad_overlay_and_no_composed_frame_blocks_o
 #[test]
 fn controller_no_overlay_planes_and_missing_primary_fallback() {
     let device = FakeDevice::new(vec![Some(7)]);
-    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let importer = DrmFramebufferImporter::new(device.clone());
     let mut ctl = ScanoutController::new(importer.clone(), config(0));
     let plan = OverlayPlan {
         primary: None,
@@ -708,10 +741,7 @@ fn controller_no_overlay_planes_and_missing_primary_fallback() {
 #[test]
 fn controller_programs_exact_geometry_and_optional_acquire_fence() {
     let device = FakeDevice::new(vec![Some(7)]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        config(2),
-    );
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
     let mut plan = OverlayPlan {
         primary: None,
         overlays: vec![overlay_candidate(1)],
@@ -747,8 +777,7 @@ fn controller_explicit_fence_without_plane_property_stays_composited() {
     let device = FakeDevice::new(vec![Some(7)]);
     let mut cfg = config(0);
     cfg.planes[0].properties = plane_props(false);
-    let mut ctl =
-        ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
     let mut plan = primary_candidate(XRGB, 0);
     let (fd, _peer) = UnixStream::pair().unwrap();
     plan.primary.as_mut().unwrap().acquire_fence = SyncFence::new(fd.into());
@@ -762,8 +791,7 @@ fn controller_zpos_and_plane_state_is_checked_before_native_test() {
         let device = FakeDevice::new(vec![Some(7)]);
         let mut cfg = config(0);
         cfg.planes[0].properties.insert(name, property, value);
-        let mut ctl =
-            ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+        let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
         assert_eq!(
             ctl.validate(&primary_candidate(XRGB, 0), &composed(55), 0)[0].framebuffer_id,
             55
@@ -774,8 +802,7 @@ fn controller_zpos_and_plane_state_is_checked_before_native_test() {
         let device = FakeDevice::new(vec![Some(7)]);
         let mut cfg = config(1);
         cfg.planes[1].properties.insert("zpos", 100, z);
-        let mut ctl =
-            ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+        let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
         let plan = OverlayPlan {
             primary: None,
             overlays: vec![overlay_candidate(1)],
@@ -841,10 +868,8 @@ fn commits(device: &FakeDevice) -> Vec<CommitRecord> {
 #[test]
 fn controller_modeset_is_blocking_and_clears_previous_master_planes() {
     let device = FakeDevice::new(vec![]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     assert!(ctl.commit(&[composed(55)], true, None, 77, None, false, None));
     let attempts = commits(&device);
     assert_eq!(attempts.len(), 1);
@@ -865,10 +890,8 @@ fn controller_modeset_is_blocking_and_clears_previous_master_planes() {
 #[test]
 fn controller_blocking_initial_modeset_and_nonblocking_flip_carry_completion_token() {
     let device = FakeDevice::new(vec![]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     assert!(ctl.commit(&[composed(55)], true, Some(101), 77, None, false, None));
     assert!(ctl.commit(&[composed(56)], false, Some(102), 77, None, false, None));
     let c = commits(&device);
@@ -879,10 +902,8 @@ fn controller_blocking_initial_modeset_and_nonblocking_flip_carry_completion_tok
 #[test]
 fn controller_ordinary_commit_disables_only_previously_active_planes() {
     let device = FakeDevice::new(vec![]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     assert!(ctl.commit(
         &[composed(55), overlay_content(OVERLAY, 56)],
         false,
@@ -903,10 +924,8 @@ fn controller_ordinary_commit_disables_only_previously_active_planes() {
 #[test]
 fn controller_secure_commit_clears_unprogrammed_overlay_and_legacy_cursor_is_preserved() {
     let device = FakeDevice::new(vec![]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     ctl.set_hardware_cursor(true);
     assert!(ctl.commit(&[composed(55)], false, Some(1), 0, None, true, None));
     let c = commits(&device);
@@ -922,10 +941,8 @@ fn controller_secure_commit_clears_unprogrammed_overlay_and_legacy_cursor_is_pre
 fn controller_requested_release_fence_and_failed_commit_keeps_active_planes_and_previous_fence() {
     let device = FakeDevice::new(vec![]);
     device.real_results.borrow_mut().extend([true, false, true]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     let mut fence = SyncFence::default();
     assert!(ctl.commit(
         &[composed(55), overlay_content(OVERLAY, 56)],
@@ -960,10 +977,8 @@ fn controller_requested_release_fence_and_failed_commit_keeps_active_planes_and_
 #[test]
 fn controller_validation_disables_previously_active_overlay_before_testing() {
     let device = FakeDevice::new(vec![Some(7)]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     assert!(ctl.commit(
         &[composed(55), overlay_content(OVERLAY, 56)],
         false,
@@ -982,10 +997,8 @@ fn controller_validation_disables_previously_active_overlay_before_testing() {
 fn controller_disable_turns_crtc_and_active_planes_off_only_on_success() {
     let device = FakeDevice::new(vec![]);
     device.real_results.borrow_mut().extend([true, false, true]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     assert!(ctl.commit(
         &[composed(55), overlay_content(OVERLAY, 56)],
         false,
@@ -1041,8 +1054,7 @@ fn controller_hdr_revalidates_blocking_modeset_and_restores_sdr() {
             ..Default::default()
         },
     );
-    let mut ctl =
-        ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
     assert!(!ctl.commit(&[composed(55)], true, Some(1), 77, None, false, Some(90)));
     assert!(commits(&device).is_empty());
     assert!(ctl.commit(&[composed(55)], true, Some(1), 77, None, false, Some(90)));
@@ -1075,11 +1087,8 @@ fn native_controller_real_token_and_tokenless_ioctl_failure_do_not_replace_relea
     impl drm::Device for TestDevice {}
     impl drm::control::Device for TestDevice {}
     let (socket, _peer) = UnixStream::pair().unwrap();
-    let native = Rc::new(NativePrimeDevice::new_unshared(TestDevice(socket)));
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(native),
-        commit_config(),
-    );
+    let native = Rc::new(NativeDrmDevice::new_unshared(TestDevice(socket)));
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(native), commit_config());
     assert!(ctl.supports_color_transform());
     assert!(!ctl.set_color_transform(WARM)); // real CREATE_BLOB fails on the socket
     let (fd, _peer) = UnixStream::pair().unwrap();
@@ -1136,7 +1145,7 @@ fn blob_bytes(device: &FakeDevice, id: u32) -> Vec<u8> {
 fn color_tint_rides_next_page_flip_as_exact_ctm_and_not_repeated_until_changed() {
     let device = FakeDevice::new(vec![]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(true, 4096),
     );
     assert!(ctl.supports_color_transform());
@@ -1161,7 +1170,7 @@ fn color_tint_rides_next_page_flip_as_exact_ctm_and_not_repeated_until_changed()
 fn color_modeset_keeps_tint_and_hdr_clears_it_without_destroying_blob() {
     let device = FakeDevice::new(vec![]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(true, 4096),
     );
     assert!(ctl.set_color_transform(WARM));
@@ -1182,7 +1191,7 @@ fn color_modeset_keeps_tint_and_hdr_clears_it_without_destroying_blob() {
 fn color_gamma_lut_uses_exact_native_endian_original_values() {
     let device = FakeDevice::new(vec![]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(false, 5),
     );
     assert!(ctl.supports_color_transform());
@@ -1212,8 +1221,7 @@ fn color_gamma_lut_uses_exact_native_endian_original_values() {
 fn color_missing_properties_and_size_one_do_not_offer_transform() {
     let device = FakeDevice::new(vec![]);
     for cfg in [config(0), color_config(false, 1)] {
-        let mut ctl =
-            ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+        let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
         assert!(!ctl.supports_color_transform());
         assert!(!ctl.set_color_transform(WARM));
     }
@@ -1223,7 +1231,7 @@ fn color_missing_properties_and_size_one_do_not_offer_transform() {
 fn color_identity_unsets_ctm_and_old_blob_is_freed() {
     let device = FakeDevice::new(vec![]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(true, 0),
     );
     assert!(ctl.set_color_transform(WARM));
@@ -1237,7 +1245,7 @@ fn color_identity_unsets_ctm_and_old_blob_is_freed() {
 fn color_plane_test_carries_pending_tint_without_consuming_it() {
     let device = FakeDevice::new(vec![Some(7)]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(true, 0),
     );
     assert!(ctl.set_color_transform(WARM));
@@ -1254,7 +1262,7 @@ fn color_rejected_tint_fallback_and_double_failure_retains_state() {
         .borrow_mut()
         .extend([false, false, true, false, true]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(true, 0),
     );
     assert!(ctl.set_color_transform(WARM));
@@ -1285,7 +1293,7 @@ fn color_rejected_tint_fallback_and_double_failure_retains_state() {
 fn color_blob_creation_failure_and_hdr_rejection_do_not_discard_current_tint() {
     let device = FakeDevice::new(vec![]);
     let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
+        DrmFramebufferImporter::new(device.clone()),
         color_config(true, 0),
     );
     assert!(ctl.set_color_transform(WARM));
@@ -1312,10 +1320,8 @@ fn actual_controller_submission_and_native_event_source_share_one_exact_token() 
     use std::os::unix::net::UnixDatagram;
     let device = FakeDevice::new(vec![]);
     device.real_results.borrow_mut().extend([false, true]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     let main = MainLoop::new().unwrap();
     let (reader, writer) = UnixDatagram::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
@@ -1563,10 +1569,8 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
     };
     use std::os::unix::net::UnixDatagram;
     let device = FakeDevice::new(vec![]);
-    let mut ctl = ScanoutController::new(
-        PrimeFramebufferImporter::new_unshared(device.clone()),
-        commit_config(),
-    );
+    let mut ctl =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
     let main = MainLoop::new().unwrap();
     let (reader, writer) = UnixDatagram::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
@@ -1631,4 +1635,152 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
     assert!(!b.buffer().is_released());
     assert_eq!(results.borrow().len(), 1);
     assert!(results.borrow()[0].valid());
+}
+
+#[test]
+fn renderer_shared_file_gbm_import_never_primes_or_closes_mesahandles() {
+    let device = FakeDevice::new(vec![Some(17), Some(18)]);
+    device.shared_gbm.set(true);
+    let importer = DrmFramebufferImporter::new(device.clone());
+    let b = buffer(Fourcc::Nv12 as u32, TILED, 2);
+    let first = importer
+        .framebuffer_for(b.scanout_buffer().unwrap())
+        .unwrap();
+    assert_eq!(first.id, 100);
+    assert_eq!(first.format, Fourcc::Nv12 as u32);
+    assert_eq!(first.modifier, TILED);
+    assert_eq!(
+        importer
+            .clone()
+            .framebuffer_for(b.scanout_buffer().unwrap()),
+        Some(first)
+    );
+    assert_eq!(
+        device.events(),
+        vec![
+            Event::GbmImport(Fourcc::Nv12 as u32, TILED, 2),
+            Event::Add(FramebufferParams {
+                width: 64,
+                height: 48,
+                format: Fourcc::Nv12 as u32,
+                modifier: TILED,
+                plane_count: 2,
+                handles: [17, 18, 0, 0],
+                strides: [256, 320, 0, 0],
+                offsets: [0, 128, 0, 0]
+            }),
+        ]
+    );
+    drop(b);
+    assert!(
+        device
+            .events()
+            .ends_with(&[Event::Remove(100), Event::GbmDrop])
+    );
+    assert!(
+        !device
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Prime | Event::Close(_)))
+    );
+}
+#[test]
+fn shared_gbm_import_failure_does_not_retry_or_fallback_to_prime() {
+    let device = FakeDevice::new(vec![Some(17)]);
+    device.shared_gbm.set(true);
+    device.fail_gbm.set(true);
+    let importer = DrmFramebufferImporter::new(device.clone());
+    let b = buffer(XRGB, 0, 1);
+    for _ in 0..3 {
+        assert!(
+            importer
+                .framebuffer_for(b.scanout_buffer().unwrap())
+                .is_none()
+        );
+    }
+    assert_eq!(importer.import_failures(), 1);
+    assert_eq!(device.events(), vec![Event::GbmImport(XRGB, 0, 1)]);
+}
+#[test]
+fn shared_gbm_invalid_handle_and_addfb2_failure_destroy_bo_without_closing_gem() {
+    let device = FakeDevice::new(vec![Some(0), Some(17), Some(18)]);
+    device.shared_gbm.set(true);
+    let importer = DrmFramebufferImporter::new(device.clone());
+    let a = buffer(XRGB, 0, 1);
+    assert!(
+        importer
+            .framebuffer_for(a.scanout_buffer().unwrap())
+            .is_none()
+    );
+    assert_eq!(
+        device.events(),
+        vec![Event::GbmImport(XRGB, 0, 1), Event::GbmDrop]
+    );
+    let b = buffer(Fourcc::Nv12 as u32, TILED, 2);
+    device.fail_add.set(true);
+    assert!(
+        importer
+            .framebuffer_for(b.scanout_buffer().unwrap())
+            .is_none()
+    );
+    assert!(device.events().ends_with(&[Event::GbmDrop]));
+    assert_eq!(importer.import_failures(), 2);
+    assert!(
+        !device
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Prime | Event::Close(_) | Event::Remove(_)))
+    );
+}
+#[test]
+fn shared_gbm_controller_reuses_original_scene_policy_on_same_importer() {
+    let device = FakeDevice::new(vec![Some(44)]);
+    device.shared_gbm.set(true);
+    let mut controller =
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
+    let plan = primary_candidate(XRGB, 0);
+    let selected = controller.validate(&plan, &composed(55), 0);
+    assert!(selected[0].is_direct_scanout());
+    assert_eq!(selected[0].framebuffer_id, 100);
+    assert_eq!(tests(&device).len(), 1);
+    assert_eq!(prop(&tests(&device)[0], PRIMARY, 1), Some(100));
+    assert!(
+        !device
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Prime | Event::Close(_)))
+    );
+}
+#[test]
+fn actual_gbm_library_rejects_non_drm_file_or_its_invalid_dmabuf_planes() {
+    use smithay::reexports::gbm;
+    #[derive(Clone)]
+    struct TestDevice(Rc<UnixStream>);
+    impl AsFd for TestDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+    impl drm::Device for TestDevice {}
+    impl drm::control::Device for TestDevice {}
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    // Mesa can reject the file at device creation or select software GBM.
+    // Either way a socket is not a valid DMA-BUF for scanout.
+    if let Ok(gbm) = gbm::Device::new(TestDevice(Rc::new(fd))) {
+        eprintln!("Native GBM backend: {}", gbm.backend_name());
+        let native = Rc::new(NativeDrmDevice::new_shared_gbm(gbm));
+        let importer = DrmFramebufferImporter::new(native.clone());
+        for format in [XRGB, u32::from_le_bytes(*b"XR48")] {
+            let attrs = attrs(format, u64::from(Modifier::Invalid), 1);
+            assert!(importer.from_dma_buf(&attrs).is_none());
+            assert!(
+                native
+                    .prime_fd_to_handle(attrs.planes().next().unwrap().fd)
+                    .is_none()
+            );
+            assert!(!native.close_handle(1));
+        }
+    } else {
+        eprintln!("Native GBM rejected the non-DRM file");
+    }
 }
