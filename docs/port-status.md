@@ -137,11 +137,25 @@ Native page-flip events, scene participants across multiple outputs,
 opaque occlusion, partial repaint participation and wp_presentation wire
 protocol remain pending; no hardware timestamp verification is claimed.
 
+## Stage 8 — SubSurface roles and root-local hierarchy commits
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/sub_surface.h/.cpp | src/compositor/sub_surface.rs | Original role creation/rejection, inherited synchronization, pending position and stacking with parent sentinel, role/endpoint destruction, immediate detach and mapping, sync-to-desync flush. Stable surface and role identities replace raw C++ pointers. |
+| src/compositor/surface.h/.cpp (hierarchy and held requests) | src/compositor/sub_surface.rs; src/compositor/surface.rs | Snapshot layout and pending state before waiting; oldest request by sequence **within each root**, not global; deferred sync/desync in commit order, re-evaluate detached children, reconcile held layout with added/removed roles, apply hierarchy from root, propagate hit regions and visibility/feedback discard. The event-loop caller must invoke apply_ready_commits after a fence or detach; actual fd watchers, DRM syncobj eventfd, observers and scene nodes are pending. Direct standalone Surface commit methods bypass this hierarchy and are for standalone state tests only. |
+| tests/sub_surface_test.cpp, tests/commit_readiness_test.cpp, tests/presentation_test.cpp | tests/sub_surface.rs | 22 source-based tests: pending/cached state, inherited sync, layout snapshot, sentinel stacking, child/role destruction, offsets, visibility, callbacks, root-local FIFO, unrelated windows, waiting child mode change, detach/unblock and ancestor hiding. Scene draw order/pixels and live protocol events are not yet exercised; readiness uses native pollable socketpair fixtures. |
+
+Validation: 116 locked tests pass (22 new hierarchy tests). Original
+SurfaceObserver lifetime-aware callback dispatch and native event-loop
+fence wakeups remain pending; the hierarchy owner must not be re-entered
+through a mutable borrow during callbacks. Original scene-node creation
+and GPU submission still need integration.
+
 ## Next work
 
-1. Port SubSurface, hierarchy commits, observer dispatch and original scene nodes.
+1. Port observer dispatch, native fence event-loop wakeups and original scene nodes.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
-   then integrate root-wide fence ordering, real renderer and Wayland resources.
+   then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
    EGL/GLES tests. Preserve one batch per output frame, resizing within
    frameStarting, toolkit frame callbacks and exact capture tests.

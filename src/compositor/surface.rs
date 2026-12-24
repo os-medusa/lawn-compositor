@@ -5,8 +5,8 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
 //! Surface's buffer attachment, commit state, damage and frame callbacks.
-//! Scene nodes, hierarchy ordering, protocol observers and DRM timeline events
-//! are separate source modules and are not yet connected.
+//! SubSurface hierarchy ordering lives in sub_surface.rs; scene nodes, protocol
+//! observers and DRM timeline events are not yet connected.
 use super::{
     buffer::{Buffer, BufferRelease, ShmBuffer},
     surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
@@ -116,12 +116,19 @@ impl ExtendedState {
     }
 }
 
-struct CommitRequest {
+pub(super) struct CommitRequest {
     state: ExtendedState,
     buffer: Option<Rc<dyn SurfaceBuffer>>,
     fences: Vec<SyncFence>,
     synchronized: bool,
     presentation: Option<Rc<PresentationContent>>,
+}
+
+impl CommitRequest {
+    pub(super) fn is_ready(&mut self) -> bool {
+        self.fences.retain(|fence| !fence.is_signaled());
+        self.fences.is_empty()
+    }
 }
 
 impl Drop for CommitRequest {
@@ -384,6 +391,15 @@ impl Surface {
     }
 
     fn commit_request(&mut self, synchronized: bool) {
+        if let Some(request) = self.take_commit_request(synchronized) {
+            self.held_commits.push_back(request);
+            self.apply_ready_commits();
+        }
+    }
+
+    // The hierarchy snapshots pending state before waiting for an older
+    // commit anywhere in the same subsurface tree.
+    pub(super) fn take_commit_request(&mut self, synchronized: bool) -> Option<CommitRequest> {
         let state = std::mem::take(&mut self.pending);
         self.pending.basic = state.basic.clone();
         self.pending.basic.offset = Point::default();
@@ -406,23 +422,19 @@ impl Surface {
                 let wait = request.state.acquire_fence.duplicate();
                 // A failed duplicate is not a completed acquire.
                 if !wait.is_valid() {
-                    return;
+                    return None;
                 }
                 request.fences.push(wait);
             } else {
                 request.fences = buffer.implicit_fences();
             }
         }
-        // Within one surface the oldest commit must be applied first. Root-wide
-        // ordering and event-loop watchers belong to the hierarchy integration.
-        self.held_commits.push_back(request);
-        self.apply_ready_commits();
+        Some(request)
     }
 
     pub fn apply_ready_commits(&mut self) {
         while let Some(request) = self.held_commits.front_mut() {
-            request.fences.retain(|fence| !fence.is_signaled());
-            if !request.fences.is_empty() {
+            if !request.is_ready() {
                 break;
             }
             let mut request = self.held_commits.pop_front().expect("front was present");
@@ -430,7 +442,7 @@ impl Surface {
         }
     }
 
-    fn apply_commit(&mut self, request: &mut CommitRequest) {
+    pub(super) fn apply_commit(&mut self, request: &mut CommitRequest) {
         let incoming = &mut request.state;
         // Keep the replaced content until the commit state is fully applied.
         let _replaced_applied = self.current_presentation.clone();
@@ -484,8 +496,15 @@ impl Surface {
         }
     }
 
-    /// Apply the ready state of this surface. A future hierarchy traversal
-    /// will call this only when the original synchronization/role conditions hold.
+    pub(super) fn cached_attachment_pending(&self) -> bool {
+        self.cached.buffer.is_some()
+    }
+
+    pub(super) fn needs_commit_surface(&self) -> bool {
+        self.needs_commit_surface
+    }
+
+    /// Apply the ready state of this surface when hierarchy synchronization permits it.
     pub fn apply_cached_state(&mut self) {
         if !self.needs_commit_surface {
             return;
