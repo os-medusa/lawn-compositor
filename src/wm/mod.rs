@@ -19,3 +19,7 @@ pub mod window_state;
 pub mod window_visual_controller;
 pub mod wm_event;
 pub mod work_area;
+
+pub mod window_manager;
+mod window_manager_stacking;
+pub mod window_positioner;

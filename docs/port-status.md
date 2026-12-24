@@ -1580,3 +1580,15 @@ frame provider, shell role geometry and protocol binding are subsequent work.
 
 The source WindowManager still owns the real stacking list, scene order,
 display and desk activation, keyboard focus, pointer target and native inputs.
+
+## Stage 104 — WindowManager ownership, placement and real scene order (single-output slice)
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_manager.h/.cpp (ownership/placement/activation/stacking subset) | src/wm/window_manager.rs; window_manager_stacking.rs | Actual WindowManager owns real Window objects, weak ordered stacking, existing Activation/Modal/MRU controllers, native Seat focused surface, original single-output work area and visible area, zones, create/destroy, frame/visual host, transient placement, source requested/anchor/remembered geometry and native deferred timer callbacks. Actual scene nodes permute only managed slots, transient order/layer rules, closing-node slot preservation, panel/drag/desk/auxiliary placement, capture exclusions and dock animation lift targeting. Native root/subsurface and auxiliary surface ownership lookup. Remaining: complete display manager/output hotplug binding, shell metadata and window role initialization, concrete frames, desks, input event routing/popup/keyboard grabs, app control, dock visibility and effect preferences, signals and all other WindowManager methods. |
+| src/wm/window_positioner.h/.cpp | src/wm/window_positioner.rs | Original same-app reference eligible windows, fixed-size active-parent placement, restore-bounds cascade offset and work-area wrap, reusing actual WindowHost/Activation and existing Placement geometry. |
+| tests/wm_test.cpp | tests/wm_manager.rs | Real WindowManager, source centering/cascade/transient and work-area state updates, remembered bounds/resize-anchor, actual Seat activation/focus on Surface destruction, native scene order and panel popup transitions, actual subsurface/auxiliary ownership. This is an isolated single-output compositor fixture, not the complete running desktop. |
+
+The actual WindowManager is now a host for the ported Window and its
+controllers, but the native XDG shell protocol and multi-output / desktop /
+input integration are still separate. Do not advertise an incomplete global.
