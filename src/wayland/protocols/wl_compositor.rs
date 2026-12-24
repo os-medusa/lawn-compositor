@@ -159,6 +159,14 @@ impl Dispatch<wl_region::WlRegion, RegionData> for ProtocolState {
         }
     }
 }
+pub(super) fn snapshot_region(
+    resource: Option<&wl_region::WlRegion>,
+    scale: f64,
+) -> Option<Region> {
+    resource
+        .and_then(|r| r.data::<RegionData>().map(|d| d.lock().unwrap().clone()))
+        .map(|region| region_to_logical(region, scale, false))
+}
 fn region_to_logical(region: Region, scale: f64, opaque: bool) -> Region {
     if scale == 1.0 {
         return region;

@@ -43,6 +43,7 @@ struct ClientState {
     surface_outputs: Vec<bool>,
     input: Vec<InputEvent>,
     pointer_ext: Vec<PointerExtEvent>,
+    capture_events: Vec<CaptureEvent>,
     primary_events: Vec<PrimaryEvent>,
     primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
     data_events: Vec<DataEvent>,
@@ -5296,4 +5297,569 @@ fn real_cursor_shape_replaces_surface_hide_checks_serial_and_validates_inert_dev
         )
     );
     client.join().unwrap();
+}
+
+use wayland_protocols::wp::{
+    keyboard_shortcuts_inhibit::zv1::client::{
+        zwp_keyboard_shortcuts_inhibit_manager_v1 as shortcut_manager,
+        zwp_keyboard_shortcuts_inhibitor_v1 as shortcut_inhibitor,
+    },
+    pointer_constraints::zv1::client::{
+        zwp_confined_pointer_v1 as confined_pointer, zwp_locked_pointer_v1 as locked_pointer,
+        zwp_pointer_constraints_v1 as constraint_manager,
+    },
+};
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CaptureEvent {
+    Locked,
+    Unlocked,
+    Confined,
+    Unconfined,
+    Active,
+    Inactive,
+}
+input_dispatch!(
+    constraint_manager,
+    ZwpPointerConstraintsV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+input_dispatch!(
+    shortcut_manager,
+    ZwpKeyboardShortcutsInhibitManagerV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+impl wayland_client::Dispatch<locked_pointer::ZwpLockedPointerV1, ()> for ClientState {
+    fn event(
+        s: &mut Self,
+        _: &locked_pointer::ZwpLockedPointerV1,
+        e: locked_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            locked_pointer::Event::Locked => s.capture_events.push(CaptureEvent::Locked),
+            locked_pointer::Event::Unlocked => s.capture_events.push(CaptureEvent::Unlocked),
+            _ => {}
+        }
+    }
+}
+impl wayland_client::Dispatch<confined_pointer::ZwpConfinedPointerV1, ()> for ClientState {
+    fn event(
+        s: &mut Self,
+        _: &confined_pointer::ZwpConfinedPointerV1,
+        e: confined_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            confined_pointer::Event::Confined => s.capture_events.push(CaptureEvent::Confined),
+            confined_pointer::Event::Unconfined => s.capture_events.push(CaptureEvent::Unconfined),
+            _ => {}
+        }
+    }
+}
+impl wayland_client::Dispatch<shortcut_inhibitor::ZwpKeyboardShortcutsInhibitorV1, ()>
+    for ClientState
+{
+    fn event(
+        s: &mut Self,
+        _: &shortcut_inhibitor::ZwpKeyboardShortcutsInhibitorV1,
+        e: shortcut_inhibitor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            shortcut_inhibitor::Event::Active => s.capture_events.push(CaptureEvent::Active),
+            shortcut_inhibitor::Event::Inactive => s.capture_events.push(CaptureEvent::Inactive),
+            _ => {}
+        }
+    }
+}
+#[test]
+fn real_pointer_lock_commit_hint_region_shortcut_break_and_release() {
+    use lawn_compositor::{
+        input::{evdev_codes as ev, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+            zwp_keyboard_shortcuts_inhibit_manager::create_keyboard_shortcuts_inhibit_manager_global,
+            zwp_pointer_constraints::create_pointer_constraints_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF, Rect};
+    use std::cell::Cell;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_pointer_constraints_global(&server, &seat).unwrap();
+    create_keyboard_shortcuts_inhibit_manager_global(&server, &seat).unwrap();
+    let warped = Rc::new(Cell::new(None));
+    let w = warped.clone();
+    seat.pointer_constraints()
+        .set_warp(Some(Rc::new(move |_, pos| w.set(Some(pos)))));
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let (s, peer) = UnixStream::pair().unwrap();
+    let client_id = fixture.server.insert_client(s).unwrap().id();
+    fixture.server.set_client_scale(&client_id, 2.);
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let pointer = seat.get_pointer(&q.handle(), ());
+        let constraints: constraint_manager::ZwpPointerConstraintsV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let shortcuts: shortcut_manager::ZwpKeyboardShortcutsInhibitManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = compositor.create_surface(&q.handle(), ());
+        let region = compositor.create_region(&q.handle(), ());
+        region.add(0, 0, 20, 20);
+        let lock = constraints.lock_pointer(
+            &surface,
+            &pointer,
+            Some(&region),
+            constraint_manager::Lifetime::Persistent,
+            &q.handle(),
+            (),
+        );
+        let inhibitor = shortcuts.inhibit_shortcuts(&surface, &seat, &q.handle(), ());
+        constraints.destroy();
+        shortcuts.destroy();
+        region.destroy();
+        let f = file(40 * 40 * 4);
+        let pool = shm.create_pool(f.as_fd(), 40 * 40 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 40, 40, 160, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        let region = compositor.create_region(&q.handle(), ());
+        region.add(3, 5, 19, 17);
+        lock.set_region(Some(&region));
+        lock.set_cursor_position_hint(12., 16.);
+        region.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        lock.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        inhibitor.destroy();
+        pointer.release();
+        seat.release();
+        buffer.destroy();
+        pool.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(Vec::new()).unwrap();
+    });
+    assert!(fixture.recv(&rx).is_empty());
+    let id = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    dispatcher
+        .mutate(|tree| {
+            tree.reparent_surface_node(id, Some(&scene.root().reference()));
+            tree.set_surface_position(id, Point::new(10, 20));
+            seat.set_focused_surface(tree, Some(id), false);
+            seat.update_cursor_position(tree, PointF::new(14., 25.));
+            seat.on_pointer_motion(tree, 1_000_000, PointF::new(14., 25.), None);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        [CaptureEvent::Active, CaptureEvent::Locked]
+    );
+    assert!(seat.pointer_constraints().is_locked() && seat.shortcuts_inhibition().is_active());
+    let before = seat.pointer_constraints().active().unwrap();
+    assert_eq!(
+        before.region().unwrap().bounding_rect(),
+        Rect::new(0, 0, 10, 10)
+    );
+    assert_eq!(before.cursor_position_hint(), None);
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert_eq!(
+        before.region().unwrap().bounding_rect(),
+        Rect::new(0, 0, 10, 10)
+    );
+    assert_eq!(before.cursor_position_hint(), None);
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert_eq!(
+        before.region().unwrap().bounding_rect(),
+        Rect::new(1, 2, 10, 9)
+    );
+    assert_eq!(before.cursor_position_hint(), Some(PointF::new(6., 8.)));
+    dispatcher
+        .mutate(|tree| assert!(seat.break_input_capture(tree)))
+        .unwrap();
+    assert_eq!(warped.get(), Some(PointF::new(16., 28.)));
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        [CaptureEvent::Inactive, CaptureEvent::Unlocked]
+    );
+    assert!(!seat.pointer_constraints().is_locked() && !seat.shortcuts_inhibition().is_active());
+    dispatcher
+        .mutate(|tree| {
+            seat.on_pointer_button(tree, 2_000_000, PointF::new(14., 25.), ev::BTN_LEFT, true);
+            seat.on_pointer_button(tree, 3_000_000, PointF::new(14., 25.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        [CaptureEvent::Active, CaptureEvent::Locked]
+    );
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert!(!seat.pointer_constraints().is_locked() && seat.shortcuts_inhibition().is_active());
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, None, false))
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [CaptureEvent::Inactive]);
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, Some(id), false))
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [CaptureEvent::Active]);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [CaptureEvent::Inactive]);
+    fixture.recv(&rx);
+    client.join().unwrap();
+    assert!(!seat.shortcuts_inhibition().is_active());
+}
+
+#[test]
+fn real_pointer_confinement_oneshot_commit_null_region_and_recreation() {
+    use lawn_compositor::{
+        input::{evdev_codes as ev, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+            zwp_pointer_constraints::create_pointer_constraints_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{PointF, Rect};
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_pointer_constraints_global(&server, &seat).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let (s, peer) = UnixStream::pair().unwrap();
+    let client_id = fixture.server.insert_client(s).unwrap().id();
+    fixture.server.set_client_scale(&client_id, 2.);
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let pointer = seat.get_pointer(&q.handle(), ());
+        let manager: constraint_manager::ZwpPointerConstraintsV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let region = comp.create_region(&q.handle(), ());
+        region.add(0, 0, 20, 20);
+        let old = manager.confine_pointer(
+            &surface,
+            &pointer,
+            Some(&region),
+            constraint_manager::Lifetime::Oneshot,
+            &q.handle(),
+            (),
+        );
+        region.destroy();
+        let f = file(40 * 40 * 4);
+        let pool = shm.create_pool(f.as_fd(), 40 * 40 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 40, 40, 160, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        old.set_region(None);
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        // The consumed oneshot native resource remains alive but is defunct.
+        let new = manager.lock_pointer(
+            &surface,
+            &pointer,
+            None,
+            constraint_manager::Lifetime::Persistent,
+            &q.handle(),
+            (),
+        );
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        pointer.release();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        permit.recv().unwrap();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.capture_events)).unwrap();
+        old.destroy();
+        new.destroy();
+        manager.destroy();
+        seat.release();
+        buffer.destroy();
+        pool.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(Vec::new()).unwrap();
+    });
+    assert!(fixture.recv(&rx).is_empty());
+    let id = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    dispatcher
+        .mutate(|tree| {
+            tree.reparent_surface_node(id, Some(&scene.root().reference()));
+            seat.set_focused_surface(tree, Some(id), false);
+            seat.update_cursor_position(tree, PointF::new(4., 5.));
+            seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [CaptureEvent::Confined]);
+    let confined = seat.pointer_constraints().active().unwrap();
+    assert_eq!(
+        confined.region().unwrap().bounding_rect(),
+        Rect::new(0, 0, 10, 10)
+    );
+    let clamp = |n: f64| PointF::new(n - 1. / 256., n - 1. / 256.);
+    assert_eq!(
+        dispatcher
+            .mutate(|tree| seat.pointer_constraints().confine(
+                tree,
+                PointF::new(4., 5.),
+                PointF::new(100., 100.)
+            ))
+            .unwrap(),
+        clamp(10.)
+    );
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert!(confined.region().is_some());
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    assert!(confined.region().is_none());
+    assert_eq!(
+        dispatcher
+            .mutate(|tree| seat.pointer_constraints().confine(
+                tree,
+                PointF::new(4., 5.),
+                PointF::new(100., 100.)
+            ))
+            .unwrap(),
+        clamp(20.)
+    );
+    dispatcher
+        .mutate(|tree| assert!(seat.break_input_capture(tree)))
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [CaptureEvent::Unconfined]);
+    assert!(seat.pointer_constraints().active().is_none());
+    assert_eq!(confined.constrained_surface(), None);
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    dispatcher
+        .mutate(|tree| {
+            seat.on_pointer_button(tree, 2_000_000, PointF::new(4., 5.), ev::BTN_LEFT, true);
+            seat.on_pointer_button(tree, 3_000_000, PointF::new(4., 5.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [CaptureEvent::Locked]);
+    assert!(seat.pointer_constraints().is_locked());
+    // The source constraint belongs to the seat and surface, not the pointer.
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    go.send(()).unwrap();
+    let events = fixture.recv(&rx);
+    assert_eq!(events, [CaptureEvent::Unlocked]);
+    fixture.recv(&rx);
+    client.join().unwrap();
+    assert!(seat.pointer_constraints().active().is_none());
+}
+#[test]
+fn real_pointer_constraint_and_shortcut_duplicate_errors_are_on_manager() {
+    use lawn_compositor::{
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+            zwp_keyboard_shortcuts_inhibit_manager::create_keyboard_shortcuts_inhibit_manager_global,
+            zwp_pointer_constraints::create_pointer_constraints_global,
+        },
+    };
+    use wayland_client::Proxy;
+    for case in 0..3 {
+        let shortcut = case == 1;
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(dispatcher, false).unwrap();
+        create_compositor_global(&server.handle());
+        let seat = Seat::new();
+        create_seat_global(&server, seat.clone()).unwrap();
+        create_pointer_constraints_global(&server, &seat).unwrap();
+        create_keyboard_shortcuts_inhibit_manager_global(&server, &seat).unwrap();
+        let fixture = Fixture {
+            _main: main,
+            server,
+        };
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+            let pointer = seat.get_pointer(&q.handle(), ());
+            let surface = comp.create_surface(&q.handle(), ());
+            let expected = if shortcut {
+                let manager: shortcut_manager::ZwpKeyboardShortcutsInhibitManagerV1 =
+                    globals.bind(&q.handle(), 1..=1, ()).unwrap();
+                manager.inhibit_shortcuts(&surface, &seat, &q.handle(), ());
+                manager.inhibit_shortcuts(&surface, &seat, &q.handle(), ());
+                manager.id().protocol_id()
+            } else {
+                let manager: constraint_manager::ZwpPointerConstraintsV1 =
+                    globals.bind(&q.handle(), 1..=1, ()).unwrap();
+                if case == 2 {
+                    let _: locked_pointer::ZwpLockedPointerV1 = manager
+                        .send_constructor(
+                            constraint_manager::Request::LockPointer {
+                                surface: surface.clone(),
+                                pointer: pointer.clone(),
+                                region: None,
+                                lifetime: WEnum::Unknown(7),
+                            },
+                            q.handle()
+                                .make_data::<locked_pointer::ZwpLockedPointerV1, _>(()),
+                        )
+                        .unwrap();
+                } else {
+                    manager.lock_pointer(
+                        &surface,
+                        &pointer,
+                        None,
+                        constraint_manager::Lifetime::Persistent,
+                        &q.handle(),
+                        (),
+                    );
+                    manager.confine_pointer(
+                        &surface,
+                        &pointer,
+                        None,
+                        constraint_manager::Lifetime::Oneshot,
+                        &q.handle(),
+                        (),
+                    );
+                }
+                manager.id().protocol_id()
+            };
+            let mut state = ClientState::default();
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let err = conn.protocol_error().unwrap();
+            tx.send((err.code, err.object_interface, err.object_id, expected))
+                .unwrap();
+        });
+        let (code, interface, id, expected) = fixture.recv(&rx);
+        let (expected_code, expected_interface) = if shortcut {
+            (
+                shortcut_manager::Error::AlreadyInhibited as u32,
+                "zwp_keyboard_shortcuts_inhibit_manager_v1",
+            )
+        } else {
+            (
+                constraint_manager::Error::AlreadyConstrained as u32,
+                "zwp_pointer_constraints_v1",
+            )
+        };
+        assert_eq!(
+            (code, interface.as_str(), id),
+            (expected_code, expected_interface, expected)
+        );
+        client.join().unwrap();
+    }
 }

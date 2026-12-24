@@ -1482,3 +1482,14 @@ integration and xdg-toplevel-drag protocol are separate.
 
 Native constraints and shortcuts inhibition remain separate and must use
 the same existing pointer/seat model.
+
+## Stage 96 — Native pointer constraints and keyboard shortcuts inhibition
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/zwp_pointer_constraints.h/.cpp | src/wayland/protocols/zwp_pointer_constraints.rs; wl_compositor.rs | Generated native v1 lock/confine with actual seat PointerConstraints, original persistent/oneshot lifetime and manager-bound seat (supplied wl_pointer does not own constraint). Native constraint delegates plus weak actual surface observer; scaled outward region snapshot, nullable double-buffered region and cursor hint captured by existing surface commit role-state callback and installed at application; source update/warp/rearm, exact duplicate and invalid lifetime fatal errors, safe inert resource after defunct, destruction and deferred observer teardown. |
+| src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.h/.cpp | src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.rs | Generated native v1 manager and actual ShortcutsInhibition/Seat, original focused active/inactive, user break/click rearm, independent manager and surface/object destruction, exact duplicate error. |
+| tests/seat_protocol_test.cpp (constraints/shortcuts subset) | tests/wl_shm_protocol.rs | Three real native wire tests: initial lock/shortcut activation on mapped focused source scene, client-scaled region and hint unchanged until commit, warp coordinates, break/rearm, independent lock destruction/focus/surface lifecycle; oneshot confine clamps exact edge inset, null region commits, defunct native object and replacement persistent lock, pointer release does not destroy constraint; exact duplicate lock/confine, duplicate inhibitor and invalid lifetime errors on manager. Existing PointerConstraints/Seat tests rerun. |
+
+Actual top-level window association, hardware cursor warp and compositor
+session policy remain host integration work; test fixture is not a desktop.

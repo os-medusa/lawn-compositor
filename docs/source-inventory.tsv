@@ -757,10 +757,10 @@ src/wayland/protocols/xdg_toplevel_drag.cpp	pending	-
 src/wayland/protocols/xdg_toplevel_drag.h	pending	-
 src/wayland/protocols/zwp_idle_inhibit_manager.cpp	pending	-
 src/wayland/protocols/zwp_idle_inhibit_manager.h	pending	-
-src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.cpp	pending	-
-src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.h	pending	-
-src/wayland/protocols/zwp_pointer_constraints.cpp	pending	-
-src/wayland/protocols/zwp_pointer_constraints.h	pending	-
+src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.cpp	ported	src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.rs — native generated v1 shortcuts inhibitor using actual Seat focus/rearm and surface observer lifecycle
+src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.h	ported	src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.rs — native generated v1 shortcuts inhibitor using actual Seat focus/rearm and surface observer lifecycle
+src/wayland/protocols/zwp_pointer_constraints.cpp	ported	src/wayland/protocols/zwp_pointer_constraints.rs — native generated v1 lock/confine using actual PointerConstraints and surface observer with pending region/hint snapshot and committed update, oneshot/persistent/duplicate/error lifetime
+src/wayland/protocols/zwp_pointer_constraints.h	ported	src/wayland/protocols/zwp_pointer_constraints.rs — native generated v1 lock/confine using actual PointerConstraints and surface observer with pending region/hint snapshot and committed update, oneshot/persistent/duplicate/error lifetime
 src/wayland/protocols/zwp_pointer_gestures.cpp	ported	src/wayland/protocols/zwp_pointer_gestures.rs — native generated v3 swipe/pinch/hold, source Pointer gesture owner and native serial/time, scaled deltas, weak resources
 src/wayland/protocols/zwp_pointer_gestures.h	ported	src/wayland/protocols/zwp_pointer_gestures.rs — native generated v3 swipe/pinch/hold, source Pointer gesture owner and native serial/time, scaled deltas, weak resources
 src/wayland/protocols/zwp_relative_pointer_manager.cpp	ported	src/wayland/protocols/zwp_relative_pointer_manager.rs — native generated v1 relative events on actual Pointer; 64-bit usec, scaled accelerated delta/raw unaccelerated, weak delegate lifetime
@@ -1034,7 +1034,7 @@ tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs 
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	ported	tests/screen_transitions.rs — source rotation state/geometry/easing/capture tests, actual native rotation/fade and slide-out pixels
-tests/seat_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — actual seat v3/v4/v7/v8 keymap/capability/serial/cursor/wheel/touch/focus; native relative, gestures and cursor shape Stage 95; constraints/shortcuts and top-level window behavior pending
+tests/seat_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — actual seat v3/v4/v7/v8 keymap/capability/serial/cursor/wheel/touch/focus; native relative/gestures/cursor-shape Stage 95; native constraints/shortcut inhibition Stage 96; actual top-level window manager/device integration and remaining native subcases pending
 tests/selection_test.cpp	ported	tests/selection.rs — source ownership, reentrant cancel/destruction, opaque MIME and serial/focus/isolation; native pipe transfer and timeout
 tests/serial_tracker_test.cpp	ported	tests/serial_tracker.rs; src/wayland/serial_tracker.rs unit tests — event ring/wrap, key cache/shutdown, real resources activation/interaction owner/time/destruction
 tests/session_lock_test.cpp	pending	-

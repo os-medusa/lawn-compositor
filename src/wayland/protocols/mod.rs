@@ -16,6 +16,8 @@ pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
 pub mod wp_presentation;
 pub mod wp_viewporter;
+pub mod zwp_keyboard_shortcuts_inhibit_manager;
+pub mod zwp_pointer_constraints;
 pub mod zwp_pointer_gestures;
 pub mod zwp_relative_pointer_manager;
 
@@ -44,6 +46,9 @@ pub struct ProtocolState {
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
+    pointer_constraints: HashMap<ObjectId, Rc<zwp_pointer_constraints::ConstraintWire>>,
+    shortcuts_inhibitors:
+        HashMap<ObjectId, Rc<zwp_keyboard_shortcuts_inhibit_manager::InhibitorWire>>,
     relative_pointers: HashMap<ObjectId, Rc<zwp_relative_pointer_manager::RelativeWire>>,
     pointer_gestures: HashMap<ObjectId, Rc<zwp_pointer_gestures::GestureWire>>,
     cursor_shape_devices: HashMap<ObjectId, cursor_shape::ShapeDevice>,
@@ -73,6 +78,8 @@ impl ProtocolState {
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
+            pointer_constraints: HashMap::new(),
+            shortcuts_inhibitors: HashMap::new(),
             relative_pointers: HashMap::new(),
             pointer_gestures: HashMap::new(),
             cursor_shape_devices: HashMap::new(),
