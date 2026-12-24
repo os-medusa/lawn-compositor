@@ -1273,3 +1273,20 @@ Wayland protocol resources and input-manager/backend are not yet wired.
 Actual DragController/clipboard selection, InputManager and physical device
 backend, seat Wayland resources and lock-screen event-sink integration
 remain separate work. No live session claim.
+
+## Stage 78 — Clipboard source, selection, and stored transfer
+
+| Source | Rust | Status |
+|---|---|---|
+| src/clipboard/selection.h/.cpp | src/clipboard/selection.rs | Original source MIME count/size/case-sensitive opaque bytes and used/alive states, cancellation before callback, generation and recipient-focus epoch eligibility, 256-entry serial sequence independent of u32 wrap and separately ordered primary selection acceptance, current recipient and secure isolation. Exact source replacement and invalidation reentry with expected-source identity; explicit logical shutdown supports source delete-during-notification semantics without freeing borrowed memory. Offers hold weak source/controller and snapshot formats, permanently lose eligibility when selection/focus changes, always consume OwnedFd. Safe rustix pipe with close-on-exec both ends and nonblocking reader only. |
+| src/clipboard/stored_source.h/.cpp | src/clipboard/stored_source.rs | Original stored immutable shared binary payload, source identity and nonblocking writer on the pinned Toolkit native epoll/timer loop; one write per readiness, progress restarts ten-second timeout, closes on EOF/error/timeout, deferred release outside callbacks. Writer retains payload while source is replaced, owns fd and watch; no worker thread or independent event loop. |
+| src/input/seat.h/.cpp (selection owners) | src/input/seat.rs | Same actual Seat owns regular and primary SelectionController, exposes both to protocol/session adapters and clears them in original shutdown order. Client identity/serial delivery stays at adapter boundary, not inferred from physical input. |
+| tests/selection_test.cpp, tests/clipboard_protocol_test.cpp (model and native transfer only) | tests/selection.rs | Ten tests cover original source lifecycle, reentrant replacement and logical destruction, MIME limits, serial wrap/focus/primary ordering, lock isolation/restoration, actual Seat ownership/shutdown, real pipe flags and denied receive closure, binary transfer survives replacement, empty/missing/closed peer and actual ten-second stalled writer timeout. |
+
+Smithay 0.7.1's selection module owns its own seat data and DnD grabs;
+its default focus-based selection is not the Cutefish serial/epoch/isolation
+contract. Retain this one source model and use native rustix and existing
+Toolkit signals and loop instead of duplicating ownership in a second seat.
+The actual Wayland data-device/primary/data-control adapters, session
+teardown hookup and client transport tests remain pending; no live
+clipboard/session verified.

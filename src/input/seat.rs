@@ -30,6 +30,7 @@ use super::{
     },
     xkb_tracker::{SharedKeymap, XkbTracker},
 };
+use crate::clipboard::selection::SelectionController;
 use crate::compositor::{
     sub_surface::{SurfaceHierarchy, SurfaceId},
     surface_observer::{ObserverId, SurfaceObserver},
@@ -66,6 +67,8 @@ pub struct Seat {
     this: Weak<Seat>,
     pointer_constraints: Rc<PointerConstraints>,
     shortcuts_inhibition: Rc<ShortcutsInhibition>,
+    selection: Rc<SelectionController>,
+    primary_selection: Rc<SelectionController>,
     physical_xkb: RefCell<XkbTracker>,
     client_xkb: Rc<RefCell<XkbTracker>>,
     key_translator: RefCell<KeyTranslator>,
@@ -122,6 +125,8 @@ impl Seat {
                 this: this.clone(),
                 pointer_constraints: PointerConstraints::new(),
                 shortcuts_inhibition: ShortcutsInhibition::new(),
+                selection: SelectionController::new(),
+                primary_selection: SelectionController::new(),
                 physical_xkb: RefCell::new(physical_xkb),
                 client_xkb,
                 key_translator: RefCell::new(key_translator),
@@ -166,6 +171,10 @@ impl Seat {
         if self.was_shutdown.replace(true) {
             return;
         }
+        self.primary_selection.set_recipient(None);
+        self.primary_selection.set_source(None);
+        self.selection.set_recipient(None);
+        self.selection.set_source(None);
         self.pointer_grab_surface.set(None);
         self.focused_surface.set(None);
         self.focus_borrowed.set(false);
@@ -305,6 +314,15 @@ impl Seat {
         if self.key_repeat_settings.replace(settings) != settings {
             self.notify_observers(|o| o.on_key_repeat_settings_changed(self));
         }
+    }
+    // The Wayland seat adapter supplies client identity and serials from the
+    // events it has actually delivered; these controllers never infer them
+    // from a surface's internal ID or raw physical event.
+    pub fn selection(&self) -> &Rc<SelectionController> {
+        &self.selection
+    }
+    pub fn primary_selection(&self) -> &Rc<SelectionController> {
+        &self.primary_selection
     }
     pub fn pointer_constraints(&self) -> &Rc<PointerConstraints> {
         &self.pointer_constraints

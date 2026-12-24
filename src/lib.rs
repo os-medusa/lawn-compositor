@@ -2,6 +2,7 @@
 //! Lawn compositor: a source-faithful Rust port of Cutefish Compositor.
 //! This crate is currently a library of ported modules, not a usable Wayland session.
 pub mod backend;
+pub mod clipboard;
 pub mod compositor;
 pub mod core;
 pub mod decoration;

@@ -104,10 +104,10 @@ src/backend/input/touchpad_contacts.h	pending	-
 src/backend/session/libseat_session.cpp	pending	-
 src/backend/session/libseat_session.h	pending	-
 src/backend/session/session.h	pending	-
-src/clipboard/selection.cpp	pending	-
-src/clipboard/selection.h	pending	-
-src/clipboard/stored_source.cpp	pending	-
-src/clipboard/stored_source.h	pending	-
+src/clipboard/selection.cpp	ported	src/clipboard/selection.rs — owned fd, source lifecycle, serial authorization, generation/focus eligibility, isolated session preservation
+src/clipboard/selection.h	ported	src/clipboard/selection.rs — owned fd, source lifecycle, serial authorization, generation/focus eligibility, isolated session preservation
+src/clipboard/stored_source.cpp	ported	src/clipboard/stored_source.rs — native Toolkit epoll/timer writer, immutable payload, original 10s progress timeout
+src/clipboard/stored_source.h	ported	src/clipboard/stored_source.rs — native Toolkit epoll/timer writer, immutable payload, original 10s progress timeout
 src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters, fences and native ShmBuffer; DMA-BUF/texture pending
 src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle and ShmBuffer; DMA-BUF storage and texture interfaces pending
 src/compositor/capture_source.h	pending	-
@@ -248,8 +248,8 @@ src/input/pointer_constraints.h	implemented	src/input/pointer_constraints.rs —
 src/input/pointer_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/pointer_gesture_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/relative_pointer_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
-src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; Seat touch/contact capability routing wired in Stage 77; drag/selection/device/transport pending
-src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; Seat touch/contact capability routing wired in Stage 77; drag/selection/device/transport pending
+src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; Seat touch/contact capability routing wired in Stage 77; selection controllers and shutdown wired in Stage 78; drag, adapter client identity and serial delivery, device/transport pending
+src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; Seat touch/contact capability routing wired in Stage 77; selection controllers and shutdown wired in Stage 78; drag, adapter client identity and serial delivery, device/transport pending
 src/input/seat_observer.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
 src/input/session_gate.h	implemented	src/input/session_gate.rs — original restricted root/focus/activation/secure sink interface
 src/input/shortcuts_inhibition.cpp	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
@@ -1035,7 +1035,7 @@ tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/s
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	ported	tests/screen_transitions.rs — source rotation state/geometry/easing/capture tests, actual native rotation/fade and slide-out pixels
 tests/seat_protocol_test.cpp	pending	-
-tests/selection_test.cpp	pending	-
+tests/selection_test.cpp	ported	tests/selection.rs — source ownership, reentrant cancel/destruction, opaque MIME and serial/focus/isolation; native pipe transfer and timeout
 tests/serial_tracker_test.cpp	pending	-
 tests/session_lock_test.cpp	pending	-
 tests/shadow_controller_test.cpp	pending	-
