@@ -21,4 +21,5 @@ libc = "=0.2.192"
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ioctl", "std"] }
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_drm"] }
 drm-ffi = "=0.9.1"
+rustix = "=1.1.7"
 downcast-rs = "=1.2.1"

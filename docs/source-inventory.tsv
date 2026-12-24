@@ -61,7 +61,7 @@ src/auth/pam_backend.h	pending	-
 src/auth/secret.h	pending	-
 src/backend/drm/amdgpu_boost.cpp	pending	-
 src/backend/drm/amdgpu_boost.h	pending	-
-src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration, raw IN_FORMATS and required properties; backend/output creation pending
+src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, single token-preserving pageflip source; backend/output creation pending
 src/backend/drm/drm_backend.h	pending	-
 src/backend/drm/drm_commit_coordinator.cpp	pending	-
 src/backend/drm/drm_commit_coordinator.h	pending	-
@@ -936,7 +936,7 @@ tests/dock_layout_test.cpp	pending	-
 tests/drm_configuration_planner_test.cpp	pending	-
 tests/drm_hotplug_monitor_test.cpp	pending	-
 tests/drm_multi_device_planner_test.cpp	pending	-
-tests/drm_output_test.cpp	pending	-
+tests/drm_output_test.cpp	partial	tests/drm_page_flip_events.rs — exact event token, reverse resume, hotplug/stale handling at dispatch/presentation seam; output frame ownership and scheduler pending
 tests/drm_properties_test.cpp	ported	tests/drm_plane_assignment.rs; tests/drm_hdr_properties.rs — property map, HDR/SDR metadata, native failure path
 tests/drm_selection_test.cpp	pending	-
 tests/edid_test.cpp	pending	-

@@ -1303,3 +1303,54 @@ fn color_blob_creation_failure_and_hdr_rejection_do_not_discard_current_tint() {
     assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
     assert_eq!(prop(&commits(&device)[1].0, CRTC, CTM), Some(1000));
 }
+
+#[test]
+fn actual_controller_submission_and_native_event_source_share_one_exact_token() {
+    use lawn_compositor::{
+        backend::drm::page_flip_events::DrmPageFlipSource, core::main_loop::MainLoop,
+    };
+    use std::os::unix::net::UnixDatagram;
+    let device = FakeDevice::new(vec![]);
+    device.real_results.borrow_mut().extend([false, true]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    let main = MainLoop::new().unwrap();
+    let (reader, writer) = UnixDatagram::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let source = DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap();
+    assert!(
+        source
+            .submit(
+                |_| panic!("failed commit"),
+                |token| ctl.commit(&[composed(55)], true, Some(token), 77, None, false, None)
+            )
+            .is_none()
+    );
+    let seen = Rc::new(Cell::new(0));
+    let token = source
+        .submit(
+            {
+                let seen = seen.clone();
+                move |event| seen.set(event.token)
+            },
+            |token| ctl.commit(&[composed(56)], true, Some(token), 77, None, false, None),
+        )
+        .unwrap();
+    let commits = commits(&device);
+    assert_eq!(commits[1].2, token);
+    for cookie in [commits[0].2, token, token] {
+        let mut bytes = Vec::new();
+        bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        bytes.extend(32u32.to_ne_bytes());
+        bytes.extend(cookie.to_ne_bytes());
+        for value in [123u32, 456, 890, CRTC] {
+            bytes.extend(value.to_ne_bytes());
+        }
+        writer.send(&bytes).unwrap();
+        main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(seen.get(), token);
+    assert_eq!(source.pending(), 0);
+}

@@ -474,6 +474,25 @@ pass. ScanoutController's source policy now complete on non-shared PRIME
 path, but actual native device/GBM integration and display event/retirement
 still pending. No actual monitor tint or hardware commit claimed.
 
+## Stage 27 — Token-preserving native DRM events on the existing epoll loop
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_backend.cpp (pageFlipHandler, handleEvents, retainFlipEvent) | src/backend/drm/page_flip_events.rs | One registered event source per owned DRM descriptor (accepts Smithay file owner), native rustix read on the existing pinned Toolkit epoll loop. Checked native-endian UAPI records preserve the exact 64-bit user_data cookie, timestamps, sequence, CRTC (including zero). Unknown event types skipped, invalid records rejected. Stable non-reused integer callback tokens, register before commit, retire failure/stale hotplug tokens and drop watch safely. |
+| src/backend/drm/drm_output.cpp (flip token submission and dispatch seam) | src/backend/drm/page_flip_events.rs; scanout_controller.rs; presentation_tracker.rs | Actual controller commit passes source token; callback can complete original PresentationTracker, including reverse old/resumed completion and retirement after output destruction. Full DrmOutput frame retirement and scheduler still pending. |
+| tests/drm_output_test.cpp (resume, stale event, hotplug dispatch subsets) | tests/drm_page_flip_events.rs; tests/drm_framebuffer.rs | 8 original/contract regressions through actual native epoll and checked datagram UAPI fixtures; full token (despite zero CRTC), malformed records, reverse completion, stale/duplicate ignored, retired output, reentry, failed commit and actual controller token routing. |
+
+Pinned drm-rs 0.14.1 PageFlipEvent drops user_data (uses it as CRTC fallback
+when CRTC is zero), and Smithay 0.7.1 forwards only CRTC/timestamp/sequence.
+That cannot preserve the original reverse completion/stale cookie contract.
+Use the narrow reader above, not a CRTC FIFO or a second Smithay reader.
+Rustix 1.1.7 was already locked by Smithay/drm-rs and is reused directly
+for the native read syscall; no additional version or event loop.
+
+Validation: 310 locked tests pass (8 new); locked offline check and fmt
+pass. Actual hardware DRM event records, frame retirement, output backend,
+GBM and live Wayland remain unverified.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
