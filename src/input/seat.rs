@@ -23,6 +23,7 @@ use super::{
     seat_observer::{SeatObserver, SeatObserverId},
     session_gate::SessionGate,
     shortcuts_inhibition::ShortcutsInhibition,
+    touch::Touch,
     types::{
         ButtonFlags, KeyRepeatSettings, KeyState, ShortcutConvention, Timestamp,
         button_flag_from_evdev,
@@ -34,13 +35,24 @@ use crate::compositor::{
     surface_observer::{ObserverId, SurfaceObserver},
 };
 use crate::scene::node::NodeRef;
-use lawn_toolkit::base::geometry::PointF;
+use lawn_toolkit::base::{auto_reset::ScopeGuard, geometry::PointF};
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet},
     rc::{Rc, Weak},
 };
 type KeyFilter = Rc<dyn Fn(Timestamp, u32, bool) -> bool>;
+#[derive(Clone, Copy)]
+struct DeliveredTouch {
+    surface: SurfaceId,
+    location: PointF,
+    order: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchPoint {
+    pub id: i32,
+    pub location: PointF,
+}
 struct PointerTarget {
     root: Option<NodeRef>,
     location: PointF,
@@ -63,6 +75,11 @@ pub struct Seat {
     next_observer: Cell<u64>,
     keyboards: RefCell<Vec<Weak<Keyboard>>>,
     pointers: RefCell<Vec<Weak<Pointer>>>,
+    touches: RefCell<Vec<Weak<Touch>>>,
+    has_touch: Cell<bool>,
+    touch_points: RefCell<BTreeMap<i32, DeliveredTouch>>,
+    touch_order: Cell<u64>,
+    dispatching_touch_motion: Cell<Option<i32>>,
     cursor_container: RefCell<Option<NodeRef>>,
     pointer_location: Cell<PointF>,
     in_pointer_motion: Cell<bool>,
@@ -114,6 +131,11 @@ impl Seat {
                 next_observer: Cell::new(0),
                 keyboards: RefCell::default(),
                 pointers: RefCell::default(),
+                touches: RefCell::default(),
+                has_touch: Cell::new(false),
+                touch_points: RefCell::default(),
+                touch_order: Cell::new(0),
+                dispatching_touch_motion: Cell::new(None),
                 cursor_container: RefCell::default(),
                 pointer_location: Cell::new(PointF::default()),
                 in_pointer_motion: Cell::new(false),
@@ -433,6 +455,11 @@ impl Seat {
             xkb.update_key(code, pressed);
             before
         };
+        let _modifiers = ScopeGuard::new(|| {
+            if self.client_xkb.borrow().modifiers() != before {
+                self.notify_keyboard_modifiers();
+            }
+        });
         let captured = self.input_method_keys.borrow().contains(&code);
         let filter = self.input_method_filter.borrow().clone();
         let accepted = (pressed || captured) && filter.is_some_and(|f| f(timestamp, code, pressed));
@@ -444,9 +471,6 @@ impl Seat {
             }
         } else if pressed || !self.input_method_keys.borrow_mut().remove(&code) {
             self.dispatch_key_to_clients(timestamp, code, pressed);
-        }
-        if self.client_xkb.borrow().modifiers() != before {
-            self.notify_keyboard_modifiers();
         }
     }
     pub fn tap_keys(&self, timestamp: Timestamp, codes: &[u32]) {
@@ -515,6 +539,157 @@ impl Seat {
         self.notify_observers(|o| o.on_cursor_changed(self));
     }
 
+    pub(super) fn add_touch(&self, touch: &Rc<Touch>) {
+        let weak = Rc::downgrade(touch);
+        let mut touches = self.touches.borrow_mut();
+        touches.retain(|t| t.strong_count() != 0);
+        if !touches.iter().any(|t| t.ptr_eq(&weak)) {
+            touches.push(weak);
+        }
+    }
+    pub(super) fn remove_touch(&self, touch: &Weak<Touch>) {
+        self.touches.borrow_mut().retain(|t| !t.ptr_eq(touch));
+    }
+    fn for_touches(&self, mut callback: impl FnMut(&Rc<Touch>)) {
+        let snapshot = self.touches.borrow().clone();
+        for weak in snapshot {
+            let live = self.touches.borrow().iter().any(|t| t.ptr_eq(&weak));
+            if live {
+                if let Some(touch) = weak.upgrade() {
+                    callback(&touch);
+                }
+            }
+        }
+    }
+    pub fn has_touch(&self) -> bool {
+        self.has_touch.get()
+    }
+    pub fn set_has_touch(&self, has_touch: bool) {
+        if self.has_touch.replace(has_touch) != has_touch {
+            self.notify_observers(|o| o.on_capabilities_changed(self));
+        }
+    }
+    pub fn on_touch_down(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        id: i32,
+        root_location: PointF,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        let gate = self.session_gate();
+        let root = super::hit_test::input_root_for(Some(tree), gate.as_deref());
+        let target = find_target_surface_in(tree, root.as_ref(), root_location).map(|t| t.surface);
+        if let Some(surface) = target {
+            let order = self.touch_order.get().wrapping_add(1);
+            self.touch_order.set(order);
+            self.touch_points.borrow_mut().insert(
+                id,
+                DeliveredTouch {
+                    surface,
+                    location: root_location,
+                    order,
+                },
+            );
+        }
+        self.for_touches(|touch| touch.on_touch_down(tree, target, timestamp, id, root_location));
+    }
+    pub fn on_touch_motion(
+        &self,
+        tree: &SurfaceHierarchy,
+        timestamp: Timestamp,
+        id: i32,
+        root_location: PointF,
+    ) {
+        if self.was_shutdown() {
+            return;
+        }
+        if let Some(point) = self.touch_points.borrow_mut().get_mut(&id) {
+            point.location = root_location;
+        }
+        let previous = self.dispatching_touch_motion.replace(Some(id));
+        let _dispatch = ScopeGuard::new(|| self.dispatching_touch_motion.set(previous));
+        self.for_touches(|touch| touch.on_touch_motion(tree, timestamp, id, root_location));
+    }
+    pub fn on_touch_up(&self, tree: &mut SurfaceHierarchy, timestamp: Timestamp, id: i32) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.touch_points.borrow_mut().remove(&id);
+        self.for_touches(|touch| touch.on_touch_up(tree, timestamp, id));
+    }
+    pub fn on_touch_cancel(&self, tree: &mut SurfaceHierarchy) {
+        if self.was_shutdown() {
+            return;
+        }
+        self.touch_points.borrow_mut().clear();
+        self.for_touches(|touch| touch.on_touch_cancel(tree));
+    }
+    pub fn touch_point_on(
+        &self,
+        tree: &SurfaceHierarchy,
+        root: Option<SurfaceId>,
+        contact: Option<i32>,
+    ) -> Option<TouchPoint> {
+        let root = root?;
+        if tree.surface(root).is_none() {
+            return None;
+        }
+        let dispatching = self.dispatching_touch_motion.get();
+        let mut newest = None;
+        let mut order = 0;
+        for (&id, point) in self.touch_points.borrow().iter() {
+            if contact.is_some_and(|c| c != id)
+                || dispatching.is_some_and(|c| c != id)
+                || tree.surface(point.surface).is_none()
+            {
+                continue;
+            }
+            let mut ancestor = Some(point.surface);
+            while let Some(s) = ancestor {
+                if s == root {
+                    break;
+                }
+                ancestor = tree.parent_surface(s);
+            }
+            if ancestor.is_none() || point.order < order {
+                continue;
+            }
+            newest = Some(TouchPoint {
+                id,
+                location: point.location,
+            });
+            order = point.order;
+        }
+        newest
+    }
+    pub fn take_touch_point(&self, tree: &mut SurfaceHierarchy, id: i32) {
+        if self.was_shutdown() || !self.touch_points.borrow().contains_key(&id) {
+            return;
+        }
+        self.for_touches(|touch| {
+            if touch.tracks(id) {
+                touch.on_touch_cancel(tree);
+            }
+        });
+        // A client cancel ends all its contacts; remove any no longer owned.
+        let live: Vec<_> = self
+            .touches
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        self.touch_points
+            .borrow_mut()
+            .retain(|&id, _| live.iter().any(|touch| touch.tracks(id)));
+    }
+    pub fn on_touch_frame(&self) {
+        if !self.was_shutdown() {
+            self.for_touches(|touch| touch.on_touch_frame());
+        }
+    }
     pub(super) fn add_pointer(&self, pointer: &Rc<Pointer>) {
         let weak = Rc::downgrade(pointer);
         let mut pointers = self.pointers.borrow_mut();

@@ -1262,3 +1262,14 @@ Wayland keyboard objects remain separate.
 
 Source DragController, Seat touch routing, selection and actual native
 Wayland protocol resources and input-manager/backend are not yet wired.
+
+## Stage 77 — Seat touch routing and contact tracking
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/seat.h/.cpp (touch registry, capability, onTouchDown/Motion/Up/Cancel/Frame, touchPointOn, takeTouchPoint) | src/input/seat.rs; src/input/touch.rs | Actual Seat weak touch-device registry, source capability change-only observer notification, single gated actual hit target per touch-down (SurfaceId checked for lifetime), ordered global contact records, original motion/up/cancel/frame routing over resource snapshot with membership checks. Source newest point on root/subsurface and contact specificity, in-dispatch moving point takes priority using existing Toolkit ScopeGuard to restore nested dispatch. Taking a point cancels every client that tracks it, then clears all contacts that have no client after cancellation. Touch now registers with Seat and unregisters on explicit shutdown/destructor. Native key-modifier notification uses source-style ScopeGuard as well. DragController special-case interception/drop/cancel still pending. |
+| tests/touch_test.cpp (Seat model contracts) | tests/seat_touch.rs | Five additional tests on actual mapped SHM scene and registered client devices: ownership and target-stable motion/frame, newest and reentrant dispatched contact on root/subsurface, cancel and orphan pruning, secure root/device shutdown, capability changes and no post-shutdown routing. Earlier touch/keyboard tests rerun. |
+
+Actual DragController/clipboard selection, InputManager and physical device
+backend, seat Wayland resources and lock-screen event-sink integration
+remain separate work. No live session claim.

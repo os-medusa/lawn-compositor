@@ -248,15 +248,15 @@ src/input/pointer_constraints.h	implemented	src/input/pointer_constraints.rs —
 src/input/pointer_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/pointer_gesture_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/relative_pointer_delegate.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
-src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; seat touch/drag/selection/device/transport pending
-src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; seat touch/drag/selection/device/transport pending
+src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; Seat touch/contact capability routing wired in Stage 77; drag/selection/device/transport pending
+src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/gesture dispatch and cursor model wired in Stage 76; Seat touch/contact capability routing wired in Stage 77; drag/selection/device/transport pending
 src/input/seat_observer.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
 src/input/session_gate.h	implemented	src/input/session_gate.rs — original restricted root/focus/activation/secure sink interface
 src/input/shortcuts_inhibition.cpp	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
 src/input/shortcuts_inhibition.h	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
-src/input/touch.cpp	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat/transport pending
-src/input/touch.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat/transport pending
-src/input/touch_delegate.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat/transport pending
+src/input/touch.cpp	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat routing wired Stage 77; transport pending
+src/input/touch.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat routing wired Stage 77; transport pending
+src/input/touch_delegate.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat routing wired Stage 77; transport pending
 src/input/touchpad_click.cpp	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
 src/input/touchpad_click.h	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
 src/input/touchpad_settings.cpp	pending	-
@@ -1093,7 +1093,7 @@ tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture group
 tests/temporary_directory.h	pending	-
 tests/text_test.cpp	pending	-
 tests/texture_grid_test.cpp	pending	-
-tests/touch_test.cpp	partial	tests/touch_and_inhibition.rs — original device-level contact/frame/cancel, ownership and actual hit subsurface; Seat contact tracking, drag/secure dispatch pending
+tests/touch_test.cpp	partial	tests/touch_and_inhibition.rs — original device-level contact/frame/cancel, ownership and actual hit subsurface; Seat contact tracking covered by tests/seat_touch.rs; drag/event sink/InputManager/secure dispatch integration pending
 tests/touchpad_click_test.cpp	ported	tests/touchpad_click.rs — original recorded two-finger cases, ellipse, moving/resting thumb and palm edge
 tests/touchpad_settings_test.cpp	pending	-
 tests/touchscreen_settings_test.cpp	pending	-

@@ -5,6 +5,7 @@
 // Upstream: chromium/src/components/exo/touch.cc, touch.h
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
+use super::seat::Seat;
 use super::{hit_test::location_in_surface, touch_delegate::TouchDelegate, types::Timestamp};
 use crate::compositor::{
     sub_surface::{SurfaceHierarchy, SurfaceId},
@@ -14,13 +15,15 @@ use lawn_toolkit::base::geometry::PointF;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 struct SurfaceCount {
     count: usize,
     observer: ObserverId,
 }
 pub struct Touch {
+    this: Weak<Touch>,
+    seat: Option<Weak<Seat>>,
     delegate: Rc<dyn TouchDelegate>,
     points: RefCell<BTreeMap<i32, SurfaceId>>,
     surface_counts: RefCell<BTreeMap<SurfaceId, SurfaceCount>>,
@@ -29,13 +32,28 @@ pub struct Touch {
 }
 impl Touch {
     pub fn new(delegate: Rc<dyn TouchDelegate>) -> Rc<Self> {
-        Rc::new(Self {
+        Self::create(None, delegate)
+    }
+    pub fn new_for_seat(seat: &Rc<Seat>, delegate: Rc<dyn TouchDelegate>) -> Rc<Self> {
+        let touch = Self::create(Some(Rc::downgrade(seat)), delegate);
+        seat.add_touch(&touch);
+        touch
+    }
+    fn create(seat: Option<Weak<Seat>>, delegate: Rc<dyn TouchDelegate>) -> Rc<Self> {
+        Rc::new_cyclic(|this| Self {
+            this: this.clone(),
+            seat,
             delegate,
             points: RefCell::default(),
             surface_counts: RefCell::default(),
             frame_pending: Cell::new(false),
             retired: Cell::new(false),
         })
+    }
+    fn remove_from_seat(&self) {
+        if let Some(seat) = self.seat.as_ref().and_then(Weak::upgrade) {
+            seat.remove_touch(&self.this);
+        }
     }
     pub fn delegate(&self) -> &Rc<dyn TouchDelegate> {
         &self.delegate
@@ -155,6 +173,7 @@ impl Touch {
         self.delegate.on_touch_destroying(self);
         self.cancel_all_touches(tree);
         self.frame_pending.set(false);
+        self.remove_from_seat();
     }
 }
 impl SurfaceObserver for Touch {
@@ -174,6 +193,7 @@ impl Drop for Touch {
         // owner drops without an explicit shutdown.
         if !self.retired.replace(true) {
             self.delegate.on_touch_destroying(self);
+            self.remove_from_seat();
         }
     }
 }
