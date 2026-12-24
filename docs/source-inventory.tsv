@@ -65,8 +65,8 @@ src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native 
 src/backend/drm/drm_backend.h	pending	-
 src/backend/drm/drm_commit_coordinator.cpp	pending	-
 src/backend/drm/drm_commit_coordinator.h	pending	-
-src/backend/drm/drm_configuration_planner.cpp	pending	-
-src/backend/drm/drm_configuration_planner.h	pending	-
+src/backend/drm/drm_configuration_planner.cpp	ported	src/backend/drm/drm_configuration_planner.rs — original preferred route search and unit-capacity maximum subset
+src/backend/drm/drm_configuration_planner.h	ported	src/backend/drm/drm_configuration_planner.rs — original CRTC/connector/plane contract
 src/backend/drm/drm_cursor.cpp	pending	-
 src/backend/drm/drm_cursor.h	pending	-
 src/backend/drm/drm_device.cpp	partial	src/backend/drm/drm_device_api.rs — native PRIME/GEM/AddFB2/CLOSEFB/RMFB and shared GBM device; atomic commit/release fence and native dumb buffer; full device pending
@@ -76,8 +76,8 @@ src/backend/drm/drm_framebuffer.cpp	ported	src/backend/drm/drm_framebuffer.rs; r
 src/backend/drm/drm_framebuffer.h	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs — native PRIME/GBM/dumb RAII and renderer BO user-data cache; actual display backend pending
 src/backend/drm/drm_hotplug_monitor.cpp	pending	-
 src/backend/drm/drm_hotplug_monitor.h	pending	-
-src/backend/drm/drm_mode_fallback_planner.cpp	pending	-
-src/backend/drm/drm_mode_fallback_planner.h	pending	-
+src/backend/drm/drm_mode_fallback_planner.cpp	ported	src/backend/drm/drm_mode_fallback_planner.rs — original bounded MST fallback and mode sort
+src/backend/drm/drm_mode_fallback_planner.h	ported	src/backend/drm/drm_mode_fallback_planner.rs — original tester/head/mode and fallback result
 src/backend/drm/drm_multi_device_planner.cpp	ported	src/backend/drm/drm_multi_device_planner.rs — original device transaction rollback, cross-GPU choice, tiled grouping and clone eligibility
 src/backend/drm/drm_multi_device_planner.h	ported	src/backend/drm/drm_multi_device_planner.rs — source policy and shared CPU copy bound
 src/backend/drm/drm_output.cpp	partial	src/backend/drm/submitted_frame.rs — original queued/pending/current frame ownership and release fences, matching flip presentation; actual output scheduler/render/native GBM pending
@@ -933,7 +933,7 @@ tests/dnd/gtk_client.py	pending	-
 tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-
 tests/dock_layout_test.cpp	pending	-
-tests/drm_configuration_planner_test.cpp	pending	-
+tests/drm_configuration_planner_test.cpp	partial	tests/drm_configuration_planner.rs — original route/fallback tests and exhaustive subset oracle; commit coordinator tests pending
 tests/drm_hotplug_monitor_test.cpp	pending	-
 tests/drm_multi_device_planner_test.cpp	ported	tests/drm_multi_device_planner.rs — original cases and invalid/overflow boundaries
 tests/drm_output_test.cpp	partial	tests/drm_page_flip_events.rs — exact event token, reverse resume, hotplug/stale handling at dispatch/presentation seam; actual frame ownership and release in tests/drm_framebuffer.rs; full scheduler/timeout/render pending

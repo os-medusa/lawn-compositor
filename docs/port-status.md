@@ -565,6 +565,19 @@ pass. The multi-device transaction policy is ported and tested; the native
 output and display configuration pipeline must supply actual prepared
 per-device test/commit/rollback closures. No multi-GPU hardware claimed.
 
+## Stage 33 — Original display route and mode fallback planners
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_configuration_planner.h/.cpp | src/backend/drm/drm_configuration_planner.rs | Original CRTC/primary plane backtracking with stable preference for currently enabled routes and the same current primary plane, distinct bounded alternatives 0–7. Original unit-capacity connector→CRTC→plane augmenting path preserves enabled priority while maximizing reachable routes, then reruns exact preference ordering. No generic display allocation policy substituted. |
+| src/backend/drm/drm_mode_fallback_planner.h/.cpp | src/backend/drm/drm_mode_fallback_planner.rs | Original stable preferred/area/refresh/key sorting and bounded BFS, affected base connector/MST branch only, never reduce internal modes, stop on nonretryable result. |
+| tests/drm_configuration_planner_test.cpp (routes/fallback subset) | tests/drm_configuration_planner.rs | 9 tests including all original route and mode fallback cases; exhaustive 512 small compatibility graphs checked against exact subset cardinality oracle; stable priority, alternatives and attempt limits. |
+
+Validation: 352 locked tests pass (9 new); locked offline check and fmt
+pass. Actual display discovery/atomic configuration must feed the route
+and fallback planners. DrmCommitCoordinator and remaining output orchestration
+are still pending.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
