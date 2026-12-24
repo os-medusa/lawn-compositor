@@ -245,9 +245,30 @@ API, not an unused dependency or replacement of Cutefish policy. The
 original driver's import-failure warning, native render resources and all
 wire-level errors are pending their respective integration.
 
+## Stage 13 — Lifetime-aware SurfaceObserver and applied color state
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/surface_observer.h; src/compositor/surface.h/.cpp (role-state hooks and destruction) | src/compositor/surface_observer.rs; src/compositor/sub_surface.rs | Weak observer registrations with stable membership ids, source-order snapshots, per-request installation before commit notification and readiness-independent request snapshots; remove held role state immediately on explicit removal, prune expired registrations, validate cached application/veto. Removing a surface from live lookup precedes destruction notification; its destroying snapshot is readable while callbacks can remove other roles/surfaces. Menu/fullscreen bars/window hints callbacks are declared but will be dispatched by those original metadata modules. |
+| src/compositor/surface.h/.cpp (applied color description) | src/compositor/surface.rs; src/compositor/sub_surface.rs | Original double-buffered metadata, notify only when description changes at application (including synchronized child). Scene texture color, Wayland color protocol and per-output selection remain pending. |
+| src/compositor/fence_watch.rs integration | src/compositor/fence_watch.rs | Use the observer-supplied exclusive hierarchy context for synchronous callback reentry; no borrowed map entry survives across callback. A captured dispatcher's nested mutation/try_read returns WouldBlock rather than a RefCell panic; nested native fence wake posts deferred advancement. Existing client work and watcher ownership remain intact. |
+| tests/surface_test.cpp; tests/commit_readiness_test.cpp; tests/color_management_protocol_test.cpp | tests/surface_observer.rs | Twelve regression tests: destruction vs live map, stable ordered snapshots and per-commit installation behind two fences, removal and expired weak observers, role-state cleanup, self-removal in installation, destruction during requests/commit (including child role teardown), color veto and synchronized apply, owner teardown, supplied reentry context and nested real epoll wake. |
+
+Validation: 167 locked tests pass (12 new); offline locked check and fmt
+pass. The observer trait is reached through SurfaceHierarchy/SurfaceDispatcher,
+not the standalone fixture Surface state. Synchronous roles use the
+provided mutable hierarchy during callbacks; do not call the outer
+dispatcher's ordinary read inside an observer (try_read reports busy).
+The original Surface pointer during destruction is represented by a
+read-only destroying snapshot with a separate stable identity. A dropped
+weak observer is skipped and pruned at the next observer operation; explicit
+remove discards outstanding held closures immediately. No dangling
+pointers or new event loop; actual Wayland roles, renderer and device
+integration remain pending.
+
 ## Next work
 
-1. Port lifetime-aware SurfaceObserver dispatch and remaining original scene nodes.
+1. Port the remaining original scene nodes, renderer draw/capture traversal and DamageTracker; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and

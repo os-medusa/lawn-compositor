@@ -80,7 +80,14 @@ impl Inner {
 
     fn advance(self: &Rc<Self>) {
         let _client_work = ClientWorkScope::new();
-        self.tree.borrow_mut().apply_ready_commits();
+        let Ok(mut tree) = self.tree.try_borrow_mut() else {
+            // An observer may run a nested event-loop dispatch. The outer
+            // operation still owns the tree; advance on the next loop turn.
+            self.post_advance();
+            return;
+        };
+        tree.apply_ready_commits();
+        drop(tree);
         if let Err(err) = self.sync_watches() {
             *self.last_error.borrow_mut() = Some(err);
         }
@@ -110,8 +117,10 @@ impl Drop for Inner {
 
 /// Single-threaded owner for protocol dispatch and the native event loop.
 /// Pending requests and role destruction are routed through mutate(), so
-/// watches cannot outlive their owned fences. Callbacks must not reenter the
-/// currently borrowed tree; lifetime-aware observer dispatch is a later step.
+/// watches cannot outlive their owned fences. SurfaceObserver callbacks use
+/// the &mut SurfaceHierarchy supplied to them for synchronous reentry. A
+/// nested dispatcher mutation is rejected rather than panicking; a nested
+/// fence wake is deferred to the next loop turn.
 #[derive(Clone)]
 pub struct SurfaceDispatcher(Rc<Inner>);
 impl SurfaceDispatcher {
@@ -128,12 +137,26 @@ impl SurfaceDispatcher {
     pub fn read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> T {
         read(&self.0.tree.borrow())
     }
+    pub fn try_read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> io::Result<T> {
+        let tree = self
+            .0
+            .tree
+            .try_borrow()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        Ok(read(&tree))
+    }
     /// Watch installation errors are returned; the commit remains held and
     /// never samples client storage because a watch failed. Detach wakeup is
     /// posted, matching the original destruction/protocol request boundary.
     pub fn mutate<T>(&self, edit: impl FnOnce(&mut SurfaceHierarchy) -> T) -> io::Result<T> {
         let _client_work = ClientWorkScope::new();
-        let result = edit(&mut self.0.tree.borrow_mut());
+        let mut tree = self
+            .0
+            .tree
+            .try_borrow_mut()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let result = edit(&mut tree);
+        drop(tree);
         self.0.sync_watches()?;
         if self.0.tree.borrow().has_held_commits() {
             self.0.post_advance();

@@ -9,8 +9,10 @@
 //! the destruction of either endpoint. Scene node ownership and native event
 //! loop/observer dispatch are integrated separately.
 use super::surface::{CommitRequest, Surface};
+use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
 use lawn_toolkit::base::{geometry::Point, region::Region};
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SurfaceId(u64);
@@ -34,6 +36,7 @@ enum Request {
     Commit {
         state: CommitRequest,
         layout: Vec<SubSurfaceEntry>,
+        role_state: RoleState,
     },
     CommitBehavior {
         role: SubSurfaceId,
@@ -68,6 +71,7 @@ struct HierarchySurface {
     hidden: bool,
     hit_test_region: Region,
     held: VecDeque<HeldCommit>,
+    observers: Vec<ObserverEntry>,
 }
 
 impl HierarchySurface {
@@ -89,6 +93,7 @@ impl HierarchySurface {
             hidden: false,
             hit_test_region: Region::default(),
             held: VecDeque::new(),
+            observers: Vec::new(),
         }
     }
 }
@@ -100,7 +105,9 @@ pub struct SurfaceHierarchy {
     next_surface: u64,
     next_role: u64,
     commit_sequence: u64,
+    next_observer: u64,
     surfaces: BTreeMap<SurfaceId, HierarchySurface>,
+    destroying: BTreeMap<SurfaceId, HierarchySurface>,
     roles: BTreeMap<SubSurfaceId, SubSurface>,
 }
 
@@ -118,6 +125,110 @@ impl SurfaceHierarchy {
     pub fn surface_mut(&mut self, id: SurfaceId) -> Option<&mut Surface> {
         self.surfaces.get_mut(&id).map(|s| &mut s.surface)
     }
+    /// Live registrations are weak; a role owner can destroy itself or
+    /// another owner without leaving a dangling observer pointer.
+    pub fn add_surface_observer(
+        &mut self,
+        surface: SurfaceId,
+        observer: &Rc<dyn SurfaceObserver>,
+    ) -> Option<ObserverId> {
+        self.prune_surface_observers(surface);
+        let state = self.surfaces.get_mut(&surface)?;
+        let weak = Rc::downgrade(observer);
+        if let Some(entry) = state
+            .observers
+            .iter()
+            .find(|entry| entry.observer.ptr_eq(&weak))
+        {
+            return Some(entry.id);
+        }
+        self.next_observer += 1;
+        let id = ObserverId(self.next_observer);
+        state.observers.push(ObserverEntry { id, observer: weak });
+        Some(id)
+    }
+
+    /// May be called by a destroying observer. Held role state is discarded
+    /// immediately, even if the acquire fence has not signalled.
+    pub fn remove_surface_observer(&mut self, surface: SurfaceId, observer: ObserverId) {
+        if let Some(state) = self
+            .surfaces
+            .get_mut(&surface)
+            .or_else(|| self.destroying.get_mut(&surface))
+        {
+            state.observers.retain(|entry| entry.id != observer);
+            for held in &mut state.held {
+                if let Request::Commit { role_state, .. } = &mut held.request {
+                    role_state.retain(|(owner, _)| *owner != observer);
+                }
+            }
+        }
+    }
+
+    fn prune_surface_observers(&mut self, surface: SurfaceId) {
+        let stale: Vec<_> = self
+            .surfaces
+            .get(&surface)
+            .or_else(|| self.destroying.get(&surface))
+            .map(|state| {
+                state
+                    .observers
+                    .iter()
+                    .filter(|entry| entry.observer.strong_count() == 0)
+                    .map(|entry| entry.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in stale {
+            self.remove_surface_observer(surface, id);
+        }
+    }
+
+    fn observer_ids(&mut self, surface: SurfaceId) -> Vec<ObserverId> {
+        self.prune_surface_observers(surface);
+        self.surfaces
+            .get(&surface)
+            .or_else(|| self.destroying.get(&surface))
+            .map(|state| state.observers.iter().map(|entry| entry.id).collect())
+            .unwrap_or_default()
+    }
+
+    fn observer(
+        &self,
+        surface: SurfaceId,
+        observer: ObserverId,
+    ) -> Option<Rc<dyn SurfaceObserver>> {
+        self.surfaces
+            .get(&surface)
+            .or_else(|| self.destroying.get(&surface))?
+            .observers
+            .iter()
+            .find(|entry| entry.id == observer)?
+            .observer
+            .upgrade()
+    }
+
+    pub fn has_surface_observer(&self, surface: SurfaceId, observer: ObserverId) -> bool {
+        self.observer(surface, observer).is_some()
+    }
+
+    /// The surface is no longer in the live compositor list while this
+    /// snapshot remains readable by on_surface_destroying.
+    pub fn destroying_surface(&self, id: SurfaceId) -> Option<&Surface> {
+        self.destroying.get(&id).map(|state| &state.surface)
+    }
+
+    pub fn notify_output_scale_changed(&mut self, id: SurfaceId) {
+        for observer in self.observer_ids(id) {
+            if !self.surfaces.contains_key(&id) {
+                return;
+            }
+            if let Some(observer) = self.observer(id, observer) {
+                observer.on_scale_factor_changed(self, id);
+            }
+        }
+    }
+
     pub fn parent_surface(&self, id: SurfaceId) -> Option<SurfaceId> {
         self.surfaces
             .get(&id)?
@@ -211,38 +322,51 @@ impl SurfaceHierarchy {
     }
 
     pub fn destroy_surface(&mut self, id: SurfaceId) {
-        let Some(s) = self.surfaces.get(&id) else {
+        let Some(state) = self.surfaces.remove(&id) else {
             return;
         };
-        let own_role = s.role;
-        let children: Vec<_> = s
+        // Out of the compositor's live list before any callback. Membership
+        // stays available until destruction observers have run.
+        self.destroying.insert(id, state);
+        for observer in self.observer_ids(id) {
+            if let Some(observer) = self.observer(id, observer) {
+                observer.on_surface_destroying(self, id);
+            }
+        }
+        let Some(mut state) = self.destroying.remove(&id) else {
+            return;
+        };
+        let own_role = state.role;
+        let children: Vec<_> = state
             .pending_layout
             .iter()
-            .filter(|e| e.surface != id)
-            .map(|e| e.surface)
+            .filter(|entry| entry.surface != id)
+            .map(|entry| entry.surface)
             .collect();
         if let Some(role_id) = own_role {
             if let Some(parent) = self.role_parent(role_id) {
                 self.remove_child(parent, id);
             }
-            let role = self.roles.get_mut(&role_id).expect("live role");
-            role.surface = None;
-            role.parent = None;
+            // A destroying observer may itself have removed the role.
+            if let Some(role) = self.roles.get_mut(&role_id) {
+                role.surface = None;
+                role.parent = None;
+            }
         }
         for child in children {
             if let Some(role_id) = self.surfaces.get(&child).and_then(|s| s.role) {
                 if let Some(role) = self.roles.get_mut(&role_id) {
-                    role.parent = None;
+                    if role.parent == Some(id) {
+                        role.parent = None;
+                    }
                 }
             }
             self.update_mapping(child);
         }
-        // Dropping the ordered requests cancels outstanding fences, buffer
-        // claims, releases and callbacks with the existing Surface guards.
-        if let Some(mut s) = self.surfaces.remove(&id) {
-            s.held.clear();
-            drop(s);
-        }
+        // Dropping the held requests cancels outstanding fences, buffer
+        // claims, releases and callbacks with the existing guards.
+        state.held.clear();
+        drop(state);
     }
 
     pub fn set_position(&mut self, role: SubSurfaceId, position: Point) {
@@ -414,25 +538,73 @@ impl SurfaceHierarchy {
         let Some(s) = self.surfaces.get_mut(&id) else {
             return;
         };
-        // Always cache first; the hierarchy traversal decides when to apply.
-        let Some(state) = s.surface.take_commit_request(true) else {
-            return;
-        };
+        // Snapshot state and sequence before external observers, as in the
+        // original request. No mutable map entry is held during callbacks.
+        let state = s.surface.take_commit_request(true);
         let layout = s.pending_layout.clone();
-        self.enqueue(id, Request::Commit { state, layout });
+        self.commit_sequence += 1;
+        let sequence = self.commit_sequence;
+        let mut role_state = Vec::new();
+        for observer in self.observer_ids(id) {
+            if !self.surfaces.contains_key(&id) {
+                return;
+            }
+            if let Some(owner) = self.observer(id, observer) {
+                if let Some(install) = owner.on_surface_commit_requested(self, id) {
+                    if self.has_surface_observer(id, observer) {
+                        role_state.push((observer, install));
+                    }
+                }
+            }
+        }
+        if state.wait_failed || !self.surfaces.contains_key(&id) {
+            return;
+        }
+        role_state.retain(|(owner, _)| self.has_surface_observer(id, *owner));
+        self.enqueue_with_sequence(
+            id,
+            sequence,
+            Request::Commit {
+                state,
+                layout,
+                role_state,
+            },
+        );
         self.apply_ready_root(self.root_surface(id));
     }
 
     fn enqueue(&mut self, id: SurfaceId, request: Request) {
         self.commit_sequence += 1;
-        self.surfaces
-            .get_mut(&id)
-            .expect("live surface")
-            .held
-            .push_back(HeldCommit {
-                sequence: self.commit_sequence,
-                request,
-            });
+        self.enqueue_with_sequence(id, self.commit_sequence, request);
+    }
+
+    fn enqueue_with_sequence(&mut self, id: SurfaceId, sequence: u64, request: Request) {
+        let held = &mut self.surfaces.get_mut(&id).expect("live surface").held;
+        // Reentry can allocate a newer request while the older one is being
+        // observed. Keep the source request sequence in the held queue.
+        let index = held.partition_point(|entry| entry.sequence < sequence);
+        held.insert(index, HeldCommit { sequence, request });
+    }
+
+    fn notify_commit(&mut self, id: SurfaceId, mut role_state: RoleState) {
+        for observer in self.observer_ids(id) {
+            if !self.surfaces.contains_key(&id) {
+                return;
+            }
+            if self.observer(id, observer).is_none() {
+                continue;
+            }
+            if let Some(index) = role_state.iter().position(|(owner, _)| *owner == observer) {
+                let (_, install) = role_state.remove(index);
+                install(self, id);
+            }
+            if !self.surfaces.contains_key(&id) {
+                return;
+            }
+            if let Some(owner) = self.observer(id, observer) {
+                owner.on_surface_commit(self, id);
+            }
+        }
     }
 
     pub fn set_commit_behavior(&mut self, id: SubSurfaceId, synchronized: bool) {
@@ -496,6 +668,7 @@ impl SurfaceHierarchy {
                 Request::Commit {
                     mut state,
                     mut layout,
+                    role_state,
                 } => {
                     // Roles can be added or removed while the snapshot waits.
                     // Preserve positions from the snapshot, not later requests.
@@ -511,6 +684,7 @@ impl SurfaceHierarchy {
                     if !self.is_synchronized(id) {
                         self.commit_desynchronized(id);
                     }
+                    self.notify_commit(id, role_state);
                 }
             }
         }
@@ -520,18 +694,34 @@ impl SurfaceHierarchy {
         self.commit_surface_hierarchy(self.root_surface(id), false);
     }
     fn commit_surface_hierarchy(&mut self, id: SurfaceId, mut synchronized: bool) {
-        if self.surfaces[&id].surface.needs_commit_surface()
-            && (synchronized || !self.is_synchronized(id))
-        {
+        let Some(surface) = self.surfaces.get(&id) else {
+            return;
+        };
+        if surface.surface.needs_commit_surface() && (synchronized || !self.is_synchronized(id)) {
+            for observer in self.observer_ids(id) {
+                if !self.surfaces.contains_key(&id) {
+                    return;
+                }
+                if let Some(owner) = self.observer(id, observer) {
+                    if !owner.on_surface_state_applying(self, id) {
+                        return;
+                    }
+                }
+            }
+            if !self.surfaces.contains_key(&id) {
+                return;
+            }
             synchronized = true;
-            let (old, new) = {
+            let (old, new, colors_changed) = {
                 let s = self.surfaces.get_mut(&id).expect("live surface");
                 if s.surface.cached_attachment_pending() {
                     s.moved_ahead_of_content = false;
                 }
+                let previous_color = s.surface.color_description();
                 s.surface.apply_cached_state();
+                let colors_changed = previous_color != s.surface.color_description();
                 let old = std::mem::replace(&mut s.layout, s.cached_layout.clone());
-                (old, s.layout.clone())
+                (old, s.layout.clone(), colors_changed)
             };
             for entry in &new {
                 if entry.surface == id {
@@ -549,8 +739,21 @@ impl SurfaceHierarchy {
                     child.position = entry.position;
                 }
             }
+            if colors_changed {
+                for observer in self.observer_ids(id) {
+                    if !self.surfaces.contains_key(&id) {
+                        return;
+                    }
+                    if let Some(owner) = self.observer(id, observer) {
+                        owner.on_surface_color_description_changed(self, id);
+                    }
+                }
+            }
         }
-        let children: Vec<_> = self.surfaces[&id]
+        let Some(surface) = self.surfaces.get(&id) else {
+            return;
+        };
+        let children: Vec<_> = surface
             .layout
             .iter()
             .filter(|e| e.surface != id)
@@ -558,6 +761,9 @@ impl SurfaceHierarchy {
             .collect();
         for child in children {
             self.commit_surface_hierarchy(child, synchronized);
+            if !self.surfaces.contains_key(&id) {
+                return;
+            }
         }
         self.update_hit_region(id);
         self.update_mapping(id);
@@ -616,6 +822,17 @@ impl SurfaceHierarchy {
                 return;
             }
             s.surface.frame_submitted(generation, visible);
+        }
+    }
+}
+
+// Destruction of the compositor's owner also destroys its live surfaces,
+// including the observer notification contract. A callback may remove a
+// different surface, so always select the next live identity afresh.
+impl Drop for SurfaceHierarchy {
+    fn drop(&mut self) {
+        while let Some(id) = self.surfaces.keys().next().copied() {
+            self.destroy_surface(id);
         }
     }
 }

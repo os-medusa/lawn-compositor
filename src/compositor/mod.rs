@@ -8,3 +8,4 @@ pub mod shm_pool;
 pub mod sub_surface;
 pub mod surface;
 pub mod surface_mapping;
+pub mod surface_observer;

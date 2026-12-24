@@ -6,12 +6,13 @@
 
 //! Surface's buffer attachment, commit state, damage and frame callbacks.
 //! SubSurface hierarchy ordering lives in sub_surface.rs; scene nodes, protocol
-//! observers and DRM timeline events are not yet connected.
+//! observers (through SurfaceHierarchy) and DRM timeline events are integrated separately.
 use super::{
     buffer::{Buffer, BufferRelease, ShmBuffer},
     surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
 };
 use crate::render::{
+    color_description::ColorDescription,
     presentation::{PresentationContent, PresentationResult, PresentationSubmission},
     sync_fence::SyncFence,
     texture::PixelFormat,
@@ -75,6 +76,7 @@ struct State {
     offset: Point,
     opaque_region: Region,
     input_region: Option<Region>,
+    color_description: ColorDescription,
 }
 
 /// Weak, so destroying a committed wl_buffer does not erase the size.
@@ -128,6 +130,7 @@ pub(super) struct CommitRequest {
     fences: Vec<SyncFence>,
     synchronized: bool,
     presentation: Option<Rc<PresentationContent>>,
+    pub(super) wait_failed: bool,
 }
 
 impl CommitRequest {
@@ -269,6 +272,12 @@ impl Surface {
     pub fn set_client_scale(&mut self, scale: f64) {
         self.pending.basic.mapping.set_client_scale(scale);
     }
+    pub fn set_color_description(&mut self, description: ColorDescription) {
+        self.pending.basic.color_description = description;
+    }
+    pub fn color_description(&self) -> ColorDescription {
+        self.current.basic.color_description
+    }
     pub fn set_buffer_transform(&mut self, transform: Transform) {
         self.pending.basic.mapping.buffer_transform = transform;
     }
@@ -401,7 +410,8 @@ impl Surface {
     }
 
     fn commit_request(&mut self, synchronized: bool) {
-        if let Some(request) = self.take_commit_request(synchronized) {
+        let request = self.take_commit_request(synchronized);
+        if !request.wait_failed {
             self.held_commits.push_back(request);
             self.apply_ready_commits();
         }
@@ -409,7 +419,7 @@ impl Surface {
 
     // The hierarchy snapshots pending state before waiting for an older
     // commit anywhere in the same subsurface tree.
-    pub(super) fn take_commit_request(&mut self, synchronized: bool) -> Option<CommitRequest> {
+    pub(super) fn take_commit_request(&mut self, synchronized: bool) -> CommitRequest {
         let state = std::mem::take(&mut self.pending);
         self.pending.basic = state.basic.clone();
         self.pending.basic.offset = Point::default();
@@ -426,20 +436,22 @@ impl Surface {
             fences: Vec::new(),
             synchronized,
             presentation: self.pending_presentation.take(),
+            wait_failed: false,
         };
         if let Some(buffer) = &request.buffer {
             if request.state.acquire_fence.is_valid() {
                 let wait = request.state.acquire_fence.duplicate();
                 // A failed duplicate is not a completed acquire.
                 if !wait.is_valid() {
-                    return None;
+                    request.wait_failed = true;
+                } else {
+                    request.fences.push(wait);
                 }
-                request.fences.push(wait);
             } else {
                 request.fences = buffer.implicit_fences();
             }
         }
-        Some(request)
+        request
     }
 
     pub fn apply_ready_commits(&mut self) {

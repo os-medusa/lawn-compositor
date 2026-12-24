@@ -122,9 +122,9 @@ src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mma
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
 src/compositor/sub_surface.cpp	partial	src/compositor/sub_surface.rs (role, hierarchy, position/stacking, sync; scene/protocol integration pending)
 src/compositor/sub_surface.h	partial	src/compositor/sub_surface.rs (stable role identity and lifecycle)
-src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs (state, mapping, hierarchy, epoll readiness, damage, feedback; observers, scene, GPU, protocol pending); DMA-BUF imported texture and scanout attribute accessors
-src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs (partial Surface, coordinates, hierarchy); DMA-BUF imported texture and scanout attribute accessors
-src/compositor/surface_observer.h	pending	-
+src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs (state, mapping, hierarchy, epoll readiness, damage, feedback and core observer dispatch; scene, metadata, GPU, protocol pending); DMA-BUF imported texture and scanout attribute accessors
+src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs (partial Surface, coordinates, hierarchy and color state/observer hooks); DMA-BUF imported texture and scanout attribute accessors
+src/compositor/surface_observer.h	partial	src/compositor/surface_observer.rs; src/compositor/sub_surface.rs — requested/install/commit, veto, color, scale and destroying hooks; menu/bars/hints dispatch pending
 src/computer_control/controller.cpp	pending	-
 src/computer_control/controller.h	pending	-
 src/computer_control/permission_consent.cpp	pending	-
@@ -902,8 +902,8 @@ tests/chromeos_display_layout_test.cpp	pending	-
 tests/client_tracker_test.cpp	pending	-
 tests/clipboard_protocol_test.cpp	pending	-
 tests/clipboard_test_util.h	pending	-
-tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs — common output encoding only; wire protocol and HDR composition pending
-tests/commit_readiness_test.cpp	partial	tests/surface.rs; tests/sub_surface.rs; tests/fence_watch.rs (native poll/epoll, root-local ordering, detach; observers and DRM timeline pending)
+tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
+tests/commit_readiness_test.cpp	partial	tests/surface.rs; tests/sub_surface.rs; tests/fence_watch.rs (native poll/epoll, root-local ordering, detach, held role-state/observer lifecycle; DRM timeline pending)
 tests/computer_control_test.cpp	pending	-
 tests/core_test.cpp	pending	-
 tests/cursor_test.cpp	pending	-
@@ -1086,7 +1086,7 @@ tests/status_item_protocol_test.cpp	pending	-
 tests/sub_surface_test.cpp	partial	tests/sub_surface.rs (role/layout/hierarchy and native SHM fixtures; scene rendering pending)
 tests/subsurface_output_protocol_test.cpp	pending	-
 tests/surface_blur_protocol_test.cpp	pending	-
-tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs (state, SHM, mapping, callbacks; GPU/scene/protocol pending)
+tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs; tests/surface_observer.rs (state, SHM, mapping, callbacks and destruction; GPU/scene/protocol pending)
 tests/switcher_gpu_pixel_test.cpp	pending	-
 tests/switcher_view_test.cpp	pending	-
 tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture groups and reentrant releases; hardware tests pending
