@@ -228,6 +228,17 @@ impl ProtocolState {
             .identifies(resource)
             .then(|| binding.pointer.clone())
     }
+    pub(super) fn pointer_for_cursor_serial(
+        &self,
+        resource: &wl_pointer::WlPointer,
+        serial: u32,
+    ) -> Option<Rc<Pointer>> {
+        let adapter = self.seats.get(&resource.data::<SeatData>()?.0)?;
+        let pointers = adapter.pointers.borrow();
+        let binding = pointers.get(&resource.id())?;
+        (binding.reference.identifies(resource) && binding.delegate.accepts_cursor_serial(serial))
+            .then(|| binding.pointer.clone())
+    }
 }
 impl GlobalDispatch<wl_seat::WlSeat, SeatData> for ProtocolState {
     fn bind(

@@ -1470,3 +1470,15 @@ selection core retains opaque byte semantics.
 Generated Rust Wayland strings expose valid UTF-8 names; existing core
 retains opaque byte semantics. Real desktop clipboard manager, system drag
 integration and xdg-toplevel-drag protocol are separate.
+
+## Stage 95 — Native relative pointer, gestures and cursor shape
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/zwp_relative_pointer_manager.h/.cpp | src/wayland/protocols/zwp_relative_pointer_manager.rs | Generated native v1 manager and actual Pointer delegate list, weak native and model lifetime, timestamp microseconds split high/low, accelerated delta client-scale and unaccelerated device units unchanged. Multiple extensions independent of manager or pointer release. |
+| src/wayland/protocols/zwp_pointer_gestures.h/.cpp | src/wayland/protocols/zwp_pointer_gestures.rs | Generated native v3 swipe, pinch and hold actual Pointer gesture delegates. Source native serial tracker, monotonic ms, same-client surface, scaled swipe/pinch delta, pinch scale/rotation and cancel/end, hold no update. Native children independent of manager and made inert by actual pointer destruction. |
+| src/wayland/protocols/cursor_shape.h/.cpp | src/wayland/protocols/cursor_shape.rs; wl_seat.rs | Generated native v1 only, all 34 CSS shape numbers validated with safe explicit enum mapping, current original pointer enter serial/role/hide replacement. Weak native pointer identity; valid requests after pointer release inert, invalid shape still fatal, tablet device inert. |
+| tests/seat_protocol_test.cpp (relative/gesture/cursor cases) | tests/wl_shm_protocol.rs | Two real native wire tests; duplicate relative delegates and partial removal, fractional scaled delta/raw delta, high microsecond words and same-position/no-zero motion; all gesture kinds and explicit/surface cancellation, actual serial types, manager and pointer teardown; cursor image to shape to hide, wrong/stale/current serial, release-inert valid shape and exact invalid shape error on inert device. |
+
+Native constraints and shortcuts inhibition remain separate and must use
+the same existing pointer/seat model.

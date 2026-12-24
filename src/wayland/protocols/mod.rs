@@ -2,6 +2,7 @@
 //! Native protocol adapter state. Wayland resources carry only stable
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
+pub mod cursor_shape;
 pub mod primary_selection;
 mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
@@ -15,6 +16,8 @@ pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
 pub mod wp_presentation;
 pub mod wp_viewporter;
+pub mod zwp_pointer_gestures;
+pub mod zwp_relative_pointer_manager;
 
 use crate::{
     compositor::{
@@ -41,6 +44,9 @@ pub struct ProtocolState {
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
+    relative_pointers: HashMap<ObjectId, Rc<zwp_relative_pointer_manager::RelativeWire>>,
+    pointer_gestures: HashMap<ObjectId, Rc<zwp_pointer_gestures::GestureWire>>,
+    cursor_shape_devices: HashMap<ObjectId, cursor_shape::ShapeDevice>,
     primary_sources: HashMap<ObjectId, primary_selection::PrimarySource>,
     primary_devices: HashMap<primary_selection::DeviceId, Rc<primary_selection::PrimaryDevice>>,
     next_primary_device: u64,
@@ -67,6 +73,9 @@ impl ProtocolState {
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
+            relative_pointers: HashMap::new(),
+            pointer_gestures: HashMap::new(),
+            cursor_shape_devices: HashMap::new(),
             primary_sources: HashMap::new(),
             primary_devices: HashMap::new(),
             next_primary_device: 0,

@@ -42,6 +42,7 @@ struct ClientState {
     presentation_events: Vec<FeedbackEvent>,
     surface_outputs: Vec<bool>,
     input: Vec<InputEvent>,
+    pointer_ext: Vec<PointerExtEvent>,
     primary_events: Vec<PrimaryEvent>,
     primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
     data_events: Vec<DataEvent>,
@@ -4649,5 +4650,650 @@ fn real_wl_data_device_manager_refuses_a_different_native_seat() {
     assert!(second.selection().source().is_none());
     go.send(()).unwrap();
     fixture.recv(&rx);
+    client.join().unwrap();
+}
+
+use lawn_compositor::input::pointer_gesture_delegate::GestureType;
+use wayland_protocols::wp::{
+    cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1 as shape_device, wp_cursor_shape_manager_v1 as shape_manager,
+    },
+    pointer_gestures::zv1::client::{
+        zwp_pointer_gesture_hold_v1 as gesture_hold, zwp_pointer_gesture_pinch_v1 as gesture_pinch,
+        zwp_pointer_gesture_swipe_v1 as gesture_swipe, zwp_pointer_gestures_v1 as gesture_manager,
+    },
+    relative_pointer::zv1::client::{
+        zwp_relative_pointer_manager_v1 as relative_manager,
+        zwp_relative_pointer_v1 as relative_pointer,
+    },
+};
+#[derive(Clone, Debug, PartialEq)]
+enum PointerExtEvent {
+    Relative(u32, u32, f64, f64, f64, f64),
+    Begin(GestureType, u32, u32, u32),
+    Swipe(u32, f64, f64),
+    Pinch(u32, f64, f64, f64, f64),
+    End(GestureType, u32, u32, bool),
+}
+input_dispatch!(
+    relative_manager,
+    ZwpRelativePointerManagerV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+input_dispatch!(
+    gesture_manager,
+    ZwpPointerGesturesV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+input_dispatch!(
+    shape_manager,
+    WpCursorShapeManagerV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+input_dispatch!(
+    shape_device,
+    WpCursorShapeDeviceV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+impl wayland_client::Dispatch<relative_pointer::ZwpRelativePointerV1, ()> for ClientState {
+    fn event(
+        s: &mut Self,
+        _: &relative_pointer::ZwpRelativePointerV1,
+        e: relative_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let relative_pointer::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } = e
+        {
+            s.pointer_ext.push(PointerExtEvent::Relative(
+                utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel,
+            ));
+        }
+    }
+}
+impl wayland_client::Dispatch<gesture_swipe::ZwpPointerGestureSwipeV1, ()> for ClientState {
+    fn event(
+        s: &mut Self,
+        _: &gesture_swipe::ZwpPointerGestureSwipeV1,
+        e: gesture_swipe::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            gesture_swipe::Event::Begin {
+                serial,
+                time,
+                fingers,
+                ..
+            } => s.pointer_ext.push(PointerExtEvent::Begin(
+                GestureType::Swipe,
+                serial,
+                time,
+                fingers,
+            )),
+            gesture_swipe::Event::Update { time, dx, dy } => {
+                s.pointer_ext.push(PointerExtEvent::Swipe(time, dx, dy))
+            }
+            gesture_swipe::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => s.pointer_ext.push(PointerExtEvent::End(
+                GestureType::Swipe,
+                serial,
+                time,
+                cancelled != 0,
+            )),
+            _ => {}
+        }
+    }
+}
+impl wayland_client::Dispatch<gesture_pinch::ZwpPointerGesturePinchV1, ()> for ClientState {
+    fn event(
+        s: &mut Self,
+        _: &gesture_pinch::ZwpPointerGesturePinchV1,
+        e: gesture_pinch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            gesture_pinch::Event::Begin {
+                serial,
+                time,
+                fingers,
+                ..
+            } => s.pointer_ext.push(PointerExtEvent::Begin(
+                GestureType::Pinch,
+                serial,
+                time,
+                fingers,
+            )),
+            gesture_pinch::Event::Update {
+                time,
+                dx,
+                dy,
+                scale,
+                rotation,
+            } => s
+                .pointer_ext
+                .push(PointerExtEvent::Pinch(time, dx, dy, scale, rotation)),
+            gesture_pinch::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => s.pointer_ext.push(PointerExtEvent::End(
+                GestureType::Pinch,
+                serial,
+                time,
+                cancelled != 0,
+            )),
+            _ => {}
+        }
+    }
+}
+impl wayland_client::Dispatch<gesture_hold::ZwpPointerGestureHoldV1, ()> for ClientState {
+    fn event(
+        s: &mut Self,
+        _: &gesture_hold::ZwpPointerGestureHoldV1,
+        e: gesture_hold::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            gesture_hold::Event::Begin {
+                serial,
+                time,
+                fingers,
+                ..
+            } => s.pointer_ext.push(PointerExtEvent::Begin(
+                GestureType::Hold,
+                serial,
+                time,
+                fingers,
+            )),
+            gesture_hold::Event::End {
+                serial,
+                time,
+                cancelled,
+            } => s.pointer_ext.push(PointerExtEvent::End(
+                GestureType::Hold,
+                serial,
+                time,
+                cancelled != 0,
+            )),
+            _ => {}
+        }
+    }
+}
+#[test]
+fn real_relative_pointer_and_gestures_scale_time_and_resource_lifetime() {
+    use lawn_compositor::wayland::serial_tracker::EventType;
+    use lawn_compositor::{
+        input::{
+            pointer_gesture_delegate::GestureUpdate, relative_pointer_delegate::RelativeMotion,
+            seat::Seat,
+        },
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+            zwp_pointer_gestures::create_pointer_gestures_global,
+            zwp_relative_pointer_manager::create_relative_pointer_manager_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::PointF;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_relative_pointer_manager_global(&server.handle());
+    create_pointer_gestures_global(&server.handle());
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let (s, peer) = UnixStream::pair().unwrap();
+    let client_id = fixture.server.insert_client(s).unwrap().id();
+    fixture.server.set_client_scale(&client_id, 2.);
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let pointer = seat.get_pointer(&q.handle(), ());
+        let relative: relative_manager::ZwpRelativePointerManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let a = relative.get_relative_pointer(&pointer, &q.handle(), ());
+        let b = relative.get_relative_pointer(&pointer, &q.handle(), ());
+        relative.destroy();
+        let gestures: gesture_manager::ZwpPointerGesturesV1 =
+            globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let swipe = gestures.get_swipe_gesture(&pointer, &q.handle(), ());
+        let pinch = gestures.get_pinch_gesture(&pointer, &q.handle(), ());
+        let hold = gestures.get_hold_gesture(&pointer, &q.handle(), ());
+        gestures.release();
+        let surface = comp.create_surface(&q.handle(), ());
+        let f = file(40 * 40 * 4);
+        let pool = shm.create_pool(f.as_fd(), 40 * 40 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 40, 40, 160, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(Vec::new()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.pointer_ext)).unwrap();
+        a.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(Vec::new()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.pointer_ext)).unwrap();
+        // During the hold, destroying the actual focused surface cancels
+        // the gesture. Linked extension objects remain until their own destroy.
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.pointer_ext)).unwrap();
+        permit.recv().unwrap();
+        pointer.release();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.pointer_ext)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.pointer_ext)).unwrap();
+        b.destroy();
+        swipe.destroy();
+        pinch.destroy();
+        hold.destroy();
+        seat.release();
+        buffer.destroy();
+        pool.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(Vec::new()).unwrap();
+    });
+    fixture.recv(&rx);
+    let id = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    let motion = RelativeMotion {
+        delta: PointF::new(1.25, -2.5),
+        unaccelerated: PointF::new(3., -4.),
+    };
+    let usec = 0x1_0000_0012i64;
+    dispatcher
+        .mutate(|tree| {
+            tree.reparent_surface_node(id, Some(&scene.root().reference()));
+            seat.on_pointer_motion(tree, usec * 1000, PointF::new(4., 5.), Some(&motion));
+            // A same-position relative event is still delivered, a zero delta is not.
+            seat.on_pointer_motion(tree, (usec + 1) * 1000, PointF::new(4., 5.), Some(&motion));
+            seat.on_pointer_motion(
+                tree,
+                (usec + 2) * 1000,
+                PointF::new(4., 5.),
+                Some(&RelativeMotion::default()),
+            );
+            seat.on_pointer_gesture_begin(
+                tree,
+                2_000_000,
+                PointF::new(4., 5.),
+                GestureType::Swipe,
+                3,
+            );
+            seat.on_pointer_gesture_update(
+                3_000_000,
+                GestureType::Swipe,
+                &GestureUpdate {
+                    delta: PointF::new(2., -3.),
+                    ..Default::default()
+                },
+            );
+            seat.on_pointer_gesture_end(4_000_000, GestureType::Swipe, false);
+            seat.on_pointer_gesture_begin(
+                tree,
+                5_000_000,
+                PointF::new(4., 5.),
+                GestureType::Pinch,
+                2,
+            );
+            seat.on_pointer_gesture_update(
+                6_000_000,
+                GestureType::Pinch,
+                &GestureUpdate {
+                    delta: PointF::new(-1., 4.),
+                    scale: 1.25,
+                    rotation: 15.,
+                    ..Default::default()
+                },
+            );
+            seat.on_pointer_gesture_end(7_000_000, GestureType::Pinch, true);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    let events = fixture.recv(&rx);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == PointerExtEvent::Relative(1, 0x12, 2.5, -5., 3., -4.))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == PointerExtEvent::Relative(1, 0x13, 2.5, -5., 3., -4.))
+            .count(),
+        2
+    );
+    assert!(events.contains(&PointerExtEvent::Swipe(3, 4., -6.)));
+    assert!(events.contains(&PointerExtEvent::Pinch(6, -2., 8., 1.25, 15.)));
+    let gestures: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            PointerExtEvent::Begin(k, s, t, f) => {
+                assert_eq!(
+                    fixture.server.serial_tracker().event_type(*s),
+                    Some(EventType::OtherEvent)
+                );
+                Some((*k, *t, *f as i32))
+            }
+            PointerExtEvent::End(k, s, t, c) => {
+                assert_eq!(
+                    fixture.server.serial_tracker().event_type(*s),
+                    Some(EventType::OtherEvent)
+                );
+                Some((*k, *t, -i32::from(*c)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gestures,
+        [
+            (GestureType::Swipe, 2, 3),
+            (GestureType::Swipe, 4, 0),
+            (GestureType::Pinch, 5, 2),
+            (GestureType::Pinch, 7, -1)
+        ]
+    );
+    // Wait until client roundtrip has processed destruction of one delegate.
+    assert!(fixture.recv(&rx).is_empty());
+    dispatcher
+        .mutate(|tree| {
+            seat.on_pointer_motion(tree, (usec + 3) * 1000, PointF::new(5., 6.), Some(&motion));
+            seat.on_pointer_gesture_begin(
+                tree,
+                8_000_000,
+                PointF::new(5., 6.),
+                GestureType::Hold,
+                4,
+            );
+            seat.on_pointer_gesture_update(9_000_000, GestureType::Hold, &GestureUpdate::default());
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    let events = fixture.recv(&rx);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == PointerExtEvent::Relative(1, 0x15, 2.5, -5., 3., -4.))
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PointerExtEvent::Begin(GestureType::Hold, _, 8, 4)))
+    );
+    let cancelled = fixture.recv(&rx);
+    assert!(
+        cancelled
+            .iter()
+            .any(|e| matches!(e, PointerExtEvent::End(GestureType::Hold, _, _, true))),
+        "{cancelled:?}"
+    );
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    dispatcher
+        .mutate(|tree| {
+            seat.on_pointer_motion(tree, 10_000_000, PointF::new(5., 6.), Some(&motion));
+            seat.on_pointer_gesture_begin(
+                tree,
+                11_000_000,
+                PointF::new(5., 6.),
+                GestureType::Swipe,
+                3,
+            );
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    fixture.recv(&rx);
+    client.join().unwrap();
+}
+
+#[test]
+fn real_cursor_shape_replaces_surface_hide_checks_serial_and_validates_inert_device() {
+    use lawn_compositor::{
+        input::{cursor_shape::CursorShape, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            cursor_shape::create_cursor_shape_global, wl_compositor::create_compositor_global,
+            wl_seat::create_seat_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::PointF;
+    use wayland_client::Proxy;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_cursor_shape_global(&server.handle());
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let pointer = seat.get_pointer(&q.handle(), ());
+        let manager: shape_manager::WpCursorShapeManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let shape = manager.get_pointer(&pointer, &q.handle(), ());
+        manager.destroy();
+        let surface = compositor.create_surface(&q.handle(), ());
+        let cursor = compositor.create_surface(&q.handle(), ());
+        let f = file(20 * 20 * 4);
+        let pool = shm.create_pool(f.as_fd(), 20 * 20 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 20, 20, 80, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        let serial = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::PEnter(s, _, _) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        pointer.set_cursor(serial, Some(&cursor), 2, 3);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        shape.set_shape(serial.wrapping_add(99), shape_device::Shape::Text);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        shape.set_shape(serial, shape_device::Shape::Text);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        pointer.set_cursor(serial, None, 0, 0);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        shape.set_shape(serial, shape_device::Shape::ZoomOut);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        shape.set_shape(serial, shape_device::Shape::Copy); // old serial after leave
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        let newest = state
+            .input
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                InputEvent::PEnter(s, _, _) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(newest, serial);
+        shape.set_shape(serial, shape_device::Shape::Copy);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        shape.set_shape(newest, shape_device::Shape::Copy);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        pointer.release();
+        q.roundtrip(&mut state).unwrap();
+        shape.set_shape(newest, shape_device::Shape::Wait);
+        q.roundtrip(&mut state).unwrap();
+        tx.send((0, String::new(), 0, 0)).unwrap();
+        permit.recv().unwrap();
+        // Validate unknown shape before testing inert-pointer lifetime.
+        shape
+            .send_request(shape_device::Request::SetShape {
+                serial: newest,
+                shape: WEnum::Unknown(35),
+            })
+            .unwrap();
+        let _ = q.roundtrip(&mut state).unwrap_err();
+        let err = conn.protocol_error().unwrap();
+        tx.send((
+            err.code,
+            err.object_interface,
+            err.object_id,
+            shape.id().protocol_id(),
+        ))
+        .unwrap();
+    });
+    fixture.recv(&rx);
+    let ids = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces())
+        .unwrap();
+    let (surface, cursor) = dispatcher
+        .mutate(|tree| {
+            let surface = *ids
+                .iter()
+                .find(|&&id| tree.surface(id).unwrap().has_contents())
+                .unwrap();
+            let cursor = *ids.iter().find(|&&id| id != surface).unwrap();
+            tree.reparent_surface_node(surface, Some(&scene.root().reference()));
+            seat.on_pointer_motion(tree, 1_000_000, PointF::new(4., 5.), None);
+            (surface, cursor)
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(seat.has_client_cursor());
+    assert!(dispatcher.mutate(|t| t.has_role(cursor)).unwrap());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(seat.has_client_cursor());
+    assert_eq!(seat.client_cursor_shape(), None);
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(!seat.has_client_cursor());
+    assert_eq!(seat.client_cursor_shape(), Some(CursorShape::Text));
+    assert!(!dispatcher.mutate(|t| t.has_role(cursor)).unwrap());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(seat.has_client_cursor_request());
+    assert_eq!(seat.client_cursor_shape(), None);
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(seat.client_cursor_shape(), Some(CursorShape::ZoomOut));
+    dispatcher
+        .mutate(|t| seat.on_pointer_motion(t, 2_000_000, PointF::new(100., 100.), None))
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(!seat.has_client_cursor_request());
+    dispatcher
+        .mutate(|t| seat.on_pointer_motion(t, 3_000_000, PointF::new(4., 5.), None))
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(!seat.has_client_cursor_request());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(seat.client_cursor_shape(), Some(CursorShape::Copy));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(!seat.has_client_cursor_request());
+    assert!(dispatcher.mutate(|t| t.is_mapped(surface)).unwrap());
+    go.send(()).unwrap();
+    let (code, interface, id, expected) = fixture.recv(&rx);
+    assert_eq!(
+        (code, interface.as_str(), id),
+        (
+            shape_device::Error::InvalidShape as u32,
+            "wp_cursor_shape_device_v1",
+            expected
+        )
+    );
     client.join().unwrap();
 }
