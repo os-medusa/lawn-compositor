@@ -624,3 +624,54 @@ fn native_renderer_drawn_mark_tracks_active_frame_only() {
         assert_eq!(f.renderer.drawn_at(&mark), None);
     }
 }
+
+#[test]
+fn capture_pixels_copied_output_frame_matches_painted_capture_source_case() {
+    let size = Size::new(64, 48);
+    let mut f = Frame::new(size);
+    if !f.context.info().version.starts_with("OpenGL ES 3") {
+        return;
+    }
+    for transform in 0..4 {
+        let logical = if transform % 2 != 0 {
+            Size::new(32, 48)
+        } else {
+            Size::new(48, 32)
+        };
+        f.renderer.set_output_context(OutputRenderContext {
+            output_id: "test".into(),
+            logical_viewport: Rect::from(logical),
+            native_target_size: size,
+            scale: 1.,
+            transform,
+            native_content_rect: Rect::new(8, 8, 48, 32),
+            ..Default::default()
+        });
+        assert!(f.renderer.begin_frame(f.target.clone()));
+        let paint = |r: &mut EglRenderer| {
+            r.clear(BLACK);
+            r.fill_rect(Rect::from(logical), GREEN);
+            r.fill_rect(Rect::new(0, 0, 3, 5), RED);
+        };
+        paint(&mut f.renderer);
+        assert!(!f.renderer.copy_output_frame(size));
+        unsafe {
+            let gl = f.context.gl().unwrap();
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(20, 20, 2, 2);
+        }
+        let expected = f.renderer.capture_frame(paint);
+        let copied = f.renderer.capture_frame(|r| {
+            assert!(!r.copy_output_frame(Size::new(32, 48)));
+            assert!(r.copy_output_frame(size));
+        });
+        assert!(unsafe { f.context.gl().unwrap().is_enabled(glow::SCISSOR_TEST) });
+        f.renderer.cancel_frame();
+        assert!(!expected.is_null());
+        assert_eq!(copied.bits(), expected.bits(), "transform {transform}");
+    }
+    assert_eq!(
+        unsafe { f.context.gl().unwrap().get_error() },
+        glow::NO_ERROR
+    );
+}

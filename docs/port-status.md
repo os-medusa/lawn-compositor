@@ -794,6 +794,20 @@ Validation: 475 locked tests pass (3 new), fmt/check pass. Actual managed
 capture and offscreen FP16 on Mesa verified. Hardware DMA-BUF capture,
 physical HDR output and backdrop/shadow effects remain.
 
+## Stage 52 — Native GPU output-frame copy for SDR capture
+
+Original EglRenderer::copyOutputFrame (egl_renderer.cpp): exact active
+capture, SDR, GLES3 and matching native size gates; reject the same FBO,
+blit the already rendered output into the destination with native GLES
+nearest framebuffer copy, preserve scissor and restore destination
+bindings. No repeated scene painting. Ported the original
+CapturePixels.ACopiedOutputFrameMatchesThePaintedCapture: four real Mesa
+rotations with letterbox, copied pixels equal painted capture and wrong
+size/outside-capture rejected.
+
+Validation: 476 locked tests pass (1 new), fmt/check pass. DMA-BUF capture
+and backdrop/shadow remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

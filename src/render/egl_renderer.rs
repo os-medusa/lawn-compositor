@@ -534,6 +534,51 @@ impl EglRenderer {
             self.repaint,
         )
     }
+    /// Source copyOutputFrame: capture may copy the already drawn SDR
+    /// framebuffer instead of repainting the scene. Exact size/active
+    /// capture only; both buffers are bottom-up.
+    pub fn copy_output_frame(&self, size: Size) -> bool {
+        if !self.state.capturing
+            || self.managed_frame
+            || !self.context.info().version.starts_with("OpenGL ES 3")
+            || !self
+                .current
+                .as_ref()
+                .is_some_and(|target| target.borrow().size() == size)
+        {
+            return false;
+        }
+        let Some(gl) = self.context.gl() else {
+            return false;
+        };
+        unsafe {
+            let destination = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+            if destination == self.frame_framebuffer {
+                return false;
+            }
+            let scissored = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.frame_framebuffer);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, destination);
+            gl.blit_framebuffer(
+                0,
+                0,
+                size.width,
+                size.height,
+                0,
+                0,
+                size.width,
+                size.height,
+                glow::COLOR_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
+            if scissored {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            gl.get_error() == glow::NO_ERROR
+        }
+    }
     pub fn tint_frame(&mut self, transform: ColorTransform) {
         if self.current.is_some() && self.managed_frame && !transform.is_identity() {
             self.managed_tint = transform;

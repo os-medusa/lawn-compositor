@@ -292,7 +292,7 @@ src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extensio
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture and transition/offscreen integrated; effects pending; real guarded SHM create/update integrated
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen and native output frame blit integrated; effects pending; real guarded SHM create/update integrated
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
 src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed layer/crossfade and SDR tint integrated; backdrop effects pending
 src/render/gaussian_kernel.cpp	pending	-
@@ -896,7 +896,7 @@ tests/auth_controller_test.cpp	pending	-
 tests/auth_ui_test.cpp	pending	-
 tests/buffer_test.cpp	partial	tests/buffer.rs — attachment/copy/release lifecycle; actual Surface integration pending
 tests/capture_dmabuf_gbm_test.cpp	pending	-
-tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture repetition, letterbox/transform and delayed readback; tests/hdr_color_pipeline.rs includes original PQ scene SDR capture; remaining cases forthcoming
+tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture repetition, letterbox/transform and delayed readback; tests/hdr_color_pipeline.rs includes original PQ scene SDR capture; copied output source case also tested; remaining cases forthcoming
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-
 tests/client_tracker_test.cpp	pending	-
