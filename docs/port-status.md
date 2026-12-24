@@ -190,6 +190,25 @@ policy. Pin only the specific features actually used and verify original
 protocol versions, regressions and resource lifetimes before publishing
 each integration. Retain the original GLSL and in-process Lawn shell.
 
+## Stage 10 — Original glass material, output damage and embedded GLSL
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/glass.h | src/render/glass.rs | Exact shell material defaults, equality, blend/rim choices, item material and capture equivalence. No new shader or appearance policy. |
+| src/render/damage.h | src/render/damage.rs | Original blur support, lens/rim/auras, kernel quality and reach, transformed and letterboxed physical damage, inverse logical repaint, fixed-point sample coverage and 16-frame buffer-age history. Uses pinned Toolkit geometry/Region; no duplicate geometry implementation. |
+| src/render/output_render_context.h; src/render/color_description.h | src/render/output_render_context.rs; src/render/color_description.rs | Original output metadata/defaults and common HDR/SDR encoding selection. Color transforms, wire protocol and output integration are pending. |
+| src/render/shaders/*.glsl; embed.cmake | src/render/shaders/*.glsl; src/render/shaders.rs | All 15 GLSL sources byte-for-byte identical to the updated C++ pin (Git blob hashes verified). Compile-time include_str! instead of the original CMake string generator. Shader compilation, GL programs, actual EGL/GBM and pixels remain pending. |
+| tests/damage_test.cpp; tests/color_management_protocol_test.cpp | tests/render_damage.rs; tests/fixtures/backdrop_reach_cpp.tsv | Ported the standalone numeric/geometry regressions, including exhaustive inverse coverage at five scales, four rotations and letterboxing. Additional original C++ oracle: 140 vectors across both materials, five sigmas, seven scales and rim modes; float support/quality match bit-for-bit, integer kernel and reach match exactly. Reproduction harness in tests/fixtures/backdrop_reach_oracle.cpp. Scene/GPU/wire protocol tests still pending. |
+
+Validation: 136 locked tests pass (10 new tests). Verified the exact 444-file
+Toolkit tree at the existing Git revision, the pre-change 126-test baseline,
+cargo check --locked --offline and cargo fmt --check. No GPU rendering or
+live compositor session claimed. Smithay's generic rendering infrastructure
+does not expose these specific Cutefish glass/capture and buffer-age
+contracts; the source-derived math stays in this small module using Toolkit
+geometry. Prefer Smithay for subsequent matching native/protocol interfaces
+instead of implementing generic infrastructure again.
+
 ## Next work
 
 1. Port lifetime-aware observer dispatch and original scene nodes.

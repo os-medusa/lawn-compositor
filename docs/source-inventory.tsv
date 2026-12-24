@@ -274,10 +274,10 @@ src/ipc/display_dbus_types.h	pending	-
 src/main.cpp	pending	-
 src/render/backdrop_filter.cpp	pending	-
 src/render/backdrop_filter.h	pending	-
-src/render/color_description.h	pending	-
+src/render/color_description.h	ported	src/render/color_description.rs
 src/render/color_transform.h	pending	-
 src/render/cursor_sink.h	pending	-
-src/render/damage.h	pending	-
+src/render/damage.h	ported	src/render/damage.rs
 src/render/dmabuf.h	pending	-
 src/render/dmabuf_color_formats.h	pending	-
 src/render/drm_syncobj.cpp	pending	-
@@ -304,11 +304,11 @@ src/render/gl_render_pass.cpp	pending	-
 src/render/gl_render_pass.h	pending	-
 src/render/gl_texture.cpp	pending	-
 src/render/gl_texture.h	pending	-
-src/render/glass.h	pending	-
+src/render/glass.h	ported	src/render/glass.rs
 src/render/gpu_timer.cpp	pending	-
 src/render/gpu_timer.h	pending	-
 src/render/hdr_color.h	pending	-
-src/render/output_render_context.h	pending	-
+src/render/output_render_context.h	ported	src/render/output_render_context.rs
 src/render/output_scheduler.cpp	pending	-
 src/render/output_scheduler.h	pending	-
 src/render/presentation.h	ported	src/render/presentation.rs
@@ -317,22 +317,22 @@ src/render/renderer.h	pending	-
 src/render/rounded_shape.cpp	pending	-
 src/render/rounded_shape.h	pending	-
 src/render/scanout.h	pending	-
-src/render/shaders/blur_fragment_shader.glsl	pending	-
-src/render/shaders/blur_mask_fragment_shader.glsl	pending	-
-src/render/shaders/clipped_main.glsl	pending	-
-src/render/shaders/clipped_precision.glsl	pending	-
-src/render/shaders/color_fragment_shader.glsl	pending	-
-src/render/shaders/color_vertex_shader.glsl	pending	-
-src/render/shaders/crossfade_fragment_shader.glsl	pending	-
-src/render/shaders/embed.cmake	pending	-
-src/render/shaders/external_extension.glsl	pending	-
-src/render/shaders/external_fragment_shader.glsl	pending	-
-src/render/shaders/glass_fragment_shader.glsl	pending	-
-src/render/shaders/hdr_color.glsl	pending	-
-src/render/shaders/hdr_resolve_fragment_shader.glsl	pending	-
-src/render/shaders/rounded_clip.glsl	pending	-
-src/render/shaders/texture_fragment_shader.glsl	pending	-
-src/render/shaders/texture_vertex_shader.glsl	pending	-
+src/render/shaders/blur_fragment_shader.glsl	ported	src/render/shaders/blur_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/blur_mask_fragment_shader.glsl	ported	src/render/shaders/blur_mask_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/clipped_main.glsl	ported	src/render/shaders/clipped_main.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/clipped_precision.glsl	ported	src/render/shaders/clipped_precision.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/color_fragment_shader.glsl	ported	src/render/shaders/color_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/color_vertex_shader.glsl	ported	src/render/shaders/color_vertex_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/crossfade_fragment_shader.glsl	ported	src/render/shaders/crossfade_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/embed.cmake	ported	src/render/shaders.rs — original GLSL via include_str!, no runtime GL program yet
+src/render/shaders/external_extension.glsl	ported	src/render/shaders/external_extension.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/external_fragment_shader.glsl	ported	src/render/shaders/external_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/glass_fragment_shader.glsl	ported	src/render/shaders/glass_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/hdr_color.glsl	ported	src/render/shaders/hdr_color.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/hdr_resolve_fragment_shader.glsl	ported	src/render/shaders/hdr_resolve_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/rounded_clip.glsl	ported	src/render/shaders/rounded_clip.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/texture_fragment_shader.glsl	ported	src/render/shaders/texture_fragment_shader.glsl — byte-identical asset; runtime integration pending
+src/render/shaders/texture_vertex_shader.glsl	ported	src/render/shaders/texture_vertex_shader.glsl — byte-identical asset; runtime integration pending
 src/render/shape_mask.cpp	pending	-
 src/render/shape_mask.h	pending	-
 src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
@@ -902,14 +902,14 @@ tests/chromeos_display_layout_test.cpp	pending	-
 tests/client_tracker_test.cpp	pending	-
 tests/clipboard_protocol_test.cpp	pending	-
 tests/clipboard_test_util.h	pending	-
-tests/color_management_protocol_test.cpp	pending	-
+tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs — common output encoding only; wire protocol and HDR composition pending
 tests/commit_readiness_test.cpp	partial	tests/surface.rs; tests/sub_surface.rs; tests/fence_watch.rs (native poll/epoll, root-local ordering, detach; observers and DRM timeline pending)
 tests/computer_control_test.cpp	pending	-
 tests/core_test.cpp	pending	-
 tests/cursor_test.cpp	pending	-
 tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	pending	-
-tests/damage_test.cpp	pending	-
+tests/damage_test.cpp	partial	tests/render_damage.rs — backdrop reach, sample coverage, output transforms and age history; scene and live rendering pending
 tests/data_control_protocol_test.cpp	pending	-
 tests/decoration_look_test.cpp	pending	-
 tests/decoration_test.cpp	pending	-

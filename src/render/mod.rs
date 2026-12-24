@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod color_description;
+pub mod damage;
+pub mod glass;
+pub mod output_render_context;
 pub mod presentation;
+pub mod shaders;
 pub mod sync_fence;
 pub mod texture;
