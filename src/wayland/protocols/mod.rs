@@ -5,6 +5,7 @@
 pub mod wl_compositor;
 pub mod wl_shm;
 pub mod wl_subcompositor;
+pub mod wp_fractional_scale;
 pub mod wp_viewporter;
 
 use crate::{
@@ -34,6 +35,7 @@ pub struct ProtocolState {
     buffers: HashMap<ObjectId, BufferBinding>,
     shm_pools: HashMap<ObjectId, wl_shm::PoolBinding>,
     viewports: HashMap<ObjectId, Rc<wp_viewporter::ViewportBinding>>,
+    fractional_scales: HashMap<ObjectId, Rc<wp_fractional_scale::FractionalBinding>>,
 }
 impl ProtocolState {
     pub fn create_server(
@@ -50,6 +52,7 @@ impl ProtocolState {
             buffers: HashMap::new(),
             shm_pools: HashMap::new(),
             viewports: HashMap::new(),
+            fractional_scales: HashMap::new(),
         })?;
         server.with_state_mut(|state| state.server = Rc::downgrade(&server))?;
         server.set_dispatch_guard(move || guard_surfaces.can_mutate_now());

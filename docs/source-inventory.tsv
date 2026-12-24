@@ -116,7 +116,7 @@ src/compositor/compositor.h	partial	src/compositor/content_producer.rs; src/comp
 src/compositor/dmabuf_buffer.cpp	partial	src/compositor/dmabuf_buffer.rs — single import, retained storage, native read-fence export; EGL and hardware verification pending
 src/compositor/dmabuf_buffer.h	partial	src/compositor/dmabuf_buffer.rs — imported texture lifetime, buffer metadata and sync; actual ScanoutBuffer/DRM integration pending
 src/compositor/menu_model.h	implemented	src/compositor/menu_model.rs — original shared menu types, GTK address, mnemonics, model lifetime contract and native Toolkit signals
-src/compositor/output.h	pending	-
+src/compositor/output.h	ported	src/compositor/output.rs — native selected-mode metrics, transform, exact logical extent and presentation identity
 src/compositor/output_scale.h	ported	src/compositor/output_scale.rs — geometry/parsing algorithm; actual output/input integration pending
 src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mmap, resize, SIGBUS, fd writes and validated layout
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
@@ -735,8 +735,8 @@ src/wayland/protocols/wl_shm.cpp	ported	src/wayland/protocols/wl_shm.rs; protoco
 src/wayland/protocols/wl_shm.h	ported	src/wayland/protocols/wl_shm.rs; protocols/mod.rs — native v1 global, real fd and source native pool, format gating/errors/resource lifetime/release/fault
 src/wayland/protocols/wl_subcompositor.cpp	ported	src/wayland/protocols/wl_subcompositor.rs — native v1 resource maps same hierarchy role, original stacking/sync/errors/inert destruction
 src/wayland/protocols/wl_subcompositor.h	ported	src/wayland/protocols/wl_subcompositor.rs — native v1 resource maps same hierarchy role, original stacking/sync/errors/inert destruction
-src/wayland/protocols/wp_fractional_scale.cpp	pending	-
-src/wayland/protocols/wp_fractional_scale.h	pending	-
+src/wayland/protocols/wp_fractional_scale.cpp	ported	src/wayland/protocols/wp_fractional_scale.rs — actual v1 source observer, duplicate, output recommendation and teardown
+src/wayland/protocols/wp_fractional_scale.h	ported	src/wayland/protocols/wp_fractional_scale.rs — actual v1 source observer, duplicate, output recommendation and teardown
 src/wayland/protocols/wp_presentation.cpp	pending	-
 src/wayland/protocols/wp_presentation.h	pending	-
 src/wayland/protocols/wp_viewporter.cpp	ported	src/wayland/protocols/wp_viewporter.rs — actual v1 viewport observer and native application-time error, source committed crop/destination, manager/surface lifecycle
@@ -953,7 +953,7 @@ tests/fake_native_display_delegate.h	pending	-
 tests/fake_renderer.h	pending	-
 tests/foreign_toplevel_list_test.cpp	pending	-
 tests/fractional_scale_pixel_test.cpp	pending	-
-tests/fractional_scale_protocol_test.cpp	pending	-
+tests/fractional_scale_protocol_test.cpp	partial	tests/wl_shm_protocol.rs; tests/output_metrics.rs — real preferred_scale initial/live views/unmapped/moved, manager/duplicate/child roles; wl_output and xdg-output cases pending
 tests/genie_test.cpp	implemented	tests/genie.rs — source geometry, envelope, reverse and actual native grid pixel test
 tests/gpu_boost_policy_test.cpp	pending	-
 tests/greetd_backend_test.cpp	pending	-

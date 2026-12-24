@@ -1393,3 +1393,14 @@ new protocols use the same hierarchy and shared wl_buffer registry.
 
 No duplicate renderer or Wayland SHM handler; actual existing surface commit
 and source validation drive all resource errors.
+
+## Stage 88 — Output metrics, output views and native fractional scale
+
+| Source | Rust | Status |
+|---|---|---|
+| src/compositor/output.h; compositor.h/.cpp (output-scale/view recommendation subset) | src/compositor/output.rs; src/compositor/sub_surface.rs | Original selected native mode metrics, physical size defaults, orientation, explicit logical extent/scale, presentation identity preserved on copies. Actual compositor hierarchy owns source OutputView list and fallback OutputScale. Preferred scale is highest intersecting density; otherwise nearest nonempty view by exact signed inner-center and Manhattan distance, stable first tie, no views/node fallback. On default/view change refresh actual surface observer snapshots; top-level output host still owns scene move/visibility/repaint dispatch and supplies views. |
+| src/wayland/protocols/wp_fractional_scale.h/.cpp | src/wayland/protocols/wp_fractional_scale.rs; src/compositor/surface.rs | Native staged fractional-scale v1 protocol using pinned wayland-protocols, actual per-surface observer and source hasFractionalScale flag. Immediate preferred_scale then wire value change only, manager lifetime independent, duplicate native manager error, teardown detaches actual observer, surface destruction leaves inert extension. Does not change client buffer scale or viewport. |
+| tests/fractional_scale_protocol_test.cpp (recommendation subset) | tests/output_metrics.rs; tests/wl_shm_protocol.rs | Two pure metric tests and three actual wire tests: rotated selected mode, logical extent, presentation identity, overlap/nearest/tie/fallback; initial unmapped recommendation, real view changes, mapped overlap and moved surface, duplicate suppression, manager/recreation/surface/child roles and exact manager error ID. |
+
+Actual wl_output/xdg-output metric advertisements, membership and native display
+backend supply remain next; source scale calculator now exists on same hierarchy.

@@ -36,6 +36,7 @@ struct ClientState {
     formats: Vec<wl_shm::Format>,
     releases: u32,
     frames: Vec<u32>,
+    preferred_scales: Vec<u32>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -1313,6 +1314,279 @@ fn original_viewport_null_buffer_remaps_and_destination_uses_client_scale() {
             })
             .unwrap();
         go.send(()).unwrap();
+    }
+    client.join().unwrap();
+}
+
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+empty_dispatch!(
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_manager_v1::Event
+);
+impl wayland_client::Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.preferred_scales.push(scale);
+        }
+    }
+}
+#[test]
+fn original_fractional_scale_initial_unmapped_live_views_and_manager_lifetime() {
+    use lawn_compositor::{
+        compositor::{output::OutputView, output_scale::OutputScale},
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global,
+            wp_fractional_scale::create_fractional_scale_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, Rect};
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    dispatcher
+        .mutate(|tree| tree.set_output_scale(OutputScale::from_numerator(180).unwrap()))
+        .unwrap();
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    create_fractional_scale_global(&server.handle());
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let peer = fixture.peer();
+    let (send, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let extension = manager.get_fractional_scale(&surface, &q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        manager.destroy();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        let f = file(60 * 20 * 4);
+        let pool = shm.create_pool(f.as_fd(), 60 * 20 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 60, 20, 240, wl_shm::Format::Argb8888, &q.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        extension.destroy();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        let manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let extension = manager.get_fractional_scale(&surface, &q.handle(), ());
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        extension.destroy();
+        q.roundtrip(&mut state).unwrap();
+        send.send(state.preferred_scales).unwrap();
+    });
+    assert_eq!(fixture.recv(&rx), [180]);
+    let id = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    assert!(dispatcher.read(|t| t.surface(id).unwrap().has_fractional_scale()));
+    let views = vec![
+        OutputView {
+            id: "left".into(),
+            bounds: Rect::new(-100, 0, 100, 100),
+            scale: OutputScale::from_numerator(150).unwrap(),
+            wayland_name: "L".into(),
+        },
+        OutputView {
+            id: "right".into(),
+            bounds: Rect::new(0, 0, 100, 100),
+            scale: OutputScale::from_numerator(240).unwrap(),
+            wayland_name: "R".into(),
+        },
+    ];
+    dispatcher
+        .mutate(|tree| assert!(tree.set_output_views(views.clone())))
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240]);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240]);
+    dispatcher
+        .mutate(|tree| {
+            tree.set_surface_position(id, Point::new(-20, 0));
+            tree.notify_output_scale_changed(id);
+            assert_eq!(tree.preferred_scale_for(Some(id)), 240);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240]);
+    dispatcher
+        .mutate(|tree| {
+            tree.set_surface_position(id, Point::new(-80, 0));
+            tree.notify_output_scale_changed(id);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240, 150]);
+    assert_eq!(
+        dispatcher.read(|t| t.surface(id).unwrap().mapping().buffer_scale),
+        1
+    );
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240, 150]);
+    assert!(!dispatcher.read(|t| t.surface(id).unwrap().has_fractional_scale()));
+    dispatcher
+        .mutate(|tree| {
+            tree.set_output_views(Vec::new());
+            tree.set_output_scale(OutputScale::from_numerator(210).unwrap());
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240, 150, 210]);
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240, 150, 210]);
+    assert!(dispatcher.read(|t| t.surface(id).is_none()));
+    dispatcher
+        .mutate(|tree| {
+            tree.set_output_scale(OutputScale::from_numerator(240).unwrap());
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [180, 240, 150, 210]);
+    client.join().unwrap();
+}
+#[test]
+fn original_fractional_scale_duplicate_posts_manager_error() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global,
+        wp_fractional_scale::create_fractional_scale_global,
+    };
+    use wayland_client::Proxy;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_fractional_scale_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let _extension = manager.get_fractional_scale(&surface, &q.handle(), ());
+        manager.get_fractional_scale(&surface, &q.handle(), ());
+        let mut state = ClientState::default();
+        let _ = q.roundtrip(&mut state).unwrap_err();
+        let error = conn.protocol_error().unwrap();
+        tx.send((
+            error.code,
+            error.object_id,
+            error.object_interface,
+            manager.id().protocol_id(),
+        ))
+        .unwrap();
+    });
+    let (code, id, interface, expected) = fixture.recv(&rx);
+    assert_eq!(code, 0);
+    assert_eq!(id, expected);
+    assert_eq!(interface, "wp_fractional_scale_manager_v1");
+    client.join().unwrap();
+}
+
+#[test]
+fn original_fractional_scale_child_created_before_parent_role_gets_recommendation() {
+    use lawn_compositor::{
+        compositor::output_scale::OutputScale,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+            wp_fractional_scale::create_fractional_scale_global,
+            wp_viewporter::create_viewporter_global,
+        },
+    };
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_subcompositor_global(&fixture.server.handle());
+    create_fractional_scale_global(&fixture.server.handle());
+    create_viewporter_global(&fixture.server.handle());
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let sub: wl_subcompositor::WlSubcompositor = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let view: wp_viewporter::WpViewporter = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let parent = comp.create_surface(&q.handle(), ());
+        let child = comp.create_surface(&q.handle(), ());
+        let extension = manager.get_fractional_scale(&child, &q.handle(), ());
+        let viewport = view.get_viewport(&child, &q.handle(), ());
+        let role = sub.get_subsurface(&child, &parent, &q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(state.preferred_scales.clone()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(state.preferred_scales).unwrap();
+        extension.destroy();
+        viewport.destroy();
+        role.destroy();
+        child.destroy();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+    });
+    assert_eq!(fixture.recv(&rx), [120]);
+    fixture
+        .server
+        .with_state(|s| {
+            s.surfaces
+                .mutate(|tree| tree.set_output_scale(OutputScale::from_numerator(180).unwrap()))
+                .unwrap()
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [120, 180]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !client.is_finished() {
+        assert!(Instant::now() < deadline, "peer teardown deadline");
+        fixture.pump();
+        thread::yield_now();
     }
     client.join().unwrap();
 }

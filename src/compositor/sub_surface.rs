@@ -9,6 +9,8 @@
 //! the destruction of either endpoint. Scene node ownership and native event
 //! loop/observer dispatch are integrated separately.
 use super::menu_model::{GtkMenuAddress, MenuModel};
+use super::output::{OutputView, preferred_scale_for};
+use super::output_scale::OutputScale;
 use super::surface::{CommitRequest, MenuAddress, Surface, WindowLevel};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
 use crate::scene::{
@@ -120,6 +122,9 @@ pub struct SurfaceHierarchy {
     commit_sequence: u64,
     next_observer: u64,
     surfaces: BTreeMap<SurfaceId, HierarchySurface>,
+    output_scale: OutputScale,
+    output_views: Vec<OutputView>,
+    have_output_views: bool,
     destroying: BTreeMap<SurfaceId, HierarchySurface>,
     roles: BTreeMap<SubSurfaceId, SubSurface>,
     surface_container: Option<NodeRef>,
@@ -586,6 +591,47 @@ impl SurfaceHierarchy {
     }
     pub fn set_dock_menu(&mut self, id: SurfaceId, menu: Option<Rc<dyn MenuModel>>) {
         self.change_menu(id, |surface| surface.set_dock_menu(menu));
+    }
+
+    pub fn output_scale(&self) -> OutputScale {
+        self.output_scale
+    }
+    pub fn output_views(&self) -> &[OutputView] {
+        &self.output_views
+    }
+    pub fn have_output_views(&self) -> bool {
+        self.have_output_views
+    }
+    /// Return whether the actual source view state changed, allowing the
+    /// top-level output host to issue its visibility/repaint notifications.
+    pub fn set_output_scale(&mut self, scale: OutputScale) -> bool {
+        if self.output_scale == scale {
+            return false;
+        }
+        self.output_scale = scale;
+        self.refresh_output_scales();
+        true
+    }
+    pub fn set_output_views(&mut self, views: Vec<OutputView>) -> bool {
+        self.have_output_views = true;
+        if self.output_views == views {
+            return false;
+        }
+        self.output_views = views;
+        self.refresh_output_scales();
+        true
+    }
+    pub fn preferred_scale_for(&self, surface: Option<SurfaceId>) -> u32 {
+        let geometry = surface
+            .and_then(|id| self.surface_node(id))
+            .and_then(|node| node.with(NodeView::absolute_geometry));
+        preferred_scale_for(geometry, &self.output_views, self.output_scale)
+    }
+    pub fn refresh_output_scales(&mut self) {
+        let ids: Vec<_> = self.surfaces.keys().copied().collect();
+        for id in ids {
+            self.notify_output_scale_changed(id);
+        }
     }
 
     pub fn notify_output_scale_changed(&mut self, id: SurfaceId) {

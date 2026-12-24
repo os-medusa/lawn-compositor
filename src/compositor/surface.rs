@@ -362,6 +362,7 @@ pub struct Surface {
     fullscreen_bars: Option<i32>,
     fullscreen_bars_push: bool,
     has_viewport: bool,
+    has_fractional_scale: bool,
     pending: ExtendedState,
     cached: ExtendedState,
     current: ExtendedState,
@@ -409,6 +410,7 @@ impl Default for Surface {
             fullscreen_bars: None,
             fullscreen_bars_push: false,
             has_viewport: false,
+            has_fractional_scale: false,
             pending: ExtendedState::default(),
             cached: ExtendedState::default(),
             current: ExtendedState::default(),
@@ -790,6 +792,12 @@ impl Surface {
         blur
     }
 
+    pub fn has_fractional_scale(&self) -> bool {
+        self.has_fractional_scale
+    }
+    pub fn set_has_fractional_scale(&mut self, value: bool) {
+        self.has_fractional_scale = value;
+    }
     pub fn has_viewport(&self) -> bool {
         self.has_viewport
     }
