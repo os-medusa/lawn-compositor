@@ -609,6 +609,9 @@ impl EglContext {
             }
         }))
     }
+    pub(super) fn native_display(&self) -> *mut c_void {
+        self.owner.display.as_ptr()
+    }
     pub(super) fn proc_address(&self, name: &str) -> Option<extern "system" fn()> {
         self.owner.api.get_proc_address(name)
     }

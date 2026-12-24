@@ -5,6 +5,7 @@ pub mod damage;
 pub mod dmabuf;
 pub mod dmabuf_color_formats;
 pub mod egl_context;
+pub mod egl_fence;
 pub mod egl_render_target;
 pub mod egl_renderer;
 mod egl_renderer_draw;

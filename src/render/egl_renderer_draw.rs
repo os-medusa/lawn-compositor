@@ -773,6 +773,9 @@ impl Renderer for EglRenderer {
         self.texture_triangles(texture, &vertices, &coords, Some(&indices), alpha);
         self.grid_indices = indices;
     }
+    fn wait_fence(&mut self, fence: &super::sync_fence::SyncFence) {
+        self.fences.wait(fence, self.current.is_some(), 500);
+    }
     fn set_output_context(&mut self, context: OutputRenderContext) {
         self.set_context(context);
     }

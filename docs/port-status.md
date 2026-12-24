@@ -734,6 +734,17 @@ SHM-to-GLES and source filtered damage verified on Mesa. Protocol wire
 roles, EGLImage DMA-BUF imports, hardware scanout, managed HDR and effects
 remain.
 
+## Stage 47 — Native EGL explicit synchronization
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/egl_fence.cpp/.h | src/render/egl_fence.rs; egl_context.rs; egl_renderer.rs | Source EGL_KHR_fence_sync + EGL_ANDROID_native_fence_sync capability gate and all four native KHR/ANDROID function pointers. Scoped sync destruction, Linux SyncFence duplicate ownership transferred only on successful EGL create, GPU server wait inside active frame, original bounded CPU fallback outside frame or on failed import, flush then native fence fd export. Actual EglRenderer wait_fence/create_release_fence entry points. |
+| Native Mesa and recording EGL entry points | egl_fence.rs tests | Three regressions: actual native extension gate and real CPU poll fallback, duplicate fd/source ownership and failed native create, exported owned descriptor with exact single sync destruction. Recording callbacks use real Linux fds; successful hardware sync_file import/export is **not** claimed without supported GPU. |
+
+Validation: 455 locked tests pass (3 new), locked offline check and fmt
+pass. GPU timer, EGLImage DMA-BUF importer, managed color and actual
+DRM/Wayland integration remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

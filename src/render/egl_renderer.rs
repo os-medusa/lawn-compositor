@@ -8,6 +8,7 @@
 use super::{
     damage::{logical_repaint, physical_damage},
     egl_context::EglContext,
+    egl_fence::EglFence,
     egl_render_target::{EglGbmTarget, EglRenderTarget, EglSwapState},
     gl_program::{GlProgram, ProgramError, clipped_fragment},
     gl_render_pass::GlRenderPass,
@@ -223,6 +224,7 @@ pub struct EglRenderer {
     pub(super) clip_uniforms: RefCell<BTreeMap<glow::Program, ClipState>>,
     pub(super) texture_uniforms: RefCell<BTreeMap<glow::Program, TextureUniformState>>,
     pub(super) uploader: GlTextureUploader,
+    pub(super) fences: EglFence,
     pub(super) swap_state: EglSwapState,
     pub(super) grid_indices: Vec<u16>,
     pub(super) grid_dimensions: (i32, i32),
@@ -232,6 +234,7 @@ impl EglRenderer {
     pub fn new(context: Rc<EglContext>) -> Self {
         Self {
             uploader: GlTextureUploader::new(context.clone()),
+            fences: EglFence::new(context.clone()),
             context,
             state: RenderState::default(),
             current: None,
@@ -255,6 +258,9 @@ impl EglRenderer {
     }
     pub fn uploader(&mut self) -> &mut GlTextureUploader {
         &mut self.uploader
+    }
+    pub fn create_release_fence(&self) -> super::sync_fence::SyncFence {
+        self.fences.release(self.current.is_some())
     }
     pub fn frame_failed(&self) -> bool {
         self.frame_failed
