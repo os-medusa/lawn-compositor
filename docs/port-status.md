@@ -638,6 +638,17 @@ currently takes an existing mode blob ID and host, and the owner drives
 wakeup/dispatch/timeout calls. Physical display and live Wayland are not
 verified.
 
+## Stage 39 — Native Toolkit output timers and callback runtime
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_output.cpp (armWakeup, timer ownership, onPageFlip, onFlipTimeout) | src/backend/drm/drm_output_runtime.rs | Existing Toolkit native epoll one-shot wakeup and flip timeout; earlier armed wakeup cannot be postponed by new damage, millisecond source wakeup rounding; native token callback dispatches automatically, signals emitted after releasing the driver borrow, reentrant requests drained after render snapshot, disable/drop cancel both timers and retire kernel cookies. Weak host references avoid event callback ownership cycles. |
+| tests/drm_output_test.cpp (timer and callback lifecycle) | tests/drm_framebuffer.rs | Real monotonic clock and native epoll timers, native test event records (no GPU): automatic wakeup/completion and idle, lost-event timeout, reentrant host/signal requests, disable/drop and stale cookie. |
+
+Validation: 412 locked tests pass (4 new); locked offline check and fmt
+pass. The runtime now drives the frame scheduler without manual timer calls.
+Actual mode blob ownership, output renderer/swap and Wayland integration remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

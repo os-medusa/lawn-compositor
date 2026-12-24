@@ -2758,3 +2758,231 @@ fn output_driver_disable_discards_queued_and_keeps_scanout_if_session_inactive()
     );
     assert!(f.driver.last_presented_secure());
 }
+
+use lawn_compositor::backend::drm::drm_output_runtime::{DrmOutputRuntime, WeakDrmOutputRuntime};
+use lawn_compositor::render::output_scheduler::monotonic_now;
+struct NativeRuntimeFixture {
+    main: MainLoop,
+    writer: UnixDatagram,
+    runtime: DrmOutputRuntime,
+    device: Rc<FakeDevice>,
+    _source: Rc<DrmPageFlipSource>,
+}
+impl NativeRuntimeFixture {
+    fn new(host: impl OutputDrawHost + 'static) -> Self {
+        let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
+        let controller =
+            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
+        let main = MainLoop::new().unwrap();
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let source =
+            Rc::new(DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap());
+        let driver = DrmOutputFrames::new(
+            controller,
+            source.clone(),
+            77,
+            100.,
+            monotonic_now,
+            true,
+            true,
+            || true,
+        );
+        let runtime = DrmOutputRuntime::new(driver, host, main.event_loop().clone());
+        Self {
+            main,
+            writer,
+            runtime,
+            device,
+            _source: source,
+        }
+    }
+    fn raw_flip(&self, token: u64, sequence: u32) {
+        let now = monotonic_now();
+        let mut bytes = Vec::new();
+        bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        bytes.extend(32u32.to_ne_bytes());
+        bytes.extend(token.to_ne_bytes());
+        for value in [
+            (now / NS_SECOND) as u32,
+            ((now % NS_SECOND) / 1000) as u32,
+            sequence,
+            CRTC,
+        ] {
+            bytes.extend(value.to_ne_bytes());
+        }
+        self.writer.send(&bytes).unwrap();
+        self.main.event_loop().dispatch().unwrap();
+    }
+    fn flip(&self, frame: u64, sequence: u32) {
+        let token = self
+            .runtime
+            .inspect(|d| d.token_for_frame(frame).unwrap())
+            .unwrap();
+        self.raw_flip(token, sequence);
+    }
+    fn drive_to_commit(&self, target: usize) {
+        for _ in 0..100 {
+            if commits(&self.device).len() >= target {
+                return;
+            }
+            assert!(
+                self.runtime.wakeup_armed().is_some() || self.runtime.timeout_armed().is_some()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.main.event_loop().dispatch().unwrap();
+        }
+        panic!("native wakeup did not commit");
+    }
+}
+#[test]
+fn runtime_native_epoll_wakeup_event_completion_and_idle_have_no_manual_dispatch() {
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _sub = f.runtime.events().connect({
+        let seen = seen.clone();
+        move |event| seen.borrow_mut().push(event)
+    });
+    assert!(f.runtime.enable().unwrap());
+    assert!(f.runtime.timeout_armed().is_some());
+    f.flip(1, 1);
+    assert!(
+        seen.borrow()
+            .iter()
+            .any(|e| matches!(e, OutputFrameEvent::Presented { frame: 1, .. }))
+    );
+    assert_eq!(f.runtime.timeout_armed(), None);
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    f.runtime.schedule_frame(Reason::Scene, false);
+    let armed = f.runtime.wakeup_armed().unwrap();
+    for _ in 0..10 {
+        f.runtime.schedule_frame(Reason::Scene, false);
+        assert_eq!(f.runtime.wakeup_armed(), Some(armed));
+    }
+    f.drive_to_commit(2);
+    f.flip(2, 2);
+    assert_eq!(commits(&f.device).len(), 2);
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    assert!(f.runtime.take_error().is_none());
+}
+#[test]
+fn runtime_actual_native_timeout_abandons_presentation_and_removes_cookie() {
+    let mut host = DrawHost::default();
+    let content = Rc::new(PresentationContent::default());
+    let results = Rc::new(RefCell::new(Vec::<PresentationResult>::new()));
+    content.add({
+        let results = results.clone();
+        move |result| results.borrow_mut().push(result.clone())
+    });
+    host.next_presentation = Some(content);
+    let f = NativeRuntimeFixture::new(host);
+    f.runtime
+        .update(|d| d.set_flip_timeout(5 * MILLISECOND))
+        .unwrap();
+    assert!(f.runtime.enable().unwrap());
+    let token = f
+        .runtime
+        .inspect(|d| d.token_for_frame(1).unwrap())
+        .unwrap();
+    for _ in 0..100 {
+        if !results.borrow().is_empty() {
+            break;
+        }
+        assert!(f.runtime.timeout_armed().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(results.borrow().len(), 1);
+    assert!(!results.borrow()[0].valid());
+    assert_eq!(f.runtime.timeout_armed(), None);
+    f.raw_flip(token, 2);
+    assert_eq!(results.borrow().len(), 1);
+}
+#[test]
+fn runtime_reentrant_host_request_survives_scheduler_snapshot_and_signal_requests_safe() {
+    struct Reentrant {
+        weak: Rc<RefCell<Option<WeakDrmOutputRuntime>>>,
+        host: DrawHost,
+        requested: bool,
+    }
+    impl OutputDrawHost for Reentrant {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            ctl: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            if !self.requested {
+                self.requested = true;
+                let runtime = self.weak.borrow().as_ref().unwrap().upgrade().unwrap();
+                runtime.schedule_frame(Reason::Scene, false);
+            }
+            self.host.render_attempt(req, prepared, ctl)
+        }
+    }
+    let weak = Rc::new(RefCell::new(None));
+    let f = NativeRuntimeFixture::new(Reentrant {
+        weak: weak.clone(),
+        host: DrawHost::default(),
+        requested: false,
+    });
+    *weak.borrow_mut() = Some(f.runtime.downgrade());
+    let _sub = f.runtime.events().connect({
+        let weak = f.runtime.downgrade();
+        move |event| {
+            if matches!(event, OutputFrameEvent::Presented { frame: 1, .. }) {
+                weak.upgrade()
+                    .unwrap()
+                    .schedule_frame(Reason::Surface, false);
+            }
+        }
+    });
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    assert!(f.runtime.wakeup_armed().is_some());
+    f.drive_to_commit(2);
+    assert!(
+        f.runtime
+            .inspect(|d| d.scheduler().stats().coalesced >= 1)
+            .unwrap()
+    );
+}
+#[test]
+fn runtime_disable_cancels_timers_and_drop_ignores_late_kernel_cookie() {
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    let count = Rc::new(Cell::new(0));
+    let _sub = f.runtime.events().connect({
+        let count = count.clone();
+        move |_| count.set(count.get() + 1)
+    });
+    assert!(f.runtime.enable().unwrap());
+    let token = f
+        .runtime
+        .inspect(|d| d.token_for_frame(1).unwrap())
+        .unwrap();
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.runtime.disable();
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    assert_eq!(f.runtime.timeout_armed(), None);
+    let NativeRuntimeFixture {
+        main,
+        writer,
+        runtime,
+        device: _,
+        _source,
+    } = f;
+    let weak = runtime.downgrade();
+    drop(runtime);
+    assert!(weak.upgrade().is_none());
+    let before = count.get();
+    let mut bytes = Vec::new();
+    bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+    bytes.extend(32u32.to_ne_bytes());
+    bytes.extend(token.to_ne_bytes());
+    for v in [123u32, 456, 7, CRTC] {
+        bytes.extend(v.to_ne_bytes());
+    }
+    writer.send(&bytes).unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert_eq!(count.get(), before);
+}

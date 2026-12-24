@@ -76,6 +76,7 @@ pub struct DrmOutputFrames {
     frames: OutputFrames,
     source: Rc<DrmPageFlipSource>,
     incoming: Rc<RefCell<VecDeque<(u64, PageFlipEvent)>>>,
+    event_ready: Option<Rc<dyn Fn()>>,
     tokens: BTreeMap<u64, u64>,
     outstanding: Vec<u64>,
     pub events: Vec<OutputFrameEvent>,
@@ -125,6 +126,7 @@ impl DrmOutputFrames {
             frames: OutputFrames::default(),
             source,
             incoming: Rc::default(),
+            event_ready: None,
             tokens: BTreeMap::new(),
             outstanding: Vec::new(),
             events: Vec::new(),
@@ -150,6 +152,12 @@ impl DrmOutputFrames {
             flip_timeout: SECOND,
             timeout_deadline: None,
         }
+    }
+    pub fn now_time(&self) -> Time {
+        (self.now)()
+    }
+    pub fn set_event_ready(&mut self, ready: Option<Rc<dyn Fn()>>) {
+        self.event_ready = ready;
     }
     pub fn take_events(&mut self) -> Vec<OutputFrameEvent> {
         std::mem::take(&mut self.events)
@@ -228,8 +236,14 @@ impl DrmOutputFrames {
     fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
         let mut fence = SyncFence::default();
         let incoming = self.incoming.clone();
+        let ready = self.event_ready.clone();
         let token = self.source.submit(
-            move |event| incoming.borrow_mut().push_back((frame, event)),
+            move |event| {
+                incoming.borrow_mut().push_back((frame, event));
+                if let Some(ready) = &ready {
+                    ready();
+                }
+            },
             |token| {
                 self.controller.commit(
                     planes,
@@ -254,7 +268,7 @@ impl DrmOutputFrames {
         }
         Some(fence)
     }
-    pub fn enable(&mut self, host: &mut impl OutputDrawHost) -> bool {
+    pub fn enable(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) -> bool {
         if self.enabled {
             return true;
         }
@@ -304,7 +318,7 @@ impl DrmOutputFrames {
         allow_promotion: bool,
         retry: bool,
         prepared: &mut bool,
-        host: &mut impl OutputDrawHost,
+        host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
         if !self.enabled || self.blanked {
             return false;
@@ -359,7 +373,12 @@ impl DrmOutputFrames {
         }
         true
     }
-    fn render_frame(&mut self, frame: u64, modeset: bool, host: &mut impl OutputDrawHost) -> bool {
+    fn render_frame(
+        &mut self,
+        frame: u64,
+        modeset: bool,
+        host: &mut (impl OutputDrawHost + ?Sized),
+    ) -> bool {
         let mut prepared = false;
         let promotion = self.direct_scanout && !self.hdr_active() && !self.secure_scanout;
         if self.attempt(frame, modeset, promotion, false, &mut prepared, host) {
@@ -370,7 +389,7 @@ impl DrmOutputFrames {
         }
         self.attempt(frame, modeset, false, true, &mut prepared, host)
     }
-    pub fn wakeup(&mut self, host: &mut impl OutputDrawHost) {
+    pub fn wakeup(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) {
         let frame = self.scheduler.begin();
         if frame == 0 {
             return;

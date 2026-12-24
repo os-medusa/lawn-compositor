@@ -1,0 +1,275 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Original DrmOutput::armWakeup and timer/event ownership on the existing
+//! native Toolkit loop. Non-postponable wakeup deadlines, one-shot timeout,
+//! and externally visible frame signals after releasing the runtime borrow.
+use super::drm_output_frames::{DrmOutputFrames, OutputDrawHost, OutputFrameEvent};
+use crate::render::output_scheduler::{MILLISECOND, Reason, Time};
+use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io,
+    rc::{Rc, Weak},
+    time::Duration,
+};
+
+struct Inner {
+    driver: RefCell<DrmOutputFrames>,
+    host: RefCell<Box<dyn OutputDrawHost>>,
+    event_loop: Rc<EventLoop>,
+    wakeup: Cell<Option<(u64, Time)>>,
+    timeout: Cell<Option<(u64, Time)>>,
+    wakeup_due: Cell<bool>,
+    timeout_due: Cell<bool>,
+    disable_requested: Cell<bool>,
+    pending_requests: RefCell<Vec<(Reason, bool)>>,
+    events: Signal<OutputFrameEvent>,
+    event_queue: RefCell<VecDeque<OutputFrameEvent>>,
+    emitting: Cell<bool>,
+    last_error: RefCell<Option<io::Error>>,
+}
+impl Inner {
+    fn stop(&self, timer: &Cell<Option<(u64, Time)>>) {
+        if let Some((id, _)) = timer.take() {
+            self.event_loop.stop_timer(id);
+        }
+    }
+    fn arm_wakeup(self: &Rc<Self>, deadline: Option<Time>, now: Time) {
+        let Some(deadline) = deadline else {
+            self.stop(&self.wakeup);
+            return;
+        };
+        // Original damage cannot postpone a timer already armed.
+        if self
+            .wakeup
+            .get()
+            .is_some_and(|(_, armed)| deadline >= armed)
+        {
+            return;
+        }
+        self.stop(&self.wakeup);
+        let remaining = (deadline - now).max(0) / MILLISECOND;
+        let weak = Rc::downgrade(self);
+        match self.event_loop.start_timer(
+            Duration::from_millis(remaining as u64),
+            false,
+            move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.wakeup.take();
+                    inner.wakeup_due.set(true);
+                    inner.service();
+                }
+            },
+        ) {
+            Ok(id) => self.wakeup.set(Some((id, deadline))),
+            Err(error) => *self.last_error.borrow_mut() = Some(error),
+        }
+    }
+    fn arm_timeout(self: &Rc<Self>, deadline: Option<Time>, now: Time) {
+        let Some(deadline) = deadline else {
+            self.stop(&self.timeout);
+            return;
+        };
+        if self
+            .timeout
+            .get()
+            .is_some_and(|(_, armed)| deadline == armed)
+        {
+            return;
+        }
+        self.stop(&self.timeout);
+        let remaining = (deadline - now).max(0);
+        let weak = Rc::downgrade(self);
+        match self.event_loop.start_timer(
+            Duration::from_nanos(remaining as u64),
+            false,
+            move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.timeout.take();
+                    inner.timeout_due.set(true);
+                    inner.service();
+                }
+            },
+        ) {
+            Ok(id) => self.timeout.set(Some((id, deadline))),
+            Err(error) => *self.last_error.borrow_mut() = Some(error),
+        }
+    }
+    fn service(self: &Rc<Self>) {
+        // A scene, presentation or host callback may reenter the loop.
+        // Queue requests/records, then drain after the outer draw/commit
+        // finishes rather than trying to mutably borrow the output twice.
+        let Ok(mut driver) = self.driver.try_borrow_mut() else {
+            return;
+        };
+        loop {
+            if self.disable_requested.replace(false) {
+                driver.disable();
+            }
+            driver.dispatch_events();
+            if self.timeout_due.replace(false) {
+                driver.on_flip_timeout();
+            }
+            let requests = std::mem::take(&mut *self.pending_requests.borrow_mut());
+            for (reason, full) in requests {
+                driver.schedule_frame(reason, full);
+            }
+            if self.wakeup_due.replace(false) {
+                if let Ok(mut host) = self.host.try_borrow_mut() {
+                    driver.wakeup(host.as_mut());
+                } else {
+                    // The caller holding the host will service again on release.
+                    self.wakeup_due.set(true);
+                    break;
+                }
+            }
+            // A host or presentation callback can queue further requests while
+            // the driver is borrowed. Drain them after the scheduler snapshot.
+            driver.dispatch_events();
+            if !self.disable_requested.get()
+                && !self.timeout_due.get()
+                && !self.wakeup_due.get()
+                && self.pending_requests.borrow().is_empty()
+            {
+                break;
+            }
+        }
+        let now = driver.now_time();
+        let wake = driver.scheduler().deadline();
+        let timeout = driver.flip_timeout_deadline();
+        let events = driver.take_events();
+        drop(driver);
+        self.arm_wakeup(wake, now);
+        self.arm_timeout(timeout, now);
+        self.event_queue.borrow_mut().extend(events);
+        if self.emitting.replace(true) {
+            return;
+        }
+        loop {
+            let event = self.event_queue.borrow_mut().pop_front();
+            let Some(event) = event else {
+                break;
+            };
+            self.events.emit(event);
+        }
+        self.emitting.set(false);
+    }
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.stop(&self.wakeup);
+        self.stop(&self.timeout);
+        // Driver drops after timer cancellation and safely retires tokens.
+    }
+}
+
+#[derive(Clone)]
+pub struct DrmOutputRuntime(Rc<Inner>);
+#[derive(Clone)]
+pub struct WeakDrmOutputRuntime(Weak<Inner>);
+impl WeakDrmOutputRuntime {
+    pub fn upgrade(&self) -> Option<DrmOutputRuntime> {
+        self.0.upgrade().map(DrmOutputRuntime)
+    }
+}
+impl DrmOutputRuntime {
+    pub fn new(
+        driver: DrmOutputFrames,
+        host: impl OutputDrawHost + 'static,
+        event_loop: Rc<EventLoop>,
+    ) -> Self {
+        let inner = Rc::new(Inner {
+            driver: RefCell::new(driver),
+            host: RefCell::new(Box::new(host)),
+            event_loop,
+            wakeup: Cell::new(None),
+            timeout: Cell::new(None),
+            wakeup_due: Cell::new(false),
+            timeout_due: Cell::new(false),
+            disable_requested: Cell::new(false),
+            pending_requests: RefCell::default(),
+            events: Signal::default(),
+            event_queue: RefCell::default(),
+            emitting: Cell::new(false),
+            last_error: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&inner);
+        inner
+            .driver
+            .borrow_mut()
+            .set_event_ready(Some(Rc::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.service();
+                }
+            })));
+        Self(inner)
+    }
+    pub fn downgrade(&self) -> WeakDrmOutputRuntime {
+        WeakDrmOutputRuntime(Rc::downgrade(&self.0))
+    }
+    pub fn enable(&self) -> io::Result<bool> {
+        let mut driver = self
+            .0
+            .driver
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut host = self
+            .0
+            .host
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let result = driver.enable(host.as_mut());
+        drop(host);
+        drop(driver);
+        self.0.service();
+        Ok(result)
+    }
+    pub fn schedule_frame(&self, reason: Reason, full_repaint: bool) {
+        self.0
+            .pending_requests
+            .borrow_mut()
+            .push((reason, full_repaint));
+        self.0.service();
+    }
+    pub fn disable(&self) {
+        self.0.disable_requested.set(true);
+        self.0.service();
+    }
+    pub fn update(&self, op: impl FnOnce(&mut DrmOutputFrames)) -> io::Result<()> {
+        let mut driver = self
+            .0
+            .driver
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        op(&mut driver);
+        drop(driver);
+        self.0.service();
+        Ok(())
+    }
+    pub fn inspect<T>(&self, op: impl FnOnce(&DrmOutputFrames) -> T) -> io::Result<T> {
+        let driver = self
+            .0
+            .driver
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let result = op(&driver);
+        drop(driver);
+        self.0.service();
+        Ok(result)
+    }
+    pub fn events(&self) -> &Signal<OutputFrameEvent> {
+        &self.0.events
+    }
+    pub fn take_error(&self) -> Option<io::Error> {
+        self.0.last_error.borrow_mut().take()
+    }
+    pub fn wakeup_armed(&self) -> Option<Time> {
+        self.0.wakeup.get().map(|(_, deadline)| deadline)
+    }
+    pub fn timeout_armed(&self) -> Option<Time> {
+        self.0.timeout.get().map(|(_, deadline)| deadline)
+    }
+}
