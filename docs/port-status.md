@@ -380,6 +380,30 @@ pass. Native display controller must still validate plane formats,
 color-management, atomic commit and other device restrictions. Full
 WindowAnimation/WindowVisualNode and actual native framebuffer pending.
 
+## Stage 21 — Native DRM properties and ordered plane assignment
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_properties.h/.cpp (DrmPropertyMap) | src/backend/drm/drm_properties.rs | Native drm-ffi safe ioctl wrappers retain exact driver-assigned property IDs, raw values and flags, unsigned ranges and enum names; original skip-unreadable and missing-property semantics. HDR connector programming and metadata pending. |
+| src/backend/drm/drm_plane.h/.cpp; drm_backend.cpp (enumeratePlanes, readPlaneFormats) | src/backend/drm/drm_plane.rs | Smithay backend_drm enables its reexported drm-rs Device plane enumeration/blob retrieval, accepts Smithay DrmDeviceFd directly. Raw drm-ffi plane info preserves possible_crtcs index mask. Checked IN_FORMATS decoding preserves unknown/raw FourCC, legacy-only formats and original modifier policy; no unaligned pointer casts. Required-property filter and ascending driver IDs. |
+| src/backend/drm/plane_assignment.h/.cpp | src/backend/drm/plane_assignment.rs | Original primary selection before overlays, ordered forward pass, cursor exclusion, per-CRTC masks and format/modifier compatibility, complete rejection on any unassignable request. |
+| tests/plane_assignment_test.cpp; tests/drm_properties_test.cpp | tests/drm_plane_assignment.rs | 15 regressions cover all original plane-assignment cases, map lookup, exact modifier masks/offsets and out-of-range/truncated blobs, real DRM ioctl failure on a non-DRM socket. Native hardware unavailable. |
+
+Smithay remains pinned at 0.7.1, now with only backend_drm enabled in
+addition to its core DMA-BUF types. drm-rs 0.14.1, drm-ffi 0.9.1 and
+drm-sys 0.8.1 are the actual locked backend dependencies (shared MIT license
+in LICENSE.drm-rs). The high-level Smithay plane format set drops unknown
+FourCC and merges legacy implicit entries, whereas the source needs raw
+format lists and the explicit/legacy distinction. Typed drm-rs property
+ValueType also loses raw flags; the compatible low-level wrappers preserve
+these without custom ioctl implementations. This is the original scene and
+plane policy, not Smithay DrmCompositor.
+
+Validation: 260 locked tests pass (15 new); locked offline check and fmt
+pass. DRM discovery failure is actually exercised on a Linux descriptor.
+A DRM master, real GPU/atomic commit, output discovery and framebuffer
+imports remain pending.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

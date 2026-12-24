@@ -61,7 +61,7 @@ src/auth/pam_backend.h	pending	-
 src/auth/secret.h	pending	-
 src/backend/drm/amdgpu_boost.cpp	pending	-
 src/backend/drm/amdgpu_boost.h	pending	-
-src/backend/drm/drm_backend.cpp	pending	-
+src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration, raw IN_FORMATS and required properties; backend/output creation pending
 src/backend/drm/drm_backend.h	pending	-
 src/backend/drm/drm_commit_coordinator.cpp	pending	-
 src/backend/drm/drm_commit_coordinator.h	pending	-
@@ -82,16 +82,16 @@ src/backend/drm/drm_multi_device_planner.cpp	pending	-
 src/backend/drm/drm_multi_device_planner.h	pending	-
 src/backend/drm/drm_output.cpp	pending	-
 src/backend/drm/drm_output.h	pending	-
-src/backend/drm/drm_plane.cpp	pending	-
-src/backend/drm/drm_plane.h	pending	-
-src/backend/drm/drm_properties.cpp	pending	-
-src/backend/drm/drm_properties.h	pending	-
+src/backend/drm/drm_plane.cpp	ported	src/backend/drm/drm_plane.rs — original format/modifier and CRTC compatibility
+src/backend/drm/drm_plane.h	ported	src/backend/drm/drm_plane.rs — original raw properties and capabilities
+src/backend/drm/drm_properties.cpp	partial	src/backend/drm/drm_properties.rs — native per-object flags/range/enums and lookup; HDR connector contract pending
+src/backend/drm/drm_properties.h	partial	src/backend/drm/drm_properties.rs — native property map; HDR metadata pending
 src/backend/drm/drm_selection.cpp	pending	-
 src/backend/drm/drm_selection.h	pending	-
 src/backend/drm/gpu_boost_policy.cpp	pending	-
 src/backend/drm/gpu_boost_policy.h	pending	-
-src/backend/drm/plane_assignment.cpp	pending	-
-src/backend/drm/plane_assignment.h	pending	-
+src/backend/drm/plane_assignment.cpp	ported	src/backend/drm/plane_assignment.rs — primary first and ascending ordered overlays
+src/backend/drm/plane_assignment.h	ported	src/backend/drm/plane_assignment.rs — original request and assignment contracts
 src/backend/drm/presentation_tracker.h	ported	src/backend/drm/presentation_tracker.rs (tracker logic; page-flip source pending)
 src/backend/drm/scanout_controller.cpp	pending	-
 src/backend/drm/scanout_controller.h	pending	-
@@ -937,7 +937,7 @@ tests/drm_configuration_planner_test.cpp	pending	-
 tests/drm_hotplug_monitor_test.cpp	pending	-
 tests/drm_multi_device_planner_test.cpp	pending	-
 tests/drm_output_test.cpp	pending	-
-tests/drm_properties_test.cpp	pending	-
+tests/drm_properties_test.cpp	partial	tests/drm_plane_assignment.rs — property map and native error path; HDR tests pending
 tests/drm_selection_test.cpp	pending	-
 tests/edid_test.cpp	pending	-
 tests/effect_preferences_test.cpp	pending	-
@@ -1016,7 +1016,7 @@ tests/overview_test.cpp	pending	-
 tests/panel_gpu_pixel_test.cpp	pending	-
 tests/pipewire_reconnect_test.cpp	pending	-
 tests/pixel_test_util.h	pending	-
-tests/plane_assignment_test.cpp	pending	-
+tests/plane_assignment_test.cpp	ported	tests/drm_plane_assignment.rs — all original format/CRTC/assignment cases plus checked IN_FORMATS
 tests/pointer_acceleration_test.cpp	pending	-
 tests/power_button_test.cpp	pending	-
 tests/presentation_protocol_test.cpp	pending	-

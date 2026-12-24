@@ -19,5 +19,6 @@ unsafe_op_in_unsafe_fn = "deny"
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false }
 libc = "=0.2.192"
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ioctl", "std"] }
-smithay = { version = "=0.7.1", default-features = false }
+smithay = { version = "=0.7.1", default-features = false, features = ["backend_drm"] }
+drm-ffi = "=0.9.1"
 downcast-rs = "=1.2.1"
