@@ -1,3 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod anchored_placement;
+pub mod placement;
 pub mod shadow_types;
+pub mod stacking;
 pub mod types;
+pub mod window_snap;
+pub mod wm_event;
+pub mod work_area;

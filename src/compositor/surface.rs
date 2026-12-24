@@ -194,7 +194,29 @@ pub enum TextureUpdate {
     Upload(UploadBuffer),
 }
 
+/// Source shell surface placement metadata, in global logical coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlacementEdge {
+    #[default]
+    None,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    BottomLeft,
+    TopRight,
+    BottomRight,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlacementAnchor {
+    pub rect: Rect,
+    pub anchor: PlacementEdge,
+    pub gravity: PlacementEdge,
+}
+
 pub struct Surface {
+    placement_anchor: Option<PlacementAnchor>,
     pending: ExtendedState,
     cached: ExtendedState,
     current: ExtendedState,
@@ -221,6 +243,7 @@ pub struct Surface {
 impl Default for Surface {
     fn default() -> Self {
         Self {
+            placement_anchor: None,
             pending: ExtendedState::default(),
             cached: ExtendedState::default(),
             current: ExtendedState::default(),
@@ -246,6 +269,12 @@ impl Default for Surface {
 }
 
 impl Surface {
+    pub fn placement_anchor(&self) -> Option<PlacementAnchor> {
+        self.placement_anchor
+    }
+    pub fn set_placement_anchor(&mut self, anchor: Option<PlacementAnchor>) {
+        self.placement_anchor = anchor;
+    }
     pub fn attach(&mut self, buffer: Option<&Rc<dyn SurfaceBuffer>>, offset: Point) {
         self.pending.buffer = Some(BufferAttachment::new(buffer));
         self.pending.basic.offset = offset;

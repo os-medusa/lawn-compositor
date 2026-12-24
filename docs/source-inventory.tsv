@@ -122,8 +122,8 @@ src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mma
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
 src/compositor/sub_surface.cpp	partial	src/compositor/sub_surface.rs — role, hierarchy, relative position/stacking/sync, real scene parent ownership; Wayland protocol pending
 src/compositor/sub_surface.h	partial	src/compositor/sub_surface.rs — stable role identity and scene detach lifecycle
-src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs; src/compositor/texture_upload.rs — applied scene state, texture update/defer, hierarchy, epoll, feedback and observer; metadata/native GPU/protocol pending; actual guarded SHM upload via EglRenderer TextureUploader and gl_texture.rs tested on Mesa
-src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs — Surface, coordinates, scene binding, hierarchy/color/observer hooks, DMA-BUF accessors
+src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs; src/compositor/texture_upload.rs — applied scene state, texture update/defer, hierarchy, epoll, feedback and observer; metadata/native GPU/protocol pending; actual guarded SHM upload via EglRenderer TextureUploader and gl_texture.rs tested on Mesa; direct source PlacementAnchor metadata
+src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs — Surface, coordinates, scene binding, hierarchy/color/observer hooks, DMA-BUF accessors; direct source PlacementAnchor metadata
 src/compositor/surface_observer.h	partial	src/compositor/surface_observer.rs; src/compositor/sub_surface.rs — requested/install/commit, veto, color, scale and destroying hooks; menu/bars/hints dispatch pending
 src/computer_control/controller.cpp	pending	-
 src/computer_control/controller.h	pending	-
@@ -780,8 +780,8 @@ src/wayland/shell_control_channel.cpp	pending	-
 src/wayland/shell_control_channel.h	pending	-
 src/wm/activation.cpp	pending	-
 src/wm/activation.h	pending	-
-src/wm/anchored_placement.cpp	pending	-
-src/wm/anchored_placement.h	pending	-
+src/wm/anchored_placement.cpp	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
+src/wm/anchored_placement.h	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
 src/wm/demo_controller.cpp	pending	-
 src/wm/demo_controller.h	pending	-
 src/wm/desks/desk.cpp	pending	-
@@ -806,8 +806,8 @@ src/wm/overview/overview_controller.cpp	pending	-
 src/wm/overview/overview_controller.h	pending	-
 src/wm/overview/overview_layout.cpp	pending	-
 src/wm/overview/overview_layout.h	pending	-
-src/wm/placement.cpp	pending	-
-src/wm/placement.h	pending	-
+src/wm/placement.cpp	implemented	src/wm/placement.rs — source center/transient/visibility/fit
+src/wm/placement.h	implemented	src/wm/placement.rs — source center/transient/visibility/fit
 src/wm/quit_all.cpp	pending	-
 src/wm/quit_all.h	pending	-
 src/wm/resize_cursor.h	pending	-
@@ -826,8 +826,8 @@ src/wm/show_desktop_controller.cpp	pending	-
 src/wm/show_desktop_controller.h	pending	-
 src/wm/snap_drag_controller.cpp	pending	-
 src/wm/snap_drag_controller.h	pending	-
-src/wm/stacking.cpp	pending	-
-src/wm/stacking.h	pending	-
+src/wm/stacking.cpp	partial	src/wm/stacking.rs — exact role layer/cover rules; transient/Window-specific mapping pending
+src/wm/stacking.h	partial	src/wm/stacking.rs — exact role layer/cover rules; transient/Window-specific mapping pending
 src/wm/status_items.cpp	pending	-
 src/wm/status_items.h	pending	-
 src/wm/toplevel_drag.cpp	pending	-
@@ -853,18 +853,18 @@ src/wm/window_positioner.h	pending	-
 src/wm/window_resizer.cpp	pending	-
 src/wm/window_resizer.h	pending	-
 src/wm/window_shadow.h	pending	-
-src/wm/window_snap.cpp	pending	-
-src/wm/window_snap.h	pending	-
+src/wm/window_snap.cpp	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
+src/wm/window_snap.h	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
 src/wm/window_state.cpp	pending	-
 src/wm/window_state.h	pending	-
 src/wm/window_visual_controller.cpp	pending	-
 src/wm/window_visual_controller.h	pending	-
-src/wm/wm_event.cpp	pending	-
-src/wm/wm_event.h	pending	-
+src/wm/wm_event.cpp	implemented	src/wm/wm_event.rs — typed source event variants and requested bounds payload
+src/wm/wm_event.h	implemented	src/wm/wm_event.rs — typed source event variants and requested bounds payload
 src/wm/wm_shadow_controller_delegate.cpp	pending	-
 src/wm/wm_shadow_controller_delegate.h	pending	-
-src/wm/work_area.cpp	pending	-
-src/wm/work_area.h	pending	-
+src/wm/work_area.cpp	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
+src/wm/work_area.h	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
 src/xwayland/dnd_bridge.cpp	pending	-
 src/xwayland/dnd_bridge.h	pending	-
 src/xwayland/fd_watch.h	pending	-
@@ -1113,8 +1113,8 @@ tests/window_icon_test.cpp	pending	-
 tests/window_visual_pixel_test.cpp	partial	tests/window_visual_node.rs — original physical hairline five scales, native clip/dim/snap/cache; WM integration pending
 tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs — continuous/circular shape, unchanged revision, actual style and visual node; WM controller pending
 tests/window_visual_toolkit_test.cpp	pending	-
-tests/wm_test.cpp	pending	-
-tests/work_area_test.cpp	pending	-
+tests/wm_test.cpp	partial	tests/wm_geometry.rs — original offset placement, anchor flips/slides and snap edge cases; Window/WM integration pending
+tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-
 tests/xdg_positioner_test.cpp	pending	-

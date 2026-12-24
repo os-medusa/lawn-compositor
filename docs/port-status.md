@@ -1000,6 +1000,29 @@ translucent interior. No live WM/Wayland claim.
 Validation: 518 locked tests pass (9 new), one hardware-only ignored;
 fmt/check pass.
 
+## Stage 60 — Original WM placement, snap, exclusive zones and role layers
+
+Source placement.cpp preserved centering (including negative output
+origins), dimension clamps, transient parent inset, minimum visibility
+and grab constraints, fit adjustments; anchored placement uses original
+per-axis anchor/gravity, flip then slide and size clamp. Surface receives
+the source PlacementAnchor metadata (direct setter/getter, global
+logical coordinates). Source window_snap edge tolerances only where
+work area reaches output, side priority, half bounds, minimum size
+and valid snapped bounds. Exclusive zones retain opaque caller token
+identity without dereferencing pointers; largest reservation per edge,
+scope to named output/default primary, yielding maximized case and
+oversized fallback. Source stacking layers and role mapping (parent/
+transient/window-specific layer exceptions await Window); typed WM
+event enum carries SetBounds payload without polymorphic downcast.
+
+Seven locked tests port original offset centering, anchor flip/slide,
+minimum visibility/fit, exclusive zone tests, role order/cover,
+edge tolerances and half bounds, plus surface placement metadata.
+Validation: 525 locked tests pass (7 new), one hardware-only ignored;
+fmt/check pass. These are the source WM geometry prerequisites, not a
+running WindowManager or a native Wayland protocol session.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
