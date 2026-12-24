@@ -21,7 +21,7 @@ use crate::{
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
-    geometry::{PointF, Rect},
+    geometry::{PointF, Rect, SizeF},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -30,6 +30,7 @@ use std::{
     rc::{Rc, Weak},
     time::Duration,
 };
+use wayland_protocols::xdg::xdg_output::zv1::server::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
     backend::{ClientId, GlobalId, ObjectId},
@@ -47,6 +48,7 @@ struct Binding {
     reference: ResourceReference,
     resource: WlWeak<wl_output::WlOutput>,
     members: RefCell<BTreeMap<SurfaceId, WlWeak<wl_surface::WlSurface>>>,
+    extensions: RefCell<Vec<(ObjectId, WlWeak<zxdg_output_v1::ZxdgOutputV1>)>>,
 }
 struct OutputState {
     metrics: RefCell<Output>,
@@ -364,7 +366,52 @@ fn send_metrics(
             metrics.description.clone()
         });
     }
-    if resource.version() >= 2 {
+    for (_, extension) in binding.extensions.borrow().clone() {
+        if let Ok(extension) = extension.upgrade() {
+            send_xdg(server, output, binding, &extension, false);
+        }
+    }
+    done(binding);
+}
+fn done(binding: &Binding) {
+    if let Ok(resource) = binding.resource.upgrade() {
+        if resource.version() >= 2 {
+            resource.done();
+        }
+    }
+}
+fn send_xdg(
+    server: &Server<ProtocolState>,
+    output: &OutputState,
+    binding: &Binding,
+    resource: &zxdg_output_v1::ZxdgOutputV1,
+    initial: bool,
+) {
+    if !output.active.get() {
+        return;
+    }
+    let Some(client) = resource.client() else {
+        return;
+    };
+    let Ok(core) = binding.resource.upgrade() else {
+        return;
+    };
+    if server.is_client_destroyed(&client.id()) {
+        return;
+    }
+    let metrics = output.metrics.borrow().clone();
+    let scale = server.client_scale(&client.id());
+    let position =
+        (PointF::from(metrics.position - server.output_origin(&client.id())) * scale).to_point();
+    let size = (SizeF::from(metrics.logical_size()) * scale).to_size();
+    resource.logical_position(position.x, position.y);
+    resource.logical_size(size.width, size.height);
+    if initial && resource.version() >= 2 {
+        resource.name(metrics.name.clone());
+        resource.description(metrics.model.clone());
+    }
+    // The v3 extension uses wl_output.done, except v1 has no delimiter.
+    if resource.version() < 3 || core.version() < 2 {
         resource.done();
     }
 }
@@ -439,6 +486,7 @@ impl GlobalDispatch<wl_output::WlOutput, OutputData> for ProtocolState {
             reference: ResourceReference::new(&resource),
             resource: resource.downgrade(),
             members: RefCell::default(),
+            extensions: RefCell::default(),
         });
         output
             .bindings
@@ -464,6 +512,91 @@ impl Dispatch<wl_output::WlOutput, OutputData> for ProtocolState {
     fn destroyed(state: &mut Self, _: ClientId, resource: &wl_output::WlOutput, data: &OutputData) {
         if let Some(output) = state.outputs.get(data.0) {
             output.bindings.borrow_mut().remove(&resource.id());
+        }
+    }
+}
+
+pub const XDG_OUTPUT_MANAGER_VERSION: u32 = 3;
+#[derive(Clone)]
+pub struct XdgOutputData(Option<(OutputId, ObjectId)>);
+pub fn create_xdg_output_manager_global(display: &DisplayHandle) -> GlobalId {
+    display.create_global::<ProtocolState, zxdg_output_manager_v1::ZxdgOutputManagerV1, _>(
+        XDG_OUTPUT_MANAGER_VERSION,
+        (),
+    )
+}
+impl GlobalDispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for ProtocolState {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+        _: &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        init.init(resource, ());
+    }
+}
+impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for ProtocolState {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        request: zxdg_output_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        if let zxdg_output_manager_v1::Request::GetXdgOutput { id, output } = request {
+            let binding = output.data::<OutputData>().and_then(|data| {
+                let actual = state.outputs.get(data.0)?;
+                let binding = actual.bindings.borrow().get(&output.id()).cloned()?;
+                if !binding.reference.identifies(&output) {
+                    return None;
+                }
+                Some((data.0, actual, binding))
+            });
+            let data = XdgOutputData(binding.as_ref().map(|(id, _, _)| (*id, output.id())));
+            let resource = init.init(id, data);
+            if let Some((_, actual, binding)) = binding {
+                binding
+                    .extensions
+                    .borrow_mut()
+                    .push((resource.id(), resource.downgrade()));
+                if let Some(server) = state.server() {
+                    send_xdg(&server, &actual, &binding, &resource, true);
+                    done(&binding);
+                }
+            }
+        }
+    }
+}
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, XdgOutputData> for ProtocolState {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        _: zxdg_output_v1::Request,
+        _: &XdgOutputData,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        resource: &zxdg_output_v1::ZxdgOutputV1,
+        data: &XdgOutputData,
+    ) {
+        if let Some((id, core)) = &data.0 {
+            if let Some(output) = state.outputs.get(*id) {
+                if let Some(binding) = output.bindings.borrow().get(core).cloned() {
+                    binding
+                        .extensions
+                        .borrow_mut()
+                        .retain(|(id, _)| *id != resource.id());
+                }
+            }
         }
     }
 }

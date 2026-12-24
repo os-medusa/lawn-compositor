@@ -1617,6 +1617,11 @@ enum OutputEvent {
     Name(String),
     Description(String),
     Done,
+    XdgPosition(i32, i32),
+    XdgSize(i32, i32),
+    XdgName(String),
+    XdgDescription(String),
+    XdgDone,
 }
 impl wayland_client::Dispatch<wl_output::WlOutput, ()> for ClientState {
     fn event(
@@ -1850,5 +1855,276 @@ fn original_native_output_membership_moved_surface_and_withdrawal_grace() {
     }
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), [true, false, true, false]);
+    client.join().unwrap();
+}
+
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+empty_dispatch!(
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_manager_v1::Event
+);
+impl wayland_client::Dispatch<zxdg_output_v1::ZxdgOutputV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => OutputEvent::XdgPosition(x, y),
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                OutputEvent::XdgSize(width, height)
+            }
+            zxdg_output_v1::Event::Name { name } => OutputEvent::XdgName(name),
+            zxdg_output_v1::Event::Description { description } => {
+                OutputEvent::XdgDescription(description)
+            }
+            zxdg_output_v1::Event::Done => OutputEvent::XdgDone,
+            _ => return,
+        };
+        state.output_events.push(event);
+    }
+}
+#[test]
+fn original_xdg_output_versions_logical_metrics_and_exact_done_order() {
+    use lawn_compositor::{
+        compositor::{output::Output, output_scale::OutputScale},
+        wayland::protocols::wl_output::create_xdg_output_manager_global,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    for core_version in [1, 2, 4] {
+        for xdg_version in 1..=3 {
+            let fixture = Fixture::new(false);
+            create_xdg_output_manager_global(&fixture.server.handle());
+            let registry = fixture.server.with_state(|s| s.outputs.clone()).unwrap();
+            let mut metrics = Output {
+                pixel_size: Size::new(1920, 1080),
+                position: Point::new(20, 30),
+                physical_size_mm: Size::new(600, 340),
+                make: "Medusa".into(),
+                model: "Panel".into(),
+                description: "Core description".into(),
+                name: "Test-1".into(),
+                refresh_milli_hz: 60000,
+                scale: OutputScale::from_numerator(180).unwrap(),
+                ..Output::default()
+            };
+            let id = registry.create(
+                &fixture.server.handle(),
+                metrics.clone(),
+                fixture._main.event_loop(),
+            );
+            let (s, peer) = UnixStream::pair().unwrap();
+            let client_id = fixture.server.insert_client(s).unwrap().id();
+            fixture.server.set_client_scale(&client_id, 2.0);
+            fixture
+                .server
+                .set_output_origin(&client_id, Some(Rc::new(|| Point::new(5, 10))));
+            let (tx, rx) = mpsc::channel();
+            let (go, permit) = mpsc::channel();
+            let client = thread::spawn(move || {
+                let conn = Connection::from_socket(peer).unwrap();
+                let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+                let output: wl_output::WlOutput = globals
+                    .bind(&q.handle(), core_version..=core_version, ())
+                    .unwrap();
+                let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 = globals
+                    .bind(&q.handle(), xdg_version..=xdg_version, ())
+                    .unwrap();
+                let mut state = ClientState::default();
+                q.roundtrip(&mut state).unwrap();
+                state.output_events.clear();
+                let a = manager.get_xdg_output(&output, &q.handle(), ());
+                let b = manager.get_xdg_output(&output, &q.handle(), ());
+                manager.destroy();
+                q.roundtrip(&mut state).unwrap();
+                tx.send(std::mem::take(&mut state.output_events)).unwrap();
+                permit.recv().unwrap();
+                q.roundtrip(&mut state).unwrap();
+                tx.send(std::mem::take(&mut state.output_events)).unwrap();
+                permit.recv().unwrap();
+                a.destroy();
+                q.roundtrip(&mut state).unwrap();
+                tx.send(std::mem::take(&mut state.output_events)).unwrap();
+                permit.recv().unwrap();
+                if core_version >= 3 {
+                    output.release();
+                }
+                q.roundtrip(&mut state).unwrap();
+                tx.send(std::mem::take(&mut state.output_events)).unwrap();
+                permit.recv().unwrap();
+                q.roundtrip(&mut state).unwrap();
+                tx.send(std::mem::take(&mut state.output_events)).unwrap();
+                permit.recv().unwrap();
+                b.destroy();
+                q.roundtrip(&mut state).unwrap();
+            });
+            let mut initial = Vec::new();
+            for _ in 0..2 {
+                initial.extend([
+                    OutputEvent::XdgPosition(30, 40),
+                    OutputEvent::XdgSize(2560, 1440),
+                ]);
+                if xdg_version >= 2 {
+                    initial.extend([
+                        OutputEvent::XdgName("Test-1".into()),
+                        OutputEvent::XdgDescription("Panel".into()),
+                    ]);
+                }
+                if xdg_version < 3 || core_version < 2 {
+                    initial.push(OutputEvent::XdgDone);
+                }
+                if core_version >= 2 {
+                    initial.push(OutputEvent::Done);
+                }
+            }
+            assert_eq!(
+                fixture.recv(&rx),
+                initial,
+                "core {core_version} xdg {xdg_version}"
+            );
+            metrics.position = Point::new(30, 50);
+            metrics.scale = OutputScale::from_numerator(120).unwrap();
+            registry.update(&fixture.server, id, metrics.clone());
+            go.send(()).unwrap();
+            let mut update = vec![
+                OutputEvent::Geometry(50, 80, 600, 340, "Medusa".into(), "Panel".into()),
+                OutputEvent::Mode(1, 1920, 1080, 60000),
+            ];
+            if core_version >= 2 {
+                update.push(OutputEvent::Scale(1));
+            }
+            for _ in 0..2 {
+                update.extend([
+                    OutputEvent::XdgPosition(50, 80),
+                    OutputEvent::XdgSize(3840, 2160),
+                ]);
+                if xdg_version < 3 || core_version < 2 {
+                    update.push(OutputEvent::XdgDone);
+                }
+            }
+            if core_version >= 2 {
+                update.push(OutputEvent::Done);
+            }
+            assert_eq!(
+                fixture.recv(&rx),
+                update,
+                "core {core_version} xdg {xdg_version} update"
+            );
+            go.send(()).unwrap();
+            assert!(fixture.recv(&rx).is_empty());
+            go.send(()).unwrap();
+            assert!(fixture.recv(&rx).is_empty());
+            metrics.position = Point::new(40, 60);
+            registry.update(&fixture.server, id, metrics);
+            go.send(()).unwrap();
+            let mut remaining = Vec::new();
+            if core_version < 3 {
+                remaining.extend([
+                    OutputEvent::Geometry(70, 100, 600, 340, "Medusa".into(), "Panel".into()),
+                    OutputEvent::Mode(1, 1920, 1080, 60000),
+                ]);
+                if core_version >= 2 {
+                    remaining.push(OutputEvent::Scale(1));
+                }
+                remaining.extend([
+                    OutputEvent::XdgPosition(70, 100),
+                    OutputEvent::XdgSize(3840, 2160),
+                ]);
+                if xdg_version < 3 || core_version < 2 {
+                    remaining.push(OutputEvent::XdgDone);
+                }
+                if core_version >= 2 {
+                    remaining.push(OutputEvent::Done);
+                }
+            }
+            assert_eq!(fixture.recv(&rx), remaining);
+            go.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !client.is_finished() {
+                assert!(Instant::now() < deadline);
+                fixture.pump();
+                thread::yield_now();
+            }
+            client.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn original_xdg_output_withdrawn_binding_and_released_core_stay_inert() {
+    use lawn_compositor::{
+        compositor::output::Output, wayland::protocols::wl_output::create_xdg_output_manager_global,
+    };
+    let fixture = Fixture::new(false);
+    create_xdg_output_manager_global(&fixture.server.handle());
+    let registry = fixture.server.with_state(|s| s.outputs.clone()).unwrap();
+    let id = registry.create(
+        &fixture.server.handle(),
+        Output {
+            pixel_size: Size::new(100, 100),
+            ..Output::default()
+        },
+        fixture._main.event_loop(),
+    );
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let output: wl_output::WlOutput = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+            globals.bind(&q.handle(), 3..=3, ()).unwrap();
+        let name = globals
+            .contents()
+            .clone_list()
+            .iter()
+            .find(|g| g.interface == "wl_output")
+            .unwrap()
+            .name;
+        let extension = manager.get_xdg_output(&output, &q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.output_events)).unwrap();
+        permit.recv().unwrap();
+        let late: wl_output::WlOutput = globals.registry().bind(name, 4, &q.handle(), ());
+        let late_ext = manager.get_xdg_output(&late, &q.handle(), ());
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.output_events)).unwrap();
+        permit.recv().unwrap();
+        // After actual 3s global destruction, the previously bound cores
+        // still accept association requests but produce no xdg metrics.
+        let after = manager.get_xdg_output(&output, &q.handle(), ());
+        q.roundtrip(&mut state).unwrap();
+        tx.send(std::mem::take(&mut state.output_events)).unwrap();
+        permit.recv().unwrap();
+        output.release();
+        late.release();
+        q.roundtrip(&mut state).unwrap();
+        extension.destroy();
+        after.destroy();
+        late_ext.destroy();
+        manager.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(state.output_events).unwrap();
+    });
+    assert!(fixture.recv(&rx).contains(&OutputEvent::XdgSize(100, 100)));
+    assert!(registry.remove(&fixture.server.handle(), id).unwrap());
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), [OutputEvent::Done]); // source inert core binding still receives done for xdg association
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while registry.contains(id) {
+        assert!(Instant::now() < deadline);
+        fixture.pump();
+        fixture._main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
     client.join().unwrap();
 }

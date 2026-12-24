@@ -1415,3 +1415,12 @@ backend supply remain next; source scale calculator now exists on same hierarchy
 Source xdg-output extension ordering, output color/capture state and actual
 display-backend/top-level frame integration remain separate. Output views
 are supplied to the same actual hierarchy by the host, as in the source.
+
+## Stage 90 — Native xdg-output v3
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/wl_output.h/.cpp (xdg-output subset) | src/wayland/protocols/wl_output.rs | Native generated unstable xdg-output protocol (existing pinned wayland-protocols, enabled feature). Real manager v3 and extension bound to existing core output resource, multiple weak extensions retained in source insertion order. Source logical position/extent in client-scaled coordinates, initial name and model description from version 2, update only logical metrics. Legacy extension done for v1/v2 or core wl_output v1; modern core done after all extension updates, including initial xdg association. Manager destruction independent; core release and removed global leave extensions inert, late bind during original grace safely receives no metrics. |
+| tests/fractional_scale_protocol_test.cpp and tests/subsurface_output_protocol_test.cpp (xdg-output cases) | tests/wl_shm_protocol.rs | Two real wire tests, including nine core/extension version combinations, exact ordered event stream, duplicate extensions, update after manager destroy and extension destroy, client scaling, inert core release, late global withdrawal and native 3s removal. |
+
+Output color/capture state and actual presentation-feedback protocol follow.
