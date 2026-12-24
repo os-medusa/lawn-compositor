@@ -2,7 +2,7 @@ original_path	status	port_or_limitation
 protocols/appmenu.xml	pending	-
 protocols/cutefish-computer-control-v1.xml	pending	-
 protocols/cutefish-main-menu-v1.xml	pending	-
-protocols/cutefish-shell-v1.xml	pending	-
+protocols/cutefish-shell-v1.xml	implemented	protocols/cutefish-shell-v1.xml — exact source XML, generated native protocol
 protocols/cutefish-status-item-v1.xml	pending	-
 protocols/cutefish-surface-blur-v1.xml	ported	protocols/cutefish-surface-blur-v1.xml — exact source XML, native pinned scanner
 protocols/cutefish-window-hints-v1.xml	implemented	protocols/cutefish-window-hints-v1.xml — exact original XML and generated native protocol
@@ -665,8 +665,8 @@ src/wayland/idle_inhibition.cpp	pending	-
 src/wayland/idle_inhibition.h	pending	-
 src/wayland/input_method_launcher.cpp	pending	-
 src/wayland/input_method_launcher.h	pending	-
-src/wayland/privileged_client.cpp	pending	-
-src/wayland/privileged_client.h	pending	-
+src/wayland/privileged_client.cpp	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
+src/wayland/privileged_client.h	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
 src/wayland/protocol_globals.cpp	pending	-
 src/wayland/protocol_globals.h	pending	-
 src/wayland/protocols/application_menu.cpp	pending	-
@@ -677,8 +677,8 @@ src/wayland/protocols/cursor_shape.cpp	ported	src/wayland/protocols/cursor_shape
 src/wayland/protocols/cursor_shape.h	ported	src/wayland/protocols/cursor_shape.rs — native generated v1 CSS shape validation matching original enum, current enter serial, actual Pointer cursor role and inert device
 src/wayland/protocols/cutefish_computer_control.cpp	pending	-
 src/wayland/protocols/cutefish_computer_control.h	pending	-
-src/wayland/protocols/cutefish_shell.cpp	pending	-
-src/wayland/protocols/cutefish_shell.h	pending	-
+src/wayland/protocols/cutefish_shell.cpp	partial	src/wayland/protocols/cutefish_shell.rs — native private authentication, role, activation, metadata and work area fallback; named logical DisplayManager and XDG integration pending
+src/wayland/protocols/cutefish_shell.h	partial	src/wayland/protocols/cutefish_shell.rs — native private authentication, role, activation, metadata and work area fallback; named logical DisplayManager and XDG integration pending
 src/wayland/protocols/data_control.cpp	pending	-
 src/wayland/protocols/data_control.h	pending	-
 src/wayland/protocols/dbus_address.cpp	pending	-
@@ -1022,7 +1022,7 @@ tests/power_button_test.cpp	pending	-
 tests/presentation_protocol_test.cpp	ported	tests/wl_shm_protocol.rs — native feedback with same surface and DRM tracker, exact binding sequence/high words/flags, replaced and destroyed data, disconnect/other client
 tests/presentation_test.cpp	partial	tests/presentation.rs; tests/sub_surface.rs; tests/scene_damage.rs — numeric, callbacks, scene occlusion; actual output/KMS/Wayland pending
 tests/presentation_wire_fixture.h	ported	tests/wl_shm_protocol.rs — actual socketpair Wayland client/server integration and original PresentationTracker
-tests/private_shell_protocol_test.cpp	pending	-
+tests/private_shell_protocol_test.cpp	partial	tests/private_shell_protocol.rs — real native privileged discovery/direct rejection and socketpair replacement, actual WM fallback Desktop role/work-area/focus/error lifetime; XDG and named output pending
 tests/process_test_util.h	pending	-
 tests/protocol_binding_test.cpp	pending	-
 tests/protocol_fuzzer.cpp	pending	-

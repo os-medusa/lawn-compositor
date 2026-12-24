@@ -1616,3 +1616,17 @@ global or running full desktop is claimed.
 Native Window Hints uses the original optional-WindowManager registration
 contract; the global's protocol behavior is implemented, but actual
 interactive resize/reveal controllers must invoke the source event entrypoints.
+
+## Stage 107 — Source trusted socketpair gate and private Shell v1 fallback
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/privileged_client.h/.cpp | src/wayland/privileged_client.rs | Source explicit shell adoption and capture socketpair ownership, old trusted connection revoked and disconnected before replacement, lifetime callbacks clear exact native identities, independent capture clients, shutdown revokes gate. Uses native wayland-server GlobalDispatch::can_view for per-global filtering and explicit bind checks instead of a second raw libwayland filter; checks actual tracked ClientData owner, never pid/uid credentials or numeric object IDs. |
+| protocols/cutefish-shell-v1.xml | protocols/cutefish-shell-v1.xml | Exact original private protocol XML and copyright, generated native Rust adapter. |
+| src/wayland/protocols/cutefish_shell.h/.cpp | src/wayland/protocols/cutefish_shell.rs | Source private global visible only to explicitly adopted trusted shell, direct unauthorized bind denied by native filter and rechecked at bind. Actual manager metadata claims even before configuration, root-only Desktop role and focus activation, surface/binding lifetime/duplicate and exact role/focus/output errors, source work area relative to output and deduplication. This is the original no-DisplayManager fallback; source named-output selection requires real applied LogicalDisplay enumeration, still pending. No production global registration or XDG configure until their manager integration is provided. |
+| tests/private_shell_protocol_test.cpp | tests/private_shell_protocol.rs | Five native tests: authorized vs ordinary/capture discovery and guessed global bind, Desktop metadata/placement/work area/activation and mapped role retention, exact error and duplicate cases, shell connection replacement/revocation and metadata destruction, capture-only gate exercised by real native GlobalDispatch. Desktop Window mapped via actual manager in the fixture; XDG configure and named logical output variants remain pending. |
+
+The source security model uses established socketpair identity and native
+client lifetime, not credentials. The private Shell module is verified for
+the source fallback where no display manager is installed, not a complete
+session launch.

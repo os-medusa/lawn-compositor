@@ -3,6 +3,7 @@
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
 pub mod cursor_shape;
+pub mod cutefish_shell;
 pub mod dmabuf_feedback_manager;
 pub mod ext_background_effect;
 pub mod linux_dmabuf;
@@ -51,6 +52,9 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    next_shell_global: u64,
+    shell_globals: HashMap<u64, cutefish_shell::ShellGlobal>,
+    shell_surfaces: HashMap<ObjectId, Rc<cutefish_shell::ShellSurface>>,
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
@@ -98,6 +102,9 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            next_shell_global: 0,
+            shell_globals: HashMap::new(),
+            shell_surfaces: HashMap::new(),
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
