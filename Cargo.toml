@@ -32,6 +32,9 @@ linesweeper = "=0.5.0"
 xkbcommon = "=0.8.0"
 # Smithay's protocol transport, retaining our original compositor/Seat state.
 wayland-server = "=0.31.11"
+# Generate the original project XML protocols using the same already-pinned scanner.
+wayland-scanner = "=0.31.11"
+bitflags = "=2.13.2" # Used by generated protocol bitfield enums.
 wayland-backend = { version = "=0.3.17", features = ["libwayland_server_1_23"] }
 wayland-protocols = { version = "=0.32.8", features = ["server", "staging", "unstable"] }
 

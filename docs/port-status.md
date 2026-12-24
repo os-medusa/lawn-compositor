@@ -1493,3 +1493,15 @@ the same existing pointer/seat model.
 
 Actual top-level window association, hardware cursor warp and compositor
 session policy remain host integration work; test fixture is not a desktop.
+
+## Stage 97 — Native ext-background-effect-v1 system blur
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/ext-background-effect-v1.xml | protocols/ext-background-effect-v1.xml; Cargo.toml/lock | Exact original XML/copyright copied from pinned C++ revision. Generates Rust native server and test client with existing already-resolved wayland-scanner 0.31.11 and bitflags 2.13.2; no new package versions or hand-written protocol codec. |
+| src/wayland/protocols/ext_background_effect.h/.cpp | src/wayland/protocols/ext_background_effect.rs | Native manager v1 advertises BLUR, unique actual surface effect binding and weak observer, copies and converts native wl_region to logical using existing region conversion. Existing Surface pending blur region applies on real commit and dynamically clips at each content-size change; effect destroy clears only an effect that requested nonempty blur, on next commit. Manager independent; surface destruction makes child inert with exact native fatal set-region error; duplicate manager error. |
+| tests/ext_background_effect_protocol_test.cpp (native region subset) | tests/wl_shm_protocol.rs | Two real socketpair wire tests: discovery, scale, region mutation/destruction after setter, commit pending, content resize and re-expansion, effect destroy/recreate then manager lifetime, null region pending, duplicate and destroyed-surface fatal error interface/code/object ID. Existing actual renderer surface-region and pixel tests rerun. |
+
+The existing Surface and renderer own all blur and shape semantics; no GPUI
+fork or substitute effect renderer. Live hardware/desktop and the separate
+Cutefish-specific surface-blur/glass protocol still need integration.

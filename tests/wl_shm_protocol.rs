@@ -44,6 +44,7 @@ struct ClientState {
     input: Vec<InputEvent>,
     pointer_ext: Vec<PointerExtEvent>,
     capture_events: Vec<CaptureEvent>,
+    background_caps: Vec<u32>,
     primary_events: Vec<PrimaryEvent>,
     primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
     data_events: Vec<DataEvent>,
@@ -5859,6 +5860,235 @@ fn real_pointer_constraint_and_shortcut_duplicate_errors_are_on_manager() {
         assert_eq!(
             (code, interface.as_str(), id),
             (expected_code, expected_interface, expected)
+        );
+        client.join().unwrap();
+    }
+}
+
+mod ext_background_effect_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/ext-background-effect-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/ext-background-effect-v1.xml");
+}
+use ext_background_effect_wire::{
+    ext_background_effect_manager_v1 as background_manager,
+    ext_background_effect_surface_v1 as background_effect,
+};
+impl wayland_client::Dispatch<background_manager::ExtBackgroundEffectManagerV1, ()>
+    for ClientState
+{
+    fn event(
+        s: &mut Self,
+        _: &background_manager::ExtBackgroundEffectManagerV1,
+        e: background_manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let background_manager::Event::Capabilities { flags } = e;
+        s.background_caps.push(flags.into());
+    }
+}
+impl wayland_client::Dispatch<background_effect::ExtBackgroundEffectSurfaceV1, ()> for ClientState {
+    fn event(
+        _: &mut Self,
+        _: &background_effect::ExtBackgroundEffectSurfaceV1,
+        _: background_effect::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+#[test]
+fn real_background_effect_native_region_commit_resize_recreate_and_destroy() {
+    use lawn_compositor::wayland::protocols::{
+        ext_background_effect::create_background_effect_global,
+        wl_compositor::create_compositor_global,
+    };
+    use lawn_toolkit::base::geometry::Rect;
+    let fixture = Fixture::new(false);
+    create_compositor_global(&fixture.server.handle());
+    create_background_effect_global(&fixture.server.handle());
+    let (s, peer) = UnixStream::pair().unwrap();
+    let client_id = fixture.server.insert_client(s).unwrap().id();
+    fixture.server.set_client_scale(&client_id, 2.);
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let manager: background_manager::ExtBackgroundEffectManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let surface = compositor.create_surface(&q.handle(), ());
+        let effect = manager.get_background_effect(&surface, &q.handle(), ());
+        let region = compositor.create_region(&q.handle(), ());
+        region.add(-4, -4, 16, 16);
+        region.add(20, 20, 30, 30);
+        effect.set_blur_region(Some(&region));
+        region.add(0, 0, 100, 100);
+        region.destroy();
+        let f = file(40 * 40 * 4);
+        let pool = shm.create_pool(f.as_fd(), 40 * 40 * 4, &q.handle(), ());
+        let large = pool.create_buffer(0, 40, 40, 160, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        let small = pool.create_buffer(0, 16, 16, 160, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.background_caps, [1]);
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        surface.attach(Some(&large), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        surface.attach(Some(&small), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        surface.attach(Some(&large), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        effect.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        let effect = manager.get_background_effect(&surface, &q.handle(), ());
+        manager.destroy();
+        let region = compositor.create_region(&q.handle(), ());
+        region.add(3, 5, 19, 17);
+        effect.set_blur_region(Some(&region));
+        region.destroy();
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        effect.set_blur_region(None);
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        effect.destroy();
+        surface.destroy();
+        large.destroy();
+        small.destroy();
+        pool.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+    });
+    fixture.recv(&rx);
+    let (dispatcher, id) = fixture
+        .server
+        .with_state(|s| (s.surfaces.clone(), s.surface_resources.surfaces()[0]))
+        .unwrap();
+    let rect = || dispatcher.read(|tree| tree.surface(id).unwrap().background_blur_rect());
+    assert!(rect().is_empty());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(rect(), Rect::new(0, 0, 20, 20));
+    assert!(dispatcher.read(|tree| tree.surface(id).unwrap().background_blur_is_region()));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(rect(), Rect::new(0, 0, 6, 6));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(rect(), Rect::new(0, 0, 20, 20));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(rect(), Rect::new(0, 0, 20, 20)); // destroy is pending
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(rect().is_empty());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(rect(), Rect::new(1, 2, 10, 9));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert_eq!(rect(), Rect::new(1, 2, 10, 9));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(rect().is_empty());
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    client.join().unwrap();
+}
+#[test]
+fn real_background_effect_duplicate_and_destroyed_surface_errors() {
+    use lawn_compositor::wayland::protocols::{
+        ext_background_effect::create_background_effect_global,
+        wl_compositor::create_compositor_global,
+    };
+    use wayland_client::Proxy;
+    for duplicate in [false, true] {
+        let fixture = Fixture::new(false);
+        create_compositor_global(&fixture.server.handle());
+        create_background_effect_global(&fixture.server.handle());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let mgr: background_manager::ExtBackgroundEffectManagerV1 =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            let effect = mgr.get_background_effect(&surface, &q.handle(), ());
+            let mut state = ClientState::default();
+            q.roundtrip(&mut state).unwrap();
+            let expected = if duplicate {
+                mgr.get_background_effect(&surface, &q.handle(), ());
+                mgr.id().protocol_id()
+            } else {
+                surface.destroy();
+                q.roundtrip(&mut state).unwrap();
+                effect.set_blur_region(None);
+                effect.id().protocol_id()
+            };
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            let err = conn.protocol_error().unwrap();
+            tx.send((err.code, err.object_interface, err.object_id, expected))
+                .unwrap();
+        });
+        let (code, interface, id, expected) = fixture.recv(&rx);
+        assert_eq!(
+            (code, interface.as_str(), id),
+            (
+                0,
+                if duplicate {
+                    "ext_background_effect_manager_v1"
+                } else {
+                    "ext_background_effect_surface_v1"
+                },
+                expected
+            )
         );
         client.join().unwrap();
     }

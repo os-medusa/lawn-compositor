@@ -3,6 +3,7 @@
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
 pub mod cursor_shape;
+pub mod ext_background_effect;
 pub mod primary_selection;
 mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
@@ -46,6 +47,7 @@ pub struct ProtocolState {
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
+    background_effects: HashMap<ObjectId, Rc<ext_background_effect::BackgroundEffect>>,
     pointer_constraints: HashMap<ObjectId, Rc<zwp_pointer_constraints::ConstraintWire>>,
     shortcuts_inhibitors:
         HashMap<ObjectId, Rc<zwp_keyboard_shortcuts_inhibit_manager::InhibitorWire>>,
@@ -78,6 +80,7 @@ impl ProtocolState {
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
+            background_effects: HashMap::new(),
             pointer_constraints: HashMap::new(),
             shortcuts_inhibitors: HashMap::new(),
             relative_pointers: HashMap::new(),
