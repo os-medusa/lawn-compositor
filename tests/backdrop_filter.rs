@@ -1,0 +1,746 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+#![allow(unsafe_code)]
+use glow::HasContext;
+use lawn_compositor::{
+    render::{
+        damage::{cover_samples_physical, physical_damage},
+        egl_context::EglContext,
+        egl_render_target::EglRenderTarget,
+        egl_renderer::EglRenderer,
+        glass::GlassParams,
+        output_render_context::OutputRenderContext,
+        renderer::{BackdropPass, Color, Renderer, set_opaque_backdrop},
+        texture::{PixelFormat, Texture},
+    },
+    scene::{
+        damage_tracker::DamageTracker,
+        node::NodeRef,
+        node_behavior::ColorNode,
+        scene::Scene,
+        surface_node::{Blur, SurfaceNode, SurfaceTexture},
+    },
+};
+use lawn_toolkit::{
+    base::geometry::{Rect, Size},
+    ui::{
+        bitmap::{Bitmap, Format},
+        path::Path,
+    },
+};
+use std::{cell::RefCell, rc::Rc, sync::Mutex};
+static LOCK: Mutex<()> = Mutex::new(());
+const BLACK: Color = Color {
+    r: 0.,
+    g: 0.,
+    b: 0.,
+    a: 1.,
+};
+const WHITE: Color = Color {
+    r: 1.,
+    g: 1.,
+    b: 1.,
+    a: 1.,
+};
+const RED: Color = Color {
+    r: 1.,
+    g: 0.,
+    b: 0.,
+    a: 1.,
+};
+const GREEN: Color = Color {
+    r: 0.,
+    g: 1.,
+    b: 0.,
+    a: 1.,
+};
+const BLUE: Color = Color {
+    r: 0.,
+    g: 0.,
+    b: 1.,
+    a: 1.,
+};
+struct Frame {
+    context: Rc<EglContext>,
+    renderer: EglRenderer,
+    target: Rc<RefCell<EglRenderTarget>>,
+    size: Size,
+}
+impl Frame {
+    fn new(size: Size, alpha: i32) -> Self {
+        let context = EglContext::create_surfaceless(alpha).unwrap();
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        Self {
+            context,
+            renderer,
+            target,
+            size,
+        }
+    }
+    fn pixels(&self) -> Bitmap<'static> {
+        let mut b = Bitmap::new(
+            self.size.width,
+            self.size.height,
+            Format::Rgba8888Premultiplied,
+        );
+        let gl = self.context.gl().unwrap();
+        unsafe {
+            gl.read_pixels(
+                0,
+                0,
+                self.size.width,
+                self.size.height,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(b.bits_mut())),
+            );
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+        b.mirrored(false, true)
+            .converted(Format::Argb32Premultiplied)
+    }
+    fn split(&mut self) {
+        self.renderer.clear(BLACK);
+        self.renderer.fill_rect(
+            Rect::new(
+                self.size.width / 2,
+                0,
+                self.size.width / 2,
+                self.size.height,
+            ),
+            WHITE,
+        );
+    }
+    fn blur(&mut self, rect: Rect, radius: i32, glass: &GlassParams) {
+        self.renderer
+            .draw_background_blur(rect, radius, rect, glass, &Path::new(), 0);
+    }
+}
+fn channel(b: &Bitmap<'_>, x: i32, y: i32, c: i32) -> i32 {
+    ((b.pixel(x, y) >> (16 - 8 * c)) & 255) as i32
+}
+fn near(actual: i32, expected: i32, tolerance: i32) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{actual} != {expected} +- {tolerance}"
+    );
+}
+fn bare_glass() -> GlassParams {
+    GlassParams {
+        enabled: true,
+        blur_sigma: 0.,
+        profile: 1.,
+        chroma: 0.,
+        specular_intensity: 0.,
+        sheen: 0.,
+        ambient_occlusion: 0.,
+        tint_alpha: 0.,
+        ..Default::default()
+    }
+}
+#[test]
+fn source_background_blur_gaussian_leaves_outside_untouched_on_rgb_and_rgba() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for alpha in [8, 0] {
+        let mut f = Frame::new(Size::new(900, 650), alpha);
+        f.split();
+        f.blur(Rect::new(300, 100, 300, 400), 24, &GlassParams::default());
+        let actual = f.pixels();
+        assert_eq!(channel(&actual, 299, 300, 0), 0);
+        assert_eq!(channel(&actual, 601, 300, 0), 255);
+        near(channel(&actual, 450, 300, 0), 128, 5);
+        near(channel(&actual, 420, 300, 0), 40, 5);
+        near(channel(&actual, 480, 300, 0), 215, 5);
+        assert_eq!(channel(&actual, 450, 99, 0), 255);
+    }
+}
+#[test]
+fn source_opaque_backdrop_and_glass_refraction_tint() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    let _reset = Reset;
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    let bounds = Rect::new(300, 100, 300, 400);
+    let opaque = Color {
+        r: 0.2,
+        g: 0.4,
+        b: 0.6,
+        a: 1.,
+    };
+    set_opaque_backdrop(Some(opaque));
+    let plain = GlassParams {
+        opacity: 0.5,
+        ..Default::default()
+    };
+    let mut glass = bare_glass();
+    glass.tint_red = 0.;
+    glass.tint_green = 0.;
+    glass.tint_blue = 0.;
+    glass.tint_alpha = 0.5;
+    f.split();
+    f.blur(bounds, 24, &GlassParams::default());
+    f.blur(Rect::new(0, 520, 300, 100), 24, &plain);
+    f.blur(Rect::new(600, 520, 300, 100), 24, &glass);
+    let image = f.pixels();
+    for x in [310, 445, 455, 590] {
+        assert_eq!(channel(&image, x, 300, 0), 51);
+        assert_eq!(channel(&image, x, 300, 1), 102);
+        assert_eq!(channel(&image, x, 300, 2), 153);
+    }
+    assert_eq!(channel(&image, 299, 300, 0), 0);
+    assert_eq!(channel(&image, 601, 300, 0), 255);
+    assert_eq!(channel(&image, 301, 101, 0), 0);
+    near(channel(&image, 150, 570, 2), 77, 2);
+    near(channel(&image, 750, 570, 2), 77, 2);
+    near(channel(&image, 750, 570, 0), 26, 2);
+    let exempt = GlassParams {
+        ignores_opaque_backdrop: true,
+        ..Default::default()
+    };
+    f.split();
+    f.blur(bounds, 24, &exempt);
+    near(channel(&f.pixels(), 450, 300, 0), 128, 5);
+    set_opaque_backdrop(None);
+    let mut glass = bare_glass();
+    glass.bevel = 0.;
+    glass.depth = 200.;
+    glass.displacement = 0.;
+    f.split();
+    f.blur(bounds, 150, &glass);
+    let image = f.pixels();
+    assert_eq!(channel(&image, 445, 300, 0), 0);
+    assert_eq!(channel(&image, 455, 300, 0), 255);
+    glass.displacement = 80.;
+    f.split();
+    f.blur(bounds, 150, &glass);
+    let image = f.pixels();
+    assert_eq!(channel(&image, 445, 300, 0), 255);
+    assert_eq!(channel(&image, 455, 300, 0), 0);
+    assert_eq!(channel(&image, 299, 300, 0), 0);
+    glass.depth = 0.05;
+    f.split();
+    f.blur(bounds, 150, &glass);
+    let image = f.pixels();
+    assert_eq!(channel(&image, 445, 300, 0), 0);
+    assert_eq!(channel(&image, 455, 300, 0), 255);
+}
+#[test]
+fn source_glass_softening_matches_discrete_gaussian() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    let bounds = Rect::new(300, 100, 300, 400);
+    let mut glass = bare_glass();
+    glass.displacement = 0.;
+    for sigma in [0f32, 1.2, 2.4, 10.] {
+        glass.blur_sigma = sigma;
+        let effective = sigma.max(0.05) as f64;
+        let weights: Vec<f64> = (-30..=30)
+            .map(|i| (-((i * i) as f64) / (2. * effective * effective)).exp())
+            .collect();
+        let total = weights.iter().sum::<f64>();
+        for horizontal in [false, true] {
+            f.renderer.clear(BLACK);
+            f.renderer.fill_rect(
+                if horizontal {
+                    Rect::new(450, 0, 450, 650)
+                } else {
+                    Rect::new(0, 300, 900, 350)
+                },
+                WHITE,
+            );
+            f.blur(bounds, 24, &glass);
+            let image = f.pixels();
+            for offset in -32..=32 {
+                let expected = weights
+                    .iter()
+                    .zip(-30..=30)
+                    .map(|(weight, i)| {
+                        weight
+                            * match offset + i {
+                                x if x < -1 => 0.,
+                                -1 => 0.09375,
+                                0 => 0.90625,
+                                _ => 1.,
+                            }
+                    })
+                    .sum::<f64>()
+                    * 255.
+                    / total;
+                let actual = channel(
+                    &image,
+                    if horizontal { 450 + offset } else { 450 },
+                    if horizontal { 300 } else { 300 + offset },
+                    0,
+                );
+                near(
+                    actual,
+                    expected.round() as i32,
+                    if sigma > 4. { 3 } else { 2 },
+                );
+            }
+        }
+    }
+}
+#[test]
+fn source_blur_snapshot_reads_parent_and_restores_scissor() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    let bounds = Rect::new(250, 150, 400, 350);
+    let background = |r: &mut EglRenderer| {
+        r.clear(BLACK);
+        r.fill_rect(Rect::new(450, 0, 450, 650), RED);
+        r.fill_rect(Rect::new(0, 325, 900, 325), GREEN);
+    };
+    background(&mut f.renderer);
+    f.blur(bounds, 20, &GlassParams::default());
+    let direct = f.pixels();
+    background(&mut f.renderer);
+    let mut snapshot: Option<Box<dyn Texture>> = None;
+    let expanded = bounds.adjusted(-64, -64, 64, 64);
+    assert!(
+        f.renderer
+            .render_to_texture(&mut snapshot, expanded, Rect::default(), |r| r
+                .draw_background_blur(
+                    bounds,
+                    20,
+                    bounds,
+                    &GlassParams::default(),
+                    &Path::new(),
+                    0
+                ))
+    );
+    f.renderer
+        .draw_texture(snapshot.as_deref().unwrap(), expanded, 1.);
+    let offscreen = f.pixels();
+    for (x, y) in [(450, 250), (350, 325), (450, 325), (500, 450)] {
+        for c in 0..3 {
+            near(channel(&direct, x, y, c), channel(&offscreen, x, y, c), 3);
+        }
+    }
+    assert!(channel(&offscreen, 450, 250, 0) > 100);
+    assert!(channel(&offscreen, 350, 325, 1) > 100);
+    f.renderer.clear(RED);
+    let context = f.context.clone();
+    let gl = context.gl().unwrap();
+    unsafe {
+        gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(0, 550, 100, 100);
+    }
+    let before = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
+    f.blur(Rect::new(-20, -20, 150, 150), 0, &GlassParams::default());
+    assert_eq!(
+        unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) },
+        before
+    );
+    assert!(unsafe { gl.is_enabled(glow::SCISSOR_TEST) });
+    let mut scissor = [0; 4];
+    unsafe {
+        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
+        gl.disable(glow::SCISSOR_TEST);
+    }
+    assert_eq!(scissor, [0, 550, 100, 100]);
+    let actual = f.pixels();
+    assert_eq!(channel(&actual, 0, 0, 0), 255);
+    assert_eq!(channel(&actual, 99, 99, 0), 255);
+    f.renderer.fill_rect(Rect::new(700, 500, 10, 10), GREEN);
+    assert_eq!(channel(&f.pixels(), 705, 505, 1), 255);
+}
+fn add_color(scene: &Scene, color: Color, rect: Rect) -> NodeRef {
+    let node = ColorNode::create(color, "color");
+    node.set_geometry(rect);
+    scene.root().add_child(node).unwrap()
+}
+fn add_blur(f: &mut Frame, scene: &Scene, rect: Rect, glass: GlassParams) -> NodeRef {
+    let node = SurfaceNode::create("blur");
+    node.set_geometry(rect);
+    SurfaceNode::set_background_blur(
+        &node,
+        Blur {
+            rect: Rect::from(rect.size()),
+            radius: 12,
+            glass,
+            ..Default::default()
+        },
+    );
+    let pixels = vec![0; (rect.width() * rect.height() * 4) as usize];
+    let texture = f
+        .renderer
+        .uploader()
+        .create(
+            rect.size(),
+            &pixels,
+            rect.width() * 4,
+            PixelFormat::Rgba8888,
+        )
+        .unwrap();
+    SurfaceNode::set_texture(
+        &node,
+        Some(SurfaceTexture::Texture(Rc::from(
+            texture as Box<dyn Texture>,
+        ))),
+    );
+    scene.root().add_child(node).unwrap()
+}
+fn compare_frame(partial: &Bitmap<'_>, complete: &Bitmap<'_>, glass: bool, scale: f64, frame: i32) {
+    assert_eq!(partial.size(), complete.size());
+    let worst = partial
+        .bits()
+        .iter()
+        .zip(complete.bits())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(
+        worst <= u8::from(glass),
+        "scale {scale} glass {glass} frame {frame}: worst {worst}"
+    );
+}
+#[test]
+fn source_kept_blur_matches_complete_frame_across_fractional_scale() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(400, 400);
+    let mut f = Frame::new(size, 8);
+    for scale in [1., 1.5] {
+        for glassy in [false, true] {
+            let mut scene = Scene::default();
+            scene.set_background(BLACK);
+            scene.set_size(size);
+            let strip = add_color(&scene, WHITE, Rect::default());
+            let context = OutputRenderContext {
+                output_id: "test".into(),
+                logical_viewport: Rect::from(size),
+                native_target_size: size,
+                scale,
+                ..Default::default()
+            };
+            f.renderer.set_output_context(context.clone());
+            assert!(f.renderer.begin_frame(f.target.clone()));
+            let _blur = add_blur(
+                &mut f,
+                &scene,
+                Rect::new(150, 150, 64, 48),
+                GlassParams {
+                    enabled: glassy,
+                    ..Default::default()
+                },
+            );
+            let above = add_color(&scene, RED, Rect::default());
+            let mut tracker = DamageTracker::default();
+            let scope = tracker.scope();
+            for frame in 0..6 {
+                strip.with(|n| {
+                    n.set_geometry(Rect::new(if frame == 3 { 170 } else { 160 }, 110, 12, 100))
+                });
+                above.with(|n| n.set_geometry(Rect::new(155 + frame * 6, 160, 8, 8)));
+                let damage = tracker.update(scene.root(), context.logical_viewport, scale, 0, None);
+                let physical = physical_damage(&damage, &context, size);
+                let (samples, kept) = {
+                    let keeps = |owner| f.renderer.keeps_backdrop(scope, owner);
+                    (
+                        tracker.samples(Some(&keeps)),
+                        tracker.kept_backdrops(&keeps),
+                    )
+                };
+                let repaint = cover_samples_physical(physical, &samples, &context, size);
+                if frame == 2 || frame == 5 {
+                    assert_eq!(repaint, physical, "{scale} {frame}");
+                }
+                if frame == 3 || frame == 4 {
+                    assert_ne!(repaint, physical, "{scale} {frame}");
+                }
+                f.renderer.apply_repaint(repaint);
+                {
+                    let mut pass = BackdropPass::new(&mut f.renderer, scope, &kept);
+                    pass.renderer().clear(scene.background());
+                    scene.root().render(pass.renderer());
+                }
+                let partial = f.pixels();
+                let complete = f.renderer.capture_frame(|r| scene.render(r));
+                compare_frame(&partial, &complete, glassy, scale, frame);
+            }
+            f.renderer.cancel_frame();
+        }
+    }
+}
+#[test]
+fn source_partly_redone_blur_matches_complete_frame() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(400, 400);
+    let mut f = Frame::new(size, 8);
+    for scale in [1., 1.25, 1.5] {
+        for glassy in [false, true] {
+            let mut scene = Scene::default();
+            scene.set_size(size);
+            scene.set_background(BLACK);
+            add_color(&scene, RED, Rect::new(50, 50, 40, 40));
+            add_color(&scene, GREEN, Rect::new(120, 80, 70, 60));
+            add_color(&scene, BLUE, Rect::new(70, 150, 60, 50));
+            let right = add_color(&scene, WHITE, Rect::new(252, 60, 12, 30));
+            let bottom = add_color(
+                &scene,
+                Color {
+                    r: 1.,
+                    g: 1.,
+                    b: 0.,
+                    a: 1.,
+                },
+                Rect::new(60, 232, 30, 12),
+            );
+            let inside = add_color(
+                &scene,
+                Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 1.,
+                    a: 1.,
+                },
+                Rect::new(186, 60, 10, 30),
+            );
+            let context = OutputRenderContext {
+                output_id: "test".into(),
+                logical_viewport: Rect::from(size),
+                native_target_size: size,
+                scale,
+                ..Default::default()
+            };
+            f.renderer.set_output_context(context.clone());
+            assert!(f.renderer.begin_frame(f.target.clone()));
+            let _blur = add_blur(
+                &mut f,
+                &scene,
+                Rect::new(40, 40, 200, 180),
+                GlassParams {
+                    enabled: glassy,
+                    ..Default::default()
+                },
+            );
+            let mut tracker = DamageTracker::default();
+            let scope = tracker.scope();
+            for frame in 0..9 {
+                if frame % 3 == 0 {
+                    bottom.with(|n| n.set_geometry(Rect::new(60 + frame * 10, 232, 30, 12)));
+                } else if frame % 3 == 1 {
+                    right.with(|n| n.set_geometry(Rect::new(252, 60 + frame * 9, 12, 30)));
+                } else {
+                    inside.with(|n| n.set_geometry(Rect::new(186, 60 + frame * 9, 10, 30)));
+                }
+                let damage = tracker.update(scene.root(), context.logical_viewport, scale, 0, None);
+                let physical = physical_damage(&damage, &context, size);
+                let (samples, kept) = {
+                    let keeps = |owner| f.renderer.keeps_backdrop(scope, owner);
+                    (
+                        tracker.samples(Some(&keeps)),
+                        tracker.kept_backdrops(&keeps),
+                    )
+                };
+                let repaint = cover_samples_physical(physical, &samples, &context, size);
+                if frame > 1 {
+                    assert!(
+                        kept.len() == 1 && !kept[0].changed.is_empty(),
+                        "scale {scale} glass {glassy} frame {frame}"
+                    );
+                }
+                if frame > 1 && (glassy || frame % 3 != 2) {
+                    assert_ne!(
+                        repaint,
+                        cover_samples_physical(physical, &tracker.samples(None), &context, size)
+                    );
+                }
+                f.renderer.apply_repaint(repaint);
+                {
+                    let mut pass = BackdropPass::new(&mut f.renderer, scope, &kept);
+                    pass.renderer().clear(scene.background());
+                    scene.root().render(pass.renderer());
+                }
+                let partial = f.pixels();
+                let complete = f.renderer.capture_frame(|r| scene.render(r));
+                compare_frame(&partial, &complete, glassy, scale, frame);
+            }
+            f.renderer.cancel_frame();
+        }
+    }
+}
+
+use lawn_compositor::core::main_loop::MainLoop;
+use std::time::{Duration, Instant};
+fn release_frame(f: &mut Frame, scope: u64, blurs: &[(u64, Rect)], glass: GlassParams) {
+    assert!(f.renderer.begin_frame(f.target.clone()));
+    let kept = blurs
+        .iter()
+        .filter(|(owner, _)| *owner != 0)
+        .map(
+            |(owner, _)| lawn_compositor::render::renderer::KeptBackdrop {
+                owner: *owner,
+                changed: Rect::default(),
+                stale: false,
+            },
+        )
+        .collect::<Vec<_>>();
+    {
+        let mut pass = BackdropPass::new(&mut f.renderer, scope, &kept);
+        let renderer = pass.renderer();
+        renderer.clear(BLACK);
+        renderer.fill_rect(Rect::new(0, 0, 128, 256), RED);
+        for &(owner, lens) in blurs {
+            let mut ellipse = Path::new();
+            ellipse.add_ellipse(lawn_toolkit::ui::geometry::RectF {
+                x: lens.x() as f64,
+                y: lens.y() as f64,
+                width: lens.width() as f64,
+                height: lens.height() as f64,
+            });
+            renderer.draw_background_blur(
+                lens,
+                0,
+                Rect::new(0, 0, 256, 256),
+                &glass,
+                &ellipse,
+                owner,
+            );
+        }
+    }
+    assert!(f.renderer.end_frame(&f.target));
+}
+fn idle(loop_: &MainLoop, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        loop_.event_loop().dispatch().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    loop_.event_loop().dispatch().unwrap();
+}
+fn wait_holding(loop_: &MainLoop, f: &Frame, scratch: usize, masks: usize) {
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline {
+        let h = f.renderer.backdrop_holding();
+        if h.scratch == scratch && h.masks == masks {
+            return;
+        }
+        loop_.event_loop().dispatch().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!(
+        "expected {scratch}, {masks}; got {:?}",
+        f.renderer.backdrop_holding()
+    );
+}
+#[test]
+fn source_backdrop_release_actual_toolkit_timer_keeps_shown_and_retires_removed() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let loop_ = MainLoop::new().unwrap();
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    assert!(f.renderer.end_frame(&f.target));
+    f.renderer
+        .set_backdrop_release_delay_for_tests(Duration::from_millis(20));
+    let glass = GlassParams {
+        enabled: true,
+        ..Default::default()
+    };
+    release_frame(&mut f, 1, &[(7, Rect::new(10, 10, 40, 24))], glass);
+    let h = f.renderer.backdrop_holding();
+    assert_eq!((h.scratch, h.masks, h.kept), (1, 1, 1));
+    assert!(f.renderer.backdrop_release_deadline().is_none());
+    for _ in 0..3 {
+        release_frame(&mut f, 1, &[(7, Rect::new(10, 10, 40, 24))], glass);
+    }
+    idle(&loop_, Duration::from_millis(80));
+    assert_eq!(f.renderer.backdrop_holding(), h);
+    release_frame(&mut f, 2, &[(8, Rect::new(150, 180, 60, 40))], glass);
+    let h = f.renderer.backdrop_holding();
+    assert_eq!((h.scratch, h.masks, h.kept), (2, 2, 2));
+    release_frame(&mut f, 1, &[], glass);
+    assert!(f.renderer.backdrop_release_deadline().is_some());
+    let other = EglContext::create_surfaceless(8).unwrap();
+    assert!(other.is_current() && !f.context.is_current());
+    wait_holding(&loop_, &f, 1, 1);
+    assert!(other.is_current() && !f.context.is_current());
+    assert_eq!(f.renderer.backdrop_holding().kept, 1);
+    release_frame(&mut f, 2, &[], glass);
+    wait_holding(&loop_, &f, 0, 0);
+    assert_eq!(f.renderer.backdrop_holding().kept, 0);
+}
+#[test]
+fn source_backdrop_release_stale_sizes_shared_masks_and_anonymous_cache() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let loop_ = MainLoop::new().unwrap();
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    assert!(f.renderer.end_frame(&f.target));
+    f.renderer
+        .set_backdrop_release_delay_for_tests(Duration::from_millis(20));
+    let glass = GlassParams {
+        enabled: true,
+        ..Default::default()
+    };
+    let small = Rect::new(10, 10, 40, 24);
+    let medium = Rect::new(10, 10, 60, 32);
+    let large = Rect::new(10, 10, 80, 40);
+    release_frame(&mut f, 1, &[(7, small), (8, small)], glass);
+    assert_eq!(f.renderer.backdrop_holding().masks, 1);
+    release_frame(&mut f, 1, &[(7, medium), (8, small)], glass);
+    wait_holding(&loop_, &f, 2, 2);
+    release_frame(&mut f, 1, &[(7, medium), (8, medium)], glass);
+    wait_holding(&loop_, &f, 1, 1);
+    release_frame(&mut f, 1, &[(7, small)], glass);
+    release_frame(&mut f, 1, &[(7, medium)], glass);
+    release_frame(&mut f, 1, &[(7, large)], glass);
+    let h = f.renderer.backdrop_holding();
+    assert_eq!((h.scratch, h.masks), (3, 3));
+    wait_holding(&loop_, &f, 1, 1);
+    assert_eq!(f.renderer.backdrop_holding().kept, 1);
+    release_frame(&mut f, 1, &[], glass);
+    wait_holding(&loop_, &f, 0, 0);
+    release_frame(&mut f, 1, &[(0, small)], glass);
+    release_frame(&mut f, 1, &[(7, Rect::new(150, 180, 60, 40))], glass);
+    release_frame(&mut f, 1, &[], glass);
+    wait_holding(&loop_, &f, 1, 1);
+    // Anonymous results are retired by frame age only.
+    for _ in 0..61 {
+        release_frame(&mut f, 1, &[], glass);
+    }
+    assert_eq!(f.renderer.backdrop_holding().scratch, 0);
+    assert_eq!(f.renderer.backdrop_holding().masks, 0);
+}
+#[test]
+fn source_backdrop_release_restarts_while_frames_continue_and_drop_cancels() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let loop_ = MainLoop::new().unwrap();
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    assert!(f.renderer.end_frame(&f.target));
+    f.renderer
+        .set_backdrop_release_delay_for_tests(Duration::from_millis(100));
+    let plain = GlassParams::default();
+    let a = Rect::new(10, 10, 40, 24);
+    let b = Rect::new(150, 180, 40, 24);
+    release_frame(&mut f, 1, &[(7, a), (8, b)], plain);
+    assert_eq!(f.renderer.backdrop_holding().scratch, 1);
+    release_frame(&mut f, 1, &[(8, b)], plain);
+    idle(&loop_, Duration::from_millis(130));
+    assert_eq!(f.renderer.backdrop_holding().scratch, 1);
+    release_frame(&mut f, 1, &[], plain);
+    for _ in 0..10 {
+        idle(&loop_, Duration::from_millis(20));
+        release_frame(&mut f, 1, &[], plain);
+        assert_eq!(f.renderer.backdrop_holding().scratch, 1);
+    }
+    wait_holding(&loop_, &f, 0, 0);
+    release_frame(&mut f, 1, &[(7, a)], plain);
+    release_frame(&mut f, 1, &[], plain);
+    assert!(f.renderer.backdrop_release_deadline().is_some());
+    drop(f);
+    idle(&loop_, Duration::from_millis(130));
+}

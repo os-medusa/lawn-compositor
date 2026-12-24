@@ -272,8 +272,8 @@ src/ipc/display_config_service.h	pending	-
 src/ipc/display_dbus_types.cpp	pending	-
 src/ipc/display_dbus_types.h	pending	-
 src/main.cpp	pending	-
-src/render/backdrop_filter.cpp	partial	src/render/backdrop_capture.rs — original GPU blitReduced/captureBackdrop incl. nested source, rotation, RGB and partial redo; cache/filter/glass drawing pending
-src/render/backdrop_filter.h	partial	src/render/backdrop_capture.rs — native capture scratch textures; full cache/filter/mask users pending
+src/render/backdrop_filter.cpp	partial	src/render/backdrop_capture.rs, src/render/backdrop_filter.rs — native GPU capture, scratch/kept/mask caches, partial redo, separable Gaussian and single-lens plain/glass original GLSL; multi-item frost/aura pending
+src/render/backdrop_filter.h	partial	src/render/backdrop_filter.rs — native scratch/kept/mask user caches, frame/idle release; multi-item Frost pending
 src/render/color_description.h	ported	src/render/color_description.rs
 src/render/color_transform.h	ported	src/render/color_transform.rs — original encoded-value RGB gains and identity
 src/render/cursor_sink.h	pending	-
@@ -292,9 +292,9 @@ src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extensio
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen, native output frame blit and EGLImage DMA-BUF capture with real GBM capability probe integrated; hardware capture unverified; native drop shadow and backdrop capture integrated, backdrop draw pending; real guarded SHM create/update integrated
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen, native output frame blit and EGLImage DMA-BUF capture with real GBM capability probe integrated; hardware capture unverified; native drop shadow and single-lens backdrop blur/glass plus source timer retirement integrated; multi-item frost/aura pending; real guarded SHM create/update integrated
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
-src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed layer/crossfade and SDR tint integrated; backdrop effects pending
+src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed layer/crossfade and SDR tint integrated; single-lens backdrop effects integrated, items pending
 src/render/gaussian_kernel.cpp	implemented	src/render/gaussian_kernel.rs — exact normalized discrete Gaussian, bilinear paired taps, GL uniforms and texel-center clamp
 src/render/gaussian_kernel.h	implemented	src/render/gaussian_kernel.rs — native uniform helpers
 src/render/gl_hdr_color.h	implemented	src/render/gl_hdr_color.rs — original native FP16 working buffers and GL resolve, validated on Mesa
@@ -979,7 +979,7 @@ tests/input_test.cpp	pending	-
 tests/input_test_util.h	pending	-
 tests/isolate.py	pending	-
 tests/isolate_test.py	pending	-
-tests/kept_blur_pixel_test.cpp	pending	-
+tests/kept_blur_pixel_test.cpp	partial	tests/backdrop_filter.rs — original kept/partly redone blur compare full capture at fractional scales; further reflection/movement/stacked cases pending
 tests/key_translator_test.cpp	pending	-
 tests/keyboard_modifier_layout_test.cpp	pending	-
 tests/keyboard_settings_test.cpp	pending	-
@@ -1029,7 +1029,7 @@ tests/protocol_fuzzer.cpp	pending	-
 tests/protocol_interfaces.h	pending	-
 tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
-tests/render_internals_test.cpp	pending	-
+tests/render_internals_test.cpp	pending	-; tests/backdrop_filter.rs — real Toolkit timer and native kept/mask/scratch retirement source cases
 tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM validation and commit/controller tests; native events through epoll fixtures, shared GBM ownership; renderer BO cache and dumb copy tested via recording BO/device; native hardware paths unverified; CTM/LUT tested
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
@@ -1039,7 +1039,7 @@ tests/selection_test.cpp	pending	-
 tests/serial_tracker_test.cpp	pending	-
 tests/session_lock_test.cpp	pending	-
 tests/shadow_controller_test.cpp	pending	-
-tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs — native wide-lobe Gaussian, clip/scale, nine-slice/stretched shadow, cache retirement, rounded/silhouette apertures; tests/backdrop_capture.rs native capture prerequisite; full backdrop/glass/WM tests pending
+tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs, tests/backdrop_filter.rs — native Gaussian, shadows, cache retirement, plain/glass, opaque backdrop, refraction and parent backdrop; multi-item/WM tests pending
 tests/shadow_test.cpp	partial	tests/shadow_geometry.rs — margins, bounded slices, silhouette geometry, scaled lobes, native cache reuse/retirement; source Toolkit boolean union caveat
 tests/shell/CMakeLists.txt	pending	-
 tests/shell/app_menus_test.cpp	pending	-

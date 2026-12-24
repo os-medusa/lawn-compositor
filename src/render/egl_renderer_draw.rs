@@ -68,7 +68,7 @@ impl EglRenderer {
         }
         out
     }
-    fn quad_rect(&self, rect: RectF) -> [f32; 8] {
+    pub(super) fn quad_rect(&self, rect: RectF) -> [f32; 8] {
         let offset = self.pass.offset();
         self.quad_for([
             rect.top_left() - offset,
@@ -137,7 +137,7 @@ impl EglRenderer {
         ];
         state
     }
-    fn apply_rounded_clip(&self, gl: &glow::Context, program: &GlProgram) {
+    pub(super) fn apply_rounded_clip(&self, gl: &glow::Context, program: &GlProgram) {
         let state = self.clip_state(gl);
         let Some(name) = program.name() else {
             return;
@@ -908,6 +908,96 @@ impl Renderer for EglRenderer {
         let indices = std::mem::take(&mut self.grid_indices);
         self.texture_triangles(texture, &vertices, &coords, Some(&indices), alpha);
         self.grid_indices = indices;
+    }
+    fn keeps_backdrop(&self, scope: u64, owner: u64) -> bool {
+        !self.state.color_managed()
+            && self
+                .backdrop
+                .as_ref()
+                .is_some_and(|b| b.borrow().keeps(scope, owner))
+    }
+    fn kept_backdrop_change(&self, scope: u64, owner: u64) -> Option<Rect> {
+        if self.state.color_managed() {
+            None
+        } else {
+            self.backdrop.as_ref()?.borrow().kept_change(scope, owner)
+        }
+    }
+    fn begin_backdrop_pass(&mut self, scope: u64, kept: &[super::renderer::KeptBackdrop]) {
+        if !self.state.color_managed() {
+            if let Some(b) = &self.backdrop {
+                b.borrow_mut().begin_pass(scope, kept);
+            }
+        }
+    }
+    fn draw_background_blur(
+        &mut self,
+        bounds: Rect,
+        radius: i32,
+        clip: Rect,
+        glass: &super::glass::GlassParams,
+        shape: &lawn_toolkit::ui::path::Path,
+        owner: u64,
+    ) {
+        if !self.current_draw() || self.state.color_managed() {
+            return;
+        }
+        let Some(backdrop) = self.backdrop.clone() else {
+            return;
+        };
+        let scale = self.state.raster_scale();
+        let offset = self.pass.offset();
+        let origin = PointF::new(clip.x() as f64, clip.y() as f64);
+        let snap = self.state.pixel_aligned(origin) - origin;
+        let sources = self.backdrop_sources();
+        let original = self.state.rounded_clips().to_vec();
+        let scaled = original
+            .iter()
+            .map(|shape| RoundedShape {
+                bounds: shape.bounds.scaled(scale),
+                radius: shape.radius * scale,
+                ..*shape
+            })
+            .collect();
+        self.state.replace_rounded_clips(scaled);
+        self.pass.set_geometry(self.pass.viewport(), offset * scale);
+        self.state.set_raster_scale(1.);
+        struct Restore<'a> {
+            r: &'a mut EglRenderer,
+            offset: PointF,
+            scale: f64,
+            clips: Vec<RoundedShape>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.r
+                    .pass
+                    .set_geometry(self.r.pass.viewport(), self.offset);
+                self.r.state.set_raster_scale(self.scale);
+                self.r
+                    .state
+                    .replace_rounded_clips(std::mem::take(&mut self.clips));
+            }
+        }
+        let restore = Restore {
+            r: self,
+            offset,
+            scale,
+            clips: original,
+        };
+        let scope = restore.r.state.backdrop_scope;
+        backdrop.borrow_mut().draw(
+            restore.r,
+            RectF::from(bounds).translated(snap.x, snap.y).scaled(scale),
+            (radius as f64 * scale).round() as i32,
+            RectF::from(clip).scaled(scale).to_enclosing_rect(),
+            glass,
+            scale,
+            &shape.translated(snap.x, snap.y),
+            &sources,
+            scope,
+            owner,
+        );
     }
     fn create_owned_texture(
         &mut self,

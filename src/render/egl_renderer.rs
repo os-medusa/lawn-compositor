@@ -6,6 +6,7 @@
 //! and pixel ownership use the separately ported native glow/EGL modules.
 #![allow(unsafe_code)]
 use super::{
+    backdrop_filter::{BackdropFilter, BackdropHolding},
     color_description::OutputColorMode,
     color_transform::ColorTransform,
     damage::{logical_repaint, physical_damage},
@@ -232,6 +233,7 @@ pub struct EglRenderer {
     last_target: Option<Weak<RefCell<dyn SceneRenderTarget>>>,
     pub(super) programs: Option<Programs>,
     pub(super) drop_shadow: Option<Rc<DropShadow>>,
+    pub(super) backdrop: Option<Rc<RefCell<BackdropFilter>>>,
     pub(super) buffers: Option<DrawBuffers>,
     pub(super) frame_failed: bool,
     pub(super) managed: ManagedColor,
@@ -267,6 +269,7 @@ impl EglRenderer {
             last_target: None,
             programs: None,
             drop_shadow: None,
+            backdrop: None,
             buffers: None,
             pass: GlRenderPass::default(),
             frame_failed: false,
@@ -329,6 +332,10 @@ impl EglRenderer {
         let Some(buffers) = DrawBuffers::new(&self.context) else {
             return false;
         };
+        self.backdrop = BackdropFilter::initialize(&self.context, None).map(|mut filter| {
+            filter.set_drawing(self.current.is_some());
+            Rc::new(RefCell::new(filter))
+        });
         self.drop_shadow = DropShadow::initialize(&self.context).map(Rc::new);
         self.programs = Some(programs);
         self.buffers = Some(buffers);
@@ -387,10 +394,34 @@ impl EglRenderer {
         if !target.borrow().make_current_for_probe(&self.context) {
             return false;
         }
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().reset_textures();
+        }
         self.state.clear_texture_cache();
         self.cancel_frame();
         self.last_target = None;
         self.context.make_current(None).is_ok()
+    }
+    /// Deadline for a host without the native MainLoop; normally the
+    /// BackdropFilter owns the existing Toolkit single-shot timer.
+    pub fn backdrop_release_deadline(&self) -> Option<std::time::Instant> {
+        self.backdrop.as_ref()?.borrow().release_deadline()
+    }
+    pub fn backdrop_holding(&self) -> BackdropHolding {
+        self.backdrop
+            .as_ref()
+            .map_or_else(BackdropHolding::default, |b| b.borrow().holding())
+    }
+    pub fn service_backdrop_release(&mut self, now: std::time::Instant) {
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().service_release(now);
+        }
+    }
+    #[doc(hidden)]
+    pub fn set_backdrop_release_delay_for_tests(&mut self, delay: std::time::Duration) {
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().set_release_delay(delay);
+        }
     }
     pub fn working_texture(&self) -> Option<glow::Texture> {
         self.managed.texture()
@@ -418,6 +449,9 @@ impl EglRenderer {
         };
         self.last_target = Some(Rc::downgrade(&target));
         self.current = Some(target);
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().set_drawing(true);
+        }
         self.frame_failed = false;
         self.managed_tint = ColorTransform::default();
         if !self.ensure_programs() {
@@ -600,6 +634,10 @@ impl EglRenderer {
             }
         }
         self.frames_ended.set(self.frames_ended.get() + 1);
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().frame_ended();
+            BackdropFilter::schedule_release(backdrop);
+        }
         self.repaint = None;
         self.state.paint_clip = None;
         self.current = None;
@@ -647,6 +685,9 @@ impl EglRenderer {
         }
         self.repaint = None;
         self.state.paint_clip = None;
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().set_drawing(false);
+        }
         if let Some(target) = self.current.take() {
             target.borrow_mut().invalidate();
         }

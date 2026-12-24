@@ -912,6 +912,38 @@ production background blur/glass is complete.
 Validation: 494 locked tests pass (3 new), one hardware-only ignored;
 fmt/check pass.
 
+## Stage 57 — Original native BackdropFilter, single lens and kept blur
+
+Ported remaining BackdropFilter initialization and regular single-lens
+draw: original optional native GLSL blur, clipped mask and glass programs;
+exact visible coverage, support halo, fractional capture sizing, source
+quality/sigma, opaque 8x8 bypass, previous-frame blur retention by scope
+and owner, partial redo of the filter/capture with source texel margins.
+Native separable Gaussian passes use the existing capture/FBO/texture
+owners and physical texel clamp. Final source plain blur, fill blend,
+rounded/shaped mask and glass material uniforms, lens refraction, lighting
+and rim use the original GLSL. Renderer geometry clips/raster scale,
+scissor and frame state restored; encoded SDR only. Multi-item frost/aura
+draw still pending.
+
+Source eight-size scratch and mask LRU, kept user association, stale redo,
+60-frame aging, size/mask retirement and per-output scope; native
+Toolkit MainLoop/Timer single-shot idle retirement (5 seconds, rearm if
+frames continued or drawing), with weak filter ownership and scoped EGL
+current restoration. Explicit deadline/service available only for hosts
+without a MainLoop. Source releaseTarget resets native textures and timer.
+
+Actual Mesa native tests port original Gaussian edge profile, RGB/RGBA,
+opaque backdrop + override/refraction, glass softening four sigmas,
+parent snapshot and edge/scissor restore, kept and partially redone blur
+versus full capture at 1, 1.25, 1.5 scale (plain exact or one-code glass).
+Actual Toolkit timer tests verify shared/shown/anonymous/multi-output
+retention, resize/mask retirement, ongoing frames, and context restoration
+and destruction. No physical GPU or live Wayland claim.
+
+Validation: 503 locked tests pass (9 new), one hardware-only ignored;
+fmt/check pass. Next: source items/frost/aura shaders and native tests.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

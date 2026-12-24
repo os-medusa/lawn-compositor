@@ -828,6 +828,9 @@ impl EglRenderer {
         // The output is a geometry anchor, never bound as a new frame.
         let previous_failed = self.frame_failed;
         self.current = Some(target);
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().set_drawing(true);
+        }
         self.frame_failed = false;
         struct Anchor<'a> {
             renderer: &'a mut EglRenderer,
@@ -836,6 +839,9 @@ impl EglRenderer {
         impl Drop for Anchor<'_> {
             fn drop(&mut self) {
                 self.renderer.current = None;
+                if let Some(backdrop) = &self.renderer.backdrop {
+                    backdrop.borrow_mut().set_drawing(false);
+                }
                 self.renderer.frame_failed = self.failed;
             }
         }

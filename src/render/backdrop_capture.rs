@@ -136,6 +136,19 @@ fn opaque_capture(context: &Rc<EglContext>, size: Size) -> Option<GlTexture> {
     Some(texture)
 }
 impl BackdropCapture {
+    pub(super) fn label_textures(&self) {
+        for texture in [
+            self.capture.as_deref(),
+            self.opaque_capture.as_ref().map(|t| t as &dyn Texture),
+            self.source.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            texture.metadata().label.set(Some("glass"));
+        }
+    }
+
     /// Texels are the top-down partial damage in the reduced target. The
     /// rest of an existing same-sized source remains untouched. Like the
     /// original caller, enter with device raster scale one and rounded
