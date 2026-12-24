@@ -1642,3 +1642,10 @@ session launch.
 Source popup, interactive drag, subsurface content readiness and native XDG
 roles must still be integrated before declaring the compositor able to run
 arbitrary Wayland applications through the complete protocol.
+
+## Stage 109 — Source ShellSurface content readiness barrier
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/shell_surface.cpp/.h (markBoundsContentReady, awaitSizeChoice, finish/stopAwaitingContent) | src/wm/shell_surface.rs | Same original recursive moved-ahead-of-content check on actual SurfaceHierarchy subtrees, waits for committed nonempty desynchronized children, keeps the first deadline across additional root commits, removes observer on redrawn/dying child, original 100 ms single-shot Toolkit Timer for missing content, zero-size restore choice or snapped frame coalescing. Native timer callback obtains the same live hierarchy via dispatcher and generation guard; teardown/state replacement cancels the pending timer/observers. Uses actual WindowAnimation bounds readiness. |
+| tests/shell_surface_crossfade_test.cpp | tests/shell_surface.rs | Seven additional actual scene/WindowAnimation and SurfaceHierarchy cases: current ack and new-size content, moved child redrawing, empty child skipped, timeout not restarted by root redraw, snap without frame and timer cancellation on state switch, viewport without new buffer, zero-size restore ack timeout. Source interactive drag-and-snap event-handler and real rendered crossfade integration remain separate. |

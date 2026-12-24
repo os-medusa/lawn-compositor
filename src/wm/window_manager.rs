@@ -238,6 +238,9 @@ impl WindowManager {
             }
         }
     }
+    pub(crate) fn event_loop(&self) -> &Rc<EventLoop> {
+        &self.event_loop
+    }
     pub fn activation(&self) -> &Rc<Activation> {
         self.activation.get().unwrap()
     }

@@ -6,8 +6,7 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 //
 // Toplevel source role/lifetime/configure and geometry slice. The XDG wire
-// adapter, popup/grabs, interactive drag and subsurface content-await
-// deadline are separate source integrations.
+// adapter, popup/grabs and interactive drag are separate source integrations.
 pub use super::shell_surface_configure::ConfigureState;
 use super::{
     placement::Placement,
@@ -26,10 +25,14 @@ use crate::{
     },
     scene::window_animation::WindowAnimation,
 };
-use lawn_toolkit::base::geometry::{Point, Rect, Size};
+use lawn_toolkit::base::{
+    geometry::{Point, Rect, Size},
+    timer::Timer,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
+    time::Duration,
 };
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Role {
@@ -85,6 +88,9 @@ pub struct ShellSurface {
     bounds_transition_old_content: Cell<Size>,
     applying_client_bounds: Cell<bool>,
     client_chooses_normal_size: Cell<bool>,
+    content_await_timer: Rc<Timer>,
+    awaited_content: RefCell<Vec<(SurfaceId, ObserverId)>>,
+    content_wait_generation: Cell<u64>,
     transient_parent: RefCell<Weak<ShellSurface>>,
     transient_children: RefCell<Vec<Weak<ShellSurface>>>,
 }
@@ -135,8 +141,28 @@ impl ShellSurface {
             bounds_transition_old_content: Cell::default(),
             applying_client_bounds: Cell::new(false),
             client_chooses_normal_size: Cell::new(false),
+            content_await_timer: Timer::new(manager.event_loop()),
+            awaited_content: RefCell::default(),
+            content_wait_generation: Cell::new(0),
             transient_parent: RefCell::default(),
             transient_children: RefCell::default(),
+        });
+        this.content_await_timer.set_single_shot(true);
+        this.content_await_timer
+            .set_interval(Duration::from_millis(100));
+        let weak = Rc::downgrade(&this);
+        this.content_await_timer.on_timeout(move |_| {
+            if let Some(shell) = weak.upgrade() {
+                let generation = shell.content_wait_generation.get();
+                let weak = Rc::downgrade(&shell);
+                shell.dispatcher.mutate_when_idle(move |tree| {
+                    if let Some(shell) = weak.upgrade().filter(|s| {
+                        !s.retired.get() && s.content_wait_generation.get() == generation
+                    }) {
+                        shell.finish_awaiting_content(tree);
+                    }
+                });
+            }
         });
         let erased: Rc<dyn SurfaceObserver> = this.clone();
         this.observer.set(t.add_surface_observer(surface, &erased));
@@ -188,7 +214,7 @@ impl ShellSurface {
         self.requested_mode.set(None);
         self.has_dialog_object.set(false);
         self.modal.set(false);
-        self.reset_configure_state();
+        self.reset_configure_state(t);
         self.initial_state.set(State::Normal);
         self.initial_output.set(Rect::default());
     }
@@ -756,9 +782,9 @@ impl ShellSurface {
                 m.destroy_window(t, &w);
             }
         }
-        self.reset_configure_state();
+        self.reset_configure_state(t);
     }
-    fn reset_configure_state(&self) {
+    fn reset_configure_state(&self, t: &mut SurfaceHierarchy) {
         self.queue.borrow_mut().reset_configure_state();
         self.bounds_transition_target.set(None);
         self.initial_configure_sent.set(false);
@@ -767,13 +793,115 @@ impl ShellSurface {
         self.configured_content_bounds.set(Rect::default());
         self.bounds_transition_old_content.set(Size::default());
         self.client_chooses_normal_size.set(false);
+        self.stop_awaiting_content(t);
+    }
+    fn waiting_for_bounds_content(&self) -> bool {
+        self.window().and_then(|w| w.node()).is_some_and(|n| {
+            n.with(|n| {
+                n.behavior::<WindowAnimation>()
+                    .is_some_and(|a| a.is_waiting_for_bounds_content())
+            })
+            .unwrap_or(false)
+        })
+    }
+    fn start_content_timer(&self, t: &mut SurfaceHierarchy) {
+        self.content_wait_generation
+            .set(self.content_wait_generation.get().wrapping_add(1));
+        if self.content_await_timer.start().is_err() {
+            self.finish_awaiting_content(t);
+        }
+    }
+    fn mark_bounds_content_ready(&self, t: &mut SurfaceHierarchy) {
+        // A wait for subsurfaces keeps its deadline across later root commits.
+        if !self.waiting_for_bounds_content() || !self.awaited_content.borrow().is_empty() {
+            return;
+        }
+        self.stop_awaiting_content(t);
+        let Some(root) = self.root_surface() else {
+            return;
+        };
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let observer: Rc<dyn SurfaceObserver> = this;
+        let mut pending = vec![root];
+        while let Some(surface) = pending.pop() {
+            let children: Vec<_> = t
+                .sub_surface_stack(surface)
+                .unwrap_or_default()
+                .iter()
+                .map(|entry| entry.surface)
+                .filter(|id| *id != surface)
+                .collect();
+            for child in children {
+                pending.push(child);
+                if t.moved_ahead_of_content(child)
+                    && t.surface(child).is_some_and(|s| s.has_contents())
+                {
+                    if let Some(id) = t.add_surface_observer(child, &observer) {
+                        self.awaited_content.borrow_mut().push((child, id));
+                    }
+                }
+            }
+        }
+        if self.awaited_content.borrow().is_empty() {
+            if let Some(n) = self.window().and_then(|w| w.node()) {
+                n.with(|n| WindowAnimation::set_bounds_content_ready(n, true));
+            }
+        } else {
+            self.start_content_timer(t);
+        }
+    }
+    fn await_size_choice(&self, t: &mut SurfaceHierarchy) {
+        if !self.content_await_timer.is_active() && self.waiting_for_bounds_content() {
+            self.start_content_timer(t);
+        }
+    }
+    fn finish_awaiting_content(&self, t: &mut SurfaceHierarchy) {
+        self.stop_awaiting_content(t);
+        let Some(w) = self.window() else {
+            return;
+        };
+        if let Some(n) = w.node() {
+            n.with(|n| WindowAnimation::set_bounds_content_ready(n, true));
+        }
+        if !self.scoped.get() {
+            self.update_window_bounds_from_client(t);
+            self.update_from_window_geometry(t);
+        }
+    }
+    fn stop_awaiting_content(&self, t: &mut SurfaceHierarchy) {
+        let awaited = std::mem::take(&mut *self.awaited_content.borrow_mut());
+        for (surface, observer) in awaited {
+            t.remove_surface_observer(surface, observer);
+        }
+        self.content_await_timer.stop();
+        self.content_wait_generation
+            .set(self.content_wait_generation.get().wrapping_add(1));
+    }
+    fn remove_awaited_surface(&self, t: &mut SurfaceHierarchy, id: SurfaceId) -> bool {
+        let entry = {
+            let mut awaited = self.awaited_content.borrow_mut();
+            awaited
+                .iter()
+                .position(|(surface, _)| *surface == id)
+                .map(|i| awaited.remove(i))
+        };
+        if let Some((surface, observer)) = entry {
+            t.remove_surface_observer(surface, observer);
+            true
+        } else {
+            false
+        }
     }
 }
 impl SurfaceObserver for ShellSurface {
     fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
         if self.root_surface() != Some(id) {
+            self.remove_awaited_surface(t, id);
             return;
         }
+        self.stop_awaiting_content(t);
         if let Some(o) = self.observer.take() {
             t.remove_surface_observer(id, o);
         }
@@ -801,7 +929,16 @@ impl SurfaceObserver for ShellSurface {
         }))
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
-        if self.root_surface() != Some(id) || self.role() != Role::Toplevel || self.retired.get() {
+        if self.root_surface() != Some(id) {
+            if !t.moved_ahead_of_content(id)
+                && self.remove_awaited_surface(t, id)
+                && self.awaited_content.borrow().is_empty()
+            {
+                self.finish_awaiting_content(t);
+            }
+            return;
+        }
+        if self.role() != Role::Toplevel || self.retired.get() {
             return;
         }
         let Some(committed) = self.committed.take() else {
@@ -850,9 +987,9 @@ impl SurfaceObserver for ShellSurface {
                 });
             let new_content = surface.last_commit_attached_buffer() || !old.is_empty();
             if acknowledged && new_content && resized {
-                if let Some(n) = w.node() {
-                    n.with(|n| WindowAnimation::set_bounds_content_ready(n, true));
-                }
+                self.mark_bounds_content_ready(t);
+            } else if acknowledged && ack.is_some_and(|a| a.size.is_empty()) {
+                self.await_size_choice(t);
             }
         });
     }
@@ -921,6 +1058,7 @@ impl WindowObserver for ShellSurface {
                     Size::default()
                 },
             );
+            self.stop_awaiting_content(t);
             if let Some(n) = w.node() {
                 n.with(|n| {
                     WindowAnimation::set_bounds_content_ready(
@@ -929,19 +1067,24 @@ impl WindowObserver for ShellSurface {
                     )
                 });
             }
+            if w.state().is_snapped() && self.waiting_for_bounds_content() {
+                self.start_content_timer(t);
+            }
         }
         self.configure(t);
     }
-    fn on_window_destroying(&self, _: &mut SurfaceHierarchy, w: &Window) {
+    fn on_window_destroying(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.window.replace(Weak::new());
         if let Some(o) = self.window_observer.take() {
             w.remove_observer(o);
         }
-        self.reset_configure_state();
+        self.reset_configure_state(t);
     }
 }
 impl Drop for ShellSurface {
     fn drop(&mut self) {
+        self.content_await_timer.stop();
+        let awaited = std::mem::take(self.awaited_content.get_mut());
         let manager = self.manager.clone();
         let surface = self.surface.take();
         let observer = self.observer.take();
@@ -962,6 +1105,9 @@ impl Drop for ShellSurface {
             .filter_map(Weak::upgrade)
             .collect();
         self.dispatcher.mutate_when_idle(move |t| {
+            for (surface, observer) in awaited {
+                t.remove_surface_observer(surface, observer);
+            }
             for child in children {
                 child.link_transient_parent(t, parent.as_ref());
             }

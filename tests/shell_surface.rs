@@ -63,11 +63,20 @@ struct Fixture {
     manager: Rc<WindowManager>,
     seat: Rc<Seat>,
     buffers: RefCell<Vec<Rc<dyn SurfaceBuffer>>>,
+    _scene: Option<lawn_compositor::scene::scene::Scene>,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_scene(false)
+    }
+    fn with_scene(with_scene: bool) -> Self {
         let main = MainLoop::new().unwrap();
-        let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+        let scene = with_scene.then(lawn_compositor::scene::scene::Scene::default);
+        let dispatcher = if let Some(scene) = scene.as_ref() {
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root())
+        } else {
+            SurfaceDispatcher::new(main.event_loop().clone())
+        };
         let seat = Seat::new();
         let manager = WindowManager::new(
             dispatcher.clone(),
@@ -83,6 +92,7 @@ impl Fixture {
             manager,
             seat,
             buffers: RefCell::default(),
+            _scene: scene,
         }
     }
     fn shell(&self) -> (Rc<ShellSurface>, Rc<Recorder>) {
@@ -353,4 +363,241 @@ fn source_dropping_mapped_shell_reparents_transient_children_and_destroys_window
         a.window().unwrap().id()
     );
     f.dispatcher.read(|t| assert!(!t.has_role(id)));
+}
+
+fn waiting(shell: &ShellSurface) -> bool {
+    use lawn_compositor::scene::window_animation::WindowAnimation;
+    shell
+        .window()
+        .unwrap()
+        .node()
+        .unwrap()
+        .with(|n| {
+            n.behavior::<WindowAnimation>()
+                .unwrap()
+                .is_waiting_for_bounds_content()
+        })
+        .unwrap()
+}
+fn until(f: &Fixture, s: &ShellSurface) {
+    let start = std::time::Instant::now();
+    while waiting(s) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "source content timeout did not fire"
+        );
+        f._main.event_loop().dispatch().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+#[test]
+fn source_crossfade_waits_until_current_configure_ack_and_new_size() {
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(400, 300));
+    f.edit(|t| {
+        let id = s.root_surface().unwrap();
+        let old = r.last().0;
+        s.maximize(t);
+        assert!(waiting(&s));
+        let latest = r.last().0;
+        assert!(latest > old);
+        assert!(s.acknowledge_configure(old));
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(id);
+        assert!(
+            waiting(&s),
+            "older configure cannot satisfy the current state"
+        );
+        assert!(s.acknowledge_configure(latest));
+        f.attach(t, &s, Size::new(400, 300));
+        t.commit(id);
+        assert!(
+            waiting(&s),
+            "old-size frame after ack still describes old buffer"
+        );
+        t.commit(id);
+        assert!(waiting(&s));
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(id);
+        assert!(!waiting(&s));
+    });
+}
+#[test]
+fn source_crossfade_waits_for_moved_desynchronized_subsurface_content() {
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(400, 300));
+    f.edit(|t| {
+        let root = s.root_surface().unwrap();
+        let child = t.create_surface();
+        let sub = t.create_subsurface(child, root).unwrap();
+        t.set_position(sub, Point::new(20, 20));
+        t.set_commit_behavior(sub, false);
+        let content = buffer(Size::new(360, 260));
+        t.surface_mut(child)
+            .unwrap()
+            .attach(Some(&content), Point::default());
+        f.buffers.borrow_mut().push(content);
+        t.commit(child);
+        t.commit(root);
+        s.maximize(t);
+        assert!(s.acknowledge_configure(r.last().0));
+        t.set_position(sub, Point::default());
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(root);
+        assert!(t.moved_ahead_of_content(child) && waiting(&s));
+        t.commit(child);
+        assert!(waiting(&s));
+        let resized = buffer(Size::new(1000, 800));
+        t.surface_mut(child)
+            .unwrap()
+            .attach(Some(&resized), Point::default());
+        f.buffers.borrow_mut().push(resized);
+        t.commit(child);
+        assert!(!t.moved_ahead_of_content(child));
+        assert!(!waiting(&s));
+    });
+}
+#[test]
+fn source_crossfade_ignores_empty_subsurface() {
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(400, 300));
+    f.edit(|t| {
+        let root = s.root_surface().unwrap();
+        let empty = t.create_surface();
+        let sub = t.create_subsurface(empty, root).unwrap();
+        t.set_position(sub, Point::new(-200, -200));
+        t.set_commit_behavior(sub, false);
+        t.commit(root);
+        s.maximize(t);
+        assert!(s.acknowledge_configure(r.last().0));
+        t.set_position(sub, Point::new(-198, -198));
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(root);
+        assert!(!waiting(&s));
+    });
+}
+#[test]
+fn source_moved_subsurface_timeout_keeps_first_deadline() {
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(400, 300));
+    f.edit(|t| {
+        let root = s.root_surface().unwrap();
+        let child = t.create_surface();
+        let sub = t.create_subsurface(child, root).unwrap();
+        t.set_position(sub, Point::new(20, 20));
+        t.set_commit_behavior(sub, false);
+        let content = buffer(Size::new(360, 260));
+        t.surface_mut(child)
+            .unwrap()
+            .attach(Some(&content), Point::default());
+        f.buffers.borrow_mut().push(content);
+        t.commit(child);
+        t.commit(root);
+        s.maximize(t);
+        assert!(s.acknowledge_configure(r.last().0));
+        t.set_position(sub, Point::default());
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(root);
+        assert!(waiting(&s));
+    });
+    let start = std::time::Instant::now();
+    while waiting(&s) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "root commits restarted the original deadline"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        f.edit(|t| {
+            let root = s.root_surface().unwrap();
+            f.attach(t, &s, Size::new(1000, 800));
+            t.commit(root);
+        });
+        f._main.event_loop().dispatch().unwrap();
+    }
+    assert!(start.elapsed() >= std::time::Duration::from_millis(90));
+}
+#[test]
+fn source_snap_without_client_frame_releases_and_cancels_on_new_state() {
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(400, 300));
+    f.edit(|t| {
+        let w = s.window().unwrap();
+        w.snap_primary(t);
+        assert!(waiting(&s));
+        assert!(w.state().is_snapped());
+    });
+    until(&f, &s);
+    f.edit(|t| {
+        let w = s.window().unwrap();
+        w.snap_secondary(t);
+        assert!(waiting(&s));
+        // Switching to maximize replaces the snap timer; it must not
+        // prematurely release the new transition.
+        w.maximize(t);
+        assert!(waiting(&s));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(125));
+    f._main.event_loop().dispatch().unwrap();
+    assert!(waiting(&s));
+    f.edit(|t| {
+        assert!(s.acknowledge_configure(r.last().0));
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(s.root_surface().unwrap());
+        assert!(!waiting(&s));
+    });
+}
+#[test]
+fn source_viewport_resize_without_new_buffer_ends_crossfade() {
+    use lawn_compositor::scene::window_animation::WindowAnimation;
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.edit(|t| {
+        let root = s.root_surface().unwrap();
+        s.set_toplevel(t);
+        t.commit(root);
+        assert!(s.acknowledge_configure(r.last().0));
+        f.attach(t, &s, Size::new(1, 1));
+        t.surface_mut(root)
+            .unwrap()
+            .set_viewport(Some(Size::new(400, 300)));
+        t.commit(root);
+        let node = s.window().unwrap().node().unwrap();
+        node.with(WindowAnimation::finish);
+        s.maximize(t);
+        assert!(waiting(&s));
+        assert!(s.acknowledge_configure(r.last().0));
+        t.commit(root);
+        assert!(waiting(&s));
+        t.surface_mut(root)
+            .unwrap()
+            .set_viewport(Some(Size::new(1000, 800)));
+        t.commit(root);
+        assert!(!waiting(&s));
+    });
+}
+#[test]
+fn source_zero_size_restore_ack_without_new_buffer_uses_timeout() {
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.edit(|t| {
+        let root = s.root_surface().unwrap();
+        s.set_toplevel(t);
+        s.maximize(t);
+        t.commit(root);
+        assert!(s.acknowledge_configure(r.last().0));
+        f.attach(t, &s, Size::new(1000, 800));
+        t.commit(root);
+        s.unmaximize(t);
+        assert!(waiting(&s));
+        assert!(r.last().1.size.is_empty());
+        assert!(s.acknowledge_configure(r.last().0));
+        t.commit(root);
+        assert!(waiting(&s));
+    });
+    until(&f, &s);
 }

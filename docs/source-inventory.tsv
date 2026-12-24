@@ -818,9 +818,9 @@ src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
 src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
 src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
-src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots and lifecycle; popup, content barrier, XDG native and interactive drag/output pending
-src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots and lifecycle; popup, content barrier, XDG native and interactive drag/output pending
-src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag/content barrier pending
+src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots, source subsurface readiness/timer and lifetime; popup, XDG native and interactive drag/output pending
+src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots, source subsurface readiness/timer and lifetime; popup, XDG native and interactive drag/output pending
+src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag pending
 src/wm/shell_surface_popup.cpp	pending	-
 src/wm/show_desktop_controller.cpp	pending	-
 src/wm/show_desktop_controller.h	pending	-
@@ -1071,7 +1071,7 @@ tests/shell/shell_test_util.h	pending	-
 tests/shell/wallpaper_test.cpp	pending	-
 tests/shell/wm_task_windows_test.cpp	pending	-
 tests/shell_gpu_pixel_test.cpp	partial	tests/shell_window_frame.rs — buffer/resize/commit subset only; not native pixel test
-tests/shell_surface_crossfade_test.cpp	pending	-
+tests/shell_surface_crossfade_test.cpp	partial	tests/shell_surface.rs — actual scene animation waiting/ack/new content, desync child, native 100 ms timer, viewport and zero-size restore; interactive drag and rendered crossfade integration pending
 tests/shell_surface_multi_display_test.cpp	pending	-
 tests/shell_surface_popup_test.cpp	pending	-
 tests/shell_surface_shadow_test.cpp	pending	-
