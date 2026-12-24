@@ -705,8 +705,8 @@ src/wayland/protocols/linux_drm_syncobj.cpp	pending	-
 src/wayland/protocols/linux_drm_syncobj.h	pending	-
 src/wayland/protocols/main_menu.cpp	pending	-
 src/wayland/protocols/main_menu.h	pending	-
-src/wayland/protocols/primary_selection.cpp	pending	-
-src/wayland/protocols/primary_selection.h	pending	-
+src/wayland/protocols/primary_selection.cpp	ported	src/wayland/protocols/primary_selection.rs — real generated native manager, source/device/offer, actual selection focus/generation and regular authorization ledger, owned fd transfer
+src/wayland/protocols/primary_selection.h	ported	src/wayland/protocols/primary_selection.rs — real generated native manager, source/device/offer, actual selection focus/generation and regular authorization ledger, owned fd transfer
 src/wayland/protocols/status_item.cpp	pending	-
 src/wayland/protocols/status_item.h	pending	-
 src/wayland/protocols/surface_blur.cpp	pending	-
@@ -900,7 +900,7 @@ tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-
 tests/client_tracker_test.cpp	partial	tests/wayland_server.rs — native lifecycle and destruction order verified; clientRect tests ported Stage 83
-tests/clipboard_protocol_test.cpp	pending	-
+tests/clipboard_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — native primary selection separate serial ordering, stale/invalid cancellation, binary fd transfer and offer lifetime; regular wl_data_device and drag-and-drop pending
 tests/clipboard_test_util.h	pending	-
 tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
 tests/commit_readiness_test.cpp	partial	tests/surface.rs; tests/sub_surface.rs; tests/fence_watch.rs (native poll/epoll, root-local ordering, detach, held role-state/observer lifecycle; DRM timeline pending)

@@ -42,6 +42,8 @@ struct ClientState {
     presentation_events: Vec<FeedbackEvent>,
     surface_outputs: Vec<bool>,
     input: Vec<InputEvent>,
+    primary_events: Vec<PrimaryEvent>,
+    primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
 }
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
@@ -3145,4 +3147,286 @@ fn real_seat_focus_is_per_client_touch_stays_on_source_and_children_outlive_seat
         fixture.recv(&rx);
         task.join().unwrap();
     }
+}
+
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1 as primary_manager,
+    zwp_primary_selection_device_v1 as primary_device,
+    zwp_primary_selection_offer_v1 as primary_offer,
+    zwp_primary_selection_source_v1 as primary_source,
+};
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrimaryEvent {
+    Offer,
+    Mime(String),
+    Selected(bool),
+    Send(String),
+    Cancelled,
+}
+input_dispatch!(
+    primary_manager,
+    ZwpPrimarySelectionDeviceManagerV1,
+    event,
+    match event {
+        _ => None,
+    }
+);
+impl wayland_client::Dispatch<primary_device::ZwpPrimarySelectionDeviceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &primary_device::ZwpPrimarySelectionDeviceV1,
+        event: primary_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            primary_device::Event::DataOffer { .. } => {
+                state.primary_events.push(PrimaryEvent::Offer)
+            }
+            primary_device::Event::Selection { id } => {
+                state
+                    .primary_events
+                    .push(PrimaryEvent::Selected(id.is_some()));
+                state.primary_offer = id;
+            }
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(ClientState,primary_device::ZwpPrimarySelectionDeviceV1,[
+        0 => (primary_offer::ZwpPrimarySelectionOfferV1, ())
+    ]);
+}
+impl wayland_client::Dispatch<primary_offer::ZwpPrimarySelectionOfferV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &primary_offer::ZwpPrimarySelectionOfferV1,
+        event: primary_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let primary_offer::Event::Offer { mime_type } = event {
+            state.primary_events.push(PrimaryEvent::Mime(mime_type));
+        }
+    }
+}
+impl wayland_client::Dispatch<primary_source::ZwpPrimarySelectionSourceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &primary_source::ZwpPrimarySelectionSourceV1,
+        event: primary_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            primary_source::Event::Send { mime_type, fd } => {
+                use std::io::Write;
+                File::from(fd).write_all(b"primary\x00selection").unwrap();
+                state.primary_events.push(PrimaryEvent::Send(mime_type));
+            }
+            primary_source::Event::Cancelled => state.primary_events.push(PrimaryEvent::Cancelled),
+            _ => {}
+        }
+    }
+}
+#[test]
+fn real_primary_selection_native_source_offer_fd_focus_and_device_lifetime() {
+    use lawn_compositor::{
+        input::{evdev_codes as ev, seat::Seat},
+        scene::scene::Scene,
+        wayland::protocols::{
+            primary_selection::create_primary_selection_global,
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+        },
+    };
+    use std::io::Read;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_primary_selection_global(&server, &seat).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let (s, peer) = UnixStream::pair().unwrap();
+    let client_id = fixture.server.insert_client(s).unwrap().id();
+    let (tx, rx) = mpsc::channel();
+    let (serial_tx, serial_rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let kb = seat.get_keyboard(&q.handle(), ());
+        let manager: primary_manager::ZwpPrimarySelectionDeviceManagerV1 =
+            globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let dev = manager.get_device(&seat, &q.handle(), ());
+        let bad = manager.create_source(&q.handle(), ());
+        bad.offer("text/plain".into());
+        dev.set_selection(Some(&bad), 0);
+        let source = manager.create_source(&q.handle(), ());
+        source.offer("text/plain".into());
+        source.offer("text/plain".into());
+        source.offer("application/octet-stream".into());
+        let stale = manager.create_source(&q.handle(), ());
+        stale.offer("text/plain".into());
+        manager.destroy();
+        let surface = comp.create_surface(&q.handle(), ());
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.primary_events, [PrimaryEvent::Cancelled]);
+        state.primary_events.clear();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        let enter = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::KEnter(s, _) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(state.primary_events, [PrimaryEvent::Selected(false)]);
+        state.primary_events.clear();
+        let press = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Key(s, 1, ev::KEY_A, true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        let newer = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::Key(s, 3, ev::KEY_C, true) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        serial_tx.send(newer).unwrap();
+        permit.recv().unwrap();
+        dev.set_selection(Some(&source), press);
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(
+            state.primary_events,
+            [
+                PrimaryEvent::Offer,
+                PrimaryEvent::Mime("text/plain".into()),
+                PrimaryEvent::Mime("application/octet-stream".into()),
+                PrimaryEvent::Selected(true)
+            ]
+        );
+        let old = state.primary_offer.clone().unwrap();
+        state.primary_events.clear();
+        dev.set_selection(Some(&stale), enter);
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.primary_events, [PrimaryEvent::Cancelled]);
+        stale.destroy();
+        let receive = |q: &mut wayland_client::EventQueue<ClientState>,
+                       state: &mut ClientState,
+                       offer: &primary_offer::ZwpPrimarySelectionOfferV1,
+                       mime: &str| {
+            let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+            offer.receive(mime.to_owned(), write.as_fd());
+            drop(write);
+            q.roundtrip(state).unwrap();
+            q.roundtrip(state).unwrap();
+            let mut bytes = Vec::new();
+            File::from(read).read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        assert_eq!(
+            receive(&mut q, &mut state, &old, "text/plain"),
+            b"primary\x00selection"
+        );
+        assert!(receive(&mut q, &mut state, &old, "missing").is_empty());
+        assert!(
+            state
+                .primary_events
+                .contains(&PrimaryEvent::Send("text/plain".into()))
+        );
+        state.primary_events.clear();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.primary_events, [PrimaryEvent::Selected(false)]);
+        state.primary_events.clear();
+        assert!(receive(&mut q, &mut state, &old, "text/plain").is_empty());
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(
+            state.primary_events,
+            [
+                PrimaryEvent::Offer,
+                PrimaryEvent::Mime("text/plain".into()),
+                PrimaryEvent::Mime("application/octet-stream".into()),
+                PrimaryEvent::Selected(true)
+            ]
+        );
+        let new = state.primary_offer.clone().unwrap();
+        assert!(receive(&mut q, &mut state, &old, "text/plain").is_empty());
+        assert_eq!(
+            receive(&mut q, &mut state, &new, "text/plain"),
+            b"primary\x00selection"
+        );
+        dev.destroy();
+        q.roundtrip(&mut state).unwrap();
+        assert!(receive(&mut q, &mut state, &new, "text/plain").is_empty());
+        old.destroy();
+        new.destroy();
+        source.destroy();
+        bad.destroy();
+        kb.release();
+        seat.release();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+    });
+    fixture.recv(&rx);
+    let id = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    dispatcher
+        .mutate(|tree| {
+            seat.set_focused_surface(tree, Some(id), false);
+            seat.route_key(tree, 1_000_000, ev::KEY_A, true);
+            seat.route_key(tree, 2_000_000, ev::KEY_A, false);
+            seat.route_key(tree, 3_000_000, ev::KEY_C, true);
+            seat.route_key(tree, 4_000_000, ev::KEY_C, false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    let newer = fixture.recv(&serial_rx);
+    assert!(
+        seat.selection()
+            .authorize(fixture.server.recipient(&client_id).unwrap(), newer)
+    );
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    assert!(seat.primary_selection().source().is_some());
+    assert!(seat.selection().source().is_none());
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, None, false))
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, Some(id), false))
+        .unwrap();
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    client.join().unwrap();
+    assert!(seat.primary_selection().source().is_none());
 }

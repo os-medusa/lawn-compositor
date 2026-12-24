@@ -1448,3 +1448,14 @@ hardware page flips/actual desktop still require backend integration.
 Relative-pointer, cursor-shape, gestures/constraints, shortcuts inhibition and
 native data-device protocols remain separate; actual hardware input host and
 top-level window-management integration are not implied by isolated wire tests.
+
+## Stage 93 — Native primary selection v1
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/primary_selection.h/.cpp | src/wayland/protocols/primary_selection.rs | Generated native unstable primary selection manager using the already pinned wayland-protocols. Actual seat binding identity, existing primary SelectionController and regular authorization ledger with independent serial ordering. Native weak resource source delegates forward owned descriptor only when live, supported and same-client resource valid; selection/device focus subscriptions deliver ordered native offers and selection/null with original snapshot generation. Offer lifetime is bounded by actual device; stale/focus-lost/replaced/unknown MIME receives close descriptors. |
+| tests/clipboard_protocol_test.cpp (primary subset) | tests/wl_shm_protocol.rs | Real native client/socketpair selection protocol; initially refused and later stale serial cancel, valid primary older than accepted regular serial, ordered MIME and selection, binary fd transfer, unsupported MIME closes, focus loss and regained fresh vs stale offer, device and manager destruction, destroyed source clears selection. |
+
+Regular native wl_data_device and drag-and-drop remain separate. Wayland
+generated Rust strings expose valid UTF-8 MIME names; the existing headless
+selection core retains opaque byte semantics.

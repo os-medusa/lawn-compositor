@@ -41,7 +41,7 @@ pub const WL_SEAT_VERSION: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SeatId(u64);
 #[derive(Clone, Copy)]
-pub struct SeatData(SeatId);
+pub struct SeatData(pub(super) SeatId);
 
 #[derive(Clone)]
 pub(super) struct SeatContext {
