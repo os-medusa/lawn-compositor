@@ -434,6 +434,20 @@ framebuffer path remain pending. No /dev/dri is exposed in the test cloud;
 native ioctl success, actual screen content and hardware KMS remain
 unverified. Original atomic controller still needs integration.
 
+## Stage 24 — Original ScanoutController TEST_ONLY validation
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/scanout_controller.h/.cpp (validate, config, plane properties) | src/backend/drm/scanout_controller.rs | Source primary/overlay counts, cached real framebuffer ownership, SDR format whitelist, acquire fence duplication, ordered plane assignment, driver IN_FENCE_FD/rotation/alpha/zpos compatibility, retry dropping topmost overlay and original composited fallback. Atomic geometry is exact 16.16 source and pixel display coordinates. |
+| src/backend/drm/drm_device_api.h; drm_device.cpp | src/backend/drm/drm_device_api.rs; drm_framebuffer.rs | TEST_ONLY request bound to the same native importer/device; use drm-rs actual atomic builder and flags, not a fabricated hardware validator. No OUT_FENCE_PTR in test request. Native device does not yet perform real flips. |
+| tests/scanout_test.cpp (validation subset) | tests/drm_framebuffer.rs | 10 additional original regressions: hardware plane counts, direct and fallback, unsupported format/modifier, cached fail, topmost retry, explicit acquire fence, zpos and rotation/alpha state, original geometry. Recording device, not real hardware. |
+
+Validation: 284 locked tests pass (10 new); locked offline check and fmt
+pass. Native commit, previously active plane disable and color-pipeline
+states are next. This controller's validation test-only request concerns
+the currently implemented non-shared PRIME path; shared GBM and
+hardware page flips are not verified.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

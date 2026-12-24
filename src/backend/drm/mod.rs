@@ -5,3 +5,4 @@ pub mod drm_plane;
 pub mod drm_properties;
 pub mod plane_assignment;
 pub mod presentation_tracker;
+pub mod scanout_controller;

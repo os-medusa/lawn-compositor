@@ -10,7 +10,10 @@
 //! failures exercise the real Linux adapter; no physical GPU available.
 use lawn_compositor::{
     backend::drm::{
-        drm_device_api::{FramebufferParams, NativePrimeDevice, PrimeFramebufferDevice},
+        drm_device_api::{
+            AtomicProperty, AtomicTestRequest, FramebufferParams, NativePrimeDevice,
+            PrimeFramebufferDevice,
+        },
         drm_framebuffer::PrimeFramebufferImporter,
     },
     compositor::{dmabuf_buffer::DmaBufBuffer, surface::SurfaceBuffer},
@@ -40,12 +43,14 @@ enum Event {
     Add(FramebufferParams),
     Remove(u32),
     Close(u32),
+    Test(Vec<AtomicProperty>),
 }
 #[derive(Default)]
 struct FakeDevice {
     handles: RefCell<VecDeque<Option<u32>>>,
     framebuffers: Cell<u32>,
     fail_add: Cell<bool>,
+    test_results: RefCell<VecDeque<bool>>,
     events: RefCell<Vec<Event>>,
 }
 impl FakeDevice {
@@ -77,6 +82,12 @@ impl PrimeFramebufferDevice for FakeDevice {
         let id = self.framebuffers.get();
         self.framebuffers.set(id + 1);
         Some(id)
+    }
+    fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
+        self.events
+            .borrow_mut()
+            .push(Event::Test(request.properties().to_vec()));
+        self.test_results.borrow_mut().pop_front().unwrap_or(true)
     }
     fn remove_framebuffer(&self, id: u32) -> bool {
         self.events.borrow_mut().push(Event::Remove(id));
@@ -388,4 +399,349 @@ fn real_native_prime_addfb2_and_closefb_failure_on_non_drm_file() {
     assert!(!native.remove_framebuffer(1));
     assert!(native.remove_framebuffer(0));
     assert!(!native.close_handle(1));
+}
+
+// Original scanout_test.cpp controller validation subset.
+use lawn_compositor::{
+    backend::drm::{
+        drm_plane::DrmPlane,
+        drm_properties::DrmPropertyMap,
+        scanout_controller::{PlaneContent, ScanoutConfig, ScanoutController},
+    },
+    render::sync_fence::SyncFence,
+    scene::{
+        node::Node,
+        overlay_candidate::{OverlayCandidate, OverlayPlan},
+    },
+};
+use lawn_toolkit::base::geometry::Rect;
+use std::collections::BTreeMap;
+const PRIMARY: u32 = 10;
+const OVERLAY: u32 = 20;
+const SECOND: u32 = 30;
+const CRTC: u32 = 6;
+const XRGB: u32 = Fourcc::Xrgb8888 as u32;
+
+fn plane_props(fence: bool) -> DrmPropertyMap {
+    let mut props = DrmPropertyMap::default();
+    for (i, name) in [
+        "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W",
+        "CRTC_H",
+    ]
+    .iter()
+    .enumerate()
+    {
+        props.insert(*name, i as u32 + 1, 0);
+    }
+    if fence {
+        props.insert("IN_FENCE_FD", 11, 0);
+    }
+    props
+}
+fn config(overlays: usize) -> ScanoutConfig {
+    let mut planes = Vec::new();
+    for (i, id) in [PRIMARY, OVERLAY, SECOND]
+        .into_iter()
+        .take(overlays + 1)
+        .enumerate()
+    {
+        let mut props = plane_props(true);
+        props.insert("zpos", 100, id as u64);
+        props.insert("rotation", 101, 1);
+        planes.push(DrmPlane {
+            id,
+            possible_crtcs: 1,
+            plane_type: if i == 0 {
+                drm_ffi::DRM_PLANE_TYPE_PRIMARY
+            } else {
+                drm_ffi::DRM_PLANE_TYPE_OVERLAY
+            },
+            properties: props,
+            formats: BTreeMap::from([(XRGB, vec![0]), (Fourcc::Argb8888 as u32, vec![0])]),
+        });
+    }
+    ScanoutConfig {
+        crtc_index: 0,
+        crtc_id: CRTC,
+        connector_id: 7,
+        mode_size: SIZE,
+        planes,
+        ..Default::default()
+    }
+}
+fn composed(id: u32) -> PlaneContent {
+    PlaneContent {
+        plane_id: PRIMARY,
+        framebuffer_id: id,
+        format: XRGB,
+        modifier: 0,
+        display_rect: Rect::from(SIZE),
+        source_rect: Rect::from(SIZE),
+        ..Default::default()
+    }
+}
+fn candidate(format: u32, modifier: u64, display: Rect, z: i32) -> OverlayCandidate {
+    OverlayCandidate {
+        buffer: buffer(format, modifier, 1),
+        acquire_fence: SyncFence::default(),
+        source_rect: Rect::from(SIZE),
+        display_rect: display,
+        opaque: true,
+        z_order: z,
+        node: Node::new("candidate").reference(),
+    }
+}
+fn primary_candidate(format: u32, modifier: u64) -> OverlayPlan {
+    OverlayPlan {
+        primary: Some(candidate(format, modifier, Rect::from(SIZE), 0)),
+        overlays: Vec::new(),
+    }
+}
+fn overlay_candidate(z: i32) -> OverlayCandidate {
+    candidate(
+        XRGB,
+        0,
+        Rect::new(10 * z, 5 * z, SIZE.width, SIZE.height),
+        z,
+    )
+}
+fn tests(device: &FakeDevice) -> Vec<Vec<AtomicProperty>> {
+    device
+        .events()
+        .into_iter()
+        .filter_map(|e| {
+            if let Event::Test(r) = e {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn prop(req: &[AtomicProperty], object: u32, id: u32) -> Option<u64> {
+    req.iter()
+        .find(|p| p.object_id == object && p.property_id == id)
+        .map(|p| p.value)
+}
+
+#[test]
+fn controller_plane_counts_and_fullscreen_candidate() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let mut ctl = ScanoutController::new(importer.clone(), config(2));
+    assert!(ctl.has_primary_plane());
+    assert_eq!(ctl.max_overlays(), 2);
+    assert_eq!(
+        ScanoutController::new(importer, config(0)).max_overlays(),
+        0
+    );
+    let plan = primary_candidate(XRGB, 0);
+    let planes = ctl.validate(&plan, &composed(55), 0);
+    assert_eq!(planes.len(), 1);
+    assert_eq!(planes[0].plane_id, PRIMARY);
+    assert!(planes[0].is_direct_scanout());
+    assert!(Rc::ptr_eq(
+        planes[0].buffer.as_ref().unwrap(),
+        &plan.primary.as_ref().unwrap().buffer
+    ));
+    assert_eq!(tests(&device).len(), 1);
+}
+#[test]
+fn controller_unsupported_format_never_imports_and_unsupported_modifier_never_tests() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        config(2),
+    );
+    for format in [Fourcc::Nv12 as u32, Fourcc::Xrgb2101010 as u32] {
+        let plan = primary_candidate(format, 0);
+        let p = ctl.validate(&plan, &composed(55), 0);
+        assert_eq!(p[0].framebuffer_id, 55);
+        assert!(!p[0].is_direct_scanout());
+    }
+    assert!(device.events().is_empty());
+    let p = ctl.validate(&primary_candidate(XRGB, TILED), &composed(55), 0);
+    assert_eq!(p[0].framebuffer_id, 55);
+    assert!(tests(&device).is_empty());
+    assert!(device.events().iter().any(|e| matches!(e, Event::Add(_))));
+}
+#[test]
+fn controller_failed_import_is_cached_and_other_controller_does_not_count_it_again() {
+    let device = FakeDevice::new(vec![None]);
+    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let mut ctl = ScanoutController::new(importer.clone(), config(2));
+    let plan = primary_candidate(XRGB, 0);
+    for _ in 0..3 {
+        assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
+    }
+    let mut second = ScanoutController::new(importer, config(2));
+    assert_eq!(
+        second.validate(&plan, &composed(55), 0)[0].framebuffer_id,
+        55
+    );
+    assert_eq!(ctl.import_failures(), 1);
+    assert_eq!(second.import_failures(), 0);
+    assert_eq!(device.events(), vec![Event::Prime]);
+}
+#[test]
+fn controller_failed_atomic_falls_back_and_cached_import_survives() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    device.test_results.borrow_mut().extend([false, true]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        config(2),
+    );
+    let plan = primary_candidate(XRGB, 0);
+    assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
+    assert_eq!(ctl.test_failures(), 1);
+    assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 100);
+    assert_eq!(tests(&device).len(), 2);
+    assert_eq!(
+        device
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Add(_)))
+            .count(),
+        1
+    );
+}
+#[test]
+fn controller_drops_topmost_overlay_until_atomic_test_passes() {
+    let device = FakeDevice::new(vec![Some(7), Some(8)]);
+    device.test_results.borrow_mut().extend([false, true]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        config(2),
+    );
+    let plan = OverlayPlan {
+        primary: None,
+        overlays: vec![overlay_candidate(1), overlay_candidate(2)],
+    };
+    let p = ctl.validate(&plan, &composed(55), 0);
+    assert_eq!(
+        p.iter().map(|c| c.plane_id).collect::<Vec<_>>(),
+        vec![PRIMARY, OVERLAY]
+    );
+    assert!(Rc::ptr_eq(
+        p[1].buffer.as_ref().unwrap(),
+        &plan.overlays[0].buffer
+    ));
+    let attempts = tests(&device);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(prop(&attempts[0], SECOND, 1), Some(101));
+    assert_eq!(prop(&attempts[1], SECOND, 1), None);
+}
+#[test]
+fn controller_direct_scanout_survives_bad_overlay_and_no_composed_frame_blocks_overlays() {
+    let device = FakeDevice::new(vec![Some(7), None]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        config(2),
+    );
+    let mut plan = primary_candidate(XRGB, 0);
+    plan.overlays.push(overlay_candidate(1));
+    let p = ctl.validate(&plan, &composed(55), 0);
+    assert_eq!(p.len(), 1);
+    assert!(p[0].is_direct_scanout());
+    plan.primary = None;
+    assert!(ctl.validate(&plan, &composed(0), 0).is_empty());
+}
+#[test]
+fn controller_no_overlay_planes_and_missing_primary_fallback() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let importer = PrimeFramebufferImporter::new_unshared(device.clone());
+    let mut ctl = ScanoutController::new(importer.clone(), config(0));
+    let plan = OverlayPlan {
+        primary: None,
+        overlays: vec![overlay_candidate(1)],
+    };
+    assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
+    assert!(tests(&device).is_empty());
+    let mut cfg = config(2);
+    cfg.planes[0].possible_crtcs = 2;
+    let mut ctl = ScanoutController::new(importer, cfg);
+    assert!(!ctl.has_primary_plane());
+    assert_eq!(
+        ctl.validate(&primary_candidate(XRGB, 0), &composed(55), 0)[0].framebuffer_id,
+        55
+    );
+}
+#[test]
+fn controller_programs_exact_geometry_and_optional_acquire_fence() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        config(2),
+    );
+    let mut plan = OverlayPlan {
+        primary: None,
+        overlays: vec![overlay_candidate(1)],
+    };
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    plan.overlays[0].acquire_fence = SyncFence::new(fd.into());
+    let p = ctl.validate(&plan, &composed(55), 0);
+    assert_eq!(p.len(), 2);
+    let new_fd = p[1].acquire_fence_fd();
+    assert!(new_fd >= 0);
+    assert_ne!(new_fd, plan.overlays[0].acquire_fence.get());
+    let req = &tests(&device)[0];
+    for (id, value) in [
+        (1, 100),
+        (2, CRTC as u64),
+        (3, 0),
+        (4, 0),
+        (5, 64 << 16),
+        (6, 48 << 16),
+        (7, 10),
+        (8, 5),
+        (9, 64),
+        (10, 48),
+        (11, new_fd as u64),
+        (101, 1),
+    ] {
+        assert_eq!(prop(req, OVERLAY, id), Some(value), "{id}");
+    }
+    assert_eq!(prop(req, PRIMARY, 11), None);
+}
+#[test]
+fn controller_explicit_fence_without_plane_property_stays_composited() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut cfg = config(0);
+    cfg.planes[0].properties = plane_props(false);
+    let mut ctl =
+        ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+    let mut plan = primary_candidate(XRGB, 0);
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    plan.primary.as_mut().unwrap().acquire_fence = SyncFence::new(fd.into());
+    assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
+    assert_eq!(ctl.test_failures(), 1);
+    assert!(tests(&device).is_empty());
+}
+#[test]
+fn controller_zpos_and_plane_state_is_checked_before_native_test() {
+    for (name, property, value) in [("rotation", 101, 2), ("alpha", 102, 0x8000)] {
+        let device = FakeDevice::new(vec![Some(7)]);
+        let mut cfg = config(0);
+        cfg.planes[0].properties.insert(name, property, value);
+        let mut ctl =
+            ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+        assert_eq!(
+            ctl.validate(&primary_candidate(XRGB, 0), &composed(55), 0)[0].framebuffer_id,
+            55
+        );
+        assert!(tests(&device).is_empty());
+    }
+    for z in [0, PRIMARY as u64] {
+        let device = FakeDevice::new(vec![Some(7)]);
+        let mut cfg = config(1);
+        cfg.planes[1].properties.insert("zpos", 100, z);
+        let mut ctl =
+            ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+        let plan = OverlayPlan {
+            primary: None,
+            overlays: vec![overlay_candidate(1)],
+        };
+        assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
+        assert!(tests(&device).is_empty());
+    }
 }

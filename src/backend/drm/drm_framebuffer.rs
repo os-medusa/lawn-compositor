@@ -8,7 +8,7 @@
 //! Original framebuffer import for a non-GBM-shared DRM file.
 //! GBM-owned BO and dumb-copy imports must use their original separate
 //! ownership paths; never close Mesa's handles through this importer.
-use super::drm_device_api::{FramebufferParams, PrimeFramebufferDevice};
+use super::drm_device_api::{AtomicTestRequest, FramebufferParams, PrimeFramebufferDevice};
 use crate::render::{
     dmabuf::{DmaBufAttributes, MAX_DMABUF_PLANES},
     scanout::{ScanoutBuffer, ScanoutDeviceId, ScanoutImport},
@@ -101,6 +101,9 @@ impl PrimeFramebufferImporter {
     }
     pub fn device_id(&self) -> ScanoutDeviceId {
         self.0.id
+    }
+    pub(super) fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
+        self.0.device.test_atomic(request)
     }
     pub fn import_failures(&self) -> u64 {
         self.0.import_failures.get()

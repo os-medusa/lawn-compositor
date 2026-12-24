@@ -93,8 +93,8 @@ src/backend/drm/gpu_boost_policy.h	pending	-
 src/backend/drm/plane_assignment.cpp	ported	src/backend/drm/plane_assignment.rs — primary first and ascending ordered overlays
 src/backend/drm/plane_assignment.h	ported	src/backend/drm/plane_assignment.rs — original request and assignment contracts
 src/backend/drm/presentation_tracker.h	ported	src/backend/drm/presentation_tracker.rs (tracker logic; page-flip source pending)
-src/backend/drm/scanout_controller.cpp	pending	-
-src/backend/drm/scanout_controller.h	pending	-
+src/backend/drm/scanout_controller.cpp	partial	src/backend/drm/scanout_controller.rs — original cached import, plane validation, atomic TEST_ONLY and geometry; real commit/active plane/color pipeline pending
+src/backend/drm/scanout_controller.h	partial	src/backend/drm/scanout_controller.rs — config, plane content, validated plan; real commit/active plane/color pipeline pending
 src/backend/headless/headless_backend.cpp	pending	-
 src/backend/headless/headless_backend.h	pending	-
 src/backend/input/libinput_backend.cpp	pending	-
@@ -1030,7 +1030,7 @@ tests/protocol_interfaces.h	pending	-
 tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
-tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM, controller/GBM/dumb tests pending
+tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM and original validation/controller tests; real commit/GBM/dumb pending
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-

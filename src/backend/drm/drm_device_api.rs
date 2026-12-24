@@ -54,6 +54,23 @@ impl AtomicRequest {
     }
 }
 
+/// TEST_ONLY requests from the controller contain only value properties and
+/// borrowed acquire-fence descriptor numbers. No OUT_FENCE_PTR or event token.
+pub struct AtomicTestRequest<'a> {
+    request: &'a AtomicRequest,
+}
+impl<'a> AtomicTestRequest<'a> {
+    pub(super) fn new(request: &'a AtomicRequest) -> Self {
+        Self { request }
+    }
+    pub fn properties(&self) -> &[AtomicProperty] {
+        &self.request.properties
+    }
+    fn to_native(&self) -> io::Result<AtomicModeReq> {
+        self.request.to_native()
+    }
+}
+
 /// Raw AddFB2 parameters, preserving the driver's FourCC and per-plane values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FramebufferParams {
@@ -86,6 +103,9 @@ pub trait PrimeFramebufferDevice {
     fn close_handle(&self, handle: u32) -> bool;
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32>;
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool;
+    fn test_atomic(&self, _request: AtomicTestRequest<'_>) -> bool {
+        false
+    }
 }
 
 /// Uses the actual Smithay DRM reexport and accepts a Smithay DrmDeviceFd.
@@ -125,6 +145,16 @@ impl<D: smithay::reexports::drm::control::Device> PrimeFramebufferDevice for Nat
         // The same buffer may register without the modifier flag on an
         // older driver. Preserve the original declared metadata.
         add(&modifiers, flags).or_else(|| if flags != 0 { add(&[0; 4], 0) } else { None })
+    }
+    fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
+        request.to_native().is_ok_and(|req| {
+            self.device
+                .atomic_commit(
+                    smithay::reexports::drm::control::AtomicCommitFlags::TEST_ONLY,
+                    req,
+                )
+                .is_ok()
+        })
     }
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool {
         if framebuffer_id == 0 {
