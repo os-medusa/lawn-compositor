@@ -968,6 +968,38 @@ fmt/check pass. Original backdrop_filter.cpp/header and native renderer
 draw paths are implemented. Remaining integration in actual window
 visual nodes, WM, Wayland and shell.
 
+## Stage 59 — WindowVisualNode, WM types, decoration theme and ShadowNode
+
+Original WindowVisualState/Mode and WindowVisualNode: unchanged commits
+do not damage; source absolute paint bounds, pixel-aligned client body,
+one-shot window-corner override, clip subtree, 200 ms presented modal
+dim fade and snap-adjusted exterior/inner physical hairlines. Shaped
+outline uses original raster cache key, Toolkit mask/stroke and native
+texture cache; no arbitrary Skia raster equality claim. Original
+WindowVisualStyle light/dark/accent constants and tiny-window radius.
+Source WM window state/type/role/focus/panel/resize enums, edge predicates,
+wire labels, center pixel, frame insets reusing Toolkit geometry.
+
+Source Theme metrics and style/palette, per-elevation shadow lobes with
+the Toolkit window-control constants, dark/accent/font/colored controls/
+continuous corners/reduce transparency state, safely unregisterable
+observers, renderer-identity texture ownership and explicit retirement.
+Look pack and TextRenderer are still pending their separate source
+modules. Source ShadowNode update, hide-before-shrink, revision,
+margins/elevation, alpha/surface-origin and native cached shadow
+painting are integrated as actual NodeBehavior; the WM WindowShadow
+provider/controller still needs the original Window/VisualController.
+
+Nine new tests: exact source type geometry/style, unchanged revision,
+native modal fade/clip/one-shot corners, physical hairline at five
+scales, snapped shaped-outline cache, theme palette/opaque/observer and
+native texture retirement across renderers, shadow visibility/revision,
+native Scene shadow tracks move/hide/restore/removal and preserves
+translucent interior. No live WM/Wayland claim.
+
+Validation: 518 locked tests pass (9 new), one hardware-only ignored;
+fmt/check pass.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

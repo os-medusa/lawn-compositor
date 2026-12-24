@@ -18,7 +18,11 @@ use lawn_toolkit::base::{
     region::Region,
     transform::AffineTransform,
 };
-use std::{collections::VecDeque, rc::Rc, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    rc::{Rc, Weak},
+    sync::Mutex,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -82,6 +86,7 @@ pub type TextureSet = Vec<Option<Rc<dyn Texture>>>;
 pub const TEXTURE_CACHE_LIMIT: usize = 16;
 
 pub struct RenderState {
+    identity: Rc<()>,
     output_context: OutputRenderContext,
     raster_scale: f64,
     source_color_description: ColorDescription,
@@ -104,6 +109,7 @@ pub struct RenderState {
 impl Default for RenderState {
     fn default() -> Self {
         Self {
+            identity: Rc::new(()),
             output_context: OutputRenderContext::default(),
             raster_scale: 1.0,
             source_color_description: ColorDescription::default(),
@@ -126,6 +132,9 @@ impl Default for RenderState {
     }
 }
 impl RenderState {
+    pub fn identity(&self) -> Weak<()> {
+        Rc::downgrade(&self.identity)
+    }
     pub fn clear_texture_cache(&mut self) {
         self.texture_cache.clear();
     }

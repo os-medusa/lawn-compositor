@@ -164,22 +164,22 @@ src/decoration/decoration.cpp	pending	-
 src/decoration/decoration.h	pending	-
 src/decoration/decoration_node.cpp	pending	-
 src/decoration/decoration_node.h	pending	-
-src/decoration/decoration_theme.cpp	pending	-
-src/decoration/decoration_theme.h	pending	-
+src/decoration/decoration_theme.cpp	partial	src/decoration/decoration_theme.rs — metrics/palette, appearance settings, safe observers and renderer-specific native texture cache; Look/TextRenderer integration pending
+src/decoration/decoration_theme.h	partial	src/decoration/decoration_theme.rs — Metrics, Palette, Theme and observer; Look/TextRenderer pending
 src/decoration/overview_window_frame.cpp	pending	-
 src/decoration/overview_window_frame.h	pending	-
 src/decoration/raster.cpp	implemented	src/decoration/raster.rs — exact original custom 4x4 coverage, solid-pixel fast path, circular/continuous rounding and premultiplied source-over using Toolkit Bitmap
 src/decoration/raster.h	implemented	src/decoration/raster.rs — Image and Corners
 src/decoration/shadow.cpp	implemented	src/decoration/shadow.rs — source geometry, silhouette straight runs and GPU mask, nine-slice and stretched-slice painting, source renderer cache; Toolkit arbitrary path raster parity caveat
 src/decoration/shadow.h	implemented	src/decoration/shadow.rs — ShadowLayer/Style/Geometry
-src/decoration/shadow_node.cpp	pending	-
-src/decoration/shadow_node.h	pending	-
+src/decoration/shadow_node.cpp	partial	src/decoration/shadow_node.rs — actual source ShadowNode geometry, visibility and native paint; WM WindowShadow provider pending
+src/decoration/shadow_node.h	partial	src/decoration/shadow_node.rs — source ShadowNode; WM WindowShadow/ShadowProvider pending
 src/decoration/text.cpp	pending	-
 src/decoration/text.h	pending	-
 src/decoration/theme_preferences.cpp	pending	-
 src/decoration/theme_preferences.h	pending	-
-src/decoration/window_visual_style.cpp	pending	-
-src/decoration/window_visual_style.h	pending	-
+src/decoration/window_visual_style.cpp	implemented	src/decoration/window_visual_style.rs — source light/dark window, dock, shell and accent/snap palette, radius clamp
+src/decoration/window_visual_style.h	implemented	src/decoration/window_visual_style.rs
 src/display/callback_native_display_delegate.cpp	pending	-
 src/display/callback_native_display_delegate.h	pending	-
 src/display/display_configuration_controller.cpp	pending	-
@@ -371,8 +371,8 @@ src/scene/wallpaper_picture.h	pending	-
 src/scene/window_animation.cpp	pending	-
 src/scene/window_animation.h	pending	-
 src/scene/window_animation_render.cpp	pending	-
-src/scene/window_visual_node.cpp	pending	-
-src/scene/window_visual_node.h	pending	-
+src/scene/window_visual_node.cpp	implemented	src/scene/window_visual_node.rs — source clip, snap, dim animation, physical window/shaped outline and cache
+src/scene/window_visual_node.h	implemented	src/scene/window_visual_node.rs — source WindowVisualState and node behavior
 src/session/applications_service.cpp	pending	-
 src/session/applications_service.h	pending	-
 src/session/power_button.cpp	pending	-
@@ -816,8 +816,8 @@ src/wm/resize_handles.h	pending	-
 src/wm/shadow_controller.cpp	pending	-
 src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
-src/wm/shadow_types.cpp	pending	-
-src/wm/shadow_types.h	pending	-
+src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
+src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
 src/wm/shell_surface.cpp	pending	-
 src/wm/shell_surface.h	pending	-
 src/wm/shell_surface_geometry.cpp	pending	-
@@ -836,8 +836,8 @@ src/wm/toplevel_event_handler.cpp	pending	-
 src/wm/toplevel_event_handler.h	pending	-
 src/wm/transient_manager.cpp	pending	-
 src/wm/transient_manager.h	pending	-
-src/wm/types.cpp	pending	-
-src/wm/types.h	pending	-
+src/wm/types.cpp	implemented	src/wm/types.rs — original WM type/role/edge labels
+src/wm/types.h	implemented	src/wm/types.rs — source WM state, role, focus, resize and insets using Toolkit geometry
 src/wm/window.cpp	pending	-
 src/wm/window.h	pending	-
 src/wm/window_cycle_controller.cpp	pending	-
@@ -912,7 +912,7 @@ tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
 tests/data_control_protocol_test.cpp	pending	-
 tests/decoration_look_test.cpp	pending	-
-tests/decoration_test.cpp	partial	tests/shadow_geometry.rs — original continuous rounded raster coverage and premultiplied blending; theme/WM/input pending
+tests/decoration_test.cpp	partial	tests/shadow_geometry.rs, tests/window_visual_node.rs — continuous raster, palette/opaque and observer, native asset cache; Look, WM/input pending
 tests/desk_switch_node_test.cpp	pending	-
 tests/desk_switch_pixel_test.cpp	pending	-
 tests/desks_test.cpp	pending	-
@@ -1110,8 +1110,8 @@ tests/window_animation_test.cpp	pending	-
 tests/window_debug_service_test.cpp	pending	-
 tests/window_hints_protocol_test.cpp	pending	-
 tests/window_icon_test.cpp	pending	-
-tests/window_visual_pixel_test.cpp	pending	-
-tests/window_visual_test.cpp	partial	tests/scene_render.rs — original continuous/circular rounded shape and stretch tests; WM/window visual policy pending
+tests/window_visual_pixel_test.cpp	partial	tests/window_visual_node.rs — original physical hairline five scales, native clip/dim/snap/cache; WM integration pending
+tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs — continuous/circular shape, unchanged revision, actual style and visual node; WM controller pending
 tests/window_visual_toolkit_test.cpp	pending	-
 tests/wm_test.cpp	pending	-
 tests/work_area_test.cpp	pending	-

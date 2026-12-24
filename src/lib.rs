@@ -8,3 +8,4 @@ pub mod decoration;
 pub mod render;
 pub mod scene;
 pub mod shell;
+pub mod wm;

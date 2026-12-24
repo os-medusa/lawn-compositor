@@ -1,3 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod decoration_theme;
 pub mod raster;
 pub mod shadow;
+pub mod shadow_node;
+pub mod window_visual_style;
