@@ -34,6 +34,92 @@ const QUAD_TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
 const UV: [f32; 8] = [0., 0., 1., 0., 0., 1., 1., 1.];
 
 impl EglRenderer {
+    fn draw_backdrop_common(
+        &mut self,
+        bounds: Rect,
+        radius: i32,
+        clip: Rect,
+        glass: &super::glass::GlassParams,
+        shape: &lawn_toolkit::ui::path::Path,
+        owner: u64,
+        items: &[super::glass::BackdropItem],
+    ) {
+        if !self.current_draw() || self.state.color_managed() {
+            return;
+        }
+        let Some(backdrop) = self.backdrop.clone() else {
+            return;
+        };
+        let scale = self.state.raster_scale();
+        let offset = self.pass.offset();
+        let origin = PointF::new(clip.x() as f64, clip.y() as f64);
+        let snap = self.state.pixel_aligned(origin) - origin;
+        let sources = self.backdrop_sources();
+        let device_items: Vec<_> = items
+            .iter()
+            .map(|item| super::glass::BackdropItem {
+                rect: item.rect.translated(snap.x, snap.y).scaled(scale),
+                radius: item.radius * scale,
+                opacity: item.opacity,
+                circular: item.circular,
+                glass: item.glass,
+                clip: if item.clip.is_empty() {
+                    RectF::default()
+                } else {
+                    item.clip.translated(snap.x, snap.y).scaled(scale)
+                },
+            })
+            .collect();
+        let original = self.state.rounded_clips().to_vec();
+        let scaled = original
+            .iter()
+            .map(|shape| RoundedShape {
+                bounds: shape.bounds.scaled(scale),
+                radius: shape.radius * scale,
+                ..*shape
+            })
+            .collect();
+        self.state.replace_rounded_clips(scaled);
+        self.pass.set_geometry(self.pass.viewport(), offset * scale);
+        self.state.set_raster_scale(1.);
+        struct Restore<'a> {
+            r: &'a mut EglRenderer,
+            offset: PointF,
+            scale: f64,
+            clips: Vec<RoundedShape>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.r
+                    .pass
+                    .set_geometry(self.r.pass.viewport(), self.offset);
+                self.r.state.set_raster_scale(self.scale);
+                self.r
+                    .state
+                    .replace_rounded_clips(std::mem::take(&mut self.clips));
+            }
+        }
+        let restore = Restore {
+            r: self,
+            offset,
+            scale,
+            clips: original,
+        };
+        let scope = restore.r.state.backdrop_scope;
+        backdrop.borrow_mut().draw(
+            restore.r,
+            RectF::from(bounds).translated(snap.x, snap.y).scaled(scale),
+            (radius as f64 * scale).round() as i32,
+            RectF::from(clip).scaled(scale).to_enclosing_rect(),
+            glass,
+            scale,
+            &shape.translated(snap.x, snap.y),
+            &sources,
+            scope,
+            owner,
+            &device_items,
+        );
+    }
     fn current_draw(&self) -> bool {
         self.current.is_some()
             && !self.frame_failed
@@ -939,64 +1025,27 @@ impl Renderer for EglRenderer {
         shape: &lawn_toolkit::ui::path::Path,
         owner: u64,
     ) {
-        if !self.current_draw() || self.state.color_managed() {
+        self.draw_backdrop_common(bounds, radius, clip, glass, shape, owner, &[]);
+    }
+    fn draw_background_blur_items(
+        &mut self,
+        bounds: Rect,
+        items: &[super::glass::BackdropItem],
+        clip: Rect,
+        glass: &super::glass::GlassParams,
+        owner: u64,
+    ) {
+        if items.is_empty() || bounds.is_empty() {
             return;
         }
-        let Some(backdrop) = self.backdrop.clone() else {
-            return;
-        };
-        let scale = self.state.raster_scale();
-        let offset = self.pass.offset();
-        let origin = PointF::new(clip.x() as f64, clip.y() as f64);
-        let snap = self.state.pixel_aligned(origin) - origin;
-        let sources = self.backdrop_sources();
-        let original = self.state.rounded_clips().to_vec();
-        let scaled = original
-            .iter()
-            .map(|shape| RoundedShape {
-                bounds: shape.bounds.scaled(scale),
-                radius: shape.radius * scale,
-                ..*shape
-            })
-            .collect();
-        self.state.replace_rounded_clips(scaled);
-        self.pass.set_geometry(self.pass.viewport(), offset * scale);
-        self.state.set_raster_scale(1.);
-        struct Restore<'a> {
-            r: &'a mut EglRenderer,
-            offset: PointF,
-            scale: f64,
-            clips: Vec<RoundedShape>,
-        }
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.r
-                    .pass
-                    .set_geometry(self.r.pass.viewport(), self.offset);
-                self.r.state.set_raster_scale(self.scale);
-                self.r
-                    .state
-                    .replace_rounded_clips(std::mem::take(&mut self.clips));
-            }
-        }
-        let restore = Restore {
-            r: self,
-            offset,
-            scale,
-            clips: original,
-        };
-        let scope = restore.r.state.backdrop_scope;
-        backdrop.borrow_mut().draw(
-            restore.r,
-            RectF::from(bounds).translated(snap.x, snap.y).scaled(scale),
-            (radius as f64 * scale).round() as i32,
-            RectF::from(clip).scaled(scale).to_enclosing_rect(),
+        self.draw_backdrop_common(
+            bounds,
+            0,
+            clip,
             glass,
-            scale,
-            &shape.translated(snap.x, snap.y),
-            &sources,
-            scope,
+            &lawn_toolkit::ui::path::Path::new(),
             owner,
+            items,
         );
     }
     fn create_owned_texture(

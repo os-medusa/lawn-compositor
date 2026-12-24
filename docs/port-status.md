@@ -944,6 +944,30 @@ and destruction. No physical GPU or live Wayland claim.
 Validation: 503 locked tests pass (9 new), one hardware-only ignored;
 fmt/check pass. Next: source items/frost/aura shaders and native tests.
 
+## Stage 58 — Original native multi-region glass, contour aura and frost
+
+Completed BackdropFilter source item draw path: transformed/snapped
+device-space items with independent material/opacity/clip/circular
+corner choice, shared captured blur and original shader uniforms. Source
+up to 24 aura rectangles with contour or joined union, transparent tint,
+optional aura-only heavier separable Gaussian at reduced size (halving
+prefilter and residual blur), native Frost cache in scratch/kept entries,
+invalidated when stale or hidden, original itemsReadAura option. Uses
+same native capture, GLSL and clip/geometry/state owners. Integrated
+Renderer::draw_background_blur_items, no extra renderer.
+
+Actual Mesa native tests port the four source glass-item cases: contour
+aura and floating cards/pill, independent material and clipping, joined
+aura without seams, heavier frost with/without item read. Original
+rotated-output blur/glass matches upright within two codes, and cached
+fractional shape masks/scratch match fresh captures exactly. No physical
+GPU/live Wayland claim.
+
+Validation: 509 locked tests pass (6 new), one hardware-only ignored;
+fmt/check pass. Original backdrop_filter.cpp/header and native renderer
+draw paths are implemented. Remaining integration in actual window
+visual nodes, WM, Wayland and shell.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

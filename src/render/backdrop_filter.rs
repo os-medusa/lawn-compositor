@@ -13,9 +13,9 @@ use super::{
     gl_program::{GlProgram, clipped_fragment, fragment_precision_defines},
     gl_render_pass::BackdropSource,
     gl_texture::GlTexture,
-    glass::{GlassParams, GlassRim},
+    glass::{BackdropItem, GlassParams, GlassRim},
     renderer::{Color, KeptBackdrop, Renderer, opaque_backdrop},
-    rounded_shape::RoundedShape,
+    rounded_shape::{RoundedShape, continuous_corners},
     shaders,
     shape_mask::{ShapeRaster, rasterize_shape},
     texture::{PixelFormat, Texture, labelled},
@@ -53,6 +53,15 @@ struct Users {
     users: Vec<User>,
     anonymous: bool,
 }
+#[derive(Default)]
+struct Frost {
+    size: Size,
+    sigma: f32,
+    wide: Option<Box<dyn Texture>>,
+    reduced: Option<Box<dyn Texture>>,
+    temp: Option<Box<dyn Texture>>,
+    result: Option<Box<dyn Texture>>,
+}
 struct Scratch {
     coverage: Size,
     size: Size,
@@ -60,6 +69,7 @@ struct Scratch {
     capture: BackdropCapture,
     temp: Option<Box<dyn Texture>>,
     result: Option<Box<dyn Texture>>,
+    frost: Frost,
     users: Users,
 }
 impl Scratch {
@@ -71,6 +81,7 @@ impl Scratch {
             capture: BackdropCapture::default(),
             temp: None,
             result: None,
+            frost: Frost::default(),
             users: Users::default(),
         }
     }
@@ -94,6 +105,7 @@ struct Kept {
     mask_id: u64,
     used: u64,
     result: Option<Box<dyn Texture>>,
+    frost: Frost,
 }
 impl Kept {
     fn new(user: User) -> Self {
@@ -108,6 +120,7 @@ impl Kept {
             mask_id: 0,
             used: 0,
             result: None,
+            frost: Frost::default(),
         }
     }
 }
@@ -333,6 +346,7 @@ impl BackdropFilter {
             let backdrop = find(e.user.owner).expect("kept owner");
             if backdrop.stale {
                 e.coverage = Rect::default();
+                e.frost.size = Size::default();
             }
             e.changed = backdrop.changed;
             e.drawn = false;
@@ -546,6 +560,373 @@ fn filter(
         );
     })
 }
+/// Source aura frost: prefilter while reducing horizontally and vertically,
+/// then the residual separable Gaussian at the smaller size.
+fn blur_frost(
+    renderer: &mut EglRenderer,
+    program: &GlProgram,
+    frost: &mut Frost,
+    captured: &dyn Texture,
+    allocated: Size,
+    texels: Rect,
+    used: [f32; 2],
+    reduced: Size,
+    texel_sigma: f32,
+    fresh: bool,
+) -> Option<GlTexture> {
+    let factor = 2.max((texel_sigma / 6.).ceil() as i32);
+    let size = Size::new(
+        1.max((reduced.width + factor - 1) / factor),
+        1.max((reduced.height + factor - 1) / factor),
+    );
+    if !fresh && frost.result.is_some() && frost.size == size && frost.sigma == texel_sigma {
+        return frost
+            .result
+            .as_deref()?
+            .downcast_ref::<GlTexture>()
+            .cloned();
+    }
+    frost.size = Size::default();
+    let prefilter = factor as f32 / 2.;
+    let rest = (texel_sigma * texel_sigma - prefilter * prefilter)
+        .max(0.)
+        .sqrt()
+        / factor as f32;
+    let wide = Size::new(size.width, reduced.height);
+    let context = renderer.context().clone();
+    let gl = context.gl()?;
+    let pass = |renderer: &mut EglRenderer,
+                input: &dyn Texture,
+                input_size: Size,
+                input_texels: Rect,
+                share: [f32; 2],
+                output: &mut Option<Box<dyn Texture>>,
+                output_size: Size,
+                pass_sigma: f32,
+                horizontal: bool| {
+        renderer.render_to_texture(output, Rect::from(output_size), Rect::default(), |r| {
+            unsafe {
+                gl.use_program(program.name());
+                gl.disable(glow::BLEND);
+            }
+            set_gaussian_kernel(
+                gl,
+                program,
+                pass_sigma,
+                if horizontal {
+                    1. / input_size.width as f32
+                } else {
+                    0.
+                },
+                if horizontal {
+                    0.
+                } else {
+                    1. / input_size.height as f32
+                },
+                K_GAUSSIAN_MAX_REACH,
+            );
+            set_gaussian_clamp(gl, program, input_texels, input_size);
+            draw_quad(
+                r,
+                program,
+                input,
+                RectF::from(Rect::from(output_size)),
+                true,
+                share,
+            );
+        })
+    };
+    if !pass(
+        renderer,
+        captured,
+        allocated,
+        texels,
+        used,
+        &mut frost.wide,
+        wide,
+        prefilter,
+        true,
+    ) || !pass(
+        renderer,
+        frost.wide.as_deref()?,
+        wide,
+        Rect::from(wide),
+        [1., 1.],
+        &mut frost.reduced,
+        size,
+        prefilter,
+        false,
+    ) || !pass(
+        renderer,
+        frost.reduced.as_deref()?,
+        size,
+        Rect::from(size),
+        [1., 1.],
+        &mut frost.temp,
+        size,
+        rest,
+        true,
+    ) || !pass(
+        renderer,
+        frost.temp.as_deref()?,
+        size,
+        Rect::from(size),
+        [1., 1.],
+        &mut frost.result,
+        size,
+        rest,
+        false,
+    ) {
+        return None;
+    }
+    frost.size = size;
+    frost.sigma = texel_sigma;
+    frost
+        .result
+        .as_deref()?
+        .downcast_ref::<GlTexture>()
+        .cloned()
+}
+fn sample_rect(
+    gl: &glow::Context,
+    program: &GlProgram,
+    rect: RectF,
+    coverage: Rect,
+    share: [f32; 2],
+) {
+    unsafe {
+        gl.uniform_4_f32(
+            program.uniform("uSampleRect").as_ref(),
+            (rect.x() - coverage.x() as f64) as f32 / coverage.width() as f32 * share[0],
+            (rect.y() - coverage.y() as f64) as f32 / coverage.height() as f32 * share[1],
+            rect.width() as f32 / coverage.width() as f32 * share[0],
+            rect.height() as f32 / coverage.height() as f32 * share[1],
+        );
+    }
+}
+fn draw_items(
+    renderer: &mut EglRenderer,
+    gl: &glow::Context,
+    mask_program: &GlProgram,
+    program: &GlProgram,
+    result: &GlTexture,
+    frosted: Option<&GlTexture>,
+    frost_size: Size,
+    glass: &GlassParams,
+    scale: f64,
+    items: &[BackdropItem],
+    target: &BackdropSource,
+    bounds: Rect,
+    coverage: Rect,
+    scissor: Rect,
+    texels: Rect,
+    allocated: Size,
+    used: [f32; 2],
+    opaque: bool,
+    saved: &[RoundedShape],
+) {
+    let target_rect = source_rect(target);
+    let spread = (glass.aura_spread as f64 * scale) as f32;
+    if spread > 0. && !opaque {
+        let mut aura_rects = Vec::with_capacity(24 * 4);
+        let mut aura_params = Vec::with_capacity(24 * 2);
+        for item in items {
+            if aura_params.len() / 2 >= 24 {
+                break;
+            }
+            let opacity = item.opacity.clamp(0., 1.) * glass.aura_opacity.clamp(0., 1.);
+            if opacity <= 0.001 || item.rect.is_empty() {
+                continue;
+            }
+            let visible = if item.clip.is_empty() {
+                item.rect
+            } else {
+                item.rect.intersected(item.clip)
+            };
+            if visible.is_empty() {
+                continue;
+            }
+            let radius = item
+                .radius
+                .clamp(0., visible.width().min(visible.height()) * 0.5);
+            aura_rects.extend([
+                (visible.x() - bounds.x() as f64) as f32,
+                (visible.y() - bounds.y() as f64) as f32,
+                visible.width() as f32,
+                visible.height() as f32,
+            ]);
+            aura_params.extend([radius as f32, opacity]);
+        }
+        let mut count = aura_params.len() / 2;
+        if glass.aura_joined && count > 1 {
+            let mut left = aura_rects[0];
+            let mut top = aura_rects[1];
+            let mut right = left + aura_rects[2];
+            let mut bottom = top + aura_rects[3];
+            let mut radius = aura_params[0];
+            let mut opacity = aura_params[1];
+            for i in 1..count {
+                left = left.min(aura_rects[i * 4]);
+                top = top.min(aura_rects[i * 4 + 1]);
+                right = right.max(aura_rects[i * 4] + aura_rects[i * 4 + 2]);
+                bottom = bottom.max(aura_rects[i * 4 + 1] + aura_rects[i * 4 + 3]);
+                radius = radius.max(aura_params[i * 2]);
+                opacity = opacity.max(aura_params[i * 2 + 1]);
+            }
+            aura_rects = vec![left, top, right - left, bottom - top];
+            aura_params = vec![radius, opacity];
+            count = 1;
+        }
+        if count > 0 {
+            let aura_source = frosted.unwrap_or(result);
+            let aura_share = if frosted.is_some() { [1., 1.] } else { used };
+            unsafe {
+                gl.use_program(mask_program.name());
+            }
+            renderer.state.replace_rounded_clips(saved.to_vec());
+            renderer.apply_rounded_clip(gl, mask_program);
+            if frosted.is_some() {
+                set_gaussian_clamp(gl, mask_program, Rect::from(frost_size), frost_size);
+            } else {
+                set_gaussian_clamp(gl, mask_program, texels, allocated);
+            }
+            sample_rect(gl, mask_program, RectF::from(bounds), coverage, aura_share);
+            let ta = glass.aura_tint[3].clamp(0., 1.);
+            unsafe {
+                gl.uniform_2_f32(
+                    mask_program.uniform("uSize").as_ref(),
+                    bounds.width() as f32,
+                    bounds.height() as f32,
+                );
+                gl.uniform_1_f32(mask_program.uniform("uRadius").as_ref(), 0.);
+                gl.uniform_1_f32(
+                    mask_program.uniform("uOpacity").as_ref(),
+                    glass.opacity.clamp(0., 1.),
+                );
+                gl.uniform_1_f32(mask_program.uniform("uHasShape").as_ref(), 0.);
+                gl.uniform_4_f32(
+                    mask_program.uniform("uFillTint").as_ref(),
+                    glass.aura_tint[0] * ta,
+                    glass.aura_tint[1] * ta,
+                    glass.aura_tint[2] * ta,
+                    ta,
+                );
+                gl.uniform_1_f32(mask_program.uniform("uFillMode").as_ref(), 0.);
+                gl.uniform_4_f32(mask_program.uniform("uFillColor").as_ref(), 0., 0., 0., 0.);
+                gl.uniform_1_i32(mask_program.uniform("uAuraCount").as_ref(), count as i32);
+                gl.uniform_1_f32(mask_program.uniform("uAuraSpread").as_ref(), spread);
+                gl.uniform_4_f32_slice(mask_program.uniform("uAuraRects").as_ref(), &aura_rects);
+                gl.uniform_2_f32_slice(mask_program.uniform("uAuraParams").as_ref(), &aura_params);
+            }
+            draw_quad(
+                renderer,
+                mask_program,
+                aura_source,
+                RectF::from(bounds),
+                false,
+                [1., 1.],
+            );
+            unsafe {
+                gl.uniform_1_i32(mask_program.uniform("uAuraCount").as_ref(), 0);
+                gl.use_program(program.name());
+            }
+        }
+    }
+    unsafe {
+        gl.uniform_1_f32(program.uniform("uHasShape").as_ref(), 0.);
+    }
+    let item_frost = if glass.items_read_aura { frosted } else { None };
+    let item_source = item_frost.unwrap_or(result);
+    let item_share = if item_frost.is_some() { [1., 1.] } else { used };
+    if item_frost.is_some() {
+        set_gaussian_clamp(gl, program, Rect::from(frost_size), frost_size);
+        unsafe {
+            gl.uniform_2_f32(
+                program.uniform("uBackdropSize").as_ref(),
+                frost_size.width as f32,
+                frost_size.height as f32,
+            );
+        }
+    }
+    for item in items {
+        let opacity = (glass.opacity * item.opacity).clamp(0., 1.);
+        if opacity <= 0.001 || item.rect.is_empty() {
+            continue;
+        }
+        let mut item_scissor = scissor;
+        if !item.clip.is_empty() {
+            item_scissor = item_scissor.intersected(
+                target.framebuffer_rect(item.clip.to_enclosing_rect().intersected(target_rect)),
+            );
+        }
+        if item_scissor
+            .intersected(target.framebuffer_rect(item.rect.to_enclosing_rect()))
+            .is_empty()
+        {
+            continue;
+        }
+        unsafe {
+            gl.scissor(
+                item_scissor.x(),
+                item_scissor.y(),
+                item_scissor.width().max(0),
+                item_scissor.height().max(0),
+            );
+        }
+        let radius = item
+            .radius
+            .clamp(0., item.rect.width().min(item.rect.height()) * 0.5);
+        renderer.state.replace_rounded_clips(saved.to_vec());
+        if glass.enabled {
+            renderer.push_rounded_clip(RoundedShape {
+                bounds: item.rect,
+                radius,
+                ..Default::default()
+            });
+            apply_glass_material(
+                gl,
+                program,
+                item.glass.as_ref().filter(|g| g.enabled).unwrap_or(glass),
+                coverage.size(),
+                scale,
+            );
+        }
+        renderer.apply_rounded_clip(gl, program);
+        if item.circular {
+            unsafe {
+                gl.uniform_1_f32(program.uniform("uContinuousCorners").as_ref(), 0.);
+            }
+        }
+        sample_rect(gl, program, item.rect, coverage, item_share);
+        unsafe {
+            gl.uniform_2_f32(
+                program.uniform("uSize").as_ref(),
+                item.rect.width() as f32,
+                item.rect.height() as f32,
+            );
+            gl.uniform_1_f32(program.uniform("uRadius").as_ref(), radius as f32);
+            gl.uniform_1_f32(program.uniform("uOpacity").as_ref(), opacity);
+            if glass.enabled {
+                gl.uniform_4_f32(
+                    program.uniform("uLens").as_ref(),
+                    0.,
+                    0.,
+                    item.rect.width() as f32,
+                    item.rect.height() as f32,
+                );
+            }
+        }
+        draw_quad(renderer, program, item_source, item.rect, false, [1., 1.]);
+        if item.circular {
+            unsafe {
+                gl.uniform_1_f32(
+                    program.uniform("uContinuousCorners").as_ref(),
+                    f32::from(continuous_corners()),
+                );
+            }
+        }
+    }
+}
 fn apply_glass_material(
     gl: &glow::Context,
     program: &GlProgram,
@@ -562,17 +943,17 @@ fn apply_glass_material(
         );
         gl.uniform_1_f32(
             uniform("uBevel").as_ref(),
-            glass.bevel.max(0.) * scale as f32,
+            (glass.bevel.max(0.) as f64 * scale) as f32,
         );
         gl.uniform_1_f32(
             uniform("uDepth").as_ref(),
-            glass.depth.max(0.) * scale as f32,
+            (glass.depth.max(0.) as f64 * scale) as f32,
         );
         gl.uniform_1_f32(uniform("uEta").as_ref(), 1. / glass.ior.max(1.001));
         gl.uniform_1_f32(uniform("uProfile").as_ref(), glass.profile.max(1.01));
         gl.uniform_1_f32(
             uniform("uDisplacement").as_ref(),
-            glass.displacement * scale as f32,
+            (glass.displacement as f64 * scale) as f32,
         );
         gl.uniform_1_f32(uniform("uChroma").as_ref(), glass.chroma.clamp(0., 1.));
         let angle = (glass.light_angle as f64 * std::f64::consts::PI / 180.) as f32;
@@ -593,7 +974,7 @@ fn apply_glass_material(
         gl.uniform_2_f32(
             uniform("uAmbient").as_ref(),
             glass.ambient_occlusion.clamp(0., 1.),
-            glass.ambient_occlusion_radius.max(0.001) * scale as f32,
+            (glass.ambient_occlusion_radius.max(0.001) as f64 * scale) as f32,
         );
         gl.uniform_1_f32(uniform("uSaturation").as_ref(), glass.saturation.max(0.));
         gl.uniform_2_f32(
@@ -660,6 +1041,7 @@ impl BackdropFilter {
         sources: &[BackdropSource],
         scope: u64,
         owner: u64,
+        items: &[BackdropItem],
     ) {
         let Some(target) = sources.last() else {
             return;
@@ -674,11 +1056,12 @@ impl BackdropFilter {
         if bounds.is_empty() || !bounds.intersects(clip) {
             return;
         }
-        let sigma = (if glass.enabled {
+        let sigma = ((if glass.enabled {
             glass.blur_sigma.max(0.05)
         } else {
             glass.plain_sigma.max(0.05)
-        }) * scale as f32;
+        }) as f64
+            * scale) as f32;
         let quality = backdrop_quality(glass, scale);
         let output = source_rect(&sources[0]);
         let visible = bounds.intersected(clip).intersected(output);
@@ -943,6 +1326,51 @@ impl BackdropFilter {
         let Some(result) = result.and_then(|t| t.downcast_ref::<GlTexture>()).cloned() else {
             return;
         };
+        let mut frosted = None;
+        let mut frost_size = Size::default();
+        let frost_shown = glass.enabled
+            && glass.aura_sigma > 0.
+            && glass.aura_spread > 0.
+            && !items.is_empty()
+            && opaque.is_none();
+        if frost_shown && glass.aura_opacity <= 0.001 {
+            if let Some(k) = kept.as_deref_mut() {
+                k.frost.size = Size::default();
+            }
+        } else if frost_shown {
+            let texel_sigma =
+                glass.aura_sigma * scale as f32 * reduced.width as f32 / coverage.width() as f32;
+            let captured = if !redoing {
+                scratch
+                    .as_deref()
+                    .and_then(|s| s.capture.source.as_deref())
+                    .and_then(|t| t.downcast_ref::<GlTexture>())
+                    .cloned()
+            } else {
+                None
+            };
+            let frost = if let Some(k) = kept.as_deref_mut() {
+                &mut k.frost
+            } else {
+                &mut scratch
+                    .as_deref_mut()
+                    .expect("anonymous frost scratch")
+                    .frost
+            };
+            frosted = blur_frost(
+                r,
+                &self.blur_program,
+                frost,
+                captured.as_ref().unwrap_or(&result),
+                allocated,
+                texels,
+                used,
+                reduced,
+                texel_sigma,
+                !reused || redoing,
+            );
+            frost_size = frost.size;
+        }
         let program = if glass.enabled {
             &self.glass_program
         } else {
@@ -982,7 +1410,7 @@ impl BackdropFilter {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         }
-        let mask = if shaped {
+        let mask = if items.is_empty() && shaped {
             let origin = shape_bounds(shape).top_left();
             let raster = ShapeRaster {
                 scale,
@@ -1018,62 +1446,86 @@ impl BackdropFilter {
             }
             k.mask_id = id;
         }
-        if glass.enabled && !shaped {
-            r.push_rounded_clip(RoundedShape {
-                bounds: RectF::from(bounds),
-                radius: radius.clamp(0, bounds.width().min(bounds.height()) / 2) as f64,
-                ..Default::default()
-            });
-        }
-        r.apply_rounded_clip(gl, program);
-        unsafe {
-            gl.uniform_4_f32(
-                program.uniform("uSampleRect").as_ref(),
-                (bounds.x() - coverage.x()) as f32 / coverage.width() as f32 * used[0],
-                (bounds.y() - coverage.y()) as f32 / coverage.height() as f32 * used[1],
-                bounds.width() as f32 / coverage.width() as f32 * used[0],
-                bounds.height() as f32 / coverage.height() as f32 * used[1],
+        if !items.is_empty() {
+            draw_items(
+                r,
+                gl,
+                &self.mask_program,
+                program,
+                &result,
+                frosted.as_ref(),
+                frost_size,
+                glass,
+                scale,
+                items,
+                target,
+                bounds,
+                coverage,
+                scissor,
+                texels,
+                allocated,
+                used,
+                opaque.is_some(),
+                &guard.saved,
             );
-            gl.uniform_2_f32(
-                program.uniform("uSize").as_ref(),
-                bounds.width() as f32,
-                bounds.height() as f32,
-            );
-            gl.uniform_1_f32(
-                program.uniform("uRadius").as_ref(),
-                radius.clamp(0, lens.width().min(lens.height()) / 2) as f32,
-            );
-            gl.uniform_1_f32(
-                program.uniform("uOpacity").as_ref(),
-                glass.opacity.clamp(0., 1.),
-            );
-            if glass.enabled {
-                gl.uniform_4_f32(
-                    program.uniform("uLens").as_ref(),
-                    (lens.x() - bounds.x()) as f32,
-                    (lens.y() - bounds.y()) as f32,
-                    lens.width() as f32,
-                    lens.height() as f32,
-                );
+        } else {
+            if glass.enabled && !shaped {
+                r.push_rounded_clip(RoundedShape {
+                    bounds: RectF::from(bounds),
+                    radius: radius.clamp(0, bounds.width().min(bounds.height()) / 2) as f64,
+                    ..Default::default()
+                });
             }
-            gl.uniform_1_f32(program.uniform("uHasShape").as_ref(), f32::from(shaped));
-            if shaped {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(
-                    glow::TEXTURE_2D,
-                    mask.and_then(|m| m.texture.downcast_ref::<GlTexture>())
-                        .map(GlTexture::name),
-                );
-                gl.uniform_1_i32(program.uniform("uShape").as_ref(), 1);
-                gl.active_texture(glow::TEXTURE0);
-            }
-        }
-        draw_quad(r, program, &result, RectF::from(bounds), false, [1., 1.]);
-        if shaped {
+            r.apply_rounded_clip(gl, program);
             unsafe {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.active_texture(glow::TEXTURE0);
+                gl.uniform_4_f32(
+                    program.uniform("uSampleRect").as_ref(),
+                    (bounds.x() - coverage.x()) as f32 / coverage.width() as f32 * used[0],
+                    (bounds.y() - coverage.y()) as f32 / coverage.height() as f32 * used[1],
+                    bounds.width() as f32 / coverage.width() as f32 * used[0],
+                    bounds.height() as f32 / coverage.height() as f32 * used[1],
+                );
+                gl.uniform_2_f32(
+                    program.uniform("uSize").as_ref(),
+                    bounds.width() as f32,
+                    bounds.height() as f32,
+                );
+                gl.uniform_1_f32(
+                    program.uniform("uRadius").as_ref(),
+                    radius.clamp(0, lens.width().min(lens.height()) / 2) as f32,
+                );
+                gl.uniform_1_f32(
+                    program.uniform("uOpacity").as_ref(),
+                    glass.opacity.clamp(0., 1.),
+                );
+                if glass.enabled {
+                    gl.uniform_4_f32(
+                        program.uniform("uLens").as_ref(),
+                        (lens.x() - bounds.x()) as f32,
+                        (lens.y() - bounds.y()) as f32,
+                        lens.width() as f32,
+                        lens.height() as f32,
+                    );
+                }
+                gl.uniform_1_f32(program.uniform("uHasShape").as_ref(), f32::from(shaped));
+                if shaped {
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(
+                        glow::TEXTURE_2D,
+                        mask.and_then(|m| m.texture.downcast_ref::<GlTexture>())
+                            .map(GlTexture::name),
+                    );
+                    gl.uniform_1_i32(program.uniform("uShape").as_ref(), 1);
+                    gl.active_texture(glow::TEXTURE0);
+                }
+            }
+            draw_quad(r, program, &result, RectF::from(bounds), false, [1., 1.]);
+            if shaped {
+                unsafe {
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.active_texture(glow::TEXTURE0);
+                }
             }
         }
         result.metadata().label.set(Some("glass"));

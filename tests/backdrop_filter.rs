@@ -744,3 +744,291 @@ fn source_backdrop_release_restarts_while_frames_continue_and_drop_cancels() {
     drop(f);
     idle(&loop_, Duration::from_millis(130));
 }
+
+use lawn_compositor::render::glass::BackdropItem;
+use lawn_toolkit::base::geometry::RectF;
+#[test]
+fn source_glass_items_render_contour_aura_and_floating_cards() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    f.renderer.clear(BLACK);
+    let bounds = Rect::new(200, 20, 400, 260);
+    let glass = GlassParams {
+        blur_sigma: 6.,
+        tint_red: 1.,
+        tint_green: 1.,
+        tint_blue: 1.,
+        tint_alpha: 0.6,
+        aura_spread: 32.,
+        aura_tint: [1., 1., 1., 0.25],
+        ..bare_glass()
+    };
+    let pill = BackdropItem {
+        rect: RectF::new(240., 56., 120., 28.),
+        radius: 14.,
+        circular: true,
+        ..Default::default()
+    };
+    let card = BackdropItem {
+        rect: RectF::new(240., 104., 320., 120.),
+        radius: 20.,
+        ..Default::default()
+    };
+    f.renderer
+        .draw_background_blur_items(bounds, &[pill, card], bounds, &glass, 0);
+    let image = f.pixels();
+    assert_eq!(channel(&image, 204, 160, 0), 0);
+    assert_eq!(channel(&image, 400, 262, 0), 0);
+    let near_left = channel(&image, 234, 160, 0);
+    let mid_left = channel(&image, 224, 160, 0);
+    assert!(near_left > mid_left && mid_left > 0 && near_left < 70);
+    assert_eq!(channel(&image, 212, 226, 0), 0);
+    near(channel(&image, 400, 160, 0), 153, 4);
+    near(channel(&image, 300, 70, 0), 153, 4);
+    assert!(channel(&image, 241, 57, 0) < 80);
+}
+#[test]
+fn source_glass_items_take_own_material_and_clip() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    f.renderer.clear(BLACK);
+    let bounds = Rect::new(200, 20, 400, 260);
+    let glass = GlassParams {
+        displacement: 0.,
+        ..bare_glass()
+    };
+    let tinted = BackdropItem {
+        rect: RectF::new(240., 60., 100., 100.),
+        radius: 20.,
+        glass: Some(GlassParams {
+            tint_red: 1.,
+            tint_green: 1.,
+            tint_blue: 1.,
+            tint_alpha: 1.,
+            ..glass
+        }),
+        ..Default::default()
+    };
+    let plain = BackdropItem {
+        rect: RectF::new(400., 60., 100., 100.),
+        radius: 20.,
+        ..Default::default()
+    };
+    f.renderer
+        .draw_background_blur_items(bounds, &[tinted.clone(), plain], bounds, &glass, 0);
+    let image = f.pixels();
+    near(channel(&image, 290, 110, 0), 255, 2);
+    near(channel(&image, 450, 110, 0), 0, 2);
+    f.renderer.clear(BLACK);
+    let clipped = BackdropItem {
+        clip: RectF::new(260., 60., 40., 100.),
+        opacity: 0.5,
+        ..tinted
+    };
+    f.renderer
+        .draw_background_blur_items(bounds, &[clipped], bounds, &glass, 0);
+    let image = f.pixels();
+    near(channel(&image, 290, 110, 0), 128, 2);
+    assert_eq!(channel(&image, 250, 110, 0), 0);
+    assert_eq!(channel(&image, 310, 110, 0), 0);
+}
+#[test]
+fn source_joined_aura_is_one_field_without_seams() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    let bounds = Rect::new(200, 20, 400, 260);
+    let gap_light = |f: &mut Frame, joined| {
+        f.renderer.clear(BLACK);
+        let glass = GlassParams {
+            displacement: 0.,
+            aura_spread: 32.,
+            aura_tint: [1., 1., 1., 1.],
+            aura_joined: joined,
+            ..bare_glass()
+        };
+        let left = BackdropItem {
+            rect: RectF::new(260., 80., 100., 100.),
+            radius: 20.,
+            ..Default::default()
+        };
+        let right = BackdropItem {
+            rect: RectF::new(440., 80., 100., 100.),
+            ..left.clone()
+        };
+        f.renderer
+            .draw_background_blur_items(bounds, &[left, right], bounds, &glass, 0);
+        let image = f.pixels();
+        (channel(&image, 400, 130, 0), channel(&image, 230, 130, 0))
+    };
+    let (hugging_gap, hugging_outside) = gap_light(&mut f, false);
+    let (joined_gap, joined_outside) = gap_light(&mut f, true);
+    assert!(hugging_gap < 60);
+    near(joined_gap, 255, 2);
+    near(joined_outside, hugging_outside, 2);
+}
+#[test]
+fn source_aura_own_sigma_frosts_farther_and_glass_reads_it() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(900, 650), 8);
+    let bounds = Rect::new(250, 20, 400, 300);
+    let edge_light = |f: &mut Frame, sigma, read_aura| {
+        f.split();
+        let glass = GlassParams {
+            blur_sigma: 1.,
+            displacement: 0.,
+            aura_spread: 32.,
+            aura_sigma: sigma,
+            items_read_aura: read_aura,
+            ..bare_glass()
+        };
+        let item = BackdropItem {
+            rect: RectF::new(330., 100., 110., 60.),
+            radius: 30.,
+            circular: true,
+            ..Default::default()
+        };
+        f.renderer
+            .draw_background_blur_items(bounds, &[item], bounds, &glass, 0);
+        let image = f.pixels();
+        (channel(&image, 446, 130, 0), channel(&image, 430, 130, 0))
+    };
+    let (sharp_aura, sharp_glass) = edge_light(&mut f, 0., true);
+    let (frost_aura, frost_glass) = edge_light(&mut f, 16., true);
+    assert!(sharp_aura < 10 && sharp_glass < 10);
+    assert!(frost_aura > sharp_aura + 40);
+    assert!(frost_glass > sharp_glass + 25);
+    let (frost_aura_no_read, glass_no_read) = edge_light(&mut f, 16., false);
+    near(frost_aura_no_read, frost_aura, 1);
+    assert!(glass_no_read < 10);
+}
+
+#[test]
+fn source_rotated_output_backdrop_matches_upright() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    let layout = Rect::new(0, 0, 48, 32);
+    let paint = |r: &mut EglRenderer, glass: &GlassParams| {
+        r.clear(BLACK);
+        r.fill_rect(Rect::new(0, 0, 24, 16), RED);
+        r.fill_rect(Rect::new(24, 0, 24, 16), GREEN);
+        r.fill_rect(Rect::new(0, 16, 24, 16), BLUE);
+        r.fill_rect(Rect::new(30, 20, 6, 12), WHITE);
+        r.draw_background_blur(Rect::new(8, 4, 28, 22), 4, layout, glass, &Path::new(), 0);
+    };
+    for glass in [
+        GlassParams::default(),
+        GlassParams {
+            enabled: true,
+            ..Default::default()
+        },
+    ] {
+        let mut output = OutputRenderContext {
+            output_id: "test".into(),
+            logical_viewport: layout,
+            native_target_size: layout.size(),
+            ..Default::default()
+        };
+        f.renderer.set_output_context(output.clone());
+        let upright = f
+            .renderer
+            .capture_image(&output, layout.size(), |r| paint(r, &glass));
+        assert_eq!(upright.size(), layout.size());
+        for transform in 1..4 {
+            let physical = if transform % 2 == 1 {
+                layout.size().transposed()
+            } else {
+                layout.size()
+            };
+            output.transform = transform;
+            output.native_target_size = physical;
+            f.renderer.set_output_context(output.clone());
+            let turned = f
+                .renderer
+                .capture_image(&output, physical, |r| paint(r, &glass));
+            let mut worst = 0;
+            for y in 0..layout.height() {
+                for x in 0..layout.width() {
+                    let (ax, ay) = match transform {
+                        1 => (y, layout.width() - 1 - x),
+                        2 => (layout.width() - 1 - x, layout.height() - 1 - y),
+                        _ => (layout.height() - 1 - y, x),
+                    };
+                    for c in 0..3 {
+                        worst = worst
+                            .max((channel(&upright, x, y, c) - channel(&turned, ax, ay, c)).abs());
+                    }
+                }
+            }
+            assert!(
+                worst <= 2,
+                "transform {transform} glass {} worst {worst}",
+                glass.enabled
+            );
+        }
+    }
+}
+#[test]
+fn source_cached_shape_masks_and_scratch_match_fresh_draw() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    let layout = Rect::new(0, 0, 64, 48);
+    let size = Size::new(80, 60);
+    let output = OutputRenderContext {
+        output_id: "test".into(),
+        logical_viewport: layout,
+        native_target_size: size,
+        scale: 1.25,
+        ..Default::default()
+    };
+    f.renderer.set_output_context(output.clone());
+    let frame = |f: &mut Frame, shift| {
+        f.renderer.capture_image(&output, size, |r| {
+            r.clear(BLACK);
+            r.fill_rect(Rect::new(0, 0, 32, 24), RED);
+            r.fill_rect(Rect::new(32, 24, 32, 24), BLUE);
+            let lens = Rect::new(4 + shift, 6 + shift, 22, 16);
+            let mut ellipse = Path::new();
+            ellipse.add_ellipse(RectF::from(lens).into());
+            r.draw_background_blur(lens, 0, layout, &GlassParams::default(), &ellipse, 0);
+            let mut triangle = Path::new();
+            for (i, (x, y)) in [(36., 30.), (60., 30.), (48., 46.)].into_iter().enumerate() {
+                let point = lawn_toolkit::ui::geometry::PointF { x, y };
+                if i == 0 {
+                    triangle.move_to(point)
+                } else {
+                    triangle.line_to(point)
+                }
+            }
+            triangle.close();
+            r.draw_background_blur(
+                Rect::new(36, 30, 24, 16),
+                0,
+                layout,
+                &GlassParams {
+                    enabled: true,
+                    ..Default::default()
+                },
+                &triangle,
+                0,
+            );
+        })
+    };
+    let fresh = |f: &mut Frame, shift| {
+        assert!(f.renderer.release_target(&f.target));
+        assert!(f.renderer.begin_frame(f.target.clone()));
+        frame(f, shift)
+    };
+    let still = fresh(&mut f, 0);
+    let moved = fresh(&mut f, 3);
+    assert!(!still.is_null() && still.bits() != moved.bits());
+    for shift in [0, 3, 0, 3, 0] {
+        assert_eq!(
+            frame(&mut f, shift).bits(),
+            if shift != 0 {
+                moved.bits()
+            } else {
+                still.bits()
+            }
+        );
+    }
+}
