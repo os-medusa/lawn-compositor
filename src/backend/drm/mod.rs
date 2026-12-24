@@ -7,6 +7,7 @@ pub mod drm_mode_fallback_planner;
 pub mod drm_multi_device_planner;
 pub mod drm_plane;
 pub mod drm_properties;
+pub mod drm_selection;
 pub mod dumb_buffer;
 pub mod gbm_import;
 pub mod page_flip_events;

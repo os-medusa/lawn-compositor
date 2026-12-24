@@ -86,8 +86,8 @@ src/backend/drm/drm_plane.cpp	ported	src/backend/drm/drm_plane.rs — original f
 src/backend/drm/drm_plane.h	ported	src/backend/drm/drm_plane.rs — original raw properties and capabilities
 src/backend/drm/drm_properties.cpp	ported	src/backend/drm/drm_properties.rs — native property flags/range/enums, original HDR/SDR connector contract and HDR10 bytes
 src/backend/drm/drm_properties.h	ported	src/backend/drm/drm_properties.rs — native property map, HDR properties and exact HDR metadata UAPI bytes
-src/backend/drm/drm_selection.cpp	pending	-
-src/backend/drm/drm_selection.h	pending	-
+src/backend/drm/drm_selection.cpp	ported	src/backend/drm/drm_selection.rs — original desktop output/mode/device/CRTC policy using drm-rs Mode/Interface
+src/backend/drm/drm_selection.h	ported	src/backend/drm/drm_selection.rs — native typed connector/mode and original selection API
 src/backend/drm/gpu_boost_policy.cpp	pending	-
 src/backend/drm/gpu_boost_policy.h	pending	-
 src/backend/drm/plane_assignment.cpp	ported	src/backend/drm/plane_assignment.rs — primary first and ascending ordered overlays
@@ -938,7 +938,7 @@ tests/drm_hotplug_monitor_test.cpp	pending	-
 tests/drm_multi_device_planner_test.cpp	ported	tests/drm_multi_device_planner.rs — original cases and invalid/overflow boundaries
 tests/drm_output_test.cpp	partial	tests/drm_page_flip_events.rs — exact event token, reverse resume, hotplug/stale handling at dispatch/presentation seam; actual frame ownership and release in tests/drm_framebuffer.rs; full scheduler/timeout/render pending
 tests/drm_properties_test.cpp	ported	tests/drm_plane_assignment.rs; tests/drm_hdr_properties.rs — property map, HDR/SDR metadata, native failure path
-tests/drm_selection_test.cpp	pending	-
+tests/drm_selection_test.cpp	ported	tests/drm_selection.rs — all original selection scenarios grouped, plus exact interface names and refresh timing flags
 tests/edid_test.cpp	pending	-
 tests/effect_preferences_test.cpp	pending	-
 tests/egl_test_util.h	pending	-

@@ -590,6 +590,17 @@ Validation: 358 locked tests pass (6 new); locked offline check and fmt
 pass. Native display configuration preparation and real device generation
 orchestration remain pending, including hardware success and output publication.
 
+## Stage 35 — Original native DRM selection policy
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_selection.h/.cpp | src/backend/drm/drm_selection.rs | Use actual drm-rs Mode and connector Interface/State, retaining original connected desktop/VR exclusion, boot VGA then driver preference, preferred/maximum progressive area then refresh, interlaced and doublescan/vscan handling, de-duplicate sync-position-only differences, current CRTC and free mask. Native Interface names verified against system libdrm for all types 0–20 and unknown. |
+| tests/drm_selection_test.cpp | tests/drm_selection.rs | All original selection cases grouped in 7 tests: desktop exclusion, stable device ranking, preferred/area/interlaced/refresh, distinct modes, CRTC mask, exact refresh flags, connector naming. |
+
+Validation: 365 locked tests pass (7 new); locked offline check and fmt
+pass. Native connector enumeration and display publication will use these
+policies, the original route planner and the existing native plane reader.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
