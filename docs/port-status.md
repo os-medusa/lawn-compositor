@@ -1505,3 +1505,14 @@ session policy remain host integration work; test fixture is not a desktop.
 The existing Surface and renderer own all blur and shape semantics; no GPUI
 fork or substitute effect renderer. Live hardware/desktop and the separate
 Cutefish-specific surface-blur/glass protocol still need integration.
+
+## Stage 98 — Native Cutefish Surface Blur and Glass v1
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/cutefish-surface-blur-v1.xml | protocols/cutefish-surface-blur-v1.xml | Exact original XML/copyright; generated native protocol with the already pinned scanner. |
+| src/wayland/protocols/surface_blur.h/.cpp | src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs | Native original surface-local logical geometry and radius clamp, pending background blur and GlassParams (material, lighting, tint, saturation, rim, enable), independent subsurface blur/shape/fill, source tint premultiplication and blend enumeration. Original array parser (native-endian int32/fixed, 4096-value bound), source initial implicit origin, move replacement, empty line/cubic/close, post-close move and winding rules using existing Toolkit Path. Errors on actual protocol binding. Existing Surface commit, shape intersection and renderer remain sole owners of the applied effect. Destroying the global binding leaves requested surface state intact. |
+| tests/surface_blur_protocol_test.cpp | tests/surface_blur_protocol.rs | Three tests: original path element and limit suite; native actual Surface pending/applied state, radius clamp, source clipping and glass shape, every material field, independently masked subsurface blur/filled blend, unset/global lifetime; 16 invalid native requests with exact interface, object ID and code. Oversized shape array checked directly in parser since the native transport separately limits large messages. Existing software Mesa renderer and glass tests rerun. |
+
+No custom replacement GPU renderer or new GPUI effect implementation.
+Live hardware and integration of the remaining Wayland/WM/host modules remain pending.

@@ -5,6 +5,7 @@
 pub mod cursor_shape;
 pub mod ext_background_effect;
 pub mod primary_selection;
+pub mod surface_blur;
 mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
 mod wayland_touch_delegate;
