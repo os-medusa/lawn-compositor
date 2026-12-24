@@ -96,10 +96,20 @@ The original fstat-before-pwrite check cannot prevent a concurrent client
 truncate between the check and the write; this inherited behavior is documented,
 not a guarantee about hostile concurrent writes.
 
+## Stage 5 — Surface coordinate mapping and damage
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/surface.h/.cpp (coordinate-related State and helpers) | src/compositor/surface_mapping.rs | Original eight Wayland transforms, buffer/client scale, source crop and viewport destination, cached viewport errors (including explicit null attachment), normalized texture mapping, conservative outward-rounded buffer/surface damage, exact inverse for extreme scale, and unbounded damage clamp. Uses real Toolkit geometry, AffineTransform and Region. This module is the coordinate subset shared by pending/cached/current states; no full Surface commit, role, scene, upload, or input handling yet. |
+| tests/surface_test.cpp, tests/viewporter_test.cpp | tests/surface_mapping.rs | Original geometry/damage assertions, all 32 transform/scale/viewport combinations, fractional and extreme scaling; added cached viewport validation and union tests. Original integration assertions about Surface state, scene, renderer, and protocol remain pending. |
+
+Validation: 64 locked tests pass (11 new mapping tests); no renderer or
+Wayland surface roundtrip is claimed.
+
 ## Next work
 
-1. Port the original compositor core and scene/surface commit and damage model.
-   Reuse real Lawn Toolkit geometry and Region. Bind ContentProducer to actual
+1. Port the original compositor core and scene/surface commit model.
+   Reuse SurfaceMapping, real Lawn Toolkit geometry and Region. Bind ContentProducer to actual
    compositor updateTextures and surface buffer lifetime.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
    EGL/GLES tests. Preserve one batch per output frame, resizing within

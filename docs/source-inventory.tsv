@@ -122,8 +122,8 @@ src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mma
 src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
 src/compositor/sub_surface.cpp	pending	-
 src/compositor/sub_surface.h	pending	-
-src/compositor/surface.cpp	pending	-
-src/compositor/surface.h	pending	-
+src/compositor/surface.cpp	partial	src/compositor/surface_mapping.rs (coordinate mapping/damage only; commit, role and scene pending)
+src/compositor/surface.h	partial	src/compositor/surface_mapping.rs (coordinate state subset only)
 src/compositor/surface_observer.h	pending	-
 src/computer_control/controller.cpp	pending	-
 src/computer_control/controller.h	pending	-
@@ -1085,7 +1085,7 @@ tests/status_item_protocol_test.cpp	pending	-
 tests/sub_surface_test.cpp	pending	-
 tests/subsurface_output_protocol_test.cpp	pending	-
 tests/surface_blur_protocol_test.cpp	pending	-
-tests/surface_test.cpp	pending	-
+tests/surface_test.cpp	partial	tests/surface_mapping.rs (mapping/damage assertions only)
 tests/switcher_gpu_pixel_test.cpp	pending	-
 tests/switcher_view_test.cpp	pending	-
 tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture groups and reentrant releases; hardware tests pending
@@ -1098,7 +1098,7 @@ tests/touchpad_settings_test.cpp	pending	-
 tests/touchscreen_settings_test.cpp	pending	-
 tests/viewporter_pixel_test.cpp	pending	-
 tests/viewporter_protocol_test.cpp	pending	-
-tests/viewporter_test.cpp	pending	-
+tests/viewporter_test.cpp	partial	tests/surface_mapping.rs (original mapping assertions; state/role/scene/renderer pending)
 tests/visuals/electron_client.js	pending	-
 tests/visuals/toolkit_client.cpp	pending	-
 tests/vt_switch_test.cpp	pending	-
