@@ -2,6 +2,8 @@
 pub mod anchored_placement;
 pub mod overview;
 pub mod placement;
+pub mod resize_cursor;
+pub mod resize_handles;
 pub mod shadow_types;
 pub mod stacking;
 pub mod types;

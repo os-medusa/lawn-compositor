@@ -1164,3 +1164,14 @@ rotation trigger and desks controller integration remain separate work.
 | tests/overview_layout_test.cpp | tests/overview_layout.rs; tests/fixtures/overview_layout_cpp.tsv; tests/fixtures/overview_layout_oracle.cpp | Eight tests: original no-window, fit/order, vertical, overlapping/maximized, small-window growth, determinism, and all 300 seeded source random layouts at 1/1.25/1.5/2x. Built pinned C++ source e6f5c43 with original Toolkit ffbc7e7 (GNU g++ 14.2); Rust matches **all 2,281 rectangle x/y/width/height in exact snapped device pixels**, and original containment/aspect/gap checks. Fixture generator included solely for reproducing the original oracle; no C++ runtime or dependency in the Rust compositor. |
 
 Overview controller and scene node are separate remaining work.
+
+## Stage 68 — Resize handle geometry and cursor shape
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/resize_handles.h/.cpp (resizeEdgeFor and geometry portion of serverResizeEdgeAt) | src/wm/resize_handles.rs | Source signed rounded-distance test at pixel center, scaled actual corner extent and nearest center-pixel quadrant for overlapping corner ranges, exact inner edge and mouse/touch outside bounds, corner-only policy without server resize. Reuses existing rounded-shape implementation and original center_pixel. The Window eligibility/modal/visual evaluation remains pending until those original classes are wired. |
+| src/input/cursor_shape.h; src/wm/resize_cursor.h | src/input/cursor_shape.rs; src/wm/resize_cursor.rs | Original ordered semantic CursorShape including internal Hidden and resize-cursor mapping. Input module established, no second seat/protocol implementation. |
+| tests/resize_handles.rs | tests/resize_handles.rs | Five tests for original pixel-center border/interior, overlapping ranges, scaled rounded corner vs all-edge, exterior mouse/touch scope and cursor mapping/order. |
+
+Actual server-side resize event dispatch and Wayland cursor-shape transport
+remain separate work.

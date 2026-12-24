@@ -214,7 +214,7 @@ src/display/night_light.cpp	pending	-
 src/display/night_light.h	pending	-
 src/display/recommended_scale.cpp	pending	-
 src/display/recommended_scale.h	pending	-
-src/input/cursor_shape.h	pending	-
+src/input/cursor_shape.h	implemented	src/input/cursor_shape.rs — source semantic cursor shape enum, hidden internal
 src/input/dbus_export.cpp	pending	-
 src/input/dbus_export.h	pending	-
 src/input/drag.cpp	pending	-
@@ -810,9 +810,9 @@ src/wm/placement.cpp	implemented	src/wm/placement.rs — source center/transient
 src/wm/placement.h	implemented	src/wm/placement.rs — source center/transient/visibility/fit
 src/wm/quit_all.cpp	pending	-
 src/wm/quit_all.h	pending	-
-src/wm/resize_cursor.h	pending	-
-src/wm/resize_handles.cpp	pending	-
-src/wm/resize_handles.h	pending	-
+src/wm/resize_cursor.h	implemented	src/wm/resize_cursor.rs — original edge to semantic cursor mapping
+src/wm/resize_handles.cpp	partial	src/wm/resize_handles.rs — original rounded shape/pixel resize edge and server geometry policy; Window eligibility, modality and actual visual controller binding pending
+src/wm/resize_handles.h	partial	src/wm/resize_handles.rs — original rounded shape/pixel resize edge and server geometry policy; Window eligibility, modality and actual visual controller binding pending
 src/wm/shadow_controller.cpp	pending	-
 src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
