@@ -125,6 +125,10 @@ pub(super) struct CommitRequest {
 }
 
 impl CommitRequest {
+    pub(super) fn fences(&self) -> impl Iterator<Item = std::os::fd::BorrowedFd<'_>> {
+        self.fences.iter().filter_map(SyncFence::fd)
+    }
+
     pub(super) fn is_ready(&mut self) -> bool {
         self.fences.retain(|fence| !fence.is_signaled());
         self.fences.is_empty()

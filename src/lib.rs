@@ -3,5 +3,6 @@
 //! This crate is currently a library of ported modules, not a usable Wayland session.
 pub mod backend;
 pub mod compositor;
+pub mod core;
 pub mod render;
 pub mod shell;

@@ -7,7 +7,7 @@
 
 //! Source-faithful Linux sync_file fence port.
 
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 
 // Bounded so a wedged client cannot stall the compositor.
 const MERGE_FALLBACK_WAIT_MS: i32 = 100;
@@ -25,6 +25,10 @@ impl SyncFence {
 
     pub fn is_valid(&self) -> bool {
         self.fd.is_some()
+    }
+
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.fd.as_ref().map(AsFd::as_fd)
     }
 
     pub fn get(&self) -> RawFd {

@@ -1,0 +1,209 @@
+// Copyright 2015 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+// Adapted from the original tests/commit_readiness_test.cpp.
+use lawn_compositor::{
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        shm_pool::ShmPool,
+        sub_surface::{SurfaceHierarchy, SurfaceId},
+        surface::SurfaceBuffer,
+    },
+    core::{client_work::ClientWorkScope, main_loop::MainLoop},
+    render::{sync_fence::SyncFence, texture::PixelFormat},
+};
+use lawn_toolkit::base::geometry::{Point, Size};
+use std::{cell::Cell, io::Write, os::unix::net::UnixStream, rc::Rc};
+
+#[allow(unsafe_code)]
+fn buffer() -> Rc<dyn SurfaceBuffer> {
+    use std::{fs::File, os::fd::FromRawFd};
+    let fd = unsafe { libc::memfd_create(c"fence-watch-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_len(4096).unwrap();
+    let pool = ShmPool::create(file.into(), 4096).unwrap();
+    Rc::new(
+        pool.create_buffer(Size::new(16, 16), 0, 64, PixelFormat::Bgra8888)
+            .unwrap(),
+    )
+}
+fn attach(t: &mut SurfaceHierarchy, id: SurfaceId, b: &Rc<dyn SurfaceBuffer>) {
+    t.surface_mut(id).unwrap().attach(Some(b), Point::default());
+}
+fn fenced(t: &mut SurfaceHierarchy, id: SurfaceId, b: &Rc<dyn SurfaceBuffer>) -> UnixStream {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    attach(t, id, b);
+    t.surface_mut(id)
+        .unwrap()
+        .set_acquire_fence(SyncFence::new(reader.into()));
+    t.commit(id);
+    writer
+}
+
+#[test]
+fn epoll_wake_applies_held_root_and_child_without_manual_poll() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (p, c, mut w) = dispatcher
+        .mutate(|t| {
+            let p = t.create_surface();
+            let c = t.create_surface();
+            let sub = t.create_subsurface(c, p).unwrap();
+            t.set_commit_behavior(sub, false);
+            let w = fenced(t, p, &b);
+            attach(t, c, &b);
+            t.commit(c);
+            (p, c, w)
+        })
+        .unwrap();
+    assert_eq!(dispatcher.watch_count(), 1);
+    dispatcher.read(|t| {
+        assert!(!t.surface(p).unwrap().has_contents());
+        assert!(!t.surface(c).unwrap().has_contents());
+    });
+    main.event_loop().dispatch().unwrap();
+    w.write_all(&[1]).unwrap();
+    main.event_loop().dispatch().unwrap();
+    dispatcher.read(|t| {
+        assert!(t.surface(p).unwrap().has_contents());
+        assert!(t.surface(c).unwrap().has_contents());
+        assert_eq!(t.held_commit_count(c), 0);
+    });
+    assert_eq!(dispatcher.watch_count(), 0);
+    assert!(dispatcher.take_error().is_none());
+}
+
+#[test]
+fn newer_signalled_fence_unwatches_while_older_blocks_without_busy_loop() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let a = buffer();
+    let b = buffer();
+    let (s, mut first, mut second) = dispatcher
+        .mutate(|t| {
+            let s = t.create_surface();
+            (s, fenced(t, s, &a), fenced(t, s, &b))
+        })
+        .unwrap();
+    assert_eq!(dispatcher.watch_count(), 2);
+    main.event_loop().dispatch().unwrap();
+    second.write_all(&[1]).unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert_eq!(dispatcher.watch_count(), 1);
+    for _ in 0..4 {
+        main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(dispatcher.watch_count(), 1);
+    dispatcher.read(|t| assert_eq!(t.held_commit_count(s), 2));
+    first.write_all(&[1]).unwrap();
+    main.event_loop().dispatch().unwrap();
+    dispatcher.read(|t| {
+        assert_eq!(t.held_commit_count(s), 0);
+        assert!(Rc::ptr_eq(&t.surface(s).unwrap().buffer().unwrap(), &b));
+    });
+    assert_eq!(dispatcher.watch_count(), 0);
+}
+
+#[test]
+fn removal_posts_unblock_to_native_loop_and_other_root_remains_blocked() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (parent, child, role, _writer) = dispatcher
+        .mutate(|t| {
+            let parent = t.create_surface();
+            let child = t.create_surface();
+            let role = t.create_subsurface(child, parent).unwrap();
+            t.set_commit_behavior(role, false);
+            let writer = fenced(t, parent, &b);
+            attach(t, child, &b);
+            t.commit(child);
+            (parent, child, role, writer)
+        })
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+    dispatcher.mutate(|t| t.destroy_subsurface(role)).unwrap();
+    assert!(!dispatcher.read(|t| t.surface(child).unwrap().has_contents()));
+    main.event_loop().dispatch().unwrap();
+    assert!(dispatcher.read(|t| t.surface(child).unwrap().has_contents()));
+    assert_eq!(dispatcher.read(|t| t.held_commit_count(parent)), 1);
+    assert_eq!(dispatcher.watch_count(), 1);
+}
+
+#[test]
+fn destroying_held_surface_removes_watch_and_cancels_once() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let cancelled = Rc::new(Cell::new(0));
+    let cb = cancelled.clone();
+    let (s, mut w) = dispatcher
+        .mutate(|t| {
+            let s = t.create_surface();
+            t.surface_mut(s)
+                .unwrap()
+                .request_frame_callback(move |time| {
+                    assert!(time.is_none());
+                    cb.set(cb.get() + 1);
+                });
+            (s, fenced(t, s, &b))
+        })
+        .unwrap();
+    assert_eq!(dispatcher.watch_count(), 1);
+    dispatcher.mutate(|t| t.destroy_surface(s)).unwrap();
+    assert_eq!(dispatcher.watch_count(), 0);
+    assert_eq!(cancelled.get(), 1);
+    assert_eq!(b.buffer().attach_count(), 0);
+    let _ = w.write_all(&[1]);
+    main.event_loop().dispatch().unwrap();
+    assert_eq!(cancelled.get(), 1);
+}
+
+#[test]
+fn fence_callback_scopes_client_work_when_superseding_buffer() {
+    let main_loop = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main_loop.event_loop().clone());
+    let a = buffer();
+    let b = buffer();
+    let released = Rc::new(Cell::new(false));
+    let r = released.clone();
+    a.buffer().set_release_callback(move || {
+        assert!(ClientWorkScope::active());
+        r.set(true);
+    });
+    let (_s, mut w) = dispatcher
+        .mutate(|t| {
+            let s = t.create_surface();
+            attach(t, s, &a);
+            t.commit(s);
+            (s, fenced(t, s, &b))
+        })
+        .unwrap();
+    assert!(!released.get());
+    main_loop.event_loop().dispatch().unwrap();
+    w.write_all(&[1]).unwrap();
+    main_loop.event_loop().dispatch().unwrap();
+    assert!(released.get());
+    assert!(!ClientWorkScope::active());
+}
+
+#[test]
+fn fence_signalled_between_commit_and_watch_registration_is_not_lost() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (_writer, s) = dispatcher
+        .mutate(|t| {
+            let s = t.create_surface();
+            let mut writer = fenced(t, s, &b);
+            assert!(!t.surface(s).unwrap().has_contents());
+            writer.write_all(&[1]).unwrap();
+            (writer, s)
+        })
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert!(dispatcher.read(|t| t.surface(s).unwrap().has_contents()));
+    assert_eq!(dispatcher.watch_count(), 0);
+}

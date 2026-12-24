@@ -385,6 +385,27 @@ impl SurfaceHierarchy {
         }
         oldest.map(|(_, id)| id)
     }
+    pub(super) fn has_held_commits(&self) -> bool {
+        self.surfaces.values().any(|s| !s.held.is_empty())
+    }
+
+    pub(super) fn pending_fences(
+        &self,
+    ) -> impl Iterator<Item = (u64, std::os::fd::BorrowedFd<'_>)> {
+        self.surfaces
+            .values()
+            .flat_map(|surface| surface.held.iter())
+            .flat_map(|held| {
+                let state = match &held.request {
+                    Request::Commit { state, .. } => Some(state),
+                    Request::CommitBehavior { .. } => None,
+                };
+                state
+                    .into_iter()
+                    .flat_map(move |state| state.fences().map(move |fd| (held.sequence, fd)))
+            })
+    }
+
     pub fn held_commit_count(&self, id: SurfaceId) -> usize {
         self.surfaces.get(&id).map_or(0, |s| s.held.len())
     }

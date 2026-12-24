@@ -151,9 +151,22 @@ fence wakeups remain pending; the hierarchy owner must not be re-entered
 through a mutable borrow during callbacks. Original scene-node creation
 and GPU submission still need integration.
 
+## Stage 9 — Native event-loop acquire fence watches
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/core/main_loop.h/.cpp | src/core/main_loop.rs | Reuses pinned Lawn Toolkit EventLoop (native epoll, eventfd, timerfd). Nested compositor MainLoops restore previous owner; does not duplicate toolkit loop. Application/GUI host integration remains pending. |
+| src/core/client_work.h | src/core/client_work.rs | Nested RAII client work scope, thread-bound in Rust, including unwind; scope wraps protocol mutations and fence completion dispatch. |
+| src/compositor/surface.cpp (FenceWatch, holdCommit, detach wake) | src/compositor/fence_watch.rs; src/compositor/sub_surface.rs; src/render/sync_fence.rs | Toolkit epoll watch with borrowed owned fd and lifetime-safe weak dispatch owner, one-shot removal even for newer ready fences behind older requests, cancellation on destruction, posted detach wake, original root-local readiness. Watch-installation failure is reported without sampling unready storage. Native DRM syncobj eventfd creation, observers and full Wayland host are pending. |
+| tests/main_loop_test.cpp, tests/commit_readiness_test.cpp | tests/main_loop.rs; tests/fence_watch.rs; tests/sub_surface.rs | Real Toolkit timerfd, cross-thread posting, descriptor self-removal, client work scope and epoll wake with socketpairs; lost-wakeup race, no busy rearm, destruction and detach. Actual DRM sync_file/DRM timeline and live Wayland requests remain unverified. |
+
+Validation: 126 locked tests pass (10 new event-loop tests); no duplicate
+event-loop implementation. The dispatch owner still requires lifetime-aware
+observer/role callbacks rather than re-entering a mutably borrowed hierarchy.
+
 ## Next work
 
-1. Port observer dispatch, native fence event-loop wakeups and original scene nodes.
+1. Port lifetime-aware observer dispatch and original scene nodes.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
