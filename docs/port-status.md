@@ -448,6 +448,19 @@ states are next. This controller's validation test-only request concerns
 the currently implemented non-shared PRIME path; shared GBM and
 hardware page flips are not verified.
 
+## Stage 25 — Original DRM atomic commit and disable
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/scanout_controller.h/.cpp (buildRequest, commit, disable) | src/backend/drm/scanout_controller.rs | Source blocking modeset, nonblocking flips, initial-mode event token, active plane state updated only on successful commit, normal and secure plane cleanup, legacy cursor exemption and HDR cursor cleanup, HDR preflight, connector reset, identity color pipeline/modeset reset. Actual pending tint/CTM state follows. |
+| src/backend/drm/drm_device.cpp (atomicCommit), drm_device_api.h | src/backend/drm/drm_device_api.rs | Original scoped OUT_FENCE_PTR with transfer-of-ownership and failure cleanup. Reuse actual drm-rs AtomicModeReq for tokenless commits; its UAPI wrapper lacks user_data, so nonzero integer event tokens use the exact native 56-byte drm_mode_atomic ioctl and bounded sorted/deduplicated property arrays. No raw Rust pointer is placed in event tokens. Preserve original TEST_ONLY+ALLOW_MODESET and no release pointer on test. |
+| tests/scanout_test.cpp (commit subset) | tests/drm_framebuffer.rs; internal drm_device_api test | 10 new tests: blocking/nonblocking event flags and token, previously active plane removal and secure cleanup, HDR/SDR, exact release request and failure retention, disable, native real ioctl failure on non-DRM fd for both token variants, exact array grouping. |
+
+Validation: 294 locked tests pass (10 new); locked offline check and fmt
+pass. The real kernel requests exist, but no DRM master or physical pageflip
+is available in the cloud. Output event dispatch, frame retention/retirement,
+GBM/dumb source paths and tint rejection fallback remain pending.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

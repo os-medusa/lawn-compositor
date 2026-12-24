@@ -11,8 +11,8 @@
 use lawn_compositor::{
     backend::drm::{
         drm_device_api::{
-            AtomicProperty, AtomicTestRequest, FramebufferParams, NativePrimeDevice,
-            PrimeFramebufferDevice,
+            AtomicCommitRequest, AtomicProperty, AtomicTestRequest, FramebufferParams,
+            NativePrimeDevice, PrimeFramebufferDevice,
         },
         drm_framebuffer::PrimeFramebufferImporter,
     },
@@ -43,7 +43,8 @@ enum Event {
     Add(FramebufferParams),
     Remove(u32),
     Close(u32),
-    Test(Vec<AtomicProperty>),
+    Test(Vec<AtomicProperty>, bool),
+    Commit(Vec<AtomicProperty>, u32, u64, Option<(u32, u32)>),
 }
 #[derive(Default)]
 struct FakeDevice {
@@ -51,6 +52,7 @@ struct FakeDevice {
     framebuffers: Cell<u32>,
     fail_add: Cell<bool>,
     test_results: RefCell<VecDeque<bool>>,
+    real_results: RefCell<VecDeque<bool>>,
     events: RefCell<Vec<Event>>,
 }
 impl FakeDevice {
@@ -84,10 +86,28 @@ impl PrimeFramebufferDevice for FakeDevice {
         Some(id)
     }
     fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
-        self.events
-            .borrow_mut()
-            .push(Event::Test(request.properties().to_vec()));
+        self.events.borrow_mut().push(Event::Test(
+            request.properties().to_vec(),
+            request.allows_modeset(),
+        ));
         self.test_results.borrow_mut().pop_front().unwrap_or(true)
+    }
+    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
+        self.events.borrow_mut().push(Event::Commit(
+            request.properties().to_vec(),
+            request.flags(),
+            request.event_token(),
+            request.out_fence_property(),
+        ));
+        if !self.real_results.borrow_mut().pop_front().unwrap_or(true) {
+            return None;
+        }
+        if request.out_fence_property().is_some() {
+            let (fd, _peer) = UnixStream::pair().unwrap();
+            Some(SyncFence::new(fd.into()))
+        } else {
+            Some(SyncFence::default())
+        }
     }
     fn remove_framebuffer(&self, id: u32) -> bool {
         self.events.borrow_mut().push(Event::Remove(id));
@@ -510,7 +530,7 @@ fn tests(device: &FakeDevice) -> Vec<Vec<AtomicProperty>> {
         .events()
         .into_iter()
         .filter_map(|e| {
-            if let Event::Test(r) = e {
+            if let Event::Test(r, _) = e {
                 Some(r)
             } else {
                 None
@@ -743,5 +763,318 @@ fn controller_zpos_and_plane_state_is_checked_before_native_test() {
         };
         assert_eq!(ctl.validate(&plan, &composed(55), 0)[0].framebuffer_id, 55);
         assert!(tests(&device).is_empty());
+    }
+}
+
+const CURSOR: u32 = 40;
+const MODE_ID: u32 = 200;
+const ACTIVE: u32 = 201;
+const CTM: u32 = 202;
+const GAMMA: u32 = 203;
+const DEGAMMA: u32 = 204;
+const OUT_FENCE: u32 = 205;
+const CONNECTOR_CRTC: u32 = 206;
+const CONNECTOR: u32 = 7;
+const ALLOW_MODESET: u32 = drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET;
+const NONBLOCK: u32 = drm_ffi::DRM_MODE_ATOMIC_NONBLOCK;
+const FLIP_EVENT: u32 = drm_ffi::DRM_MODE_PAGE_FLIP_EVENT;
+fn commit_config() -> ScanoutConfig {
+    let mut cfg = config(2);
+    for (name, id) in [
+        ("MODE_ID", MODE_ID),
+        ("ACTIVE", ACTIVE),
+        ("CTM", CTM),
+        ("GAMMA_LUT", GAMMA),
+        ("DEGAMMA_LUT", DEGAMMA),
+        ("OUT_FENCE_PTR", OUT_FENCE),
+    ] {
+        cfg.crtc_properties.insert(name, id, 0);
+    }
+    cfg.connector_properties
+        .insert("CRTC_ID", CONNECTOR_CRTC, 0);
+    let mut cursor = cfg.planes[0].clone();
+    cursor.id = CURSOR;
+    cursor.plane_type = drm_ffi::DRM_PLANE_TYPE_CURSOR;
+    cfg.planes.push(cursor);
+    cfg
+}
+fn overlay_content(id: u32, fb: u32) -> PlaneContent {
+    PlaneContent {
+        plane_id: id,
+        framebuffer_id: fb,
+        ..composed(fb)
+    }
+}
+type CommitRecord = (Vec<AtomicProperty>, u32, u64, Option<(u32, u32)>);
+fn commits(device: &FakeDevice) -> Vec<CommitRecord> {
+    device
+        .events()
+        .into_iter()
+        .filter_map(|e| {
+            if let Event::Commit(req, flags, token, fence) = e {
+                Some((req, flags, token, fence))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+#[test]
+fn controller_modeset_is_blocking_and_clears_previous_master_planes() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    assert!(ctl.commit(&[composed(55)], true, None, 77, None, false, None));
+    let attempts = commits(&device);
+    assert_eq!(attempts.len(), 1);
+    let (req, flags, token, fence) = &attempts[0];
+    assert_eq!((*flags, *token, *fence), (ALLOW_MODESET, 0, None));
+    assert_eq!(prop(req, CRTC, MODE_ID), Some(77));
+    assert_eq!(prop(req, CRTC, ACTIVE), Some(1));
+    assert_eq!(prop(req, CONNECTOR, CONNECTOR_CRTC), Some(CRTC as u64));
+    for id in [OVERLAY, SECOND, CURSOR] {
+        assert_eq!(prop(req, id, 1), Some(0));
+        assert_eq!(prop(req, id, 2), Some(0));
+    }
+    for id in [CTM, GAMMA, DEGAMMA] {
+        assert_eq!(prop(req, CRTC, id), Some(0));
+    }
+    assert_eq!(ctl.active_planes(), &[PRIMARY]);
+}
+#[test]
+fn controller_blocking_initial_modeset_and_nonblocking_flip_carry_completion_token() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    assert!(ctl.commit(&[composed(55)], true, Some(101), 77, None, false, None));
+    assert!(ctl.commit(&[composed(56)], false, Some(102), 77, None, false, None));
+    let c = commits(&device);
+    assert_eq!((c[0].1, c[0].2), (ALLOW_MODESET | FLIP_EVENT, 101));
+    assert_eq!((c[1].1, c[1].2), (NONBLOCK | FLIP_EVENT, 102));
+    assert_eq!(prop(&c[1].0, CRTC, MODE_ID), None);
+}
+#[test]
+fn controller_ordinary_commit_disables_only_previously_active_planes() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    assert!(ctl.commit(
+        &[composed(55), overlay_content(OVERLAY, 56)],
+        false,
+        Some(1),
+        0,
+        None,
+        false,
+        None
+    ));
+    assert!(ctl.commit(&[composed(57)], false, Some(2), 0, None, false, None));
+    let c = commits(&device);
+    assert_eq!(prop(&c[1].0, OVERLAY, 1), Some(0));
+    assert_eq!(prop(&c[1].0, OVERLAY, 2), Some(0));
+    assert_eq!(prop(&c[1].0, SECOND, 1), None);
+    assert_eq!(prop(&c[1].0, CURSOR, 1), None);
+    assert_eq!(ctl.active_planes(), &[PRIMARY]);
+}
+#[test]
+fn controller_secure_commit_clears_unprogrammed_overlay_and_legacy_cursor_is_preserved() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    ctl.set_hardware_cursor(true);
+    assert!(ctl.commit(&[composed(55)], false, Some(1), 0, None, true, None));
+    let c = commits(&device);
+    for id in [OVERLAY, SECOND] {
+        assert_eq!(prop(&c[0].0, id, 1), Some(0));
+    }
+    assert_eq!(prop(&c[0].0, CURSOR, 1), None);
+    assert!(ctl.commit(&[composed(56)], true, None, 77, None, false, Some(12)));
+    let c = commits(&device);
+    assert_eq!(prop(&c[1].0, CURSOR, 1), Some(0));
+}
+#[test]
+fn controller_requested_release_fence_and_failed_commit_keeps_active_planes_and_previous_fence() {
+    let device = FakeDevice::new(vec![]);
+    device.real_results.borrow_mut().extend([true, false, true]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    let mut fence = SyncFence::default();
+    assert!(ctl.commit(
+        &[composed(55), overlay_content(OVERLAY, 56)],
+        false,
+        Some(1),
+        0,
+        Some(&mut fence),
+        false,
+        None
+    ));
+    assert!(fence.is_valid());
+    let fd = fence.get();
+    assert!(!ctl.commit(
+        &[composed(57)],
+        false,
+        Some(2),
+        0,
+        Some(&mut fence),
+        false,
+        None
+    ));
+    assert_eq!(fence.get(), fd);
+    assert_eq!(ctl.active_planes(), &[PRIMARY, OVERLAY]);
+    assert!(ctl.commit(&[composed(58)], false, Some(3), 0, None, false, None));
+    let c = commits(&device);
+    assert_eq!(c[0].3, Some((CRTC, OUT_FENCE)));
+    assert_eq!(c[1].3, Some((CRTC, OUT_FENCE)));
+    assert_eq!(c[2].3, None);
+    assert_eq!(prop(&c[2].0, OVERLAY, 1), Some(0));
+    assert_eq!(ctl.active_planes(), &[PRIMARY]);
+}
+#[test]
+fn controller_validation_disables_previously_active_overlay_before_testing() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    assert!(ctl.commit(
+        &[composed(55), overlay_content(OVERLAY, 56)],
+        false,
+        Some(1),
+        0,
+        None,
+        false,
+        None
+    ));
+    assert!(ctl.validate(&primary_candidate(XRGB, 0), &composed(55), 0)[0].is_direct_scanout());
+    let t = tests(&device);
+    assert_eq!(prop(&t[0], OVERLAY, 1), Some(0));
+    assert_eq!(ctl.active_planes(), &[PRIMARY, OVERLAY]);
+}
+#[test]
+fn controller_disable_turns_crtc_and_active_planes_off_only_on_success() {
+    let device = FakeDevice::new(vec![]);
+    device.real_results.borrow_mut().extend([true, false, true]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    assert!(ctl.commit(
+        &[composed(55), overlay_content(OVERLAY, 56)],
+        false,
+        Some(1),
+        0,
+        None,
+        false,
+        None
+    ));
+    assert!(!ctl.disable(None));
+    assert_eq!(ctl.active_planes(), &[PRIMARY, OVERLAY]);
+    assert!(ctl.disable(None));
+    assert!(ctl.active_planes().is_empty());
+    let c = commits(&device);
+    assert_eq!((c[2].1, c[2].2), (ALLOW_MODESET, 0));
+    for id in [PRIMARY, OVERLAY] {
+        assert_eq!(prop(&c[2].0, id, 1), Some(0));
+    }
+    assert_eq!(prop(&c[2].0, CRTC, MODE_ID), Some(0));
+    assert_eq!(prop(&c[2].0, CRTC, ACTIVE), Some(0));
+    assert_eq!(prop(&c[2].0, CONNECTOR, CONNECTOR_CRTC), Some(0));
+}
+#[test]
+fn controller_hdr_revalidates_blocking_modeset_and_restores_sdr() {
+    use lawn_compositor::backend::drm::drm_properties::Property;
+    let device = FakeDevice::new(vec![]);
+    device.test_results.borrow_mut().extend([false, true, true]);
+    let mut cfg = commit_config();
+    cfg.connector_properties.insert_property(
+        "HDR_OUTPUT_METADATA",
+        Property {
+            id: 301,
+            flags: drm_ffi::DRM_MODE_PROP_BLOB,
+            ..Default::default()
+        },
+    );
+    cfg.connector_properties.insert_property(
+        "Colorspace",
+        Property {
+            id: 302,
+            flags: drm_ffi::DRM_MODE_PROP_ENUM,
+            enums: BTreeMap::from([("Default".into(), 3), ("BT2020_RGB".into(), 17)]),
+            ..Default::default()
+        },
+    );
+    cfg.connector_properties.insert_property(
+        "max bpc",
+        Property {
+            id: 303,
+            value: 8,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE,
+            range: Some((6, 12)),
+            ..Default::default()
+        },
+    );
+    let mut ctl =
+        ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+    assert!(!ctl.commit(&[composed(55)], true, Some(1), 77, None, false, Some(90)));
+    assert!(commits(&device).is_empty());
+    assert!(ctl.commit(&[composed(55)], true, Some(1), 77, None, false, Some(90)));
+    let c = commits(&device);
+    for (id, value) in [(301, 90), (302, 17), (303, 10)] {
+        assert_eq!(prop(&c[0].0, CONNECTOR, id), Some(value));
+    }
+    assert!(ctl.disable(Some(90)));
+    let c = commits(&device);
+    for (id, value) in [(301, 0), (302, 3), (303, 8)] {
+        assert_eq!(prop(&c[1].0, CONNECTOR, id), Some(value));
+    }
+    assert!(
+        device
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Test(_, true)))
+            .count()
+            == 3
+    );
+}
+#[test]
+fn native_controller_real_token_and_tokenless_ioctl_failure_do_not_replace_release_fence() {
+    struct TestDevice(UnixStream);
+    impl AsFd for TestDevice {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+    impl drm::Device for TestDevice {}
+    impl drm::control::Device for TestDevice {}
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let native = Rc::new(NativePrimeDevice::new_unshared(TestDevice(socket)));
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(native),
+        commit_config(),
+    );
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    let mut fence = SyncFence::new(fd.into());
+    let old = fence.get();
+    for token in [None, Some(777)] {
+        assert!(!ctl.commit(
+            &[composed(55)],
+            true,
+            token,
+            77,
+            Some(&mut fence),
+            false,
+            None
+        ));
+        assert_eq!(fence.get(), old);
+        assert!(ctl.active_planes().is_empty());
     }
 }

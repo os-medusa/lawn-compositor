@@ -12,13 +12,13 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
 //! Original hardware plane validation, not a replacement compositor.
-//! Real flip submission, color-pipeline state and active-plane retirement
-//! follow separately; TEST_ONLY never changes the display.
+//! Native commit and active-plane state; TEST_ONLY never changes the display.
+//! The color transform pipeline is ported separately.
 use super::{
-    drm_device_api::{AtomicRequest, AtomicTestRequest},
+    drm_device_api::{AtomicCommitRequest, AtomicRequest, AtomicTestRequest},
     drm_framebuffer::PrimeFramebufferImporter,
     drm_plane::DrmPlane,
-    drm_properties::DrmPropertyMap,
+    drm_properties::{DrmHdrProperties, DrmPropertyMap},
     plane_assignment::{PlaneRequest, assign_planes},
 };
 use crate::{
@@ -29,7 +29,10 @@ use crate::{
         overlay_candidate::{OverlayCandidate, OverlayPlan},
     },
 };
-use drm_ffi::{DRM_MODE_ROTATE_0, DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY};
+use drm_ffi::{
+    DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_PAGE_FLIP_EVENT,
+    DRM_MODE_ROTATE_0, DRM_PLANE_TYPE_CURSOR, DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY,
+};
 use lawn_toolkit::base::geometry::{Rect, Size};
 use std::rc::Rc;
 
@@ -72,6 +75,9 @@ pub struct ScanoutController {
     config: ScanoutConfig,
     primary_plane: Option<u32>,
     overlay_planes: Vec<u32>,
+    cursor_planes: Vec<u32>,
+    hardware_cursor: bool,
+    active_planes: Vec<u32>,
     test_failures: u64,
     import_failures: u64,
 }
@@ -79,6 +85,7 @@ impl ScanoutController {
     pub fn new(importer: PrimeFramebufferImporter, config: ScanoutConfig) -> Self {
         let mut primary_plane = None;
         let mut overlay_planes = Vec::new();
+        let mut cursor_planes = Vec::new();
         for plane in &config.planes {
             if !plane.can_use_for_crtc(config.crtc_index) {
                 continue;
@@ -87,6 +94,8 @@ impl ScanoutController {
                 primary_plane = Some(plane.id);
             } else if plane.plane_type == DRM_PLANE_TYPE_OVERLAY {
                 overlay_planes.push(plane.id);
+            } else if plane.plane_type == DRM_PLANE_TYPE_CURSOR {
+                cursor_planes.push(plane.id);
             }
         }
         Self {
@@ -94,6 +103,9 @@ impl ScanoutController {
             config,
             primary_plane,
             overlay_planes,
+            cursor_planes,
+            hardware_cursor: false,
+            active_planes: Vec::new(),
             test_failures: 0,
             import_failures: 0,
         }
@@ -219,7 +231,7 @@ impl ScanoutController {
                         }
                     }
                 }
-                let request = self.build_test_request(&contents);
+                let request = self.build_request(&contents, false, 0, false, false, None);
                 if compatible && self.importer.test_atomic(AtomicTestRequest::new(&request)) {
                     return contents;
                 }
@@ -265,13 +277,170 @@ impl ScanoutController {
             }
         }
     }
-    fn build_test_request(&self, contents: &[PlaneContent]) -> AtomicRequest {
+    pub fn set_hardware_cursor(&mut self, owned: bool) {
+        self.hardware_cursor = owned;
+    }
+    pub fn active_planes(&self) -> &[u32] {
+        &self.active_planes
+    }
+
+    fn build_request(
+        &self,
+        contents: &[PlaneContent],
+        modeset: bool,
+        mode_blob_id: u32,
+        off: bool,
+        secure: bool,
+        hdr_metadata: Option<u32>,
+    ) -> AtomicRequest {
         let mut request = AtomicRequest::default();
+        let crtc = &self.config.crtc_properties;
+        let connector = &self.config.connector_properties;
+        let crtc_id = self.config.crtc_id;
+        let connector_id = self.config.connector_id;
+        if modeset {
+            request.add(
+                connector_id,
+                connector.id("CRTC_ID"),
+                if off { 0 } else { u64::from(crtc_id) },
+            );
+            request.add(
+                crtc_id,
+                crtc.id("MODE_ID"),
+                if off { 0 } else { u64::from(mode_blob_id) },
+            );
+            request.add(crtc_id, crtc.id("ACTIVE"), if off { 0 } else { 1 });
+            if let Some(metadata) = hdr_metadata {
+                if let Some(props) = DrmHdrProperties::from_connector(connector) {
+                    props.add_to(&mut request, connector_id, if off { 0 } else { metadata });
+                } else if off || metadata == 0 {
+                    DrmHdrProperties::clear_for_sdr(&mut request, connector_id, connector);
+                }
+            }
+        }
+        let hdr = hdr_metadata.unwrap_or(0) != 0;
+        if modeset && !off {
+            // A prior master may have left a different color pipeline. The
+            // identity is the original default; tint state is next.
+            request.add(crtc_id, crtc.id("CTM"), 0);
+            request.add(crtc_id, crtc.id("GAMMA_LUT"), 0);
+            request.add(crtc_id, crtc.id("DEGAMMA_LUT"), 0);
+        }
+        let mut used = Vec::new();
         for c in contents {
             if let Some(plane) = self.plane_by_id(c.plane_id) {
-                self.add_plane_properties(&mut request, plane, c, false);
+                self.add_plane_properties(&mut request, plane, c, off);
+                used.push(plane.id);
+            }
+        }
+        let clear: Vec<u32> = if secure || (modeset && !off) {
+            let mut all = self
+                .primary_plane
+                .into_iter()
+                .chain(self.overlay_planes.iter().copied())
+                .collect::<Vec<_>>();
+            if !self.hardware_cursor || hdr {
+                all.extend_from_slice(&self.cursor_planes);
+            }
+            all
+        } else {
+            self.active_planes.clone()
+        };
+        for id in clear {
+            if used.contains(&id) {
+                continue;
+            }
+            if let Some(plane) = self.plane_by_id(id) {
+                self.add_plane_properties(&mut request, plane, &PlaneContent::default(), true);
             }
         }
         request
+    }
+
+    /// Source modesets block; a nonzero completion token requests an
+    /// event even on the initial blocking modeset. Ordinary flips are nonblocking.
+    pub fn commit(
+        &mut self,
+        planes: &[PlaneContent],
+        modeset: bool,
+        event_token: Option<u64>,
+        mode_blob_id: u32,
+        release_fence: Option<&mut SyncFence>,
+        secure: bool,
+        hdr_metadata: Option<u32>,
+    ) -> bool {
+        let token = event_token.unwrap_or(0);
+        let flags = if modeset {
+            DRM_MODE_ATOMIC_ALLOW_MODESET
+                | if token != 0 {
+                    DRM_MODE_PAGE_FLIP_EVENT
+                } else {
+                    0
+                }
+        } else {
+            DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK
+        };
+        let request =
+            self.build_request(planes, modeset, mode_blob_id, false, secure, hdr_metadata);
+        if modeset
+            && hdr_metadata.is_some()
+            && !self
+                .importer
+                .test_atomic(AtomicTestRequest::with_modeset(&request))
+        {
+            return false;
+        }
+        let fence_property = self.config.crtc_properties.id("OUT_FENCE_PTR");
+        let out_fence = (release_fence.is_some() && fence_property != 0)
+            .then_some((self.config.crtc_id, fence_property));
+        let Some(fence) = self
+            .importer
+            .commit_atomic(AtomicCommitRequest::new(&request, flags, token, out_fence))
+        else {
+            return false;
+        };
+        if let Some(target) = release_fence {
+            if fence.is_valid() {
+                *target = fence;
+            }
+        }
+        self.active_planes = planes
+            .iter()
+            .filter_map(|c| (c.plane_id != 0).then_some(c.plane_id))
+            .collect();
+        true
+    }
+
+    pub fn disable(&mut self, hdr_metadata: Option<u32>) -> bool {
+        let planes = self
+            .primary_plane
+            .map(|id| PlaneContent {
+                plane_id: id,
+                ..Default::default()
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let request = self.build_request(&planes, true, 0, true, false, hdr_metadata);
+        if hdr_metadata.is_some()
+            && !self
+                .importer
+                .test_atomic(AtomicTestRequest::with_modeset(&request))
+        {
+            return false;
+        }
+        if self
+            .importer
+            .commit_atomic(AtomicCommitRequest::new(
+                &request,
+                DRM_MODE_ATOMIC_ALLOW_MODESET,
+                0,
+                None,
+            ))
+            .is_none()
+        {
+            return false;
+        }
+        self.active_planes.clear();
+        true
     }
 }

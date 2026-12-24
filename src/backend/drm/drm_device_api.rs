@@ -7,6 +7,7 @@
 
 //! Original atomic property collection. Convert to the tested drm-rs builder
 //! used by Smithay for native requests without a page-flip user-data token.
+use crate::render::sync_fence::SyncFence;
 use smithay::reexports::drm::control::{atomic::AtomicModeReq, from_u32};
 use std::{io, num::NonZeroU32};
 
@@ -58,16 +59,65 @@ impl AtomicRequest {
 /// borrowed acquire-fence descriptor numbers. No OUT_FENCE_PTR or event token.
 pub struct AtomicTestRequest<'a> {
     request: &'a AtomicRequest,
+    allow_modeset: bool,
 }
 impl<'a> AtomicTestRequest<'a> {
     pub(super) fn new(request: &'a AtomicRequest) -> Self {
-        Self { request }
+        Self {
+            request,
+            allow_modeset: false,
+        }
+    }
+    pub(super) fn with_modeset(request: &'a AtomicRequest) -> Self {
+        Self {
+            request,
+            allow_modeset: true,
+        }
+    }
+    pub fn allows_modeset(&self) -> bool {
+        self.allow_modeset
     }
     pub fn properties(&self) -> &[AtomicProperty] {
         &self.request.properties
     }
     fn to_native(&self) -> io::Result<AtomicModeReq> {
         self.request.to_native()
+    }
+}
+
+/// Real commit with an integer completion token and a requested output
+/// fence. A kernel pointer is deliberately not stored in this request.
+pub struct AtomicCommitRequest<'a> {
+    request: &'a AtomicRequest,
+    flags: u32,
+    event_token: u64,
+    out_fence: Option<(u32, u32)>,
+}
+impl<'a> AtomicCommitRequest<'a> {
+    pub(super) fn new(
+        request: &'a AtomicRequest,
+        flags: u32,
+        event_token: u64,
+        out_fence: Option<(u32, u32)>,
+    ) -> Self {
+        Self {
+            request,
+            flags,
+            event_token,
+            out_fence,
+        }
+    }
+    pub fn properties(&self) -> &[AtomicProperty] {
+        &self.request.properties
+    }
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+    pub fn event_token(&self) -> u64 {
+        self.event_token
+    }
+    pub fn out_fence_property(&self) -> Option<(u32, u32)> {
+        self.out_fence
     }
 }
 
@@ -105,6 +155,10 @@ pub trait PrimeFramebufferDevice {
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool;
     fn test_atomic(&self, _request: AtomicTestRequest<'_>) -> bool {
         false
+    }
+    /// None means failed, Some(invalid fence) means successful without a release fd.
+    fn commit_atomic(&self, _request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
+        None
     }
 }
 
@@ -147,14 +201,17 @@ impl<D: smithay::reexports::drm::control::Device> PrimeFramebufferDevice for Nat
         add(&modifiers, flags).or_else(|| if flags != 0 { add(&[0; 4], 0) } else { None })
     }
     fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
-        request.to_native().is_ok_and(|req| {
-            self.device
-                .atomic_commit(
-                    smithay::reexports::drm::control::AtomicCommitFlags::TEST_ONLY,
-                    req,
-                )
-                .is_ok()
-        })
+        use smithay::reexports::drm::control::AtomicCommitFlags as Flags;
+        let mut flags = Flags::TEST_ONLY;
+        if request.allows_modeset() {
+            flags |= Flags::ALLOW_MODESET;
+        }
+        request
+            .to_native()
+            .is_ok_and(|req| self.device.atomic_commit(flags, req).is_ok())
+    }
+    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
+        native::commit_atomic(&self.device, request)
     }
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool {
         if framebuffer_id == 0 {
@@ -170,10 +227,143 @@ impl<D: smithay::reexports::drm::control::Device> PrimeFramebufferDevice for Nat
 
 #[allow(unsafe_code)]
 mod native {
+    use super::{AtomicCommitRequest, AtomicRequest, SyncFence};
+    use smithay::reexports::drm::control::{AtomicCommitFlags, Device};
+    use std::{
+        collections::BTreeMap,
+        os::fd::{FromRawFd, OwnedFd},
+    };
     use std::{
         io,
         os::fd::{AsRawFd, BorrowedFd},
     };
+
+    // The pinned drm-rs/ffi builder handles tokenless requests. Only the
+    // original explicit page-flip token requires the missing UAPI entry.
+    const ATOMIC: libc::Ioctl = libc::_IOWR::<drm_ffi::drm_mode_atomic>(b'd' as u32, 0xbc);
+    const _: () = assert!(std::mem::size_of::<drm_ffi::drm_mode_atomic>() == 56);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Arrays {
+        objects: Vec<u32>,
+        counts: Vec<u32>,
+        properties: Vec<u32>,
+        values: Vec<u64>,
+    }
+    fn arrays(request: &AtomicRequest) -> Option<Arrays> {
+        let mut objects: BTreeMap<u32, BTreeMap<u32, u64>> = BTreeMap::new();
+        for p in &request.properties {
+            if p.object_id == 0 || p.property_id == 0 {
+                return None;
+            }
+            objects
+                .entry(p.object_id)
+                .or_default()
+                .insert(p.property_id, p.value);
+        }
+        let mut result = Arrays {
+            objects: Vec::new(),
+            counts: Vec::new(),
+            properties: Vec::new(),
+            values: Vec::new(),
+        };
+        for (object, props) in objects {
+            result.objects.push(object);
+            result.counts.push(u32::try_from(props.len()).ok()?);
+            for (id, value) in props {
+                result.properties.push(id);
+                result.values.push(value);
+            }
+        }
+        Some(result)
+    }
+    fn commit_with_token(
+        device: &impl Device,
+        request: &AtomicRequest,
+        flags: u32,
+        token: u64,
+    ) -> bool {
+        let Some(data) = arrays(request) else {
+            return false;
+        };
+        let Ok(count) = u32::try_from(data.objects.len()) else {
+            return false;
+        };
+        let mut raw = drm_ffi::drm_mode_atomic {
+            flags,
+            count_objs: count,
+            objs_ptr: data.objects.as_ptr() as u64,
+            count_props_ptr: data.counts.as_ptr() as u64,
+            props_ptr: data.properties.as_ptr() as u64,
+            prop_values_ptr: data.values.as_ptr() as u64,
+            user_data: token,
+            ..Default::default()
+        };
+        loop {
+            // SAFETY: exact kernel ABI struct and bounded arrays remain
+            // live throughout the synchronous ioctl. The integer token is
+            // never a Rust reference and is returned verbatim in the event.
+            if unsafe { libc::ioctl(device.as_fd().as_raw_fd(), ATOMIC, &mut raw) } == 0 {
+                return true;
+            }
+            if !matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EINTR | libc::EAGAIN)
+            ) {
+                return false;
+            }
+        }
+    }
+
+    pub(super) fn commit_atomic(
+        device: &impl Device,
+        request: AtomicCommitRequest<'_>,
+    ) -> Option<SyncFence> {
+        let mut props = request.request.clone();
+        let mut out_fd: i32 = -1;
+        if let Some((object, property)) = request.out_fence {
+            // Only this synchronous invocation owns the OUT_FENCE_PTR,
+            // and the kernel writes the fd before ioctl returns even for
+            // a non-blocking flip. No pointer escapes in the public request.
+            props.add(object, property, (&mut out_fd as *mut i32) as u64);
+        }
+        let success = if request.event_token == 0 {
+            props.to_native().is_ok_and(|native| {
+                device
+                    .atomic_commit(AtomicCommitFlags::from_bits_retain(request.flags), native)
+                    .is_ok()
+            })
+        } else {
+            commit_with_token(device, &props, request.flags, request.event_token)
+        };
+        // SAFETY: DRM OUT_FENCE_PTR transfers ownership of the fd it writes,
+        // initialized to -1. On failure it is still dropped if one was returned.
+        let fence = if out_fd >= 0 {
+            SyncFence::new(unsafe { OwnedFd::from_raw_fd(out_fd) })
+        } else {
+            SyncFence::default()
+        };
+        success.then_some(fence)
+    }
+
+    #[test]
+    fn token_request_arrays_sort_deduplicate_and_keep_counts() {
+        let mut req = AtomicRequest::default();
+        req.add(9, 15, 10);
+        req.add(2, 7, 1);
+        req.add(9, 14, 20);
+        req.add(9, 15, 30);
+        assert_eq!(
+            arrays(&req),
+            Some(Arrays {
+                objects: vec![2, 9],
+                counts: vec![1, 2],
+                properties: vec![7, 14, 15],
+                values: vec![1, 20, 30]
+            })
+        );
+    }
+
     #[repr(C)]
     struct DrmModeCloseFb {
         fb_id: u32,
