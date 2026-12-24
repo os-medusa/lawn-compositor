@@ -1155,3 +1155,12 @@ objects and shell presentation remain separate work.
 
 Native capture/animation tested on Mesa software. Actual display-manager
 rotation trigger and desks controller integration remain separate work.
+
+## Stage 67 — Overview spread layout
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/overview/overview_layout.h/.cpp | src/wm/overview/overview_layout.rs | Original stable vertical row distribution, horizontal source order, area-based quarter-power boost, scale choice with source tolerance, centered placement capped at original size, iterative five-anchor gap growth and device-pixel edge snapping. Uses Toolkit geometry; no different layout algorithm. |
+| tests/overview_layout_test.cpp | tests/overview_layout.rs; tests/fixtures/overview_layout_cpp.tsv; tests/fixtures/overview_layout_oracle.cpp | Eight tests: original no-window, fit/order, vertical, overlapping/maximized, small-window growth, determinism, and all 300 seeded source random layouts at 1/1.25/1.5/2x. Built pinned C++ source e6f5c43 with original Toolkit ffbc7e7 (GNU g++ 14.2); Rust matches **all 2,281 rectangle x/y/width/height in exact snapped device pixels**, and original containment/aspect/gap checks. Fixture generator included solely for reproducing the original oracle; no C++ runtime or dependency in the Rust compositor. |
+
+Overview controller and scene node are separate remaining work.

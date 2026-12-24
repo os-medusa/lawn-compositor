@@ -804,8 +804,8 @@ src/wm/mru_window_tracker.cpp	pending	-
 src/wm/mru_window_tracker.h	pending	-
 src/wm/overview/overview_controller.cpp	pending	-
 src/wm/overview/overview_controller.h	pending	-
-src/wm/overview/overview_layout.cpp	pending	-
-src/wm/overview/overview_layout.h	pending	-
+src/wm/overview/overview_layout.cpp	implemented	src/wm/overview/overview_layout.rs — original deterministic spreadLayout; all 2281 window rectangles match 300 original C++ layouts exactly in device pixels
+src/wm/overview/overview_layout.h	implemented	src/wm/overview/overview_layout.rs — original deterministic spreadLayout; all 2281 window rectangles match 300 original C++ layouts exactly in device pixels
 src/wm/placement.cpp	implemented	src/wm/placement.rs — source center/transient/visibility/fit
 src/wm/placement.h	implemented	src/wm/placement.rs — source center/transient/visibility/fit
 src/wm/quit_all.cpp	pending	-
@@ -1009,7 +1009,7 @@ tests/output_cursor_router_test.cpp	pending	-
 tests/output_scale_test.cpp	partial	tests/output_scale.rs — original parsing and coverage groups; input and scene integration pending
 tests/output_scheduler_test.cpp	partial	tests/output_scheduler.rs — all 26 original SchedulerTest cases; real scene/WM integrated cases pending
 tests/overlay_candidate_test.cpp	partial	tests/overlay_candidate.rs — original scene overlay policy scenarios; animation/visual tests exercise role hooks only, native WindowAnimation/WindowVisualNode pending
-tests/overview_layout_test.cpp	pending	-
+tests/overview_layout_test.cpp	ported	tests/overview_layout.rs; tests/fixtures/overview_layout_cpp.tsv; tests/fixtures/overview_layout_oracle.cpp — eight tests incl all 300 seeded source layouts at four device scales; exact 2281 rectangles
 tests/overview_node_test.cpp	pending	-
 tests/overview_pixel_test.cpp	pending	-
 tests/overview_test.cpp	pending	-
