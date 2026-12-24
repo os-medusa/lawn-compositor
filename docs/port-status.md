@@ -613,6 +613,17 @@ pass. The produced NativeOutputConfig is a real typed preparation result;
 actual DrmOutput creation, resource generation/hotplug, rendering scheduler,
 and device hardware verification remain pending.
 
+## Stage 37 — Original render OutputScheduler
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/output_scheduler.h/.cpp | src/render/output_scheduler.rs | Source signed Linux steady-clock nanoseconds, actual rustix CLOCK_MONOTONIC (same epoch as DRM stamps), injectable clock for tests. Exact demand coalescing/snapshots, nominal slot and sample time, early wakeup slack, double/triple buffering limits, queued/missed/late demand accounting, stamped vblank alignment, draw budget and full repaint history, latch margin, backoff, skip and suspend/resume behavior. |
+| tests/output_scheduler_test.cpp (SchedulerTest) | tests/output_scheduler.rs | All 26 original deterministic scheduler cases, plus actual monotonic clock and invalid period guard. Scene/WM callback integration tests remain pending. |
+
+Validation: 399 locked tests pass (27 new); locked offline check and fmt
+pass. The output scheduler is now source-faithful; connect its lifecycle
+to native DRM output, real rendering and surface frame callbacks next.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

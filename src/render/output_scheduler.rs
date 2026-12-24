@@ -1,0 +1,432 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Original render/output_scheduler.{h,cpp}. Integer nanoseconds are the
+//! exact Linux steady_clock duration and CLOCK_MONOTONIC epoch, including
+//! signed arithmetic for early wakeups and slot division.
+use std::collections::VecDeque;
+pub type Time = i64;
+pub type Duration = i64;
+pub const MILLISECOND: Duration = 1_000_000;
+pub const SECOND: Duration = 1_000_000_000;
+pub const K_WAKEUP_SLACK: Duration = MILLISECOND;
+pub const K_LATCH_MARGIN: Duration = 2 * MILLISECOND;
+pub const K_DRAW_TIME_WINDOW: usize = 60;
+pub const K_FULL_REPAINT_MEMORY: Duration = 10 * SECOND;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Scheduled,
+    Rendering,
+    FlipPending,
+    Suspended,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Reason {
+    Startup,
+    Resume,
+    Scene,
+    Surface,
+    Decoration,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub requests: u64,
+    pub coalesced: u64,
+    pub failures: u64,
+    pub stale_completions: u64,
+    pub skips: u64,
+    pub missed: u64,
+    pub late_demand: u64,
+    pub reasons: [u64; 5],
+}
+#[derive(Clone, Copy)]
+struct Pending {
+    frame: u64,
+    aimed: Time,
+    queued: bool,
+    began: Time,
+    punctual: bool,
+    full_repaint: bool,
+    budget: Duration,
+    took: Option<Duration>,
+}
+
+pub fn monotonic_now() -> Time {
+    let stamp = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    stamp
+        .tv_sec
+        .saturating_mul(SECOND)
+        .saturating_add(stamp.tv_nsec)
+}
+
+pub struct OutputScheduler {
+    period: Duration,
+    now: Box<dyn Fn() -> Time>,
+    state: State,
+    next: Time,
+    deadline: Time,
+    frame_time: Time,
+    sample_time: Time,
+    began: Time,
+    vblank: Option<Time>,
+    punctual: bool,
+    frame_budget: Duration,
+    late_budget: Duration,
+    drawn_budget: Duration,
+    draw_times: VecDeque<Duration>,
+    full_draw_times: VecDeque<(Time, Duration)>,
+    full_demand: bool,
+    full_frame: bool,
+    requested: u64,
+    consumed: u64,
+    snapshot: u64,
+    serial: u64,
+    frame: u64,
+    pending: VecDeque<Pending>,
+    landed: Option<Time>,
+    max_pending: usize,
+    failures: u32,
+    stats: Stats,
+}
+impl OutputScheduler {
+    pub fn new(period: Duration, now: impl Fn() -> Time + 'static) -> Result<Self, &'static str> {
+        if period <= 0 {
+            return Err("nonpositive output period");
+        }
+        Ok(Self {
+            period,
+            now: Box::new(now),
+            state: State::Suspended,
+            next: 0,
+            deadline: 0,
+            frame_time: 0,
+            sample_time: 0,
+            began: 0,
+            vblank: None,
+            punctual: true,
+            frame_budget: 0,
+            late_budget: period / 3,
+            drawn_budget: period / 3,
+            draw_times: VecDeque::new(),
+            full_draw_times: VecDeque::new(),
+            full_demand: false,
+            full_frame: false,
+            requested: 0,
+            consumed: 0,
+            snapshot: 0,
+            serial: 0,
+            frame: 0,
+            pending: VecDeque::new(),
+            landed: None,
+            max_pending: 1,
+            failures: 0,
+            stats: Stats::default(),
+        })
+    }
+    pub fn with_native_clock(period: Duration) -> Result<Self, &'static str> {
+        Self::new(period, monotonic_now)
+    }
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+    pub fn frame_time(&self) -> Time {
+        self.frame_time
+    }
+    pub fn sample_time(&self) -> Time {
+        self.sample_time
+    }
+    pub fn pending_frames(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn draw_budget(&self) -> Duration {
+        self.late_budget.max(self.drawn_budget)
+    }
+    pub fn slowest_draw_time(&self) -> Duration {
+        self.draw_times.iter().copied().max().unwrap_or(0)
+    }
+    pub fn set_period(&mut self, period: Duration) -> bool {
+        if period <= 0 {
+            return false;
+        }
+        self.period = period;
+        self.draw_times.clear();
+        self.drawn_budget = period / 3;
+        self.late_budget = period / 3;
+        self.vblank = None;
+        true
+    }
+    fn draw_point(&self, slot: Time) -> Time {
+        if self.vblank.is_some() {
+            slot + (self.period - self.budget())
+        } else {
+            slot
+        }
+    }
+    fn budget(&self) -> Duration {
+        if !self.full_demand {
+            return self.draw_budget();
+        }
+        let slowest = self.full_repaint_draw_time();
+        if slowest == 0 {
+            return self.draw_budget();
+        }
+        self.draw_budget()
+            .max((slowest + K_LATCH_MARGIN).clamp(self.period / 3, self.period))
+    }
+    pub fn full_repaint_draw_time(&self) -> Duration {
+        let now = (self.now)();
+        self.full_draw_times
+            .iter()
+            .filter(|(done, _)| done + K_FULL_REPAINT_MEMORY >= now)
+            .map(|(_, took)| *took)
+            .max()
+            .unwrap_or(0)
+    }
+    fn slot_at(&self, time: Time) -> Time {
+        let vblank = self.vblank.expect("slot requires a vblank timestamp");
+        vblank + (time - vblank).div_euclid(self.period) * self.period
+    }
+    pub fn request(&mut self, reason: Reason, full_repaint: bool) {
+        self.stats.requests += 1;
+        self.stats.reasons[reason as usize] += 1;
+        if self.requested != self.consumed {
+            self.stats.coalesced += 1;
+        }
+        self.requested += 1;
+        if full_repaint && !self.full_demand && self.state == State::Scheduled {
+            self.state = State::Idle;
+        }
+        self.full_demand |= full_repaint;
+        self.schedule();
+    }
+    fn schedule(&mut self) {
+        if self.state != State::Idle || self.requested == self.consumed {
+            return;
+        }
+        let now = (self.now)();
+        self.deadline = now.max(self.draw_point(self.next));
+        if self.vblank.is_some()
+            && self.full_demand
+            && self.next < self.slot_at(now)
+            && now > self.draw_point(self.slot_at(now)) + K_WAKEUP_SLACK
+        {
+            self.deadline = self.draw_point(self.slot_at(now) + self.period);
+        }
+        self.state = State::Scheduled;
+    }
+    fn settle(&mut self) {
+        if !matches!(self.state, State::Idle | State::FlipPending) {
+            return;
+        }
+        self.state = if self.pending.len() >= self.max_pending {
+            State::FlipPending
+        } else {
+            State::Idle
+        };
+        self.schedule();
+    }
+    pub fn set_max_pending_frames(&mut self, count: usize) {
+        self.max_pending = count.max(1);
+        self.settle();
+    }
+    pub fn resume(&mut self) {
+        if self.state != State::Suspended {
+            return;
+        }
+        self.next = (self.now)();
+        self.failures = 0;
+        self.state = State::Idle;
+        self.request(
+            if self.serial != 0 {
+                Reason::Resume
+            } else {
+                Reason::Startup
+            },
+            false,
+        );
+    }
+    pub fn suspend(&mut self) {
+        self.state = State::Suspended;
+        self.frame = 0;
+        self.pending.clear();
+        self.landed = None;
+        self.vblank = None;
+        self.draw_times.clear();
+        self.full_draw_times.clear();
+        self.full_demand = false;
+        self.full_frame = false;
+        self.drawn_budget = self.period / 3;
+        self.late_budget = self.period / 3;
+    }
+    pub fn deadline(&self) -> Option<Time> {
+        (self.state == State::Scheduled).then_some(self.deadline)
+    }
+    fn behind_pending_frame(&self, now: Time) -> bool {
+        self.vblank.is_some()
+            && self
+                .pending
+                .back()
+                .is_some_and(|p| p.aimed <= now || p.aimed > self.slot_at(now) + self.period / 2)
+    }
+    pub fn begin(&mut self) -> u64 {
+        let now = (self.now)();
+        if self.state != State::Scheduled || now + K_WAKEUP_SLACK <= self.deadline {
+            return 0;
+        }
+        if self.behind_pending_frame(now) {
+            self.state = State::FlipPending;
+            return 0;
+        }
+        self.snapshot = self.requested;
+        self.began = now;
+        self.serial += 1;
+        self.frame = self.serial;
+        self.state = State::Rendering;
+        self.frame_time = if self.vblank.is_some() {
+            self.slot_at(now.max(self.deadline))
+        } else {
+            self.deadline + ((now - self.deadline) / self.period) * self.period
+        };
+        self.sample_time = self.draw_point(self.frame_time).min(now.max(self.deadline));
+        self.punctual =
+            self.vblank.is_none() || now <= self.draw_point(self.frame_time) + K_WAKEUP_SLACK;
+        self.frame_budget = self.budget();
+        self.full_frame = self.full_demand;
+        self.full_demand = false;
+        self.next = self.frame_time + self.period;
+        self.frame
+    }
+    pub fn submitted(&mut self, frame: u64) -> bool {
+        if frame == 0 || frame != self.frame || self.state != State::Rendering {
+            return false;
+        }
+        self.consumed = self.snapshot;
+        self.pending.push_back(Pending {
+            frame,
+            aimed: self.frame_time + self.period,
+            queued: !self.pending.is_empty(),
+            began: self.began,
+            punctual: self.punctual,
+            full_repaint: self.full_frame,
+            budget: self.frame_budget,
+            took: None,
+        });
+        self.frame = 0;
+        self.failures = 0;
+        self.state = State::Idle;
+        self.settle();
+        true
+    }
+    pub fn complete(&mut self, frame: u64, presented: Option<Time>) -> bool {
+        if frame == 0
+            || self.pending.front().is_none_or(|p| p.frame != frame)
+            || self.state == State::Suspended
+        {
+            self.stats.stale_completions += 1;
+            return false;
+        }
+        let front = *self.pending.front().expect("matched front");
+        let now = (self.now)();
+        let stamp = presented.filter(|p| *p <= now);
+        let landed = stamp.unwrap_or(now);
+        let mut expected = front.aimed;
+        if front.queued {
+            if let Some(last) = self.landed {
+                expected = expected.max(last + self.period);
+            }
+        }
+        let missed = landed >= expected + self.period / 2;
+        self.landed = Some(landed);
+        if missed {
+            if front.punctual {
+                self.stats.missed += 1;
+            } else {
+                self.stats.late_demand += 1;
+            }
+        }
+        if let Some(stamp) = stamp {
+            let overran = front
+                .took
+                .is_some_and(|took| took + K_LATCH_MARGIN > front.budget);
+            if missed && front.punctual && !overran {
+                self.late_budget = self.period.min(self.draw_budget() * 2);
+            } else if self.late_budget > self.period / 3 {
+                self.late_budget = (self.period / 3).max(self.late_budget - self.period / 30);
+            }
+            self.vblank = Some(stamp);
+            self.next = self.slot_at(self.next + self.period / 2);
+            self.next = self.next.max(self.slot_at(now));
+            if self.state == State::Scheduled {
+                self.deadline = now.max(self.draw_point(self.next));
+            }
+        }
+        self.pending.pop_front();
+        self.settle();
+        true
+    }
+    pub fn drawn(&mut self, frame: u64, done: Time) {
+        let Some(pending) = self.pending.iter_mut().find(|p| p.frame == frame) else {
+            return;
+        };
+        if done < pending.began {
+            return;
+        }
+        let took = done - pending.began;
+        pending.took = Some(took);
+        self.draw_times.push_back(took);
+        if self.draw_times.len() > K_DRAW_TIME_WINDOW {
+            self.draw_times.pop_front();
+        }
+        if pending.full_repaint {
+            self.full_draw_times.push_back((done, took));
+            while self
+                .full_draw_times
+                .front()
+                .is_some_and(|(time, _)| time + K_FULL_REPAINT_MEMORY < done)
+            {
+                self.full_draw_times.pop_front();
+            }
+        }
+        self.drawn_budget =
+            (self.slowest_draw_time() + K_LATCH_MARGIN).clamp(self.period / 3, self.period);
+    }
+    pub fn skipped(&mut self, frame: u64) {
+        if frame == 0 || frame != self.frame || self.state != State::Rendering {
+            return;
+        }
+        self.consumed = self.snapshot;
+        self.frame = 0;
+        self.stats.skips += 1;
+        self.state = State::Idle;
+        self.settle();
+    }
+    pub fn failed(&mut self, frame: u64) {
+        if frame == 0 {
+            return;
+        }
+        if frame == self.frame && self.state == State::Rendering {
+            self.frame = 0;
+            self.state = State::Idle;
+        } else {
+            let Some(index) = self.pending.iter().position(|p| p.frame == frame) else {
+                return;
+            };
+            self.pending.remove(index);
+        }
+        self.stats.failures += 1;
+        let backoff = 50 * MILLISECOND * (1i64 << self.failures.min(5));
+        self.failures = self.failures.saturating_add(1);
+        self.next = self.next.max((self.now)() + backoff);
+        self.settle();
+    }
+}

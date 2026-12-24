@@ -1,0 +1,650 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! All original SchedulerTest timing cases, using an injected deterministic
+//! Linux steady-clock nanosecond timeline. Scene/WM integration cases follow.
+use lawn_compositor::render::output_scheduler::*;
+use std::{cell::Cell, rc::Rc};
+const MS: i64 = MILLISECOND;
+const PERIOD: i64 = 10 * MS;
+const BUDGET: i64 = PERIOD / 3;
+struct Fixture {
+    now: Rc<Cell<Time>>,
+    s: OutputScheduler,
+    pending: u64,
+    renders: u32,
+    commits: u32,
+}
+impl Fixture {
+    fn new() -> Self {
+        let now = Rc::new(Cell::new(0));
+        let s = OutputScheduler::new(PERIOD, {
+            let now = now.clone();
+            move || now.get()
+        })
+        .unwrap();
+        Self {
+            now,
+            s,
+            pending: 0,
+            renders: 0,
+            commits: 0,
+        }
+    }
+    fn at(&self, ns: Time) {
+        self.now.set(ns);
+    }
+    fn advance(&self, ns: Duration) {
+        self.at(self.now.get() + ns);
+    }
+    fn deadline(&self) -> Time {
+        self.s.deadline().unwrap()
+    }
+    fn due(&self) {
+        self.at(self.deadline());
+    }
+    fn request(&mut self) {
+        self.s.request(Reason::Scene, false);
+    }
+    fn full(&mut self) {
+        self.s.request(Reason::Scene, true);
+    }
+    fn submit(&mut self) {
+        assert_eq!(self.pending, 0);
+        self.pending = self.s.begin();
+        assert_ne!(self.pending, 0);
+        self.renders += 1;
+        assert!(self.s.submitted(self.pending));
+        self.commits += 1;
+    }
+    fn flip(&mut self) {
+        assert!(self.s.complete(self.pending, None));
+        self.pending = 0;
+    }
+    fn stamp(&mut self) {
+        assert!(self.s.complete(self.pending, Some(self.now.get())));
+        self.pending = 0;
+    }
+    fn start(&mut self) {
+        self.s.resume();
+        self.submit();
+        self.flip();
+    }
+    fn stamp_at(&mut self, t: Time) {
+        self.at(t);
+        self.stamp();
+    }
+    fn stamp_aimed(&mut self) {
+        self.stamp_at(self.s.frame_time() + PERIOD);
+    }
+    fn establish_vblank(&mut self) {
+        self.start();
+        self.request();
+        self.due();
+        self.submit();
+        self.stamp_at(10 * MS);
+    }
+    fn draw_frame(&mut self, gpu: Duration, full: bool) {
+        self.s.request(Reason::Scene, full);
+        self.due();
+        let began = self.now.get();
+        self.submit();
+        self.s.drawn(self.pending, began + gpu);
+        self.stamp_aimed();
+    }
+}
+#[test]
+fn controlled_idle_has_no_wakeups_or_submissions() {
+    let mut f = Fixture::new();
+    f.start();
+    f.advance(10 * SECOND);
+    assert_eq!(f.s.deadline(), None);
+    assert_eq!(f.s.begin(), 0);
+    assert_eq!(f.renders, 1);
+    assert_eq!(f.commits, 1);
+}
+#[test]
+fn burst_coalesces_and_never_postpones_deadline() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    let deadline = f.s.deadline();
+    for _ in 0..100 {
+        f.advance(50_000);
+        f.request();
+        assert_eq!(deadline, f.s.deadline());
+    }
+    f.due();
+    f.submit();
+    f.flip();
+    assert_eq!(f.commits, 2);
+    assert_eq!(f.s.deadline(), None);
+}
+#[test]
+fn rendering_and_flip_requests_survive_snapshot() {
+    let mut f = Fixture::new();
+    f.s.resume();
+    let id = f.s.begin();
+    f.request();
+    assert!(f.s.submitted(id));
+    f.request();
+    assert_eq!(f.s.deadline(), None);
+    assert!(f.s.complete(id, None));
+    f.due();
+    f.submit();
+    f.flip();
+    assert_eq!(f.s.deadline(), None);
+}
+#[test]
+fn immediate_completions_cannot_drive_unlimited_frames() {
+    let mut f = Fixture::new();
+    f.start();
+    for _ in 0..1000 {
+        f.s.request(Reason::Surface, false);
+        assert_eq!(f.s.begin(), 0);
+    }
+    assert_eq!(f.commits, 1);
+    f.advance(PERIOD);
+    f.submit();
+    f.flip();
+    assert_eq!(f.commits, 2);
+}
+#[test]
+fn paced_completions_do_not_halve_throughput() {
+    let mut f = Fixture::new();
+    f.s.resume();
+    for _ in 0..100 {
+        f.submit();
+        f.s.request(Reason::Surface, false);
+        f.advance(PERIOD);
+        f.flip();
+        assert_eq!(f.deadline(), f.now.get());
+    }
+    assert_eq!(f.commits, 100);
+}
+#[test]
+fn late_wakeup_skips_missed_slots_without_burst() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    f.advance(105 * MS);
+    f.submit();
+    f.request();
+    f.flip();
+    assert_eq!(f.deadline(), 110 * MS);
+    assert_eq!(f.s.begin(), 0);
+}
+#[test]
+fn frame_time_nominal_slot_not_wakeup() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    f.at(f.deadline() + 3 * MS);
+    f.submit();
+    assert_eq!(f.s.frame_time(), 10 * MS);
+    f.advance(6 * MS);
+    f.flip();
+    f.request();
+    f.at(f.deadline() + MS);
+    f.submit();
+    assert_eq!(f.s.frame_time(), 20 * MS);
+    f.advance(10 * SECOND);
+    f.flip();
+    f.request();
+    f.submit();
+    assert_eq!(f.s.frame_time(), f.now.get());
+    f.flip();
+    f.request();
+    let deadline = f.deadline();
+    f.at(deadline + 35 * MS);
+    f.submit();
+    assert_eq!(f.s.frame_time(), deadline + 30 * MS);
+}
+#[test]
+fn two_pending_frames_render_next_slot_before_flip() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    let first = std::mem::take(&mut f.pending);
+    f.request();
+    assert_eq!(f.deadline(), f.now.get() + PERIOD);
+    assert_eq!(f.s.state(), State::Scheduled);
+    f.due();
+    f.submit();
+    let second = std::mem::take(&mut f.pending);
+    assert_eq!(f.s.pending_frames(), 2);
+    f.request();
+    assert_eq!(f.s.state(), State::FlipPending);
+    assert_eq!(f.s.deadline(), None);
+    assert!(!f.s.complete(second, None));
+    f.advance(4 * MS);
+    assert!(f.s.complete(first, None));
+    assert_eq!(f.s.pending_frames(), 1);
+    assert_eq!(f.deadline(), 30 * MS);
+    f.due();
+    f.submit();
+    f.pending = 0;
+    assert!(f.s.complete(second, None));
+    assert_eq!(f.s.stats().missed, 0);
+}
+#[test]
+fn refused_pending_frame_leaves_queue_and_backs_off() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    let first = std::mem::take(&mut f.pending);
+    f.request();
+    f.due();
+    f.submit();
+    let second = std::mem::take(&mut f.pending);
+    assert!(f.s.complete(first, None));
+    f.s.failed(second);
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(f.s.stats().failures, 1);
+    assert!(!f.s.complete(second, None));
+    f.request();
+    assert!(f.deadline() >= f.now.get() + 50 * MS);
+}
+#[test]
+fn lowering_limit_throttles_until_queue_drains() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    let first = std::mem::take(&mut f.pending);
+    f.request();
+    f.due();
+    f.submit();
+    let second = std::mem::take(&mut f.pending);
+    f.s.set_max_pending_frames(1);
+    f.request();
+    assert_eq!(f.s.state(), State::FlipPending);
+    assert!(f.s.complete(first, None));
+    assert_eq!(f.s.state(), State::FlipPending);
+    assert!(f.s.complete(second, None));
+    assert_eq!(f.s.state(), State::Scheduled);
+}
+#[test]
+fn completions_past_aimed_slot_count_as_missed() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    f.advance(14 * MS);
+    f.flip();
+    assert_eq!(f.s.stats().missed, 0);
+    f.request();
+    f.due();
+    f.submit();
+    f.advance(16 * MS);
+    f.flip();
+    assert_eq!(f.s.stats().missed, 1);
+}
+#[test]
+fn stamped_flips_lay_slots_on_vblank() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    f.stamp_at(13 * MS);
+    f.at(14 * MS);
+    f.request();
+    let budget = f.s.draw_budget();
+    assert_eq!(budget, BUDGET);
+    assert_eq!(f.deadline(), 33 * MS - budget);
+    f.due();
+    f.submit();
+    assert_eq!(f.s.frame_time(), 23 * MS);
+    f.stamp_at(33 * MS);
+    assert_eq!(f.s.stats().missed, 0);
+    f.at(42 * MS);
+    f.request();
+    assert_eq!(f.deadline(), f.now.get());
+    f.submit();
+    assert_eq!(f.s.frame_time(), 33 * MS);
+    f.stamp_at(43 * MS);
+    assert_eq!(f.s.stats().missed, 0);
+}
+#[test]
+fn wakeup_short_of_deadline_draws_in_slot() {
+    let mut f = Fixture::new();
+    f.establish_vblank();
+    f.request();
+    let deadline = f.deadline();
+    f.at(deadline - K_WAKEUP_SLACK);
+    assert_eq!(f.s.begin(), 0);
+    f.at(deadline - K_WAKEUP_SLACK / 2);
+    f.submit();
+    assert_eq!(f.s.frame_time(), 20 * MS);
+}
+#[test]
+fn early_wakeup_at_vblank_draw_point_draws_in_new_slot() {
+    let mut f = Fixture::new();
+    f.start();
+    f.full();
+    f.due();
+    f.submit();
+    f.s.drawn(f.pending, f.now.get() + PERIOD);
+    f.stamp_aimed();
+    f.full();
+    let deadline = f.deadline();
+    assert_eq!(deadline, f.s.frame_time() + PERIOD);
+    f.at(deadline - K_WAKEUP_SLACK / 2);
+    f.submit();
+    assert_eq!(f.s.frame_time(), deadline);
+}
+#[test]
+fn frames_show_draw_point() {
+    let mut f = Fixture::new();
+    f.establish_vblank();
+    let budget = f.s.draw_budget();
+    for late in [0, 3 * MS, 0] {
+        f.request();
+        let deadline = f.deadline();
+        f.at(deadline + late);
+        f.submit();
+        assert_eq!(f.s.sample_time(), deadline);
+        assert_eq!(f.s.sample_time(), f.s.frame_time() + PERIOD - budget);
+        f.stamp_aimed();
+    }
+    f.request();
+    f.at(f.deadline() - K_WAKEUP_SLACK / 2);
+    f.submit();
+    assert_eq!(f.s.sample_time(), f.s.frame_time() + PERIOD - budget);
+    f.stamp_aimed();
+    f.advance(SECOND + MS);
+    f.request();
+    f.submit();
+    assert_eq!(f.s.sample_time(), f.now.get());
+}
+#[test]
+fn late_frame_does_not_queue_frames_after_it() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.establish_vblank();
+    let budget = f.s.draw_budget();
+    f.request();
+    f.due();
+    f.submit();
+    f.stamp_at(30 * MS);
+    assert_eq!(f.s.stats().missed, 0);
+    f.at(39 * MS);
+    f.request();
+    f.submit();
+    let late = std::mem::take(&mut f.pending);
+    f.request();
+    f.due();
+    assert_eq!(f.s.begin(), 0);
+    assert_eq!(f.s.state(), State::FlipPending);
+    f.at(50 * MS);
+    assert!(f.s.complete(late, Some(50 * MS)));
+    assert_eq!(f.s.stats().missed, 0);
+    assert_eq!(f.s.stats().late_demand, 1);
+    assert_eq!(f.s.draw_budget(), budget);
+    assert_eq!(f.deadline(), 60 * MS - budget);
+    f.due();
+    f.submit();
+    f.stamp_at(60 * MS);
+    assert_eq!(f.s.stats().missed, 0);
+    assert_eq!(f.s.stats().late_demand, 1);
+}
+#[test]
+fn full_repaint_from_idle_past_draw_point_begins_at_next_one() {
+    let mut f = Fixture::new();
+    f.start();
+    f.full();
+    f.due();
+    f.submit();
+    f.s.drawn(f.pending, f.now.get() + 6 * MS);
+    f.stamp_aimed();
+    let slot = f.now.get() + SECOND;
+    let budget = 6 * MS + K_LATCH_MARGIN;
+    f.at(slot + 5 * MS);
+    f.full();
+    assert_eq!(f.deadline(), slot + 20 * MS - budget);
+    f.due();
+    f.submit();
+    assert_eq!(f.s.frame_time(), slot + 10 * MS);
+    assert_eq!(f.s.sample_time(), slot + 20 * MS - budget);
+    f.stamp_aimed();
+    f.advance(SECOND + 5 * MS);
+    f.request();
+    assert_eq!(f.deadline(), f.now.get());
+    f.full();
+    assert_eq!(f.deadline(), f.now.get() + 15 * MS - budget);
+}
+#[test]
+fn full_repaint_after_cheap_frames_remembers_last_expensive_frame() {
+    let mut f = Fixture::new();
+    f.start();
+    f.draw_frame(MS, false);
+    f.draw_frame(6 * MS, true);
+    let full = 6 * MS + K_LATCH_MARGIN;
+    assert_eq!(f.s.full_repaint_draw_time(), 6 * MS);
+    for _ in 0..K_DRAW_TIME_WINDOW + 200 {
+        f.draw_frame(MS, false);
+    }
+    assert_eq!(f.s.draw_budget(), BUDGET);
+    f.request();
+    assert_eq!(f.deadline(), f.s.frame_time() + 20 * MS - BUDGET);
+    f.draw_frame(MS, false);
+    f.full();
+    assert_eq!(f.deadline(), f.s.frame_time() + 20 * MS - full);
+    f.due();
+    f.submit();
+    f.s.drawn(f.pending, f.now.get() + 6 * MS);
+    f.stamp_aimed();
+    assert_eq!(f.s.stats().missed, 0);
+    assert_eq!(f.s.draw_budget(), full);
+    f.advance(K_FULL_REPAINT_MEMORY + SECOND);
+    assert_eq!(f.s.full_repaint_draw_time(), 0);
+}
+#[test]
+fn frames_slower_than_third_refresh_begin_in_time_then_budget_ages_out() {
+    let mut f = Fixture::new();
+    f.start();
+    f.draw_frame(MS, false);
+    assert_eq!(f.s.draw_budget(), BUDGET);
+    f.draw_frame(5 * MS, false);
+    let budget = 5 * MS + K_LATCH_MARGIN;
+    assert_eq!(f.s.draw_budget(), budget);
+    f.request();
+    assert_eq!(f.deadline(), f.s.frame_time() + 20 * MS - budget);
+    for _ in 0..K_DRAW_TIME_WINDOW - 1 {
+        f.draw_frame(MS, false);
+    }
+    assert_eq!(f.s.draw_budget(), budget);
+    f.draw_frame(MS, false);
+    assert_eq!(f.s.draw_budget(), BUDGET);
+    assert_eq!(f.s.stats().missed, 0);
+}
+#[test]
+fn late_stamped_flips_move_draw_earlier_then_win_time_back() {
+    let mut f = Fixture::new();
+    f.establish_vblank();
+    for _ in 0..2 {
+        f.request();
+        f.due();
+        f.submit();
+        f.stamp_at(f.s.frame_time() + 20 * MS);
+    }
+    assert_eq!(f.s.stats().missed, 2);
+    assert_eq!(f.s.draw_budget(), PERIOD);
+    f.request();
+    assert_eq!(f.deadline(), f.now.get());
+    f.submit();
+    f.stamp_aimed();
+    f.request();
+    assert_eq!(f.deadline(), f.now.get() + PERIOD / 30);
+    for _ in 0..20 {
+        f.due();
+        f.submit();
+        f.stamp_aimed();
+        f.request();
+    }
+    assert_eq!(f.s.stats().missed, 2);
+    assert_eq!(f.s.draw_budget(), BUDGET);
+    f.s.suspend();
+    f.s.resume();
+    assert_eq!(f.deadline(), f.now.get());
+}
+#[test]
+fn overrun_draw_time_does_not_double_budget() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    f.stamp_aimed();
+    f.request();
+    f.due();
+    let began = f.now.get();
+    f.submit();
+    f.s.drawn(f.pending, began + 5 * MS);
+    f.stamp_at(f.s.frame_time() + 20 * MS);
+    assert_eq!(f.s.stats().missed, 1);
+    assert_eq!(f.s.draw_budget(), 5 * MS + K_LATCH_MARGIN);
+    f.request();
+    f.due();
+    let began = f.now.get();
+    f.submit();
+    f.s.drawn(f.pending, began + MS);
+    f.stamp_at(f.s.frame_time() + 20 * MS);
+    assert_eq!(f.s.stats().missed, 2);
+    assert_eq!(f.s.draw_budget(), PERIOD);
+}
+#[test]
+fn frames_after_late_flip_land_on_own_vblanks() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.establish_vblank();
+    for _ in 0..2 {
+        f.request();
+        f.due();
+        f.submit();
+        f.stamp_at(f.s.frame_time() + 20 * MS);
+    }
+    assert_eq!(f.s.stats().missed, 2);
+    assert_eq!(f.s.draw_budget(), PERIOD);
+    f.request();
+    f.due();
+    let late = f.s.begin();
+    assert!(f.s.submitted(late));
+    let mut vblank = f.s.frame_time() + 20 * MS;
+    f.request();
+    f.at(f.deadline() + MS);
+    assert_eq!(f.s.begin(), 0);
+    f.at(vblank);
+    assert!(f.s.complete(late, Some(vblank)));
+    for _ in 0..50 {
+        f.due();
+        assert!(f.now.get() < vblank + PERIOD);
+        f.submit();
+        vblank = f.s.frame_time() + PERIOD;
+        f.stamp_at(vblank);
+        f.request();
+    }
+    assert_eq!(f.s.stats().missed, 3);
+    assert!(f.s.draw_budget() < PERIOD);
+}
+#[test]
+fn failure_retains_work_and_exponential_backoff() {
+    let mut f = Fixture::new();
+    f.s.resume();
+    let id = f.s.begin();
+    f.s.failed(id);
+    assert!(f.deadline() >= f.now.get() + 50 * MS);
+    for _ in 0..100 {
+        f.request();
+    }
+    assert!(f.deadline() >= f.now.get() + 50 * MS);
+    f.due();
+    let id = f.s.begin();
+    f.s.failed(id);
+    assert!(f.deadline() >= f.now.get() + 100 * MS);
+    f.due();
+    f.submit();
+    f.flip();
+    assert_eq!(f.s.deadline(), None);
+}
+#[test]
+fn skipped_frame_answers_demand_keeps_cadence() {
+    let mut f = Fixture::new();
+    f.start();
+    f.request();
+    f.due();
+    let frame = f.s.begin();
+    assert_ne!(frame, 0);
+    f.s.skipped(frame);
+    assert_eq!(f.s.state(), State::Idle);
+    assert_eq!(f.s.deadline(), None);
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(f.s.stats().skips, 1);
+    assert_eq!(f.s.stats().failures, 0);
+    f.request();
+    f.due();
+    let frame = f.s.begin();
+    f.request();
+    f.s.skipped(frame);
+    assert_eq!(f.deadline(), f.now.get() + PERIOD);
+    f.due();
+    f.submit();
+    f.flip();
+    assert_eq!(f.s.deadline(), None);
+}
+#[test]
+fn suspend_cancels_wakeup_old_completion_cannot_complete_new() {
+    let mut f = Fixture::new();
+    f.s.resume();
+    f.submit();
+    let old = std::mem::take(&mut f.pending);
+    f.s.suspend();
+    f.request();
+    assert_eq!(f.s.deadline(), None);
+    assert!(!f.s.complete(old, None));
+    f.advance(SECOND);
+    f.s.resume();
+    f.submit();
+    assert!(!f.s.complete(old, None));
+    assert_eq!(f.s.state(), State::FlipPending);
+    f.flip();
+    assert!(!f.s.complete(old, None));
+}
+#[test]
+fn suspension_during_render_does_not_consume_resume_work() {
+    let mut f = Fixture::new();
+    f.s.resume();
+    let old = f.s.begin();
+    f.request();
+    f.s.suspend();
+    assert!(!f.s.submitted(old));
+    f.s.failed(old);
+    assert_eq!(f.s.state(), State::Suspended);
+    f.s.resume();
+    f.submit();
+    f.flip();
+    assert_eq!(f.s.deadline(), None);
+}
+#[test]
+fn actual_native_clock_matches_monotonic_and_invalid_period_rejected() {
+    assert!(OutputScheduler::new(0, || 0).is_err());
+    let first = monotonic_now();
+    let next = monotonic_now();
+    assert!(next >= first);
+    let mut s = OutputScheduler::with_native_clock(PERIOD).unwrap();
+    s.resume();
+    assert!(s.deadline().unwrap() >= first);
+    assert!(!s.set_period(0));
+    assert_eq!(s.period(), PERIOD);
+}

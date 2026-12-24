@@ -6,6 +6,7 @@ pub mod dmabuf;
 pub mod dmabuf_color_formats;
 pub mod glass;
 pub mod output_render_context;
+pub mod output_scheduler;
 pub mod presentation;
 pub mod renderer;
 pub mod rounded_shape;
