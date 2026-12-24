@@ -29,12 +29,20 @@ use std::{
 /// Metadata and lifetime methods from the original virtual Buffer interface.
 /// Native texture, scanout and DRM syncobj operations will be integrated with
 /// those modules, rather than conflating the buffer's lifetime with its pixels.
-pub trait SurfaceBuffer {
+pub(super) mod sealed {
+    pub trait Sealed {}
+}
+impl sealed::Sealed for ShmBuffer {}
+impl sealed::Sealed for super::dmabuf_buffer::DmaBufBuffer {}
+
+pub trait SurfaceBuffer: sealed::Sealed {
     fn buffer(&self) -> &Buffer;
     fn size(&self) -> Size;
     fn format(&self) -> PixelFormat;
     fn stride(&self) -> i32;
     /// None for buffers sampled directly by the renderer; Some(false) for a SHM fault.
+    /// Sealed native implementations lend a pointer only while buffer storage
+    /// and SIGBUS recovery are valid. It must not be retained by the callback.
     fn with_pixel_access(&self, read: &mut dyn FnMut(*const u8, usize)) -> Option<bool>;
     fn implicit_fences(&self) -> Vec<SyncFence> {
         Vec::new()
@@ -651,6 +659,17 @@ impl Surface {
                 || self
                     .opaque_region()
                     .contains_rect(Rect::from_origin_size(Point::default(), size)))
+    }
+
+    /// Original canDeferTextureUpload's buffer-only conditions. The actual
+    /// scene node mapping/visibility is evaluated by the owning hierarchy.
+    pub(super) fn can_defer_copy(&self) -> bool {
+        self.texture_dirty
+            && self.upload_buffer.as_ref().is_some_and(|buffer| {
+                !buffer.buffer().retains_client_storage()
+                    && buffer.buffer().attach_count() == 1
+                    && !buffer.buffer().is_released()
+            })
     }
 
     pub fn defer_texture_upload(&mut self) {

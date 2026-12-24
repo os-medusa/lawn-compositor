@@ -306,3 +306,89 @@ fn actual_scene_node_retains_smithay_imported_texture_storage() {
     SurfaceNode::set_texture(&scene_node, None);
     assert_closed(&mut peer);
 }
+
+#[test]
+fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
+    use lawn_compositor::{
+        compositor::sub_surface::SurfaceHierarchy,
+        render::renderer::TextureUploader,
+        scene::{scene::Scene, surface_node::SurfaceNode},
+    };
+    use lawn_toolkit::base::region::Region;
+    struct RejectCpu;
+    #[allow(unsafe_code)]
+    impl TextureUploader for RejectCpu {
+        unsafe fn create_texture(
+            &mut self,
+            _: Size,
+            _: *const u8,
+            _: usize,
+            _: i32,
+            _: PixelFormat,
+        ) -> Option<Box<dyn Texture>> {
+            panic!("DMA-BUF must not use CPU upload")
+        }
+        unsafe fn update_texture(
+            &mut self,
+            _: &dyn Texture,
+            _: *const u8,
+            _: usize,
+            _: i32,
+            _: PixelFormat,
+            _: &Region,
+        ) -> bool {
+            panic!("DMA-BUF must not use CPU upload")
+        }
+    }
+    let scene = Scene::default();
+    let mut hierarchy = SurfaceHierarchy::with_surface_container(scene.root());
+    let id = hierarchy.create_surface();
+    let mut device = Device::default();
+    let (attrs, mut peer) = make_attributes(Size::new(32, 16));
+    let buffer = Rc::new(DmaBufBuffer::create(Some(&mut device), attrs).unwrap());
+    let imported = buffer.texture();
+    let dyn_buffer: Rc<dyn SurfaceBuffer> = buffer.clone();
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .attach(Some(&dyn_buffer), Point::default());
+    hierarchy.commit(id);
+    hierarchy.set_hidden(id, true);
+    assert!(!hierarchy.can_defer_texture_upload(id));
+    assert!(hierarchy.update_surface_texture(id, &mut RejectCpu));
+    hierarchy.set_hidden(id, false);
+    let node = hierarchy.surface_node(id).unwrap();
+    let behavior = node
+        .with(|node| node.behavior::<SurfaceNode>().unwrap())
+        .unwrap();
+    assert!(Rc::ptr_eq(&behavior.scanout_buffer().unwrap(), &dyn_buffer));
+    assert!(std::ptr::eq(
+        behavior.texture().unwrap().texture(),
+        imported.texture()
+    ));
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .set_crop(Some(RectF::new(4., 2., 16., 8.)));
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .set_viewport(Some(Size::new(32, 16)));
+    hierarchy.commit(id);
+    assert!(!hierarchy.update_surface_texture(id, &mut RejectCpu));
+    assert_eq!(device.imports, 1);
+    assert!(!buffer.buffer().is_released());
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .attach(None, Point::default());
+    hierarchy.commit(id);
+    assert!(buffer.buffer().is_released());
+    assert!(!hierarchy.update_surface_texture(id, &mut RejectCpu));
+    assert!(behavior.texture().is_none());
+    assert!(behavior.scanout_buffer().is_none());
+    drop(dyn_buffer);
+    drop(buffer);
+    drop(imported);
+    assert_closed(&mut peer);
+}

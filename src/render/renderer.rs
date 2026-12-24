@@ -11,7 +11,7 @@ use super::{
     presentation::{PresentationContent, PresentationSubmission},
     rounded_shape::RoundedShape,
     sync_fence::SyncFence,
-    texture::Texture,
+    texture::{PixelFormat, Texture},
 };
 use lawn_toolkit::base::{
     geometry::{PointF, Rect, RectF, Size, SizeF},
@@ -334,4 +334,38 @@ pub trait Renderer {
             }
         }
     }
+}
+
+/// The original renderer's SHM texture upload methods. Implementations must
+/// consume the client-memory range synchronously while the SIGBUS guard is
+/// held, and must not create Rust references into volatile client storage or
+/// retain the pointer. The concrete native GLES backend uses this narrow
+/// upload interface alongside Renderer.
+#[allow(unsafe_code)]
+pub trait TextureUploader {
+    /// # Safety
+    /// The pointer addresses at least len readable bytes for this call, in the
+    /// described size/stride/format layout. The caller keeps the native SHM
+    /// access guard and buffer claim alive; concurrent client writes remain
+    /// possible.
+    unsafe fn create_texture(
+        &mut self,
+        size: Size,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+    ) -> Option<Box<dyn Texture>>;
+    /// # Safety
+    /// Same memory and lifetime contract as create_texture. Return false if
+    /// the existing texture is not owned/compatible; caller creates a new one.
+    unsafe fn update_texture(
+        &mut self,
+        texture: &dyn Texture,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+        damage: &Region,
+    ) -> bool;
 }

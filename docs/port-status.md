@@ -324,9 +324,25 @@ remaining original Surface metadata are not yet wired. Scene ownership is
 now real for an optionally supplied container; subsequent work must use
 that same scene rather than duplicating it.
 
+## Stage 17 — Original texture update on actual scene nodes
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/surface.cpp (updateTexture, canDeferTextureUpload, deferTextureUpload); compositor.cpp (updateSurfaceTextures) | src/compositor/texture_upload.rs; src/compositor/surface.rs; src/compositor/sub_surface.rs | Apply the real upload result to the attached SurfaceNode. Retain/import DMA-BUF in place and alias scanout buffer lifetime; copied SHM uses existing native guarded access and RAII copy claim, in-place compatible update or texture creation, original surface label, clear/fault/release behavior and hidden single-attachment deferral with extra visibility. Destroyed wl_buffer keeps the last uploaded content; actual null clears texture/scanout/acquire fence. |
+| src/render/renderer.h (createTexture/updateTexture) | src/render/renderer.rs | Narrow TextureUploader contract for concrete native renderer, explicit scoped raw pointer/stride/damage; sealed SurfaceBuffer implementations lend valid volatile SHM only during guard. No Rust slice of client-shared storage and no intermediary CPU buffer in production path. Actual EGL/GLES uploader and GPU validation pending. |
+| tests/surface_test.cpp; tests/dmabuf_test.cpp | tests/surface_texture.rs; tests/dmabuf_buffer.rs | Seven new regressions: actual memfd bytes, partial update, creation/update failure and recovery, deferred hidden copy/extra visibility, shared-buffer release, wl_buffer destruction/null, real SIGBUS on file truncation and discard, adoption of existing Smithay imported texture without CPU upload or reimport. Recording uploader reads actual guarded storage in tests only. |
+
+Validation: 201 locked tests pass (7 new); locked offline check and fmt
+pass. This connects the original texture update logic to the real scene
+nodes. TextureUploader is an interface for the eventual native GL backend,
+not an implemented GPU renderer. The real Linux SIGBUS guard was exercised
+on a truncated SHM fd and Smithay owns the known DMA-BUF plane handles;
+hardware image import, rendering and KMS remain unverified. ContentProducer
+host binding and output-dependent visibility remain pending.
+
 ## Next work
 
-1. Bind actual texture upload (SHM and existing imported textures) to SurfaceNode and port full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Port full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and

@@ -155,6 +155,59 @@ impl SurfaceHierarchy {
         id
     }
 
+    /// The upload guard outlives the &mut Surface map entry. The actual
+    /// renderer consumes guarded SHM or adopts the existing native import.
+    pub fn update_surface_texture(
+        &mut self,
+        id: SurfaceId,
+        renderer: &mut dyn crate::render::renderer::TextureUploader,
+    ) -> bool {
+        let Some(node) = self.surface_node(id) else {
+            return false;
+        };
+        let Some(surface) = self.surface_mut(id) else {
+            return false;
+        };
+        let update = surface.begin_texture_update();
+        node.with(|node| super::texture_upload::apply_texture_update(node, update, renderer))
+            .unwrap_or(false)
+    }
+
+    pub fn can_defer_texture_upload(&self, id: SurfaceId) -> bool {
+        let Some(state) = self.surfaces.get(&id) else {
+            return false;
+        };
+        state.surface.can_defer_copy()
+            && state.node.as_ref().is_some_and(|node| {
+                node.with(|node| node.parent().is_some() && !node.is_effectively_visible())
+                    .unwrap_or(false)
+            })
+            && self.is_mapped(id)
+    }
+
+    /// Original Compositor::updateSurfaceTextures. Only hidden, mapped,
+    /// single-client copied storage can be deferred. Optional extra output
+    /// visibility (animation/capture) forces the original upload path.
+    pub fn update_surface_textures(
+        &mut self,
+        renderer: &mut dyn crate::render::renderer::TextureUploader,
+        extra_visibility: Option<&dyn Fn(&NodeRef) -> bool>,
+    ) {
+        let ids: Vec<_> = self.surfaces.keys().copied().collect();
+        for id in ids {
+            if self.can_defer_texture_upload(id)
+                && !extra_visibility
+                    .is_some_and(|visible| self.surface_node(id).as_ref().is_some_and(visible))
+            {
+                if let Some(surface) = self.surface_mut(id) {
+                    surface.defer_texture_upload();
+                }
+            } else {
+                self.update_surface_texture(id, renderer);
+            }
+        }
+    }
+
     pub fn surface_node(&self, id: SurfaceId) -> Option<NodeRef> {
         self.surfaces
             .get(&id)?
