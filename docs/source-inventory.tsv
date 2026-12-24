@@ -338,16 +338,16 @@ src/render/shape_mask.h	implemented	src/render/shape_mask.rs — ShapeRaster and
 src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
 src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UAPI and fd lifetime; real DRM sync files not tested
 src/render/texture.h	ported	src/render/texture.rs — PixelFormat, virtual size/format, content opacity, debug label and labelled helper; concrete implementation separate
-src/scene/animation_types.h	pending	-
+src/scene/animation_types.h	implemented	src/scene/animation_types.rs — exact source minimize effect enum
 src/scene/damage_tracker.h	ported	src/scene/damage_tracker.rs — original output-local history, cached peek, blur/sample/retention and texture expansion
 src/scene/desk_switch_node.cpp	pending	-
 src/scene/desk_switch_node.h	pending	-
-src/scene/finger_track.cpp	pending	-
-src/scene/finger_track.h	pending	-
-src/scene/genie.cpp	pending	-
-src/scene/genie.h	pending	-
-src/scene/motion.cpp	pending	-
-src/scene/motion.h	pending	-
+src/scene/finger_track.cpp	implemented	src/scene/finger_track.rs — original bounded finger samples, prediction and release velocity
+src/scene/finger_track.h	implemented	src/scene/finger_track.rs — original bounded finger samples, prediction and release velocity
+src/scene/genie.cpp	implemented	src/scene/genie.rs — canonical dock mesh/rise/funnel/squeeze/envelope and reversal
+src/scene/genie.h	implemented	src/scene/genie.rs — canonical dock mesh/rise/funnel/squeeze/envelope and reversal
+src/scene/motion.cpp	implemented	src/scene/motion.rs — source duration scale, Bezier, Tween and closed-form Spring
+src/scene/motion.h	implemented	src/scene/motion.rs — source duration scale, Bezier, Tween and closed-form Spring
 src/scene/node.cpp	ported	src/scene/node.rs; src/scene/node_behavior.rs — source tree/render/capture/retirement hooks, ColorNode/TextureNode; actual EGL renderer pending
 src/scene/node.h	ported	src/scene/node.rs; src/scene/node_behavior.rs — safe ownership, original virtual behavior via downcast-rs
 src/scene/overlay_candidate.cpp	partial	src/scene/overlay_candidate.rs — original flatten, occluded presentation, fullscreen and overlay plan incl blur capture and device rounding; actual WindowAnimation pending
@@ -360,8 +360,8 @@ src/scene/screen_transition_node.cpp	pending	-
 src/scene/screen_transition_node.h	pending	-
 src/scene/slide_out_node.cpp	pending	-
 src/scene/slide_out_node.h	pending	-
-src/scene/snap_preview_node.cpp	pending	-
-src/scene/snap_preview_node.h	pending	-
+src/scene/snap_preview_node.cpp	implemented	src/scene/snap_preview_node.rs — native draw, original entrance curve, capture safety and no input
+src/scene/snap_preview_node.h	implemented	src/scene/snap_preview_node.rs — native draw, original entrance curve, capture safety and no input
 src/scene/surface_node.cpp	partial	src/scene/surface_node.rs — original texture lifetime, color, blur/shape/revisions and draw order; actual Surface-to-scene binding, EGL and KMS import pending
 src/scene/surface_node.h	partial	src/scene/surface_node.rs — typed node behavior, imported texture ownership, metadata, scanout attribute accessor; actual buffer-owned ScanoutBuffer cache and compositor binding; native framebuffer backend pending
 src/scene/wallpaper_node.cpp	pending	-
@@ -954,7 +954,7 @@ tests/fake_renderer.h	pending	-
 tests/foreign_toplevel_list_test.cpp	pending	-
 tests/fractional_scale_pixel_test.cpp	pending	-
 tests/fractional_scale_protocol_test.cpp	pending	-
-tests/genie_test.cpp	pending	-
+tests/genie_test.cpp	implemented	tests/genie.rs — source geometry, envelope, reverse and actual native grid pixel test
 tests/gpu_boost_policy_test.cpp	pending	-
 tests/greetd_backend_test.cpp	pending	-
 tests/gtest_toolkit_main.cpp	pending	-
@@ -1001,7 +1001,7 @@ tests/manual/xdg_client.cpp	pending	-
 tests/manual/xwayland_startup_fault.cpp	pending	-
 tests/menu_shortcut_test.cpp	pending	-
 tests/mirror_transform_test.cpp	pending	-
-tests/motion_test.cpp	pending	-
+tests/motion_test.cpp	implemented	tests/motion.rs — source closed forms, velocity, retargeting, fast tween and preview
 tests/mouse_settings_test.cpp	pending	-
 tests/native_display_delegate_test.cpp	pending	-
 tests/night_light_test.cpp	pending	-

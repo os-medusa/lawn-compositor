@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod animation_types;
 pub mod damage_tracker;
+pub mod finger_track;
+pub mod genie;
+pub mod motion;
 pub mod node;
 pub mod node_behavior;
 pub mod overlay_candidate;
 pub mod scene;
+pub mod snap_preview_node;
 pub mod surface_node;
 pub mod window_visual_node;

@@ -1023,6 +1023,31 @@ Validation: 525 locked tests pass (7 new), one hardware-only ignored;
 fmt/check pass. These are the source WM geometry prerequisites, not a
 running WindowManager or a native Wayland protocol session.
 
+## Stage 61 — Original motion, finger tracking, Genie and snap-preview node
+
+Source curved time functions: duration scale, exact cubic Bezier
+parameter bisection, Tween slope/velocity and shortened fast starts,
+critical/under/overdamped closed-form Spring, retarget preserving
+position/velocity and settling spring. Original FingerTrack bounded
+sample history, out-of-order timestamps, interpolation/prediction,
+velocity recent/release least-squares and stopped assumptions.
+Original minimize-effect enum and Genie: canonical coordinates at all
+four dock sides, rise/clip/envelope, funnel/slide/squeeze, bounded and
+reused mesh storage and reverse restore. Native GL texture-grid
+rendering uses the original renderer, no new effect shader or engine.
+Source SnapPreviewNode: exact inset, centered size and opacity entrance,
+native animated rounded fill/hairlines, same monotonic epoch as output
+scheduler; capture does not start an entrance, no input hit.
+
+21 added tests: source motion velocity and trajectory, retarget,
+under/overdamped, tween curves/fast start, finger interpolation and release;
+Genie endpoint, mesh cap, envelope, rise, path/restore/left dock and shadow
+geometry; actual Mesa texture grid pixels at window and icon endpoints
+and capture-safe snap preview entrance. No WM/Wayland runtime claim.
+
+Validation: 546 locked tests pass (21 new), one hardware-only ignored;
+fmt/check pass.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
