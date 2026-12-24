@@ -1207,3 +1207,14 @@ No handwritten keymap parser or second XKB engine.
 
 Seat, input-device events and actual Wayland client delivery remain
 separate; no custom XKB or libinput reimplementation.
+
+## Stage 72 — Input target geometry, session gate and touchpad click
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/hit_test.h/.cpp | src/input/hit_test.rs; src/compositor/sub_surface.rs | Original root-local committed hierarchy region and reverse parent-sentinel stack traversal, fractional pointer location preserved after flooring only for region containment, subtraction of absolute node origin (including grabs outside content); actual scene reverse stacking, effective visibility, input-target block/acceptsInput and capture-exclusion checks. Recursion through subsurfaces only from parent, native input-method layer priority over the normal container. SurfaceHierarchy retains weak actual scene-container refs, no second scene. |
+| src/input/event_sink.h; src/input/session_gate.h | src/input/event_sink.rs; src/input/session_gate.rs | Original source callback contracts (default unconsumed), restricted input root and optional secure sink; no targeting fallback when restricted and root absent. Seat dispatch and actual lock-screen implementation are separate. |
+| src/input/touchpad_click.h/.cpp | src/input/touchpad_click.rs | Original 45mm horizontal and vertical ellipse, 100ms together threshold, resting 500ms/10mm, bottom thumb zone and origin-based palm edges. Exact source policy, not default libinput finger counting, so it remains for the later device integration. |
+| tests/input_test.cpp (hit-testing model cases); tests/touchpad_click_test.cpp | tests/input_hit_test.rs; tests/touchpad_click.rs | Nine tests use actual committed SHM/surface and scene hierarchy, cropped/scaled viewport, parent/child stack/input regions, capture/blocked/hidden/noninteractive layers, IME priority and restricted root; original recorded physical contact vectors and ellipse boundary. Actual Seat/client event and hardware touchpad tests remain pending. |
+
+No live desktop/hardware input verification claimed.

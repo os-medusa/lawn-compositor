@@ -123,6 +123,7 @@ pub struct SurfaceHierarchy {
     destroying: BTreeMap<SurfaceId, HierarchySurface>,
     roles: BTreeMap<SubSurfaceId, SubSurface>,
     surface_container: Option<NodeRef>,
+    input_method_container: Option<NodeRef>,
     placement_index: usize,
     surface_by_node: BTreeMap<DamageId, SurfaceId>,
 }
@@ -134,6 +135,24 @@ impl SurfaceHierarchy {
         let mut result = Self::default();
         result.surface_container = Some(container.reference());
         result
+    }
+
+    pub fn surface_container(&self) -> Option<NodeRef> {
+        self.surface_container
+            .as_ref()
+            .filter(|n| n.is_alive())
+            .cloned()
+    }
+    /// The actual input-method layer is provided by the scene owner, not
+    /// independently constructed by hit testing.
+    pub fn set_input_method_container(&mut self, container: Option<&NodeView>) {
+        self.input_method_container = container.map(NodeView::reference);
+    }
+    pub fn input_method_container(&self) -> Option<NodeRef> {
+        self.input_method_container
+            .as_ref()
+            .filter(|n| n.is_alive())
+            .cloned()
     }
 
     pub fn create_surface(&mut self) -> SurfaceId {

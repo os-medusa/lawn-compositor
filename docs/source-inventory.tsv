@@ -219,10 +219,10 @@ src/input/dbus_export.cpp	pending	-
 src/input/dbus_export.h	pending	-
 src/input/drag.cpp	pending	-
 src/input/drag.h	pending	-
-src/input/event_sink.h	pending	-
+src/input/event_sink.h	implemented	src/input/event_sink.rs — original consumption/default callbacks
 src/input/gesture_filter.h	pending	-
-src/input/hit_test.cpp	pending	-
-src/input/hit_test.h	pending	-
+src/input/hit_test.cpp	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate
+src/input/hit_test.h	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate
 src/input/input_manager.cpp	pending	-
 src/input/input_manager.h	pending	-
 src/input/input_method_settings.cpp	pending	-
@@ -251,14 +251,14 @@ src/input/relative_pointer_delegate.h	pending	-
 src/input/seat.cpp	pending	-
 src/input/seat.h	pending	-
 src/input/seat_observer.h	pending	-
-src/input/session_gate.h	pending	-
+src/input/session_gate.h	implemented	src/input/session_gate.rs — original restricted root/focus/activation/secure sink interface
 src/input/shortcuts_inhibition.cpp	pending	-
 src/input/shortcuts_inhibition.h	pending	-
 src/input/touch.cpp	pending	-
 src/input/touch.h	pending	-
 src/input/touch_delegate.h	pending	-
-src/input/touchpad_click.cpp	pending	-
-src/input/touchpad_click.h	pending	-
+src/input/touchpad_click.cpp	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
+src/input/touchpad_click.h	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
 src/input/touchpad_settings.cpp	pending	-
 src/input/touchpad_settings.h	pending	-
 src/input/touchscreen_settings.cpp	pending	-
@@ -1094,7 +1094,7 @@ tests/temporary_directory.h	pending	-
 tests/text_test.cpp	pending	-
 tests/texture_grid_test.cpp	pending	-
 tests/touch_test.cpp	pending	-
-tests/touchpad_click_test.cpp	pending	-
+tests/touchpad_click_test.cpp	ported	tests/touchpad_click.rs — original recorded two-finger cases, ellipse, moving/resting thumb and palm edge
 tests/touchpad_settings_test.cpp	pending	-
 tests/touchscreen_settings_test.cpp	pending	-
 tests/viewporter_pixel_test.cpp	pending	-
