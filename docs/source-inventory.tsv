@@ -69,11 +69,11 @@ src/backend/drm/drm_configuration_planner.cpp	pending	-
 src/backend/drm/drm_configuration_planner.h	pending	-
 src/backend/drm/drm_cursor.cpp	pending	-
 src/backend/drm/drm_cursor.h	pending	-
-src/backend/drm/drm_device.cpp	pending	-
+src/backend/drm/drm_device.cpp	partial	src/backend/drm/drm_device_api.rs — native unshared PRIME/GEM/AddFB2/CLOSEFB/RMFB; full device, atomic event and dumb/GBM paths pending
 src/backend/drm/drm_device.h	pending	-
-src/backend/drm/drm_device_api.h	partial	src/backend/drm/drm_device_api.rs — atomic property collection and native drm-rs builder; device/framebuffer/event-token backend pending
-src/backend/drm/drm_framebuffer.cpp	pending	-
-src/backend/drm/drm_framebuffer.h	pending	-
+src/backend/drm/drm_device_api.h	partial	src/backend/drm/drm_device_api.rs — atomic property collection/native builder and unshared PRIME device contract; shared GBM/dumb/atomic event backend pending
+src/backend/drm/drm_framebuffer.cpp	partial	src/backend/drm/drm_framebuffer.rs — non-shared PRIME import and per-device handle lifetime; GBM/dumb path pending
+src/backend/drm/drm_framebuffer.h	partial	src/backend/drm/drm_framebuffer.rs — cached PRIME framebuffer RAII; GBM/dumb path pending
 src/backend/drm/drm_hotplug_monitor.cpp	pending	-
 src/backend/drm/drm_hotplug_monitor.h	pending	-
 src/backend/drm/drm_mode_fallback_planner.cpp	pending	-
@@ -1030,7 +1030,7 @@ tests/protocol_interfaces.h	pending	-
 tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
-tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs — per-device import/replacement/failed marker and buffer lifetime; actual DRM controller tests pending
+tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM, controller/GBM/dumb tests pending
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-

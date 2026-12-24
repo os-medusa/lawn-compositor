@@ -53,3 +53,123 @@ impl AtomicRequest {
         Ok(native)
     }
 }
+
+/// Raw AddFB2 parameters, preserving the driver's FourCC and per-plane values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FramebufferParams {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub modifier: u64,
+    pub plane_count: usize,
+    pub handles: [u32; 4],
+    pub strides: [u32; 4],
+    pub offsets: [u32; 4],
+}
+
+impl FramebufferParams {
+    pub fn modifier_arguments(&self) -> ([u64; 4], u32) {
+        let mut modifiers = [0; 4];
+        let mut flags = 0;
+        if self.modifier != u64::from(smithay::backend::allocator::Modifier::Invalid) {
+            modifiers[..self.plane_count.min(4)].fill(self.modifier);
+            flags = drm_ffi::DRM_MODE_FB_MODIFIERS;
+        }
+        (modifiers, flags)
+    }
+}
+
+/// The non-GBM-shared file's native GEM/FB operations. The GBM-shared path
+/// requires a separate import that lets Mesa keep ownership of its handles.
+pub trait PrimeFramebufferDevice {
+    fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32>;
+    fn close_handle(&self, handle: u32) -> bool;
+    fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32>;
+    fn remove_framebuffer(&self, framebuffer_id: u32) -> bool;
+}
+
+/// Uses the actual Smithay DRM reexport and accepts a Smithay DrmDeviceFd.
+/// Construct only for a DRM file that does NOT share GEM handles with Mesa/GBM.
+pub struct NativePrimeDevice<D: smithay::reexports::drm::control::Device> {
+    device: D,
+}
+impl<D: smithay::reexports::drm::control::Device> NativePrimeDevice<D> {
+    pub fn new_unshared(device: D) -> Self {
+        Self { device }
+    }
+}
+impl<D: smithay::reexports::drm::control::Device> PrimeFramebufferDevice for NativePrimeDevice<D> {
+    fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+        self.device.prime_fd_to_buffer(fd).ok().map(u32::from)
+    }
+    fn close_handle(&self, handle: u32) -> bool {
+        from_u32(handle).is_some_and(|handle| self.device.close_buffer(handle).is_ok())
+    }
+    fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32> {
+        let (modifiers, flags) = params.modifier_arguments();
+        let add = |modifiers: &[u64; 4], flags| {
+            drm_ffi::mode::add_fb2(
+                self.device.as_fd(),
+                params.width,
+                params.height,
+                params.format,
+                &params.handles,
+                &params.strides,
+                &params.offsets,
+                modifiers,
+                flags,
+            )
+            .ok()
+            .map(|fb| fb.fb_id)
+        };
+        // The same buffer may register without the modifier flag on an
+        // older driver. Preserve the original declared metadata.
+        add(&modifiers, flags).or_else(|| if flags != 0 { add(&[0; 4], 0) } else { None })
+    }
+    fn remove_framebuffer(&self, framebuffer_id: u32) -> bool {
+        if framebuffer_id == 0 {
+            return true;
+        }
+        // CLOSEFB leaves the last frame visible. drm-rs 0.14.1 only exposes
+        // RMFB, which may switch off the plane; use the exact missing ioctl.
+        native::close_framebuffer(self.device.as_fd(), framebuffer_id)
+            || from_u32(framebuffer_id)
+                .is_some_and(|handle| self.device.destroy_framebuffer(handle).is_ok())
+    }
+}
+
+#[allow(unsafe_code)]
+mod native {
+    use std::{
+        io,
+        os::fd::{AsRawFd, BorrowedFd},
+    };
+    #[repr(C)]
+    struct DrmModeCloseFb {
+        fb_id: u32,
+        pad: u32,
+    }
+    // Linux drm.h: DRM_IOWR(0xD0, struct drm_mode_closefb), available
+    // from Linux 6.8. Kept narrowly scoped because drm-ffi has no wrapper.
+    const CLOSEFB: libc::Ioctl = libc::_IOWR::<DrmModeCloseFb>(b'd' as u32, 0xd0);
+    const _: () = assert!(std::mem::size_of::<DrmModeCloseFb>() == 8);
+    pub fn close_framebuffer(fd: BorrowedFd<'_>, framebuffer_id: u32) -> bool {
+        let mut request = DrmModeCloseFb {
+            fb_id: framebuffer_id,
+            pad: 0,
+        };
+        // SAFETY: the owned file is borrowed for the synchronous ioctl and
+        // request has the exact Linux UAPI layout and zero reserved field.
+        loop {
+            if unsafe { libc::ioctl(fd.as_raw_fd(), CLOSEFB, &mut request) } == 0 {
+                return true;
+            }
+            if !matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EINTR | libc::EAGAIN)
+            ) {
+                return false;
+            }
+        }
+    }
+}

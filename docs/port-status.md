@@ -419,6 +419,21 @@ The pinned DRM builder lacks page-flip user_data in its atomic_commit API;
 preserve the original event-token model or an equivalent CRTC-aware
 dispatch when integrating the real controller.
 
+## Stage 23 — Native non-shared PRIME framebuffer import
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_device_api.h; drm_device.cpp (PRIME/GEM, addFramebuffer/removeFramebuffer) | src/backend/drm/drm_device_api.rs | Native Smithay drm-rs PRIME and GEM calls, drm-ffi raw AddFB2 ensures exact format, layout and modifiers (including older driver retry without flag). CLOSEFB is not exposed by pinned drm-rs/drm-ffi, so narrowly scoped Linux 6.8 UAPI ioctl preserves last-frame behavior with original RMFB fallback. |
+| src/backend/drm/drm_framebuffer.h/.cpp (fromDmaBuf non-shared path); scanout_controller.cpp (framebufferFor) | src/backend/drm/drm_framebuffer.rs | Stable per-DRM-file identity and weak registry of GEM-handle Rc guards, exact layout and failure cleanup. Cache owns framebuffer on actual ScanoutBuffer; one import or cached failure per device, even across cloned controllers. Framebuffer removed before shared handle releases; owns device until all imports are gone. |
+| tests/scanout_test.cpp (import and lifetime subset) | tests/drm_framebuffer.rs | 8 regressions: exact descriptor layout, successful/failed cache, duplicate GEM handles across planes and framebuffers, teardown order and partial failure, device isolation, invalid size/plane count, exact modifier policy and real native ioctl failure on socket. |
+
+Validation: 274 locked tests pass (8 new); locked offline check and fmt
+pass. The original shared renderer/GBM-file import must not use the PRIME
+importer: Mesa owns those GEM handles. Native GBM BO import and dumb-copy
+framebuffer path remain pending. No /dev/dri is exposed in the test cloud;
+native ioctl success, actual screen content and hardware KMS remain
+unverified. Original atomic controller still needs integration.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
