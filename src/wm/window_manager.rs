@@ -11,6 +11,7 @@ use super::{
     mru_window_tracker::MruWindowTracker,
     placement::{Placement, adjust_bounds_to_ensure_minimum_visibility, adjust_bounds_to_fit},
     shell_surface::ShellSurface,
+    toplevel_event_handler::{DragResult, ToplevelEventHandler},
     transient_manager::TransientManager,
     types::{FocusPolicy, InsetsExt, PanelBehavior, ScreenEdge, WindowRole, WindowType},
     window::{Window, WindowHost},
@@ -128,6 +129,7 @@ pub struct WindowManager {
     activation: OnceCell<Rc<Activation>>,
     modality: OnceCell<WindowModalityController>,
     mru: OnceCell<Rc<MruWindowTracker>>,
+    event_handler: OnceCell<Rc<ToplevelEventHandler>>,
     owned: RefCell<Vec<Rc<Window>>>,
     stacking: WindowStacking,
     frame_provider: RefCell<Option<Rc<dyn FrameProvider>>>,
@@ -168,6 +170,7 @@ impl WindowManager {
             activation: OnceCell::new(),
             modality: OnceCell::new(),
             mru: OnceCell::new(),
+            event_handler: OnceCell::new(),
             owned: RefCell::default(),
             stacking: WindowStacking::new(),
             frame_provider: RefCell::default(),
@@ -205,6 +208,12 @@ impl WindowManager {
         );
         assert!(manager.mru.set(mru).is_ok());
         assert!(manager.activation.set(activation).is_ok());
+        assert!(
+            manager
+                .event_handler
+                .set(ToplevelEventHandler::new(&manager))
+                .is_ok()
+        );
         manager
     }
     pub fn add_observer(&self, observer: &Rc<dyn WindowManagerObserver>) -> ManagerObserverId {
@@ -242,6 +251,26 @@ impl WindowManager {
                 .and_then(|e| e.observer.upgrade());
             if let Some(observer) = observer {
                 f(observer.as_ref(), t);
+            }
+        }
+    }
+    pub(crate) fn surface_dispatcher(&self) -> SurfaceDispatcher {
+        self.dispatcher.clone()
+    }
+    pub fn seat(&self) -> Option<Rc<Seat>> {
+        self.seat.clone()
+    }
+    pub fn event_handler(&self) -> &Rc<ToplevelEventHandler> {
+        self.event_handler.get().unwrap()
+    }
+    pub fn on_frame_started(&self, t: &mut SurfaceHierarchy) {
+        self.event_handler().on_frame_started(t);
+    }
+    pub fn cancel_interactions(&self, t: &mut SurfaceHierarchy) {
+        self.event_handler().complete_drag(t, DragResult::Success);
+        for w in self.windows() {
+            if let Some(frame) = w.frame() {
+                frame.cancel_press();
             }
         }
     }
@@ -983,6 +1012,7 @@ impl WindowManager {
         };
         self.remember_placement(t, w);
         self.stacking.remove(w);
+        self.event_handler().on_window_removing(t, w);
         self.hidden_docks.borrow_mut().remove(&w.id());
         TransientManager::window_destroying(t, w);
         if self

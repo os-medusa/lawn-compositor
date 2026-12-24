@@ -1661,3 +1661,12 @@ arbitrary Wayland applications through the complete protocol.
 The model now supports popup lifecycle and explicit grab operations. The
 native protocol adapter and full source pointer/input handler still must
 wire these operations before production XDG shell registration.
+
+## Stage 111 — Source WindowResizer, SnapDragController and ToplevelEventHandler
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_resizer.h/.cpp | src/wm/window_resizer.rs | Original move and all eight resize edges, rounded pointer deltas, opposite-edge pinning and min/max/work-area clamp, restore drag threshold and relative pointer anchor, actual Window mutation/revert. |
+| src/wm/snap_drag_controller.h/.cpp | src/wm/snap_drag_controller.rs | Original top-edge eligibility and 200 ms dwell/16 px reset, side constraints, native Toolkit Timer and actual SnapPreviewNode in scene under dragged window, source preview colors/lifecycle. |
+| src/wm/toplevel_event_handler.h/.cpp; shell_surface.cpp (move/resize requests); window_manager.cpp | src/wm/toplevel_event_handler.rs; shell_surface.rs; window_manager.rs | Actual source manager-owned handler, drag lifecycle, pointer/touch-specific capture, Seat cursor override/clear pointer focus/touch takeover, source restore drag crossfade, maximize/snap settle and Escape revert. Scene-backed resize retains latest pointer move, explicit source frame-start hook and 50 ms native fallback; real compositor frame-signal hookup and full WindowManager event routing remain separate. Actual ShellSurface start move/resize uses live Seat and configures source active resize edge. |
+| tests/wm_test.cpp; tests/shell_surface_test.cpp | tests/wm_drag.rs; tests/shell_surface.rs | Nine additional real manager/scene/Seat/ShellSurface tests for source move and resize constraints, tiled restore, snapped edges, preview order, dwell, latest-motion coalescing at frame/release/native timer, content anchors and touch contact. Native XDG serial authentication and complete compositor input event routing remain pending. |

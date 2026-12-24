@@ -87,7 +87,6 @@ pub struct ShellSurface {
     needs_configure: Cell<bool>,
     origin: Cell<Point>,
     resize_edge: Cell<ResizeEdge>,
-    configure_resize_edge: Cell<ResizeEdge>,
     has_decoration: Cell<bool>,
     requested_mode: Cell<Option<DecorationMode>>,
     has_dialog_object: Cell<bool>,
@@ -149,7 +148,6 @@ impl ShellSurface {
             needs_configure: Cell::new(false),
             origin: Cell::default(),
             resize_edge: Cell::default(),
-            configure_resize_edge: Cell::default(),
             has_decoration: Cell::new(false),
             requested_mode: Cell::new(None),
             has_dialog_object: Cell::new(false),
@@ -838,7 +836,15 @@ impl ShellSurface {
             state.maximizable = w.is_resizable();
             state.suspended = w.state().is_minimized() || w.is_hidden() || w.is_desk_hidden();
             if state.resizing {
-                edge = self.configure_resize_edge.get();
+                if let Some(manager) = self.manager() {
+                    if manager
+                        .event_handler()
+                        .dragged_window()
+                        .is_some_and(|dragged| dragged.id() == w.id())
+                    {
+                        edge = manager.event_handler().dragged_edge();
+                    }
+                }
             }
         } else {
             state.state_type = self.initial_state.get();
@@ -853,8 +859,52 @@ impl ShellSurface {
                 .send(serial, origin, edge, state, None);
         }
     }
-    pub fn set_configure_resize_edge(&self, edge: ResizeEdge) {
-        self.configure_resize_edge.set(edge);
+    pub fn start_move(
+        &self,
+        t: &mut SurfaceHierarchy,
+        by_touch: bool,
+        contact: Option<i32>,
+    ) -> bool {
+        let Some((w, m)) = self.window().zip(self.manager()) else {
+            return false;
+        };
+        let Some(seat) = m.seat() else {
+            return false;
+        };
+        if by_touch {
+            let Some(point) = seat.touch_point_on(t, w.root_surface(), contact) else {
+                return false;
+            };
+            m.event_handler()
+                .begin_move(t, &w, point.location, Some(point.id))
+        } else {
+            m.event_handler()
+                .begin_move(t, &w, seat.pointer_location(), None)
+        }
+    }
+    pub fn start_resize(
+        &self,
+        t: &mut SurfaceHierarchy,
+        edge: ResizeEdge,
+        by_touch: bool,
+        contact: Option<i32>,
+    ) -> bool {
+        let Some((w, m)) = self.window().zip(self.manager()) else {
+            return false;
+        };
+        let Some(seat) = m.seat() else {
+            return false;
+        };
+        if by_touch {
+            let Some(point) = seat.touch_point_on(t, w.root_surface(), contact) else {
+                return false;
+            };
+            m.event_handler()
+                .begin_resize(t, &w, edge, point.location, Some(point.id))
+        } else {
+            m.event_handler()
+                .begin_resize(t, &w, edge, seat.pointer_location(), None)
+        }
     }
     fn update_size_constraints(&self, t: &mut SurfaceHierarchy) {
         let Some(w) = self.window() else {

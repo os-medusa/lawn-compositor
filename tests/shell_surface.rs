@@ -895,3 +895,66 @@ fn source_popup_parent_drop_and_grab_callback_chain_teardown() {
     assert!(!f.manager.has_popup_grabs());
     assert_eq!(f.manager.windows().len(), 1);
 }
+
+#[test]
+fn source_resize_from_left_preserves_committed_pixels_until_ack_and_buffer() {
+    use lawn_compositor::wm::types::ResizeEdge;
+    use lawn_toolkit::base::geometry::PointF;
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(300, 200));
+    f.edit(|t| {
+        let w = s.window().unwrap();
+        let root = s.root_surface().unwrap();
+        w.set_bounds(t, Rect::new(400, 100, 300, 200));
+        f.seat
+            .on_pointer_motion(t, 1, PointF::new(400., 200.), None);
+        assert!(s.start_resize(t, ResizeEdge::Left, false, None));
+        assert!(r.last().1.resizing);
+        let h = f.manager.event_handler();
+        h.on_pointer_motion(t, PointF::new(350., 200.));
+        assert_eq!(w.bounds(), Rect::new(350, 100, 350, 200));
+        assert_eq!(
+            t.surface_node(root)
+                .unwrap()
+                .with(|n| n.absolute_position()),
+            Some(Point::new(400, 100))
+        );
+        assert!(s.acknowledge_configure(r.last().0));
+        f.attach(t, &s, Size::new(350, 200));
+        t.commit(root);
+        assert_eq!(
+            t.surface_node(root)
+                .unwrap()
+                .with(|n| n.absolute_position()),
+            Some(Point::new(350, 100))
+        );
+        h.on_pointer_button_released(t);
+        assert!(!r.last().1.resizing);
+    });
+}
+#[test]
+fn source_shell_touch_move_uses_live_contact_and_ignores_wrong_contact() {
+    use lawn_toolkit::base::geometry::PointF;
+    let f = Fixture::with_scene(true);
+    let (s, r) = f.shell();
+    f.map(&s, &r, Size::new(300, 200));
+    f.edit(|t| {
+        let w = s.window().unwrap();
+        w.set_bounds(t, Rect::new(100, 100, 300, 200));
+        assert!(!s.start_move(t, true, Some(6)));
+        f.seat.on_touch_down(t, 1, 5, PointF::new(150., 120.));
+        assert!(!s.start_move(t, true, Some(6)));
+        assert!(s.start_move(t, true, Some(5)));
+        let h = f.manager.event_handler();
+        assert!(h.is_touch_drag());
+        assert!(!h.on_touch_motion(t, 6, PointF::new(250., 220.)));
+        assert_eq!(w.bounds(), Rect::new(100, 100, 300, 200));
+        assert!(h.on_pointer_motion(t, PointF::new(400., 400.)));
+        assert_eq!(w.bounds(), Rect::new(100, 100, 300, 200));
+        assert!(h.on_touch_motion(t, 5, PointF::new(250., 220.)));
+        assert_eq!(w.bounds(), Rect::new(200, 200, 300, 200));
+        assert!(h.on_touch_up(t, 5));
+        assert!(!h.is_dragging());
+    });
+}

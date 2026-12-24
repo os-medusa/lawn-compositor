@@ -818,22 +818,22 @@ src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
 src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
 src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
-src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role lifecycle and grab linkage; XDG native, interactive drag and named output pending
-src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role lifecycle and grab linkage; XDG native, interactive drag and named output pending
+src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize; XDG native and named output pending
+src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize; XDG native and named output pending
 src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag pending
 src/wm/shell_surface_popup.cpp	implemented	src/wm/shell_surface.rs — original popup parent/child geometry, configure/reposition, lifecycle and manager grabs
 src/wm/show_desktop_controller.cpp	pending	-
 src/wm/show_desktop_controller.h	pending	-
-src/wm/snap_drag_controller.cpp	pending	-
-src/wm/snap_drag_controller.h	pending	-
+src/wm/snap_drag_controller.cpp	implemented	src/wm/snap_drag_controller.rs — actual Window snap policy/native dwell and scene preview
+src/wm/snap_drag_controller.h	implemented	src/wm/snap_drag_controller.rs — actual Window snap policy/native dwell and scene preview
 src/wm/stacking.cpp	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
 src/wm/stacking.h	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
 src/wm/status_items.cpp	pending	-
 src/wm/status_items.h	pending	-
 src/wm/toplevel_drag.cpp	pending	-
 src/wm/toplevel_drag.h	pending	-
-src/wm/toplevel_event_handler.cpp	pending	-
-src/wm/toplevel_event_handler.h	pending	-
+src/wm/toplevel_event_handler.cpp	partial	src/wm/toplevel_event_handler.rs — original actual manager drag lifecycle/seat/animation/resize frame hook and timer; native compositor frame and input routing pending
+src/wm/toplevel_event_handler.h	partial	src/wm/toplevel_event_handler.rs — original actual manager drag lifecycle/seat/animation/resize frame hook and timer; native compositor frame and input routing pending
 src/wm/transient_manager.cpp	partial	src/wm/transient_manager.rs — source ordered weak links, cycle checks, detach and observer hooks; real manager integration pending
 src/wm/transient_manager.h	partial	src/wm/transient_manager.rs — source ordered weak links, cycle checks, detach and observer hooks; real manager integration pending
 src/wm/types.cpp	implemented	src/wm/types.rs — original WM type/role/edge labels
@@ -850,8 +850,8 @@ src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs
 src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
 src/wm/window_positioner.cpp	implemented	src/wm/window_positioner.rs — original source same-app eligible reference, fixed-size transient placement and cascade/work-area geometry
 src/wm/window_positioner.h	implemented	src/wm/window_positioner.rs — original source same-app eligible reference, fixed-size transient placement and cascade/work-area geometry
-src/wm/window_resizer.cpp	pending	-
-src/wm/window_resizer.h	pending	-
+src/wm/window_resizer.cpp	implemented	src/wm/window_resizer.rs — source move and eight resize edges, restore threshold and geometry clamp
+src/wm/window_resizer.h	implemented	src/wm/window_resizer.rs — source move and eight resize edges, restore threshold and geometry clamp
 src/wm/window_shadow.h	pending	-
 src/wm/window_snap.cpp	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
 src/wm/window_snap.h	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
@@ -1113,7 +1113,7 @@ tests/window_icon_test.cpp	pending	-
 tests/window_visual_pixel_test.cpp	partial	tests/window_visual_node.rs — original physical hairline five scales, native clip/dim/snap/cache; WM integration pending
 tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs, tests/wm_window.rs — continuous/circular shape, revision and actual Window visual geometry, frame, modality and role policy; concrete manager and theme integration pending
 tests/window_visual_toolkit_test.cpp	pending	-
-tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs, tests/wm_activation.rs, tests/wm_manager.rs — placement/snap/state/restore/activation, actual manager/Seat/scene, metadata/sheets, output zones, borrowed focus and hide application; full input/display/desk integration pending
+tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs, tests/wm_activation.rs, tests/wm_manager.rs, tests/wm_drag.rs — actual placement/state/activation/manager/Seat/scene, metadata/visibility and source drag/dwell/preview; full input/display/desk integration pending
 tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-
