@@ -363,19 +363,37 @@ impl DrmFramebufferImporter {
     ) -> Option<FramebufferInfo> {
         let size = bo.size();
         let format = bo.format();
-        if let Some(existing) = bo.framebuffer_mut() {
+        let (info, replacement) =
+            self.copy_for_buffer_slot(bo.framebuffer_mut(), size, format, pixels, stride)?;
+        if let Some(fb) = replacement {
+            bo.keep(fb);
+        }
+        Some(info)
+    }
+    /// Shared copy policy for both direct pixel input and a live mapped GBM
+    /// BO. The latter temporarily takes its typed userdata so the mapping
+    /// can be borrowed independently, without another CPU frame copy.
+    pub(super) fn copy_for_buffer_slot(
+        &self,
+        existing: Option<&mut DrmFramebuffer>,
+        size: Size,
+        format: u32,
+        pixels: &[u8],
+        stride: u32,
+    ) -> Option<(FramebufferInfo, Option<DrmFramebuffer>)> {
+        if let Some(existing) = existing {
             if existing.device_id() == self.device_id()
                 && existing.is_dumb()
                 && existing.info().size == size
                 && existing.info().format == format
             {
-                return existing.fill(pixels, stride).then(|| existing.info());
+                return existing
+                    .fill(pixels, stride)
+                    .then(|| (existing.info(), None));
             }
         }
         let fb = self.from_pixels(size, pixels, stride, format)?;
-        let info = fb.info();
-        bo.keep(fb);
-        Some(info)
+        Some((fb.info(), Some(fb)))
     }
     /// Source ScanoutController::framebufferFor: failed imports are cached
     /// as well as successful ones, and never disturb the renderer import.

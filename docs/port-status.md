@@ -660,6 +660,17 @@ Validation: 414 locked tests pass (2 new); locked offline check and fmt
 pass. Native renderer target lifecycle, configuration transactions and actual
 Wayland integration remain.
 
+## Stage 41 — Native GBM output surface and composited buffer transfer
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_output.cpp (createSurface, acquireComposited) | src/backend/drm/gbm_surface.rs; composited_buffer.rs | Actual pinned GBM crate reexported by Smithay: original SCANOUT+RENDERING flags, forced/foreign linear preference, foreign retry without linear, explicit selected-primary modifiers (raw values preserved), RENDERING-only then zero flags. Surface retains the original GBM/DRM fd owner; typed locked front BO retains both the native surface and exact descriptor until submitted frame retirement. Native acquire after one successful EGL swap, direct native FB registration or foreign DMA-BUF import, then only source-supported bounded 32-bit CPU copy with GPU finish before map. Cache preserves old FB on failed copy; no extra full-frame staging allocation. |
+| tests/drm_output_test.cpp (allocation and transfer paths), tests/drm_framebuffer.rs | gbm_surface.rs module tests and drm_framebuffer.rs | Six regressions exercise source fallback order, forced linear, exact modifier payload, direct/foreign ownership and CPU fallback, no oversized/unsupported copy, failure state reset and reuse. Allocation/transfer recording tests; actual GBM success and EGL window swap require native DRM hardware. |
+
+Validation: 420 locked tests pass (6 new); check and fmt pass. The real
+GBM surface and framebuffer acquisition path is present, but safe EGL
+swap pairing, real EGL target/renderer and scene integration remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

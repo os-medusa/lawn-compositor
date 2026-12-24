@@ -3082,3 +3082,126 @@ fn native_mode_blob_failure_prevents_draw_and_retry_destroys_previous() {
     assert!(destroyed < created);
     assert_eq!(prop(&commits(&f.device)[0].0, CRTC, MODE_ID), Some(1001));
 }
+
+use lawn_compositor::backend::drm::{
+    composited_buffer::CompositedTransferState, drm_multi_device_planner::CrossGpuTransfer,
+};
+
+#[test]
+fn composited_acquire_uses_direct_registration_without_foreign_fallback() {
+    let dev = FakeDevice::new(vec![]);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let mut transfer = CompositedTransferState::default();
+    let mut bo = FakeRendererBo::new(Size::new(64, 48), XRGB, 1);
+    let primary = transfer
+        .transfer(&mut bo, &importer, PRIMARY, false, |_, _| {
+            panic!("direct registration must not copy")
+        })
+        .unwrap();
+    assert_eq!(primary.plane_id, PRIMARY);
+    assert_eq!(primary.framebuffer_id, 100);
+    assert_eq!(primary.format, XRGB);
+    assert_eq!(primary.display_rect, Rect::from(SIZE));
+    assert_eq!(primary.source_rect, Rect::from(SIZE));
+    assert!(!primary.is_direct_scanout()); // compositor-owned storage
+    assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::Direct));
+    assert!(!transfer.transfer_unavailable());
+    assert_eq!(bo.exports.get(), 0);
+    dev.fail_add.set(true);
+    let mut failed = FakeRendererBo::new(SIZE, XRGB, 1);
+    assert!(
+        transfer
+            .transfer(&mut failed, &importer, PRIMARY, false, |_, _| {
+                panic!("local addFB failure does not try DMA-BUF or CPU")
+            })
+            .is_none()
+    );
+    assert!(!transfer.transfer_unavailable());
+    assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::Direct));
+}
+
+#[test]
+fn composited_acquire_foreign_import_then_bounded_cpu_copy_and_reuse() {
+    let dev = FakeDevice::new(vec![Some(7), None, None]);
+    dev.dumb_info.set(Some(DumbBufferInfo {
+        handle: 8,
+        stride: 16,
+        size: 64,
+    }));
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let mut transfer = CompositedTransferState::default();
+    let mut imported = FakeRendererBo::new(SIZE, XRGB, 1);
+    let primary = transfer
+        .transfer(&mut imported, &importer, PRIMARY, true, |_, _| {
+            panic!("successful import must not finish or copy")
+        })
+        .unwrap();
+    assert_eq!(primary.framebuffer_id, 100);
+    assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::DmaBufImport));
+    let mut bo = FakeRendererBo::new(Size::new(4, 4), Fourcc::Argb8888 as u32, 1);
+    for pixel in [7, 9] {
+        let primary = transfer
+            .transfer(&mut bo, &importer, PRIMARY, true, |bo, importer| {
+                assert_eq!(dev.events().last(), Some(&Event::Prime));
+                // This closure is the native finish + map boundary.
+                importer.copy_for_buffer(bo, &[pixel; 64], 16)
+            })
+            .unwrap();
+        assert_eq!(primary.framebuffer_id, 101);
+        assert_eq!(primary.format, Fourcc::Argb8888 as u32);
+        assert_eq!(primary.display_rect, Rect::from(Size::new(4, 4)));
+        assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::CpuCopy));
+        assert!(!transfer.transfer_unavailable());
+        assert_eq!(
+            dev.events().last(),
+            Some(&Event::UnmapDumb(vec![pixel; 64]))
+        );
+    }
+    assert_eq!(
+        dev.events()
+            .iter()
+            .filter(|e| matches!(e, Event::CreateDumb(..)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn composited_acquire_rejects_unsupported_or_oversized_cpu_copy_and_resets_failure() {
+    let dev = FakeDevice::new(vec![None, None, None, Some(7)]);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let mut transfer = CompositedTransferState::default();
+    for (size, format) in [(SIZE, Fourcc::Nv12 as u32), (Size::new(3841, 2160), XRGB)] {
+        let mut bo = FakeRendererBo::new(size, format, 1);
+        assert!(
+            transfer
+                .transfer(&mut bo, &importer, PRIMARY, true, |_, _| {
+                    panic!("unsupported format or >4K copy")
+                })
+                .is_none()
+        );
+        assert!(transfer.transfer_unavailable());
+        assert_eq!(transfer.last_route(), None);
+    }
+    let mut bo = FakeRendererBo::new(SIZE, XRGB, 1);
+    let mut copied = false;
+    assert!(
+        transfer
+            .transfer(&mut bo, &importer, PRIMARY, true, |_, _| {
+                copied = true;
+                None
+            })
+            .is_none()
+    );
+    assert!(copied);
+    assert!(transfer.transfer_unavailable());
+    assert!(
+        transfer
+            .transfer(&mut bo, &importer, PRIMARY, true, |_, _| {
+                panic!("recovered import")
+            })
+            .is_some()
+    );
+    assert!(!transfer.transfer_unavailable());
+    assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::DmaBufImport));
+}
