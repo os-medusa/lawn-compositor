@@ -21,5 +21,6 @@ pub mod wm_event;
 pub mod work_area;
 
 pub mod window_manager;
+pub mod window_manager_observer;
 mod window_manager_stacking;
 pub mod window_positioner;

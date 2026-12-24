@@ -1592,3 +1592,15 @@ display and desk activation, keyboard focus, pointer target and native inputs.
 The actual WindowManager is now a host for the ported Window and its
 controllers, but the native XDG shell protocol and multi-output / desktop /
 input integration are still separate. Do not advertise an incomplete global.
+
+## Stage 105 — Shell metadata, sheet placement, output/zone signals and borrowed focus
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_manager.h/.cpp (ShellWindowMetadata, attachSheet and source signal/keyboard/application subsets) | src/wm/window_manager.rs; window_manager_observer.rs | Original shell properties applied before first placement/windowAdded, actual root-only updates, desktop/panel/dock origin, sheet attachment checks and actual presented parent geometry, persistent mapped role after metadata removal and safe surface-death cleanup. Actual weak manager observer membership for source window/activation/movement/pointer-target/output/exclusive-zone signals, synchronous live hierarchy. Single-output source resting/placement work areas and yielding zones, dock hidden placement, original output area fallback name and scale, borrowed Seat keyboard grab with hide/death/picker release. Original application grouping (resolver, ASCII case-insensitive id, pid fallback, skip-taskbar exclusions), hide/unhide/hide-others. Multi-output hotplug, concrete shell/dock/input/desk/keyboard popup controllers, application quit and prompt, and private shell wire protocol remain separate. |
+| tests/wm_test.cpp | tests/wm_manager.rs | Six additional native tests: actual sheet follows parent committed content/geometry/size/visibility, forbidden shell/popup/self parent, pre-add metadata and root updates/destruction, yielding zone and resting-vs-placement work areas with native signals, native Seat borrowed focus lifecycle, source application grouping and visibility. |
+
+Source WindowManager signal callbacks use the live SurfaceHierarchy rather
+than a recursive dispatcher borrow; this preserves immediate updates while
+allowing callers to detach observers safely. No incomplete native shell
+global or running full desktop is claimed.

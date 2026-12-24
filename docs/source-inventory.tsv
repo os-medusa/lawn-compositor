@@ -843,8 +843,8 @@ src/wm/window.h	partial	src/wm/window.rs — source Window lifetime, geometry, a
 src/wm/window_cycle_controller.cpp	pending	-
 src/wm/window_cycle_controller.h	pending	-
 src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
-src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs — actual owner, single-output work/placement, activation native Seat, stacking and scene nodes, surface owner lookup and timer; shell metadata/multi-output/desk/event/app/frame integration pending
-src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs — actual owner, single-output work/placement, activation native Seat, stacking and scene nodes, surface owner lookup and timer; shell metadata/multi-output/desk/event/app/frame integration pending
+src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets and signals, borrowed focus and hide application; multi-output/desk/input/popup/app quit/concrete frame integration pending
+src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets and signals, borrowed focus and hide application; multi-output/desk/input/popup/app quit/concrete frame integration pending
 src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
@@ -1113,7 +1113,7 @@ tests/window_icon_test.cpp	pending	-
 tests/window_visual_pixel_test.cpp	partial	tests/window_visual_node.rs — original physical hairline five scales, native clip/dim/snap/cache; WM integration pending
 tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs, tests/wm_window.rs — continuous/circular shape, revision and actual Window visual geometry, frame, modality and role policy; concrete manager and theme integration pending
 tests/window_visual_toolkit_test.cpp	pending	-
-tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs, tests/wm_activation.rs, tests/wm_manager.rs — placement/snap/state/restore/activation, real native Seat focus, single-output manager ownership/stacking/scene; full manager/input/display/desktop integration pending
+tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs, tests/wm_activation.rs, tests/wm_manager.rs — placement/snap/state/restore/activation, actual manager/Seat/scene, metadata/sheets, output zones, borrowed focus and hide application; full input/display/desk integration pending
 tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-

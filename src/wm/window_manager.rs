@@ -11,9 +11,10 @@ use super::{
     mru_window_tracker::MruWindowTracker,
     placement::{Placement, adjust_bounds_to_ensure_minimum_visibility, adjust_bounds_to_fit},
     transient_manager::TransientManager,
-    types::{FocusPolicy, InsetsExt, ScreenEdge, WindowRole, WindowType},
+    types::{FocusPolicy, InsetsExt, PanelBehavior, ScreenEdge, WindowRole, WindowType},
     window::{Window, WindowHost},
     window_frame::FrameProvider,
+    window_manager_observer::WindowManagerObserver,
     window_manager_stacking::WindowStacking,
     window_modality_controller::WindowModalityController,
     window_positioner,
@@ -23,8 +24,11 @@ use super::{
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
+        output::Output,
+        output_scale::OutputScale,
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface::ResizeAnchor,
+        surface_observer::{ObserverId, SurfaceObserver},
     },
     decoration::window_visual_style::WindowVisualStyle,
     input::{seat::Seat, session_gate::SessionGate},
@@ -39,11 +43,38 @@ use lawn_toolkit::base::{
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
     time::Duration,
 };
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellWindowMetadata {
+    pub role: WindowRole,
+    pub focus_policy: FocusPolicy,
+    pub panel_behavior: PanelBehavior,
+    pub position: Point,
+    pub has_position: bool,
+    pub output_name: String,
+    pub parent_window: u64,
+    pub protected_from_control: bool,
+    pub edge_reach: i32,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputArea {
+    pub bounds: Rect,
+    pub work_area: Rect,
+    pub scale: f64,
+    pub name: String,
+    pub primary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagerObserverId(u64);
+struct ManagerObserverEntry {
+    id: ManagerObserverId,
+    observer: Weak<dyn WindowManagerObserver>,
+}
 pub struct WindowInit {
     pub kind: WindowType,
     pub origin: Point,
@@ -106,6 +137,16 @@ pub struct WindowManager {
     zones: RefCell<ExclusiveZones>,
     placement: Placement,
     remembered: RefCell<HashMap<(String, String), RememberedPlacement>>,
+    shell_metadata: RefCell<HashMap<SurfaceId, ShellWindowMetadata>>,
+    metadata_observers: RefCell<HashMap<SurfaceId, ObserverId>>,
+    hidden_docks: RefCell<HashSet<u64>>,
+    maximized_outputs: RefCell<Vec<Rect>>,
+    output_scale: Cell<OutputScale>,
+    output_areas: RefCell<Vec<OutputArea>>,
+    observers: RefCell<Vec<ManagerObserverEntry>>,
+    next_observer: Cell<u64>,
+    keyboard_grab: RefCell<Weak<Window>>,
+    application_resolver: RefCell<Option<Rc<dyn Fn(&Window) -> String>>>,
 }
 impl WindowManager {
     pub fn new(
@@ -133,6 +174,16 @@ impl WindowManager {
             zones: RefCell::default(),
             placement: Placement,
             remembered: RefCell::default(),
+            shell_metadata: RefCell::default(),
+            metadata_observers: RefCell::default(),
+            hidden_docks: RefCell::default(),
+            maximized_outputs: RefCell::default(),
+            output_scale: Cell::default(),
+            output_areas: RefCell::default(),
+            observers: RefCell::default(),
+            next_observer: Cell::new(0),
+            keyboard_grab: RefCell::default(),
+            application_resolver: RefCell::default(),
         });
         let h: Rc<dyn WindowHost> = manager.clone();
         let activation = Rc::new(Activation::new(&h));
@@ -148,6 +199,44 @@ impl WindowManager {
         assert!(manager.mru.set(mru).is_ok());
         assert!(manager.activation.set(activation).is_ok());
         manager
+    }
+    pub fn add_observer(&self, observer: &Rc<dyn WindowManagerObserver>) -> ManagerObserverId {
+        let weak = Rc::downgrade(observer);
+        let mut observers = self.observers.borrow_mut();
+        observers.retain(|e| e.observer.strong_count() != 0);
+        if let Some(e) = observers.iter().find(|e| e.observer.ptr_eq(&weak)) {
+            return e.id;
+        }
+        let id = ManagerObserverId(
+            self.next_observer
+                .get()
+                .checked_add(1)
+                .expect("manager observer identity exhausted"),
+        );
+        self.next_observer.set(id.0);
+        observers.push(ManagerObserverEntry { id, observer: weak });
+        id
+    }
+    pub fn remove_observer(&self, id: ManagerObserverId) {
+        self.observers.borrow_mut().retain(|e| e.id != id);
+    }
+    fn notify(
+        &self,
+        t: &mut SurfaceHierarchy,
+        mut f: impl FnMut(&dyn WindowManagerObserver, &mut SurfaceHierarchy),
+    ) {
+        let snapshot: Vec<_> = self.observers.borrow().iter().map(|e| e.id).collect();
+        for id in snapshot {
+            let observer = self
+                .observers
+                .borrow()
+                .iter()
+                .find(|e| e.id == id)
+                .and_then(|e| e.observer.upgrade());
+            if let Some(observer) = observer {
+                f(observer.as_ref(), t);
+            }
+        }
     }
     pub fn activation(&self) -> &Rc<Activation> {
         self.activation.get().unwrap()
@@ -206,7 +295,80 @@ impl WindowManager {
     pub fn set_output_bounds(&self, t: &mut SurfaceHierarchy, output: Rect) {
         if self.output.replace(output) != output {
             self.apply_exclusive_zones(t);
+            self.notify_outputs_changed(t);
         }
+    }
+    pub fn set_output_scale(&self, t: &mut SurfaceHierarchy, scale: OutputScale) {
+        if self.output_scale.replace(scale) != scale {
+            self.notify_outputs_changed(t);
+        }
+    }
+    pub fn work_area_for_output(&self, output: Rect) -> Rect {
+        if output == self.output.get() {
+            self.work.get()
+        } else {
+            Rect::default()
+        }
+    }
+    pub fn resting_work_area_for_output(&self, output: Rect) -> Rect {
+        if output != self.output.get() {
+            return Rect::default();
+        }
+        self.zones.borrow().apply(output).intersected(output)
+    }
+    pub fn output_areas(&self) -> Vec<OutputArea> {
+        let bounds = self.output.get();
+        if bounds.is_empty() {
+            return vec![];
+        }
+        let work = self.resting_work_area_for_output(bounds);
+        vec![OutputArea {
+            bounds,
+            work_area: if work.is_empty() { bounds } else { work },
+            scale: self.output_scale.get().value(),
+            name: Output::default().name,
+            primary: true,
+        }]
+    }
+    fn notify_outputs_changed(&self, t: &mut SurfaceHierarchy) {
+        let areas = self.output_areas();
+        if *self.output_areas.borrow() == areas {
+            return;
+        }
+        self.output_areas.replace(areas);
+        self.notify(t, |o, t| o.on_outputs_changed(t));
+    }
+    pub fn set_dock_hidden(&self, dock: &Window, hidden: bool) {
+        if hidden {
+            self.hidden_docks.borrow_mut().insert(dock.id());
+        } else {
+            self.hidden_docks.borrow_mut().remove(&dock.id());
+        }
+    }
+    fn has_maximized_window(&self, output: Rect) -> bool {
+        self.windows().iter().any(|w| {
+            w.role() == WindowRole::Normal
+                && !w.is_popup()
+                && w.is_visible()
+                && w.state().is_maximized()
+                && self.output_bounds_for(w) == output
+        })
+    }
+    pub fn update_work_areas(&self, t: &mut SurfaceHierarchy) {
+        let mut maximized = vec![];
+        if self.zones.borrow().has_yielding_zone() {
+            for area in self.output_areas() {
+                if self.has_maximized_window(area.bounds) {
+                    maximized.push(area.bounds);
+                }
+            }
+        }
+        if *self.maximized_outputs.borrow() == maximized {
+            return;
+        }
+        self.maximized_outputs.replace(maximized);
+        self.apply_exclusive_zones(t);
+        self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
     }
     pub fn set_work_area(&self, t: &mut SurfaceHierarchy, bounds: Rect) {
         let area = bounds.intersected(self.output.get());
@@ -214,6 +376,9 @@ impl WindowManager {
             return;
         }
         self.work.set(area);
+        self.notify_work_area_changed(t);
+    }
+    fn notify_work_area_changed(&self, t: &mut SurfaceHierarchy) {
         for w in self.windows() {
             if self.has_window(&w) {
                 w.state().on_event(t, WmEvent::WorkAreaChanged);
@@ -249,21 +414,187 @@ impl WindowManager {
             .set(token, edge, thickness, output_name, yields)
         {
             self.apply_exclusive_zones(t);
+            if !output_name.is_empty() {
+                self.notify_work_area_changed(t);
+            }
+            self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
     }
     pub fn clear_exclusive_zone(&self, t: &mut SurfaceHierarchy, token: u64) {
         if self.zones.borrow_mut().clear(token) {
             self.apply_exclusive_zones(t);
+            self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
     }
     fn placement_work_area_for_output(&self, output: Rect) -> Rect {
         if output != self.output.get() {
             return Rect::default();
         }
+        let hidden = self.hidden_docks.borrow().iter().any(|id| {
+            self.window_by_id(*id)
+                .is_some_and(|w| self.output_bounds_for(&w) == output)
+        });
         self.zones
             .borrow()
-            .apply_output(output, "", true, false)
+            .apply_output(output, "", true, hidden)
             .intersected(output)
+    }
+    pub fn shell_metadata(&self, surface: SurfaceId) -> Option<ShellWindowMetadata> {
+        self.shell_metadata.borrow().get(&surface).cloned()
+    }
+    pub fn set_shell_metadata(
+        &self,
+        t: &mut SurfaceHierarchy,
+        surface: SurfaceId,
+        metadata: ShellWindowMetadata,
+    ) {
+        if t.surface(surface).is_none() {
+            return;
+        }
+        if !self.metadata_observers.borrow().contains_key(&surface) {
+            if let Some(manager) = self.this.upgrade() {
+                let observer: Rc<dyn SurfaceObserver> = manager;
+                if let Some(id) = t.add_surface_observer(surface, &observer) {
+                    self.metadata_observers.borrow_mut().insert(surface, id);
+                }
+            }
+        }
+        self.shell_metadata
+            .borrow_mut()
+            .insert(surface, metadata.clone());
+        if let Some(w) = self
+            .window_for_surface(t, surface)
+            .filter(|w| w.root_surface() == Some(surface))
+        {
+            self.apply_shell_metadata(t, &w, &metadata);
+            if metadata.role != WindowRole::Sheet && metadata.has_position {
+                w.set_client_position(t, metadata.position);
+            }
+        }
+    }
+    pub fn clear_shell_metadata(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        self.shell_metadata.borrow_mut().remove(&surface);
+        if let Some(id) = self.metadata_observers.borrow_mut().remove(&surface) {
+            t.remove_surface_observer(surface, id);
+        }
+    }
+    fn apply_shell_metadata(
+        &self,
+        t: &mut SurfaceHierarchy,
+        w: &Window,
+        metadata: &ShellWindowMetadata,
+    ) {
+        w.set_role(t, metadata.role);
+        w.set_focus_policy(metadata.focus_policy);
+        w.set_panel_behavior(t, metadata.panel_behavior);
+        w.set_protected_from_control(metadata.protected_from_control);
+        w.set_edge_reach(metadata.edge_reach);
+        if metadata.role == WindowRole::Sheet {
+            self.attach_sheet(t, w, metadata.parent_window);
+        }
+    }
+    fn attach_sheet(&self, t: &mut SurfaceHierarchy, sheet: &Window, parent_id: u64) {
+        let parent = self
+            .window_by_id(parent_id)
+            .filter(|p| p.id() != sheet.id() && !p.is_shell_window() && !p.is_popup());
+        sheet.set_transient_parent(t, parent.as_ref());
+        sheet.set_modal(t, parent.is_some());
+        if self.has_window(sheet) {
+            self.place_sheet(t, sheet);
+        }
+    }
+    pub fn set_application_resolver(&self, resolver: Option<Rc<dyn Fn(&Window) -> String>>) {
+        self.application_resolver.replace(resolver);
+    }
+    pub fn belongs_to_application(
+        &self,
+        t: &SurfaceHierarchy,
+        candidate: &Window,
+        w: &Window,
+    ) -> bool {
+        if candidate.skip_taskbar(t) {
+            return false;
+        }
+        if candidate.id() == w.id() {
+            return true;
+        }
+        let resolver = self.application_resolver.borrow().clone();
+        if let Some(resolver) = resolver {
+            let application = resolver(w);
+            if !application.is_empty() {
+                return resolver(candidate) == application;
+            }
+        }
+        let app = w.application_id();
+        if !app.is_empty() {
+            return candidate.application_id().eq_ignore_ascii_case(&app);
+        }
+        w.process_id() != 0
+            && candidate.application_id().is_empty()
+            && candidate.process_id() == w.process_id()
+    }
+    pub fn hide_application(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {
+        let Some(w) = w.filter(|w| !w.skip_taskbar(t)) else {
+            return;
+        };
+        for candidate in self.windows() {
+            if self.belongs_to_application(t, &candidate, w) {
+                candidate.set_hidden(t, true);
+            }
+        }
+    }
+    pub fn unhide_application(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {
+        let Some(w) = w.filter(|w| !w.skip_taskbar(t)) else {
+            return;
+        };
+        for candidate in self.windows() {
+            if candidate.is_hidden() && self.belongs_to_application(t, &candidate, w) {
+                candidate.set_hidden(t, false);
+            }
+        }
+    }
+    pub fn hide_other_applications(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {
+        let keep = w.filter(|w| !w.skip_taskbar(t));
+        for candidate in self.windows() {
+            if candidate.skip_taskbar(t)
+                || keep.is_some_and(|w| self.belongs_to_application(t, &candidate, w))
+            {
+                continue;
+            }
+            candidate.set_hidden(t, true);
+        }
+    }
+    pub fn move_window_to(&self, t: &mut SurfaceHierarchy, w: &Window, position: Point) {
+        if !self.has_window(w) || w.role() != WindowRole::Normal || w.is_popup() || w.is_dragged() {
+            return;
+        }
+        let mut bounds = w.bounds();
+        bounds.move_top_left(position - w.frame_insets().top_left());
+        w.request_bounds(t, bounds);
+    }
+    pub fn keyboard_grab(&self) -> Option<Rc<Window>> {
+        self.keyboard_grab.borrow().upgrade()
+    }
+    pub fn set_keyboard_grab(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        if !self.has_window(w) || !w.is_visible() || !self.allows_activation() {
+            return;
+        }
+        self.keyboard_grab.replace(w.reference());
+        if let Some(seat) = &self.seat {
+            seat.set_focused_surface(t, w.root_surface(), true);
+        }
+    }
+    pub fn release_keyboard_grab(&self, t: &mut SurfaceHierarchy) {
+        self.keyboard_grab.replace(Weak::new());
+        if let Some(seat) = &self.seat {
+            seat.set_focused_surface(
+                t,
+                self.activation()
+                    .active_window()
+                    .and_then(|w| w.root_surface()),
+                false,
+            );
+        }
     }
     fn requested_placement(&self, t: &SurfaceHierarchy, w: &Window, bounds: &mut Rect) -> bool {
         let Some(position) = w
@@ -382,6 +713,9 @@ impl WindowManager {
                 }
             }
         }
+        if let Some(metadata) = root.and_then(|id| self.shell_metadata(id)) {
+            self.apply_shell_metadata(t, &w, &metadata);
+        }
         self.stacking.add(&w);
         w.set_decorated(t, init.decorated && !w.is_shell_window() && !w.is_popup());
         let mut size = init.requested_size;
@@ -394,8 +728,20 @@ impl WindowManager {
         if size.is_empty() {
             size = Size::new(1, 1);
         }
+        let metadata = root.and_then(|id| self.shell_metadata(id));
         if w.is_popup() {
             w.set_bounds(t, Rect::from_origin_size(init.origin, size));
+        } else if w.role() == WindowRole::Sheet && w.transient_parent().is_some() {
+            w.set_bounds(t, Rect::from_origin_size(Point::default(), size));
+            self.place_sheet(t, &w);
+        } else if let Some(metadata) = metadata.filter(|m| m.has_position) {
+            w.set_bounds(t, Rect::from_origin_size(metadata.position, size));
+            w.set_client_position(t, metadata.position);
+        } else if w.is_shell_window() {
+            w.set_bounds(
+                t,
+                Rect::from_origin_size(self.output_bounds_for(&w).top_left(), size),
+            );
         } else if let Some(parent) = w.transient_parent() {
             let mut bounds = self.placement.place_transient(
                 w.frame_insets().outset_size(size),
@@ -436,6 +782,7 @@ impl WindowManager {
             }
         }
         self.restack_scene(t);
+        self.notify(t, |o, t| o.on_window_added(t, &w));
         Some(w)
     }
     pub fn destroy_window(&self, t: &mut SurfaceHierarchy, w: &Window) {
@@ -448,11 +795,20 @@ impl WindowManager {
         };
         self.remember_placement(t, w);
         self.stacking.remove(w);
+        self.hidden_docks.borrow_mut().remove(&w.id());
         TransientManager::window_destroying(t, w);
+        let grabbed = self.keyboard_grab().is_some_and(|g| g.id() == w.id());
+        if grabbed {
+            self.keyboard_grab.replace(Weak::new());
+        }
         self.activation().on_window_removing(t, w);
+        if grabbed {
+            self.release_keyboard_grab(t);
+        }
+        self.notify(t, |o, t| o.on_pointer_targets_changed(t));
         self.mru_tracker().on_window_removed(w);
+        self.notify(t, |o, t| o.on_window_removed(t, w));
         owned.shutdown(t);
-        self.restack_scene(t);
     }
     pub fn shutdown(&self, t: &mut SurfaceHierarchy) {
         while let Some(w) = self.windows().last().cloned() {
@@ -473,13 +829,16 @@ impl WindowManager {
             self.schedule_repaint();
         }
     }
-    pub fn restack_scene(&self, t: &SurfaceHierarchy) {
+    pub fn restack_scene(&self, t: &mut SurfaceHierarchy) {
         self.stacking.restack_scene(t);
+        if t.surface_container().is_some() {
+            self.notify(t, |o, t| o.on_pointer_targets_changed(t));
+        }
     }
     pub fn set_surface_owner(&self, surface: SurfaceId, owner: Option<&Window>) {
         self.stacking.set_surface_owner(surface, owner);
     }
-    pub fn clear_surface_owner(&self, t: &SurfaceHierarchy, surface: SurfaceId) {
+    pub fn clear_surface_owner(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
         self.stacking.clear_surface_owner(surface);
         self.restack_scene(t);
     }
@@ -505,18 +864,18 @@ impl WindowManager {
     }
     pub fn set_drag_overlay(
         &self,
-        t: &SurfaceHierarchy,
+        t: &mut SurfaceHierarchy,
         node: Option<NodeRef>,
         below: Option<&Window>,
     ) {
         self.stacking.set_drag_overlay(node, below);
         self.restack_scene(t);
     }
-    pub fn set_desk_overlays(&self, t: &SurfaceHierarchy, nodes: Vec<NodeRef>) {
+    pub fn set_desk_overlays(&self, t: &mut SurfaceHierarchy, nodes: Vec<NodeRef>) {
         self.stacking.set_desk_overlays(nodes);
         self.restack_scene(t);
     }
-    pub fn set_dock_transitions_above_panels(&self, t: &SurfaceHierarchy, above: bool) {
+    pub fn set_dock_transitions_above_panels(&self, t: &mut SurfaceHierarchy, above: bool) {
         self.stacking.set_dock_transitions_above_panels(above);
         self.restack_scene(t);
     }
@@ -548,6 +907,40 @@ impl WindowHost for WindowManager {
             area.set_bottom(output.bottom());
         }
         area
+    }
+    fn on_window_target_bounds_changed(
+        &self,
+        t: &mut SurfaceHierarchy,
+        w: &Window,
+        old: Rect,
+        new: Rect,
+    ) {
+        if new.top_left() != old.top_left() {
+            self.notify(t, |o, t| o.on_window_moved(t, w));
+        }
+        let Some(seat) = self.seat.as_ref() else {
+            return;
+        };
+        if !self.has_window(w)
+            || !w.node().is_some_and(|n| {
+                n.with(|n| n.is_effectively_visible() && !n.is_event_targeting_blocked())
+                    .unwrap_or(false)
+            })
+        {
+            return;
+        }
+        let cursor = seat.cursor_position();
+        let location = Point::new(cursor.x.floor() as i32, cursor.y.floor() as i32);
+        let contained = new.contains(location);
+        if old.contains(location) != contained || (contained && new.top_left() != old.top_left()) {
+            self.notify(t, |o, t| o.on_pointer_targets_changed(t));
+        }
+    }
+    fn on_window_visibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        if !w.is_visible() && self.keyboard_grab().is_some_and(|g| g.id() == w.id()) {
+            self.release_keyboard_grab(t);
+        }
+        self.notify(t, |o, t| o.on_pointer_targets_changed(t));
     }
     fn on_window_stacking_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         if self.has_window(w) {
@@ -636,17 +1029,35 @@ impl ActivationObserver for WindowManager {
         gained: Option<&Window>,
         _: Option<&Window>,
     ) {
-        if let Some(seat) = &self.seat {
-            seat.set_focused_surface(t, gained.and_then(Window::root_surface), false);
+        if self
+            .keyboard_grab()
+            .is_some_and(|g| g.role() == WindowRole::Picker)
+        {
+            self.keyboard_grab.replace(Weak::new());
         }
+        if self.keyboard_grab().is_none() {
+            if let Some(seat) = &self.seat {
+                seat.set_focused_surface(t, gained.and_then(Window::root_surface), false);
+            }
+        }
+        self.notify(t, |o, t| o.on_active_window_changed(t, gained));
+    }
+}
+impl SurfaceObserver for WindowManager {
+    fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+        self.clear_shell_metadata(t, id);
     }
 }
 impl Drop for WindowManager {
     fn drop(&mut self) {
         let windows = std::mem::take(self.owned.get_mut());
-        if !windows.is_empty() {
+        let metadata_observers = std::mem::take(self.metadata_observers.get_mut());
+        if !windows.is_empty() || !metadata_observers.is_empty() {
             let seat = self.seat.clone();
             self.dispatcher.mutate_when_idle(move |t| {
+                for (id, observer) in metadata_observers {
+                    t.remove_surface_observer(id, observer);
+                }
                 if let Some(seat) = seat {
                     seat.set_focused_surface(t, None, false);
                 }
