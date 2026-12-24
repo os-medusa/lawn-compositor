@@ -45,6 +45,8 @@ enum Event {
     Close(u32),
     Test(Vec<AtomicProperty>, bool),
     Commit(Vec<AtomicProperty>, u32, u64, Option<(u32, u32)>),
+    Blob(u32, Vec<u8>),
+    DestroyBlob(u32),
 }
 #[derive(Default)]
 struct FakeDevice {
@@ -53,6 +55,8 @@ struct FakeDevice {
     fail_add: Cell<bool>,
     test_results: RefCell<VecDeque<bool>>,
     real_results: RefCell<VecDeque<bool>>,
+    next_blob: Cell<u32>,
+    fail_blob: Cell<bool>,
     events: RefCell<Vec<Event>>,
 }
 impl FakeDevice {
@@ -60,6 +64,7 @@ impl FakeDevice {
         Rc::new(Self {
             handles: RefCell::new(handles.into()),
             framebuffers: Cell::new(100),
+            next_blob: Cell::new(1000),
             ..Default::default()
         })
     }
@@ -108,6 +113,20 @@ impl PrimeFramebufferDevice for FakeDevice {
         } else {
             Some(SyncFence::default())
         }
+    }
+    fn create_property_blob(&self, data: &mut [u8]) -> Option<u32> {
+        if self.fail_blob.get() {
+            return None;
+        }
+        let id = self.next_blob.get();
+        self.next_blob.set(id + 1);
+        self.events
+            .borrow_mut()
+            .push(Event::Blob(id, data.to_vec()));
+        Some(id)
+    }
+    fn destroy_property_blob(&self, id: u32) {
+        self.events.borrow_mut().push(Event::DestroyBlob(id));
     }
     fn remove_framebuffer(&self, id: u32) -> bool {
         self.events.borrow_mut().push(Event::Remove(id));
@@ -1061,6 +1080,8 @@ fn native_controller_real_token_and_tokenless_ioctl_failure_do_not_replace_relea
         PrimeFramebufferImporter::new_unshared(native),
         commit_config(),
     );
+    assert!(ctl.supports_color_transform());
+    assert!(!ctl.set_color_transform(WARM)); // real CREATE_BLOB fails on the socket
     let (fd, _peer) = UnixStream::pair().unwrap();
     let mut fence = SyncFence::new(fd.into());
     let old = fence.get();
@@ -1077,4 +1098,208 @@ fn native_controller_real_token_and_tokenless_ioctl_failure_do_not_replace_relea
         assert_eq!(fence.get(), old);
         assert!(ctl.active_planes().is_empty());
     }
+}
+
+use lawn_compositor::render::color_transform::ColorTransform;
+const WARM: ColorTransform = ColorTransform {
+    red: 1.,
+    green: 0.75,
+    blue: 0.5,
+};
+fn color_config(ctm: bool, gamma_size: u64) -> ScanoutConfig {
+    let mut cfg = config(2);
+    if ctm {
+        cfg.crtc_properties.insert("CTM", CTM, 0);
+    }
+    if gamma_size > 0 {
+        cfg.crtc_properties.insert("GAMMA_LUT", GAMMA, 0);
+        cfg.crtc_properties
+            .insert("GAMMA_LUT_SIZE", 210, gamma_size);
+    }
+    cfg.crtc_properties.insert("DEGAMMA_LUT", DEGAMMA, 0);
+    cfg
+}
+fn blob_bytes(device: &FakeDevice, id: u32) -> Vec<u8> {
+    device
+        .events()
+        .into_iter()
+        .find_map(|e| {
+            if let Event::Blob(b, data) = e {
+                if b == id { Some(data) } else { None }
+            } else {
+                None
+            }
+        })
+        .unwrap()
+}
+#[test]
+fn color_tint_rides_next_page_flip_as_exact_ctm_and_not_repeated_until_changed() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(true, 4096),
+    );
+    assert!(ctl.supports_color_transform());
+    assert!(ctl.set_color_transform(WARM));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    let c = commits(&device);
+    let blob = prop(&c[0].0, CRTC, CTM).unwrap();
+    assert_eq!(blob, 1000);
+    assert_eq!(prop(&c[0].0, CRTC, GAMMA), Some(0));
+    let values = blob_bytes(&device, blob as u32)
+        .chunks_exact(8)
+        .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec![1 << 32, 0, 0, 0, 3 << 30, 0, 0, 0, 1 << 31]);
+    assert!(ctl.commit(&[composed(56)], false, None, 0, None, false, None));
+    assert_eq!(prop(&commits(&device)[1].0, CRTC, CTM), None);
+    assert!(!ctl.set_color_transform(WARM));
+    drop(ctl);
+    assert!(device.events().contains(&Event::DestroyBlob(1000)));
+}
+#[test]
+fn color_modeset_keeps_tint_and_hdr_clears_it_without_destroying_blob() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(true, 4096),
+    );
+    assert!(ctl.set_color_transform(WARM));
+    for _ in 0..2 {
+        assert!(ctl.commit(&[composed(55)], true, None, 42, None, false, None));
+    }
+    let c = commits(&device);
+    assert_eq!(prop(&c[0].0, CRTC, CTM), Some(1000));
+    assert_eq!(prop(&c[0].0, CRTC, DEGAMMA), Some(0));
+    assert_eq!(prop(&c[1].0, CRTC, CTM), Some(1000));
+    assert!(ctl.commit(&[composed(55)], true, None, 42, None, false, Some(9)));
+    let c = commits(&device);
+    assert_eq!(prop(&c[2].0, CRTC, CTM), Some(0));
+    assert_eq!(prop(&c[2].0, CRTC, GAMMA), Some(0));
+    assert!(!device.events().contains(&Event::DestroyBlob(1000)));
+}
+#[test]
+fn color_gamma_lut_uses_exact_native_endian_original_values() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(false, 5),
+    );
+    assert!(ctl.supports_color_transform());
+    assert!(ctl.set_color_transform(WARM));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    assert_eq!(prop(&commits(&device)[0].0, CRTC, GAMMA), Some(1000));
+    let blob = blob_bytes(&device, 1000);
+    assert_eq!(blob.len(), 5 * 8);
+    for (i, row) in blob.chunks_exact(8).enumerate() {
+        let values = row
+            .chunks_exact(2)
+            .map(|b| u16::from_ne_bytes(b.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        let x = i as f64 / 4.;
+        assert_eq!(
+            values,
+            vec![
+                (x * 65535.).round() as u16,
+                (x * 0.75 * 65535.).round() as u16,
+                (x * 0.5 * 65535.).round() as u16,
+                0
+            ]
+        );
+    }
+}
+#[test]
+fn color_missing_properties_and_size_one_do_not_offer_transform() {
+    let device = FakeDevice::new(vec![]);
+    for cfg in [config(0), color_config(false, 1)] {
+        let mut ctl =
+            ScanoutController::new(PrimeFramebufferImporter::new_unshared(device.clone()), cfg);
+        assert!(!ctl.supports_color_transform());
+        assert!(!ctl.set_color_transform(WARM));
+    }
+    assert!(device.events().is_empty());
+}
+#[test]
+fn color_identity_unsets_ctm_and_old_blob_is_freed() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(true, 0),
+    );
+    assert!(ctl.set_color_transform(WARM));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    assert!(ctl.set_color_transform(ColorTransform::default()));
+    assert!(device.events().contains(&Event::DestroyBlob(1000)));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    assert_eq!(prop(&commits(&device)[1].0, CRTC, CTM), Some(0));
+}
+#[test]
+fn color_plane_test_carries_pending_tint_without_consuming_it() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(true, 0),
+    );
+    assert!(ctl.set_color_transform(WARM));
+    assert!(ctl.validate(&primary_candidate(XRGB, 0), &composed(55), 0)[0].is_direct_scanout());
+    assert_eq!(prop(&tests(&device)[0], CRTC, CTM), Some(1000));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    assert_eq!(prop(&commits(&device)[0].0, CRTC, CTM), Some(1000));
+}
+#[test]
+fn color_rejected_tint_fallback_and_double_failure_retains_state() {
+    let device = FakeDevice::new(vec![]);
+    device
+        .real_results
+        .borrow_mut()
+        .extend([false, false, true, false, true]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(true, 0),
+    );
+    assert!(ctl.set_color_transform(WARM));
+    assert!(!ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    assert!(ctl.supports_color_transform());
+    assert!(!device.events().contains(&Event::DestroyBlob(1000)));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    let c = commits(&device);
+    assert_eq!(
+        c.iter().map(|c| prop(&c.0, CRTC, CTM)).collect::<Vec<_>>(),
+        vec![Some(1000), Some(0), Some(1000)]
+    );
+    assert!(ctl.set_color_transform(ColorTransform {
+        red: 1.,
+        green: 0.5,
+        blue: 0.
+    }));
+    assert!(device.events().contains(&Event::DestroyBlob(1000)));
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    let c = commits(&device);
+    assert_eq!(prop(&c[3].0, CRTC, CTM), Some(1001));
+    assert_eq!(prop(&c[4].0, CRTC, CTM), Some(0));
+    assert!(!ctl.supports_color_transform());
+    assert!(!ctl.set_color_transform(WARM));
+    assert!(device.events().contains(&Event::DestroyBlob(1001)));
+}
+#[test]
+fn color_blob_creation_failure_and_hdr_rejection_do_not_discard_current_tint() {
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        color_config(true, 0),
+    );
+    assert!(ctl.set_color_transform(WARM));
+    device.fail_blob.set(true);
+    assert!(!ctl.set_color_transform(ColorTransform {
+        red: 0.5,
+        green: 0.5,
+        blue: 0.5
+    }));
+    assert!(!device.events().contains(&Event::DestroyBlob(1000)));
+    device.real_results.borrow_mut().push_back(false);
+    assert!(!ctl.commit(&[composed(55)], true, None, 42, None, false, Some(12)));
+    assert_eq!(commits(&device).len(), 1);
+    assert!(ctl.supports_color_transform());
+    assert!(ctl.commit(&[composed(55)], false, None, 0, None, false, None));
+    assert_eq!(prop(&commits(&device)[1].0, CRTC, CTM), Some(1000));
 }

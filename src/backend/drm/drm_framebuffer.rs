@@ -88,6 +88,23 @@ impl Drop for DrmFramebuffer {
     }
 }
 
+/// Kernel property blob reference owned by a controller. The kernel also
+/// holds its own reference to any blob currently installed on the CRTC.
+pub(super) struct PropertyBlob {
+    id: u32,
+    owner: Rc<Importer>,
+}
+impl PropertyBlob {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+}
+impl Drop for PropertyBlob {
+    fn drop(&mut self) {
+        self.owner.device.destroy_property_blob(self.id);
+    }
+}
+
 /// Create one for each unshared DRM file; clones share device identity and
 /// imported GEM handles across all controllers using that file.
 #[derive(Clone)]
@@ -103,6 +120,17 @@ impl PrimeFramebufferImporter {
     }
     pub fn device_id(&self) -> ScanoutDeviceId {
         self.0.id
+    }
+    pub(super) fn create_property_blob(&self, data: &mut [u8]) -> Option<PropertyBlob> {
+        let id = self
+            .0
+            .device
+            .create_property_blob(data)
+            .filter(|id| *id != 0)?;
+        Some(PropertyBlob {
+            id,
+            owner: self.0.clone(),
+        })
     }
     pub(super) fn commit_atomic(
         &self,

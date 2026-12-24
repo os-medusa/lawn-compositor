@@ -160,6 +160,10 @@ pub trait PrimeFramebufferDevice {
     fn commit_atomic(&self, _request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
         None
     }
+    fn create_property_blob(&self, _data: &mut [u8]) -> Option<u32> {
+        None
+    }
+    fn destroy_property_blob(&self, _id: u32) {}
 }
 
 /// Uses the actual Smithay DRM reexport and accepts a Smithay DrmDeviceFd.
@@ -212,6 +216,15 @@ impl<D: smithay::reexports::drm::control::Device> PrimeFramebufferDevice for Nat
     }
     fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
         native::commit_atomic(&self.device, request)
+    }
+    fn create_property_blob(&self, data: &mut [u8]) -> Option<u32> {
+        drm_ffi::mode::create_property_blob(self.device.as_fd(), data)
+            .ok()
+            .map(|blob| blob.blob_id)
+            .filter(|id| *id != 0)
+    }
+    fn destroy_property_blob(&self, id: u32) {
+        let _ = self.device.destroy_property_blob(u64::from(id));
     }
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool {
         if framebuffer_id == 0 {

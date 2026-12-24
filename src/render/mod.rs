@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod color_description;
+pub mod color_transform;
 pub mod damage;
 pub mod dmabuf;
 pub mod dmabuf_color_formats;

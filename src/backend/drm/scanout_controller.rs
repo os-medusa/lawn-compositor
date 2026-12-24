@@ -13,17 +13,20 @@
 
 //! Original hardware plane validation, not a replacement compositor.
 //! Native commit and active-plane state; TEST_ONLY never changes the display.
-//! The color transform pipeline is ported separately.
+//! Native CRTC color transform and driver rejection fallback.
 use super::{
     drm_device_api::{AtomicCommitRequest, AtomicRequest, AtomicTestRequest},
-    drm_framebuffer::PrimeFramebufferImporter,
+    drm_framebuffer::{PrimeFramebufferImporter, PropertyBlob},
     drm_plane::DrmPlane,
     drm_properties::{DrmHdrProperties, DrmPropertyMap},
     plane_assignment::{PlaneRequest, assign_planes},
 };
 use crate::{
     compositor::surface::SurfaceBuffer,
-    render::{dmabuf_color_formats::is_unconverted_sdr_scanout_format, sync_fence::SyncFence},
+    render::{
+        color_transform::ColorTransform, dmabuf_color_formats::is_unconverted_sdr_scanout_format,
+        sync_fence::SyncFence,
+    },
     scene::{
         node::NodeRef,
         overlay_candidate::{OverlayCandidate, OverlayPlan},
@@ -70,6 +73,45 @@ pub struct ScanoutConfig {
     pub mode_size: Size,
 }
 
+// The UAPI CTM entries use S31.32 sign magnitude. Original gains are
+// nonnegative and applied to encoded values.
+const _: () = assert!(std::mem::size_of::<drm_ffi::drm_color_ctm>() == 72);
+const _: () = assert!(std::mem::size_of::<drm_ffi::drm_color_lut>() == 8);
+fn ctm_blob(transform: ColorTransform) -> [u8; 72] {
+    let mut blob = [0; 72];
+    for (i, gain) in [transform.red, transform.green, transform.blue]
+        .into_iter()
+        .enumerate()
+    {
+        let fixed = ((gain.max(0.) * ((1u64 << 32) as f32)) as u64) & !(1u64 << 63);
+        let offset = i * 4 * 8;
+        blob[offset..offset + 8].copy_from_slice(&fixed.to_ne_bytes());
+    }
+    blob
+}
+fn gamma_blob(transform: ColorTransform, size: usize) -> Option<Vec<u8>> {
+    if size <= 1 {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(size.checked_mul(8)?).ok()?;
+    let lut_value = |x: f64| (x.clamp(0., 1.) * 65535.).round() as u16;
+    for i in 0..size {
+        let x = i as f64 / (size - 1) as f64;
+        for gain in [transform.red, transform.green, transform.blue] {
+            data.extend(lut_value(x * f64::from(gain)).to_ne_bytes());
+        }
+        data.extend(0u16.to_ne_bytes()); // reserved
+    }
+    Some(data)
+}
+#[derive(Default)]
+struct ColorPipeline {
+    transform: ColorTransform,
+    ctm: Option<PropertyBlob>,
+    gamma: Option<PropertyBlob>,
+}
+
 pub struct ScanoutController {
     importer: PrimeFramebufferImporter,
     config: ScanoutConfig,
@@ -78,6 +120,9 @@ pub struct ScanoutController {
     cursor_planes: Vec<u32>,
     hardware_cursor: bool,
     active_planes: Vec<u32>,
+    color: ColorPipeline,
+    color_pending: bool,
+    color_rejected: bool,
     test_failures: u64,
     import_failures: u64,
 }
@@ -106,6 +151,9 @@ impl ScanoutController {
             cursor_planes,
             hardware_cursor: false,
             active_planes: Vec::new(),
+            color: ColorPipeline::default(),
+            color_pending: false,
+            color_rejected: false,
             test_failures: 0,
             import_failures: 0,
         }
@@ -277,6 +325,47 @@ impl ScanoutController {
             }
         }
     }
+    pub fn supports_color_transform(&self) -> bool {
+        let props = &self.config.crtc_properties;
+        !self.color_rejected
+            && (props.id("CTM") != 0
+                || (props.id("GAMMA_LUT") != 0 && props.value("GAMMA_LUT_SIZE") > 1))
+    }
+    pub fn set_color_transform(&mut self, transform: ColorTransform) -> bool {
+        if transform == self.color.transform || !self.supports_color_transform() {
+            return false;
+        }
+        let mut color = ColorPipeline {
+            transform,
+            ..Default::default()
+        };
+        if !transform.is_identity() {
+            let props = &self.config.crtc_properties;
+            if props.id("CTM") != 0 {
+                let Some(blob) = self.importer.create_property_blob(&mut ctm_blob(transform))
+                else {
+                    return false;
+                };
+                color.ctm = Some(blob);
+            } else {
+                let Some(mut bytes) = usize::try_from(props.value("GAMMA_LUT_SIZE"))
+                    .ok()
+                    .and_then(|size| gamma_blob(transform, size))
+                else {
+                    return false;
+                };
+                let Some(blob) = self.importer.create_property_blob(&mut bytes) else {
+                    return false;
+                };
+                color.gamma = Some(blob);
+            }
+        }
+        // PropertyBlob drops the previous controller reference; the kernel
+        // keeps the currently installed blob alive until the next commit.
+        self.color = color;
+        self.color_pending = true;
+        true
+    }
     pub fn set_hardware_cursor(&mut self, owned: bool) {
         self.hardware_cursor = owned;
     }
@@ -319,11 +408,27 @@ impl ScanoutController {
             }
         }
         let hdr = hdr_metadata.unwrap_or(0) != 0;
+        if !off && (modeset || self.color_pending) {
+            request.add(
+                crtc_id,
+                crtc.id("CTM"),
+                if hdr {
+                    0
+                } else {
+                    self.color.ctm.as_ref().map_or(0, |b| u64::from(b.id()))
+                },
+            );
+            request.add(
+                crtc_id,
+                crtc.id("GAMMA_LUT"),
+                if hdr {
+                    0
+                } else {
+                    self.color.gamma.as_ref().map_or(0, |b| u64::from(b.id()))
+                },
+            );
+        }
         if modeset && !off {
-            // A prior master may have left a different color pipeline. The
-            // identity is the original default; tint state is next.
-            request.add(crtc_id, crtc.id("CTM"), 0);
-            request.add(crtc_id, crtc.id("GAMMA_LUT"), 0);
             request.add(crtc_id, crtc.id("DEGAMMA_LUT"), 0);
         }
         let mut used = Vec::new();
@@ -380,25 +485,54 @@ impl ScanoutController {
         } else {
             DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK
         };
-        let request =
-            self.build_request(planes, modeset, mode_blob_id, false, secure, hdr_metadata);
-        if modeset
-            && hdr_metadata.is_some()
-            && !self
-                .importer
-                .test_atomic(AtomicTestRequest::with_modeset(&request))
-        {
-            return false;
-        }
         let fence_property = self.config.crtc_properties.id("OUT_FENCE_PTR");
         let out_fence = (release_fence.is_some() && fence_property != 0)
             .then_some((self.config.crtc_id, fence_property));
-        let Some(fence) = self
-            .importer
-            .commit_atomic(AtomicCommitRequest::new(&request, flags, token, out_fence))
-        else {
-            return false;
+        let attempt = |controller: &Self| {
+            let request = controller.build_request(
+                planes,
+                modeset,
+                mode_blob_id,
+                false,
+                secure,
+                hdr_metadata,
+            );
+            if modeset
+                && hdr_metadata.is_some()
+                && !controller
+                    .importer
+                    .test_atomic(AtomicTestRequest::with_modeset(&request))
+            {
+                return None;
+            }
+            controller
+                .importer
+                .commit_atomic(AtomicCommitRequest::new(&request, flags, token, out_fence))
         };
+        let fence = if let Some(fence) = attempt(self) {
+            fence
+        } else {
+            if hdr_metadata.unwrap_or(0) != 0
+                || !(modeset || self.color_pending)
+                || self.color.transform.is_identity()
+            {
+                return false;
+            }
+            // The driver can reject an advertised CTM/LUT; preserve a frame
+            // by trying identity, and disable future hardware tint only when
+            // that retry succeeds. A failed retry retains the current tint.
+            let color = std::mem::take(&mut self.color);
+            let pending = std::mem::replace(&mut self.color_pending, true);
+            let Some(fence) = attempt(self) else {
+                self.color = color;
+                self.color_pending = pending;
+                return false;
+            };
+            drop(color);
+            self.color_rejected = true;
+            fence
+        };
+        self.color_pending = false;
         if let Some(target) = release_fence {
             if fence.is_valid() {
                 *target = fence;

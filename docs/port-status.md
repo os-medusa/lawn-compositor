@@ -461,6 +461,19 @@ pass. The real kernel requests exist, but no DRM master or physical pageflip
 is available in the cloud. Output event dispatch, frame retention/retirement,
 GBM/dumb source paths and tint rejection fallback remain pending.
 
+## Stage 26 — Original CRTC tint and rejection fallback
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/color_transform.h; scanout_controller.cpp (setColorTransform, color pipeline) | src/render/color_transform.rs; src/backend/drm/scanout_controller.rs | Original encoded RGB gains, identity, support query, S31.32 CTM and straight-line gamma LUT bytes (including zero reserved fields). Pending changes ride TEST_ONLY and real flips, mode reset reapplies tint, HDR clears CTM/gamma and degamma is reset at modeset. Driver rejection retry with identity, restore pending tint on double failure; disable hardware tint only after successful fallback. |
+| src/backend/drm/drm_device.cpp (create/destroyPropertyBlob) | src/backend/drm/drm_device_api.rs; drm_framebuffer.rs | Actual drm-ffi mutable byte buffer creation and drm-rs blob teardown. RAII controller-held property blob preserves native device ownership and releases old reference after replacement; kernel retains installed reference. |
+| tests/scanout_test.cpp (color subset) | tests/drm_framebuffer.rs | 8 more regressions match original CTM/LUT encoded values, identity/retirement, modeset and HDR, pending TEST_ONLY, failure and retry, unavailable properties and creation failure. Native CREATE_BLOB negative ioctl also exercised. |
+
+Validation: 302 locked tests pass (8 new); locked offline check and fmt
+pass. ScanoutController's source policy now complete on non-shared PRIME
+path, but actual native device/GBM integration and display event/retirement
+still pending. No actual monitor tint or hardware commit claimed.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
