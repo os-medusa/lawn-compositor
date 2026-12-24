@@ -481,6 +481,9 @@ impl NodeView {
     pub fn content(&self) -> Content {
         self.virtual_behavior().content()
     }
+    pub(super) fn is_window_animation(&self) -> bool {
+        self.virtual_behavior().is_window_animation()
+    }
     pub fn paints_subtree(&self) -> bool {
         self.virtual_behavior().paints_subtree()
     }

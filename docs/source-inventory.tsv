@@ -350,8 +350,8 @@ src/scene/motion.cpp	pending	-
 src/scene/motion.h	pending	-
 src/scene/node.cpp	ported	src/scene/node.rs; src/scene/node_behavior.rs — source tree/render/capture/retirement hooks, ColorNode/TextureNode; actual EGL renderer pending
 src/scene/node.h	ported	src/scene/node.rs; src/scene/node_behavior.rs — safe ownership, original virtual behavior via downcast-rs
-src/scene/overlay_candidate.cpp	partial	src/scene/overlay_candidate.rs — original flatten and removeOccludedPresentation; plane proposal policy pending
-src/scene/overlay_candidate.h	partial	src/scene/overlay_candidate.rs — occluded presentation helper; overlay plan and scanout import pending
+src/scene/overlay_candidate.cpp	partial	src/scene/overlay_candidate.rs — original flatten, occluded presentation, fullscreen and overlay plan incl blur capture and device rounding; actual WindowAnimation pending
+src/scene/overlay_candidate.h	ported	src/scene/overlay_candidate.rs — overlay plan with safe weak node and owned buffer/fence; actual native controller pending
 src/scene/overview_node.cpp	pending	-
 src/scene/overview_node.h	pending	-
 src/scene/scene.cpp	ported	src/scene/scene.rs — root, size, color managed, per-output damage, scoped backdrops, render and occluded presentation
@@ -1008,7 +1008,7 @@ tests/night_light_test.cpp	pending	-
 tests/output_cursor_router_test.cpp	pending	-
 tests/output_scale_test.cpp	partial	tests/output_scale.rs — original parsing and coverage groups; input and scene integration pending
 tests/output_scheduler_test.cpp	pending	-
-tests/overlay_candidate_test.cpp	pending	-
+tests/overlay_candidate_test.cpp	partial	tests/overlay_candidate.rs — original scene overlay policy scenarios; animation/visual tests exercise role hooks only, native WindowAnimation/WindowVisualNode pending
 tests/overview_layout_test.cpp	pending	-
 tests/overview_node_test.cpp	pending	-
 tests/overview_pixel_test.cpp	pending	-

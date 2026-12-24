@@ -31,6 +31,10 @@ pub trait NodeBehavior: Downcast {
     fn content(&self) -> Content {
         Content::None
     }
+    /// True only for the original WindowAnimation role (not generic effects).
+    fn is_window_animation(&self) -> bool {
+        false
+    }
     fn paints_subtree(&self) -> bool {
         false
     }

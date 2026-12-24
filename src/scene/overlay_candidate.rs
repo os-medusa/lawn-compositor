@@ -3,24 +3,61 @@
 // found in the LICENSE.chromium file.
 //
 // Upstream: chromium/src/ui/ozone/platform/drm/gpu/drm_overlay_plane.cc
+//           chromium/src/components/viz/service/display/
+//               overlay_strategy_fullscreen.cc
+//               overlay_strategy_single_on_top.cc
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
-//! The original flattened draw coverage and presentation removal subset.
-//! Hardware overlay proposal/import remains a separate renderer/backend step.
+//! Original scene overlay strategy. The native display controller may still
+//! reject a proposed plane; composition is always a valid fallback.
 use super::{
-    node::{Content, NodeView},
+    node::{Content, NodeRef, NodeView},
     surface_node::SurfaceNode,
 };
-use crate::render::presentation::{PresentationContent, PresentationSubmission};
+use crate::{
+    compositor::surface::SurfaceBuffer,
+    render::{
+        damage::K_BACKDROP_BLUR_SUPPORT,
+        presentation::{PresentationContent, PresentationSubmission},
+        sync_fence::SyncFence,
+    },
+};
 use lawn_toolkit::base::{
-    geometry::{Rect, Size},
+    geometry::{Rect, RectF, Size},
     region::Region,
 };
 use std::rc::Rc;
 
+/// Holding the actual client buffer keeps plane imports and client storage
+/// alive even if the scene node is removed before frame submission.
+pub struct OverlayCandidate {
+    pub buffer: Rc<dyn SurfaceBuffer>,
+    pub acquire_fence: SyncFence,
+    pub display_rect: Rect,
+    pub source_rect: Rect,
+    pub opaque: bool,
+    pub z_order: i32,
+    pub node: NodeRef,
+}
+
+#[derive(Default)]
+pub struct OverlayPlan {
+    pub primary: Option<OverlayCandidate>,
+    pub overlays: Vec<OverlayCandidate>,
+}
+impl OverlayPlan {
+    pub fn has_direct_scanout(&self) -> bool {
+        self.primary.is_some()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.overlays.is_empty()
+    }
+}
+
 struct SceneItem {
     bounds: Rect,
     opaque: bool,
+    surface: Option<NodeRef>,
     presentation: Option<Rc<PresentationContent>>,
 }
 fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>) {
@@ -33,6 +70,7 @@ fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>) {
             items.push(SceneItem {
                 bounds,
                 opaque: false,
+                surface: None,
                 presentation: None,
             });
         }
@@ -45,12 +83,16 @@ fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>) {
     }
     let content = node.content();
     if content != Content::None && !bounds.is_empty() {
+        let surface = node.behavior::<SurfaceNode>();
         items.push(SceneItem {
             bounds,
             opaque: content == Content::Opaque,
-            presentation: node
-                .behavior::<SurfaceNode>()
-                .and_then(|s| s.presentation_content()),
+            surface: (bounds == node.absolute_geometry()
+                && surface
+                    .as_ref()
+                    .is_some_and(|s| s.scanout_buffer().is_some()))
+            .then(|| node.reference()),
+            presentation: surface.and_then(|s| s.presentation_content()),
         });
     }
     for child in children.iter().skip(split) {
@@ -76,4 +118,210 @@ pub fn remove_occluded_presentation(
             covered += Region::from(item.bounds);
         }
     }
+}
+
+// The original's WindowAnimation subtype is the only subtree that must
+// advance by drawing even when covered by a fullscreen client buffer.
+fn has_animation(node: &NodeView) -> bool {
+    if !node.is_visible() && !node.paints_when_hidden() {
+        return false;
+    }
+    (node.is_window_animation() && node.paints_subtree())
+        || node
+            .children()
+            .iter()
+            .any(|child| child.with(has_animation).unwrap_or(false))
+}
+
+fn collect_blur_samples(node: &NodeView, output: Rect, samples: &mut Vec<Rect>) {
+    if !node.is_visible() {
+        return;
+    }
+    if let Some(surface) = node.behavior::<SurfaceNode>() {
+        let absolute = node.absolute_geometry();
+        let position = node.absolute_position();
+        let mut add = |rect: Rect| {
+            let visible = rect.intersected(absolute).intersected(output);
+            if visible.is_empty() {
+                return;
+            }
+            // Match the original BackdropFilter edge-clamped capture coverage.
+            let halo = K_BACKDROP_BLUR_SUPPORT + 2;
+            let mut coverage = visible.adjusted(-halo, -halo, halo, halo);
+            coverage.move_left(coverage.left().clamp(
+                output.left(),
+                output.left().max(output.right() - coverage.width()),
+            ));
+            coverage.move_top(coverage.top().clamp(
+                output.top(),
+                output.top().max(output.bottom() - coverage.height()),
+            ));
+            samples.push(coverage.intersected(output));
+        };
+        if surface.reads_background_blur() {
+            let blur = surface.background_blur();
+            add(blur.rect.translated(position.x, position.y).united(
+                RectF::from(blur.shape.bounding_rect())
+                    .translated(f64::from(position.x), f64::from(position.y))
+                    .to_enclosing_rect(),
+            ));
+        }
+        if surface.reads_subsurface_blur() {
+            add(surface
+                .subsurface_blur()
+                .rect
+                .translated(position.x, position.y));
+        }
+        if surface.reads_content_glass() {
+            add(surface
+                .content_glass()
+                .rect
+                .translated(position.x, position.y));
+        }
+    }
+    for child in node.children() {
+        child.with(|node| collect_blur_samples(node, output, samples));
+    }
+}
+
+fn is_unscaled(surface: &SurfaceNode, pixels: Size) -> bool {
+    surface.scanout_buffer().is_some_and(|buffer| {
+        buffer.scanout_attributes().is_some_and(|attrs| {
+            !surface.has_content_shape()
+                && surface.alpha() == 1.0
+                && surface.texture_mapping().is_identity()
+                && !attrs.y_inverted()
+                && attrs.size() == pixels
+        })
+    })
+}
+
+fn overlay_display_rect(bounds: Rect, output_pixels: Size, scale: f64) -> Option<Rect> {
+    let display = if scale == 1.0 {
+        bounds
+    } else {
+        let round = |v: i32| (f64::from(v) * scale).round() as i32;
+        Rect::new(
+            round(bounds.left()),
+            round(bounds.top()),
+            round(bounds.width()),
+            round(bounds.height()),
+        )
+    };
+    (!display.is_empty() && Rect::from(output_pixels).contains_rect(display)).then_some(display)
+}
+
+// Composited content reaches pixels touched by the logical extent, or those
+// covered by the native rounded origin and independently rounded extent.
+fn device_pixels_around(bounds: Rect, scale: f64) -> Rect {
+    const EPSILON: f64 = 0.01;
+    let far_edge = |start: i32, extent: i32| {
+        (((f64::from(start) + f64::from(extent)) * scale - EPSILON).ceil() as i32)
+            .max(((f64::from(start) * scale).round() + (f64::from(extent) * scale).round()) as i32)
+    };
+    Rect::from_edges(
+        (f64::from(bounds.left()) * scale + EPSILON).floor() as i32,
+        (f64::from(bounds.top()) * scale + EPSILON).floor() as i32,
+        far_edge(bounds.left(), bounds.width()),
+        far_edge(bounds.top(), bounds.height()),
+    )
+}
+
+fn make_candidate(item: &SceneItem, display_rect: Rect, z_order: i32) -> Option<OverlayCandidate> {
+    let node = item.surface.as_ref()?;
+    node.with(|node_view| {
+        let surface = node_view.behavior::<SurfaceNode>()?;
+        let buffer = surface.scanout_buffer()?;
+        let original_fence = surface.acquire_fence();
+        let acquire_fence = original_fence.duplicate();
+        if original_fence.is_valid() && !acquire_fence.is_valid() {
+            return None;
+        }
+        let source_rect = Rect::from(buffer.scanout_attributes()?.size());
+        Some(OverlayCandidate {
+            buffer,
+            acquire_fence,
+            display_rect,
+            source_rect,
+            opaque: item.opaque,
+            z_order,
+            node: node.clone(),
+        })
+    })
+    .flatten()
+}
+
+fn item_is_unscaled(item: &SceneItem, pixels: Size) -> bool {
+    item.surface
+        .as_ref()
+        .and_then(|node| {
+            node.with(|node| {
+                node.behavior::<SurfaceNode>()
+                    .is_some_and(|s| is_unscaled(&s, pixels))
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub fn propose_overlays(
+    root: &NodeView,
+    output_pixels: Size,
+    max_overlays: usize,
+    scale: f64,
+) -> OverlayPlan {
+    let mut plan = OverlayPlan::default();
+    if output_pixels.is_empty() || !scale.is_finite() || scale <= 0.0 || has_animation(root) {
+        return plan;
+    }
+    let output = Rect::from(Size::new(
+        (f64::from(output_pixels.width) / scale).ceil() as i32,
+        (f64::from(output_pixels.height) / scale).ceil() as i32,
+    ));
+    let mut items = Vec::new();
+    flatten(root, output, &mut items);
+
+    if let Some(item) = items.last() {
+        if item.opaque && item.bounds == output && item_is_unscaled(item, output_pixels) {
+            plan.primary = make_candidate(item, Rect::from(output_pixels), 0);
+            if plan.has_direct_scanout() {
+                return plan;
+            }
+        }
+    }
+
+    if max_overlays == 0 {
+        return plan;
+    }
+    let mut blur_samples = Vec::new();
+    collect_blur_samples(root, output, &mut blur_samples);
+    let mut promoted = Vec::new();
+    for (i, item) in items.iter().enumerate().rev() {
+        if promoted.len() == max_overlays {
+            break;
+        }
+        if item.surface.is_none() || !item.opaque {
+            continue;
+        }
+        let Some(display) = overlay_display_rect(item.bounds, output_pixels, scale) else {
+            continue;
+        };
+        if !item_is_unscaled(item, display.size()) {
+            continue;
+        }
+        let occluded = items[i + 1..]
+            .iter()
+            .any(|above| device_pixels_around(above.bounds, scale).intersects(display))
+            || blur_samples
+                .iter()
+                .any(|sample| sample.intersects(item.bounds));
+        if !occluded {
+            promoted.push((item, display));
+        }
+    }
+    for (i, (item, display)) in promoted.into_iter().rev().enumerate() {
+        if let Some(candidate) = make_candidate(item, display, i as i32 + 1) {
+            plan.overlays.push(candidate);
+        }
+    }
+    plan
 }

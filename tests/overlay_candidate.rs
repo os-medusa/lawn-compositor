@@ -1,0 +1,530 @@
+// Copyright 2016 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+//
+// Upstream: chromium/src/components/viz/service/display/overlay_strategy_fullscreen.cc
+//           chromium/src/components/viz/service/display/overlay_strategy_single_on_top.cc
+// Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
+
+//! Source tests with real buffer ownership and scene nodes. The recording
+//! importer does not establish native framebuffer or GPU support.
+use lawn_compositor::{
+    compositor::dmabuf_buffer::DmaBufBuffer,
+    render::{
+        dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats, DmaBufPlane},
+        glass::{BackdropItem, GlassParams},
+        renderer::{Color, set_opaque_backdrop},
+        sync_fence::SyncFence,
+        texture::{Texture, TextureMetadata},
+    },
+    scene::{
+        node::{Node, NodeRef, NodeView},
+        node_behavior::{ColorNode, NodeBehavior},
+        overlay_candidate::{OverlayPlan, propose_overlays},
+        scene::Scene,
+        surface_node::{Blur, SubsurfaceBlur, SurfaceNode, SurfaceTexture},
+    },
+};
+use lawn_toolkit::base::{
+    geometry::{Rect, RectF, Size},
+    region::Region,
+    transform::AffineTransform,
+};
+use smithay::backend::allocator::Fourcc;
+use std::{
+    cell::Cell,
+    os::unix::net::UnixStream,
+    rc::Rc,
+    sync::{Mutex, MutexGuard},
+};
+
+const OUTPUT: Size = Size::new(1920, 1080);
+static LOCK: Mutex<()> = Mutex::new(());
+fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+struct TestTexture(Size, TextureMetadata);
+impl Texture for TestTexture {
+    fn metadata(&self) -> &TextureMetadata {
+        &self.1
+    }
+    fn size(&self) -> Size {
+        self.0
+    }
+}
+#[derive(Default)]
+struct Device(DmaBufFormats);
+impl DmaBufDevice for Device {
+    fn dma_buf_formats(&self) -> &DmaBufFormats {
+        &self.0
+    }
+    fn dma_buf_main_device(&self) -> libc::dev_t {
+        0
+    }
+    fn import_dma_buf(&mut self, attrs: &DmaBufAttributes) -> Option<Box<dyn Texture>> {
+        Some(Box::new(TestTexture(
+            attrs.size(),
+            TextureMetadata::default(),
+        )))
+    }
+}
+fn buffer(pixels: Size, invert: bool) -> Rc<DmaBufBuffer> {
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    let attrs = DmaBufAttributes::new(
+        pixels,
+        Fourcc::Xrgb8888 as u32,
+        0,
+        invert,
+        vec![DmaBufPlane {
+            fd: fd.into(),
+            offset: 0,
+            stride: pixels.width as u32 * 4,
+        }],
+    );
+    Rc::new(DmaBufBuffer::create(Some(&mut Device::default()), attrs).unwrap())
+}
+fn install_buffer(node: &NodeView, pixels: Size, invert: bool) {
+    let buffer = buffer(pixels, invert);
+    SurfaceNode::set_texture(node, Some(SurfaceTexture::Imported(buffer.texture())));
+    node.behavior::<SurfaceNode>()
+        .unwrap()
+        .set_scanout_buffer(Some(buffer));
+}
+fn add_surface(root: &NodeView, geometry: Rect, opaque: bool) -> NodeRef {
+    let node = SurfaceNode::create("surface");
+    node.set_geometry(geometry);
+    install_buffer(&node, geometry.size(), false);
+    SurfaceNode::set_opaque(&node, opaque);
+    root.add_child(node).unwrap()
+}
+fn color(root: &NodeView, bounds: Rect, alpha: f32) -> NodeRef {
+    let node = ColorNode::create(
+        Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: alpha,
+        },
+        "color",
+    );
+    node.set_geometry(bounds);
+    root.add_child(node).unwrap()
+}
+fn scene() -> Scene {
+    let scene = Scene::default();
+    scene.set_size(OUTPUT);
+    scene
+}
+fn propose(scene: &Scene) -> OverlayPlan {
+    propose_overlays(scene.root(), OUTPUT, 2, 1.)
+}
+fn change_buffer(node: &NodeRef, pixels: Size, invert: bool) {
+    node.with(|n| install_buffer(n, pixels, invert)).unwrap();
+}
+fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x, y, w, h)
+}
+
+#[test]
+fn fullscreen_primary_holds_same_buffer_and_weak_node_and_duplicates_fence() {
+    let _lock = lock();
+    let scene = scene();
+    let surface = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    let original = surface
+        .with(|n| {
+            let s = n.behavior::<SurfaceNode>().unwrap();
+            s.set_acquire_fence(SyncFence::new(fd.into()));
+            (s.scanout_buffer().unwrap(), s.acquire_fence())
+        })
+        .unwrap();
+    let plan = propose(&scene);
+    assert!(plan.has_direct_scanout());
+    assert!(plan.overlays.is_empty());
+    let p = plan.primary.unwrap();
+    assert_eq!(p.node, surface);
+    assert_eq!(p.z_order, 0);
+    assert!(p.opaque);
+    assert_eq!(p.display_rect, Rect::from(OUTPUT));
+    assert_eq!(p.source_rect, Rect::from(OUTPUT));
+    assert!(Rc::ptr_eq(&p.buffer, &original.0));
+    assert!(p.acquire_fence.is_valid());
+    assert_ne!(p.acquire_fence.get(), original.1.get());
+    drop(scene.root().remove_child(&surface));
+    drop(original);
+    assert!(!p.node.is_alive());
+    assert_eq!(p.buffer.scanout_attributes().unwrap().size(), OUTPUT);
+}
+
+#[test]
+fn fullscreen_translucent_faded_and_above_one_reject() {
+    let _lock = lock();
+    let scene = scene();
+    let s = add_surface(scene.root(), Rect::from(OUTPUT), false);
+    assert!(propose(&scene).is_empty());
+    s.with(|n| SurfaceNode::set_opaque(n, true));
+    for alpha in [0.5, 0.0, 1.5] {
+        s.with(|n| SurfaceNode::set_alpha(n, alpha));
+        assert!(propose(&scene).is_empty());
+    }
+    s.with(|n| SurfaceNode::set_alpha(n, 1.));
+    assert!(propose(&scene).has_direct_scanout());
+}
+
+#[test]
+fn scaled_clipped_inverted_missing_hidden_and_shaped_buffers_reject() {
+    let _lock = lock();
+    let scene = scene();
+    let s = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    change_buffer(&s, Size::new(960, 540), false);
+    assert!(propose(&scene).is_empty());
+    change_buffer(&s, OUTPUT, false);
+    s.with(|n| n.set_geometry(r(-10, 0, 1920, 1080)));
+    assert!(propose(&scene).is_empty());
+    s.with(|n| n.set_geometry(Rect::from(OUTPUT)));
+    change_buffer(&s, OUTPUT, true);
+    assert!(propose(&scene).is_empty());
+    change_buffer(&s, OUTPUT, false);
+    s.with(|n| {
+        n.behavior::<SurfaceNode>()
+            .unwrap()
+            .set_scanout_buffer(None)
+    });
+    assert!(propose(&scene).is_empty());
+    change_buffer(&s, OUTPUT, false);
+    s.with(|n| n.set_visible(false));
+    assert!(propose(&scene).is_empty());
+    s.with(|n| n.set_visible(true));
+    s.with(|n| SurfaceNode::set_content_shape(n, Some(Region::from(r(0, 0, 100, 100)))));
+    assert!(propose(&scene).is_empty());
+    s.with(|n| SurfaceNode::set_content_shape(n, None));
+    assert!(propose(&scene).has_direct_scanout());
+}
+
+#[test]
+fn notifications_block_fullscreen_and_removal_restores_it() {
+    let _lock = lock();
+    let scene = scene();
+    let s = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    assert!(propose(&scene).has_direct_scanout());
+    let notification = color(scene.root(), r(0, 0, 300, 80), 1.);
+    assert!(propose(&scene).is_empty());
+    scene.root().remove_child(&notification);
+    assert_eq!(propose(&scene).primary.unwrap().node, s);
+}
+
+#[test]
+fn overlay_over_background_and_occluding_content() {
+    let _lock = lock();
+    let scene = scene();
+    color(scene.root(), Rect::from(OUTPUT), 1.);
+    let video = add_surface(scene.root(), r(200, 200, 640, 480), true);
+    let plan = propose(&scene);
+    assert!(!plan.has_direct_scanout());
+    assert_eq!(plan.overlays.len(), 1);
+    assert_eq!(plan.overlays[0].node, video);
+    assert_eq!(plan.overlays[0].display_rect, r(200, 200, 640, 480));
+    assert_eq!(plan.overlays[0].z_order, 1);
+    color(scene.root(), r(400, 400, 100, 100), 0.5);
+    assert!(propose(&scene).is_empty());
+}
+
+#[test]
+fn overlay_cap_and_ascending_order() {
+    let _lock = lock();
+    let scene = scene();
+    let a = add_surface(scene.root(), r(0, 0, 100, 100), true);
+    let b = add_surface(scene.root(), r(200, 0, 100, 100), true);
+    let c = add_surface(scene.root(), r(400, 0, 100, 100), true);
+    assert!(propose_overlays(scene.root(), OUTPUT, 0, 1.).is_empty());
+    assert_eq!(
+        propose_overlays(scene.root(), OUTPUT, 1, 1.).overlays[0].node,
+        c
+    );
+    let plan = propose_overlays(scene.root(), OUTPUT, 3, 1.);
+    assert_eq!(
+        plan.overlays
+            .iter()
+            .map(|c| c.node.clone())
+            .collect::<Vec<_>>(),
+        vec![a, b, c]
+    );
+    assert_eq!(
+        plan.overlays.iter().map(|c| c.z_order).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+}
+
+fn blur(node: &NodeRef, rect: Rect, glass: GlassParams) {
+    node.with(|n| {
+        SurfaceNode::set_background_blur(
+            n,
+            Blur {
+                rect,
+                radius: 12,
+                glass,
+                ..Default::default()
+            },
+        )
+    });
+}
+
+#[test]
+fn background_blur_and_opaque_backdrop_exemption() {
+    let _lock = lock();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    let _reset = Reset;
+    let scene = scene();
+    let video = add_surface(scene.root(), r(0, 0, 640, 480), true);
+    let window = add_surface(scene.root(), r(660, 100, 300, 200), false);
+    blur(&window, r(0, 0, 300, 200), GlassParams::default());
+    assert!(propose(&scene).is_empty());
+    set_opaque_backdrop(Some(Color {
+        r: 0.9,
+        g: 0.9,
+        b: 0.9,
+        a: 1.,
+    }));
+    let plan = propose(&scene);
+    assert_eq!(plan.overlays.len(), 1);
+    assert_eq!(plan.overlays[0].node, video);
+    blur(
+        &window,
+        r(0, 0, 300, 200),
+        GlassParams {
+            enabled: true,
+            ignores_opaque_backdrop: true,
+            ..Default::default()
+        },
+    );
+    assert!(propose(&scene).is_empty());
+}
+
+#[test]
+fn disjoint_blur_and_clamped_halo() {
+    let _lock = lock();
+    let scene = scene();
+    let video = add_surface(scene.root(), r(100, 60, 640, 360), true);
+    let dock = add_surface(scene.root(), r(0, 920, 1920, 160), false);
+    blur(
+        &dock,
+        r(400, 80, 1120, 72),
+        GlassParams {
+            enabled: true,
+            ignores_opaque_backdrop: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(propose(&scene).overlays[0].node, video);
+    video.with(|n| n.set_geometry(r(400, 560, 640, 360)));
+    assert!(propose(&scene).is_empty());
+    dock.with(|n| n.set_visible(false));
+    assert_eq!(propose(&scene).overlays[0].node, video);
+}
+
+#[test]
+fn crop_rotation_and_scale_fallback_then_reset() {
+    let _lock = lock();
+    let scene = scene();
+    let s = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    for mapping in [
+        AffineTransform::new(0.5, 0., 0., 0.5, 0.25, 0.25),
+        AffineTransform::new(0., -1., 1., 0., 0., 1.),
+    ] {
+        s.with(|n| SurfaceNode::set_texture_mapping(n, mapping));
+        assert!(propose(&scene).is_empty());
+    }
+    s.with(|n| SurfaceNode::set_texture_mapping(n, AffineTransform::default()));
+    for scale in [1., 1.25, 1.5, 1.75, 2., 1.] {
+        let plan = propose_overlays(scene.root(), OUTPUT, 2, scale);
+        assert_eq!(plan.has_direct_scanout(), scale == 1.);
+        assert!(plan.overlays.is_empty());
+    }
+}
+
+#[test]
+fn fractional_fullscreen_mode_size() {
+    let _lock = lock();
+    let scene = scene();
+    let pixels = Size::new(2160, 1440);
+    let logical = Size::new(1440, 960);
+    scene.set_size(logical);
+    let s = add_surface(scene.root(), Rect::from(logical), true);
+    change_buffer(&s, pixels, false);
+    let plan = propose_overlays(scene.root(), pixels, 2, 1.5);
+    assert_eq!(plan.primary.unwrap().display_rect, Rect::from(pixels));
+    change_buffer(&s, logical, false);
+    assert!(propose_overlays(scene.root(), pixels, 2, 1.5).is_empty());
+    change_buffer(&s, pixels, false);
+    s.with(|n| n.set_geometry(r(0, 0, 1440, 900)));
+    assert!(propose_overlays(scene.root(), pixels, 2, 1.5).is_empty());
+}
+
+#[test]
+fn integer_and_fractional_overlay_placement_and_independent_rounding() {
+    let _lock = lock();
+    let scene = scene();
+    let bg = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    let video = add_surface(scene.root(), r(100, 50, 400, 300), true);
+    change_buffer(&video, Size::new(800, 600), false);
+    let plan = propose_overlays(scene.root(), Size::new(3840, 2160), 2, 2.);
+    assert_eq!(plan.overlays[0].display_rect, r(200, 100, 800, 600));
+    let pixels = Size::new(2560, 1664);
+    let logical = Size::new(1536, 999);
+    let scale = 200. / 120.;
+    scene.set_size(logical);
+    bg.with(|n| n.set_geometry(Rect::from(logical)));
+    change_buffer(&bg, logical, false);
+    video.with(|n| n.set_geometry(r(100, 50, 960, 540)));
+    change_buffer(&video, Size::new(1600, 900), false);
+    let plan = propose_overlays(scene.root(), pixels, 1, scale);
+    assert_eq!(plan.overlays.len(), 1);
+    assert_eq!(plan.overlays[0].display_rect, r(167, 83, 1600, 900));
+    assert_eq!(plan.overlays[0].source_rect, r(0, 0, 1600, 900));
+    change_buffer(&video, Size::new(960, 540), false);
+    assert!(propose_overlays(scene.root(), pixels, 1, scale).is_empty());
+    video.with(|n| n.set_geometry(r(0, 459, 960, 540)));
+    change_buffer(&video, Size::new(1600, 900), false);
+    assert!(propose_overlays(scene.root(), pixels, 1, scale).is_empty());
+    change_buffer(&video, Size::new(1602, 900), false);
+    for (x, device_x) in [(100, 167), (101, 168)] {
+        video.with(|n| n.set_geometry(r(x, 50, 961, 540)));
+        let plan = propose_overlays(scene.root(), pixels, 1, scale);
+        assert_eq!(plan.overlays[0].display_rect, r(device_x, 83, 1602, 900));
+    }
+}
+
+#[test]
+fn fractional_composition_edge_pixel_and_native_density_edge_pixel() {
+    let _lock = lock();
+    let scene = scene();
+    scene.set_size(Size::new(1536, 999));
+    let v = add_surface(scene.root(), r(100, 50, 960, 540), true);
+    change_buffer(&v, Size::new(1600, 900), false);
+    let strip = color(scene.root(), r(100, 0, 960, 50), 0.5);
+    assert!(propose_overlays(scene.root(), Size::new(2560, 1664), 1, 200. / 120.).is_empty());
+    change_buffer(&v, Size::new(1920, 1080), false);
+    let plan = propose_overlays(scene.root(), Size::new(3072, 1998), 1, 2.);
+    assert_eq!(plan.overlays[0].display_rect, r(200, 100, 1920, 1080));
+    scene.root().remove_child(&strip);
+    scene.set_size(Size::new(1600, 1000));
+    v.with(|n| n.set_geometry(r(200, 100, 400, 300)));
+    change_buffer(&v, Size::new(600, 450), false);
+    add_surface(scene.root(), r(101, 100, 99, 300), false);
+    assert!(propose_overlays(scene.root(), Size::new(2400, 1500), 1, 1.5).is_empty());
+}
+
+#[test]
+fn original_subtree_and_animation_hooks_distinguish_visual_effect_from_active_animation() {
+    let _lock = lock();
+    // Test only the original classification contract; WindowAnimation and
+    // WindowVisualNode actual rendering are not implemented yet.
+    struct Effect {
+        animation: bool,
+        active: Cell<bool>,
+    }
+    impl NodeBehavior for Effect {
+        fn is_window_animation(&self) -> bool {
+            self.animation
+        }
+        fn paints_subtree(&self) -> bool {
+            self.active.get()
+        }
+        fn paints_when_hidden(&self) -> bool {
+            self.animation && self.active.get()
+        }
+    }
+    let scene = scene();
+    let active = Rc::new(Effect {
+        animation: true,
+        active: Cell::new(true),
+    });
+    let anim = Node::with_behavior("animation hook", active.clone());
+    anim.set_geometry(r(100, 100, 400, 300));
+    anim.set_visible(false);
+    scene.root().add_child(anim).unwrap();
+    let surface = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    assert!(propose(&scene).is_empty());
+    active.active.set(false);
+    assert_eq!(propose(&scene).primary.unwrap().node, surface);
+    let effect = Rc::new(Effect {
+        animation: false,
+        active: Cell::new(true),
+    });
+    let visual = Node::with_behavior("visual hook", effect.clone());
+    visual.set_geometry(Rect::from(OUTPUT));
+    let inner = add_surface(&visual, Rect::from(OUTPUT), true);
+    scene.root().add_child(visual).unwrap();
+    assert!(propose(&scene).is_empty());
+    let other = add_surface(scene.root(), r(40, 40, 200, 100), true);
+    assert_eq!(propose(&scene).overlays[0].node, other);
+    other.with(|n| n.set_visible(false));
+    effect.active.set(false);
+    assert_eq!(propose(&scene).primary.unwrap().node, inner);
+}
+
+#[test]
+fn children_below_parent_match_draw_order_and_overlay_visibility() {
+    let _lock = lock();
+    let scene = scene();
+    let parent = add_surface(scene.root(), r(0, 0, 640, 480), true);
+    let child = parent
+        .with(|n| add_surface(n, r(0, 0, 640, 480), true))
+        .unwrap();
+    assert_eq!(propose(&scene).overlays[0].node, child);
+    parent.with(|n| n.set_children_below_parent(1));
+    assert_eq!(propose(&scene).overlays[0].node, parent);
+    parent.with(|n| n.set_promoted_to_overlay(true));
+    assert!(parent.with(NodeView::is_promoted_to_overlay).unwrap());
+}
+
+#[test]
+fn subsurface_and_content_glass_sampling_keep_nearby_surface_composited() {
+    let _lock = lock();
+    let scene = scene();
+    let video = add_surface(scene.root(), r(0, 0, 640, 480), true);
+    let window = add_surface(scene.root(), r(660, 100, 300, 200), false);
+    assert_eq!(propose(&scene).overlays[0].node, video);
+    window.with(|n| {
+        SurfaceNode::set_subsurface_blur(
+            n,
+            SubsurfaceBlur {
+                rect: r(0, 0, 300, 200),
+                radius: 12,
+                ..Default::default()
+            },
+        )
+    });
+    assert!(propose(&scene).is_empty());
+    window.with(|n| SurfaceNode::set_subsurface_blur(n, SubsurfaceBlur::default()));
+    assert_eq!(propose(&scene).overlays[0].node, video);
+    window.with(|n| {
+        SurfaceNode::set_content_glass(
+            n,
+            &[BackdropItem {
+                rect: RectF::new(0., 0., 300., 200.),
+                ..Default::default()
+            }],
+            GlassParams::default(),
+        )
+    });
+    assert!(propose(&scene).is_empty());
+    window.with(|n| SurfaceNode::set_content_glass(n, &[], GlassParams::default()));
+    assert_eq!(propose(&scene).overlays[0].node, video);
+}
+
+#[test]
+fn empty_output_and_invalid_scale_propose_no_planes() {
+    let _lock = lock();
+    let scene = scene();
+    add_surface(scene.root(), Rect::from(OUTPUT), true);
+    assert!(propose_overlays(scene.root(), Size::new(0, 0), 2, 1.).is_empty());
+    for scale in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(propose_overlays(scene.root(), OUTPUT, 2, scale).is_empty());
+    }
+}

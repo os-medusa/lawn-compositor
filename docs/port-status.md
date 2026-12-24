@@ -367,9 +367,22 @@ Validation: 229 locked tests pass (2 new); locked offline check and fmt
 pass. Native DRM framebuffer creation, atomic presentation and controller
 caching policy tests remain pending.
 
+## Stage 20 — Original scene overlay proposal
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/scene/overlay_candidate.h/.cpp | src/scene/overlay_candidate.rs | Use the same flattened draw order as presentation removal. Fullscreen primary and unscaled opaque overlay strategies, source/display rects, plane count and ascending stacking; logical clipping, identity mapping, alpha/shape/inversion requirements, fractional independent rounding and composited edge-pixel intersections. Original background/subsurface/content glass sample capture and edge-clamped halo; actual Buffer retained and acquire fence duplicated, weak node handle replaces raw pointer. |
+| src/scene/window_animation.h (classification only) | src/scene/node_behavior.rs; src/scene/node.rs | Original global animation gate explicitly distinct from generic visual subtree effects; concrete WindowAnimation/WindowVisualNode are still pending. |
+| tests/overlay_candidate_test.cpp | tests/overlay_candidate.rs | 16 regressions including fullscreen/fallback, actual buffer retention/fence duplication, native device size, integer/fractional rounding, visibility, stacking, geometry and mapping, blur and opaque backdrop, and generic role-hook tests for active animations and visual effects; not hardware KMS or actual animation rendering. |
+
+Validation: 245 locked tests pass (16 new); locked offline check and fmt
+pass. Native display controller must still validate plane formats,
+color-management, atomic commit and other device restrictions. Full
+WindowAnimation/WindowVisualNode and actual native framebuffer pending.
+
 ## Next work
 
-1. Port overlay candidate policy and native output presentation/visibility; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
