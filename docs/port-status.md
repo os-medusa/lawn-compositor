@@ -1604,3 +1604,15 @@ Source WindowManager signal callbacks use the live SurfaceHierarchy rather
 than a recursive dispatcher borrow; this preserves immediate updates while
 allowing callers to detach observers safely. No incomplete native shell
 global or running full desktop is claimed.
+
+## Stage 106 — Native Cutefish Window Hints v1
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/cutefish-window-hints-v1.xml | protocols/cutefish-window-hints-v1.xml | Exact original generated protocol XML and copyright, using the pinned scanner already used by the native Wayland stack. |
+| src/wayland/protocols/window_hints.h/.cpp | src/wayland/protocols/window_hints.rs; protocols/mod.rs | All source requests on actual same-client Surface and WindowManager: skip taskbar, level/always-on-top precedence, resize anchor, server resize, restore id/size, logical placement anchor, source path parser for body shape, shadow, opacity, fullscreen bars and unsets, hide application. Immediate original surface setters and observers, finite/range/enum/path error codes on binding, metadata persists after global binding release. Actual optional WindowManager observes output/zone changes and sends per-binding deduplicated named work areas; native same-client interactive resize/fullscreen reveal event entrypoints independent of protocol State reentry. The source interactive drag/fullscreen bar reveal controllers and full multi-output display manager are separate work. |
+| tests/window_hints_protocol_test.cpp | tests/window_hints_protocol.rs | Four real socketpair wire tests aggregate original surface defaults/immediacy/persistence through manager destruction, level precedence and unscaled coordinates, 15 exact fatal protocol error cases, work-area deduplication and mapped hide application/level/opacity, two-client event authorization and binding lifetime, actual manager fullscreen-reveal signal. |
+
+Native Window Hints uses the original optional-WindowManager registration
+contract; the global's protocol behavior is implemented, but actual
+interactive resize/reveal controllers must invoke the source event entrypoints.

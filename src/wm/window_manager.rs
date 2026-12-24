@@ -276,6 +276,17 @@ impl WindowManager {
     pub fn set_frame_provider(&self, provider: Option<Rc<dyn FrameProvider>>) {
         self.frame_provider.replace(provider);
     }
+    pub fn notify_fullscreen_reveal(
+        &self,
+        t: &mut SurfaceHierarchy,
+        w: &Window,
+        offset: i32,
+        duration_ms: i32,
+    ) {
+        self.notify(t, |o, t| {
+            o.on_fullscreen_reveal_changed(t, w, offset, duration_ms)
+        });
+    }
     pub fn set_visual_style(&self, t: &SurfaceHierarchy, style: WindowVisualStyle) {
         if self.style.replace(style) != style {
             for w in self.windows() {

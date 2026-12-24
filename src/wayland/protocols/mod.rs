@@ -12,6 +12,7 @@ pub mod surface_blur;
 mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
 mod wayland_touch_delegate;
+pub mod window_hints;
 pub mod wl_compositor;
 pub mod wl_data_device_manager;
 pub mod wl_output;
@@ -49,6 +50,7 @@ pub struct ProtocolState {
     pub surfaces: SurfaceDispatcher,
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
+    pub window_hints: window_hints::WindowHintsRegistry,
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
@@ -95,6 +97,7 @@ impl ProtocolState {
             surfaces,
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
+            window_hints: window_hints::WindowHintsRegistry::default(),
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,
