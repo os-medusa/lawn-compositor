@@ -1239,3 +1239,15 @@ warp delivery remain separate integration work; no live test claimed.
 
 Seat resource registry and routing, live wl_touch/inhibitor transport, drag
 and real input device dispatch remain separate.
+
+## Stage 75 — Native Seat keyboard/focus and client Keyboard
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/seat.h/.cpp (native keymaps and keyboard dispatch, focus, observers, button/drag-serial bookkeeping) | src/input/seat.rs; src/input/seat_observer.rs; src/input/key_translator.rs | Actual Seat owns physical and client native XKB states with shared compiled keymap, existing KeyTranslator and original synchronous key-then-modifiers delivery, input-method captured press/release exclusion, suppression/lock synchronization, repeat settings, atomic state preparation and same-list group switch. Original weak-membership observer snapshots, session-gated keyboard focus and destruction, real shortcuts-inhibition/constraint update, physical button/implicit-grab serial scope and 256-entry cap. Translator's authoritative delivered set now separately borrowable through read-only handle (no duplicate state), allowing reentrant focus callback to read exact live keys without aliasing its mutable translator. Source cursor state scaffolding; actual Pointer registry/DragController, touch/direct seat routing, clipboard/selection and protocol/WM integration remain pending. |
+| src/input/keyboard.h/.cpp; src/input/keyboard_delegate.h | src/input/keyboard.rs; src/input/keyboard_delegate.rs | Per-client real Keyboard resource state: initial layout/repeat, modifiers before focus enter with already held client keys; accepted surfaces only, release only matching sent keys, duplicate press ignored, source borrowed focus (lent keyboard sees old releases/modifiers but no new presses, borrowed keys suppressed on return), layout/keyboard serial callback and surface destruction leave. Actual source SurfaceHierarchy and Seat weak registration; explicit shutdown and safe expired weak handles. |
+| tests/input_test.cpp (keyboard/focus/layout cases) | tests/seat_keyboard.rs | Eleven added source tests on real mapped SHM and actual XKB: initial/focus ordering, held/repeat, same-keymap groups and translated replay, borrowed focus including reentrant callback that ends borrow on key press, input method matched release, suppression/lock sync/shutdown, denied focus/drag serial scope and observer removal. Existing accelerator translation/constraints/touch tests rerun unchanged. |
+
+This is the real Seat keyboard subset, not a complete Wayland seat; native
+input-manager, Pointer/Touch routing, DragController/selection and actual
+Wayland keyboard objects remain separate.

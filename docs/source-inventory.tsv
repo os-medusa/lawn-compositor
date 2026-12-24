@@ -229,9 +229,9 @@ src/input/input_method_settings.cpp	pending	-
 src/input/input_method_settings.h	pending	-
 src/input/key_translator.cpp	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
 src/input/key_translator.h	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
-src/input/keyboard.cpp	pending	-
-src/input/keyboard.h	pending	-
-src/input/keyboard_delegate.h	pending	-
+src/input/keyboard.cpp	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
+src/input/keyboard.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
+src/input/keyboard_delegate.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
 src/input/keyboard_modifier_layout.cpp	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
 src/input/keyboard_modifier_layout.h	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
 src/input/keyboard_settings.cpp	pending	-
@@ -248,9 +248,9 @@ src/input/pointer_constraints.h	implemented	src/input/pointer_constraints.rs —
 src/input/pointer_delegate.h	pending	-
 src/input/pointer_gesture_delegate.h	pending	-
 src/input/relative_pointer_delegate.h	pending	-
-src/input/seat.cpp	pending	-
-src/input/seat.h	pending	-
-src/input/seat_observer.h	pending	-
+src/input/seat.cpp	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/touch/drag/selection/device/transport pending
+src/input/seat.h	partial	src/input/seat.rs — actual shared physical/client XKB with translator, focus/observer/keyboard registry and input method keys, grab/drag serial bookkeeping; pointer/touch/drag/selection/device/transport pending
+src/input/seat_observer.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
 src/input/session_gate.h	implemented	src/input/session_gate.rs — original restricted root/focus/activation/secure sink interface
 src/input/shortcuts_inhibition.cpp	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
 src/input/shortcuts_inhibition.h	implemented	src/input/shortcuts_inhibition.rs — source focus/gate/user break and same-root click, safe SurfaceHierarchy observer; Seat wiring pending
@@ -975,7 +975,7 @@ tests/input_method/launched_client.cpp	pending	-
 tests/input_method_launcher_test.cpp	pending	-
 tests/input_method_protocol_test.cpp	pending	-
 tests/input_method_settings_test.cpp	pending	-
-tests/input_test.cpp	pending	-
+tests/input_test.cpp	partial	tests/seat_keyboard.rs; tests/input_hit_test.rs — source focus/keyboard/layout/borrow/repeat/native modifier and hit testing; pointer/touch/full Seat and transport pending
 tests/input_test_util.h	pending	-
 tests/isolate.py	pending	-
 tests/isolate_test.py	pending	-

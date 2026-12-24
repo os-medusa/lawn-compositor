@@ -173,6 +173,27 @@ struct Press {
 }
 type Provider = Box<dyn Fn() -> bool>;
 type DeliverKey = Box<dyn FnMut(Timestamp, u32, bool)>;
+#[derive(Default)]
+struct DeliveredState {
+    modifiers: BTreeSet<u32>,
+    keys: BTreeMap<u32, usize>,
+}
+/// Read-only handle to the translator's authoritative delivered state. This
+/// can be queried synchronously from delivery callbacks without reborrowing
+/// the translator, just as the original Seat queries deliveredKeys().
+#[derive(Clone)]
+pub struct DeliveredKeys(Rc<RefCell<DeliveredState>>);
+impl DeliveredKeys {
+    pub fn keys(&self) -> Vec<u32> {
+        let state = self.0.borrow();
+        state
+            .modifiers
+            .iter()
+            .chain(state.keys.keys())
+            .copied()
+            .collect()
+    }
+}
 pub struct KeyTranslator {
     // The client's tracker is updated by the Seat's delivered-key callback.
     // Each read is a short borrow, released before invoking that callback.
@@ -184,9 +205,8 @@ pub struct KeyTranslator {
     binds_command: Option<Provider>,
     pointer_buttons_held: Option<Provider>,
     held_modifiers: Vec<u32>,
-    delivered_modifiers: BTreeSet<u32>,
+    delivered: DeliveredKeys,
     presses: BTreeMap<u32, Press>,
-    delivered_keys: BTreeMap<u32, usize>,
     secondary_click: bool,
 }
 impl KeyTranslator {
@@ -203,9 +223,8 @@ impl KeyTranslator {
             binds_command: None,
             pointer_buttons_held: None,
             held_modifiers: Vec::new(),
-            delivered_modifiers: BTreeSet::new(),
+            delivered: DeliveredKeys(Rc::new(RefCell::new(DeliveredState::default()))),
             presses: BTreeMap::new(),
-            delivered_keys: BTreeMap::new(),
             secondary_click: false,
         }
     }
@@ -306,12 +325,15 @@ impl KeyTranslator {
     }
     fn sync_modifiers(&mut self, timestamp: Timestamp, target: BTreeSet<u32>) {
         let released: Vec<_> = self
-            .delivered_modifiers
+            .delivered
+            .0
+            .borrow()
+            .modifiers
             .difference(&target)
             .copied()
             .collect();
         for code in released {
-            self.delivered_modifiers.remove(&code);
+            self.delivered.0.borrow_mut().modifiers.remove(&code);
             (self.deliver)(timestamp, code, false);
         }
         let mut order = Vec::new();
@@ -328,7 +350,8 @@ impl KeyTranslator {
             add(code);
         }
         for code in order {
-            if self.delivered_modifiers.insert(code) {
+            let inserted = self.delivered.0.borrow_mut().modifiers.insert(code);
+            if inserted {
                 (self.deliver)(timestamp, code, true);
             }
         }
@@ -352,7 +375,7 @@ impl KeyTranslator {
     fn sync_modifier_kinds(&mut self, timestamp: Timestamp, kinds: u32) {
         let mut target = BTreeSet::new();
         let mut covered = 0;
-        for &code in &self.delivered_modifiers {
+        for &code in &self.delivered.0.borrow().modifiers {
             let kind = self.kind_of(code);
             if kinds & kind != 0 {
                 target.insert(code);
@@ -367,19 +390,31 @@ impl KeyTranslator {
         self.sync_modifiers(timestamp, target);
     }
     fn press_key(&mut self, timestamp: Timestamp, code: u32) {
-        let count = self.delivered_keys.entry(code).or_default();
-        *count += 1;
-        if *count == 1 {
+        let first = {
+            let mut delivered = self.delivered.0.borrow_mut();
+            let count = delivered.keys.entry(code).or_default();
+            *count += 1;
+            *count == 1
+        };
+        if first {
             (self.deliver)(timestamp, code, true);
         }
     }
     fn release_key(&mut self, timestamp: Timestamp, code: u32) {
-        let Some(count) = self.delivered_keys.get_mut(&code) else {
-            return;
+        let last = {
+            let mut delivered = self.delivered.0.borrow_mut();
+            let Some(count) = delivered.keys.get_mut(&code) else {
+                return;
+            };
+            *count -= 1;
+            if *count == 0 {
+                delivered.keys.remove(&code);
+                true
+            } else {
+                false
+            }
         };
-        *count -= 1;
-        if *count == 0 {
-            self.delivered_keys.remove(&code);
+        if last {
             (self.deliver)(timestamp, code, false);
         }
     }
@@ -434,7 +469,7 @@ impl KeyTranslator {
                 if passthrough || self.pointer_buttons_held.as_ref().is_some_and(|p| p()) {
                     self.sync_modifiers(timestamp, self.wanted_modifiers(passthrough, false));
                 } else if !self.is_held_back(code) || self.delivered_at_once(code) {
-                    let mut target = self.delivered_modifiers.clone();
+                    let mut target = self.delivered.0.borrow().modifiers.clone();
                     target.insert(self.delivered_modifier(code, passthrough));
                     self.sync_modifiers(timestamp, target);
                 }
@@ -445,7 +480,10 @@ impl KeyTranslator {
             let mut wanted = self.wanted_modifiers(false, false);
             wanted.extend(self.wanted_modifiers(true, false));
             let target = self
-                .delivered_modifiers
+                .delivered
+                .0
+                .borrow()
+                .modifiers
                 .intersection(&wanted)
                 .copied()
                 .collect();
@@ -479,7 +517,7 @@ impl KeyTranslator {
         if press.rule {
             let mut target = self.wanted_modifiers(passthrough, true);
             for code in self.wanted_modifiers(passthrough, false) {
-                if self.delivered_modifiers.contains(&code) {
+                if self.delivered.0.borrow().modifiers.contains(&code) {
                     target.insert(code);
                 }
             }
@@ -510,10 +548,9 @@ impl KeyTranslator {
         ev::BTN_RIGHT
     }
     pub fn delivered_keys(&self) -> Vec<u32> {
-        self.delivered_modifiers
-            .iter()
-            .chain(self.delivered_keys.keys())
-            .copied()
-            .collect()
+        self.delivered.keys()
+    }
+    pub fn delivered_state(&self) -> DeliveredKeys {
+        self.delivered.clone()
     }
 }

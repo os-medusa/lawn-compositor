@@ -123,17 +123,13 @@ impl ShortcutsInhibition {
     }
     pub fn update(&self, tree: &mut SurfaceHierarchy, seat: &dyn PointerConstraintSeat) {
         self.prune(tree);
-        let active = if self.permitted.get()
-            && !seat.was_shutdown()
-            && !seat
-                .session_gate()
-                .is_some_and(|gate| gate.restricts_input())
-        {
-            seat.focused_surface()
-                .filter(|&surface| self.delegate_for(surface).is_some())
-        } else {
-            None
-        };
+        let active =
+            if self.permitted.get() && !seat.was_shutdown() && !seat.session_restricts_input() {
+                seat.focused_surface()
+                    .filter(|&surface| self.delegate_for(surface).is_some())
+            } else {
+                None
+            };
         if active == self.active.get() {
             return;
         }

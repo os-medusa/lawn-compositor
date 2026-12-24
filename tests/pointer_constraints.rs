@@ -71,8 +71,8 @@ impl PointerConstraintSeat for SeatView {
     fn drag_grabs_input(&self) -> bool {
         self.drag.get()
     }
-    fn session_gate(&self) -> Option<&dyn SessionGate> {
-        Some(&self.gate)
+    fn session_restricts_input(&self) -> bool {
+        self.gate.restricts_input()
     }
     fn pointer_focus(&self) -> Option<SurfaceId> {
         self.pointer.get()

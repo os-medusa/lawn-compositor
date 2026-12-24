@@ -8,7 +8,6 @@
 use super::{
     hit_test::location_in_surface,
     pointer_constraint_delegate::{ConstraintKind, PointerConstraintDelegate},
-    session_gate::SessionGate,
 };
 use crate::compositor::{
     sub_surface::{SurfaceHierarchy, SurfaceId},
@@ -31,7 +30,7 @@ const EDGE_INSET: f64 = 1. / 256.;
 pub trait PointerConstraintSeat {
     fn was_shutdown(&self) -> bool;
     fn drag_grabs_input(&self) -> bool;
-    fn session_gate(&self) -> Option<&dyn SessionGate>;
+    fn session_restricts_input(&self) -> bool;
     fn pointer_focus(&self) -> Option<SurfaceId>;
     fn focused_surface(&self) -> Option<SurfaceId>;
     fn cursor_position(&self) -> PointF;
@@ -228,9 +227,7 @@ impl PointerConstraints {
         if !self.capture_permitted.get()
             || seat.was_shutdown()
             || seat.drag_grabs_input()
-            || seat
-                .session_gate()
-                .is_some_and(|gate| gate.restricts_input())
+            || seat.session_restricts_input()
         {
             return false;
         }
