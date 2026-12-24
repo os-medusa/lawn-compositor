@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod cursor_shape;
 pub mod drag;
+pub mod drag_controller;
 pub mod evdev_codes;
 pub mod event_sink;
 pub mod hit_test;

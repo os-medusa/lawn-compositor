@@ -12,6 +12,7 @@
 use super::types::fuzzy_equal;
 use super::{
     cursor_shape::CursorShape,
+    drag_controller::DragController,
     hit_test::{TargetSurface, find_target_surface_in},
     key_translator::{DeliveredKeys, KeyTranslator},
     keyboard::Keyboard,
@@ -65,6 +66,7 @@ struct ObserverEntry {
 }
 pub struct Seat {
     this: Weak<Seat>,
+    drag: Rc<DragController>,
     pointer_constraints: Rc<PointerConstraints>,
     shortcuts_inhibition: Rc<ShortcutsInhibition>,
     selection: Rc<SelectionController>,
@@ -84,6 +86,7 @@ pub struct Seat {
     touch_order: Cell<u64>,
     dispatching_touch_motion: Cell<Option<i32>>,
     cursor_container: RefCell<Option<NodeRef>>,
+    drag_icon_container: RefCell<Option<NodeRef>>,
     pointer_location: Cell<PointF>,
     in_pointer_motion: Cell<bool>,
     pointer_target: RefCell<Option<PointerTarget>>,
@@ -123,6 +126,7 @@ impl Seat {
             let delivered = key_translator.delivered_state();
             Self {
                 this: this.clone(),
+                drag: DragController::new(this.clone()),
                 pointer_constraints: PointerConstraints::new(),
                 shortcuts_inhibition: ShortcutsInhibition::new(),
                 selection: SelectionController::new(),
@@ -142,6 +146,7 @@ impl Seat {
                 touch_order: Cell::new(0),
                 dispatching_touch_motion: Cell::new(None),
                 cursor_container: RefCell::default(),
+                drag_icon_container: RefCell::default(),
                 pointer_location: Cell::new(PointF::default()),
                 in_pointer_motion: Cell::new(false),
                 pointer_target: RefCell::default(),
@@ -171,6 +176,7 @@ impl Seat {
         if self.was_shutdown.replace(true) {
             return;
         }
+        self.drag.cancel(tree);
         self.primary_selection.set_recipient(None);
         self.primary_selection.set_source(None);
         self.selection.set_recipient(None);
@@ -324,6 +330,15 @@ impl Seat {
     pub fn primary_selection(&self) -> &Rc<SelectionController> {
         &self.primary_selection
     }
+    pub fn drag(&self) -> &Rc<DragController> {
+        &self.drag
+    }
+    pub fn drag_icon_container(&self) -> Option<NodeRef> {
+        self.drag_icon_container.borrow().clone()
+    }
+    pub fn set_drag_icon_container(&self, container: Option<NodeRef>) {
+        *self.drag_icon_container.borrow_mut() = container;
+    }
     pub fn pointer_constraints(&self) -> &Rc<PointerConstraints> {
         &self.pointer_constraints
     }
@@ -336,7 +351,11 @@ impl Seat {
         inhibited || constrained
     }
     pub fn set_session_gate(&self, gate: Option<Rc<dyn SessionGate>>) {
+        let restricted = gate.as_ref().is_some_and(|gate| gate.restricts_input());
         *self.session_gate.borrow_mut() = gate;
+        if restricted {
+            self.drag.request_cancel();
+        }
     }
     pub fn session_gate(&self) -> Option<Rc<dyn SessionGate>> {
         self.session_gate.borrow().clone()
@@ -517,13 +536,36 @@ impl Seat {
             }
         }
     }
-    /// Normal non-drag keyboard dispatch. The original DragController's
-    /// interception will be attached to this same path when ported.
+    /// Native key state and source grab interception. Call route_key at
+    /// the mutable input boundary so cancellation also detaches scene roles.
     pub fn on_key(&self, timestamp: Timestamp, code: u32, pressed: bool) {
         let suppressed = self.key_suppressed(code);
-        if self.update_key_state(code, pressed) && !suppressed {
+        if !self.update_key_state(code, pressed) {
+            return;
+        }
+        if self.drag.key(code, pressed) {
+            if pressed {
+                self.suppress_key(code);
+            } else if !suppressed {
+                self.dispatch_key(timestamp, code, false);
+            }
+            self.sync_keyboard_locks();
+            return;
+        }
+        if !suppressed {
             self.dispatch_key(timestamp, code, pressed);
         }
+    }
+    pub fn route_key(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        code: u32,
+        pressed: bool,
+    ) {
+        self.drag.flush_pending(tree);
+        self.on_key(timestamp, code, pressed);
+        self.drag.flush_pending(tree);
     }
     pub fn cursor_position(&self) -> PointF {
         self.cursor_position.get()
@@ -594,7 +636,8 @@ impl Seat {
         id: i32,
         root_location: PointF,
     ) {
-        if self.was_shutdown() {
+        self.drag.flush_pending(tree);
+        if self.was_shutdown() || self.drag.grabs_input() {
             return;
         }
         let gate = self.session_gate();
@@ -621,7 +664,7 @@ impl Seat {
         id: i32,
         root_location: PointF,
     ) {
-        if self.was_shutdown() {
+        if self.was_shutdown() || (self.drag.grabs_input() && self.drag.touch_id() == Some(id)) {
             return;
         }
         if let Some(point) = self.touch_points.borrow_mut().get_mut(&id) {
@@ -631,16 +674,45 @@ impl Seat {
         let _dispatch = ScopeGuard::new(|| self.dispatching_touch_motion.set(previous));
         self.for_touches(|touch| touch.on_touch_motion(tree, timestamp, id, root_location));
     }
-    pub fn on_touch_up(&self, tree: &mut SurfaceHierarchy, timestamp: Timestamp, id: i32) {
+    /// Mutable device-dispatch entry for drags. The read-only contact
+    /// routing above preserves reentrant touchPointOn queries in delegates.
+    pub fn route_touch_motion(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        timestamp: Timestamp,
+        id: i32,
+        root_location: PointF,
+    ) {
+        self.drag.flush_pending(tree);
         if self.was_shutdown() {
+            return;
+        }
+        if self.drag.grabs_input() && self.drag.touch_id() == Some(id) {
+            self.drag.motion(tree, timestamp, root_location);
+        } else {
+            self.on_touch_motion(tree, timestamp, id, root_location);
+        }
+        self.drag.flush_pending(tree);
+    }
+    pub fn on_touch_up(&self, tree: &mut SurfaceHierarchy, timestamp: Timestamp, id: i32) {
+        self.drag.flush_pending(tree);
+        if self.was_shutdown() {
+            return;
+        }
+        if self.drag.grabs_input() && self.drag.touch_id() == Some(id) {
+            self.drag.perform_drop(tree);
             return;
         }
         self.touch_points.borrow_mut().remove(&id);
         self.for_touches(|touch| touch.on_touch_up(tree, timestamp, id));
     }
     pub fn on_touch_cancel(&self, tree: &mut SurfaceHierarchy) {
+        self.drag.flush_pending(tree);
         if self.was_shutdown() {
             return;
+        }
+        if self.drag.grabs_input() && self.drag.touch_id().is_some() {
+            self.drag.cancel(tree);
         }
         self.touch_points.borrow_mut().clear();
         self.for_touches(|touch| touch.on_touch_cancel(tree));
@@ -838,10 +910,17 @@ impl Seat {
         location: PointF,
         relative: Option<&RelativeMotion>,
     ) {
+        self.drag.flush_pending(tree);
         if self.was_shutdown() {
             return;
         }
         self.pointer_location.set(location);
+        if self.drag.grabs_input() {
+            if self.drag.touch_id().is_none() {
+                self.drag.motion(tree, timestamp, location);
+            }
+            return;
+        }
         self.for_pointers(|p| p.on_pointer_motion(tree, timestamp, location, relative));
         self.finish_pointer_resource_destruction(tree);
         self.pointer_constraints.update(tree, self);
@@ -854,12 +933,17 @@ impl Seat {
         button: u32,
         pressed: bool,
     ) {
+        self.drag.flush_pending(tree);
         if self.was_shutdown() {
             return;
         }
         self.pointer_location.set(location);
         if pressed {
             self.key_translator.borrow_mut().flush_modifiers(timestamp);
+        }
+        if self.drag.grabs_input() {
+            self.drag.button(tree, timestamp, button, pressed);
+            return;
         }
         let changed = button_flag_from_evdev(button);
         if changed == 0 {
@@ -962,7 +1046,8 @@ impl Seat {
         kind: GestureType,
         fingers: u32,
     ) {
-        if self.was_shutdown() {
+        self.drag.flush_pending(tree);
+        if self.was_shutdown() || self.drag.grabs_input() {
             return;
         }
         self.pointer_location.set(location);
@@ -1074,9 +1159,8 @@ impl PointerConstraintSeat for Seat {
     fn was_shutdown(&self) -> bool {
         self.was_shutdown()
     }
-    // DragController is the next original owner to wire into this seat.
     fn drag_grabs_input(&self) -> bool {
-        false
+        self.drag.grabs_input()
     }
     fn session_restricts_input(&self) -> bool {
         self.session_gate()

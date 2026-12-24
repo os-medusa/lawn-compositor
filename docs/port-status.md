@@ -1301,3 +1301,22 @@ clipboard/session verified.
 DragController is the next owner: active grab, actual scene targets, icon
 role/animations, source invalidation and the actual Seat drag interceptions.
 Wayland DnD wire resources and live desktop behavior remain pending.
+
+## Stage 80 — DragController grab, real scene and Seat integration
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/drag.h/.cpp (DragController, except return and vanish animations) | src/input/drag_controller.rs | Real Seat-owned controller: pointer/touch/external start, actual grab ownership, origin/target SurfaceId lifecycle, hit target in actual scene and local coordinates, origin destruction versus unmap, target unmap/destroy leave, exact weak multi-offer feedback selection with fallback to another accepted offer, action/MIME feedback and source cursor shapes, window delegate and window drop without accepted target. Actual icon role, reparent into separate icon container, pointer/touch global position plus surface offset and subtree alpha including commit-time children; detach restores alpha/role and removes from scene. Drop delivers destination before source and clears only matching resources. Native XKB modifier convention, Escape, matching button release, external drag keeps source input. |
+| src/input/seat.h/.cpp (drag routing) | src/input/seat.rs | Actual Seat routes pointer motion/button, touch down/motion/up/cancel and gesture begin at source grab boundary; invokes KeyTranslator/XKB suppression and lock sync in source order; pointer grabs cleared on release, no phantom button event after original pointer focus was cleared. Session restriction immediately revokes eligibility; mutable input boundary drains pending scene cleanup; source shutdown cancels drag before clearing selections and constraints. |
+| tests/clipboard_protocol_test.cpp; tests/xdg_toplevel_drag_protocol_test.cpp (model/scene subsets) | tests/drag_controller.rs | Eight tests actual mapped SHM scene and Seat: local targeting and icon role/alpha/detach, multiple offer fallback, original dropped/finished order and released button state, source destruction/target unmap, touch routing and actual cancellation, real XKB PC/Command modifiers and Escape suppression, external drag, window no-target drop, reentrant invalidation, restricted session and shutdown. Previous seat/pointer/touch/selection tests rerun. |
+
+Rust's mutable hierarchy cannot be borrowed a second time from a source
+or delegate callback. Callback-only invalidation therefore immediately
+revokes all offers and marks the drag ineligible, then finishes original
+scene detach/cancel with `flush_pending(&mut SurfaceHierarchy)` at the
+actual input/protocol dispatch boundary; `route_key` and
+`route_touch_motion` are the mutable input entry points. Protocol adapters
+must use this boundary rather than directly mutating a second scene or
+allowing stale transfers. Return-home and vanish icon animation, top-level
+frame hookup, native Wayland drag protocol validation (including client and
+serial identity), and Xwayland bridge remain separate.
