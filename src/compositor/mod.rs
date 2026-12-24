@@ -3,6 +3,7 @@ pub mod buffer;
 pub mod content_producer;
 pub mod dmabuf_buffer;
 pub mod fence_watch;
+pub mod menu_model;
 pub mod output_scale;
 pub mod shm_pool;
 pub mod sub_surface;

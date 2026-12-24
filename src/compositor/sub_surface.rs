@@ -8,7 +8,8 @@
 //! numeric identities replace raw Surface pointers; a protocol role can survive
 //! the destruction of either endpoint. Scene node ownership and native event
 //! loop/observer dispatch are integrated separately.
-use super::surface::{CommitRequest, Surface, WindowLevel};
+use super::menu_model::{GtkMenuAddress, MenuModel};
+use super::surface::{CommitRequest, MenuAddress, Surface, WindowLevel};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
 use crate::scene::{
     node::{DamageId, Node, NodeRef, NodeView},
@@ -512,6 +513,34 @@ impl SurfaceHierarchy {
                 }
             }
         }
+    }
+
+    fn change_menu(&mut self, id: SurfaceId, update: impl FnOnce(&mut Surface) -> bool) {
+        if self.surface_mut(id).is_some_and(update) {
+            for observer in self.observer_ids(id) {
+                if !self.surfaces.contains_key(&id) {
+                    return;
+                }
+                if let Some(observer) = self.observer(id, observer) {
+                    observer.on_surface_menu_changed(self, id);
+                }
+            }
+        }
+    }
+    pub fn set_menu_address(&mut self, id: SurfaceId, source: u64, address: MenuAddress) {
+        self.change_menu(id, |surface| surface.set_menu_address(source, address));
+    }
+    pub fn remove_menu_source(&mut self, id: SurfaceId, source: u64) {
+        self.change_menu(id, |surface| surface.remove_menu_source(source));
+    }
+    pub fn set_gtk_menu_address(&mut self, id: SurfaceId, address: GtkMenuAddress) {
+        self.change_menu(id, |surface| surface.set_gtk_menu_address(address));
+    }
+    pub fn set_main_menu(&mut self, id: SurfaceId, menu: Option<Rc<dyn MenuModel>>) {
+        self.change_menu(id, |surface| surface.set_main_menu(menu));
+    }
+    pub fn set_dock_menu(&mut self, id: SurfaceId, menu: Option<Rc<dyn MenuModel>>) {
+        self.change_menu(id, |surface| surface.set_dock_menu(menu));
     }
 
     pub fn notify_output_scale_changed(&mut self, id: SurfaceId) {

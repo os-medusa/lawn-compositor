@@ -9,6 +9,7 @@
 //! observers (through SurfaceHierarchy) and DRM timeline events are integrated separately.
 use super::{
     buffer::{Buffer, BufferRelease, ShmBuffer},
+    menu_model::{GtkMenuAddress, MenuModel},
     surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
 };
 use crate::render::{
@@ -28,7 +29,7 @@ use lawn_toolkit::ui::{
     path::{FillRule, Path},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     rc::{Rc, Weak},
 };
 
@@ -324,8 +325,29 @@ fn clipped_blur_shape(rect: Rect, shape: &Path, keep_glass_shape: bool) -> Path 
     result
 }
 
+/// Immediate independent address from an application-menu protocol source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuAddress {
+    pub service: String,
+    pub path: String,
+}
+
+fn same_menu(a: &Option<Rc<dyn MenuModel>>, b: &Option<Rc<dyn MenuModel>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 pub struct Surface {
     placement_anchor: Option<PlacementAnchor>,
+    menu_sources: BTreeMap<u64, MenuAddress>,
+    next_menu_source: u64,
+    menu_address: MenuAddress,
+    gtk_menu_address: GtkMenuAddress,
+    main_menu: Option<Rc<dyn MenuModel>>,
+    dock_menu: Option<Rc<dyn MenuModel>>,
     skip_taskbar: bool,
     level: WindowLevel,
     resize_anchor: ResizeAnchor,
@@ -366,6 +388,12 @@ impl Default for Surface {
     fn default() -> Self {
         Self {
             placement_anchor: None,
+            menu_sources: BTreeMap::new(),
+            next_menu_source: 0,
+            menu_address: MenuAddress::default(),
+            gtk_menu_address: GtkMenuAddress::default(),
+            main_menu: None,
+            dock_menu: None,
             skip_taskbar: false,
             level: WindowLevel::Normal,
             resize_anchor: ResizeAnchor::TopLeft,
@@ -404,6 +432,71 @@ impl Default for Surface {
 }
 
 impl Surface {
+    pub fn add_menu_source(&mut self) -> u64 {
+        self.next_menu_source += 1;
+        self.menu_sources
+            .insert(self.next_menu_source, MenuAddress::default());
+        self.next_menu_source
+    }
+    pub fn menu_address(&self) -> &MenuAddress {
+        &self.menu_address
+    }
+    pub(super) fn set_menu_address(&mut self, source: u64, address: MenuAddress) -> bool {
+        let Some(entry) = self.menu_sources.get_mut(&source) else {
+            return false;
+        };
+        *entry = address;
+        self.update_menu_address()
+    }
+    pub(super) fn remove_menu_source(&mut self, source: u64) -> bool {
+        self.menu_sources.remove(&source);
+        self.update_menu_address()
+    }
+    fn update_menu_address(&mut self) -> bool {
+        let address = self
+            .menu_sources
+            .values()
+            .rev()
+            .find(|entry| !entry.service.is_empty() && !entry.path.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        if address == self.menu_address {
+            return false;
+        }
+        self.menu_address = address;
+        true
+    }
+    pub fn gtk_menu_address(&self) -> &GtkMenuAddress {
+        &self.gtk_menu_address
+    }
+    pub(super) fn set_gtk_menu_address(&mut self, address: GtkMenuAddress) -> bool {
+        if address == self.gtk_menu_address {
+            return false;
+        }
+        self.gtk_menu_address = address;
+        true
+    }
+    pub fn main_menu(&self) -> Option<&Rc<dyn MenuModel>> {
+        self.main_menu.as_ref()
+    }
+    pub fn dock_menu(&self) -> Option<&Rc<dyn MenuModel>> {
+        self.dock_menu.as_ref()
+    }
+    pub(super) fn set_main_menu(&mut self, menu: Option<Rc<dyn MenuModel>>) -> bool {
+        if same_menu(&self.main_menu, &menu) {
+            return false;
+        }
+        self.main_menu = menu;
+        true
+    }
+    pub(super) fn set_dock_menu(&mut self, menu: Option<Rc<dyn MenuModel>>) -> bool {
+        if same_menu(&self.dock_menu, &menu) {
+            return false;
+        }
+        self.dock_menu = menu;
+        true
+    }
+
     pub fn skip_taskbar(&self) -> bool {
         self.skip_taskbar
     }
