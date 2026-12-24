@@ -8,6 +8,7 @@
 // The shared keymap with a group per layout follows cutefishos/cutefish-compositor#110
 // by belzEnn <vladimirlytvynenko1@gmail.com>, adapted to this revision.
 
+use super::evdev_codes as ev;
 use super::types::{KeyboardModifiers, keyboard_led};
 use std::{
     cell::{Cell, RefCell},
@@ -17,12 +18,10 @@ use xkbcommon::xkb::{self, keysyms::*};
 
 // Linux evdev UAPI codes. The source checks the compiled layout, not a
 // hardcoded list of locale names or a handwritten translation table.
-const KEY_1: u32 = 2;
-const KEY_SLASH: u32 = 53;
-const KEY_A_EVDEV: u32 = 30;
-const KEY_LEFTSHIFT: u32 = 42;
-const KEY_RIGHTALT: u32 = 100;
-const LOCK_KEYS: [(u32, &str); 2] = [(58, xkb::MOD_NAME_CAPS), (69, xkb::MOD_NAME_NUM)];
+const LOCK_KEYS: [(u32, &str); 2] = [
+    (ev::KEY_CAPSLOCK, xkb::MOD_NAME_CAPS),
+    (ev::KEY_NUMLOCK, xkb::MOD_NAME_NUM),
+];
 const MAX_GROUPS: usize = 4;
 
 /// xkbcommon 0.8 exposes UTF-32 and native state, but not keysym_to_lower.
@@ -235,7 +234,7 @@ impl XkbTracker {
         let handle = self.native_keymap(model, layout, variant, options)?;
         let mut latin_groups = Vec::new();
         for group in 0..handle.num_layouts() {
-            for code in KEY_1..=KEY_SLASH {
+            for code in ev::KEY_1..=ev::KEY_SLASH {
                 let key = keycode(code);
                 if group >= handle.num_layouts_for_key(key) {
                     continue;
@@ -434,7 +433,7 @@ impl XkbTracker {
     pub fn latin_keysym(&self, code: u32) -> u32 {
         let base = self.base_keysym(code);
         let latin = self.types_latin.get().unwrap_or_else(|| {
-            let latin = (KEY_a..=KEY_z).contains(&self.base_keysym(KEY_A_EVDEV));
+            let latin = (KEY_a..=KEY_z).contains(&self.base_keysym(ev::KEY_A));
             self.types_latin.set(Some(latin));
             latin
         });
@@ -509,9 +508,9 @@ impl XkbTracker {
             scratch.update_key(keycode(code), xkb::KeyDirection::Down);
             scratch.serialize_mods(xkb::STATE_MODS_DEPRESSED)
         };
-        let mut keys = vec![(KEY_LEFTSHIFT, mask_of(KEY_LEFTSHIFT))];
-        if self.base_keysym(KEY_RIGHTALT) == KEY_ISO_Level3_Shift {
-            keys.push((KEY_RIGHTALT, mask_of(KEY_RIGHTALT)));
+        let mut keys = vec![(ev::KEY_LEFTSHIFT, mask_of(ev::KEY_LEFTSHIFT))];
+        if self.base_keysym(ev::KEY_RIGHTALT) == KEY_ISO_Level3_Shift {
+            keys.push((ev::KEY_RIGHTALT, mask_of(ev::KEY_RIGHTALT)));
         }
         let locked = state.serialize_mods(xkb::STATE_MODS_LOCKED);
         let layout = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);

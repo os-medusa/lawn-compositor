@@ -227,8 +227,8 @@ src/input/input_manager.cpp	pending	-
 src/input/input_manager.h	pending	-
 src/input/input_method_settings.cpp	pending	-
 src/input/input_method_settings.h	pending	-
-src/input/key_translator.cpp	pending	-
-src/input/key_translator.h	pending	-
+src/input/key_translator.cpp	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
+src/input/key_translator.h	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
 src/input/keyboard.cpp	pending	-
 src/input/keyboard.h	pending	-
 src/input/keyboard_delegate.h	pending	-
@@ -980,7 +980,7 @@ tests/input_test_util.h	pending	-
 tests/isolate.py	pending	-
 tests/isolate_test.py	pending	-
 tests/kept_blur_pixel_test.cpp	partial	tests/backdrop_filter.rs — original kept/partly redone blur compare full capture at fractional scales; further reflection/movement/stacked cases pending
-tests/key_translator_test.cpp	pending	-
+tests/key_translator_test.cpp	ported	tests/key_translator.rs — 14 combined source cases incl actual XKB delivered state and duplicate/release
 tests/keyboard_modifier_layout_test.cpp	ported	tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv — all source cases and 325 gain / 150*64 profile oracle values
 tests/keyboard_settings_test.cpp	pending	-
 tests/libseat_session_test.cpp	pending	-

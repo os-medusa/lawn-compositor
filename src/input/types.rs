@@ -6,6 +6,7 @@
 //           chromium/src/components/exo/keyboard_modifiers.h
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
+use super::evdev_codes as ev;
 use lawn_toolkit::base::geometry::{PointF, fuzzy_compare, fuzzy_is_null};
 use std::time::Duration;
 
@@ -28,11 +29,11 @@ pub enum ButtonFlag {
 /// Linux UAPI input-event-codes.h BTN_* values, independent of keyboard mapping.
 pub const fn button_flag_from_evdev(code: u32) -> ButtonFlags {
     match code {
-        0x110 => ButtonFlag::LeftButton as u32,
-        0x111 => ButtonFlag::RightButton as u32,
-        0x112 => ButtonFlag::MiddleButton as u32,
-        0x114 => ButtonFlag::ForwardButton as u32,
-        0x113 => ButtonFlag::BackButton as u32,
+        ev::BTN_LEFT => ButtonFlag::LeftButton as u32,
+        ev::BTN_RIGHT => ButtonFlag::RightButton as u32,
+        ev::BTN_MIDDLE => ButtonFlag::MiddleButton as u32,
+        ev::BTN_EXTRA => ButtonFlag::ForwardButton as u32,
+        ev::BTN_SIDE => ButtonFlag::BackButton as u32,
         _ => ButtonFlag::NoButton as u32,
     }
 }

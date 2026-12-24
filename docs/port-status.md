@@ -1197,3 +1197,13 @@ the original calculation; future libinput backend uses the actual profile.
 
 Actual Seat/keyboard dispatch and Wayland keyboard fd events remain separate.
 No handwritten keymap parser or second XKB engine.
+
+## Stage 71 — KeyTranslator and physical/delivered modifier roles
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/key_translator.h/.cpp | src/input/key_translator.rs | Source PC/pass-through and Command convention, in-order held modifiers, stable ordered delivery set, repeat/duplicate and counted delivered-key lifecycle, release stays matched after convention/focus policy changes. Shift/AltGr immediate, Command/Option/Ctrl deferred according to source; terminal app identity and original US fallback shortcut positions, terminal Ctrl+Shift and digit-row rules and suppression of other control characters; Command-binding client policy, drag flush, secondary Control-click retains release identity, reverse PressedShortcut. Shared actual client XkbTracker with short reads; callback can synchronously update native XKB state. Stable kernel evdev subset centralized and reused by input types/XkbTracker. |
+| tests/key_translator_test.cpp | tests/key_translator.rs | 14 combined source tests exercise PC, Command/Option/Control, Shift/AltGr, mode changes, terminal/non-Latin shortcuts, command-binding/passthrough, modifier union, mouse/touch press policy, reverse shortcuts and a real shared XKB client state updated by delivery callback with exact timestamps and duplicate suppression. Existing XKB and input primitive tests also rerun. |
+
+Seat, input-device events and actual Wayland client delivery remain
+separate; no custom XKB or libinput reimplementation.
