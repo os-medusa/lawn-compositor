@@ -15,5 +15,6 @@ pub trait WindowManagerObserver {
     fn on_pointer_targets_changed(&self, _: &mut SurfaceHierarchy) {}
     fn on_outputs_changed(&self, _: &mut SurfaceHierarchy) {}
     fn on_exclusive_zones_changed(&self, _: &mut SurfaceHierarchy) {}
+    fn on_popup_grabs_changed(&self, _: &mut SurfaceHierarchy) {}
     fn on_fullscreen_reveal_changed(&self, _: &mut SurfaceHierarchy, _: &Window, _: i32, _: i32) {}
 }

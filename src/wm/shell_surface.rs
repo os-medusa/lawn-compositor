@@ -6,13 +6,13 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 //
 // Toplevel source role/lifetime/configure and geometry slice. The XDG wire
-// adapter, popup/grabs and interactive drag are separate source integrations.
+// adapter and interactive drag are separate source integrations.
 pub use super::shell_surface_configure::ConfigureState;
 use super::{
     placement::Placement,
     shell_surface_configure::{CommittedState, ConfigureQueue},
     shell_surface_geometry as geometry,
-    types::{Insets, InsetsExt, ResizeEdge, WindowRole, WindowStateType as State},
+    types::{Insets, InsetsExt, ResizeEdge, WindowRole, WindowStateType as State, WindowType},
     window::{Window, WindowHost, WindowObserverId},
     window_manager::{WindowInit, WindowManager},
     window_observer::WindowObserver,
@@ -49,6 +49,15 @@ pub enum DecorationMode {
 }
 type Callback = Rc<dyn Fn()>;
 type ConfigureCallback = Rc<dyn Fn(ConfigureState) -> u32>;
+type PopupConfigureCallback = Rc<dyn Fn(Rect) -> u32>;
+/// Source grab client identity. Shell's own menus carry a null client;
+/// Wayland clients use backend identity, never uid or wire object number.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PopupGrabClient {
+    #[default]
+    Shell,
+    Wayland(wayland_server::backend::ClientId),
+}
 pub struct ShellSurface {
     this: Weak<Self>,
     manager: Weak<WindowManager>,
@@ -60,6 +69,7 @@ pub struct ShellSurface {
     role: Cell<Role>,
     retired: Cell<bool>,
     configure_callback: RefCell<Option<ConfigureCallback>>,
+    popup_configure_callback: RefCell<Option<PopupConfigureCallback>>,
     close_callback: RefCell<Option<Callback>>,
     ping_callback: RefCell<Option<Callback>>,
     kill_callback: RefCell<Option<Callback>>,
@@ -93,6 +103,14 @@ pub struct ShellSurface {
     content_wait_generation: Cell<u64>,
     transient_parent: RefCell<Weak<ShellSurface>>,
     transient_children: RefCell<Vec<Weak<ShellSurface>>>,
+    popup_parent: RefCell<Weak<ShellSurface>>,
+    child_popups: RefCell<Vec<Weak<ShellSurface>>>,
+    popup_bounds: Cell<Rect>,
+    has_grab: Cell<bool>,
+    grab_client: RefCell<PopupGrabClient>,
+    popup_anchor: Cell<Option<SurfaceId>>,
+    popup_mapped: Cell<bool>,
+    popup_dismissed: Cell<bool>,
 }
 impl ShellSurface {
     pub fn new(
@@ -113,6 +131,7 @@ impl ShellSurface {
             role: Cell::default(),
             retired: Cell::new(false),
             configure_callback: RefCell::default(),
+            popup_configure_callback: RefCell::default(),
             close_callback: RefCell::default(),
             ping_callback: RefCell::default(),
             kill_callback: RefCell::default(),
@@ -146,6 +165,14 @@ impl ShellSurface {
             content_wait_generation: Cell::new(0),
             transient_parent: RefCell::default(),
             transient_children: RefCell::default(),
+            popup_parent: RefCell::default(),
+            child_popups: RefCell::default(),
+            popup_bounds: Cell::default(),
+            has_grab: Cell::new(false),
+            grab_client: RefCell::default(),
+            popup_anchor: Cell::new(None),
+            popup_mapped: Cell::new(false),
+            popup_dismissed: Cell::new(false),
         });
         this.content_await_timer.set_single_shot(true);
         this.content_await_timer
@@ -202,8 +229,19 @@ impl ShellSurface {
         if !self.has_role() {
             return;
         }
-        self.unmap_toplevel(t);
-        self.detach_transient_relationships(t);
+        if self.role() == Role::Popup {
+            if self.popup_mapped.get() || self.has_grab.get() {
+                self.unmap_popup(t);
+            }
+            self.detach_popup_parent();
+            self.popup_bounds.set(Rect::default());
+            self.popup_anchor.set(None);
+        } else {
+            if self.window().is_some() {
+                self.unmap_toplevel(t);
+            }
+            self.detach_transient_relationships(t);
+        }
         self.role.set(Role::None);
         if let Some(id) = self.root_surface() {
             t.set_has_other_role(id, false);
@@ -231,6 +269,9 @@ impl ShellSurface {
     }
     pub fn set_configure_callback(&self, callback: Option<ConfigureCallback>) {
         self.configure_callback.replace(callback);
+    }
+    pub fn set_popup_configure_callback(&self, callback: Option<PopupConfigureCallback>) {
+        self.popup_configure_callback.replace(callback);
     }
     pub fn set_close_callback(&self, callback: Option<Callback>) {
         self.close_callback.replace(callback);
@@ -467,6 +508,246 @@ impl ShellSurface {
             self.initial_state.set(State::Normal);
         }
     }
+    pub fn set_popup(
+        &self,
+        t: &mut SurfaceHierarchy,
+        parent: &Rc<ShellSurface>,
+        bounds: Rect,
+    ) -> bool {
+        if self.has_role() || self.retired.get() || self.this.ptr_eq(&parent.this) {
+            return false;
+        }
+        let Some(surface) = self
+            .root_surface()
+            .filter(|id| t.surface(*id).is_some() && !t.has_role(*id))
+        else {
+            return false;
+        };
+        let mut ancestor = Some(parent.clone());
+        while let Some(p) = ancestor {
+            if self.this.ptr_eq(&p.this) {
+                return false;
+            }
+            ancestor = p.popup_parent();
+        }
+        self.role.set(Role::Popup);
+        self.popup_dismissed.set(false);
+        t.set_has_other_role(surface, true);
+        self.popup_parent.replace(Rc::downgrade(parent));
+        if !parent
+            .child_popups
+            .borrow()
+            .iter()
+            .any(|p| p.ptr_eq(&self.this))
+        {
+            parent.child_popups.borrow_mut().push(self.this.clone());
+        }
+        self.popup_bounds.set(bounds);
+        true
+    }
+    pub(crate) fn reference(&self) -> Weak<ShellSurface> {
+        self.this.clone()
+    }
+    pub fn popup_parent(&self) -> Option<Rc<ShellSurface>> {
+        self.popup_parent.borrow().upgrade()
+    }
+    pub fn child_popups(&self) -> Vec<Rc<ShellSurface>> {
+        self.child_popups
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+    pub fn has_popup_descendant(&self, root: SurfaceId) -> bool {
+        self.child_popups()
+            .iter()
+            .any(|p| p.root_surface() == Some(root) || p.has_popup_descendant(root))
+    }
+    pub fn owner_window(&self) -> Option<Rc<Window>> {
+        if self.role() != Role::Popup {
+            if let Some(w) = self.window() {
+                return Some(w);
+            }
+        }
+        self.popup_parent().and_then(|p| p.owner_window())
+    }
+    pub fn popup_bounds(&self) -> Rect {
+        self.popup_bounds.get()
+    }
+    pub fn popup_anchor_surface(&self) -> Option<SurfaceId> {
+        self.popup_anchor.get()
+    }
+    pub fn set_popup_anchor_surface(&self, surface: Option<SurfaceId>) {
+        self.popup_anchor.set(surface);
+    }
+    pub fn grab_client(&self) -> PopupGrabClient {
+        self.grab_client.borrow().clone()
+    }
+    pub fn has_grab(&self) -> bool {
+        self.has_grab.get()
+    }
+    pub fn grab(&self, t: &mut SurfaceHierarchy, client: PopupGrabClient) {
+        if self.role() != Role::Popup {
+            return;
+        }
+        self.has_grab.set(true);
+        self.grab_client.replace(client);
+        if let Some((manager, this)) = self.manager().zip(self.this.upgrade()) {
+            manager.push_popup_grab(t, &this);
+        }
+    }
+    pub fn dismiss_popup(&self, t: &mut SurfaceHierarchy) {
+        if self.popup_dismissed.replace(true) {
+            return;
+        }
+        if self.popup_mapped.get() || self.has_grab.get() {
+            self.unmap_popup(t);
+        }
+        if !self.retired.get() {
+            self.close();
+        }
+    }
+    pub fn configure_popup(&self, t: &mut SurfaceHierarchy) {
+        if self.role() == Role::Popup && self.popup_configure_callback.borrow().is_some() {
+            self.send_popup_configure(t, self.popup_bounds.get(), false);
+        }
+    }
+    pub fn reposition(&self, t: &mut SurfaceHierarchy, bounds: Rect) {
+        if self.role() != Role::Popup || self.popup_dismissed.get() {
+            return;
+        }
+        if self.popup_configure_callback.borrow().is_some() {
+            self.send_popup_configure(t, bounds, true);
+            return;
+        }
+        self.popup_bounds.set(bounds);
+        self.update_popup_position(t);
+    }
+    fn send_popup_configure(&self, t: &mut SurfaceHierarchy, bounds: Rect, reposition: bool) {
+        let Some(callback) = self.popup_configure_callback.borrow().clone() else {
+            return;
+        };
+        let serial = callback(bounds);
+        if self.retired.get() {
+            return;
+        }
+        if serial != 0 {
+            self.queue.borrow_mut().send(
+                serial,
+                Point::default(),
+                ResizeEdge::None,
+                ConfigureState::default(),
+                reposition.then_some(bounds),
+            );
+        } else if reposition {
+            self.popup_bounds.set(bounds);
+            self.update_popup_position(t);
+        }
+    }
+    pub fn absolute_origin(&self) -> Point {
+        if self.role() == Role::Popup {
+            if let Some(parent) = self.popup_parent() {
+                return parent.absolute_origin() + self.popup_bounds.get().top_left();
+            }
+        }
+        self.window()
+            .map(|w| w.content_bounds().top_left())
+            .unwrap_or_default()
+    }
+    fn map_popup(&self, t: &mut SurfaceHierarchy) {
+        let Some(root) = self.root_surface() else {
+            return;
+        };
+        let parent = self.popup_parent().and_then(|p| p.window());
+        if self.popup_dismissed.get() || parent.is_none() {
+            t.set_hidden(root, true);
+            return;
+        }
+        let Some(manager) = self.manager() else {
+            return;
+        };
+        self.popup_mapped.set(true);
+        let init = WindowInit {
+            kind: WindowType::Popup,
+            origin: self.absolute_origin(),
+            requested_size: self.visible_bounds(t).size(),
+            transient_parent: parent,
+            ..Default::default()
+        };
+        let Some(w) = manager.create_window(t, Some(root), init) else {
+            self.popup_mapped.set(false);
+            return;
+        };
+        if self.retired.get() {
+            manager.destroy_window(t, &w);
+            return;
+        }
+        self.window.replace(w.reference());
+        if let Some(this) = self.this.upgrade() {
+            let erased: Rc<dyn WindowObserver> = this;
+            self.window_observer.set(Some(w.add_observer(&erased)));
+        }
+        self.update_popup_position(t);
+    }
+    fn unmap_child_popups(&self, t: &mut SurfaceHierarchy) {
+        for child in self.child_popups() {
+            if child.popup_mapped.get() {
+                child.unmap_popup(t);
+            }
+        }
+    }
+    fn unmap_popup(&self, t: &mut SurfaceHierarchy) {
+        self.unmap_child_popups(t);
+        self.popup_mapped.set(false);
+        if let Some(w) = self.window() {
+            self.window.replace(Weak::new());
+            if let Some(o) = self.window_observer.take() {
+                w.remove_observer(o);
+            }
+            if let Some(m) = self.manager() {
+                m.destroy_window(t, &w);
+            }
+        }
+        if let Some(m) = self.manager() {
+            m.remove_popup_grab(t, &self.this);
+        }
+        self.has_grab.set(false);
+    }
+    fn update_popup_position(&self, t: &mut SurfaceHierarchy) {
+        if self.role() != Role::Popup || self.root_surface().is_none() {
+            return;
+        }
+        if let Some(w) = self.window() {
+            let visible = self
+                .popup_parent()
+                .and_then(|p| p.window())
+                .is_some_and(|p| p.target_visibility());
+            w.set_visible(t, visible);
+            w.set_bounds(
+                t,
+                Rect::from_origin_size(self.absolute_origin(), self.visible_bounds(t).size()),
+            );
+            self.update_from_window_geometry(t);
+        }
+        self.update_child_popup_positions(t);
+        if let Some(m) = self.manager() {
+            m.schedule_repaint();
+        }
+    }
+    fn update_child_popup_positions(&self, t: &mut SurfaceHierarchy) {
+        for child in self.child_popups() {
+            child.update_popup_position(t);
+        }
+    }
+    fn detach_popup_parent(&self) {
+        if let Some(parent) = self.popup_parent() {
+            parent
+                .child_popups
+                .borrow_mut()
+                .retain(|p| !p.ptr_eq(&self.this));
+        }
+        self.popup_parent.replace(Weak::new());
+    }
     pub fn close(&self) {
         let cb = self.close_callback.borrow().clone();
         if let Some(cb) = cb {
@@ -678,6 +959,9 @@ impl ShellSurface {
         self.maximum_size.set(state.maximum_size);
         self.origin.set(self.origin.get() + state.origin_offset);
         self.resize_edge.set(state.resize_edge);
+        if let Some(bounds) = state.popup_bounds {
+            self.popup_bounds.set(bounds);
+        }
         self.update_size_constraints(t);
     }
     fn map_toplevel(&self, t: &mut SurfaceHierarchy) {
@@ -770,8 +1054,10 @@ impl ShellSurface {
             manager.activation().activate(t, Some(&w));
         }
         self.configured_content_bounds.set(w.content_bounds());
+        self.update_child_popup_positions(t);
     }
     fn unmap_toplevel(&self, t: &mut SurfaceHierarchy) {
+        self.unmap_child_popups(t);
         if let Some(w) = self.window() {
             self.release_transient_children(t);
             self.window.replace(Weak::new());
@@ -902,12 +1188,30 @@ impl SurfaceObserver for ShellSurface {
             return;
         }
         self.stop_awaiting_content(t);
+        self.unmap_child_popups(t);
         if let Some(o) = self.observer.take() {
             t.remove_surface_observer(id, o);
         }
+        if let Some(m) = self.manager() {
+            m.clear_surface_owner(t, id);
+            m.remove_popup_grab(t, &self.this);
+        }
         self.surface.set(None);
+        self.has_grab.set(false);
+        self.popup_mapped.set(false);
+        // Original removes this native Window without preserving a dangling role.
+        if let Some(w) = self.window() {
+            self.window.replace(Weak::new());
+            if let Some(o) = self.window_observer.take() {
+                w.remove_observer(o);
+            }
+            if let Some(m) = self.manager() {
+                m.destroy_window(t, &w);
+            }
+        }
         self.detach_transient_relationships(t);
-        self.unmap_toplevel(t);
+        self.reset_configure_state(t);
+        self.update_child_popup_positions(t);
     }
     fn on_surface_commit_requested(
         &self,
@@ -938,7 +1242,7 @@ impl SurfaceObserver for ShellSurface {
             }
             return;
         }
-        if self.role() != Role::Toplevel || self.retired.get() {
+        if !self.has_role() || self.retired.get() {
             return;
         }
         let Some(committed) = self.committed.take() else {
@@ -953,6 +1257,16 @@ impl SurfaceObserver for ShellSurface {
                 }
             }
             let has = t.surface(id).is_some_and(|s| s.has_contents());
+            if self.role() == Role::Popup {
+                if has && !self.popup_mapped.get() {
+                    self.map_popup(t);
+                } else if !has && self.popup_mapped.get() {
+                    self.unmap_popup(t);
+                } else if self.popup_mapped.get() {
+                    self.update_popup_position(t);
+                }
+                return;
+            }
             let Some(w) = self.window() else {
                 if !has {
                     if !self.initial_configure_sent.replace(true) {
@@ -991,12 +1305,18 @@ impl SurfaceObserver for ShellSurface {
             } else if acknowledged && ack.is_some_and(|a| a.size.is_empty()) {
                 self.await_size_choice(t);
             }
+            self.update_child_popup_positions(t);
         });
     }
 }
 impl WindowObserver for ShellSurface {
     fn on_window_bounds_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: Rect) {
         if self.window().is_none_or(|x| x.id() != w.id()) {
+            return;
+        }
+        if self.role() == Role::Popup {
+            self.update_from_window_geometry(t);
+            self.update_child_popup_positions(t);
             return;
         }
         let new = w.content_bounds();
@@ -1013,6 +1333,7 @@ impl WindowObserver for ShellSurface {
             self.configure(t);
         }
         self.update_from_window_geometry(t);
+        self.update_child_popup_positions(t);
     }
     fn on_window_frame_changed(&self, t: &mut SurfaceHierarchy, _: &Window) {
         self.update_from_window_geometry(t);
@@ -1091,6 +1412,12 @@ impl Drop for ShellSurface {
         let role = self.role.get();
         let window = self.window.borrow().upgrade();
         let window_observer = self.window_observer.take();
+        self.detach_popup_parent();
+        let popup_children = self.child_popups();
+        for child in &popup_children {
+            child.popup_parent.replace(Weak::new());
+        }
+        let identity = self.this.clone();
         let parent = self.transient_parent.get_mut().upgrade();
         if let Some(parent) = &parent {
             parent
@@ -1105,6 +1432,17 @@ impl Drop for ShellSurface {
             .filter_map(Weak::upgrade)
             .collect();
         self.dispatcher.mutate_when_idle(move |t| {
+            for child in popup_children {
+                if child.popup_mapped.get() {
+                    child.unmap_popup(t);
+                }
+            }
+            if let Some(m) = manager.upgrade() {
+                m.remove_popup_grab(t, &identity);
+                if let Some(id) = surface {
+                    m.clear_surface_owner(t, id);
+                }
+            }
             for (surface, observer) in awaited {
                 t.remove_surface_observer(surface, observer);
             }

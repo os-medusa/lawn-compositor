@@ -601,3 +601,297 @@ fn source_zero_size_restore_ack_without_new_buffer_uses_timeout() {
     });
     until(&f, &s);
 }
+
+#[test]
+fn source_popup_origin_nested_parent_movement_and_reposition_ack_commit() {
+    let f = Fixture::with_scene(true);
+    let (parent, r) = f.shell();
+    f.map(&parent, &r, Size::new(400, 300));
+    let (popup, _) = f.shell();
+    let (submenu, _) = f.shell();
+    popup.set_configure_callback(None);
+    submenu.set_configure_callback(None);
+    let configures = Rc::new(RefCell::new(Vec::new()));
+    let recorded = configures.clone();
+    popup.set_popup_configure_callback(Some(Rc::new(move |bounds| {
+        recorded.borrow_mut().push(bounds);
+        recorded.borrow().len() as u32
+    })));
+    f.edit(|t| {
+        parent
+            .window()
+            .unwrap()
+            .set_bounds(t, Rect::new(200, 150, 400, 300));
+        assert!(popup.set_popup(t, &parent, Rect::new(20, 40, 100, 80)));
+        popup.configure_popup(t);
+        assert_eq!(configures.borrow().as_slice(), [Rect::new(20, 40, 100, 80)]);
+        assert!(popup.acknowledge_configure(1));
+        f.attach(t, &popup, Size::new(100, 80));
+        t.commit(popup.root_surface().unwrap());
+        let w = popup.window().unwrap();
+        assert!(w.is_popup());
+        assert_eq!(w.bounds(), Rect::new(220, 190, 100, 80));
+        assert_eq!(
+            popup.owner_window().unwrap().id(),
+            parent.window().unwrap().id()
+        );
+        assert_eq!(
+            w.transient_parent().unwrap().id(),
+            parent.window().unwrap().id()
+        );
+        assert_eq!(
+            f.manager
+                .window_for_surface(t, popup.root_surface().unwrap())
+                .unwrap()
+                .id(),
+            w.id()
+        );
+        assert!(submenu.set_popup(t, &popup, Rect::new(5, 7, 60, 40)));
+        f.attach(t, &submenu, Size::new(60, 40));
+        t.commit(submenu.root_surface().unwrap());
+        assert_eq!(
+            submenu.window().unwrap().bounds(),
+            Rect::new(225, 197, 60, 40)
+        );
+        parent
+            .window()
+            .unwrap()
+            .set_bounds(t, Rect::new(300, 250, 400, 300));
+        assert_eq!(w.bounds(), Rect::new(320, 290, 100, 80));
+        assert_eq!(
+            submenu.window().unwrap().bounds(),
+            Rect::new(325, 297, 60, 40)
+        );
+        popup.reposition(t, Rect::new(50, 60, 100, 80));
+        assert_eq!(configures.borrow()[1], Rect::new(50, 60, 100, 80));
+        assert_eq!(w.bounds().top_left(), Point::new(320, 290));
+        assert!(popup.acknowledge_configure(2));
+        assert_eq!(w.bounds().top_left(), Point::new(320, 290));
+        t.commit(popup.root_surface().unwrap());
+        assert_eq!(w.bounds().top_left(), Point::new(350, 310));
+        assert_eq!(
+            submenu.window().unwrap().bounds().top_left(),
+            Point::new(355, 317)
+        );
+        assert!(parent.has_popup_descendant(submenu.root_surface().unwrap()));
+    });
+}
+#[test]
+fn source_popup_cycle_and_unmapped_parent_lifetime() {
+    let f = Fixture::new();
+    let (parent, r) = f.shell();
+    let (popup, _) = f.shell();
+    let (submenu, _) = f.shell();
+    let (unmapped, _) = f.shell();
+    f.map(&parent, &r, Size::new(400, 300));
+    for s in [&popup, &submenu, &unmapped] {
+        s.set_configure_callback(None);
+    }
+    f.edit(|t| {
+        assert!(!submenu.set_popup(t, &submenu, Rect::new(0, 0, 10, 10)));
+        assert!(popup.set_popup(t, &parent, Rect::new(10, 20, 100, 80)));
+        assert!(submenu.set_popup(t, &popup, Rect::new(5, 10, 60, 40)));
+        assert!(!parent.set_popup(t, &submenu, Rect::new(1, 1, 10, 10)));
+        f.attach(t, &popup, Size::new(100, 80));
+        t.commit(popup.root_surface().unwrap());
+        f.attach(t, &submenu, Size::new(60, 40));
+        t.commit(submenu.root_surface().unwrap());
+        assert!(popup.window().is_some() && submenu.window().is_some());
+        let root = parent.root_surface().unwrap();
+        t.surface_mut(root).unwrap().attach(None, Point::default());
+        t.commit(root);
+        assert!(popup.window().is_none() && submenu.window().is_none());
+        assert!(unmapped.set_popup(t, &parent, Rect::new(0, 0, 20, 20)));
+        f.attach(t, &unmapped, Size::new(20, 20));
+        t.commit(unmapped.root_surface().unwrap());
+        assert!(unmapped.window().is_none());
+        t.destroy_surface(root);
+        assert!(parent.root_surface().is_none());
+        popup.clear_role(t);
+        submenu.clear_role(t);
+        unmapped.clear_role(t);
+        assert_eq!(popup.role(), Role::None);
+        assert!(parent.child_popups().is_empty());
+    });
+}
+#[test]
+fn source_popup_grab_chain_membership_dismissal_and_null_buffer_removal() {
+    use lawn_compositor::wm::shell_surface::PopupGrabClient;
+    let f = Fixture::new();
+    let (parent, r) = f.shell();
+    f.map(&parent, &r, Size::new(400, 300));
+    let (menu, _) = f.shell();
+    let (child, _) = f.shell();
+    let (grabbing, _) = f.shell();
+    for s in [&menu, &child, &grabbing] {
+        s.set_configure_callback(None);
+    }
+    let closed = Rc::new(RefCell::new(Vec::new()));
+    for (s, name) in [(&menu, "menu"), (&grabbing, "nested")] {
+        let log = closed.clone();
+        s.set_close_callback(Some(Rc::new(move || log.borrow_mut().push(name))));
+    }
+    f.edit(|t| {
+        assert!(menu.set_popup(t, &parent, Rect::new(10, 20, 100, 80)));
+        menu.grab(t, PopupGrabClient::Shell);
+        f.attach(t, &menu, Size::new(100, 80));
+        t.commit(menu.root_surface().unwrap());
+        assert!(child.set_popup(t, &menu, Rect::new(3, 5, 20, 20)));
+        f.attach(t, &child, Size::new(20, 20));
+        t.commit(child.root_surface().unwrap());
+        assert!(grabbing.set_popup(t, &menu, Rect::new(4, 5, 40, 30)));
+        grabbing.grab(t, PopupGrabClient::Shell);
+        f.attach(t, &grabbing, Size::new(40, 30));
+        t.commit(grabbing.root_surface().unwrap());
+        assert_eq!(f.manager.popup_grabs().len(), 2);
+        assert!(
+            f.manager
+                .is_inside_popup_grab_chain(t, child.root_surface().unwrap())
+        );
+        let sub = t.create_surface();
+        t.create_subsurface(sub, child.root_surface().unwrap())
+            .unwrap();
+        assert!(f.manager.is_inside_popup_grab_chain(t, sub));
+        assert_eq!(
+            f.manager.popup_grab_root().unwrap().id(),
+            parent.window().unwrap().id()
+        );
+        let nested = grabbing.root_surface().unwrap();
+        t.surface_mut(nested)
+            .unwrap()
+            .attach(None, Point::default());
+        t.commit(nested);
+        assert!(!grabbing.has_grab());
+        assert_eq!(f.manager.popup_grabs().len(), 1);
+        grabbing.grab(t, PopupGrabClient::Shell);
+        assert_eq!(f.manager.popup_grabs().len(), 2);
+        f.manager.dismiss_popup_grabs(t);
+        assert!(f.manager.popup_grabs().is_empty());
+        assert_eq!(closed.borrow().as_slice(), ["nested", "menu"]);
+        menu.dismiss_popup(t);
+        assert!(menu.window().is_none() && child.window().is_none());
+        menu.dismiss_popup(t);
+        assert_eq!(closed.borrow().as_slice(), ["nested", "menu", "menu"]);
+    });
+}
+#[test]
+fn source_shell_and_client_popup_grabs_dismiss_each_other() {
+    use lawn_compositor::{wayland::protocols::ProtocolState, wm::shell_surface::PopupGrabClient};
+    let f = Fixture::new();
+    let (parent, r) = f.shell();
+    f.map(&parent, &r, Size::new(400, 300));
+    let (menu, _) = f.shell();
+    let (other, _) = f.shell();
+    let (last, _) = f.shell();
+    let server = ProtocolState::create_server(f.dispatcher.clone(), false).unwrap();
+    let (server_stream, _client_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+    let client = server.insert_client(server_stream).unwrap();
+    let closed = Rc::new(RefCell::new(Vec::new()));
+    for (s, label) in [(&menu, "shell"), (&other, "client")] {
+        let log = closed.clone();
+        s.set_close_callback(Some(Rc::new(move || log.borrow_mut().push(label))));
+    }
+    f.edit(|t| {
+        for s in [&menu, &other, &last] {
+            assert!(s.set_popup(t, &parent, Rect::new(10, 20, 100, 80)));
+        }
+        menu.grab(t, PopupGrabClient::Shell);
+        other.grab(t, PopupGrabClient::Wayland(client.id()));
+        assert_eq!(closed.borrow().as_slice(), ["shell"]);
+        assert_eq!(f.manager.popup_grabs().len(), 1);
+        last.grab(t, PopupGrabClient::Shell);
+        assert_eq!(closed.borrow().as_slice(), ["shell", "client"]);
+        assert_eq!(f.manager.popup_grabs().len(), 1);
+        assert!(Rc::ptr_eq(&f.manager.popup_grabs()[0], &last));
+    });
+}
+#[test]
+fn source_panel_popup_lends_keyboard_to_root_or_anchor_and_releases() {
+    use lawn_compositor::wm::{
+        shell_surface::PopupGrabClient,
+        types::{FocusPolicy, WindowRole},
+    };
+    let f = Fixture::new();
+    let (app, r) = f.shell();
+    f.map(&app, &r, Size::new(400, 300));
+    let (panel, r) = f.shell();
+    f.map(&panel, &r, Size::new(1000, 30));
+    let (menu, _) = f.shell();
+    menu.set_configure_callback(None);
+    f.edit(|t| {
+        let pw = panel.window().unwrap();
+        pw.set_role(t, WindowRole::Panel);
+        pw.set_focus_policy(FocusPolicy::NoFocus);
+        let aw = app.window().unwrap();
+        aw.activate(t);
+        assert_eq!(f.seat.focused_surface(), app.root_surface());
+        assert!(menu.set_popup(t, &panel, Rect::new(10, 30, 100, 80)));
+        menu.grab(t, PopupGrabClient::Shell);
+        assert!(aw.is_active());
+        assert_eq!(f.seat.focused_surface(), panel.root_surface());
+        assert!(f.seat.focus_is_borrowed());
+        assert!(f.manager.is_popup_grab_menu_bar(&pw));
+        assert!(!f.manager.press_reaches_popup_grab_root(&pw));
+        menu.clear_role(t);
+        assert!(f.manager.popup_grabs().is_empty());
+        assert_eq!(f.seat.focused_surface(), app.root_surface());
+        assert!(!f.seat.focus_is_borrowed());
+        let anchor = t.create_surface();
+        t.create_subsurface(anchor, panel.root_surface().unwrap())
+            .unwrap();
+        assert!(menu.set_popup(t, &panel, Rect::new(10, 30, 100, 80)));
+        menu.set_popup_anchor_surface(Some(anchor));
+        menu.grab(t, PopupGrabClient::Shell);
+        assert_eq!(f.seat.focused_surface(), Some(anchor));
+        assert!(f.seat.focus_is_borrowed());
+        assert!(f.manager.press_reaches_popup_grab_root(&pw));
+        assert!(!f.manager.is_popup_grab_menu_bar(&pw));
+        assert!(f.manager.is_popup_grab_anchor(t, anchor));
+        menu.clear_role(t);
+        assert_eq!(f.seat.focused_surface(), app.root_surface());
+        assert!(!f.seat.focus_is_borrowed());
+    });
+}
+#[test]
+fn source_popup_parent_drop_and_grab_callback_chain_teardown() {
+    use lawn_compositor::wm::shell_surface::PopupGrabClient;
+    let f = Fixture::new();
+    let (parent, r) = f.shell();
+    f.map(&parent, &r, Size::new(400, 300));
+    let (menu, _) = f.shell();
+    let (child, _) = f.shell();
+    f.edit(|t| {
+        assert!(menu.set_popup(t, &parent, Rect::new(20, 30, 100, 80)));
+        menu.grab(t, PopupGrabClient::Shell);
+        f.attach(t, &menu, Size::new(100, 80));
+        t.commit(menu.root_surface().unwrap());
+        assert!(child.set_popup(t, &menu, Rect::new(5, 7, 40, 30)));
+        child.grab(t, PopupGrabClient::Shell);
+        f.attach(t, &child, Size::new(40, 30));
+        t.commit(child.root_surface().unwrap());
+    });
+    let old = menu.window().unwrap();
+    drop(menu);
+    assert!(old.is_retired());
+    assert!(child.window().is_none() && child.popup_parent().is_none());
+    assert!(!f.manager.has_popup_grabs());
+    let (menu, _) = f.shell();
+    let (child, _) = f.shell();
+    f.edit(|t| {
+        assert!(menu.set_popup(t, &parent, Rect::new(20, 30, 100, 80)));
+        menu.grab(t, PopupGrabClient::Shell);
+        f.attach(t, &menu, Size::new(100, 80));
+        t.commit(menu.root_surface().unwrap());
+        assert!(child.set_popup(t, &menu, Rect::new(5, 7, 40, 30)));
+        child.grab(t, PopupGrabClient::Shell);
+        f.attach(t, &child, Size::new(40, 30));
+        t.commit(child.root_surface().unwrap());
+    });
+    let holder = Rc::new(RefCell::new(vec![menu, child]));
+    let owner = holder.clone();
+    holder.borrow()[1].set_close_callback(Some(Rc::new(move || owner.borrow_mut().clear())));
+    f.edit(|t| f.manager.dismiss_popup_grabs(t));
+    assert!(holder.borrow().is_empty());
+    assert!(!f.manager.has_popup_grabs());
+    assert_eq!(f.manager.windows().len(), 1);
+}

@@ -10,6 +10,7 @@ use super::{
     anchored_placement::place_at_anchor,
     mru_window_tracker::MruWindowTracker,
     placement::{Placement, adjust_bounds_to_ensure_minimum_visibility, adjust_bounds_to_fit},
+    shell_surface::ShellSurface,
     transient_manager::TransientManager,
     types::{FocusPolicy, InsetsExt, PanelBehavior, ScreenEdge, WindowRole, WindowType},
     window::{Window, WindowHost},
@@ -146,6 +147,9 @@ pub struct WindowManager {
     observers: RefCell<Vec<ManagerObserverEntry>>,
     next_observer: Cell<u64>,
     keyboard_grab: RefCell<Weak<Window>>,
+    popup_grabs: RefCell<Vec<Weak<ShellSurface>>>,
+    popup_keyboard_root: RefCell<Weak<Window>>,
+    popup_keyboard_surface: Cell<Option<SurfaceId>>,
     application_resolver: RefCell<Option<Rc<dyn Fn(&Window) -> String>>>,
 }
 impl WindowManager {
@@ -183,6 +187,9 @@ impl WindowManager {
             observers: RefCell::default(),
             next_observer: Cell::new(0),
             keyboard_grab: RefCell::default(),
+            popup_grabs: RefCell::default(),
+            popup_keyboard_root: RefCell::default(),
+            popup_keyboard_surface: Cell::new(None),
             application_resolver: RefCell::default(),
         });
         let h: Rc<dyn WindowHost> = manager.clone();
@@ -600,6 +607,8 @@ impl WindowManager {
     }
     pub fn release_keyboard_grab(&self, t: &mut SurfaceHierarchy) {
         self.keyboard_grab.replace(Weak::new());
+        self.popup_keyboard_root.replace(Weak::new());
+        self.popup_keyboard_surface.set(None);
         if let Some(seat) = &self.seat {
             seat.set_focused_surface(
                 t,
@@ -608,6 +617,157 @@ impl WindowManager {
                     .and_then(|w| w.root_surface()),
                 false,
             );
+        }
+    }
+    pub fn popup_grabs(&self) -> Vec<Rc<ShellSurface>> {
+        self.popup_grabs
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+    pub fn has_popup_grabs(&self) -> bool {
+        !self.popup_grabs().is_empty()
+    }
+    pub fn push_popup_grab(&self, t: &mut SurfaceHierarchy, popup: &Rc<ShellSurface>) {
+        let identity = popup.reference();
+        self.popup_grabs
+            .borrow_mut()
+            .retain(|p| p.strong_count() != 0);
+        if self
+            .popup_grabs
+            .borrow()
+            .iter()
+            .any(|p| p.ptr_eq(&identity))
+        {
+            return;
+        }
+        // Source removes each incompatible innermost grab before telling
+        // its client; the callback may destroy any part of the chain.
+        loop {
+            let tail = self.popup_grabs.borrow().last().and_then(Weak::upgrade);
+            let Some(tail) = tail else {
+                break;
+            };
+            if tail.grab_client() == popup.grab_client() {
+                break;
+            }
+            self.popup_grabs.borrow_mut().pop();
+            tail.close();
+        }
+        self.popup_grabs.borrow_mut().push(identity);
+        self.update_popup_keyboard(t);
+        self.notify(t, |o, t| o.on_popup_grabs_changed(t));
+    }
+    pub(crate) fn remove_popup_grab(&self, t: &mut SurfaceHierarchy, popup: &Weak<ShellSurface>) {
+        let changed = {
+            let mut grabs = self.popup_grabs.borrow_mut();
+            let old = grabs.len();
+            grabs.retain(|p| !p.ptr_eq(popup));
+            old != grabs.len()
+        };
+        if changed {
+            self.update_popup_keyboard(t);
+            self.notify(t, |o, t| o.on_popup_grabs_changed(t));
+        }
+    }
+    pub fn dismiss_popup_grabs(&self, t: &mut SurfaceHierarchy) {
+        loop {
+            let popup = self.popup_grabs.borrow_mut().pop();
+            let Some(popup) = popup else {
+                break;
+            };
+            if let Some(popup) = popup.upgrade() {
+                popup.close();
+            }
+        }
+        self.update_popup_keyboard(t);
+        self.notify(t, |o, t| o.on_popup_grabs_changed(t));
+    }
+    pub fn is_inside_popup_grab_chain(&self, t: &SurfaceHierarchy, mut surface: SurfaceId) -> bool {
+        if t.surface(surface).is_none() {
+            return false;
+        }
+        while let Some(parent) = t.parent_surface(surface) {
+            surface = parent;
+        }
+        self.popup_grabs().iter().any(|popup| {
+            popup.root_surface() == Some(surface) || popup.has_popup_descendant(surface)
+        })
+    }
+    pub fn popup_grab_root(&self) -> Option<Rc<Window>> {
+        let mut root = self.popup_grabs().into_iter().next()?;
+        while let Some(parent) = root.popup_parent() {
+            root = parent;
+        }
+        root.window()
+    }
+    pub fn is_popup_grab_menu_bar(&self, w: &Window) -> bool {
+        w.role() == WindowRole::Panel
+            && self
+                .popup_grabs()
+                .first()
+                .is_some_and(|p| p.popup_anchor_surface().is_none())
+            && self.popup_grab_root().is_some_and(|r| r.id() == w.id())
+    }
+    pub fn is_popup_grab_anchor(&self, t: &SurfaceHierarchy, mut surface: SurfaceId) -> bool {
+        loop {
+            if self
+                .popup_grabs()
+                .iter()
+                .any(|p| p.popup_anchor_surface() == Some(surface))
+            {
+                return true;
+            }
+            let Some(parent) = t.parent_surface(surface) else {
+                return false;
+            };
+            surface = parent;
+        }
+    }
+    pub fn press_reaches_popup_grab_root(&self, w: &Window) -> bool {
+        w.role() == WindowRole::Panel
+            && self
+                .popup_grabs()
+                .first()
+                .is_some_and(|p| p.popup_anchor_surface().is_some())
+            && self.popup_grab_root().is_some_and(|r| r.id() == w.id())
+    }
+    fn update_popup_keyboard(&self, t: &mut SurfaceHierarchy) {
+        let root = self
+            .popup_grab_root()
+            .filter(|w| w.focus_policy() == FocusPolicy::NoFocus);
+        let anchor = if root.is_some() {
+            self.popup_grabs()
+                .first()
+                .and_then(|p| p.popup_anchor_surface())
+        } else {
+            None
+        };
+        let previous = self.popup_keyboard_root.borrow().upgrade();
+        if root.as_ref().map(|w| w.id()) == previous.as_ref().map(|w| w.id())
+            && anchor == self.popup_keyboard_surface.get()
+        {
+            return;
+        }
+        let lent = previous
+            .as_ref()
+            .is_some_and(|p| self.keyboard_grab().is_some_and(|g| g.id() == p.id()));
+        self.popup_keyboard_root.replace(Weak::new());
+        self.popup_keyboard_surface.set(None);
+        if let Some(root) = root.filter(|_| self.keyboard_grab().is_none() || lent) {
+            self.set_keyboard_grab(t, &root);
+            if self.keyboard_grab().is_some_and(|g| g.id() == root.id()) {
+                self.popup_keyboard_root.replace(root.reference());
+                if let Some(anchor) = anchor {
+                    if let Some(seat) = &self.seat {
+                        self.popup_keyboard_surface.set(Some(anchor));
+                        seat.set_focused_surface(t, Some(anchor), true);
+                    }
+                }
+            }
+        } else if lent {
+            self.release_keyboard_grab(t);
         }
     }
     fn requested_placement(&self, t: &SurfaceHierarchy, w: &Window, bounds: &mut Rect) -> bool {
@@ -825,6 +985,15 @@ impl WindowManager {
         self.stacking.remove(w);
         self.hidden_docks.borrow_mut().remove(&w.id());
         TransientManager::window_destroying(t, w);
+        if self
+            .popup_keyboard_root
+            .borrow()
+            .upgrade()
+            .is_some_and(|p| p.id() == w.id())
+        {
+            self.popup_keyboard_root.replace(Weak::new());
+            self.popup_keyboard_surface.set(None);
+        }
         let grabbed = self.keyboard_grab().is_some_and(|g| g.id() == w.id());
         if grabbed {
             self.keyboard_grab.replace(Weak::new());
@@ -1057,10 +1226,14 @@ impl ActivationObserver for WindowManager {
         gained: Option<&Window>,
         _: Option<&Window>,
     ) {
-        if self
-            .keyboard_grab()
-            .is_some_and(|g| g.role() == WindowRole::Picker)
-        {
+        if self.keyboard_grab().is_some_and(|g| {
+            g.role() == WindowRole::Picker
+                || self
+                    .popup_keyboard_root
+                    .borrow()
+                    .upgrade()
+                    .is_some_and(|p| p.id() == g.id())
+        }) {
             self.keyboard_grab.replace(Weak::new());
         }
         if self.keyboard_grab().is_none() {

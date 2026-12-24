@@ -818,10 +818,10 @@ src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
 src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
 src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
-src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots, source subsurface readiness/timer and lifetime; popup, XDG native and interactive drag/output pending
-src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots, source subsurface readiness/timer and lifetime; popup, XDG native and interactive drag/output pending
+src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role lifecycle and grab linkage; XDG native, interactive drag and named output pending
+src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role lifecycle and grab linkage; XDG native, interactive drag and named output pending
 src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag pending
-src/wm/shell_surface_popup.cpp	pending	-
+src/wm/shell_surface_popup.cpp	implemented	src/wm/shell_surface.rs — original popup parent/child geometry, configure/reposition, lifecycle and manager grabs
 src/wm/show_desktop_controller.cpp	pending	-
 src/wm/show_desktop_controller.h	pending	-
 src/wm/snap_drag_controller.cpp	pending	-
@@ -843,8 +843,8 @@ src/wm/window.h	partial	src/wm/window.rs — source Window lifetime, geometry, a
 src/wm/window_cycle_controller.cpp	pending	-
 src/wm/window_cycle_controller.h	pending	-
 src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
-src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets and signals, borrowed focus and hide application; multi-output/desk/input/popup/app quit/concrete frame integration pending
-src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets and signals, borrowed focus and hide application; multi-output/desk/input/popup/app quit/concrete frame integration pending
+src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; multi-output/desk/input/interactive/app quit/frame integration pending
+src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; multi-output/desk/input/interactive/app quit/frame integration pending
 src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
@@ -1073,7 +1073,7 @@ tests/shell/wm_task_windows_test.cpp	pending	-
 tests/shell_gpu_pixel_test.cpp	partial	tests/shell_window_frame.rs — buffer/resize/commit subset only; not native pixel test
 tests/shell_surface_crossfade_test.cpp	partial	tests/shell_surface.rs — actual scene animation waiting/ack/new content, desync child, native 100 ms timer, viewport and zero-size restore; interactive drag and rendered crossfade integration pending
 tests/shell_surface_multi_display_test.cpp	pending	-
-tests/shell_surface_popup_test.cpp	pending	-
+tests/shell_surface_popup_test.cpp	partial	tests/shell_surface.rs — real popup geometry, nested lifetime, reposition ack/commit, grab and client identity, borrowed focus and callback teardown; source pointer press and fractional native protocol pending
 tests/shell_surface_shadow_test.cpp	pending	-
 tests/shell_surface_test.cpp	partial	tests/shell_surface.rs — native SurfaceHierarchy and manager initial configure/map/ack, geometry, size constraints, state and real held-fence snapshot, unmap/remap and transient teardown; interactive drag, crossfade and XDG integration pending
 tests/shell_surface_test_fixture.h	pending	-
