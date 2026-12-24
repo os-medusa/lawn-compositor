@@ -505,3 +505,126 @@ fn nested_native_fence_wake_is_deferred_until_observer_returns() {
     assert!(dispatcher.read(|tree| tree.surface(waiting).unwrap().has_contents()));
     assert!(dispatcher.take_error().is_none());
 }
+
+#[derive(Default)]
+struct WindowHintsObserver {
+    hints: RefCell<Vec<(bool, bool, f32, f32)>>,
+    bars: RefCell<Vec<(bool, i32, bool)>>,
+}
+impl SurfaceObserver for WindowHintsObserver {
+    fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+    fn on_surface_window_hints_changed(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+        let s = tree.surface(id).unwrap();
+        self.hints.borrow_mut().push((
+            s.skip_taskbar(),
+            s.always_on_top(),
+            s.shadow_opacity(),
+            s.opacity(),
+        ));
+    }
+    fn on_surface_fullscreen_bars_changed(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+        let s = tree.surface(id).unwrap();
+        self.bars.borrow_mut().push((
+            s.has_fullscreen_bars(),
+            s.fullscreen_bars_height(),
+            s.fullscreen_bars_push(),
+        ));
+    }
+}
+#[test]
+fn source_window_hints_are_immediate_and_notify_only_on_change() {
+    use lawn_compositor::compositor::surface::{ResizeAnchor, WindowLevel};
+    use lawn_toolkit::ui::{geometry::RectF, path::Path};
+    let mut tree = SurfaceHierarchy::default();
+    let id = tree.create_surface();
+    let owner = Rc::new(WindowHintsObserver::default());
+    let erased: Rc<dyn SurfaceObserver> = owner.clone();
+    tree.add_surface_observer(id, &erased);
+    let surface = tree.surface_mut(id).unwrap();
+    assert_eq!(surface.level(), WindowLevel::Normal);
+    assert!(surface.casts_shadow());
+    assert_eq!(surface.resize_anchor(), ResizeAnchor::TopLeft);
+    assert_eq!(surface.restore_size(), Size::new(-1, -1));
+    assert_eq!(surface.restore_id(), "");
+    assert_eq!(surface.requested_position(), None);
+    surface.set_resize_anchor(ResizeAnchor::Center);
+    surface.set_server_resize(true);
+    surface.set_restore_id("restored".into());
+    surface.set_restore_size(Size::new(40, 30));
+    surface.set_requested_position(Some(Point::new(7, 8)));
+    assert!(owner.hints.borrow().is_empty());
+    tree.set_skip_taskbar(id, true);
+    tree.set_skip_taskbar(id, true);
+    tree.set_level(id, WindowLevel::AboveDock);
+    tree.set_always_on_top(id, true);
+    assert_eq!(tree.surface(id).unwrap().level(), WindowLevel::Floating);
+    tree.set_always_on_top(id, false);
+    tree.set_shadow_opacity(id, 0.4);
+    tree.set_opacity(id, 0.6);
+    tree.set_casts_shadow(id, false);
+    let mut path = Path::new();
+    path.add_rect(RectF {
+        x: 0.,
+        y: 0.,
+        width: 10.,
+        height: 8.,
+    });
+    tree.set_body_shape(id, path.clone());
+    tree.set_body_shape(id, path.clone());
+    assert_eq!(owner.hints.borrow().len(), 8);
+    assert_eq!(owner.hints.borrow()[7], (true, false, 0.4, 0.6));
+    let s = tree.surface(id).unwrap();
+    assert!(!s.casts_shadow());
+    assert_eq!(s.body_shape(), &path);
+    assert_eq!(s.restore_id(), "restored");
+    assert_eq!(s.restore_size(), Size::new(40, 30));
+    assert_eq!(s.requested_position(), Some(Point::new(7, 8)));
+    assert!(s.server_resize());
+    assert_eq!(s.resize_anchor(), ResizeAnchor::Center);
+    tree.commit(id);
+    assert_eq!(owner.hints.borrow().len(), 8);
+}
+#[test]
+fn source_fullscreen_bars_distinguish_absence_and_zero_height() {
+    let mut tree = SurfaceHierarchy::default();
+    let id = tree.create_surface();
+    let owner = Rc::new(WindowHintsObserver::default());
+    let erased: Rc<dyn SurfaceObserver> = owner.clone();
+    tree.add_surface_observer(id, &erased);
+    tree.set_fullscreen_bars(id, None, true);
+    tree.set_fullscreen_bars(id, Some(0), true);
+    tree.set_fullscreen_bars(id, Some(0), true);
+    tree.set_fullscreen_bars(id, Some(0), false);
+    tree.set_fullscreen_bars(id, Some(28), true);
+    tree.set_fullscreen_bars(id, None, true);
+    assert_eq!(
+        *owner.bars.borrow(),
+        [
+            (true, 0, true),
+            (true, 0, false),
+            (true, 28, true),
+            (false, 0, false)
+        ]
+    );
+    assert!(owner.hints.borrow().is_empty());
+}
+#[test]
+fn source_window_hint_observer_can_remove_later_registration() {
+    struct RemoveLater(Cell<Option<ObserverId>>);
+    impl SurfaceObserver for RemoveLater {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_window_hints_changed(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+            tree.remove_surface_observer(id, self.0.get().unwrap());
+        }
+    }
+    let mut tree = SurfaceHierarchy::default();
+    let id = tree.create_surface();
+    let remover = Rc::new(RemoveLater(Cell::new(None)));
+    let erased: Rc<dyn SurfaceObserver> = remover.clone();
+    tree.add_surface_observer(id, &erased);
+    let owner = Rc::new(WindowHintsObserver::default());
+    let erased: Rc<dyn SurfaceObserver> = owner.clone();
+    remover.0.set(tree.add_surface_observer(id, &erased));
+    tree.set_opacity(id, 0.5);
+    assert!(owner.hints.borrow().is_empty());
+}

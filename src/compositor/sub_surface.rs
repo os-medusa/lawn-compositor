@@ -8,7 +8,7 @@
 //! numeric identities replace raw Surface pointers; a protocol role can survive
 //! the destruction of either endpoint. Scene node ownership and native event
 //! loop/observer dispatch are integrated separately.
-use super::surface::{CommitRequest, Surface};
+use super::surface::{CommitRequest, Surface, WindowLevel};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
 use crate::scene::{
     node::{DamageId, Node, NodeRef, NodeView},
@@ -18,6 +18,7 @@ use lawn_toolkit::base::{
     geometry::{Point, Rect},
     region::Region,
 };
+use lawn_toolkit::ui::path::Path;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -447,6 +448,63 @@ impl SurfaceHierarchy {
     /// snapshot remains readable by on_surface_destroying.
     pub fn destroying_surface(&self, id: SurfaceId) -> Option<&Surface> {
         self.destroying.get(&id).map(|state| &state.surface)
+    }
+
+    /// Original immediate window metadata: callbacks run synchronously, independently of commits and fences.
+    fn change_window_hint(&mut self, id: SurfaceId, update: impl FnOnce(&mut Surface) -> bool) {
+        if self.surface_mut(id).is_some_and(update) {
+            for observer in self.observer_ids(id) {
+                if !self.surfaces.contains_key(&id) {
+                    return;
+                }
+                if let Some(observer) = self.observer(id, observer) {
+                    observer.on_surface_window_hints_changed(self, id);
+                }
+            }
+        }
+    }
+    pub fn set_skip_taskbar(&mut self, id: SurfaceId, value: bool) {
+        self.change_window_hint(id, |surface| surface.set_skip_taskbar(value));
+    }
+    pub fn set_level(&mut self, id: SurfaceId, value: WindowLevel) {
+        self.change_window_hint(id, |surface| surface.set_level(value));
+    }
+    pub fn set_body_shape(&mut self, id: SurfaceId, value: Path) {
+        self.change_window_hint(id, |surface| surface.set_body_shape(value));
+    }
+    pub fn set_casts_shadow(&mut self, id: SurfaceId, value: bool) {
+        self.change_window_hint(id, |surface| surface.set_casts_shadow(value));
+    }
+    pub fn set_shadow_opacity(&mut self, id: SurfaceId, value: f32) {
+        self.change_window_hint(id, |surface| surface.set_shadow_opacity(value));
+    }
+    pub fn set_opacity(&mut self, id: SurfaceId, value: f32) {
+        self.change_window_hint(id, |surface| surface.set_opacity(value));
+    }
+    pub fn set_always_on_top(&mut self, id: SurfaceId, value: bool) {
+        self.set_level(
+            id,
+            if value {
+                WindowLevel::Floating
+            } else {
+                WindowLevel::Normal
+            },
+        );
+    }
+    pub fn set_fullscreen_bars(&mut self, id: SurfaceId, height: Option<i32>, push: bool) {
+        if self
+            .surface_mut(id)
+            .is_some_and(|surface| surface.set_fullscreen_bars(height, push))
+        {
+            for observer in self.observer_ids(id) {
+                if !self.surfaces.contains_key(&id) {
+                    return;
+                }
+                if let Some(observer) = self.observer(id, observer) {
+                    observer.on_surface_fullscreen_bars_changed(self, id);
+                }
+            }
+        }
     }
 
     pub fn notify_output_scale_changed(&mut self, id: SurfaceId) {

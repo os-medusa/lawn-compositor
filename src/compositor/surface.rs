@@ -21,6 +21,7 @@ use lawn_toolkit::base::{
     geometry::{Point, Rect, RectF, Size},
     region::Region,
 };
+use lawn_toolkit::ui::path::Path;
 use std::{
     collections::VecDeque,
     rc::{Rc, Weak},
@@ -215,8 +216,35 @@ pub struct PlacementAnchor {
     pub gravity: PlacementEdge,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowLevel {
+    #[default]
+    Normal,
+    Floating,
+    AboveDock,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResizeAnchor {
+    #[default]
+    TopLeft,
+    Center,
+}
+
 pub struct Surface {
     placement_anchor: Option<PlacementAnchor>,
+    skip_taskbar: bool,
+    level: WindowLevel,
+    resize_anchor: ResizeAnchor,
+    server_resize: bool,
+    restore_id: String,
+    restore_size: Size,
+    requested_position: Option<Point>,
+    body_shape: Path,
+    casts_shadow: bool,
+    shadow_opacity: f32,
+    opacity: f32,
+    fullscreen_bars: Option<i32>,
+    fullscreen_bars_push: bool,
     pending: ExtendedState,
     cached: ExtendedState,
     current: ExtendedState,
@@ -244,6 +272,19 @@ impl Default for Surface {
     fn default() -> Self {
         Self {
             placement_anchor: None,
+            skip_taskbar: false,
+            level: WindowLevel::Normal,
+            resize_anchor: ResizeAnchor::TopLeft,
+            server_resize: false,
+            restore_id: String::new(),
+            restore_size: NO_SIZE,
+            requested_position: None,
+            body_shape: Path::new(),
+            casts_shadow: true,
+            shadow_opacity: 1.0,
+            opacity: 1.0,
+            fullscreen_bars: None,
+            fullscreen_bars_push: false,
             pending: ExtendedState::default(),
             cached: ExtendedState::default(),
             current: ExtendedState::default(),
@@ -269,6 +310,119 @@ impl Default for Surface {
 }
 
 impl Surface {
+    pub fn skip_taskbar(&self) -> bool {
+        self.skip_taskbar
+    }
+    pub(super) fn set_skip_taskbar(&mut self, value: bool) -> bool {
+        if self.skip_taskbar == value {
+            return false;
+        }
+        self.skip_taskbar = value;
+        true
+    }
+    pub fn level(&self) -> WindowLevel {
+        self.level
+    }
+    pub(super) fn set_level(&mut self, value: WindowLevel) -> bool {
+        if self.level == value {
+            return false;
+        }
+        self.level = value;
+        true
+    }
+    pub fn resize_anchor(&self) -> ResizeAnchor {
+        self.resize_anchor
+    }
+    pub fn set_resize_anchor(&mut self, value: ResizeAnchor) {
+        self.resize_anchor = value;
+    }
+    pub fn server_resize(&self) -> bool {
+        self.server_resize
+    }
+    pub fn set_server_resize(&mut self, value: bool) {
+        self.server_resize = value;
+    }
+    pub fn restore_id(&self) -> &str {
+        &self.restore_id
+    }
+    pub fn set_restore_id(&mut self, value: String) {
+        self.restore_id = value;
+    }
+    pub fn restore_size(&self) -> Size {
+        self.restore_size
+    }
+    pub fn set_restore_size(&mut self, value: Size) {
+        self.restore_size = value;
+    }
+    pub fn requested_position(&self) -> Option<Point> {
+        self.requested_position
+    }
+    pub fn set_requested_position(&mut self, value: Option<Point>) {
+        self.requested_position = value;
+    }
+    pub fn body_shape(&self) -> &Path {
+        &self.body_shape
+    }
+    pub(super) fn set_body_shape(&mut self, value: Path) -> bool {
+        if self.body_shape == value {
+            return false;
+        }
+        self.body_shape = value;
+        true
+    }
+    pub fn casts_shadow(&self) -> bool {
+        self.casts_shadow
+    }
+    pub(super) fn set_casts_shadow(&mut self, value: bool) -> bool {
+        if self.casts_shadow == value {
+            return false;
+        }
+        self.casts_shadow = value;
+        true
+    }
+    pub fn shadow_opacity(&self) -> f32 {
+        self.shadow_opacity
+    }
+    pub(super) fn set_shadow_opacity(&mut self, value: f32) -> bool {
+        if self.shadow_opacity == value {
+            return false;
+        }
+        self.shadow_opacity = value;
+        true
+    }
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+    pub(super) fn set_opacity(&mut self, value: f32) -> bool {
+        if self.opacity == value {
+            return false;
+        }
+        self.opacity = value;
+        true
+    }
+
+    pub fn always_on_top(&self) -> bool {
+        self.level != WindowLevel::Normal
+    }
+    pub fn has_fullscreen_bars(&self) -> bool {
+        self.fullscreen_bars.is_some()
+    }
+    pub fn fullscreen_bars_height(&self) -> i32 {
+        self.fullscreen_bars.unwrap_or(0)
+    }
+    pub fn fullscreen_bars_push(&self) -> bool {
+        self.fullscreen_bars_push
+    }
+    pub(super) fn set_fullscreen_bars(&mut self, height: Option<i32>, push: bool) -> bool {
+        let pushing = height.is_some() && push;
+        if self.fullscreen_bars == height && self.fullscreen_bars_push == pushing {
+            return false;
+        }
+        self.fullscreen_bars = height;
+        self.fullscreen_bars_push = pushing;
+        true
+    }
+
     pub fn placement_anchor(&self) -> Option<PlacementAnchor> {
         self.placement_anchor
     }

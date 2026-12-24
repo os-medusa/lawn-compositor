@@ -249,7 +249,7 @@ wire-level errors are pending their respective integration.
 
 | Original | Rust | Coverage and remaining work |
 |---|---|---|
-| src/compositor/surface_observer.h; src/compositor/surface.h/.cpp (role-state hooks and destruction) | src/compositor/surface_observer.rs; src/compositor/sub_surface.rs | Weak observer registrations with stable membership ids, source-order snapshots, per-request installation before commit notification and readiness-independent request snapshots; remove held role state immediately on explicit removal, prune expired registrations, validate cached application/veto. Removing a surface from live lookup precedes destruction notification; its destroying snapshot is readable while callbacks can remove other roles/surfaces. Menu/fullscreen bars/window hints callbacks are declared but will be dispatched by those original metadata modules. |
+| src/compositor/surface_observer.h; src/compositor/surface.h/.cpp (role-state hooks and destruction) | src/compositor/surface_observer.rs; src/compositor/sub_surface.rs | Weak observer registrations with stable membership ids, source-order snapshots, per-request installation before commit notification and readiness-independent request snapshots; remove held role state immediately on explicit removal, prune expired registrations, validate cached application/veto. Removing a surface from live lookup precedes destruction notification; its destroying snapshot is readable while callbacks can remove other roles/surfaces. Menu/fullscreen bars/window hints callbacks are declared; window hints and fullscreen bars are dispatched by Stage 63; menu dispatch remains pending. |
 | src/compositor/surface.h/.cpp (applied color description) | src/compositor/surface.rs; src/compositor/sub_surface.rs | Original double-buffered metadata, notify only when description changes at application (including synchronized child). Scene texture color, Wayland color protocol and per-output selection remain pending. |
 | src/compositor/fence_watch.rs integration | src/compositor/fence_watch.rs | Use the observer-supplied exclusive hierarchy context for synchronous callback reentry; no borrowed map entry survives across callback. A captured dispatcher's nested mutation/try_read returns WouldBlock rather than a RefCell panic; nested native fence wake posts deferred advancement. Existing client work and watcher ownership remain intact. |
 | tests/surface_test.cpp; tests/commit_readiness_test.cpp; tests/color_management_protocol_test.cpp | tests/surface_observer.rs | Twelve regression tests: destruction vs live map, stable ordered snapshots and per-commit installation behind two fences, removal and expired weak observers, role-state cleanup, self-removal in installation, destruction during requests/commit (including child role teardown), color veto and synchronized apply, owner teardown, supplied reentry context and nested real epoll wake. |
@@ -1109,3 +1109,16 @@ fmt/check pass.
 Source inventory includes all original `src/`, `tests/` and `protocols/`
 files. The actual original build scripts and assets remain in the source
 repository at the pinned commit; port them when their modules are integrated.
+
+
+## Stage 63 — Original immediate Surface window metadata
+
+| Source | Rust | Status |
+|---|---|---|
+| src/compositor/surface.h/.cpp (WindowLevel, ResizeAnchor, setters and notifyWindowHintsChanged) | src/compositor/surface.rs; src/compositor/sub_surface.rs | Original defaults and immediate state for skip taskbar, normal/floating/above-dock level, always-on-top, resize anchor, server resize, restore id and size, requested global position, body shape, casts shadow, shadow opacity, opacity and fullscreen bars. Source change guards and independent observer events, including distinguishing absent bars from present zero height; no pending-commit dependency; silent original setters remain silent. Registered observers are dispatched synchronously with source-order membership checks and may remove later registrations. Existing Toolkit Path reused. |
+| tests/surface_test.cpp (metadata and SurfaceObserver contracts) | tests/surface_observer.rs | Three direct regression tests for immediate setters/defaults, fullscreen bars semantics and removal during dispatch. |
+
+Blur/region/glass pending-state metadata, menu metadata, Window and its visual
+controller, and protocol bindings are separate remaining work. These hints
+are not incorrectly applied directly to the SurfaceNode: the original Window
+visual controller consumes them.
