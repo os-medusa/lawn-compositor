@@ -13,3 +13,8 @@ impl MinimizeEffect {
         if value == 1 { Self::Genie } else { Self::Scale }
     }
 }
+
+/// Original DeskSwitchNode::Frames; shared by desktop strips and SlideOutNode.
+/// Keys are OutputRenderContext::output_id. A missing capture can be null.
+pub type DeskFrames =
+    std::collections::BTreeMap<String, Option<Box<dyn crate::render::texture::Texture>>>;

@@ -356,10 +356,10 @@ src/scene/overview_node.cpp	pending	-
 src/scene/overview_node.h	pending	-
 src/scene/scene.cpp	ported	src/scene/scene.rs — root, size, color managed, per-output damage, scoped backdrops, render and occluded presentation
 src/scene/scene.h	ported	src/scene/scene.rs — scene/output frame contract; concrete renderer separate
-src/scene/screen_transition_node.cpp	pending	-
-src/scene/screen_transition_node.h	pending	-
-src/scene/slide_out_node.cpp	pending	-
-src/scene/slide_out_node.h	pending	-
+src/scene/screen_transition_node.cpp	implemented	src/scene/screen_transition_node.rs — original per-output held and incoming texture lifecycle, 250ms rotation, render-to-texture, capture guard, native tested
+src/scene/screen_transition_node.h	implemented	src/scene/screen_transition_node.rs — original per-output held and incoming texture lifecycle, 250ms rotation, render-to-texture, capture guard, native tested
+src/scene/slide_out_node.cpp	implemented	src/scene/slide_out_node.rs — original quadratic window-only per-output snapshot slide, overlapping/retirement and native tested
+src/scene/slide_out_node.h	implemented	src/scene/slide_out_node.rs — original quadratic window-only per-output snapshot slide, overlapping/retirement and native tested
 src/scene/snap_preview_node.cpp	implemented	src/scene/snap_preview_node.rs — native draw, original entrance curve, capture safety and no input
 src/scene/snap_preview_node.h	implemented	src/scene/snap_preview_node.rs — native draw, original entrance curve, capture safety and no input
 src/scene/surface_node.cpp	partial	src/scene/surface_node.rs — original texture lifetime, color, blur/shape/revisions and draw order; actual Surface-to-scene binding, EGL and KMS import pending
@@ -1033,7 +1033,7 @@ tests/render_internals_test.cpp	pending	-; tests/backdrop_filter.rs — real Too
 tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM validation and commit/controller tests; native events through epoll fixtures, shared GBM ownership; renderer BO cache and dumb copy tested via recording BO/device; native hardware paths unverified; CTM/LUT tested
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
-tests/screen_transition_node_test.cpp	pending	-
+tests/screen_transition_node_test.cpp	ported	tests/screen_transitions.rs — source rotation state/geometry/easing/capture tests, actual native rotation/fade and slide-out pixels
 tests/seat_protocol_test.cpp	pending	-
 tests/selection_test.cpp	pending	-
 tests/serial_tracker_test.cpp	pending	-

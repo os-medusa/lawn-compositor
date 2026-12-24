@@ -1144,3 +1144,14 @@ software EGL is verified, not live Wayland or KMS.
 
 Actual org.gtk.Menus/Actions and DBusMenu fetching, native main-menu Wayland
 objects and shell presentation remain separate work.
+
+## Stage 66 — ScreenTransitionNode and SlideOutNode
+
+| Source | Rust | Status |
+|---|---|---|
+| src/scene/screen_transition_node.h/.cpp | src/scene/screen_transition_node.rs | Source held outgoing frame, readiness/deadline and per-output incoming capture once, failed-capture fallback and no repeated failing capture, old/new 20-degree swing with 250ms FastOutLinearIn and correct cover rectangle/center transform, black mask only when held/with incoming, stop keeps held frame, finish and resource retirement. Original output selection, input exclusion and subtree state via actual NodeBehavior; source capture does not start or copy transition. Shared cubic-bezier motion solver (exact endpoints and tested curve) and existing native render-to-texture/GLES transform, no new renderer. |
+| src/scene/slide_out_node.h/.cpp; DeskSwitchNode::Frames contract | src/scene/slide_out_node.rs; src/scene/animation_types.rs | Original per-output window-only owned snapshots, left/right full offscreen travel, quadratic elapsed offset, duration scale with 1ms lower bound, simultaneous slides, source capture does not retire them, normal frame retires expired snapshots; finishRetiring and releaseRenderResources immediately clear. Shared output-keyed DeskFrames ownership for upcoming desk strip. |
+| tests/screen_transition_node_test.cpp; slide-out original behavioral vectors | tests/screen_transitions.rs | Eight added tests: held mask and capture/ready/timeout, per-output capture/failure/stop, original curve/geometry/endpoints, one-shot capture and lifetime, quadratic travel/output scoping/overlapping/removal; actual EGL/Mesa 180° held frame orientation, native snapshot fade pixels and transparent window slide pixels. |
+
+Native capture/animation tested on Mesa software. Actual display-manager
+rotation trigger and desks controller integration remain separate work.
