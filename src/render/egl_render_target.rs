@@ -287,6 +287,9 @@ impl<D: AsFd + 'static> EglGbmTarget<D> {
             swap_pending: false,
         })
     }
+    pub(super) fn make_current_for_probe(&self, context: &EglContext) -> bool {
+        context.make_current(Some(self.target.surface())).is_ok()
+    }
     pub fn size(&self) -> Size {
         self.target.size()
     }

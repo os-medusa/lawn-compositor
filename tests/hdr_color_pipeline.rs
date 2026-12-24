@@ -1,0 +1,390 @@
+// Use of this source code is governed by the BSD-style LICENSE file.
+
+//! Original CPU and native GLES HDR pipeline reference tests.
+#![allow(unsafe_code)]
+use glow::HasContext;
+use lawn_compositor::render::{
+    color_description::{
+        ColorDescription, ColorPrimaries as P, ColorTransfer as T, OutputColorMode as Mode,
+    },
+    egl_context::EglContext,
+    egl_render_target::EglRenderTarget,
+    egl_renderer::EglRenderer,
+    gl_texture::GlTexture,
+    hdr_color::{self, Rgba},
+    output_render_context::OutputRenderContext,
+    renderer::{Color, Renderer},
+    texture::PixelFormat,
+};
+use lawn_toolkit::base::geometry::{Rect, Size};
+use std::{cell::RefCell, rc::Rc};
+fn desc(primaries: P, transfer: T) -> ColorDescription {
+    ColorDescription {
+        primaries,
+        transfer,
+        ..Default::default()
+    }
+}
+fn near(actual: f64, expected: f64, tol: f64) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{actual} vs {expected} tolerance {tol}"
+    );
+}
+#[test]
+fn hlg_reference_display_uses_scene_luma_and_black_lift_source_case() {
+    let hlg = desc(P::Bt2020, T::Hlg);
+    for (e, nits) in [
+        (0., 0.005),
+        (0.25, 10.362719),
+        (0.5, 52.022738),
+        (0.75, 206.504948),
+        (1., 1000.),
+    ] {
+        let rgb = hdr_color::to_working([e, e, e, 1.], hlg, Mode::HdrPq, 203., 1000.);
+        for c in &rgb[..3] {
+            near(*c * 100., nits, 0.001);
+        }
+    }
+    let red = hdr_color::to_working([1., 0., 0., 1.], hlg, Mode::HdrPq, 203., 1000.);
+    near(red[0], 7.654, 0.005);
+}
+#[test]
+fn named_primaries_white_points_and_transfer_anchors_source_case() {
+    let light = |prim, transfer, v| {
+        hdr_color::to_working(v, desc(prim, transfer), Mode::HdrPq, 100., 1000.)
+    };
+    let p3 = light(P::DisplayP3, T::Linear, [1., 0., 0., 1.]);
+    let dci = light(P::DciP3, T::Linear, [1., 0., 0., 1.]);
+    near(p3[0], 0.753833, 1e-6);
+    near(dci[0], 0.711783, 1e-6);
+    assert!(p3[2] < 0.);
+    for c in &light(P::DciP3, T::Gamma26, [1.; 4])[..3] {
+        near(*c, 1., 1e-7);
+    }
+    for (tf, expected) in [
+        (T::Bt1886, 0.199409273),
+        (T::Gamma22, 0.217637641),
+        (T::Gamma24, 0.189464571),
+        (T::Gamma26, 0.164938489),
+    ] {
+        near(light(P::Bt2020, tf, [0.5, 0.5, 0.5, 1.])[0], expected, 1e-7);
+    }
+    let ext = light(P::Srgb, T::Scrgb, [-0.15, 1.5, 0.25, 1.]);
+    near(ext[0], 0.3285178, 1e-5);
+    assert!(ext[1] > 1.);
+}
+#[test]
+fn hdr_master_within_peak_is_not_compressed_twice_source_case() {
+    let p1000 = 0.751827096247;
+    let encoded = [p1000, p1000, p1000, 1.];
+    let tagged = ColorDescription {
+        max_cll: 1000,
+        max_fall: 300,
+        mastering_max: 4000,
+        ..desc(P::Bt2020, T::Pq)
+    };
+    let same = hdr_color::to_working(encoded, tagged, Mode::HdrPq, 203., 1000.);
+    near(same[0], 10., 1e-7);
+    near(
+        hdr_color::resolve(same, Mode::HdrPq, 1000., 203.)[0],
+        p1000,
+        1e-7,
+    );
+    near(
+        hdr_color::to_working(encoded, tagged, Mode::HdrPq, 203., 400.)[0],
+        4.,
+        1e-6,
+    );
+    near(
+        hdr_color::to_working(encoded, tagged, Mode::Sdr, 203., 400.)[0],
+        1.,
+        1e-6,
+    );
+    let shoulder = |fall| {
+        hdr_color::source_shoulder(
+            ColorDescription {
+                max_cll: 1000,
+                max_fall: fall,
+                ..desc(P::Bt2020, T::Pq)
+            },
+            400.,
+            203.,
+        )
+    };
+    assert_eq!(shoulder(1100).knee, shoulder(0).knee);
+    assert!(shoulder(360).knee > shoulder(100).knee);
+}
+fn context_for(size: Size) -> OutputRenderContext {
+    OutputRenderContext {
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        has_hdr_content: true,
+        reference_white: 203.,
+        peak_luminance: 1000.,
+        ..Default::default()
+    }
+}
+fn renderer() -> (Rc<EglContext>, EglRenderer) {
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let renderer = EglRenderer::new(context.clone());
+    (context, renderer)
+}
+fn target(context: &EglContext, size: Size) -> Rc<RefCell<EglRenderTarget>> {
+    Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(context, size).unwrap(),
+    ))
+}
+#[test]
+fn production_layer_shaders_agree_with_absolute_light_source_case() {
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_color() {
+        eprintln!("native FP16 path unavailable");
+        return;
+    }
+    eprintln!("native Mesa FP16 managed shader path available");
+    let size = Size::new(16, 16);
+    let target = target(&context, size);
+    let mut output = context_for(size);
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target.clone()));
+    let gl = context.gl().unwrap();
+    let name = unsafe {
+        let name = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(name));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA16F, 1, 1);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
+        name
+    };
+    let src = unsafe {
+        GlTexture::from_owned_name(
+            context.clone(),
+            name,
+            Size::new(1, 1),
+            PixelFormat::Rgba8888,
+            glow::TEXTURE_2D,
+        )
+    };
+    let vectors: [(ColorDescription, Rgba); 10] = [
+        (desc(P::Bt2020, T::Hlg), [0.75, 0.5, 0.25, 1.]),
+        (
+            ColorDescription {
+                max_cll: 1000,
+                max_fall: 250,
+                ..desc(P::Bt2020, T::Pq)
+            },
+            [0.5, 0.5, 0.5, 1.],
+        ),
+        (desc(P::DisplayP3, T::Srgb), [0.5, 0.125, 0., 0.5]),
+        (desc(P::DciP3, T::Gamma26), [0.5, 0.25, 0.125, 0.5]),
+        (desc(P::Srgb, T::Scrgb), [-0.125, 0.75, 0.125, 0.5]),
+        (desc(P::Bt2020, T::Bt1886), [0.5, 0.5, 0.5, 1.]),
+        (desc(P::Bt2020, T::Gamma22), [0.25, 0.5, 0.75, 1.]),
+        (desc(P::Bt2020, T::Gamma24), [0.75, 0.5, 0.25, 1.]),
+        (desc(P::Bt2020, T::Linear), [1.5, -0.125, 0.125, 1.]),
+        (desc(P::Srgb, T::Srgb), [1.; 4]),
+    ];
+    for mode in [Mode::HdrPq, Mode::Sdr] {
+        // Exactly like the C++ test, change base context only *inside* the
+        // FP16 working FBO. Never send PQ signal to the 8-bit pbuffer.
+        output.color_mode = mode;
+        renderer.state_mut().set_output_context(output.clone());
+        for (metadata, v) in vectors {
+            let sample: Vec<u8> = v
+                .into_iter()
+                .flat_map(|x| (x as f32).to_ne_bytes())
+                .collect();
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(name));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::FLOAT,
+                    glow::PixelUnpackData::Slice(Some(&sample)),
+                );
+            }
+            renderer.clear(Color {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: 0.,
+            });
+            renderer.state_mut().set_source_color_description(metadata);
+            renderer.draw_texture(&src, output.logical_viewport, 1.);
+            let mut result = [0u8; 16];
+            unsafe {
+                gl.read_pixels(
+                    8,
+                    8,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::FLOAT,
+                    glow::PixelPackData::Slice(Some(&mut result)),
+                );
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            let cpu = hdr_color::to_working(v, metadata, mode, 203., 1000.);
+            for i in 0..4 {
+                let actual =
+                    f32::from_ne_bytes(result[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+                near(actual, cpu[i], 0.003 + cpu[i].abs() * 0.002);
+            }
+        }
+    }
+    renderer.cancel_frame();
+}
+#[test]
+fn managed_repair_resolves_only_selected_physical_pixels_source_case() {
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_color() {
+        return;
+    }
+    let size = Size::new(16, 16);
+    let target = target(&context, size);
+    renderer.set_output_context(context_for(size));
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(Color {
+        r: 1.,
+        g: 1.,
+        b: 1.,
+        a: 1.,
+    });
+    let gl = context.gl().unwrap();
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.clear_color(0., 1., 0., 1.);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    renderer.apply_repaint(Rect::new(1, 1, 4, 4));
+    assert!(renderer.end_frame(&target));
+    let mut top = [0u8; 4];
+    let mut bottom = [0u8; 4];
+    unsafe {
+        gl.read_pixels(
+            2,
+            13,
+            1,
+            1,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut top)),
+        );
+        gl.read_pixels(
+            2,
+            2,
+            1,
+            1,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut bottom)),
+        );
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    assert!(top[..3].iter().all(|&c| c >= 254), "{top:?}");
+    assert_eq!(bottom, [0, 255, 0, 255]);
+}
+#[test]
+fn alternating_three_output_sizes_does_not_reallocate_scratch_source_case() {
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_color() {
+        return;
+    }
+    let sizes = [Size::new(8, 8), Size::new(12, 10), Size::new(16, 12)];
+    let targets = sizes.map(|size| target(&context, size));
+    let mut handles = [None; 3];
+    for round in 0..4 {
+        for i in 0..3 {
+            renderer.set_output_context(context_for(sizes[i]));
+            assert!(renderer.begin_frame(targets[i].clone()));
+            let name = renderer.working_texture().unwrap();
+            if round == 0 {
+                handles[i] = Some(name);
+            } else {
+                assert_eq!(handles[i], Some(name));
+            }
+            renderer.cancel_frame();
+        }
+    }
+    assert_ne!(handles[0], handles[1]);
+    assert_ne!(handles[1], handles[2]);
+    assert_ne!(handles[2], handles[0]);
+}
+#[test]
+fn output_probe_restores_split_framebuffer_and_texture_bindings_source_case() {
+    let (context, mut renderer) = renderer();
+    if !renderer.supports_managed_color() {
+        return;
+    }
+    let target = target(&context, Size::new(16, 16));
+    assert!(renderer.begin_frame(target.clone()));
+    let gl = context.gl().unwrap();
+    let (read, draw, texture) = unsafe {
+        let (read, draw, texture) = (
+            gl.create_framebuffer().unwrap(),
+            gl.create_framebuffer().unwrap(),
+            gl.create_texture().unwrap(),
+        );
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        (read, draw, texture)
+    };
+    assert!(!renderer.supports_hdr_output(&target)); // actual 8-bit pbuffer
+    unsafe {
+        assert_eq!(
+            gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+            Some(read)
+        );
+        assert_eq!(
+            gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+            Some(draw)
+        );
+        assert_eq!(
+            gl.get_parameter_texture(glow::TEXTURE_BINDING_2D),
+            Some(texture)
+        );
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.delete_framebuffer(read);
+        gl.delete_framebuffer(draw);
+        gl.delete_texture(texture);
+    }
+    renderer.cancel_frame();
+}
+
+#[test]
+fn release_last_target_detaches_native_surface_after_managed_frame() {
+    let (context, mut renderer) = renderer();
+    let size = Size::new(8, 8);
+    let target = target(&context, size);
+    let mut output = context_for(size);
+    output.has_hdr_content = renderer.supports_managed_color();
+    renderer.set_output_context(output);
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(Color {
+        r: 1.,
+        g: 0.,
+        b: 0.,
+        a: 1.,
+    });
+    assert!(renderer.end_frame(&target));
+    assert!(context.is_current_on(target.borrow().surface()));
+    assert!(renderer.release_target(&target));
+    assert!(!context.is_current_on(target.borrow().surface()));
+}

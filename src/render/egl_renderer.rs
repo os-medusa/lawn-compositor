@@ -6,12 +6,15 @@
 //! and pixel ownership use the separately ported native glow/EGL modules.
 #![allow(unsafe_code)]
 use super::{
+    color_description::OutputColorMode,
+    color_transform::ColorTransform,
     damage::{logical_repaint, physical_damage},
     dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats},
     egl_context::EglContext,
     egl_dmabuf_importer::EglDmaBufImporter,
     egl_fence::EglFence,
     egl_render_target::{EglGbmTarget, EglRenderTarget, EglSwapState},
+    gl_hdr_color::{ManagedColor, has_ten_bit_framebuffer},
     gl_program::{GlProgram, ProgramError, clipped_fragment},
     gl_render_pass::GlRenderPass,
     gl_texture::GlTextureUploader,
@@ -35,13 +38,14 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     os::fd::AsFd,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 /// Only the source target operations needed during drawing. The concrete
 /// owner performs swap afterward, preserving the native GBM swap token.
 pub trait SceneRenderTarget {
     fn size(&self) -> Size;
+    fn make_current_for_probe(&self, context: &EglContext) -> bool;
     fn begin_frame(&mut self, context: &EglContext) -> bool;
     fn damage_prepared(&self) -> bool;
     fn prepare_damage(
@@ -53,6 +57,9 @@ pub trait SceneRenderTarget {
     fn invalidate(&mut self);
 }
 impl SceneRenderTarget for EglRenderTarget {
+    fn make_current_for_probe(&self, context: &EglContext) -> bool {
+        context.make_current(Some(self.surface())).is_ok()
+    }
     fn size(&self) -> Size {
         self.size()
     }
@@ -75,6 +82,9 @@ impl SceneRenderTarget for EglRenderTarget {
     }
 }
 impl<D: AsFd + 'static> SceneRenderTarget for EglGbmTarget<D> {
+    fn make_current_for_probe(&self, context: &EglContext) -> bool {
+        self.make_current_for_probe(context)
+    }
     fn size(&self) -> Size {
         self.size()
     }
@@ -218,9 +228,14 @@ pub struct EglRenderer {
     pub(super) state: RenderState,
     pub(super) pass: GlRenderPass,
     pub(super) current: Option<Rc<RefCell<dyn SceneRenderTarget>>>,
+    last_target: Option<Weak<RefCell<dyn SceneRenderTarget>>>,
     pub(super) programs: Option<Programs>,
     pub(super) buffers: Option<DrawBuffers>,
     pub(super) frame_failed: bool,
+    pub(super) managed: ManagedColor,
+    frame_framebuffer: Option<glow::Framebuffer>,
+    managed_frame: bool,
+    managed_tint: ColorTransform,
     pub(super) repaint: Option<Rect>,
     pub(super) outline_shape: RoundedShape,
     pub(super) outline_width: f64,
@@ -245,10 +260,15 @@ impl EglRenderer {
             context,
             state: RenderState::default(),
             current: None,
+            last_target: None,
             programs: None,
             buffers: None,
             pass: GlRenderPass::default(),
             frame_failed: false,
+            managed: ManagedColor::default(),
+            frame_framebuffer: None,
+            managed_frame: false,
+            managed_tint: ColorTransform::default(),
             repaint: None,
             outline_shape: RoundedShape::default(),
             outline_width: 0.,
@@ -294,7 +314,92 @@ impl EglRenderer {
     pub fn begin_frame<T: SceneRenderTarget + 'static>(&mut self, target: Rc<RefCell<T>>) -> bool {
         self.begin_frame_erased(target)
     }
+    pub(super) fn ensure_programs(&mut self) -> bool {
+        if self.programs.is_some() {
+            return true;
+        }
+        let Ok(programs) = Programs::create(&self.context) else {
+            return false;
+        };
+        let Some(buffers) = DrawBuffers::new(&self.context) else {
+            return false;
+        };
+        self.programs = Some(programs);
+        self.buffers = Some(buffers);
+        self.clip_uniforms.get_mut().clear();
+        self.texture_uniforms.get_mut().clear();
+        true
+    }
+    pub(super) fn initialize_managed_color(&mut self) -> bool {
+        if !self.ensure_programs() {
+            return false;
+        }
+        let external = self.programs.as_ref().is_some_and(|p| p.external.is_some());
+        self.managed.initialize(&self.context, external)
+    }
+    pub fn supports_managed_color(&mut self) -> bool {
+        if !self.context.is_current() {
+            if let Some(target) = self.last_target.as_ref().and_then(Weak::upgrade) {
+                if !target.borrow().make_current_for_probe(&self.context) {
+                    return false;
+                }
+                return self.initialize_managed_color();
+            }
+        }
+        let context = self.context.clone();
+        let Ok(_scope) = context.scoped_current() else {
+            return false;
+        };
+        self.initialize_managed_color()
+    }
+    pub fn supports_ten_bit_target_format(&self, format: u32) -> bool {
+        self.context.supports_ten_bit_target_format(format)
+    }
+    fn make_context_current(&self) -> bool {
+        if let Some(target) = self.current.as_ref() {
+            return self.context.is_current()
+                || target.borrow().make_current_for_probe(&self.context);
+        }
+        if let Some(target) = self.last_target.as_ref().and_then(Weak::upgrade) {
+            return target.borrow().make_current_for_probe(&self.context);
+        }
+        self.context.make_current(None).is_ok()
+    }
+    /// Original releaseTarget: stop retaining the last window surface and
+    /// switch to surfaceless before its GBM owner is destroyed.
+    pub fn release_target<T: SceneRenderTarget + 'static>(
+        &mut self,
+        target: &Rc<RefCell<T>>,
+    ) -> bool {
+        let erased: Rc<RefCell<dyn SceneRenderTarget>> = target.clone();
+        let Some(last) = self.last_target.as_ref().and_then(Weak::upgrade) else {
+            return true;
+        };
+        if !Rc::ptr_eq(&last, &erased) {
+            return true;
+        }
+        if !target.borrow().make_current_for_probe(&self.context) {
+            return false;
+        }
+        self.cancel_frame();
+        self.last_target = None;
+        self.context.make_current(None).is_ok()
+    }
+    pub fn working_texture(&self) -> Option<glow::Texture> {
+        self.managed.texture()
+    }
+    fn restore_framebuffer(&mut self) {
+        if self.managed_frame {
+            if let Some(gl) = self.context.gl() {
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, self.frame_framebuffer);
+                }
+            }
+            self.managed_frame = false;
+        }
+    }
     fn begin_frame_erased(&mut self, target: Rc<RefCell<dyn SceneRenderTarget>>) -> bool {
+        self.restore_framebuffer();
         let size = {
             let Ok(mut guard) = target.try_borrow_mut() else {
                 return false;
@@ -304,28 +409,51 @@ impl EglRenderer {
             }
             guard.size()
         };
+        self.last_target = Some(Rc::downgrade(&target));
         self.current = Some(target);
         self.frame_failed = false;
-        // Managed frames require the original absolute BT.2020 working FBO
-        // and resolve; never silently render tagged/HDR content as SDR.
-        if self.state.color_managed() {
+        self.managed_tint = ColorTransform::default();
+        if !self.ensure_programs() {
+            self.cancel_frame();
+            return false;
+        }
+        let Some(gl) = self.context.gl() else {
+            self.cancel_frame();
+            return false;
+        };
+        self.frame_framebuffer = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
+        let output = self.state.output_context().clone();
+        if output.color_mode == OutputColorMode::HdrPq
+            && (!output.peak_luminance.is_finite()
+                || !output.reference_white.is_finite()
+                || output.peak_luminance < 1.
+                || output.peak_luminance > 10000.
+                || output.reference_white < 1.
+                || output.reference_white > output.peak_luminance
+                || !has_ten_bit_framebuffer(gl))
+        {
             self.frame_failed = true;
             self.cancel_frame();
             return false;
         }
-        if self.programs.is_none() {
-            let Ok(programs) = Programs::create(&self.context) else {
+        if self.state.color_managed() {
+            if !self.initialize_managed_color() || !self.managed.ensure_working(&self.context, size)
+            {
+                self.frame_failed = true;
                 self.cancel_frame();
                 return false;
-            };
-            let Some(buffers) = DrawBuffers::new(&self.context) else {
+            }
+            let gl = self.context.gl().unwrap();
+            if !self.managed.bind_working(gl) {
                 self.cancel_frame();
                 return false;
-            };
-            self.programs = Some(programs);
-            self.buffers = Some(buffers);
-            self.clip_uniforms.get_mut().clear();
-            self.texture_uniforms.get_mut().clear();
+            }
+            unsafe {
+                gl.disable(glow::SCISSOR_TEST);
+                gl.clear_color(0., 0., 0., 1.);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.managed_frame = true;
         }
         let ctx = self.state.output_context();
         let content = if ctx.native_content_rect.is_empty() {
@@ -378,11 +506,40 @@ impl EglRenderer {
             target.borrow_mut().invalidate();
         }
     }
-    fn same_target<T: SceneRenderTarget + 'static>(&self, target: &Rc<RefCell<T>>) -> bool {
+    pub(super) fn same_target<T: SceneRenderTarget + 'static>(
+        &self,
+        target: &Rc<RefCell<T>>,
+    ) -> bool {
         let erased: Rc<RefCell<dyn SceneRenderTarget>> = target.clone();
         self.current
             .as_ref()
             .is_some_and(|current| Rc::ptr_eq(current, &erased))
+    }
+    fn resolve_managed_frame(&mut self) -> bool {
+        if !self.managed_frame {
+            return true;
+        }
+        let Some(size) = self.current.as_ref().map(|target| target.borrow().size()) else {
+            return false;
+        };
+        self.restore_framebuffer();
+        let Some(texture) = self.managed.texture() else {
+            return false;
+        };
+        self.resolve_working_color(
+            texture,
+            size,
+            self.state.output_context(),
+            self.managed_tint,
+            self.repaint,
+        )
+    }
+    pub fn tint_frame(&mut self, transform: ColorTransform) {
+        if self.current.is_some() && self.managed_frame && !transform.is_identity() {
+            self.managed_tint = transform;
+        } else if self.current.is_some() && !transform.is_identity() {
+            self.tint_sdr_frame(transform);
+        }
     }
     fn end_cleanup(&mut self) {
         if let Some(gl) = self.context.gl() {
@@ -399,7 +556,7 @@ impl EglRenderer {
         if !self.same_target(target) {
             return false;
         }
-        if self.frame_failed {
+        if self.frame_failed || !self.resolve_managed_frame() {
             self.cancel_frame();
             return false;
         }
@@ -419,7 +576,7 @@ impl EglRenderer {
         if !self.same_target(target) {
             return None;
         }
-        if self.frame_failed {
+        if self.frame_failed || !self.resolve_managed_frame() {
             self.cancel_frame();
             return None;
         }
@@ -430,6 +587,7 @@ impl EglRenderer {
         swap?.acquire(importer, primary_plane, transfer)
     }
     pub fn cancel_frame(&mut self) {
+        self.restore_framebuffer();
         if let Some(gl) = self.context.gl() {
             unsafe {
                 gl.disable(glow::SCISSOR_TEST);
@@ -497,6 +655,9 @@ impl TextureUploader for EglRenderer {
         stride: i32,
         format: PixelFormat,
     ) -> Option<Box<dyn Texture>> {
+        if !self.make_context_current() {
+            return None;
+        }
         // SAFETY: caller holds native SHM access guard and validated span.
         unsafe {
             self.uploader
@@ -513,6 +674,9 @@ impl TextureUploader for EglRenderer {
         format: PixelFormat,
         damage: &Region,
     ) -> bool {
+        if !self.make_context_current() {
+            return false;
+        }
         // SAFETY: same guarded synchronous access contract.
         unsafe {
             self.uploader
@@ -535,6 +699,9 @@ impl DmaBufDevice for EglRenderer {
         // Source renderer only imports when the actual external sampler
         // program is available. Buffer ownership remains in DmaBufBuffer.
         self.programs.as_ref()?.external.as_ref()?;
+        if !self.make_context_current() {
+            return None;
+        }
         self.importer
             .import(attributes)
             .map(|texture| texture as Box<dyn Texture>)

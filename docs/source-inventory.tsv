@@ -292,12 +292,12 @@ src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extensio
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; managed color and effects pending; EGL native fences and GPU timer integrated; real guarded SHM create/update integrated
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture and effects pending; real guarded SHM create/update integrated
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
-src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed and backdrop effects pending
+src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed layer/crossfade and SDR tint integrated; backdrop effects pending
 src/render/gaussian_kernel.cpp	pending	-
 src/render/gaussian_kernel.h	pending	-
-src/render/gl_hdr_color.h	pending	-
+src/render/gl_hdr_color.h	implemented	src/render/gl_hdr_color.rs — original native FP16 working buffers and GL resolve, validated on Mesa
 src/render/gl_program.cpp	implemented	src/render/gl_program.rs — native GLSL compile/link, fixed attributes, cached locations and source assembly
 src/render/gl_program.h	implemented	src/render/gl_program.rs
 src/render/gl_render_pass.cpp	partial	src/render/gl_render_pass.rs — native FBO/capture/readback/offscreen/mipmap/state pass; managed resolve and DMA-BUF capture pending
@@ -307,7 +307,7 @@ src/render/gl_texture.h	implemented	src/render/gl_texture.rs
 src/render/glass.h	ported	src/render/glass.rs
 src/render/gpu_timer.cpp	implemented	src/render/gpu_timer.rs — native EXT timestamp query, nonblocking readiness/disjoint, monotonic calibration and owned pool
 src/render/gpu_timer.h	implemented	src/render/gpu_timer.rs
-src/render/hdr_color.h	pending	-
+src/render/hdr_color.h	implemented	src/render/hdr_color.rs — exact CPU BT.2020 absolute light, transfer curves, tone mapping, gamut and resolve
 src/render/output_render_context.h	ported	src/render/output_render_context.rs
 src/render/output_scheduler.cpp	ported	src/render/output_scheduler.rs — original demand/vblank/latency/budget/backoff scheduler
 src/render/output_scheduler.h	ported	src/render/output_scheduler.rs — Linux monotonic nanosecond clock and frame state
@@ -963,7 +963,7 @@ tests/hardware_cursor_test.cpp	pending	-
 tests/hdr-probe/README.md	pending	-
 tests/hdr-probe/probe.cpp	pending	-
 tests/hdr-probe/run.sh	pending	-
-tests/hdr_color_pipeline_test.cpp	pending	-
+tests/hdr_color_pipeline_test.cpp	implemented	tests/hdr_color_pipeline.rs — all seven original CPU and native FP16 cases; PQ hardware output not claimed
 tests/headless_backend_test.cpp	pending	-
 tests/heic_fixtures/cool.jpg	pending	-
 tests/heic_fixtures/cover.jpg	pending	-

@@ -8,7 +8,12 @@
 #![allow(unsafe_code)]
 use super::{
     color_description::ColorDescription,
+    color_description::OutputColorMode,
+    color_transform::ColorTransform,
     egl_renderer::{ClipState, EglRenderer, TextureUniformState},
+    gl_hdr_color::{
+        compatible_working_texture, layer_description, solid_color, working_reference_white,
+    },
     gl_program::{GlProgram, POSITION_ATTRIBUTE, TEX_COORD_ATTRIBUTE},
     gl_render_pass::BlendMode,
     gl_texture::GlTexture,
@@ -174,7 +179,7 @@ impl EglRenderer {
         }
         cache.insert(name, state);
     }
-    fn draw_arrays(
+    pub(super) fn draw_arrays(
         &self,
         gl: &glow::Context,
         vertices: &[f32],
@@ -247,13 +252,17 @@ impl EglRenderer {
         unsafe {
             gl.use_program(program.name());
             self.apply_rounded_clip(gl, program);
-            gl.uniform_4_f32(
-                program.uniform("uColor").as_ref(),
-                color.r * color.a,
-                color.g * color.a,
-                color.b * color.a,
-                color.a,
-            );
+            let rgba = if self.state.color_managed() {
+                solid_color(color, self.state.output_context())
+            } else {
+                [
+                    color.r * color.a,
+                    color.g * color.a,
+                    color.b * color.a,
+                    color.a,
+                ]
+            };
+            gl.uniform_4_f32_slice(program.uniform("uColor").as_ref(), &rgba);
             if color.a < 1. || !self.state.rounded_clips().is_empty() || self.outline_width > 0. {
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
@@ -379,20 +388,36 @@ impl EglRenderer {
             texture.properties().warned_unsupported_color.set(true);
             return;
         }
-        if tagged || texture.properties().working_color.get().is_some() {
+        let managed = self.state.color_managed();
+        if !managed && tagged {
             self.frame_failed = true;
             return;
         }
+        let convert = managed || texture.properties().working_color.get().is_some();
         let gl = self.context.gl().unwrap();
-        let programs = self.programs.as_ref().unwrap();
         let external = texture.target() != glow::TEXTURE_2D;
-        let program = if external {
-            let Some(program) = &programs.external else {
+        let program = if convert {
+            let Some(programs) = &self.managed.programs else {
                 return;
             };
-            program
+            if external {
+                let Some(p) = &programs.external else {
+                    return;
+                };
+                p
+            } else {
+                &programs.texture
+            }
         } else {
-            &programs.texture
+            let programs = self.programs.as_ref().unwrap();
+            if external {
+                let Some(p) = &programs.external else {
+                    return;
+                };
+                p
+            } else {
+                &programs.texture
+            }
         };
         let has_alpha = texture.format().has_alpha() && !texture.metadata().content_opaque.get();
         let opaque = !has_alpha
@@ -407,6 +432,31 @@ impl EglRenderer {
         };
         unsafe {
             gl.use_program(program.name());
+            if convert {
+                let ctx = self.state.output_context();
+                let description =
+                    layer_description(texture, self.state.source_color_description(), ctx);
+                gl.uniform_4_f32_slice(program.uniform("uColorDescription").as_ref(), &description);
+                gl.uniform_2_f32(
+                    program.uniform("uTextureSize").as_ref(),
+                    texture.size().width as f32,
+                    texture.size().height as f32,
+                );
+                gl.uniform_1_f32(
+                    program.uniform("uReferenceWhite").as_ref(),
+                    working_reference_white(ctx),
+                );
+                gl.uniform_1_f32(
+                    program.uniform("uDestinationPeak").as_ref(),
+                    if ctx.color_mode == OutputColorMode::Sdr {
+                        1.
+                    } else {
+                        ctx.peak_luminance / 100.
+                    },
+                );
+                gl.uniform_1_f32(program.uniform("uEncodeSdr").as_ref(), f32::from(!managed));
+            }
+
             self.apply_rounded_clip(gl, program);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(texture.target(), Some(texture.name()));
@@ -461,6 +511,51 @@ impl EglRenderer {
         self.texture_triangles(texture, &v, &t, None, alpha);
     }
 }
+impl EglRenderer {
+    pub(super) fn tint_sdr_frame(&mut self, transform: ColorTransform) {
+        if !self.current_draw() {
+            return;
+        }
+        let Some(size) = self.current.as_ref().map(|t| t.borrow().size()) else {
+            return;
+        };
+        let gl = self.context.gl().unwrap();
+        let program = &self.programs.as_ref().unwrap().color;
+        let mut viewport = [0; 4];
+        unsafe {
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            gl.viewport(0, 0, size.width, size.height);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.use_program(program.name());
+            self.apply_rounded_clip(gl, program);
+            gl.uniform_4_f32(
+                program.uniform("uColor").as_ref(),
+                transform.red,
+                transform.green,
+                transform.blue,
+                1.,
+            );
+            gl.enable(glow::BLEND);
+            gl.blend_func_separate(glow::ZERO, glow::SRC_COLOR, glow::ZERO, glow::ONE);
+        }
+        self.draw_arrays(
+            gl,
+            &[-1., -1., 1., -1., -1., 1., 1., 1.],
+            None,
+            None,
+            glow::TRIANGLE_STRIP,
+        );
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        }
+        if let Some(repaint) = self.repaint {
+            self.apply_repaint(repaint);
+        }
+    }
+}
+
 impl Renderer for EglRenderer {
     fn state(&self) -> &RenderState {
         &self.state
@@ -474,7 +569,12 @@ impl Renderer for EglRenderer {
     fn clear(&mut self, color: Color) {
         if let Some(gl) = self.context.gl().filter(|_| self.current_draw()) {
             unsafe {
-                gl.clear_color(color.r, color.g, color.b, color.a);
+                let rgba = if self.state.color_managed() {
+                    solid_color(color, self.state.output_context())
+                } else {
+                    [color.r, color.g, color.b, color.a]
+                };
+                gl.clear_color(rgba[0], rgba[1], rgba[2], rgba[3]);
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
         }
@@ -616,13 +716,14 @@ impl Renderer for EglRenderer {
         if !self.current_draw() {
             return;
         }
-        if self.state.source_color_description() != ColorDescription::default()
-            || from_gl.properties().working_color.get().is_some()
-            || to_gl.properties().working_color.get().is_some()
-        {
+        let managed = self.state.color_managed();
+        if !managed && self.state.source_color_description() != ColorDescription::default() {
             self.frame_failed = true;
             return;
         }
+        let convert = managed
+            || from_gl.properties().working_color.get().is_some()
+            || to_gl.properties().working_color.get().is_some();
         let bounds = from_target.united(to_target);
         if bounds.is_empty() {
             return;
@@ -657,7 +758,14 @@ impl Renderer for EglRenderer {
         let (tt, tb) = layer(to_gl, to_target);
         let vertices = self.quad_rect(bounds);
         let gl = self.context.gl().unwrap();
-        let program = &self.programs.as_ref().unwrap().cross_fade;
+        let program = if convert {
+            let Some(programs) = &self.managed.programs else {
+                return;
+            };
+            &programs.cross_fade
+        } else {
+            &self.programs.as_ref().unwrap().cross_fade
+        };
         unsafe {
             gl.use_program(program.name());
             self.apply_rounded_clip(gl, program);
@@ -678,6 +786,34 @@ impl Renderer for EglRenderer {
             );
             gl.uniform_1_f32(program.uniform("uBlend").as_ref(), blend.clamp(0., 1.));
             gl.uniform_1_f32(program.uniform("uAlpha").as_ref(), alpha);
+            if convert {
+                let ctx = self.state.output_context();
+                let from_color =
+                    layer_description(from_gl, self.state.source_color_description(), ctx);
+                let to_color = layer_description(to_gl, self.state.source_color_description(), ctx);
+                gl.uniform_4_f32_slice(program.uniform("uFromDescription").as_ref(), &from_color);
+                gl.uniform_4_f32_slice(program.uniform("uToDescription").as_ref(), &to_color);
+                gl.uniform_4_f32(
+                    program.uniform("uLayerSizes").as_ref(),
+                    from_gl.size().width as f32,
+                    from_gl.size().height as f32,
+                    to_gl.size().width as f32,
+                    to_gl.size().height as f32,
+                );
+                gl.uniform_1_f32(
+                    program.uniform("uReferenceWhite").as_ref(),
+                    working_reference_white(ctx),
+                );
+                gl.uniform_1_f32(
+                    program.uniform("uDestinationPeak").as_ref(),
+                    if ctx.color_mode == OutputColorMode::Sdr {
+                        1.
+                    } else {
+                        ctx.peak_luminance / 100.
+                    },
+                );
+                gl.uniform_1_f32(program.uniform("uEncodeSdr").as_ref(), f32::from(!managed));
+            }
             if self.pass.blend_mode() == BlendMode::Copy {
                 gl.disable(glow::BLEND);
             } else {
@@ -787,7 +923,8 @@ impl Renderer for EglRenderer {
     }
     fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
         texture.downcast_ref::<GlTexture>().is_some_and(|gl| {
-            Rc::ptr_eq(gl.context(), &self.context) && gl.properties().working_color.get().is_none()
+            Rc::ptr_eq(gl.context(), &self.context)
+                && compatible_working_texture(gl, self.state.output_context())
         })
     }
 }

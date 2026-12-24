@@ -769,6 +769,19 @@ external sampling verified on Mesa using ordinary GL storage, **not** a
 physical DMA-BUF. Actual hardware DMA-BUF import, capture-to-DMA-BUF,
 managed HDR and live protocol integration remain.
 
+## Stage 50 — Original HDR absolute-light CPU and managed GLES frame pipeline
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/hdr_color.h; gl_hdr_color.h | src/render/hdr_color.rs; gl_hdr_color.rs | Source absolute BT.2020 math (100 nits/unit), exact named primaries matrices, sRGB/PQ/linear/scRGB/HLG/gamma/BT1886 decoding, HLG scene luminance, source peak shoulder and gamut/resolve. Original managed shader composition and uniform descriptions; native RGBA16F framebuffer cache with original previous-output guarantee/three spare and 128 MiB cap, exact physical scissor resolve and encoded output gains. |
+| src/render/egl_renderer.cpp/.h; egl_renderer_draw.cpp | egl_renderer.rs; egl_renderer_draw.rs | Source actual managed capability gate (ES3, float/half-float and highp), HDR output probe restoring split framebuffer/texture bindings, actual 10-bit framebuffer and valid luminance required for PQ; managed solid, layer decode, external and crossfade, premultiplied FP16 blending, native working/resolve lifecycle, encoded tint, retained texture encoding compatibility. Original last-target context retirement and release. |
+| tests/hdr_color_pipeline_test.cpp | tests/hdr_color_pipeline.rs | All seven original CPU/native cases ported (HLG anchors, named primaries/transfers, no double tone-map; actual FP16 10 vectors × 2 destination policies, clipped resolve, three-output cache, split binding restoration), plus native last-target release. Actual Mesa managed FP16 available in the tested run. |
+
+Validation: 472 locked tests pass (8 new), fmt/check pass. FP16 working light
+and SDR resolve verified with actual Mesa; source PQ layer math tested
+inside working FBO, no PQ signal sent to an 8-bit pbuffer. Actual hardware
+HDR output, managed capture/offscreen, EGLImage capture and effects remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
