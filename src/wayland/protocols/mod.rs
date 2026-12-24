@@ -21,6 +21,7 @@ pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
 pub mod wp_presentation;
 pub mod wp_viewporter;
+pub mod xdg_positioner;
 pub mod zwp_keyboard_shortcuts_inhibit_manager;
 pub mod zwp_pointer_constraints;
 pub mod zwp_pointer_gestures;

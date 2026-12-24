@@ -749,8 +749,8 @@ src/wayland/protocols/xdg_dialog.cpp	pending	-
 src/wayland/protocols/xdg_dialog.h	pending	-
 src/wayland/protocols/xdg_foreign.cpp	pending	-
 src/wayland/protocols/xdg_foreign.h	pending	-
-src/wayland/protocols/xdg_positioner.cpp	pending	-
-src/wayland/protocols/xdg_positioner.h	pending	-
+src/wayland/protocols/xdg_positioner.cpp	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
+src/wayland/protocols/xdg_positioner.h	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
 src/wayland/protocols/xdg_shell.cpp	pending	-
 src/wayland/protocols/xdg_shell.h	pending	-
 src/wayland/protocols/xdg_toplevel_drag.cpp	pending	-
@@ -1117,7 +1117,7 @@ tests/wm_test.cpp	partial	tests/wm_geometry.rs — original offset placement, an
 tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-
-tests/xdg_positioner_test.cpp	pending	-
+tests/xdg_positioner_test.cpp	implemented	tests/xdg_positioner.rs — all ten source cases grouped in six tests with exact results and anchor offset
 tests/xdg_shell_protocol_test.cpp	pending	-
 tests/xdg_toplevel_drag_protocol_test.cpp	pending	-
 tests/xkb_tracker_test.cpp	ported	tests/xkb_tracker.rs — actual libxkbcommon native layouts, environment ignore, modifier/lock/group and keystroke cases; shared map preparation and held lock release

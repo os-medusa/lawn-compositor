@@ -1541,3 +1541,13 @@ formats and fullscreen scanout policy; the WM adapter remains separate.
 The test timeline uses real eventfds for the compositor's wait path but mock
 DRM operations. Physical DRM syncobj import/export/scanout remains unverified
 and must be probed on the target machine.
+
+## Stage 101 — Original XDG positioner geometry
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/xdg_positioner.h/.cpp | src/wayland/protocols/xdg_positioner.rs | Source copyable XDG-specific positioner, not the separate WM anchored placement. Original anchor/gravity enumeration, start-biased midpoint, flip/slide/resize ordering, occlusion avoidance, maximizing visible area, fallback transformations, minimum dimension, translated work area and surface-relative anchor offset. Safe i64 intermediates retain ordinary integer geometry and clamp out-of-range result. |
+| tests/xdg_positioner_test.cpp | tests/xdg_positioner.rs | Six tests aggregate all ten original source cases, exact positions/sizes; extra translated anchor-offset regression. |
+
+This is the actual positioner calculation model used by the upcoming
+xdg-shell native popup/resource adapter. No incomplete shell global is advertised.
