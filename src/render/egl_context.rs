@@ -609,6 +609,9 @@ impl EglContext {
             }
         }))
     }
+    pub(super) fn proc_address(&self, name: &str) -> Option<extern "system" fn()> {
+        self.owner.api.get_proc_address(name)
+    }
     pub(super) fn set_swap_interval(&self, interval: i32) {
         let _ = self.owner.api.swap_interval(self.owner.display, interval);
     }

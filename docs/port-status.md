@@ -722,6 +722,18 @@ capture and scene damage pixels match on software Mesa; no hardware buffer
 age or live Wayland claim. EGLImage DMA-BUF capture/import, managed HDR,
 backdrop/shadow effects and GPU sync remain.
 
+## Stage 46 — Actual guarded Wayland SHM-to-GLES texture path
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/surface.cpp (updateTexture), src/render/egl_renderer.cpp (create/updateTexture), src/render/gl_texture.cpp (uploadPixels) | Existing SurfaceHierarchy/texture_upload.rs; egl_renderer.rs TextureUploader; gl_texture.rs | Existing sealed SHM buffer and original one SIGBUS guard now feed the actual native EGL renderer. Checked raw pointer/stride/span remain within access and copy claim; aligned/tight native GLES upload calls use the exact GLES ABI directly, never construct Rust slices into concurrently writable client mapping. Repack uses original native memcpy into owned scratch, ordinary owned pixels still use glow; same clipped damage, row length, mipmap invalidation and existing release/retirement. No duplicate SHM state/handler or full-frame copy for direct upload. |
+| tests/surface_test.cpp (texture lifetime), tests/damage_pixel_test.cpp | tests/surface_texture.rs | Three new real Mesa+memfd tests: padded and odd stride/offset create, original partial byte update preserving exact texture identity and release, detach clears scene; real truncated mapping in both paths faults via original guard and discards native texture; 48 real filtered-texture partial vs full capture comparisons across four fractional scales, underlying SurfaceHierarchy and native renderer. |
+
+Validation: 452 locked tests pass (3 new); fmt/check pass. Actual guarded
+SHM-to-GLES and source filtered damage verified on Mesa. Protocol wire
+roles, EGLImage DMA-BUF imports, hardware scanout, managed HDR and effects
+remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

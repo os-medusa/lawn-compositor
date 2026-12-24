@@ -13,9 +13,10 @@ use super::{
     gl_render_pass::GlRenderPass,
     gl_texture::GlTextureUploader,
     output_render_context::OutputRenderContext,
-    renderer::RenderState,
+    renderer::{RenderState, TextureUploader},
     rounded_shape::RoundedShape,
     shaders,
+    texture::{PixelFormat, Texture},
 };
 use crate::backend::drm::{
     composited_buffer::{CompositedBuffer, CompositedTransferState},
@@ -456,5 +457,40 @@ impl Drop for EglRenderer {
     fn drop(&mut self) {
         self.cancel_frame();
         // Program/buffer RAII releases only in this renderer's actual context.
+    }
+}
+
+// Existing SurfaceHierarchy upload contract: the pool already guards SIGBUS
+// and owns its copy claim. No independent signal handler or second SHM state.
+impl TextureUploader for EglRenderer {
+    unsafe fn create_texture(
+        &mut self,
+        size: Size,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+    ) -> Option<Box<dyn Texture>> {
+        // SAFETY: caller holds native SHM access guard and validated span.
+        unsafe {
+            self.uploader
+                .create_native(size, pixels, len, stride, format)
+        }
+        .map(|texture| texture as Box<dyn Texture>)
+    }
+    unsafe fn update_texture(
+        &mut self,
+        texture: &dyn Texture,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+        damage: &Region,
+    ) -> bool {
+        // SAFETY: same guarded synchronous access contract.
+        unsafe {
+            self.uploader
+                .update_native(texture, pixels, len, stride, format, damage)
+        }
     }
 }

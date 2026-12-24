@@ -3,6 +3,7 @@
 // found in the LICENSE.chromium file.
 // Original surface texture upload regression contracts; actual memfd bytes
 // and scoped SIGBUS guard with a recording upload fixture, not a GPU renderer.
+use glow::HasContext;
 use lawn_compositor::{
     compositor::{
         shm_pool::ShmPool,
@@ -277,4 +278,266 @@ fn truncation_mid_upload_reports_sigbus_fault_and_discards_texture() {
     assert_eq!(faults.get(), 1);
     assert!(a.buffer().is_released());
     assert!(surface_node(&tree, id).texture().is_none());
+}
+
+use lawn_compositor::render::{
+    egl_context::EglContext,
+    egl_render_target::EglRenderTarget,
+    egl_renderer::EglRenderer,
+    gl_texture::GlTexture,
+    output_render_context::OutputRenderContext,
+    renderer::{Color, Renderer},
+};
+use lawn_toolkit::ui::bitmap::{Bitmap, Format};
+use std::cell::RefCell;
+
+#[allow(unsafe_code)]
+fn native_pixel_buffer(
+    size: Size,
+    stride: i32,
+    offset: i32,
+    pixels: &[u8],
+) -> (Rc<dyn SurfaceBuffer>, File) {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::memfd_create(c"native-render-shm".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let file = unsafe { File::from_raw_fd(fd) };
+    let len = offset + stride * size.height;
+    file.set_len(len as u64).unwrap();
+    file.write_all_at(pixels, offset as u64).unwrap();
+    let pool = ShmPool::create(file.try_clone().unwrap().into(), len).unwrap();
+    (
+        Rc::new(
+            pool.create_buffer(size, offset, stride, PixelFormat::Bgra8888)
+                .unwrap(),
+        ),
+        file,
+    )
+}
+fn native_renderer(size: Size) -> (Rc<EglContext>, Rc<RefCell<EglRenderTarget>>, EglRenderer) {
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+    ));
+    let mut renderer = EglRenderer::new(context.clone());
+    renderer.set_output_context(OutputRenderContext {
+        native_target_size: size,
+        logical_viewport: Rect::from(size),
+        output_id: "native-shm".into(),
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target.clone()));
+    (context, target, renderer)
+}
+fn pixels_with_stride(size: Size, stride: i32, bgra: [u8; 4]) -> Vec<u8> {
+    let mut bytes = vec![0x66; (stride * size.height) as usize];
+    for y in 0..size.height as usize {
+        for x in 0..size.width as usize {
+            let offset = y * stride as usize + x * 4;
+            bytes[offset..offset + 4].copy_from_slice(&bgra);
+        }
+    }
+    bytes
+}
+#[test]
+fn native_guarded_shm_create_partial_update_readback_and_release() {
+    for stride in [16, 13] {
+        // actual direct row-length and caller-thread repack
+        let scene = Scene::default();
+        scene.set_size(Size::new(8, 8));
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let id = tree.create_surface();
+        let (_context, _target, mut renderer) = native_renderer(Size::new(8, 8));
+        let size = Size::new(3, 2);
+        let (first, _) = native_pixel_buffer(
+            size,
+            stride,
+            3,
+            &pixels_with_stride(size, stride, [0, 0, 255, 255]),
+        );
+        let released = Rc::new(Cell::new(0));
+        first.buffer().set_release_callback({
+            let released = released.clone();
+            move || released.set(released.get() + 1)
+        });
+        attach(&mut tree, id, &first);
+        assert!(!first.buffer().is_released());
+        assert!(tree.update_surface_texture(id, &mut renderer));
+        assert_eq!(released.get(), 1);
+        let existing = surface_node(&tree, id).texture().unwrap();
+        let existing_gl = existing.texture().downcast_ref::<GlTexture>().unwrap();
+        assert_eq!(existing_gl.metadata().label.get(), Some("surface"));
+        let name = existing_gl.name();
+        let image = renderer.capture_frame(|r| scene.render(r));
+        for y in 0..size.height {
+            for x in 0..size.width {
+                assert_eq!(image.pixel(x, y), 0xffff0000);
+            }
+        }
+
+        let (second, _) = native_pixel_buffer(
+            size,
+            stride,
+            3,
+            &pixels_with_stride(size, stride, [255, 0, 0, 255]),
+        );
+        let s = tree.surface_mut(id).unwrap();
+        s.attach(Some(&second), Point::default());
+        s.damage_buffer(Rect::new(1, 1, 1, 1));
+        tree.commit(id);
+        assert!(tree.update_surface_texture(id, &mut renderer));
+        assert!(second.buffer().is_released());
+        let updated = surface_node(&tree, id).texture().unwrap();
+        assert_eq!(
+            updated
+                .texture()
+                .downcast_ref::<GlTexture>()
+                .unwrap()
+                .name(),
+            name
+        );
+        assert!(std::ptr::eq(updated.texture(), existing.texture()));
+        let image = renderer.capture_frame(|r| scene.render(r));
+        for y in 0..size.height {
+            for x in 0..size.width {
+                assert_eq!(
+                    image.pixel(x, y),
+                    if x == 1 && y == 1 {
+                        0xff0000ff
+                    } else {
+                        0xffff0000
+                    },
+                    "stride={stride} at {x},{y}"
+                );
+            }
+        }
+        tree.surface_mut(id).unwrap().attach(None, Point::default());
+        tree.commit(id);
+        assert!(!tree.update_surface_texture(id, &mut renderer));
+        assert!(surface_node(&tree, id).texture().is_none());
+        assert_eq!(
+            renderer.capture_frame(|r| scene.render(r)).pixel(0, 0),
+            0xff000000
+        );
+    }
+}
+
+#[test]
+fn native_guarded_truncation_discards_real_gles_texture_without_second_handler() {
+    // Odd stride deliberately exercises the guarded native libc repack.
+    // The aligned case additionally verifies real Mesa's synchronous native
+    // client-memory upload on the same thread.
+    for stride in [13, 16] {
+        let scene = Scene::default();
+        scene.set_size(Size::new(8, 8));
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let id = tree.create_surface();
+        let (_context, _target, mut renderer) = native_renderer(Size::new(8, 8));
+        let size = Size::new(3, 2);
+        let (buffer, file) = native_pixel_buffer(
+            size,
+            stride,
+            0,
+            &pixels_with_stride(size, stride, [0, 0, 255, 255]),
+        );
+        let faults = Rc::new(Cell::new(0));
+        buffer.buffer().set_fault_callback({
+            let faults = faults.clone();
+            move || faults.set(faults.get() + 1)
+        });
+        attach(&mut tree, id, &buffer);
+        file.set_len(0).unwrap();
+        assert!(!tree.update_surface_texture(id, &mut renderer));
+        assert_eq!(faults.get(), 1);
+        assert!(buffer.buffer().is_released());
+        assert!(surface_node(&tree, id).texture().is_none());
+    }
+}
+#[allow(unsafe_code)]
+fn native_output_bitmap(context: &EglContext, size: Size) -> Bitmap<'static> {
+    let mut image = Bitmap::new(size.width, size.height, Format::Rgba8888Premultiplied);
+    let gl = context.gl().unwrap();
+    unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            size.width,
+            size.height,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(image.bits_mut())),
+        );
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    image
+        .mirrored(false, true)
+        .converted(Format::Argb32Premultiplied)
+}
+#[test]
+fn native_shm_filtered_texture_damage_matches_full_capture_source_case() {
+    use lawn_compositor::{render::damage::physical_damage, scene::damage_tracker::DamageTracker};
+    let output_size = Size::new(100, 100);
+    let (context, target, mut renderer) = native_renderer(output_size);
+    for scale in [1.25, 1.5, 1.75, 2.] {
+        let mut scene = Scene::default();
+        scene.set_size(output_size);
+        scene.set_background(Color {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        });
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let id = tree.create_surface();
+        let size = Size::new(32, 32);
+        let stride = 128;
+        let mut bytes = vec![255; size.area() as usize * 4];
+        let (buffer, file) = native_pixel_buffer(size, stride, 0, &bytes);
+        attach(&mut tree, id, &buffer);
+        tree.surface_node(id)
+            .unwrap()
+            .with(|node| node.set_geometry(Rect::new(3, 5, 32, 32)))
+            .unwrap();
+        assert!(tree.update_surface_texture(id, &mut renderer));
+        let output = OutputRenderContext {
+            output_id: "filtered".into(),
+            logical_viewport: Rect::from(output_size),
+            native_target_size: output_size,
+            scale,
+            ..Default::default()
+        };
+        renderer.set_output_context(output.clone());
+        assert!(renderer.begin_frame(target.clone()));
+        let mut tracker = DamageTracker::default();
+        for frame in 0..12 {
+            let (x, y) = (5 + frame, 8);
+            let offset = ((y * 32 + x) * 4) as usize;
+            bytes[offset..offset + 2].fill(0);
+            file.write_all_at(&bytes[offset..offset + 4], offset as u64)
+                .unwrap();
+            let s = tree.surface_mut(id).unwrap();
+            s.attach(Some(&buffer), Point::default());
+            s.damage_buffer(Rect::new(x, y, 1, 1));
+            tree.commit(id);
+            // Source geometry is at 3,5; attach commits may restore the
+            // hierarchy's position, so set its scene geometry explicitly.
+            tree.surface_node(id)
+                .unwrap()
+                .with(|node| node.set_geometry(Rect::new(3, 5, 32, 32)))
+                .unwrap();
+            assert!(tree.update_surface_texture(id, &mut renderer));
+            let damage = tracker.update(scene.root(), output.logical_viewport, scale, 0, None);
+            renderer.apply_repaint(physical_damage(&damage, &output, output_size));
+            renderer.clear(scene.background());
+            scene.root().render(&mut renderer);
+            let partial = native_output_bitmap(&context, output_size);
+            let complete = renderer.capture_frame(|r| scene.render(r));
+            assert_eq!(
+                partial.bits(),
+                complete.bits(),
+                "scale={scale} frame={frame}"
+            );
+        }
+        renderer.cancel_frame();
+    }
 }

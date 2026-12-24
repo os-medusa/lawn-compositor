@@ -203,13 +203,90 @@ impl Drop for GlTexture {
     }
 }
 
+// Native SHM is shared with an independently writing Wayland client. Never
+// create a Rust reference into that mapping. Raw native calls are used only
+// for that exact guarded range; ordinary owned uploads still use glow.
+#[derive(Clone, Copy)]
+enum PixelSource<'a> {
+    Owned(&'a [u8]),
+    Native { pointer: *const u8, len: usize },
+}
+impl<'a> PixelSource<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::Native { len, .. } => len,
+        }
+    }
+    fn valid(self) -> bool {
+        match self {
+            Self::Owned(_) => true,
+            Self::Native { pointer, .. } => !pointer.is_null(),
+        }
+    }
+    fn offset(self, offset: usize) -> Self {
+        match self {
+            Self::Owned(bytes) => Self::Owned(&bytes[offset..]),
+            Self::Native { pointer, len } => {
+                // SAFETY: validated pixel layout and clipped rectangle.
+                Self::Native {
+                    pointer: unsafe { pointer.add(offset) },
+                    len: len - offset,
+                }
+            }
+        }
+    }
+    fn copy_row(self, offset: usize, dst: &mut [u8]) {
+        match self {
+            Self::Owned(bytes) => dst.copy_from_slice(&bytes[offset..offset + dst.len()]),
+            Self::Native { pointer, .. } => {
+                // SAFETY: sealed SHM guard keeps mapped span live. The native
+                // source memcpy reads it without forming Rust references.
+                unsafe {
+                    libc::memcpy(
+                        dst.as_mut_ptr().cast(),
+                        pointer.add(offset).cast(),
+                        dst.len(),
+                    );
+                }
+            }
+        }
+    }
+}
+type TexImage2D =
+    unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const std::ffi::c_void);
+type TexSubImage2D =
+    unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const std::ffi::c_void);
+#[derive(Clone, Copy)]
+struct NativeUpload {
+    image: TexImage2D,
+    sub_image: TexSubImage2D,
+}
+impl NativeUpload {
+    fn load(context: &EglContext) -> Option<Self> {
+        // SAFETY: official GLES ABI and the native EGL proc address loader.
+        let image = unsafe {
+            std::mem::transmute::<extern "system" fn(), TexImage2D>(
+                context.proc_address("glTexImage2D")?,
+            )
+        };
+        let sub_image = unsafe {
+            std::mem::transmute::<extern "system" fn(), TexSubImage2D>(
+                context.proc_address("glTexSubImage2D")?,
+            )
+        };
+        Some(Self { image, sub_image })
+    }
+}
+
 pub struct GlTextureUploader {
     context: Rc<EglContext>,
     scratch: Vec<u8>,
     unpacks_rows: Option<bool>,
+    native: Option<NativeUpload>,
 }
-fn valid_pixels(size: Size, pixels: &[u8], stride: i32) -> bool {
-    if size.is_empty() || stride < 0 {
+fn valid_pixels(size: Size, pixels: PixelSource<'_>, stride: i32) -> bool {
+    if size.is_empty() || stride < 0 || !pixels.valid() {
         return false;
     }
     let Some(tight) = (size.width as usize).checked_mul(4) else {
@@ -229,6 +306,7 @@ impl GlTextureUploader {
             context,
             scratch: Vec::new(),
             unpacks_rows: None,
+            native: None,
         }
     }
     fn es3(&self) -> bool {
@@ -253,30 +331,44 @@ impl GlTextureUploader {
         gl: &glow::Context,
         size: Size,
         rect: Rect,
-        pixels: &[u8],
+        pixels: PixelSource<'_>,
         stride: i32,
         format: PixelFormat,
         create: bool,
-    ) {
+    ) -> bool {
         let tight = rect.width() as usize * 4;
         let stride = stride as usize;
         let offset = rect.y() as usize * stride + rect.x() as usize * 4;
         let supports_rows = self.unpacks_rows();
         let es3 = self.es3();
         let rows = stride != tight && stride % 4 == 0 && supports_rows;
-        let source = if stride != tight && !rows {
+        let repack = stride != tight && !rows;
+        let native = if !repack && matches!(pixels, PixelSource::Native { .. }) {
+            if self.native.is_none() {
+                self.native = NativeUpload::load(&self.context);
+            }
+            if self.native.is_none() {
+                return false;
+            }
+            self.native
+        } else {
+            None
+        };
+        let source = if repack {
             let needed = tight * rect.height() as usize;
             if self.scratch.capacity() > 2 * needed && self.scratch.capacity() > SCRATCH_KEEP {
                 self.scratch = Vec::new();
             }
             self.scratch.resize(needed, 0);
             for y in 0..rect.height() as usize {
-                self.scratch[y * tight..(y + 1) * tight]
-                    .copy_from_slice(&pixels[offset + y * stride..offset + y * stride + tight]);
+                pixels.copy_row(
+                    offset + y * stride,
+                    &mut self.scratch[y * tight..(y + 1) * tight],
+                );
             }
-            &self.scratch[..]
+            PixelSource::Owned(&self.scratch)
         } else {
-            &pixels[offset..]
+            pixels.offset(offset)
         };
         let packed10 = format == PixelFormat::Xrgb2101010;
         let pixel_type = if packed10 {
@@ -284,12 +376,11 @@ impl GlTextureUploader {
         } else {
             glow::UNSIGNED_BYTE
         };
-        // SAFETY: current owning context; validated full buffer/stride and
-        // rectangle clipped to its bounds, GL reads only uploaded pixels.
+        let internal = if packed10 { glow::RGB10_A2 } else { glow::RGBA } as i32;
+        // SAFETY: very same validated span, row layout and live current
+        // GLES context. Client memory stays raw; GLES consumes it before
+        // returning because no pixel-unpack buffer is bound.
         unsafe {
-            // Source renderer keeps pixel-transfer buffer bindings clear.
-            // The safe upload boundary also enforces that precondition so a
-            // stale GL unpack state cannot read beyond the validated slice.
             if es3 {
                 gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             }
@@ -302,40 +393,103 @@ impl GlTextureUploader {
                 gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
                 gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
             }
-            if create {
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    if packed10 { glow::RGB10_A2 } else { glow::RGBA } as i32,
-                    size.width,
-                    size.height,
-                    0,
-                    glow::RGBA,
-                    pixel_type,
-                    glow::PixelUnpackData::Slice(Some(source)),
-                );
-            } else {
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    rect.x(),
-                    rect.y(),
-                    rect.width(),
-                    rect.height(),
-                    glow::RGBA,
-                    pixel_type,
-                    glow::PixelUnpackData::Slice(Some(source)),
-                );
+            match source {
+                PixelSource::Owned(source) => {
+                    if create {
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            internal,
+                            size.width,
+                            size.height,
+                            0,
+                            glow::RGBA,
+                            pixel_type,
+                            glow::PixelUnpackData::Slice(Some(source)),
+                        );
+                    } else {
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            rect.x(),
+                            rect.y(),
+                            rect.width(),
+                            rect.height(),
+                            glow::RGBA,
+                            pixel_type,
+                            glow::PixelUnpackData::Slice(Some(source)),
+                        );
+                    }
+                }
+                PixelSource::Native { pointer, .. } => {
+                    let fns = native.expect("native upload resolved");
+                    if create {
+                        (fns.image)(
+                            glow::TEXTURE_2D,
+                            0,
+                            internal,
+                            size.width,
+                            size.height,
+                            0,
+                            glow::RGBA,
+                            pixel_type,
+                            pointer.cast(),
+                        );
+                    } else {
+                        (fns.sub_image)(
+                            glow::TEXTURE_2D,
+                            0,
+                            rect.x(),
+                            rect.y(),
+                            rect.width(),
+                            rect.height(),
+                            glow::RGBA,
+                            pixel_type,
+                            pointer.cast(),
+                        );
+                    }
+                }
             }
             if rows {
                 gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             }
         }
+        true
     }
     pub fn create(
         &mut self,
         size: Size,
         pixels: &[u8],
+        stride: i32,
+        format: PixelFormat,
+    ) -> Option<Box<GlTexture>> {
+        self.create_pixels(size, PixelSource::Owned(pixels), stride, format)
+    }
+    /// # Safety
+    /// Client span remains readable within the existing SHM SIGBUS guard
+    /// for this synchronous call, including concurrent client writes.
+    pub unsafe fn create_native(
+        &mut self,
+        size: Size,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+    ) -> Option<Box<GlTexture>> {
+        self.create_pixels(
+            size,
+            PixelSource::Native {
+                pointer: pixels,
+                len,
+            },
+            stride,
+            format,
+        )
+    }
+    fn create_pixels(
+        &mut self,
+        size: Size,
+        pixels: PixelSource<'_>,
         stride: i32,
         format: PixelFormat,
     ) -> Option<Box<GlTexture>> {
@@ -345,12 +499,17 @@ impl GlTextureUploader {
         let context = self.context.clone();
         let scope = context.scoped_current().ok()?;
         let gl = context.gl()?;
-        // SAFETY: current owning GLES context.
         let name = unsafe { gl.create_texture().ok()? };
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(name));
         }
-        self.upload(gl, size, Rect::from(size), pixels, stride, format, true);
+        if !self.upload(gl, size, Rect::from(size), pixels, stride, format, true) {
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.delete_texture(name);
+            }
+            return None;
+        }
         unsafe {
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -402,6 +561,39 @@ impl GlTextureUploader {
         format: PixelFormat,
         damage: &Region,
     ) -> bool {
+        self.update_pixels(texture, PixelSource::Owned(pixels), stride, format, damage)
+    }
+    /// # Safety
+    /// Same guarded client span lifetime as create_native. Neither raw
+    /// pointer nor native GPU access to it outlives this call.
+    pub unsafe fn update_native(
+        &mut self,
+        texture: &dyn Texture,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+        damage: &Region,
+    ) -> bool {
+        self.update_pixels(
+            texture,
+            PixelSource::Native {
+                pointer: pixels,
+                len,
+            },
+            stride,
+            format,
+            damage,
+        )
+    }
+    fn update_pixels(
+        &mut self,
+        texture: &dyn Texture,
+        pixels: PixelSource<'_>,
+        stride: i32,
+        format: PixelFormat,
+        damage: &Region,
+    ) -> bool {
         let Some(texture) = texture.downcast_ref::<GlTexture>() else {
             return false;
         };
@@ -426,10 +618,11 @@ impl GlTextureUploader {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture.name()));
         }
-        if changed.rects().len() <= 16 {
-            for &rect in changed.rects() {
-                self.upload(gl, texture.size(), rect, pixels, stride, format, false);
-            }
+        let ok = if changed.rects().len() <= 16 {
+            changed
+                .rects()
+                .iter()
+                .all(|&rect| self.upload(gl, texture.size(), rect, pixels, stride, format, false))
         } else {
             self.upload(
                 gl,
@@ -439,8 +632,8 @@ impl GlTextureUploader {
                 stride,
                 format,
                 false,
-            );
-        }
+            )
+        };
         unsafe {
             if texture.properties().mipmapped.replace(false) {
                 gl.tex_parameter_i32(
@@ -451,6 +644,6 @@ impl GlTextureUploader {
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
-        true
+        ok
     }
 }
