@@ -4,6 +4,8 @@ pub mod color_transform;
 pub mod damage;
 pub mod dmabuf;
 pub mod dmabuf_color_formats;
+pub mod egl_context;
+pub mod egl_render_target;
 pub mod glass;
 pub mod output_render_context;
 pub mod output_scheduler;

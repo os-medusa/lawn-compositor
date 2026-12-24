@@ -671,6 +671,18 @@ Validation: 420 locked tests pass (6 new); check and fmt pass. The real
 GBM surface and framebuffer acquisition path is present, but safe EGL
 swap pairing, real EGL target/renderer and scene integration remain.
 
+## Stage 42 — Native EGL contexts, targets, damage lifetime and swap pairing
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/egl_context.cpp/.h | src/render/egl_context.rs | Pinned khronos-egl 6.0.0 dynamic system EGL and glow 0.16.0 GLES dispatch (both actually used). Source GBM platform EXT / surfaceless Mesa platform, display refcount and exact EGLConfig visual/alpha selection, ES2 or configless ES3/ES2 alternate HDR targets, scoped previous draw/read/context restoration, pbuffer retirement and exact extension token matching. GBM device/window leases, target-before-native destruction and current target detachment ensure safe native lifetime. Smithay EGL's automatic surface recreation and different configuration policy are not substituted. |
+| src/render/egl_render_target.cpp/.h | src/render/egl_render_target.rs | Native pbuffer/window surfaces, exact ten-bit precision test, source buffer-age history, context invalidation, partial-update region in bottom-left EGL coordinates, blur sample coverage distinct from frame damage, KHR/EXT damage swap with renderer-wide disable and ordinary retry on error. Successful GBM swap yields a single-use acquire/discard token; forgotten tokens cannot trigger another swap. |
+| Native EGL and target damage regressions | tests/egl_context.rs; egl_render_target.rs module tests | Nine tests, including Mesa software real surfaceless contexts, exact alpha and RGBA pixels, shared display lifetime, scoped restoration, current-target drop, native pbuffer swap, exact damage/repair/partial coordinates and fallback state. Actual DRM GBM window, configless HDR config and hardware swap require a device. |
+
+Validation: 429 locked tests pass (9 new), fmt/check pass; software Mesa
+real EGL/GLES pixels verified. Native drawer/shaders, color managed working
+space, scene/Wayland integration remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

@@ -15,7 +15,7 @@ use smithay::{
     backend::allocator::{Fourcc, Modifier},
     reexports::gbm::{self, AsRaw, BufferObjectFlags},
 };
-use std::{io, os::fd::AsFd, rc::Rc};
+use std::{cell::Cell, io, os::fd::AsFd, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GbmSurfaceOptions {
@@ -68,6 +68,7 @@ pub struct DrmGbmSurface<D: AsFd + 'static> {
     size: Size,
     format: Fourcc,
     foreign_renderer: bool,
+    window_attached: Cell<bool>,
 }
 impl<D: AsFd + 'static> DrmGbmSurface<D> {
     /// Source format zero means the selected backend format. Explicit
@@ -131,6 +132,7 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
             size,
             format,
             foreign_renderer: options.foreign_renderer,
+            window_attached: Cell::new(false),
         })
     }
     pub fn size(&self) -> Size {
@@ -141,6 +143,17 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
     }
     /// Native window handle to create the EGL target. Caller must retain this
     /// owner while the target exists.
+    /// Single EGL window surface lease. Keep the original native window
+    /// live and prevent two safe target owners from swapping the same GBM pool.
+    pub(crate) fn claim_window(self: &Rc<Self>) -> Option<GbmWindowLease<D>> {
+        if self.window_attached.replace(true) {
+            return None;
+        }
+        Some(GbmWindowLease(self.clone()))
+    }
+    pub(crate) fn native_device(&self) -> *const gbm_sys::gbm_device {
+        self.device.as_raw()
+    }
     pub fn native_window(&self) -> *const gbm_sys::gbm_surface {
         self.surface.as_raw()
     }
@@ -162,6 +175,15 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
             bo,
             _device: self.device.clone(),
         })
+    }
+    /// Release an unconsumed successful swap without importing it.
+    ///
+    /// # Safety
+    /// The caller owns the unique, unconsumed swap token.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn discard_after_swap(&self) {
+        // SAFETY: the caller guarantees the exact successful swap pairing.
+        drop(unsafe { self.lock_after_swap() });
     }
     /// Source DrmOutput::acquireComposited. The finish callback must invoke
     /// the current EGL renderer's GPU finish before any fallback CPU read.
@@ -194,6 +216,13 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
             primary,
             storage: Box::new(buffer),
         })
+    }
+}
+
+pub(crate) struct GbmWindowLease<D: AsFd + 'static>(Rc<DrmGbmSurface<D>>);
+impl<D: AsFd + 'static> Drop for GbmWindowLease<D> {
+    fn drop(&mut self) {
+        self.0.window_attached.set(false);
     }
 }
 

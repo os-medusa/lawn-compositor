@@ -80,7 +80,7 @@ src/backend/drm/drm_mode_fallback_planner.cpp	ported	src/backend/drm/drm_mode_fa
 src/backend/drm/drm_mode_fallback_planner.h	ported	src/backend/drm/drm_mode_fallback_planner.rs — original tester/head/mode and fallback result
 src/backend/drm/drm_multi_device_planner.cpp	ported	src/backend/drm/drm_multi_device_planner.rs — original device transaction rollback, cross-GPU choice, tiled grouping and clone eligibility
 src/backend/drm/drm_multi_device_planner.h	ported	src/backend/drm/drm_multi_device_planner.rs — source policy and shared CPU copy bound
-src/backend/drm/drm_output.cpp	partial	src/backend/drm/submitted_frame.rs — original queued/pending/current ownership and release fences; drm_output_frames.rs source scheduler/commit/timeout/resume and callback orchestration; drm_output_runtime.rs native Toolkit timer/event runtime; native mode blob creation/RAII in drm_output_frames.rs and scanout_controller.rs; gbm_surface.rs native GBM allocation, composited_buffer.rs transfer/ownership; EGL renderer/output lifecycle pending
+src/backend/drm/drm_output.cpp	partial	src/backend/drm/submitted_frame.rs — original queued/pending/current ownership and release fences; drm_output_frames.rs source scheduler/commit/timeout/resume and callback orchestration; drm_output_runtime.rs native Toolkit timer/event runtime; native mode blob creation/RAII in drm_output_frames.rs and scanout_controller.rs; gbm_surface.rs native GBM allocation, composited_buffer.rs transfer/ownership; EGL native target/swap in render/egl_render_target.rs; scene drawer/output lifecycle pending
 src/backend/drm/drm_output.h	partial	src/backend/drm/submitted_frame.rs — submitted/queued ownership, prepared native output config and frame driver; drm_output_runtime.rs native Toolkit output timers; GBM surface/transfer in gbm_surface.rs and composited_buffer.rs; EGL renderer and remaining output lifecycle pending
 src/backend/drm/drm_plane.cpp	ported	src/backend/drm/drm_plane.rs — original format/modifier and CRTC compatibility
 src/backend/drm/drm_plane.h	ported	src/backend/drm/drm_plane.rs — original raw properties and capabilities
@@ -284,14 +284,14 @@ src/render/drm_syncobj.cpp	pending	-
 src/render/drm_syncobj.h	pending	-
 src/render/drop_shadow.cpp	pending	-
 src/render/drop_shadow.h	pending	-
-src/render/egl_context.cpp	pending	-
-src/render/egl_context.h	pending	-
+src/render/egl_context.cpp	partial	src/render/egl_context.rs — actual EGL/GBM and surfaceless config selection, context/display lifetime; native hardware validation pending
+src/render/egl_context.h	partial	src/render/egl_context.rs — native context API and scoped restoration
 src/render/egl_dmabuf_importer.cpp	pending	-
 src/render/egl_dmabuf_importer.h	pending	-
 src/render/egl_fence.cpp	pending	-
 src/render/egl_fence.h	pending	-
-src/render/egl_render_target.cpp	pending	-
-src/render/egl_render_target.h	pending	-
+src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
+src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
 src/render/egl_renderer.cpp	pending	-
 src/render/egl_renderer.h	pending	-
 src/render/egl_renderer_draw.cpp	pending	-
