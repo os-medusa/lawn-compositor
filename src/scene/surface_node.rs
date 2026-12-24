@@ -171,7 +171,7 @@ impl SurfaceNode {
     }
     pub fn set_scanout_buffer(&self, buffer: Option<Rc<dyn SurfaceBuffer>>) {
         // Only original DMA-BUF-backed buffers have scanout attributes.
-        *self.scanout.borrow_mut() = buffer.filter(|b| b.scanout_attributes().is_some());
+        *self.scanout.borrow_mut() = buffer.filter(|b| b.scanout_buffer().is_some());
     }
     pub fn alpha(&self) -> f32 {
         self.alpha.get()

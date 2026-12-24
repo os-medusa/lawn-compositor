@@ -316,7 +316,7 @@ src/render/renderer.cpp	partial	src/render/renderer.rs — opaque backdrop state
 src/render/renderer.h	partial	src/render/renderer.rs — original draw/state, presentation, scoped backdrop pass, blur and guarded texture upload contract; native EGL/GLES renderer pending
 src/render/rounded_shape.cpp	ported	src/render/rounded_shape.rs
 src/render/rounded_shape.h	ported	src/render/rounded_shape.rs
-src/render/scanout.h	pending	-
+src/render/scanout.h	ported	src/render/scanout.rs — buffer-owned per-device successful/failed imports and storage-release hooks; native framebuffer backend pending
 src/render/shaders/blur_fragment_shader.glsl	ported	src/render/shaders/blur_fragment_shader.glsl — byte-identical asset; runtime integration pending
 src/render/shaders/blur_mask_fragment_shader.glsl	ported	src/render/shaders/blur_mask_fragment_shader.glsl — byte-identical asset; runtime integration pending
 src/render/shaders/clipped_main.glsl	ported	src/render/shaders/clipped_main.glsl — byte-identical asset; runtime integration pending
@@ -363,7 +363,7 @@ src/scene/slide_out_node.h	pending	-
 src/scene/snap_preview_node.cpp	pending	-
 src/scene/snap_preview_node.h	pending	-
 src/scene/surface_node.cpp	partial	src/scene/surface_node.rs — original texture lifetime, color, blur/shape/revisions and draw order; actual Surface-to-scene binding, EGL and KMS import pending
-src/scene/surface_node.h	partial	src/scene/surface_node.rs — typed node behavior, imported texture ownership, metadata, scanout attribute accessor; actual ScanoutBuffer cache and compositor binding pending
+src/scene/surface_node.h	partial	src/scene/surface_node.rs — typed node behavior, imported texture ownership, metadata, scanout attribute accessor; actual buffer-owned ScanoutBuffer cache and compositor binding; native framebuffer backend pending
 src/scene/wallpaper_node.cpp	pending	-
 src/scene/wallpaper_node.h	pending	-
 src/scene/wallpaper_picture.cpp	pending	-
@@ -1030,7 +1030,7 @@ tests/protocol_interfaces.h	pending	-
 tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
-tests/scanout_test.cpp	pending	-
+tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs — per-device import/replacement/failed marker and buffer lifetime; actual DRM controller tests pending
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-

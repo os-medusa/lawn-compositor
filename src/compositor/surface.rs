@@ -53,8 +53,12 @@ pub trait SurfaceBuffer: sealed::Sealed {
     fn imported_texture(&self) -> Option<Rc<super::dmabuf_buffer::ImportedTexture>> {
         None
     }
-    fn scanout_attributes(&self) -> Option<&crate::render::dmabuf::DmaBufAttributes> {
+    fn scanout_buffer(&self) -> Option<&dyn crate::render::scanout::ScanoutBuffer> {
         None
+    }
+    fn scanout_attributes(&self) -> Option<&crate::render::dmabuf::DmaBufAttributes> {
+        self.scanout_buffer()
+            .map(|buffer| buffer.scanout_attributes())
     }
 }
 

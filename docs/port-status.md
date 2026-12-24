@@ -356,9 +356,20 @@ pixels, WindowAnimation/WM, hardware overlay plan/import, output frame
 submission and live Wayland remain pending. This stage does not claim a
 runnable compositor.
 
+## Stage 19 — ScanoutBuffer cached imports
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/scanout.h; src/compositor/dmabuf_buffer | src/render/scanout.rs; src/compositor/dmabuf_buffer.rs; src/compositor/surface.rs | Stable native importer identity, buffer-owned cache of successful and explicitly failed imports; scoped borrow instead of dangling raw framebuffer pointer. Actual SurfaceBuffer and SurfaceNode retain the same DMA-BUF owner; cached imports tear down before imported texture/plane storage. Scanout acquire/release uses the existing Buffer state. |
+| tests/scanout_test.cpp (cache and ownership subset) | tests/dmabuf_buffer.rs | Tests distinguish absent/failed/success by device, replace and drop imports, keep real socket plane descriptors alive during import teardown. Recording framebuffer, not actual KMS. |
+
+Validation: 229 locked tests pass (2 new); locked offline check and fmt
+pass. Native DRM framebuffer creation, atomic presentation and controller
+caching policy tests remain pending.
+
 ## Next work
 
-1. Port overlay candidate policy, scanout import cache and native output presentation/visibility; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Port overlay candidate policy and native output presentation/visibility; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and

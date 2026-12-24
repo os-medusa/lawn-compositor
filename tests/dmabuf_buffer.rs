@@ -392,3 +392,101 @@ fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
     drop(imported);
     assert_closed(&mut peer);
 }
+
+#[test]
+fn scanout_import_cache_distinguishes_failed_unattempted_and_reused_per_device() {
+    use lawn_compositor::render::scanout::{ScanoutDeviceId, ScanoutImport};
+    struct Framebuffer(u32);
+    impl ScanoutImport for Framebuffer {}
+
+    let mut device = Device::default();
+    let (attrs, _peer) = make_attributes(Size::new(32, 16));
+    let buffer: Rc<dyn SurfaceBuffer> =
+        Rc::new(DmaBufBuffer::create(Some(&mut device), attrs).unwrap());
+    let cache = buffer.scanout_buffer().unwrap().scanout_imports();
+    let (a, b, c) = (
+        ScanoutDeviceId::new(),
+        ScanoutDeviceId::new(),
+        ScanoutDeviceId::new(),
+    );
+    assert!(cache.scanout_import(a).is_none());
+    assert!(!cache.scanout_import_failed(a));
+    cache.set_scanout_import(a, Some(Box::new(Framebuffer(42))));
+    cache.set_scanout_import(b, None);
+    for _ in 0..3 {
+        assert_eq!(
+            cache
+                .scanout_import(a)
+                .unwrap()
+                .downcast_ref::<Framebuffer>()
+                .unwrap()
+                .0,
+            42
+        );
+        assert!(!cache.scanout_import_failed(a));
+        assert!(cache.scanout_import(b).is_none());
+        assert!(cache.scanout_import_failed(b));
+        assert!(!cache.scanout_import_failed(c));
+    }
+    // Replacement of an existing entry, including failed → success.
+    cache.set_scanout_import(b, Some(Box::new(Framebuffer(43))));
+    cache.set_scanout_import(a, None);
+    assert!(cache.scanout_import_failed(a));
+    assert!(!cache.scanout_import_failed(b));
+    assert_eq!(
+        cache
+            .scanout_import(b)
+            .unwrap()
+            .downcast_ref::<Framebuffer>()
+            .unwrap()
+            .0,
+        43
+    );
+    assert_eq!(device.imports, 1); // Scanout does not re-import the renderer's texture.
+}
+
+#[test]
+fn scanout_cache_imports_drop_with_buffer_before_client_plane_descriptors() {
+    use lawn_compositor::render::scanout::{ScanoutDeviceId, ScanoutImport};
+    struct Framebuffer {
+        peer: UnixStream,
+        drops: Rc<Cell<usize>>,
+    }
+    impl ScanoutImport for Framebuffer {}
+    impl Drop for Framebuffer {
+        fn drop(&mut self) {
+            assert_open(&mut self.peer);
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    let mut device = Device::default();
+    let (attrs, mut peer) = make_attributes(Size::new(32, 16));
+    let buffer: Rc<dyn SurfaceBuffer> =
+        Rc::new(DmaBufBuffer::create(Some(&mut device), attrs).unwrap());
+    let cache = buffer.scanout_buffer().unwrap().scanout_imports();
+    let drops = Rc::new(Cell::new(0));
+    let a = ScanoutDeviceId::new();
+    let b = ScanoutDeviceId::new();
+    for id in [a, a, b] {
+        cache.set_scanout_import(
+            id,
+            Some(Box::new(Framebuffer {
+                peer: peer.try_clone().unwrap(),
+                drops: drops.clone(),
+            })),
+        );
+    }
+    assert_eq!(drops.get(), 1);
+    let node = lawn_compositor::scene::surface_node::SurfaceNode::create("scanout");
+    let behavior = node
+        .behavior::<lawn_compositor::scene::surface_node::SurfaceNode>()
+        .unwrap();
+    behavior.set_scanout_buffer(Some(buffer.clone()));
+    drop(buffer);
+    assert_eq!(drops.get(), 1);
+    assert_open(&mut peer);
+    behavior.set_scanout_buffer(None);
+    assert_eq!(drops.get(), 3);
+    assert_closed(&mut peer);
+}

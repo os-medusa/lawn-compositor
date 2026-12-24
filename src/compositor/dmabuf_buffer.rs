@@ -10,6 +10,7 @@
 use super::{buffer::Buffer, surface::SurfaceBuffer};
 use crate::render::{
     dmabuf::{DmaBufAttributes, DmaBufDevice},
+    scanout::{ScanoutBuffer, ScanoutImports},
     sync_fence::SyncFence,
     texture::{PixelFormat, Texture},
 };
@@ -34,6 +35,8 @@ impl ImportedTexture {
 }
 
 pub struct DmaBufBuffer {
+    // Native scanout imports must be destroyed before the client plane owner.
+    scanout_imports: ScanoutImports,
     imported: Rc<ImportedTexture>,
     format: PixelFormat,
     buffer: Buffer,
@@ -50,6 +53,7 @@ impl DmaBufBuffer {
         let texture = device.import_dma_buf(&attributes)?;
         let format = texture.format();
         Some(Self {
+            scanout_imports: ScanoutImports::default(),
             imported: Rc::new(ImportedTexture {
                 texture,
                 attributes,
@@ -119,8 +123,23 @@ impl SurfaceBuffer for DmaBufBuffer {
     fn imported_texture(&self) -> Option<Rc<ImportedTexture>> {
         Some(self.texture())
     }
-    fn scanout_attributes(&self) -> Option<&DmaBufAttributes> {
-        Some(self.attributes())
+    fn scanout_buffer(&self) -> Option<&dyn ScanoutBuffer> {
+        Some(self)
+    }
+}
+
+impl ScanoutBuffer for DmaBufBuffer {
+    fn scanout_attributes(&self) -> &DmaBufAttributes {
+        self.attributes()
+    }
+    fn scanout_imports(&self) -> &ScanoutImports {
+        &self.scanout_imports
+    }
+    fn on_scanout_acquired(&self) {
+        DmaBufBuffer::on_scanout_acquired(self);
+    }
+    fn on_scanout_released(&self, fence: SyncFence) {
+        DmaBufBuffer::on_scanout_released(self, fence);
     }
 }
 
