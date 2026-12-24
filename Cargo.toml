@@ -13,3 +13,6 @@ path = "src/lib.rs"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[dependencies]
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false }

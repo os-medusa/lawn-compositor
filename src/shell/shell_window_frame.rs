@@ -4,20 +4,24 @@
 //! Rendering portion of original src/shell/shell_window.cpp: PanelBuffer,
 //! ShellWindow::produceFrame and ShellWindow::commit. The ShellWindow roles,
 //! popups, geometry, input and actual surface/texture objects are ported
-//! separately. Generic associated types let those objects use Lawn Toolkit
-//! geometry instead of defining a second incompatible geometry library.
+//! separately. Geometry and device-pixel damage use the actual Lawn Toolkit
+//! Size, Rect and Region types.
 
+use lawn_toolkit::base::{
+    geometry::{Rect, Size},
+    region::Region,
+};
 use std::{cell::RefCell, rc::Rc};
 
 /// The original PanelBuffer holds a texture, not CPU pixel data. Its identity
 /// remains stable until the pixel size changes, and a previously attached
 /// buffer stays alive as long as the surface/scene holds it.
 #[derive(Debug)]
-pub struct PanelBuffer<Texture, Size> {
+pub struct PanelBuffer<Texture> {
     size: Size,
     texture: Option<Rc<Texture>>,
 }
-impl<Texture, Size: Copy> PanelBuffer<Texture, Size> {
+impl<Texture> PanelBuffer<Texture> {
     fn new(size: Size) -> Self {
         Self {
             size,
@@ -35,17 +39,17 @@ impl<Texture, Size: Copy> PanelBuffer<Texture, Size> {
     }
 }
 
-pub type SharedPanelBuffer<Texture, Size> = Rc<RefCell<PanelBuffer<Texture, Size>>>;
+pub type SharedPanelBuffer<Texture> = Rc<RefCell<PanelBuffer<Texture>>>;
 
 /// Subset of the original ShellWindow fields used by its frame and commit
 /// operations. Do not use these methods to replace actual show/hide or window
 /// manager behavior: the Shell owner updates shown/size as those methods do.
 #[derive(Debug)]
-pub struct ShellWindowFrame<Texture, Size> {
+pub struct ShellWindowFrame<Texture> {
     shown: bool,
     size: Size,
     producing: bool,
-    buffer: Option<SharedPanelBuffer<Texture, Size>>,
+    buffer: Option<SharedPanelBuffer<Texture>>,
 }
 
 /// The original PanelTexture, EmbeddedWindow, EmbeddedHost and Surface calls.
@@ -54,36 +58,33 @@ pub struct ShellWindowFrame<Texture, Size> {
 /// not from fabricated widget damage or a new rectangle algorithm.
 pub trait ShellWindowFrameHost {
     type Texture;
-    type Size: Copy + Eq;
-    type Rect: Clone;
     type Renderer;
 
-    fn size_is_empty(size: Self::Size) -> bool;
-    fn texture_size(texture: &Self::Texture) -> Self::Size;
+    fn texture_size(texture: &Self::Texture) -> Size;
 
     fn has_window(&self) -> bool;
     fn has_shell_host(&self) -> bool;
-    fn pixel_size(&self) -> Self::Size;
+    fn pixel_size(&self) -> Size;
     fn set_frame_time(&mut self, frame_time_ns: u64);
-    fn frame_starting(&mut self, frame: &mut ShellWindowFrame<Self::Texture, Self::Size>);
+    fn frame_starting(&mut self, frame: &mut ShellWindowFrame<Self::Texture>);
     fn shared_texture(
         &mut self,
-        frame: &mut ShellWindowFrame<Self::Texture, Self::Size>,
+        frame: &mut ShellWindowFrame<Self::Texture>,
         renderer: &mut Self::Renderer,
         dirty: bool,
     ) -> Option<Rc<Self::Texture>>;
-    fn last_damage(&self) -> Vec<Self::Rect>;
+    fn last_damage(&self) -> Region;
 
     fn surface_has_buffer(&self) -> bool;
-    fn attach_buffer(&mut self, buffer: SharedPanelBuffer<Self::Texture, Self::Size>);
-    fn damage_buffer(&mut self, rect: Self::Rect);
-    fn set_viewport(&mut self, size: Self::Size);
+    fn attach_buffer(&mut self, buffer: SharedPanelBuffer<Self::Texture>);
+    fn damage_buffer(&mut self, rect: Rect);
+    fn set_viewport(&mut self, size: Size);
     fn commit_surface(&mut self);
     fn observe_window(&mut self);
     fn frame_produced(&mut self);
 }
 
-impl<Texture, Size: Copy + Eq> ShellWindowFrame<Texture, Size> {
+impl<Texture> ShellWindowFrame<Texture> {
     pub fn new(size: Size) -> Self {
         Self {
             shown: false,
@@ -113,15 +114,15 @@ impl<Texture, Size: Copy + Eq> ShellWindowFrame<Texture, Size> {
         self.producing
     }
 
-    pub fn buffer(&self) -> Option<SharedPanelBuffer<Texture, Size>> {
+    pub fn buffer(&self) -> Option<SharedPanelBuffer<Texture>> {
         self.buffer.clone()
     }
 
     pub fn produce_frame<H>(&mut self, host: &mut H, renderer: &mut H::Renderer, frame_time_ns: u64)
     where
-        H: ShellWindowFrameHost<Texture = Texture, Size = Size>,
+        H: ShellWindowFrameHost<Texture = Texture>,
     {
-        if !self.shown || H::size_is_empty(self.size) {
+        if !self.shown || self.size.is_empty() {
             return;
         }
         host.set_frame_time(frame_time_ns);
@@ -152,8 +153,8 @@ impl<Texture, Size: Copy + Eq> ShellWindowFrame<Texture, Size> {
             let buffer = self.buffer.as_ref().expect("existing buffer").clone();
             buffer.borrow_mut().set_texture(texture);
             host.attach_buffer(buffer);
-            for rect in host.last_damage() {
-                host.damage_buffer(rect);
+            for rect in &host.last_damage() {
+                host.damage_buffer(*rect);
             }
         }
         host.set_viewport(self.size);
@@ -164,13 +165,13 @@ impl<Texture, Size: Copy + Eq> ShellWindowFrame<Texture, Size> {
 
     pub fn commit<H>(&mut self, host: &mut H)
     where
-        H: ShellWindowFrameHost<Texture = Texture, Size = Size>,
+        H: ShellWindowFrameHost<Texture = Texture>,
     {
         if !host.has_window() || self.producing {
             return;
         }
         let pixels = host.pixel_size();
-        if H::size_is_empty(pixels) {
+        if pixels.is_empty() {
             return;
         }
         if self

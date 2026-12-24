@@ -33,10 +33,9 @@ Original: os-medusa/cutefish-compositor, commit
 
 Local validation: 10 tests passed (`cargo test --locked`). The core module
 does not need a fake copy of Lawn Toolkit: host types provide the original
-viewport intersection and texture and size operations. The full crate
-dependency will use real toolkit source once its private checkout is available
-to the build. Pin the upstream Toolkit/Framework revisions before introducing
-their dependency; do not vendor their source here.
+viewport intersection and texture and size operations. Stage 1 intentionally deferred the dependency; Stage 2 below connects the
+actual pinned Toolkit without vendoring source. Framework integration is
+separate and must align Toolkit revisions.
 
 The independent GPUI fork draft PR
 [fakelog/gpui#1](https://github.com/fakelog/gpui/pull/1) at
@@ -44,6 +43,25 @@ The independent GPUI fork draft PR
 same-WGPU-queue widget compositing and EGLImage transfer to a GLES context.
 It is not a merged upstream GPUI feature and does not prove a production
 embedded PlatformWindow, live damage, hardware GBM or Vulkan DMA-BUF.
+
+## Stage 2 — shared Toolkit geometry and output scale
+
+The compositor now directly depends on the real private Lawn Toolkit at
+`6e6d8d84eb244cd2f2b67abc627f556a378a10b1` with default features disabled.
+The build used the exact source tree (all 444 blob hashes verified, tree
+`5832c79c7e534a72a787861ed41cee32886835b0`), pinned by Git revision in Cargo.lock.
+WindowRenderer queries the current Rect; ShellWindowFrame uses the real Size,
+Rect and Region types, including canonical device-damage order. Test fixtures
+no longer recreate their own rectangle or region implementation. No GPUI
+backend change or new UI implementation is implied.
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/output_scale.h | src/compositor/output_scale.rs | Original denominator 120, validation, parsing, rounding, logical dimensions, enclosing device coverage and coordinate conversion. Pure geometry implemented using Toolkit types. |
+| tests/output_scale_test.cpp | tests/output_scale.rs | Original parsing and coverage test groups ported and passing. DeviceInputAndSceneUseSameMapping awaits the actual InputManager, Seat and Compositor. |
+
+Local validation: 12 tests passed (10 previous, 2 added). The headless
+Toolkit dependency builds from the pinned real revision.
 
 ## Next work
 

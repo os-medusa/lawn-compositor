@@ -16,6 +16,10 @@ native GPUI host and Wayland backend are not implemented here.
 
 ## Check the current slice
 
+The crate depends on the private Lawn Toolkit repository at revision
+`6e6d8d84eb244cd2f2b67abc627f556a378a10b1` with GUI features disabled.
+Configure access to the private repository using your normal Git credentials.
+
 ```sh
 cargo test --locked
 cargo fmt --check

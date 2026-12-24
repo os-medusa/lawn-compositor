@@ -4,19 +4,21 @@
 use lawn_compositor::shell::shell_window_frame::{
     SharedPanelBuffer, ShellWindowFrame, ShellWindowFrameHost,
 };
+use lawn_toolkit::base::{
+    geometry::{Rect, Size},
+    region::Region,
+};
 use std::rc::Rc;
 
-type Size = (i32, i32);
-type Rect = (i32, i32, i32, i32);
-type Frame = ShellWindowFrame<Texture, Size>;
-type Buffer = SharedPanelBuffer<Texture, Size>;
+type Frame = ShellWindowFrame<Texture>;
+type Buffer = SharedPanelBuffer<Texture>;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct Texture {
     size: Size,
     color: u32,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Call {
     Time(u64),
     Start,
@@ -33,7 +35,7 @@ struct Host {
     surface: Option<Buffer>,
     pixels: Size,
     next: Option<Rc<Texture>>,
-    damage: Vec<Rect>,
+    damage: Region,
     has_window: bool,
     has_host: bool,
     resize_during_frame: Option<Size>,
@@ -46,7 +48,7 @@ impl Host {
             surface: None,
             pixels: size,
             next: None,
-            damage: Vec::new(),
+            damage: Region::default(),
             has_window: true,
             has_host: true,
             resize_during_frame: None,
@@ -61,13 +63,8 @@ impl Host {
 }
 impl ShellWindowFrameHost for Host {
     type Texture = Texture;
-    type Size = Size;
-    type Rect = Rect;
     type Renderer = ();
 
-    fn size_is_empty(size: Size) -> bool {
-        size.0 <= 0 || size.1 <= 0
-    }
     fn texture_size(texture: &Texture) -> Size {
         texture.size
     }
@@ -104,7 +101,7 @@ impl ShellWindowFrameHost for Host {
         }
         self.next.take()
     }
-    fn last_damage(&self) -> Vec<Rect> {
+    fn last_damage(&self) -> Region {
         self.damage.clone()
     }
     fn surface_has_buffer(&self) -> bool {
@@ -133,7 +130,7 @@ impl ShellWindowFrameHost for Host {
 
 #[test]
 fn first_buffer_before_composition_and_same_size_damage() {
-    let size = (100, 50);
+    let size = Size::new(100, 50);
     let mut frame = Frame::new(size);
     frame.set_shown(true);
     let mut host = Host::new(size);
@@ -143,7 +140,7 @@ fn first_buffer_before_composition_and_same_size_damage() {
     assert!(Rc::ptr_eq(&buffer, host.surface.as_ref().unwrap()));
 
     let first = host.next(size, 0xff0000ff);
-    host.damage = vec![(0, 0, 100, 50)];
+    host.damage = Region::from(Rect::new(0, 0, 100, 50));
     host.calls.clear();
     frame.produce_frame(&mut host, &mut (), 1_000_000);
     assert!(Rc::ptr_eq(&buffer, &frame.buffer().unwrap()));
@@ -155,7 +152,7 @@ fn first_buffer_before_composition_and_same_size_damage() {
             Call::Start,
             Call::Shared(true),
             Call::Attach,
-            Call::Damage((0, 0, 100, 50)),
+            Call::Damage(Rect::new(0, 0, 100, 50)),
             Call::Viewport(size),
             Call::Commit,
             Call::Observe,
@@ -164,7 +161,7 @@ fn first_buffer_before_composition_and_same_size_damage() {
     );
 
     let second = host.next(size, 0xff00ff00);
-    host.damage = vec![(10, 12, 20, 15), (80, 0, 15, 5)];
+    host.damage = Region::from_rects(&[Rect::new(10, 12, 20, 15), Rect::new(80, 0, 15, 5)]);
     host.calls.clear();
     frame.produce_frame(&mut host, &mut (), 2_000_000);
     assert!(Rc::ptr_eq(&buffer, &frame.buffer().unwrap()));
@@ -176,8 +173,8 @@ fn first_buffer_before_composition_and_same_size_damage() {
             Call::Start,
             Call::Shared(true),
             Call::Attach,
-            Call::Damage((10, 12, 20, 15)),
-            Call::Damage((80, 0, 15, 5)),
+            Call::Damage(Rect::new(80, 0, 15, 5)),
+            Call::Damage(Rect::new(10, 12, 20, 15)),
             Call::Viewport(size),
             Call::Commit,
             Call::Observe,
@@ -189,23 +186,23 @@ fn first_buffer_before_composition_and_same_size_damage() {
 #[test]
 fn popup_resizing_during_its_frame_commits_new_size_and_keeps_old_buffer_alive() {
     // Render-side portion of APopupGrowingInItsOwnFrameShowsItsNewSizeInThatFrame.
-    let mut frame = Frame::new((100, 40));
+    let mut frame = Frame::new(Size::new(100, 40));
     frame.set_shown(true);
-    let mut host = Host::new((100, 40));
-    host.next((100, 40), 0xff0000ff);
+    let mut host = Host::new(Size::new(100, 40));
+    host.next(Size::new(100, 40), 0xff0000ff);
     frame.produce_frame(&mut host, &mut (), 1);
     let old = frame.buffer().unwrap();
     host.calls.clear();
-    host.resize_during_frame = Some((100, 80));
-    host.pixels = (100, 80);
-    host.next((100, 80), 0xff00ff00);
-    host.damage = vec![(0, 0, 100, 80)];
+    host.resize_during_frame = Some(Size::new(100, 80));
+    host.pixels = Size::new(100, 80);
+    host.next(Size::new(100, 80), 0xff00ff00);
+    host.damage = Region::from(Rect::new(0, 0, 100, 80));
     frame.produce_frame(&mut host, &mut (), 2);
     let new = frame.buffer().unwrap();
     assert!(!Rc::ptr_eq(&old, &new));
-    assert_eq!(old.borrow().size(), (100, 40));
+    assert_eq!(old.borrow().size(), Size::new(100, 40));
     assert_eq!(old.borrow().texture().unwrap().color, 0xff0000ff);
-    assert_eq!(new.borrow().size(), (100, 80));
+    assert_eq!(new.borrow().size(), Size::new(100, 80));
     assert_eq!(new.borrow().texture().unwrap().color, 0xff00ff00);
     assert_eq!(
         host.calls,
@@ -214,7 +211,7 @@ fn popup_resizing_during_its_frame_commits_new_size_and_keeps_old_buffer_alive()
             Call::Start,
             Call::Shared(true),
             Call::Attach,
-            Call::Viewport((100, 80)),
+            Call::Viewport(Size::new(100, 80)),
             Call::Commit,
             Call::Observe,
             Call::Produced,
@@ -224,16 +221,16 @@ fn popup_resizing_during_its_frame_commits_new_size_and_keeps_old_buffer_alive()
 
 #[test]
 fn hidden_and_empty_frames_do_not_produce_and_hidden_during_draw_does_not_commit() {
-    let mut frame = Frame::new((100, 40));
-    let mut host = Host::new((100, 40));
+    let mut frame = Frame::new(Size::new(100, 40));
+    let mut host = Host::new(Size::new(100, 40));
     frame.produce_frame(&mut host, &mut (), 1);
     assert!(host.calls.is_empty());
     frame.set_shown(true);
-    frame.set_size((0, 40));
+    frame.set_size(Size::new(0, 40));
     frame.produce_frame(&mut host, &mut (), 2);
     assert!(host.calls.is_empty());
-    frame.set_size((100, 40));
-    host.next((100, 40), 0xff0000ff);
+    frame.set_size(Size::new(100, 40));
+    host.next(Size::new(100, 40), 0xff0000ff);
     host.hide_during_frame = true;
     frame.produce_frame(&mut host, &mut (), 3);
     assert_eq!(host.calls, [Call::Time(3), Call::Start, Call::Shared(true)]);
@@ -244,8 +241,8 @@ fn hidden_and_empty_frames_do_not_produce_and_hidden_during_draw_does_not_commit
 
 #[test]
 fn missing_texture_is_not_committed_and_detached_buffer_is_reattached() {
-    let mut frame = Frame::new((100, 40));
-    let mut host = Host::new((100, 40));
+    let mut frame = Frame::new(Size::new(100, 40));
+    let mut host = Host::new(Size::new(100, 40));
     frame.set_shown(true);
     frame.produce_frame(&mut host, &mut (), 1);
     assert!(frame.buffer().is_none());
@@ -260,7 +257,7 @@ fn missing_texture_is_not_committed_and_detached_buffer_is_reattached() {
         host.calls,
         [
             Call::Attach,
-            Call::Viewport((100, 40)),
+            Call::Viewport(Size::new(100, 40)),
             Call::Commit,
             Call::Observe
         ]

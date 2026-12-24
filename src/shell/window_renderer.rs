@@ -10,6 +10,7 @@
 //! operations; it is not a replacement ShellWindow implementation.
 
 use crate::compositor::content_producer::ContentProducer;
+use lawn_toolkit::base::geometry::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShellWindowId(u64);
@@ -25,18 +26,17 @@ impl ShellWindowId {
 }
 
 /// The existing Cutefish operations used by WindowRenderer, expressed without
-/// raw self-referential pointers. An actual host supplies a Lawn Toolkit Rect
-/// as Viewport, the compositor renderer, and ShellWindow::produce_frame.
+/// raw self-referential pointers. The host supplies the compositor renderer,
+/// current drawn bounds in Lawn Toolkit geometry, and ShellWindow::produce_frame.
 ///
 /// A window's render callback may schedule or cancel windows in the same pass
 /// using the supplied WindowRenderer. The host must keep the original
 /// PanelBatch lifetime around the closure (including cleanup on unwind).
 pub trait WindowRendererHost {
     type Renderer;
-    type Viewport;
 
     fn schedule_repaint(&mut self);
-    fn drawn_bounds_intersects(&self, window: ShellWindowId, viewport: &Self::Viewport) -> bool;
+    fn drawn_bounds(&self, window: ShellWindowId) -> Rect;
     fn frame_time_ms(renderer: &Self::Renderer) -> f64;
     fn with_panel_batch<T>(
         &mut self,
@@ -96,14 +96,10 @@ impl WindowRenderer {
         &self.last_pass
     }
 
-    pub fn has_pending_content<H: WindowRendererHost>(
-        &self,
-        host: &H,
-        viewport: &H::Viewport,
-    ) -> bool {
+    pub fn has_pending_content<H: WindowRendererHost>(&self, host: &H, viewport: &Rect) -> bool {
         self.scheduled
             .iter()
-            .any(|&window| host.drawn_bounds_intersects(window, viewport))
+            .any(|&window| host.drawn_bounds(window).intersects(*viewport))
     }
 
     pub fn produce_content<H: WindowRendererHost>(
@@ -157,7 +153,7 @@ impl WindowRenderer {
 
 impl<H: WindowRendererHost> ContentProducer<H> for WindowRenderer {
     type Renderer = H::Renderer;
-    type Viewport = H::Viewport;
+    type Viewport = Rect;
 
     fn has_pending_content(&self, host: &H, viewport: &Self::Viewport) -> bool {
         self.has_pending_content(host, viewport)

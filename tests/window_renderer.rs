@@ -6,6 +6,7 @@
 
 use lawn_compositor::compositor::content_producer::ContentProducer;
 use lawn_compositor::shell::window_renderer::{ShellWindowId, WindowRenderer, WindowRendererHost};
+use lawn_toolkit::base::geometry::Rect;
 use std::collections::BTreeMap;
 
 const PANEL: ShellWindowId = ShellWindowId::new(1);
@@ -15,25 +16,15 @@ const BLUE: u32 = 0xff0000ff;
 const CYAN: u32 = 0xff00ffff;
 const WHITE: u32 = 0xffffffff;
 
-// Fixture-only rectangle; production will use lawn_toolkit::base::geometry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Rect(i32, i32, i32, i32);
-impl Rect {
-    fn intersects(self, other: Self) -> bool {
-        self.2 > 0
-            && self.3 > 0
-            && other.2 > 0
-            && other.3 > 0
-            && self.0 < other.0 + other.2
-            && other.0 < self.0 + self.2
-            && self.1 < other.1 + other.3
-            && other.1 < self.1 + self.3
-    }
+fn output() -> Rect {
+    Rect::new(0, 0, 1000, 800)
 }
-
-const OUTPUT: Rect = Rect(0, 0, 1000, 800);
-const PANEL_BOUNDS: Rect = Rect(0, 0, 1000, 40);
-const OSD_BOUNDS: Rect = Rect(400, 600, 200, 100);
+fn panel_bounds() -> Rect {
+    Rect::new(0, 0, 1000, 40)
+}
+fn osd_bounds() -> Rect {
+    Rect::new(400, 600, 200, 100)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct FixtureWindow {
@@ -110,14 +101,13 @@ impl Host {
 
 impl WindowRendererHost for Host {
     type Renderer = Renderer;
-    type Viewport = Rect;
 
     fn schedule_repaint(&mut self) {
         self.repaints += 1;
     }
 
-    fn drawn_bounds_intersects(&self, window: ShellWindowId, viewport: &Rect) -> bool {
-        self.window(window).bounds.intersects(*viewport)
+    fn drawn_bounds(&self, window: ShellWindowId) -> Rect {
+        self.window(window).bounds
     }
 
     fn frame_time_ms(renderer: &Renderer) -> f64 {
@@ -164,25 +154,25 @@ impl WindowRendererHost for Host {
 fn the_first_frame_is_rendered_before_the_window_is_composed() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
-    host.show(&mut windows, PANEL, PANEL_BOUNDS, RED);
+    host.show(&mut windows, PANEL, panel_bounds(), RED);
     assert!(host.repaints > 0);
     assert!(windows.is_scheduled(PANEL));
-    assert!(windows.has_pending_content(&host, &OUTPUT));
-    assert!(!windows.has_pending_content(&host, &Rect(0, 400, 1000, 400)));
+    assert!(windows.has_pending_content(&host, &output()));
+    assert!(!windows.has_pending_content(&host, &Rect::new(0, 400, 1000, 400)));
     assert_eq!(host.window(PANEL).texture, None);
     host.frame(&mut windows, 10.0);
     assert_eq!(host.window(PANEL).texture, Some(RED));
     assert!(!windows.is_scheduled(PANEL));
-    assert!(!windows.has_pending_content(&host, &OUTPUT));
-    assert_eq!(host.window(PANEL).bounds, PANEL_BOUNDS);
+    assert!(!windows.has_pending_content(&host, &output()));
+    assert_eq!(host.window(PANEL).bounds, panel_bounds());
 }
 
 #[test]
 fn dirty_windows_render_together_in_one_pass_per_frame() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
-    host.show(&mut windows, PANEL, PANEL_BOUNDS, RED);
-    host.show(&mut windows, OSD, OSD_BOUNDS, BLUE);
+    host.show(&mut windows, PANEL, panel_bounds(), RED);
+    host.show(&mut windows, OSD, osd_bounds(), BLUE);
     let passes = windows.pass_count();
     host.frame(&mut windows, 12.5);
     assert_eq!(windows.pass_count(), passes + 1);
@@ -194,8 +184,8 @@ fn dirty_windows_render_together_in_one_pass_per_frame() {
     assert_eq!(windows.pass_count(), passes + 1);
     assert_eq!(windows.last_pass(), &[PANEL, OSD]);
     host.color(&mut windows, OSD, CYAN);
-    assert!(windows.has_pending_content(&host, &OSD_BOUNDS));
-    assert!(!windows.has_pending_content(&host, &Rect(0, 0, 100, 100)));
+    assert!(windows.has_pending_content(&host, &osd_bounds()));
+    assert!(!windows.has_pending_content(&host, &Rect::new(0, 0, 100, 100)));
     let uploads = host.window(PANEL).uploads;
     host.frame(&mut windows, 14.0);
     assert_eq!(windows.pass_count(), passes + 2);
@@ -205,7 +195,7 @@ fn dirty_windows_render_together_in_one_pass_per_frame() {
     host.hide(&mut windows, OSD);
     host.color(&mut windows, OSD, WHITE);
     assert!(!windows.is_scheduled(OSD));
-    host.show(&mut windows, OSD, OSD_BOUNDS, WHITE);
+    host.show(&mut windows, OSD, osd_bounds(), WHITE);
     host.frame(&mut windows, 15.0);
     assert_eq!(host.window(OSD).texture, Some(WHITE));
 }
@@ -214,8 +204,8 @@ fn dirty_windows_render_together_in_one_pass_per_frame() {
 fn a_window_changed_by_another_windows_frame_is_drawn_in_the_same_frame() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
-    host.show(&mut windows, PANEL, PANEL_BOUNDS, RED);
-    host.show(&mut windows, OSD, OSD_BOUNDS, BLUE);
+    host.show(&mut windows, PANEL, panel_bounds(), RED);
+    host.show(&mut windows, OSD, osd_bounds(), BLUE);
     host.frame(&mut windows, 1.0);
     host.panel_action = Some(DuringFrame::ChangeOsd);
     windows.schedule_render(&mut host, PANEL);
@@ -232,8 +222,8 @@ fn a_window_changed_by_another_windows_frame_is_drawn_in_the_same_frame() {
 fn canceled_window_is_removed_from_current_pass() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
-    host.show(&mut windows, PANEL, PANEL_BOUNDS, RED);
-    host.show(&mut windows, OSD, OSD_BOUNDS, BLUE);
+    host.show(&mut windows, PANEL, panel_bounds(), RED);
+    host.show(&mut windows, OSD, osd_bounds(), BLUE);
     host.panel_action = Some(DuringFrame::CancelOsd);
     host.frame(&mut windows, -1.0);
     assert_eq!(windows.last_pass(), &[PANEL]);
@@ -245,7 +235,7 @@ fn canceled_window_is_removed_from_current_pass() {
 fn already_drawn_window_waits_for_next_frame_and_duplicates_repaint() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
-    host.show(&mut windows, PANEL, PANEL_BOUNDS, RED);
+    host.show(&mut windows, PANEL, panel_bounds(), RED);
     windows.schedule_render(&mut host, PANEL);
     assert_eq!(host.repaints, 2);
     host.panel_action = Some(DuringFrame::ReschedulePanel);
@@ -261,8 +251,8 @@ fn already_drawn_window_waits_for_next_frame_and_duplicates_repaint() {
 fn render_already_queued_window_once_when_invalidated_in_the_pass() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
-    host.show(&mut windows, PANEL, PANEL_BOUNDS, RED);
-    host.show(&mut windows, OSD, OSD_BOUNDS, BLUE);
+    host.show(&mut windows, PANEL, panel_bounds(), RED);
+    host.show(&mut windows, OSD, osd_bounds(), BLUE);
     host.panel_action = Some(DuringFrame::ChangeOsd);
     host.frame(&mut windows, 1.0);
     assert_eq!(windows.last_pass(), &[PANEL, OSD]);
