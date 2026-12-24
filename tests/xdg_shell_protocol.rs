@@ -13,9 +13,16 @@ use lawn_compositor::{
     scene::scene::Scene,
     wayland::{
         protocols::{
-            ProtocolState, wl_compositor::create_compositor_global, wl_seat::create_seat_global,
-            wl_shm::create_shm_global, wl_subcompositor::create_subcompositor_global,
-            xdg_decoration::create_xdg_decoration_global, xdg_dialog::create_xdg_dialog_global,
+            ProtocolState,
+            wl_compositor::create_compositor_global,
+            wl_seat::create_seat_global,
+            wl_shm::create_shm_global,
+            wl_subcompositor::create_subcompositor_global,
+            xdg_activation::{
+                TOKEN_LIFETIME, XdgActivation, create_xdg_activation_global_with_lifetime,
+            },
+            xdg_decoration::create_xdg_decoration_global,
+            xdg_dialog::create_xdg_dialog_global,
             xdg_shell::create_xdg_shell_global,
         },
         server::Server,
@@ -40,7 +47,7 @@ use std::{
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     backend::WaylandError,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
         wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
@@ -51,6 +58,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base as base,
 };
 use wayland_protocols::xdg::{
+    activation::v1::client::{xdg_activation_token_v1 as act_token, xdg_activation_v1 as act},
     decoration::zv1::client::{
         zxdg_decoration_manager_v1 as dec_manager, zxdg_toplevel_decoration_v1 as dec,
     },
@@ -72,6 +80,7 @@ enum Event {
     Press(u32),
     Touch(u32, i32),
     Decoration(u32, u32),
+    Token(u32, String),
 }
 #[derive(Default)]
 struct State {
@@ -115,6 +124,21 @@ no_events!(wl_seat, WlSeat);
 no_events!(dec_manager, ZxdgDecorationManagerV1);
 no_events!(dialog_manager, XdgWmDialogV1);
 no_events!(dialog, XdgDialogV1);
+no_events!(act, XdgActivationV1);
+impl Dispatch<act_token::XdgActivationTokenV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &act_token::XdgActivationTokenV1,
+        e: act_token::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let act_token::Event::Done { token } = e {
+            s.events.push(Event::Token(r.id().protocol_id(), token));
+        }
+    }
+}
 impl Dispatch<dec::ZxdgToplevelDecorationV1, ()> for State {
     fn event(
         s: &mut Self,
@@ -258,6 +282,8 @@ struct Client {
     seat: wl_seat::WlSeat,
     decorations: dec_manager::ZxdgDecorationManagerV1,
     dialogs: dialog_manager::XdgWmDialogV1,
+    activation: act::XdgActivationV1,
+    globals: GlobalList,
 }
 struct Top {
     surface: wl_surface::WlSurface,
@@ -279,6 +305,8 @@ impl Client {
             seat: g.bind(&qh, 7..=7, ()).unwrap(),
             decorations: g.bind(&qh, 1..=1, ()).unwrap(),
             dialogs: g.bind(&qh, 1..=1, ()).unwrap(),
+            activation: g.bind(&qh, 1..=1, ()).unwrap(),
+            globals: g,
         }
     }
     fn sync(&mut self) {
@@ -351,6 +379,40 @@ impl Client {
         self.ack_attach(&t.surface, &t.x, w, h);
         t
     }
+    fn activation_token(
+        &mut self,
+        source: Option<&wl_surface::WlSurface>,
+        serial: Option<u32>,
+    ) -> String {
+        let t = self.activation.get_activation_token(&self.q.handle(), ());
+        if let Some(source) = source {
+            t.set_surface(source);
+        }
+        if let Some(serial) = serial {
+            t.set_serial(serial, &self.seat);
+        }
+        t.set_app_id("not.identity.proof".into());
+        t.commit();
+        self.sync();
+        let id = t.id().protocol_id();
+        let value = self
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Token(i, s) if *i == id => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(lawn_toolkit::base::uuid::Uuid::parse(&value).is_some());
+        t.destroy();
+        value
+    }
+    fn rebind_activation(&mut self) {
+        self.activation.destroy();
+        self.activation = self.globals.bind(&self.q.handle(), 1..=1, ()).unwrap();
+    }
     fn checkpoint(&mut self, tx: &Sender<()>, go: &Receiver<()>) {
         self.sync();
         tx.send(()).unwrap();
@@ -363,6 +425,7 @@ struct Fixture {
     dispatcher: SurfaceDispatcher,
     manager: Rc<WindowManager>,
     seat: Rc<Seat>,
+    activation: Rc<XdgActivation>,
     _scene: Option<Scene>,
 }
 impl Fixture {
@@ -370,6 +433,9 @@ impl Fixture {
         Self::with_scene(false)
     }
     fn with_scene(scene: bool) -> Self {
+        Self::with_lifetime(scene, TOKEN_LIFETIME)
+    }
+    fn with_lifetime(scene: bool, lifetime: Duration) -> Self {
         let main = MainLoop::new().unwrap();
         let scene = scene.then(Scene::default);
         let dispatcher = if let Some(scene) = &scene {
@@ -394,12 +460,15 @@ impl Fixture {
         create_xdg_shell_global(&server, &manager, Duration::from_millis(30)).unwrap();
         create_xdg_decoration_global(&server.handle());
         create_xdg_dialog_global(&server.handle());
+        let (_, activation) =
+            create_xdg_activation_global_with_lifetime(&server, &manager, &seat, lifetime).unwrap();
         Self {
             main,
             server,
             dispatcher,
             manager,
             seat,
+            activation,
             _scene: scene,
         }
     }
@@ -1532,6 +1601,350 @@ fn native_dialog_duplicate_and_inert_after_toplevel_recreated() {
     assert!(!f.only().is_modal());
     go.send(()).unwrap();
     f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_activation_token_single_use_real_press_and_manager_rebind() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _pointer = c.seat.get_pointer(&c.q.handle(), ());
+        let target = c.map(200, 150);
+        target.t.set_title("target".into());
+        let source = c.map(200, 150);
+        source.t.set_title("source".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::Press(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let t = c.activation_token(Some(&source.surface), Some(serial));
+        c.rebind_activation();
+        c.activation.activate(t.clone(), &target.surface);
+        c.checkpoint(&tx, &permit);
+        c.activation.activate(t, &target.surface);
+        let reused = c.activation_token(Some(&source.surface), Some(serial));
+        c.activation.activate(reused, &target.surface);
+        c.checkpoint(&tx, &permit);
+        let missing = c.activation_token(Some(&source.surface), None);
+        c.activation.activate(missing, &target.surface);
+        let fake = c.activation_token(Some(&source.surface), Some(0xffffffff));
+        c.activation.activate(fake, &target.surface);
+        c.activation.activate("unknown".into(), &target.surface);
+        c.checkpoint(&tx, &permit);
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let source = ws.iter().find(|w| w.title() == "source").unwrap();
+    let target = ws.iter().find(|w| w.title() == "target").unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            source.set_bounds(t, Rect::new(100, 100, 200, 150));
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(150., 150.), None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, PointF::new(150., 150.), ev::BTN_LEFT, true);
+            f.seat
+                .on_pointer_button(t, 3_000_000, PointF::new(150., 150.), ev::BTN_LEFT, false);
+            target.minimize(t);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(target.is_active());
+    assert!(!target.state().is_minimized());
+    assert_eq!(f.seat.focused_surface(), target.root_surface());
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(source)))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(source.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(source.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_shell_token_pending_mapping_destroy_and_expiry() {
+    let f = Fixture::with_lifetime(false, Duration::from_millis(150));
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel::<String>();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let source = c.map(200, 150);
+        source.t.set_title("source".into());
+        c.sync();
+        tx.send(()).unwrap();
+        let token = permit.recv().unwrap();
+        let target = c.top();
+        target.t.set_title("target".into());
+        target.t.set_minimized();
+        c.activation.activate(token.clone(), &target.surface);
+        target.surface.commit();
+        c.sync();
+        c.ack_attach(&target.surface, &target.x, 200, 150);
+        tx.send(()).unwrap();
+        let _ = permit.recv().unwrap();
+        c.activation.activate(token, &target.surface);
+        c.sync();
+        tx.send(()).unwrap();
+        let token = permit.recv().unwrap();
+        let dead = c.top();
+        c.activation.activate(token.clone(), &dead.surface);
+        c.sync();
+        dead.t.destroy();
+        dead.x.destroy();
+        dead.surface.destroy();
+        c.activation.activate(token, &target.surface);
+        c.sync();
+        tx.send(()).unwrap();
+        let expired = permit.recv().unwrap();
+        c.activation.activate(expired, &target.surface);
+        c.sync();
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+    });
+    f.recv(&rx);
+    let source = f.only();
+    let token = f
+        .dispatcher
+        .mutate(|t| f.activation.create_shell_token(t))
+        .unwrap();
+    go.send(token).unwrap();
+    f.recv(&rx);
+    let target = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "target")
+        .unwrap();
+    assert!(target.is_active());
+    assert!(!target.state().is_minimized());
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(&source)))
+        .unwrap();
+    go.send(String::new()).unwrap();
+    f.recv(&rx);
+    assert!(source.is_active());
+    let token = f
+        .dispatcher
+        .mutate(|t| f.activation.create_shell_token(t))
+        .unwrap();
+    go.send(token).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.windows().len(), 2);
+    assert!(source.is_active());
+    let expired = f
+        .dispatcher
+        .mutate(|t| f.activation.create_shell_token(t))
+        .unwrap();
+    thread::sleep(Duration::from_millis(180));
+    go.send(expired).unwrap();
+    f.recv(&rx);
+    assert!(source.is_active());
+    go.send(String::new()).unwrap();
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_activation_request_survives_destroyed_manager_parameters_and_committed_errors() {
+    for case in 0..5 {
+        let f = Fixture::new();
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let t = c.top();
+            let token = c.activation.get_activation_token(&c.q.handle(), ());
+            token.set_surface(&t.surface);
+            token.set_serial(1, &c.seat);
+            c.activation.destroy();
+            t.t.destroy();
+            t.x.destroy();
+            t.surface.destroy();
+            c.seat.release();
+            token.commit();
+            c.sync();
+            assert!(c.state.events.iter().any(|e| matches!(e, Event::Token(..))));
+            let surface = c.co.create_surface(&c.q.handle(), ());
+            let seat: wl_seat::WlSeat = c.globals.bind(&c.q.handle(), 7..=7, ()).unwrap();
+            match case {
+                0 => token.set_serial(2, &seat),
+                1 => token.set_surface(&surface),
+                2 => token.set_app_id("late".into()),
+                3 => token.commit(),
+                _ => {
+                    token.destroy();
+                    c.sync();
+                    tx.send(None).unwrap();
+                    return;
+                }
+            }
+            tx.send(Some(c.error())).unwrap();
+        });
+        assert_eq!(
+            f.recv(&rx),
+            (case < 4).then_some(act_token::Error::AlreadyUsed as u32)
+        );
+        client.join().unwrap();
+        f.drain();
+    }
+}
+#[test]
+fn native_activation_token_transfers_to_other_client_but_not_input_serial() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let peer2 = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel::<()>();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _pointer = c.seat.get_pointer(&c.q.handle(), ());
+        let source = c.map(200, 150);
+        source.t.set_title("source".into());
+        c.sync();
+        tx.send(None).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::Enter(s) = e {
+                    Some(*s)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let token = c.activation_token(Some(&source.surface), Some(serial));
+        tx.send(Some(token.clone())).unwrap();
+        permit.recv().unwrap();
+        let mut other = Client::new(peer2);
+        let target = other.map(200, 150);
+        target.t.set_title("target".into());
+        other.sync();
+        tx.send(None).unwrap();
+        permit.recv().unwrap();
+        other.activation.activate(token, &target.surface);
+        other.sync();
+        tx.send(None).unwrap();
+        permit.recv().unwrap();
+        let forged = other.activation_token(Some(&target.surface), Some(serial));
+        other.activation.activate(forged, &target.surface);
+        other.sync();
+        tx.send(None).unwrap();
+        permit.recv().unwrap();
+    });
+    f.recv(&rx);
+    let source = f.only();
+    f.dispatcher
+        .mutate(|t| {
+            source.set_bounds(t, Rect::new(100, 100, 200, 150));
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(150., 150.), None);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(f.recv(&rx).is_some());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let target = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "target")
+        .unwrap();
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(&source)))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(target.is_active());
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(&source)))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(source.is_active());
+    go.send(()).unwrap();
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_activation_bounded_store_returns_opaque_but_ineffective_extra_token() {
+    use lawn_compositor::wayland::protocols::xdg_activation::MAX_TOKENS;
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel::<String>();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.map(200, 100);
+        t.t.set_title("target".into());
+        let s = c.map(200, 100);
+        s.t.set_title("source".into());
+        c.sync();
+        tx.send(()).unwrap();
+        for _ in 0..3 {
+            let token = permit.recv().unwrap();
+            assert!(lawn_toolkit::base::uuid::Uuid::parse(&token).is_some());
+            c.activation.activate(token, &t.surface);
+            c.sync();
+            tx.send(()).unwrap();
+        }
+        permit.recv().unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let target = ws.iter().find(|w| w.title() == "target").unwrap();
+    let source = ws.iter().find(|w| w.title() == "source").unwrap();
+    let tokens = f
+        .dispatcher
+        .mutate(|t| {
+            (0..=MAX_TOKENS)
+                .map(|_| f.activation.create_shell_token(t))
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    go.send(tokens.last().unwrap().clone()).unwrap();
+    f.recv(&rx);
+    assert!(source.is_active());
+    go.send(tokens[0].clone()).unwrap();
+    f.recv(&rx);
+    assert!(target.is_active());
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(source)))
+        .unwrap();
+    let token = f
+        .dispatcher
+        .mutate(|t| f.activation.create_shell_token(t))
+        .unwrap();
+    go.send(token).unwrap();
+    f.recv(&rx);
+    assert!(target.is_active());
+    go.send(String::new()).unwrap();
     client.join().unwrap();
     f.drain();
 }

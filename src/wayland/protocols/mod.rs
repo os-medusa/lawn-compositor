@@ -23,6 +23,7 @@ pub mod wl_subcompositor;
 pub mod wp_fractional_scale;
 pub mod wp_presentation;
 pub mod wp_viewporter;
+pub mod xdg_activation;
 pub mod xdg_decoration;
 pub mod xdg_dialog;
 pub mod xdg_positioner;
@@ -55,6 +56,10 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    next_activation_global: u64,
+    activation_globals: HashMap<u64, Rc<xdg_activation::XdgActivation>>,
+    activation_bindings: HashMap<ObjectId, Rc<xdg_activation::XdgActivation>>,
+    activation_tokens: HashMap<ObjectId, xdg_activation::TokenRequest>,
     xdg_decorations: HashMap<ObjectId, xdg_decoration::Decoration>,
     xdg_dialogs: HashMap<ObjectId, xdg_dialog::Dialog>,
     next_xdg_global: u64,
@@ -114,6 +119,10 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            next_activation_global: 0,
+            activation_globals: HashMap::new(),
+            activation_bindings: HashMap::new(),
+            activation_tokens: HashMap::new(),
             xdg_decorations: HashMap::new(),
             xdg_dialogs: HashMap::new(),
             next_xdg_global: 0,

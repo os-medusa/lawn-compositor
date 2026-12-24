@@ -741,8 +741,8 @@ src/wayland/protocols/wp_presentation.cpp	ported	src/wayland/protocols/wp_presen
 src/wayland/protocols/wp_presentation.h	ported	src/wayland/protocols/wp_presentation.rs — native presentation v1, existing Surface feedback, actual output binding, full time/sequence and flags, discard
 src/wayland/protocols/wp_viewporter.cpp	ported	src/wayland/protocols/wp_viewporter.rs — actual v1 viewport observer and native application-time error, source committed crop/destination, manager/surface lifecycle
 src/wayland/protocols/wp_viewporter.h	ported	src/wayland/protocols/wp_viewporter.rs — actual v1 viewport observer and native application-time error, source committed crop/destination, manager/surface lifecycle
-src/wayland/protocols/xdg_activation.cpp	pending	-
-src/wayland/protocols/xdg_activation.h	pending	-
+src/wayland/protocols/xdg_activation.cpp	implemented	src/wayland/protocols/xdg_activation.rs — native activation v1 focus/seat/serial proof, one-use bounded tokens, pending observer and actual restore/activation; production registration pending
+src/wayland/protocols/xdg_activation.h	implemented	src/wayland/protocols/xdg_activation.rs — native activation v1 focus/seat/serial proof, one-use bounded tokens, pending observer and actual restore/activation; production registration pending
 src/wayland/protocols/xdg_decoration.cpp	implemented	src/wayland/protocols/xdg_decoration.rs — native v1 mode negotiation, ordering, validation, teardown, actual ShellSurface frame state; production registration pending
 src/wayland/protocols/xdg_decoration.h	implemented	src/wayland/protocols/xdg_decoration.rs — native v1 mode negotiation, ordering, validation, teardown, actual ShellSurface frame state; production registration pending
 src/wayland/protocols/xdg_dialog.cpp	implemented	src/wayland/protocols/xdg_dialog.rs — native v1 dialog resource, actual modality, duplicate and inert role lifetime; production registration pending
@@ -1118,7 +1118,7 @@ tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive
 tests/xdg_decoration_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — native socketpair decoration ordering, mode, geometry and removal, validation, orphan and disconnect with source-style frame fixture
 tests/xdg_foreign_protocol_test.cpp	pending	-
 tests/xdg_positioner_test.cpp	implemented	tests/xdg_positioner.rs — all ten source cases grouped in six tests with exact results and anchor offset
-tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; dialog modality and resource lifetime included; activation/multi-output/full input routing pending
+tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; dialog and activation native wire, token/serial/lifetime included; multi-output/full input routing pending
 tests/xdg_toplevel_drag_protocol_test.cpp	pending	-
 tests/xkb_tracker_test.cpp	ported	tests/xkb_tracker.rs — actual libxkbcommon native layouts, environment ignore, modifier/lock/group and keystroke cases; shared map preparation and held lock release
 tests/xwayland/x11_client.cpp	pending	-

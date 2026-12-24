@@ -1695,3 +1695,14 @@ complete desktop session.
 Both globals are registered only in the native integration fixtures until the
 production compositor host is ported. Negotiated frame geometry is verified
 with a test frame provider, not a live desktop frame renderer.
+
+## Stage 114 — Native XDG Activation
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/xdg_activation.cpp/.h | src/wayland/protocols/xdg_activation.rs | Real generated activation v1 global and resource lifetimes on the existing native transport; source opaque UUID token even for invalid authorization, 128-token/pending limits and production ten-second expiry using monotonic time, exact focused native client/seat/surface or shared Window validation and one-use input serial via existing SerialTracker. Source app-id is a non-authorizing hint. Cross-client token redemption once, trusted shell token creator, actual application unhide, window restore and activation, pending target observer activation on commit and removal on destruction/expiry. Token requests survive manager and parameter destruction, committed setters and commits post the source error. |
+| tests/xdg_shell_protocol_test.cpp (activation subset) | tests/xdg_shell_protocol.rs | Five additional real socketpair tests: actual press/enter authorization, target restore and focus, manager rebind and single-use/reused/missing/invented serials, cross-client transferable token but not serial, pending initially minimized target and destroyed target, shell token and expiry with test-clock duration, manager/parameter destruction and four committed-request errors, source bounded store. The existing native SerialTracker tests separately verify actual input serial expiry. |
+
+Production activation registration and compositor shell integration remain
+dependent on the running compositor host; all current tests explicitly
+register the native global and use the actual existing WindowManager.
