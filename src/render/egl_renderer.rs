@@ -10,6 +10,7 @@ use super::{
     color_transform::ColorTransform,
     damage::{logical_repaint, physical_damage},
     dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats},
+    drop_shadow::DropShadow,
     egl_context::EglContext,
     egl_dmabuf_importer::EglDmaBufImporter,
     egl_fence::EglFence,
@@ -230,6 +231,7 @@ pub struct EglRenderer {
     pub(super) current: Option<Rc<RefCell<dyn SceneRenderTarget>>>,
     last_target: Option<Weak<RefCell<dyn SceneRenderTarget>>>,
     pub(super) programs: Option<Programs>,
+    pub(super) drop_shadow: Option<Rc<DropShadow>>,
     pub(super) buffers: Option<DrawBuffers>,
     pub(super) frame_failed: bool,
     pub(super) managed: ManagedColor,
@@ -264,6 +266,7 @@ impl EglRenderer {
             current: None,
             last_target: None,
             programs: None,
+            drop_shadow: None,
             buffers: None,
             pass: GlRenderPass::default(),
             frame_failed: false,
@@ -326,6 +329,7 @@ impl EglRenderer {
         let Some(buffers) = DrawBuffers::new(&self.context) else {
             return false;
         };
+        self.drop_shadow = DropShadow::initialize(&self.context).map(Rc::new);
         self.programs = Some(programs);
         self.buffers = Some(buffers);
         self.clip_uniforms.get_mut().clear();

@@ -17,7 +17,7 @@ use super::{
     gl_texture::GlTexture,
     output_render_context::OutputRenderContext,
     presentation::PresentationSubmission,
-    renderer::{Color, Renderer},
+    renderer::{Color, Renderer, ShadowLobe},
     rounded_shape::RoundedShape,
     texture::{PixelFormat, Texture},
 };
@@ -781,6 +781,19 @@ impl EglRenderer {
             gl.flush();
             !renderer.frame_failed && gl.get_error() == glow::NO_ERROR
         }
+    }
+    pub(super) fn render_shadow_native(
+        &mut self,
+        size: Size,
+        lobes: &[ShadowLobe],
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<Box<dyn Texture>> {
+        self.current.as_ref()?;
+        let shadow = self.drop_shadow.clone()?;
+        let mut guard = RendererStateGuard::new(self, true);
+        let renderer = guard.renderer();
+        renderer.state.set_raster_scale(1.);
+        shadow.render(renderer, size, lobes, paint)
     }
     pub fn supports_managed_sdr_capture(&mut self) -> bool {
         self.supports_managed_color()

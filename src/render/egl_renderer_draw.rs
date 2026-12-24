@@ -909,6 +909,14 @@ impl Renderer for EglRenderer {
         self.texture_triangles(texture, &vertices, &coords, Some(&indices), alpha);
         self.grid_indices = indices;
     }
+    fn render_shadow(
+        &mut self,
+        size: Size,
+        lobes: &[super::renderer::ShadowLobe],
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> Option<Box<dyn Texture>> {
+        self.render_shadow_native(size, lobes, |renderer| paint(renderer))
+    }
     fn wait_fence(&mut self, fence: &super::sync_fence::SyncFence) {
         self.fences.wait(fence, self.current.is_some(), 500);
     }

@@ -833,6 +833,29 @@ remain unverified without a DRM node.
 Validation: 477 locked tests pass (1 new software test), 1 explicit
 hardware-only test ignored, fmt/check pass.
 
+## Stage 54 — Native separable Gaussian and drop-shadow effect
+
+Original gaussian_kernel.cpp and drop_shadow.cpp: exact normalized
+discrete weights, paired bilinear taps and texel-center clamp; original
+blur shader (not a new GPU renderer). Optional shader initialization;
+draw the caster into the native offscreen pass at scale one with no
+caller's clip, share halved levels for lobes over sigma eight, use
+horizontal/vertical three-sigma blur, scale by the lobe offset/opacity,
+SourceOver combine, subtract original caster with ZERO/ONE_MINUS_SRC_ALPHA.
+Reuse the existing GLES buffer/program/texture/FBO owners. Renderer
+exposes source renderShadow contract, restoring clip, scale and native
+output state, returns null outside an active frame or missing shader.
+
+Native Mesa tests port the source wide-lobe Gaussian profile and
+symmetry for four sigmas/raster scales, source caller clip/scale
+preservation and transparent aperture, plus exact zero-sigma offset,
+overlapping opacity and single Gaussian kernel reconstruction. Decoration
+nine-slice geometry, silhouette masks, shadow cache and WM integration
+are separate original modules still pending.
+
+Validation: 481 locked tests pass (4 new), one hardware-only test remains
+ignored; fmt/check pass.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

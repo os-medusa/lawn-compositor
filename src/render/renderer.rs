@@ -14,7 +14,7 @@ use super::{
     texture::{PixelFormat, Texture},
 };
 use lawn_toolkit::base::{
-    geometry::{PointF, Rect, RectF, Size, SizeF},
+    geometry::{Point, PointF, Rect, RectF, Size, SizeF},
     region::Region,
     transform::AffineTransform,
 };
@@ -36,6 +36,14 @@ impl Default for Color {
             a: 1.0,
         }
     }
+}
+
+/// Blur lobe in the image's physical pixels (positive offset down/right).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShadowLobe {
+    pub sigma: f32,
+    pub offset: Point,
+    pub opacity: f32,
 }
 
 static OPAQUE_BACKDROP: Mutex<Option<Color>> = Mutex::new(None);
@@ -298,6 +306,16 @@ pub trait Renderer {
         self.state_mut().rounded_clips.pop();
     }
     fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {}
+
+    /// Paint the caster in an unclipped one-device-pixel coordinate system.
+    fn render_shadow(
+        &mut self,
+        _size: Size,
+        _lobes: &[ShadowLobe],
+        _paint_caster: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> Option<Box<dyn Texture>> {
+        None
+    }
 
     fn keeps_backdrop(&self, _scope: u64, _owner: u64) -> bool {
         false
