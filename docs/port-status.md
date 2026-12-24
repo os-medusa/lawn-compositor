@@ -493,6 +493,22 @@ Validation: 310 locked tests pass (8 new); locked offline check and fmt
 pass. Actual hardware DRM event records, frame retirement, output backend,
 GBM and live Wayland remain unverified.
 
+## Stage 28 — Original submitted, queued and current scanout frame ownership
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_output.h/.cpp (SubmittedFrame, QueuedFrame, retire, releaseScanoutBuffers, finishFlip) | src/backend/drm/submitted_frame.rs | Own actual client SurfaceBuffer/PlaneContent per accepted frame, acquire once whether queued or committed. Release queued replacement and prior frame in original order, preserve scanout/pending on inactive/suspend; blocking modeset replaces old storage but preserves pending presentation cookies. Matching completion retires previous frame with *new* commit's release fence. Retain composited storage guard, drop after client release. |
+| src/backend/drm/presentation_tracker.h; DrmOutput completion seam | src/backend/drm/submitted_frame.rs; presentation_tracker.rs; page_flip_events.rs | Registered presentation only on commit; native event token maps to frame, ignores unregistered stale tokens, old completion after resumed modeset cannot retire newer buffers. Actual controller/token/source/holder tested end-to-end through recording KMS and native epoll fixtures. |
+| tests/scanout_test.cpp; tests/drm_output_test.cpp (retirement subset) | tests/drm_framebuffer.rs | 6 new lifetime regressions for actual DmaBuf Buffer across queued/replaced/pending/current and multiple planes, fence ownership, reverse resume events, composited drop sequence, exact native event dispatch/presentation. |
+
+Validation: 316 locked tests pass (6 new); locked offline check and fmt
+pass. This is actual frame storage bookkeeping, not full DrmOutput:
+native GBM composited guard, scheduling/queued commit orchestration, timeout,
+session/route/secure transition callbacks and physical KMS remain pending.
+Only call release_scanout_buffers after successful route disable/replacement
+or final teardown (as the source). The outer output integration must keep
+external presentation/release callbacks outside incompatible RefCell borrows.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

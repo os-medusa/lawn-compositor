@@ -1354,3 +1354,281 @@ fn actual_controller_submission_and_native_event_source_share_one_exact_token() 
     assert_eq!(seen.get(), token);
     assert_eq!(source.pending(), 0);
 }
+
+use lawn_compositor::{
+    backend::drm::{
+        page_flip_events::PageFlipEvent,
+        submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
+    },
+    compositor::buffer::BufferRelease,
+    render::presentation::{PresentationContent, PresentationResult, PresentationSubmission},
+};
+use std::io::Write;
+fn acquired_client() -> Rc<dyn SurfaceBuffer> {
+    let buffer = buffer(XRGB, 0, 1);
+    buffer.buffer().on_attach(false);
+    buffer
+}
+fn client_plane(buffer: &Rc<dyn SurfaceBuffer>, id: u32) -> PlaneContent {
+    PlaneContent {
+        buffer: Some(buffer.clone()),
+        plane_id: id,
+        ..composed(100)
+    }
+}
+fn submitted(id: u64, buffer: &Rc<dyn SurfaceBuffer>) -> SubmittedFrame {
+    SubmittedFrame::accepted(
+        id,
+        vec![client_plane(buffer, PRIMARY)],
+        PresentationSubmission::default(),
+        None,
+        false,
+    )
+}
+fn flip_event(id: u64) -> PageFlipEvent {
+    PageFlipEvent {
+        token: id,
+        seconds: 123,
+        microseconds: 1000,
+        sequence: id as u32,
+        crtc_id: CRTC,
+    }
+}
+fn complete(frames: &mut OutputFrames, id: u64) -> bool {
+    frames.finish_flip(id, flip_event(id), true, 60., None)
+}
+struct ReleaseRecord(Rc<RefCell<Vec<SyncFence>>>);
+impl BufferRelease for ReleaseRecord {
+    fn signal(&self, fence: SyncFence) {
+        self.0.borrow_mut().push(fence);
+    }
+}
+#[test]
+fn pending_and_scanout_buffers_retire_only_on_corresponding_flip_with_new_release_fence() {
+    let a = acquired_client();
+    let b = acquired_client();
+    let releases = Rc::new(RefCell::new(Vec::new()));
+    a.buffer()
+        .add_release(Rc::new(ReleaseRecord(releases.clone())));
+    let mut frames = OutputFrames::default();
+    frames.modeset_committed(submitted(1, &a));
+    a.buffer().on_detach(false);
+    assert!(!a.buffer().is_released());
+    assert!(complete(&mut frames, 1));
+    let (fd, mut peer) = UnixStream::pair().unwrap();
+    frames.committed(submitted(2, &b), SyncFence::new(fd.into()));
+    b.buffer().on_detach(false);
+    assert!(!a.buffer().is_released());
+    assert!(!b.buffer().is_released());
+    assert!(!complete(&mut frames, 99));
+    assert_eq!(frames.scanout_frame(), Some(1));
+    assert_eq!(frames.pending_frame(), Some(2));
+    assert!(complete(&mut frames, 2));
+    assert!(a.buffer().is_released());
+    assert!(!b.buffer().is_released());
+    assert_eq!(releases.borrow().len(), 1);
+    assert!(releases.borrow()[0].is_valid());
+    assert!(!releases.borrow()[0].is_signaled());
+    peer.write_all(&[1]).unwrap();
+    assert!(releases.borrow()[0].is_signaled());
+    assert_eq!(frames.scanout_frame(), Some(2));
+    assert!(!complete(&mut frames, 2));
+    frames.release_scanout_buffers();
+    assert!(b.buffer().is_released());
+}
+#[test]
+fn queued_replacement_and_commit_keeps_single_scanout_claim() {
+    let a = acquired_client();
+    let b = acquired_client();
+    let c = acquired_client();
+    let mut frames = OutputFrames::default();
+    frames.committed(submitted(1, &a), SyncFence::default());
+    a.buffer().on_detach(false);
+    assert_eq!(frames.queue(submitted(2, &b)), None);
+    b.buffer().on_detach(false);
+    assert_eq!(frames.queue(submitted(3, &c)), Some(2));
+    c.buffer().on_detach(false);
+    assert!(b.buffer().is_released());
+    assert!(!c.buffer().is_released());
+    assert!(complete(&mut frames, 1));
+    let queued = frames.take_queued().unwrap();
+    assert_eq!(queued.frame, 3);
+    frames.committed(queued, SyncFence::default());
+    assert!(complete(&mut frames, 3));
+    assert!(a.buffer().is_released());
+    assert!(!c.buffer().is_released());
+    frames.release_scanout_buffers();
+    assert!(c.buffer().is_released()); // no second acquire when moved
+}
+#[test]
+fn suspend_discards_only_queued_and_modeset_retires_old_frames_even_with_reverse_events() {
+    let a = acquired_client();
+    let b = acquired_client();
+    let c = acquired_client();
+    let resumed = acquired_client();
+    let mut frames = OutputFrames::default();
+    frames.modeset_committed(submitted(1, &a));
+    assert!(complete(&mut frames, 1));
+    frames.committed(submitted(2, &b), SyncFence::default());
+    frames.queue(submitted(3, &c));
+    for buffer in [&a, &b, &c] {
+        buffer.buffer().on_detach(false);
+    }
+    assert_eq!(frames.discard_queued(), Some(3));
+    assert!(c.buffer().is_released());
+    assert!(!a.buffer().is_released());
+    assert!(!b.buffer().is_released());
+    // A compatible blocking resumed modeset already replaced both old refs.
+    frames.modeset_committed(submitted(4, &resumed));
+    resumed.buffer().on_detach(false);
+    assert!(a.buffer().is_released());
+    assert!(b.buffer().is_released());
+    assert!(complete(&mut frames, 4));
+    assert!(complete(&mut frames, 2)); // old token finishes feedback only
+    assert_eq!(frames.scanout_frame(), Some(4));
+    assert!(!resumed.buffer().is_released());
+    assert!(!complete(&mut frames, 3)); // never committed
+}
+#[test]
+fn same_client_on_two_planes_and_two_frames_releases_exactly_once_after_last_use() {
+    let a = acquired_client();
+    let mut frames = OutputFrames::default();
+    let release_count = Rc::new(Cell::new(0));
+    a.buffer().set_release_callback({
+        let count = release_count.clone();
+        move || count.set(count.get() + 1)
+    });
+    let content = vec![client_plane(&a, PRIMARY), client_plane(&a, OVERLAY)];
+    frames.modeset_committed(SubmittedFrame::accepted(
+        1,
+        content.clone(),
+        PresentationSubmission::default(),
+        None,
+        false,
+    ));
+    frames.committed(
+        SubmittedFrame::accepted(2, content, PresentationSubmission::default(), None, false),
+        SyncFence::default(),
+    );
+    a.buffer().on_detach(false);
+    assert!(complete(&mut frames, 2));
+    assert_eq!(release_count.get(), 0);
+    frames.release_scanout_buffers();
+    assert_eq!(release_count.get(), 1);
+}
+#[test]
+fn composited_storage_retires_after_client_release_and_not_before_flip() {
+    struct Storage(Rc<RefCell<Vec<&'static str>>>);
+    impl CompositedFrameStorage for Storage {}
+    impl Drop for Storage {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("composited");
+        }
+    }
+    let a = acquired_client();
+    let sequence = Rc::new(RefCell::new(Vec::new()));
+    a.buffer().set_release_callback({
+        let seq = sequence.clone();
+        move || seq.borrow_mut().push("client")
+    });
+    let mut frames = OutputFrames::default();
+    frames.modeset_committed(SubmittedFrame::accepted(
+        1,
+        vec![client_plane(&a, OVERLAY)],
+        PresentationSubmission::default(),
+        Some(Box::new(Storage(sequence.clone()))),
+        true,
+    ));
+    a.buffer().on_detach(false);
+    assert!(frames.last_presented_secure());
+    frames.committed(
+        SubmittedFrame::accepted(
+            2,
+            vec![composed(55)],
+            PresentationSubmission::default(),
+            None,
+            false,
+        ),
+        SyncFence::default(),
+    );
+    assert!(sequence.borrow().is_empty());
+    assert!(complete(&mut frames, 2));
+    assert_eq!(&*sequence.borrow(), &["client", "composited"]);
+    assert!(!frames.last_presented_secure());
+}
+#[test]
+fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committed_feedback() {
+    use lawn_compositor::{
+        backend::drm::page_flip_events::DrmPageFlipSource, core::main_loop::MainLoop,
+    };
+    use std::os::unix::net::UnixDatagram;
+    let device = FakeDevice::new(vec![]);
+    let mut ctl = ScanoutController::new(
+        PrimeFramebufferImporter::new_unshared(device.clone()),
+        commit_config(),
+    );
+    let main = MainLoop::new().unwrap();
+    let (reader, writer) = UnixDatagram::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let source = DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap();
+    let a = acquired_client();
+    let b = acquired_client();
+    let frames = Rc::new(RefCell::new(OutputFrames::default()));
+    frames.borrow_mut().modeset_committed(submitted(1, &a));
+    a.buffer().on_detach(false);
+    let results = Rc::new(RefCell::new(Vec::<PresentationResult>::new()));
+    let content = Rc::new(PresentationContent::default());
+    content.add({
+        let r = results.clone();
+        move |result| r.borrow_mut().push(result.clone())
+    });
+    let mut presentation = PresentationSubmission::default();
+    presentation.add(Some(&content), true);
+    let planes = vec![client_plane(&b, PRIMARY)];
+    let mut fence = SyncFence::default();
+    let token = source
+        .submit(
+            {
+                let frames = frames.clone();
+                move |event| {
+                    frames.borrow_mut().finish_flip(2, event, true, 60., None);
+                }
+            },
+            |token| {
+                ctl.commit(
+                    &planes,
+                    false,
+                    Some(token),
+                    0,
+                    Some(&mut fence),
+                    false,
+                    None,
+                )
+            },
+        )
+        .unwrap();
+    frames.borrow_mut().committed(
+        SubmittedFrame::accepted(2, planes, presentation, None, false),
+        fence,
+    );
+    b.buffer().on_detach(false);
+    for cookie in [token.wrapping_add(100), token] {
+        let mut bytes = Vec::new();
+        bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        bytes.extend(32u32.to_ne_bytes());
+        bytes.extend(cookie.to_ne_bytes());
+        for value in [123u32, 456, 890, CRTC] {
+            bytes.extend(value.to_ne_bytes());
+        }
+        writer.send(&bytes).unwrap();
+        main.event_loop().dispatch().unwrap();
+        if cookie != token {
+            assert!(!a.buffer().is_released());
+            assert!(results.borrow().is_empty());
+        }
+    }
+    assert!(a.buffer().is_released());
+    assert!(!b.buffer().is_released());
+    assert_eq!(results.borrow().len(), 1);
+    assert!(results.borrow()[0].valid());
+}
