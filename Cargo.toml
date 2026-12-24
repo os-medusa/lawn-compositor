@@ -22,7 +22,7 @@ linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["io
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_drm", "backend_gbm"] }
 drm-ffi = "=0.9.1"
 gbm-sys = "=0.4.0"
-rustix = { version = "=1.1.7", features = ["fs", "mm", "pipe", "time"] }
+rustix = { version = "=1.1.7", features = ["event", "fs", "mm", "net", "pipe", "time"] }
 downcast-rs = "=1.2.1"
 khronos-egl = { version = "=6.0.0", features = ["dynamic"] }
 glow = "=0.16.0"
@@ -30,3 +30,9 @@ kurbo = "=0.13.2"
 linesweeper = "=0.5.0"
 # Same version already selected by Smithay; use libxkbcommon native state.
 xkbcommon = "=0.8.0"
+# Smithay's protocol transport, retaining our original compositor/Seat state.
+wayland-server = "=0.31.11"
+wayland-backend = { version = "=0.3.17", features = ["libwayland_server_1_23"] }
+
+[dev-dependencies]
+wayland-client = "=0.31.11"

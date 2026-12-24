@@ -1331,3 +1331,13 @@ serial identity), and Xwayland bridge remain separate.
 Top-level compositor frame-scheduler connection and protocol transport
 are still pending; animation geometry and texture ownership are verified
 with supplied frame times, not a live rendered desktop session.
+
+## Stage 82 — Real Wayland server and client lifetime
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/server.h/.cpp, client_tracker.h/.cpp, scoped_wl.h (display and clients) | src/wayland/server.rs; src/wayland/client_tracker.rs | Uses Smithay's actual wayland-rs native server (0.31.11, Rust backend 0.3.17 with buffer-size API, MIT notice), no duplicate compositor or Seat. One generic Display and protocol state, native aggregate readiness fd for Display/listeners, existing Toolkit EventLoop watch and pre-wait flush. ListeningSocket owns name/lockfile; direct dispatch with timeout; original 1MiB output buffer limit; per-client flush skips destroyed clients and watches EAGAIN write readiness on close-on-exec socket duplicates until drained (Rust backend otherwise polls only read). Actual backend ClientData initializes and removes IDs before resource destruction, weak tracker may be outlived, stable non-reused Recipient for the existing Seat selection. Typed weak display reference rather than raw global pointer map. Per-client initially-hidden flag, output origin callable, scale/cursor fallback cleared on destruction. Explicit shutdown kills clients and drains native resource destruction even if a DisplayHandle is retained; reentrant flush during dispatch deferred until native borrow released. |
+| tests/wayland_server_test.cpp, tests/client_tracker_test.cpp (lifecycle) | tests/wayland_server.rs | Seven executed real wire tests on UnixStream pairs: empty registry via native Toolkit loop and direct dispatch, non-reused client identity/scale, weak display lifetime, actual output resource destruction before flush and shutdown, tracker outlived by client, real backpressured burst and write readiness. Two original named-socket scenarios are opt-in ignored because filesystem AF_UNIX bind returns EPERM in this cloud even with escalated test execution. Run locally with cargo test --test wayland_server -- --ignored; not claimed verified. |
+
+Wire globals for actual compositor/Seat and serial tracker remain to be
+attached. No live system compositor is launched.

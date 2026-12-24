@@ -1,0 +1,493 @@
+// Copyright 2015 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+//
+// Upstream: chromium/src/components/exo/wayland/server.cc
+//           chromium/src/components/exo/wayland/wayland_watcher.cc
+// Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
+
+//! Original Wayland transport attached to the existing native Toolkit loop.
+//! Uses Smithay's wayland-rs Display/socket/resource ownership, not a second
+//! compositor, Seat or SHM implementation. The aggregate readiness fd carries
+//! both native Display and listening sockets, just like wl_event_loop_get_fd.
+use super::client_tracker::ClientTracker;
+use crate::{clipboard::selection::Recipient, core::client_work::ClientWorkScope};
+use lawn_toolkit::base::{auto_reset::ScopeGuard, event_loop::EventLoop, geometry::Point};
+use rustix::{event::epoll, time::Timespec};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    io,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Duration,
+};
+use wayland_server::{
+    Client, Display, DisplayHandle, ListeningSocket,
+    backend::{ClientData, ClientId, DisconnectReason},
+};
+
+struct LoopHook {
+    event_loop: Weak<EventLoop>,
+    watch: u64,
+    prepare: u64,
+}
+impl Drop for LoopHook {
+    fn drop(&mut self) {
+        if let Some(event_loop) = self.event_loop.upgrade() {
+            event_loop.remove_prepare_hook(self.prepare);
+            event_loop.unwatch(self.watch);
+        }
+    }
+}
+#[derive(Default)]
+struct ClientSettings {
+    initially_hidden: bool,
+    output_origin: Option<Rc<dyn Fn() -> Point>>,
+    scale: Option<f64>,
+    cursor_scale: Option<f64>,
+}
+struct ClientWrite {
+    fd: UnixStream,
+    watched: bool,
+}
+/// Typed display-to-server association replaces the global map of raw
+/// wl_display pointers. It never prolongs the server's lifetime.
+pub struct DisplayReference<S: 'static> {
+    owner: Weak<Server<S>>,
+}
+impl<S: 'static> DisplayReference<S> {
+    pub fn handle(&self) -> Option<DisplayHandle> {
+        self.owner.upgrade().map(|server| server.handle())
+    }
+    pub fn server(&self) -> Option<Rc<Server<S>>> {
+        self.owner.upgrade()
+    }
+}
+
+/// Generic dispatch state is the application's actual protocol state. Native
+/// callbacks receive &mut S from wayland-rs; they must not reborrow it through
+/// a global pointer. The immutable transport handle is separately available.
+pub struct Server<S: 'static> {
+    // Display drops before the tracker/settings, while child resources die.
+    display: RefCell<Display<S>>,
+    tracker: ClientTracker,
+    state: RefCell<S>,
+    display_handle: DisplayHandle,
+    epoll: std::os::fd::OwnedFd,
+    sockets: RefCell<Vec<ListeningSocket>>,
+    socket_name: RefCell<String>,
+    hook: RefCell<Option<LoopHook>>,
+    settings: RefCell<HashMap<ClientId, ClientSettings>>,
+    writes: RefCell<HashMap<ClientId, ClientWrite>>,
+    closed: Cell<bool>,
+    dispatching: Cell<bool>,
+    flushing: Cell<bool>,
+    flush_requested: Cell<bool>,
+    last_error: RefCell<Option<io::Error>>,
+}
+impl<S: 'static> Server<S> {
+    pub fn new(state: S) -> io::Result<Rc<Self>> {
+        let display = Display::<S>::new().map_err(io::Error::other)?;
+        let display_handle = display.handle();
+        // Same source default, so a GTK client can process bursts without
+        // being disconnected at the backend's usual 4KiB output limit.
+        display_handle
+            .backend_handle()
+            .set_default_max_buffer_size(1024 * 1024);
+        let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+        epoll::add(
+            &epoll,
+            &display,
+            epoll::EventData::new_u64(0),
+            epoll::EventFlags::IN,
+        )?;
+        Ok(Rc::new(Self {
+            display: RefCell::new(display),
+            tracker: ClientTracker::new(),
+            state: RefCell::new(state),
+            display_handle,
+            epoll,
+            sockets: RefCell::default(),
+            socket_name: RefCell::default(),
+            hook: RefCell::default(),
+            settings: RefCell::default(),
+            writes: RefCell::default(),
+            closed: Cell::new(false),
+            dispatching: Cell::new(false),
+            flushing: Cell::new(false),
+            flush_requested: Cell::new(false),
+            last_error: RefCell::default(),
+        }))
+    }
+    pub fn display(self: &Rc<Self>) -> DisplayReference<S> {
+        DisplayReference {
+            owner: Rc::downgrade(self),
+        }
+    }
+    pub fn handle(&self) -> DisplayHandle {
+        self.display_handle.clone()
+    }
+    pub fn file_descriptor(&self) -> BorrowedFd<'_> {
+        self.epoll.as_fd()
+    }
+    pub fn socket_name(&self) -> String {
+        self.socket_name.borrow().clone()
+    }
+    /// Use the session runtime directory. Tests use the explicit private
+    /// directory variant without changing process-global environment.
+    pub fn add_socket(&self, name: &str) -> io::Result<()> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|s| !s.is_empty())
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.add_socket_in(Path::new(&dir), name)
+    }
+    pub fn add_socket_in(&self, runtime_dir: &Path, name: &str) -> io::Result<()> {
+        if self.closed.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.hook.borrow().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Wayland transport already started",
+            ));
+        }
+        if !runtime_dir.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let bind = |name: &str| {
+            let path = PathBuf::from(runtime_dir).join(name);
+            ListeningSocket::bind_absolute(path)
+        };
+        let (socket, name) = if name.is_empty() {
+            let mut found = None;
+            for index in 0..32 {
+                let name = format!("wayland-{index}");
+                match bind(&name) {
+                    Ok(socket) => {
+                        found = Some((socket, name));
+                        break;
+                    }
+                    Err(wayland_server::BindError::AlreadyInUse) => continue,
+                    Err(other) => return Err(io::Error::other(other)),
+                }
+            }
+            found.ok_or(io::ErrorKind::AddrInUse)?
+        } else {
+            (bind(name).map_err(io::Error::other)?, name.to_owned())
+        };
+        epoll::add(
+            &self.epoll,
+            &socket,
+            epoll::EventData::new_u64(1),
+            epoll::EventFlags::IN,
+        )?;
+        self.sockets.borrow_mut().push(socket);
+        *self.socket_name.borrow_mut() = name;
+        Ok(())
+    }
+    pub fn start(self: &Rc<Self>) -> io::Result<()> {
+        let event_loop = EventLoop::current().ok_or(io::ErrorKind::NotConnected)?;
+        self.start_on(&event_loop)
+    }
+    pub fn start_on(self: &Rc<Self>, event_loop: &Rc<EventLoop>) -> io::Result<()> {
+        if self.closed.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.hook.borrow().is_some() {
+            return Ok(());
+        }
+        let weak = Rc::downgrade(self);
+        let watch = event_loop.watch(&self.epoll, libc::EPOLLIN as u32, move |_, _| {
+            if let Some(server) = weak.upgrade() {
+                if let Err(error) = server.dispatch(Duration::ZERO).and_then(|_| server.flush()) {
+                    *server.last_error.borrow_mut() = Some(error);
+                }
+            }
+        })?;
+        let weak = Rc::downgrade(self);
+        let prepare = event_loop.add_prepare_hook(move |_| {
+            if let Some(server) = weak.upgrade() {
+                if let Err(error) = server.flush() {
+                    *server.last_error.borrow_mut() = Some(error);
+                }
+            }
+        });
+        *self.hook.borrow_mut() = Some(LoopHook {
+            event_loop: Rc::downgrade(event_loop),
+            watch,
+            prepare,
+        });
+        Ok(())
+    }
+    pub fn stop(&self) {
+        self.hook.borrow_mut().take();
+    }
+    pub fn last_error(&self) -> Option<io::Error> {
+        self.last_error.borrow_mut().take()
+    }
+    pub fn insert_client(&self, stream: UnixStream) -> io::Result<Client> {
+        self.insert_client_with_data(stream, Arc::new(()))
+    }
+    pub fn insert_client_with_data(
+        &self,
+        stream: UnixStream,
+        data: Arc<dyn ClientData>,
+    ) -> io::Result<Client> {
+        if self.closed.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        // The Rust backend polls readable sockets. A close-on-exec dup is
+        // watched only on EAGAIN so pending output wakes the existing loop
+        // when a slow client starts reading, matching libwayland's watcher.
+        let fd = stream.try_clone()?;
+        let client = self
+            .handle()
+            .insert_client(stream, self.tracker.client_data_with(data))?;
+        self.writes
+            .borrow_mut()
+            .insert(client.id(), ClientWrite { fd, watched: false });
+        Ok(client)
+    }
+    fn remove_dead_clients(&self) {
+        self.settings
+            .borrow_mut()
+            .retain(|client, _| !self.tracker.is_client_destroyed(client));
+        self.writes.borrow_mut().retain(|client, write| {
+            if self.tracker.is_client_destroyed(client) {
+                if write.watched {
+                    let _ = epoll::delete(&self.epoll, &write.fd);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    fn watch_write(&self, client: &ClientId, watch: bool) -> io::Result<()> {
+        if let Some(write) = self.writes.borrow_mut().get_mut(client) {
+            if watch && !write.watched {
+                epoll::add(
+                    &self.epoll,
+                    &write.fd,
+                    epoll::EventData::new_u64(2),
+                    epoll::EventFlags::OUT,
+                )?;
+                write.watched = true;
+            } else if !watch && write.watched {
+                epoll::delete(&self.epoll, &write.fd)?;
+                write.watched = false;
+            }
+        }
+        Ok(())
+    }
+    pub fn dispatch(&self, timeout: Duration) -> io::Result<usize> {
+        if self.closed.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.dispatching.get() || self.flushing.get() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut display = self
+            .display
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.dispatching.set(true);
+        let dispatching = ScopeGuard::new(|| self.dispatching.set(false));
+        let _client_work = ClientWorkScope::new();
+        let timeout = Timespec {
+            tv_sec: timeout.as_secs().min(i64::MAX as u64) as i64,
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        let mut events = Vec::with_capacity(8);
+        match epoll::wait(
+            &self.epoll,
+            rustix::buffer::spare_capacity(&mut events),
+            Some(&timeout),
+        ) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Native socket API is nonblocking; accept until empty. Same one
+        // Display and client tracker are used for all listening sockets.
+        for socket in self.sockets.borrow().iter() {
+            while let Some(stream) = socket.accept()? {
+                self.insert_client(stream)?;
+            }
+        }
+        let result = display.dispatch_clients(&mut state);
+        drop(display);
+        drop(state);
+        drop(dispatching);
+        self.remove_dead_clients();
+        if self.flush_requested.replace(false) {
+            self.flush()?;
+        }
+        result
+    }
+    /// Check live client identity before flushing each client. During an
+    /// object destruction callback record the request and flush as soon as
+    /// native dispatch releases its borrow, not through a second backend lock.
+    pub fn flush(&self) -> io::Result<()> {
+        if self.closed.get() {
+            return Ok(());
+        }
+        if self.dispatching.get() || self.flushing.get() {
+            self.flush_requested.set(true);
+            return Ok(());
+        }
+        self.flushing.set(true);
+        let _flush = ScopeGuard::new(|| self.flushing.set(false));
+        self.flush_requested.set(false);
+        let mut handle = self.display_handle.backend_handle();
+        for client in self.tracker.clients() {
+            if !self.tracker.is_client_destroyed(&client) {
+                match handle.flush(Some(client.clone())) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.watch_write(&client, true)?
+                    }
+                    // Source does not abort a different client's flush due
+                    // to a disconnected or otherwise failed recipient.
+                    _ => self.watch_write(&client, false)?,
+                }
+            }
+        }
+        self.remove_dead_clients();
+        Ok(())
+    }
+    pub fn shutdown(&self) -> io::Result<()> {
+        if self.closed.get() {
+            return Ok(());
+        }
+        if self.dispatching.get() || self.flushing.get() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut display = self
+            .display
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.closed.set(true);
+        self.stop();
+        self.sockets.borrow_mut().clear();
+        self.writes.borrow_mut().clear();
+        let clients = self.tracker.clients();
+        let handle = self.display_handle.backend_handle();
+        for id in &clients {
+            handle.kill_client(id.clone(), DisconnectReason::ConnectionClosed);
+        }
+        // The Rust backend's single client dispatch drains pending
+        // destructors even if the client has just been marked killed.
+        let _client_work = ClientWorkScope::new();
+        for id in clients {
+            let _ = display.backend().dispatch_single_client(&mut state, id);
+        }
+        self.settings.borrow_mut().clear();
+        Ok(())
+    }
+    pub fn tracked_client_count(&self) -> usize {
+        self.tracker.tracked_client_count()
+    }
+    pub fn is_client_destroyed(&self, client: &ClientId) -> bool {
+        self.tracker.is_client_destroyed(client)
+    }
+    pub fn recipient(&self, client: &ClientId) -> Option<Recipient> {
+        self.tracker.recipient(client)
+    }
+    pub fn clients(&self) -> Vec<ClientId> {
+        self.tracker.clients()
+    }
+    pub fn with_state<R>(&self, read: impl FnOnce(&S) -> R) -> io::Result<R> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        Ok(read(&state))
+    }
+    pub fn with_state_mut<R>(&self, edit: impl FnOnce(&mut S) -> R) -> io::Result<R> {
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        Ok(edit(&mut state))
+    }
+    fn update_client(&self, client: &ClientId, f: impl FnOnce(&mut ClientSettings)) {
+        if !self.is_client_destroyed(client) {
+            f(self
+                .settings
+                .borrow_mut()
+                .entry(client.clone())
+                .or_default());
+        }
+    }
+    pub fn set_client_surfaces_initially_hidden(&self, client: &ClientId, hidden: bool) {
+        self.update_client(client, |s| s.initially_hidden = hidden);
+    }
+    pub fn client_surfaces_initially_hidden(&self, client: &ClientId) -> bool {
+        !self.is_client_destroyed(client)
+            && self
+                .settings
+                .borrow()
+                .get(client)
+                .is_some_and(|s| s.initially_hidden)
+    }
+    pub fn set_output_origin(&self, client: &ClientId, origin: Option<Rc<dyn Fn() -> Point>>) {
+        self.update_client(client, |s| s.output_origin = origin);
+    }
+    pub fn output_origin(&self, client: &ClientId) -> Point {
+        if self.is_client_destroyed(client) {
+            return Point::default();
+        }
+        let origin = self
+            .settings
+            .borrow()
+            .get(client)
+            .and_then(|s| s.output_origin.clone());
+        origin.map(|f| f()).unwrap_or_default()
+    }
+    pub fn set_client_scale(&self, client: &ClientId, scale: f64) {
+        self.update_client(client, |s| s.scale = (scale != 1.0).then_some(scale));
+    }
+    pub fn client_scale(&self, client: &ClientId) -> f64 {
+        if self.is_client_destroyed(client) {
+            return 1.0;
+        }
+        self.settings
+            .borrow()
+            .get(client)
+            .and_then(|s| s.scale)
+            .unwrap_or(1.0)
+    }
+    pub fn set_cursor_scale(&self, client: &ClientId, scale: f64) {
+        self.update_client(client, |s| s.cursor_scale = (scale > 0.0).then_some(scale));
+    }
+    pub fn cursor_scale(&self, client: &ClientId) -> f64 {
+        if self.is_client_destroyed(client) {
+            return 1.0;
+        }
+        let scale = self
+            .settings
+            .borrow()
+            .get(client)
+            .and_then(|s| s.cursor_scale);
+        scale.unwrap_or_else(|| self.client_scale(client))
+    }
+}
+impl<S: 'static> Drop for Server<S> {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}

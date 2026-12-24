@@ -659,8 +659,8 @@ src/toolkit/toolkit_host.h	pending	-
 src/tools/displayctl.cpp	pending	-
 src/tools/displayctl_hdr.h	pending	-
 src/tools/screenshot.cpp	pending	-
-src/wayland/client_tracker.cpp	pending	-
-src/wayland/client_tracker.h	pending	-
+src/wayland/client_tracker.cpp	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
+src/wayland/client_tracker.h	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
 src/wayland/idle_inhibition.cpp	pending	-
 src/wayland/idle_inhibition.h	pending	-
 src/wayland/input_method_launcher.cpp	pending	-
@@ -767,13 +767,13 @@ src/wayland/protocols/zwp_relative_pointer_manager.cpp	pending	-
 src/wayland/protocols/zwp_relative_pointer_manager.h	pending	-
 src/wayland/protocols/zwp_text_input_v1.cpp	pending	-
 src/wayland/resource_reference.h	pending	-
-src/wayland/scoped_wl.h	pending	-
+src/wayland/scoped_wl.h	partial	wayland-rs Display/ListeningSocket/resource handles and native Rust owned FDs replace raw manual Wayland destruction; other protocol types not yet integrated
 src/wayland/security_delegate.cpp	pending	-
 src/wayland/security_delegate.h	pending	-
 src/wayland/serial_tracker.cpp	pending	-
 src/wayland/serial_tracker.h	pending	-
-src/wayland/server.cpp	pending	-
-src/wayland/server.h	pending	-
+src/wayland/server.cpp	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker and real named socket test pending
+src/wayland/server.h	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker and real named socket test pending
 src/wayland/server_util.cpp	pending	-
 src/wayland/server_util.h	pending	-
 src/wayland/shell_control_channel.cpp	pending	-
@@ -899,7 +899,7 @@ tests/capture_dmabuf_gbm_test.cpp	partial	src/render/gl_render_pass.rs — four 
 tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture repetition, letterbox/transform and delayed readback; tests/hdr_color_pipeline.rs includes original PQ scene SDR capture; copied output source case also tested; remaining cases forthcoming
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-
-tests/client_tracker_test.cpp	pending	-
+tests/client_tracker_test.cpp	partial	tests/wayland_server.rs — native lifecycle and destruction order verified; clientRect to be ported with server_util
 tests/clipboard_protocol_test.cpp	pending	-
 tests/clipboard_test_util.h	pending	-
 tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
@@ -1105,7 +1105,7 @@ tests/visuals/toolkit_client.cpp	pending	-
 tests/vt_switch_test.cpp	pending	-
 tests/wallpaper_pixel_test.cpp	pending	-
 tests/wayland_protocol_test.cpp	pending	-
-tests/wayland_server_test.cpp	pending	-
+tests/wayland_server_test.cpp	partial	tests/wayland_server.rs — native socketpair registry and native loop, client scale/identity, shutdown, reentrant destruction flush and actual output backpressure; named socket bind blocked by cloud
 tests/window_animation_test.cpp	partial	tests/window_animation.rs — 21 source state/cache/transition and native snapshot/landing/backdrop cases; remaining cases with full WM/host pending
 tests/window_debug_service_test.cpp	pending	-
 tests/window_hints_protocol_test.cpp	pending	-

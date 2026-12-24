@@ -16,7 +16,9 @@ hierarchy, presentation tracking, Toolkit event-loop fence watches, original
 glass/damage parameters, parent-owned scene nodes and surface-to-scene
 texture updates, per-output damage and presentation occlusion. Smithay 0.7.1
 ([MIT license](LICENSE.smithay), default features disabled) supplies the
-recognized DMA-BUF plane ownership and DRM FourCC types. Production
+recognized DMA-BUF plane ownership and DRM FourCC types. Smithay's
+wayland-rs transport (pinned 0.31.11; [MIT license](LICENSE.wayland-rs))
+provides the native server and client lifetime. Production
 GPU rendering, EGL import, native GPUI host and live Wayland backend
 remain incomplete; reuse Smithay components where they preserve the original
 behavior.
