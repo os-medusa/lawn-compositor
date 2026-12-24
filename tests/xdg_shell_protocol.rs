@@ -70,6 +70,43 @@ use wayland_protocols::xdg::{
     },
 };
 
+mod placement_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/cutefish-window-placement-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/cutefish-window-placement-v1.xml");
+}
+impl Dispatch<placement_wire::cutefish_window_placement_v1::CutefishWindowPlacementV1, ()>
+    for State
+{
+    fn event(
+        s: &mut Self,
+        _: &placement_wire::cutefish_window_placement_v1::CutefishWindowPlacementV1,
+        e: placement_wire::cutefish_window_placement_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let placement_wire::cutefish_window_placement_v1::Event::Position { surface, x, y } = e;
+        s.events
+            .push(Event::Placement(surface.id().protocol_id(), x, y));
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
     Ping(u32),
@@ -88,6 +125,7 @@ enum Event {
     Token(u32, String),
     ExportHandle(u32, String),
     ImportDestroyed(u32),
+    Placement(u32, i32, i32),
 }
 #[derive(Default)]
 struct State {
@@ -2177,4 +2215,148 @@ fn native_foreign_rejects_non_toplevel_export_and_child() {
         client.join().unwrap();
         f.drain();
     }
+}
+
+#[test]
+fn native_placement_trusted_registry_only_and_actual_window_positions() {
+    use lawn_compositor::wayland::{
+        privileged_client::PrivilegedClients,
+        protocols::window_placement::create_window_placement_global,
+    };
+    use lawn_compositor::wm::placement::MINIMUM_ON_SCREEN_AREA;
+    let f = Fixture::new();
+    let privileged = PrivilegedClients::new(&f.server);
+    create_window_placement_global(&f.server, &f.manager, &privileged).unwrap();
+    let ordinary = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let ordinary_client = thread::spawn(move || {
+        let c = Client::new(ordinary);
+        let globals = c.globals.contents().clone_list();
+        tx.send(
+            globals
+                .iter()
+                .any(|g| g.interface == "cutefish_window_placement_v1"),
+        )
+        .unwrap();
+    });
+    assert!(!f.recv(&rx));
+    ordinary_client.join().unwrap();
+    f.drain();
+    let (a, peer) = UnixStream::pair().unwrap();
+    privileged.adopt_shell_connection(a).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let placement: placement_wire::cutefish_window_placement_v1::CutefishWindowPlacementV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let t = c.top();
+        t.t.set_app_id("org.medusa.test".into());
+        placement.set_position(&t.surface, 40, 60);
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 300, 200);
+        c.checkpoint(&tx, &permit);
+        let id = t.surface.id().protocol_id();
+        assert!(c.state.events.contains(&Event::Placement(id, 40, 60)));
+        placement.set_position(&t.surface, 200, 100);
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::Placement(id, 200, 100)));
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::Placement(id, 120, 80)));
+        placement.set_position(&t.surface, 5000, 5000);
+        c.checkpoint(&tx, &permit);
+        let last = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| {
+                if let Event::Placement(_, x, y) = e {
+                    Some((*x, *y))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(last.0 <= 1280 - MINIMUM_ON_SCREEN_AREA && last.1 <= 800 - MINIMUM_ON_SCREEN_AREA);
+        t.t.set_maximized();
+        c.checkpoint(&tx, &permit);
+        placement.set_position(&t.surface, 100, 100);
+        c.checkpoint(&tx, &permit);
+        placement.destroy();
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    assert_eq!(w.bounds(), Rect::new(40, 60, 300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.bounds(), Rect::new(200, 100, 300, 200));
+    f.dispatcher
+        .mutate(|t| w.set_bounds(t, Rect::new(120, 80, 300, 200)))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.bounds(), Rect::new(120, 80, 300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(
+        w.bounds().x() <= 1280 - MINIMUM_ON_SCREEN_AREA
+            && w.bounds().y() <= 800 - MINIMUM_ON_SCREEN_AREA
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let max = w.bounds();
+    assert_eq!(w.state_type(), WindowStateType::Maximized);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(w.bounds(), max);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_placement_initial_offscreen_request_is_clamped() {
+    use lawn_compositor::wayland::{
+        privileged_client::PrivilegedClients,
+        protocols::window_placement::create_window_placement_global,
+    };
+    use lawn_compositor::wm::placement::MINIMUM_ON_SCREEN_AREA;
+    let f = Fixture::new();
+    let privileged = PrivilegedClients::new(&f.server);
+    create_window_placement_global(&f.server, &f.manager, &privileged).unwrap();
+    let (a, peer) = UnixStream::pair().unwrap();
+    privileged.adopt_shell_connection(a).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let p: placement_wire::cutefish_window_placement_v1::CutefishWindowPlacementV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let t = c.top();
+        p.set_position(&t.surface, -5000, -5000);
+        t.surface.commit();
+        c.sync();
+        c.ack_attach(&t.surface, &t.x, 300, 200);
+        c.checkpoint(&tx, &permit);
+        p.destroy();
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    assert!(w.bounds().y() >= 0 && w.bounds().right() >= MINIMUM_ON_SCREEN_AREA);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
 }

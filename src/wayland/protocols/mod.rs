@@ -14,6 +14,7 @@ mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
 mod wayland_touch_delegate;
 pub mod window_hints;
+pub mod window_placement;
 pub mod wl_compositor;
 pub mod wl_data_device_manager;
 pub mod wl_output;
@@ -57,6 +58,8 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    next_placement_global: u64,
+    placement_globals: HashMap<u64, Rc<window_placement::Placement>>,
     next_activation_global: u64,
     activation_globals: HashMap<u64, Rc<xdg_activation::XdgActivation>>,
     activation_bindings: HashMap<ObjectId, Rc<xdg_activation::XdgActivation>>,
@@ -123,6 +126,8 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            next_placement_global: 0,
+            placement_globals: HashMap::new(),
             next_activation_global: 0,
             activation_globals: HashMap::new(),
             activation_bindings: HashMap::new(),

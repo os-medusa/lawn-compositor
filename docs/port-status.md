@@ -1716,3 +1716,12 @@ register the native global and use the actual existing WindowManager.
 
 Explicit registration in the isolated native integration fixture; production
 registration still depends on the compositor host.
+
+## Stage 116 — Native trusted Window Placement
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/cutefish-window-placement-v1.xml; src/wayland/protocols/window_placement.cpp/.h | protocols/cutefish-window-placement-v1.xml; src/wayland/protocols/window_placement.rs | Exact source XML, generated native server global, existing native PrivilegeGate filters untrusted registry clients and rechecks actual trusted session identity. Source requested-position metadata before window mapping and actual WindowManager move for mapped normal windows; existing placement/clamp/state policy. Actual manager add/move observer sends window geometry top-left to the owning authorized client only. |
+| tests/xdg_shell_protocol_test.cpp (placement subset) | tests/xdg_shell_protocol.rs | Two native socketpair regressions: registry authorization, actual trusted shell connection, pre-map placement, wire position events on client and manager movement, mapped and initial offscreen visibility clamp, maximized window ignores placement. |
+
+Production registration remains separate from this native integration fixture.
