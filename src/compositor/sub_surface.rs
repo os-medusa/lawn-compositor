@@ -838,6 +838,10 @@ impl SurfaceHierarchy {
                 .is_none_or(|p| self.effectively_visible(p))
     }
 
+    pub fn is_hidden(&self, id: SurfaceId) -> bool {
+        self.surfaces.get(&id).is_some_and(|s| s.hidden)
+    }
+
     pub fn set_hidden(&mut self, id: SurfaceId, hidden: bool) {
         if let Some(s) = self.surfaces.get_mut(&id) {
             s.hidden = hidden;

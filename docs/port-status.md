@@ -1218,3 +1218,13 @@ separate; no custom XKB or libinput reimplementation.
 | tests/input_test.cpp (hit-testing model cases); tests/touchpad_click_test.cpp | tests/input_hit_test.rs; tests/touchpad_click.rs | Nine tests use actual committed SHM/surface and scene hierarchy, cropped/scaled viewport, parent/child stack/input regions, capture/blocked/hidden/noninteractive layers, IME priority and restricted root; original recorded physical contact vectors and ellipse boundary. Actual Seat/client event and hardware touchpad tests remain pending. |
 
 No live desktop/hardware input verification claimed.
+
+## Stage 73 — Pointer constraints model and surface lifetime
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/pointer_constraint_delegate.h; src/input/pointer_constraints.h/.cpp | src/input/pointer_constraint_delegate.rs; src/input/pointer_constraints.rs; src/compositor/sub_surface.rs | Source one constraint per surface, single active lock/confine, mapped/hidden/pointer focus/focused root/session gate/drag/shutdown policy and initial effective-region containment. Original persistent/one-shot and duplicate/defunct callback lifecycle, actual synchronous SurfaceHierarchy observer registration/destruction, safe weak protocol delegate IDs instead of raw resource pointers. User-break refuses subsequent capture until click on a constrained surface. Source cursor hint warp in global coordinates when removing/breaking lock; callback may reenter update without retained map borrow. Effective region intersects committed local input; original floor and 1/256 inset, nearest rectangle selected by current point. Seat supplies original read-only context and warp; no independent focus state or fake input stack. Explicit shutdown unregisters, weak expiry is safe if owner drops unexpectedly. |
+| tests/pointer_constraints.rs (source model/seat protocol contracts) | tests/pointer_constraints.rs | Six tests on actual mapped SHM surfaces and hierarchy observer, eligibility incl secure gate/same root, persistent break/repermit, precise confinement/input intersection, hint removal/reentrant warp, duplicate/one-shot/surface destruction. |
+
+Live Seat, Wayland pointer-constraint protocol objects and physical pointer
+warp delivery remain separate integration work; no live test claimed.

@@ -6,6 +6,8 @@ pub mod hit_test;
 pub mod key_translator;
 pub mod keyboard_modifier_layout;
 pub mod pointer_acceleration;
+pub mod pointer_constraint_delegate;
+pub mod pointer_constraints;
 pub mod session_gate;
 pub mod touchpad_click;
 pub mod types;

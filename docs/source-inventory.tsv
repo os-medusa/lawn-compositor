@@ -242,9 +242,9 @@ src/input/pointer.cpp	pending	-
 src/input/pointer.h	pending	-
 src/input/pointer_acceleration.cpp	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
 src/input/pointer_acceleration.h	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
-src/input/pointer_constraint_delegate.h	pending	-
-src/input/pointer_constraints.cpp	pending	-
-src/input/pointer_constraints.h	pending	-
+src/input/pointer_constraint_delegate.h	implemented	src/input/pointer_constraint_delegate.rs — original lock/confine delegate interface and persistent lifecycle
+src/input/pointer_constraints.cpp	implemented	src/input/pointer_constraints.rs — original state policy, actual SurfaceHierarchy observer, region clamp, hint warp, one-shot/persistent lifetime; Seat context connection pending
+src/input/pointer_constraints.h	implemented	src/input/pointer_constraints.rs — original state policy, actual SurfaceHierarchy observer, region clamp, hint warp, one-shot/persistent lifetime; Seat context connection pending
 src/input/pointer_delegate.h	pending	-
 src/input/pointer_gesture_delegate.h	pending	-
 src/input/relative_pointer_delegate.h	pending	-
