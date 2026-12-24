@@ -354,7 +354,13 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
             _ => {}
         }
     }
-    fn destroyed(state: &mut Self, _: ClientId, _: &wl_surface::WlSurface, data: &SurfaceData) {
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        resource: &wl_surface::WlSurface,
+        data: &SurfaceData,
+    ) {
+        state.foreign_surface_destroying(resource);
         if let Some(id) = data.0 {
             let resources = state.surface_resources.clone();
             state.surfaces.mutate_when_idle(move |tree| {

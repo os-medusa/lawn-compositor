@@ -747,8 +747,8 @@ src/wayland/protocols/xdg_decoration.cpp	implemented	src/wayland/protocols/xdg_d
 src/wayland/protocols/xdg_decoration.h	implemented	src/wayland/protocols/xdg_decoration.rs — native v1 mode negotiation, ordering, validation, teardown, actual ShellSurface frame state; production registration pending
 src/wayland/protocols/xdg_dialog.cpp	implemented	src/wayland/protocols/xdg_dialog.rs — native v1 dialog resource, actual modality, duplicate and inert role lifetime; production registration pending
 src/wayland/protocols/xdg_dialog.h	implemented	src/wayland/protocols/xdg_dialog.rs — native v1 dialog resource, actual modality, duplicate and inert role lifetime; production registration pending
-src/wayland/protocols/xdg_foreign.cpp	pending	-
-src/wayland/protocols/xdg_foreign.h	pending	-
+src/wayland/protocols/xdg_foreign.cpp	implemented	src/wayland/protocols/xdg_foreign.rs — native v2 handle, cross-client transient parent and lifetime/invalidation, resource identity; production registration pending
+src/wayland/protocols/xdg_foreign.h	implemented	src/wayland/protocols/xdg_foreign.rs — native v2 handle, cross-client transient parent and lifetime/invalidation, resource identity; production registration pending
 src/wayland/protocols/xdg_positioner.cpp	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
 src/wayland/protocols/xdg_positioner.h	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
 src/wayland/protocols/xdg_shell.cpp	partial	src/wayland/protocols/xdg_shell.rs — generated native XDG v6, source role/positioner/configure/ping/serial/drag/popup/grab and parentless adoption; full display/host registration pending
@@ -1116,7 +1116,7 @@ tests/window_visual_toolkit_test.cpp	pending	-
 tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs, tests/wm_activation.rs, tests/wm_manager.rs, tests/wm_drag.rs — actual placement/state/activation/manager/Seat/scene, metadata/visibility and source drag/dwell/preview; full input/display/desk integration pending
 tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — native socketpair decoration ordering, mode, geometry and removal, validation, orphan and disconnect with source-style frame fixture
-tests/xdg_foreign_protocol_test.cpp	pending	-
+tests/xdg_foreign_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — real native cross-client parenting, role recreation, export invalidation, inert unknown and exact non-toplevel errors
 tests/xdg_positioner_test.cpp	implemented	tests/xdg_positioner.rs — all ten source cases grouped in six tests with exact results and anchor offset
 tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; dialog and activation native wire, token/serial/lifetime included; multi-output/full input routing pending
 tests/xdg_toplevel_drag_protocol_test.cpp	pending	-

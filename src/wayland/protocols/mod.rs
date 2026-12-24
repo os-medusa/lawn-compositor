@@ -26,6 +26,7 @@ pub mod wp_viewporter;
 pub mod xdg_activation;
 pub mod xdg_decoration;
 pub mod xdg_dialog;
+pub mod xdg_foreign;
 pub mod xdg_positioner;
 pub mod xdg_shell;
 pub mod zwp_keyboard_shortcuts_inhibit_manager;
@@ -62,6 +63,9 @@ pub struct ProtocolState {
     activation_tokens: HashMap<ObjectId, xdg_activation::TokenRequest>,
     xdg_decorations: HashMap<ObjectId, xdg_decoration::Decoration>,
     xdg_dialogs: HashMap<ObjectId, xdg_dialog::Dialog>,
+    xdg_foreign_handles: HashMap<String, ObjectId>,
+    xdg_foreign_exports: HashMap<ObjectId, xdg_foreign::Exported>,
+    xdg_foreign_imports: HashMap<ObjectId, xdg_foreign::Imported>,
     next_xdg_global: u64,
     xdg_globals: HashMap<u64, xdg_shell::Global>,
     xdg_bases: HashMap<ObjectId, Rc<xdg_shell::WmBase>>,
@@ -125,6 +129,9 @@ impl ProtocolState {
             activation_tokens: HashMap::new(),
             xdg_decorations: HashMap::new(),
             xdg_dialogs: HashMap::new(),
+            xdg_foreign_handles: HashMap::new(),
+            xdg_foreign_exports: HashMap::new(),
+            xdg_foreign_imports: HashMap::new(),
             next_xdg_global: 0,
             xdg_globals: HashMap::new(),
             xdg_bases: HashMap::new(),

@@ -1706,3 +1706,13 @@ with a test frame provider, not a live desktop frame renderer.
 Production activation registration and compositor shell integration remain
 dependent on the running compositor host; all current tests explicitly
 register the native global and use the actual existing WindowManager.
+
+## Stage 115 — Native XDG Foreign v2
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/xdg_foreign.cpp/.h | src/wayland/protocols/xdg_foreign.rs; wl_compositor.rs | Generated native exporter/importer v2 globals; original opaque 32-character hexadecimal handle using existing Toolkit UUID randomness, collision check and per-display identity. Actual cross-client toplevel parent lookup through the XDG Shell adapter, source validation, transient parent relationship, cycle rejection through ShellSurface, inert imports, cleanup of old child relationship on reassignment/importer destruction, destroyed event and relationship removal on export or root-surface destruction, safe recreation of the child's native toplevel role. Source handle stays registered until the exported object is destroyed even when its surface goes first. |
+| tests/xdg_foreign_protocol_test.cpp | tests/xdg_shell_protocol.rs | Three additional socketpair regression groups cover cross-client parenting and lifetime, manager destruction without invalidating roles, unknown inert handle, export root surface destruction and child role recreation, and rejecting non-toplevel export/child with specific native errors. |
+
+Explicit registration in the isolated native integration fixture; production
+registration still depends on the compositor host.

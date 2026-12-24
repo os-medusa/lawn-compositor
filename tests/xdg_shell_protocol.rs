@@ -23,6 +23,7 @@ use lawn_compositor::{
             },
             xdg_decoration::create_xdg_decoration_global,
             xdg_dialog::create_xdg_dialog_global,
+            xdg_foreign::create_xdg_foreign_globals,
             xdg_shell::create_xdg_shell_global,
         },
         server::Server,
@@ -63,6 +64,10 @@ use wayland_protocols::xdg::{
         zxdg_decoration_manager_v1 as dec_manager, zxdg_toplevel_decoration_v1 as dec,
     },
     dialog::v1::client::{xdg_dialog_v1 as dialog, xdg_wm_dialog_v1 as dialog_manager},
+    foreign::zv2::client::{
+        zxdg_exported_v2 as foreign_exported, zxdg_exporter_v2 as foreign_exporter,
+        zxdg_imported_v2 as foreign_imported, zxdg_importer_v2 as foreign_importer,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +86,8 @@ enum Event {
     Touch(u32, i32),
     Decoration(u32, u32),
     Token(u32, String),
+    ExportHandle(u32, String),
+    ImportDestroyed(u32),
 }
 #[derive(Default)]
 struct State {
@@ -125,6 +132,37 @@ no_events!(dec_manager, ZxdgDecorationManagerV1);
 no_events!(dialog_manager, XdgWmDialogV1);
 no_events!(dialog, XdgDialogV1);
 no_events!(act, XdgActivationV1);
+no_events!(foreign_exporter, ZxdgExporterV2);
+no_events!(foreign_importer, ZxdgImporterV2);
+impl Dispatch<foreign_exported::ZxdgExportedV2, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &foreign_exported::ZxdgExportedV2,
+        e: foreign_exported::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let foreign_exported::Event::Handle { handle } = e {
+            s.events
+                .push(Event::ExportHandle(r.id().protocol_id(), handle));
+        }
+    }
+}
+impl Dispatch<foreign_imported::ZxdgImportedV2, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &foreign_imported::ZxdgImportedV2,
+        e: foreign_imported::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let foreign_imported::Event::Destroyed = e {
+            s.events.push(Event::ImportDestroyed(r.id().protocol_id()));
+        }
+    }
+}
 impl Dispatch<act_token::XdgActivationTokenV1, ()> for State {
     fn event(
         s: &mut Self,
@@ -284,6 +322,8 @@ struct Client {
     dialogs: dialog_manager::XdgWmDialogV1,
     activation: act::XdgActivationV1,
     globals: GlobalList,
+    exporter: foreign_exporter::ZxdgExporterV2,
+    importer: foreign_importer::ZxdgImporterV2,
 }
 struct Top {
     surface: wl_surface::WlSurface,
@@ -306,6 +346,8 @@ impl Client {
             decorations: g.bind(&qh, 1..=1, ()).unwrap(),
             dialogs: g.bind(&qh, 1..=1, ()).unwrap(),
             activation: g.bind(&qh, 1..=1, ()).unwrap(),
+            exporter: g.bind(&qh, 1..=1, ()).unwrap(),
+            importer: g.bind(&qh, 1..=1, ()).unwrap(),
             globals: g,
         }
     }
@@ -460,6 +502,7 @@ impl Fixture {
         create_xdg_shell_global(&server, &manager, Duration::from_millis(30)).unwrap();
         create_xdg_decoration_global(&server.handle());
         create_xdg_dialog_global(&server.handle());
+        create_xdg_foreign_globals(&server.handle());
         let (_, activation) =
             create_xdg_activation_global_with_lifetime(&server, &manager, &seat, lifetime).unwrap();
         Self {
@@ -1947,4 +1990,191 @@ fn native_activation_bounded_store_returns_opaque_but_ineffective_extra_token() 
     go.send(String::new()).unwrap();
     client.join().unwrap();
     f.drain();
+}
+
+#[test]
+fn native_foreign_cross_client_parent_handle_lifetime_and_inert_unknown() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let other = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let parent = c.map(400, 300);
+        parent.t.set_title("exporter".into());
+        let e = c
+            .exporter
+            .export_toplevel(&parent.surface, &c.q.handle(), ());
+        c.sync();
+        let eid = e.id().protocol_id();
+        let handle = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::ExportHandle(id, h) if *id == eid => Some(h.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(handle.len(), 32);
+        assert!(handle.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut other = Client::new(other);
+        let child = other.map(200, 100);
+        child.t.set_title("importer".into());
+        let i = other
+            .importer
+            .import_toplevel(handle, &other.q.handle(), ());
+        let iid = i.id().protocol_id();
+        c.exporter.destroy();
+        other.importer.destroy();
+        i.set_parent_of(&child.surface);
+        other.checkpoint(&tx, &permit);
+        e.destroy();
+        c.sync();
+        other.checkpoint(&tx, &permit);
+        assert!(other.state.events.contains(&Event::ImportDestroyed(iid)));
+        i.set_parent_of(&child.surface);
+        other.checkpoint(&tx, &permit);
+        let importer: foreign_importer::ZxdgImporterV2 =
+            other.globals.bind(&other.q.handle(), 1..=1, ()).unwrap();
+        let unknown = importer.import_toplevel("unknown".into(), &other.q.handle(), ());
+        let uid = unknown.id().protocol_id();
+        unknown.set_parent_of(&child.surface);
+        other.checkpoint(&tx, &permit);
+        assert!(other.state.events.contains(&Event::ImportDestroyed(uid)));
+        i.destroy();
+        unknown.destroy();
+        other.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let p = ws.iter().find(|w| w.title() == "exporter").unwrap();
+    let c = ws.iter().find(|w| w.title() == "importer").unwrap();
+    assert_eq!(c.transient_parent().unwrap().id(), p.id());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(c.transient_parent().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(c.transient_parent().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(c.transient_parent().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_foreign_export_surface_destruction_and_role_recreation_safe() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let p = c.map(300, 200);
+        let mut child = c.map(100, 80);
+        child.t.set_title("child".into());
+        let ex = c.exporter.export_toplevel(&p.surface, &c.q.handle(), ());
+        c.sync();
+        let handle = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::ExportHandle(_, h) = e {
+                    Some(h.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let i = c.importer.import_toplevel(handle, &c.q.handle(), ());
+        let iid = i.id().protocol_id();
+        i.set_parent_of(&child.surface);
+        c.checkpoint(&tx, &permit);
+        child.t.destroy();
+        c.sync();
+        child.t = child.x.get_toplevel(&c.q.handle(), ());
+        child.surface.attach(None, 0, 0);
+        child.surface.commit();
+        c.sync();
+        c.ack_attach(&child.surface, &child.x, 100, 80);
+        i.set_parent_of(&child.surface);
+        c.checkpoint(&tx, &permit);
+        p.t.destroy();
+        p.x.destroy();
+        p.surface.destroy();
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::ImportDestroyed(iid)));
+        ex.destroy();
+        i.destroy();
+        child.t.destroy();
+        child.x.destroy();
+        child.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    assert!(
+        f.manager
+            .windows()
+            .iter()
+            .find(|w| w.title() == "child")
+            .unwrap()
+            .transient_parent()
+            .is_some()
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(
+        f.manager
+            .windows()
+            .iter()
+            .find(|w| w.title() == "child")
+            .unwrap()
+            .transient_parent()
+            .is_some()
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.only().transient_parent().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_foreign_rejects_non_toplevel_export_and_child() {
+    for case in 0..2 {
+        let f = Fixture::new();
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let plain = c.co.create_surface(&c.q.handle(), ());
+            if case == 0 {
+                let _e = c.exporter.export_toplevel(&plain, &c.q.handle(), ());
+            } else {
+                let i = c
+                    .importer
+                    .import_toplevel("unknown".into(), &c.q.handle(), ());
+                i.set_parent_of(&plain);
+            }
+            tx.send(c.error()).unwrap();
+        });
+        assert_eq!(
+            f.recv(&rx),
+            if case == 0 {
+                foreign_exporter::Error::InvalidSurface as u32
+            } else {
+                foreign_imported::Error::InvalidSurface as u32
+            }
+        );
+        client.join().unwrap();
+        f.drain();
+    }
 }
