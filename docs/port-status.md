@@ -63,6 +63,21 @@ backend change or new UI implementation is implied.
 Local validation: 12 tests passed (10 previous, 2 added). The headless
 Toolkit dependency builds from the pinned real revision.
 
+## Stage 3 — Linux fence and buffer lifetime
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/sync_fence.h/.cpp | src/render/sync_fence.rs | OwnedFd lifetime, CLOEXEC duplication, native poll with EINTR retry, timestamp query and native Linux sync_file merge ioctl; empty/one fence and bounded fallback preserved. Linux UAPI request numbers use linux-raw-sys; unsafe confined to the syscall module. Actual merged kernel sync_file and hardware timestamp require a DRM device; socketpairs are only poll fixtures. |
+| src/compositor/buffer.h/.cpp | src/compositor/buffer.rs | Original attach, cached attachment, copy and scanout counters; acquire fence; explicit release timeline supersession; signal releases before wl_buffer release callback, and signal outstanding releases on last shared reference destruction. Rc and scoped borrows make callback reentry possible. Actual SHM/DMA-BUF storage, pixel format, Surface and scanout interfaces not yet implemented. |
+| tests/sync_fence_test.cpp | tests/sync_fence.rs | Original invalid/duplicate/pending fence, release and scanout assertions (pollable socket fixture); added same-timeline, explicit-release-before-callback and reentry regressions. |
+| tests/buffer_test.cpp | tests/buffer.rs | Lifetime/copy assertions only; surface attachments and renderer uploads still pending. |
+
+Validation: 32 tests passed, locked check and fmt passed. No claim of hardware
+fence merging. The original bounded 100 ms failed-merge fallback is explicitly
+preserved: when merge fails and the additional fence never signals within that
+bound, only the earlier fence is retained. Review this original limitation at
+native integration before claiming safe hardware explicit-sync behavior.
+
 ## Next work
 
 1. Port the original compositor core and scene/surface commit and damage model.

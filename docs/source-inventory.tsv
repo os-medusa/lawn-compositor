@@ -108,8 +108,8 @@ src/clipboard/selection.cpp	pending	-
 src/clipboard/selection.h	pending	-
 src/clipboard/stored_source.cpp	pending	-
 src/clipboard/stored_source.h	pending	-
-src/compositor/buffer.cpp	pending	-
-src/compositor/buffer.h	pending	-
+src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters and fences; ShmBuffer implementation pending
+src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle; SHM/DMA-BUF storage and texture interfaces pending
 src/compositor/capture_source.h	pending	-
 src/compositor/compositor.cpp	pending	-
 src/compositor/compositor.h	partial	src/compositor/content_producer.rs — ContentProducer subset only
@@ -335,8 +335,8 @@ src/render/shaders/texture_fragment_shader.glsl	pending	-
 src/render/shaders/texture_vertex_shader.glsl	pending	-
 src/render/shape_mask.cpp	pending	-
 src/render/shape_mask.h	pending	-
-src/render/sync_fence.cpp	pending	-
-src/render/sync_fence.h	pending	-
+src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
+src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UAPI and fd lifetime; real DRM sync files not tested
 src/render/texture.h	pending	-
 src/scene/animation_types.h	pending	-
 src/scene/damage_tracker.h	pending	-
@@ -893,7 +893,7 @@ tests/accelerator_test_fixture.h	pending	-
 tests/applications_service_test.cpp	pending	-
 tests/auth_controller_test.cpp	pending	-
 tests/auth_ui_test.cpp	pending	-
-tests/buffer_test.cpp	pending	-
+tests/buffer_test.cpp	partial	tests/buffer.rs — attachment/copy/release lifecycle; actual Surface integration pending
 tests/capture_dmabuf_gbm_test.cpp	pending	-
 tests/capture_pixel_test.cpp	pending	-
 tests/check_translation_template.py	pending	-
@@ -1088,7 +1088,7 @@ tests/surface_blur_protocol_test.cpp	pending	-
 tests/surface_test.cpp	pending	-
 tests/switcher_gpu_pixel_test.cpp	pending	-
 tests/switcher_view_test.cpp	pending	-
-tests/sync_fence_test.cpp	pending	-
+tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture groups and reentrant releases; hardware tests pending
 tests/temporary_directory.h	pending	-
 tests/text_test.cpp	pending	-
 tests/texture_grid_test.cpp	pending	-

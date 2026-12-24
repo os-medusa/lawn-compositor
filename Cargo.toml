@@ -12,7 +12,10 @@ repository = "https://github.com/os-medusa/lawn-compositor"
 path = "src/lib.rs"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false }
+libc = "=0.2.192"
+linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ioctl", "std"] }

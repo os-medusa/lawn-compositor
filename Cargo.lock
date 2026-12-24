@@ -671,6 +671,8 @@ name = "lawn-compositor"
 version = "0.1.0"
 dependencies = [
  "lawn-toolkit",
+ "libc",
+ "linux-raw-sys",
 ]
 
 [[package]]
