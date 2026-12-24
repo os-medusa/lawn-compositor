@@ -265,8 +265,8 @@ src/input/touchscreen_settings.cpp	pending	-
 src/input/touchscreen_settings.h	pending	-
 src/input/types.cpp	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
 src/input/types.h	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
-src/input/xkb_tracker.cpp	pending	-
-src/input/xkb_tracker.h	pending	-
+src/input/xkb_tracker.cpp	implemented	src/input/xkb_tracker.rs — native xkbcommon 0.8.0 (same as Smithay), shared keymap, group/layout/lock handling, effective/base/shifted/Latin shortcut syms and keystroke; tested real layouts
+src/input/xkb_tracker.h	implemented	src/input/xkb_tracker.rs — native xkbcommon 0.8.0 (same as Smithay), shared keymap, group/layout/lock handling, effective/base/shifted/Latin shortcut syms and keystroke; tested real layouts
 src/ipc/display_config_service.cpp	pending	-
 src/ipc/display_config_service.h	pending	-
 src/ipc/display_dbus_types.cpp	pending	-
@@ -1120,7 +1120,7 @@ tests/xdg_foreign_protocol_test.cpp	pending	-
 tests/xdg_positioner_test.cpp	pending	-
 tests/xdg_shell_protocol_test.cpp	pending	-
 tests/xdg_toplevel_drag_protocol_test.cpp	pending	-
-tests/xkb_tracker_test.cpp	pending	-
+tests/xkb_tracker_test.cpp	ported	tests/xkb_tracker.rs — actual libxkbcommon native layouts, environment ignore, modifier/lock/group and keystroke cases; shared map preparation and held lock release
 tests/xwayland/x11_client.cpp	pending	-
 tests/xwayland_runtime_test.cpp	pending	-
 tests/xwayland_test.cpp	pending	-

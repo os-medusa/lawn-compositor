@@ -897,6 +897,7 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "rustix 1.1.7",
  "smithay",
+ "xkbcommon",
 ]
 
 [[package]]

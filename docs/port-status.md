@@ -1187,3 +1187,13 @@ remain separate work.
 
 No physical mouse/keyboard or live Wayland test claimed. The port supplies
 the original calculation; future libinput backend uses the actual profile.
+
+## Stage 70 — Native XKB tracker and shared keymap
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/xkb_tracker.h/.cpp | src/input/xkb_tracker.rs | Original XKB_CONTEXT_NO_ENVIRONMENT_NAMES default, explicit single-layout parsing (empty variant allowed), strict 1–4 group list, compiled symbol detection of Latin groups and shared immutable native keymap. Real xkbcommon 0.8.0 Rust wrapper, same version already used by Smithay (direct dependency only, no duplicate version); separate physical/delivered state, two-phase prepared state and held key replay, Caps/Num lock carryover and old held lock action completion, group switch preserves modifiers/state. Source effective/base/shifted/Latin/shortcut keysyms incl special keys, Shift/AltGr least-modifier keyStroke, LEDs, serialization, key repeat, locks. One value-only native xkb_keysym_to_lower function not exposed by the wrapper; otherwise safe wrapper methods. Invalid NUL input rejected before wrapper CString conversion. |
+| tests/xkb_tracker_test.cpp; source Seat keymap replacement contract | tests/xkb_tracker.rs | 16 tests on actual system libxkbcommon and xkeyboard-config US/DE/RU/UA/FR/Colemak: compile/serialization, real environment ignore (subprocess), group and lock/LED semantics, malformed layouts no mutation, exact keysym/keystroke/Latin shortcut behavior, shared keymap and independently replayed physical/client modifiers, original unlock on release with remapped Caps key. |
+
+Actual Seat/keyboard dispatch and Wayland keyboard fd events remain separate.
+No handwritten keymap parser or second XKB engine.
