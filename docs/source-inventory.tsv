@@ -286,8 +286,8 @@ src/render/drop_shadow.cpp	pending	-
 src/render/drop_shadow.h	pending	-
 src/render/egl_context.cpp	partial	src/render/egl_context.rs — actual EGL/GBM and surfaceless config selection, context/display lifetime; native hardware validation pending
 src/render/egl_context.h	partial	src/render/egl_context.rs — native context API and scoped restoration
-src/render/egl_dmabuf_importer.cpp	pending	-
-src/render/egl_dmabuf_importer.h	pending	-
+src/render/egl_dmabuf_importer.cpp	implemented	src/render/egl_dmabuf_importer.rs — real EGL format/modifier/device query, exact attrs, native EGLImage/external texture and ownership; hardware DMA-BUF unverified
+src/render/egl_dmabuf_importer.h	implemented	src/render/egl_dmabuf_importer.rs — EglImage and DmaBufDevice native adapter
 src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extension gate, server wait/release fd ownership, CPU fallback; successful hardware validation pending
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending

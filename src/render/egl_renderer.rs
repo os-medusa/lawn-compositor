@@ -7,7 +7,9 @@
 #![allow(unsafe_code)]
 use super::{
     damage::{logical_repaint, physical_damage},
+    dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats},
     egl_context::EglContext,
+    egl_dmabuf_importer::EglDmaBufImporter,
     egl_fence::EglFence,
     egl_render_target::{EglGbmTarget, EglRenderTarget, EglSwapState},
     gl_program::{GlProgram, ProgramError, clipped_fragment},
@@ -227,6 +229,7 @@ pub struct EglRenderer {
     pub(super) uploader: GlTextureUploader,
     pub(super) fences: EglFence,
     timer: GpuTimer,
+    importer: EglDmaBufImporter,
     pub(super) swap_state: EglSwapState,
     pub(super) grid_indices: Vec<u16>,
     pub(super) grid_dimensions: (i32, i32),
@@ -238,6 +241,7 @@ impl EglRenderer {
             uploader: GlTextureUploader::new(context.clone()),
             fences: EglFence::new(context.clone()),
             timer: GpuTimer::new(context.clone()),
+            importer: EglDmaBufImporter::new(context.clone()),
             context,
             state: RenderState::default(),
             current: None,
@@ -514,5 +518,25 @@ impl TextureUploader for EglRenderer {
             self.uploader
                 .update_native(texture, pixels, len, stride, format, damage)
         }
+    }
+}
+
+impl DmaBufDevice for EglRenderer {
+    fn dma_buf_formats(&self) -> &DmaBufFormats {
+        self.importer.formats()
+    }
+    fn dma_buf_main_device(&self) -> libc::dev_t {
+        self.importer.main_device()
+    }
+    fn dma_buf_scanout_device(&self) -> libc::dev_t {
+        self.importer.scanout_device()
+    }
+    fn import_dma_buf(&mut self, attributes: &DmaBufAttributes) -> Option<Box<dyn Texture>> {
+        // Source renderer only imports when the actual external sampler
+        // program is available. Buffer ownership remains in DmaBufBuffer.
+        self.programs.as_ref()?.external.as_ref()?;
+        self.importer
+            .import(attributes)
+            .map(|texture| texture as Box<dyn Texture>)
     }
 }

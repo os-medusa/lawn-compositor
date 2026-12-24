@@ -84,6 +84,7 @@ impl TextureState {
 }
 pub struct GlTexture {
     context: Rc<EglContext>,
+    image: Option<super::egl_dmabuf_importer::EglImage>,
     name: glow::Texture,
     state: Rc<TextureState>,
     id: u64,
@@ -123,10 +124,14 @@ impl GlTexture {
         TEXTURES.with(|textures| textures.borrow_mut().insert(id, Rc::downgrade(&state)));
         Self {
             context,
+            image: None,
             name,
             state,
             id,
         }
+    }
+    pub(super) fn own_image(&mut self, image: super::egl_dmabuf_importer::EglImage) {
+        self.image = Some(image);
     }
     pub fn name(&self) -> glow::Texture {
         self.name
@@ -192,6 +197,9 @@ impl Texture for GlTexture {
 impl Drop for GlTexture {
     fn drop(&mut self) {
         let _ = TEXTURES.try_with(|textures| textures.borrow_mut().remove(&self.id));
+        // Original EglImageTexture destructor retires EGLImage before the
+        // base GlTexture deletes its GL name.
+        drop(self.image.take());
         if let Ok(_scope) = self.context.scoped_current() {
             if let Some(gl) = self.context.gl() {
                 // SAFETY: context owns this GL name, exactly one retirement.

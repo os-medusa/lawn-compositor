@@ -315,6 +315,7 @@ pub struct EglContext {
     config: egl::Config,
     window_format: u32,
     native_gbm: Option<*const gbm_sys::gbm_device>,
+    scanout_device: libc::dev_t,
     configless: bool,
     extensions: String,
     pub egl_vendor: String,
@@ -335,7 +336,7 @@ impl EglContext {
                 &[egl::ATTRIB_NONE],
             )
         }?;
-        let context = Self::initialize(api, display, None, None, 0, alpha, false)?;
+        let context = Self::initialize(api, display, None, None, 0, 0, alpha, false)?;
         context.make_current(None)?;
         Ok(context)
     }
@@ -346,6 +347,8 @@ impl EglContext {
     ) -> Result<Rc<Self>, EglError> {
         let api = load_api()?;
         let native = device.as_raw();
+        let scanout_device =
+            rustix::fs::fstat(device.as_fd()).map_or(0, |stat| stat.st_rdev as libc::dev_t);
         let proc = api
             .get_proc_address("eglGetPlatformDisplayEXT")
             .ok_or(EglError::MissingExtension("eglGetPlatformDisplayEXT"))?;
@@ -362,6 +365,7 @@ impl EglContext {
             display,
             Some(device),
             Some(native),
+            scanout_device,
             format,
             -1,
             alternate_formats,
@@ -372,6 +376,7 @@ impl EglContext {
         display: egl::Display,
         native: Option<Rc<dyn Any>>,
         native_gbm: Option<*const gbm_sys::gbm_device>,
+        scanout_device: libc::dev_t,
         format: u32,
         alpha: i32,
         alternate_formats: bool,
@@ -428,6 +433,7 @@ impl EglContext {
             config,
             window_format: format,
             native_gbm,
+            scanout_device,
             configless,
             extensions,
             gl_info: RefCell::new(info),
@@ -608,6 +614,13 @@ impl EglContext {
                 })
             }
         }))
+    }
+    pub(super) fn scanout_device(&self) -> libc::dev_t {
+        self.scanout_device
+    }
+    #[cfg(test)]
+    pub(super) fn native_context(&self) -> *mut c_void {
+        self.context.as_ptr()
     }
     pub(super) fn native_display(&self) -> *mut c_void {
         self.owner.display.as_ptr()

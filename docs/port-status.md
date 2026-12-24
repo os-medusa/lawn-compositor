@@ -757,6 +757,18 @@ Validation: 460 locked tests pass (5 new), fmt/check pass. Successful
 hardware-native timing not claimed. Actual EGLImage DMA-BUF importer and
 managed HDR, effects, live Wayland remain.
 
+## Stage 49 — Native EGLImage DMA-BUF importer and capability metadata
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/egl_dmabuf_importer.cpp/.h | src/render/egl_dmabuf_importer.rs; egl_context.rs; gl_texture.rs | Native EGL_EXT_image_dma_buf_import gate, exact scanout fstat and preferred EGL render-node device ID, source implicit four RGB formats or actual two-pass format/modifier queries (including external-only, unknown FourCC and raw 64-bit modifiers). Exact explicit/implicit EGLImage per-plane attribute ABI up to four planes, including nonconsecutive plane 3 keys. Caller retains descriptors; EGL image RAII, actual external OES texture sampling and source alpha/y-invert/named-RGB metadata, EGLImage destroyed before GL texture name. Existing DmaBufDevice connected to actual EglRenderer and DmaBufBuffer ownership. |
+| Native and recording format/image regressions | egl_dmabuf_importer.rs tests | Four tests: exact four-plane/raw modifier attribute arrays, modifier query/fallback/alpha policy, real Mesa impossible-format import rejection preserving borrowed descriptors and dropping transferred protocol fds, real **GL-backed** EGLImage external texture retains storage after source name deletion and draws exact red pixels. |
+
+Validation: 464 locked tests pass (4 new), fmt/check pass. Native EGLImage
+external sampling verified on Mesa using ordinary GL storage, **not** a
+physical DMA-BUF. Actual hardware DMA-BUF import, capture-to-DMA-BUF,
+managed HDR and live protocol integration remain.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
