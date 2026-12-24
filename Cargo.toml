@@ -20,3 +20,4 @@ lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6
 libc = "=0.2.192"
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ioctl", "std"] }
 smithay = { version = "=0.7.1", default-features = false }
+downcast-rs = "=1.2.1"

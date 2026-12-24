@@ -787,6 +787,7 @@ dependencies = [
 name = "lawn-compositor"
 version = "0.1.0"
 dependencies = [
+ "downcast-rs",
  "lawn-toolkit",
  "libc",
  "linux-raw-sys",

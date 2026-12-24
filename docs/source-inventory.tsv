@@ -312,10 +312,10 @@ src/render/output_render_context.h	ported	src/render/output_render_context.rs
 src/render/output_scheduler.cpp	pending	-
 src/render/output_scheduler.h	pending	-
 src/render/presentation.h	ported	src/render/presentation.rs
-src/render/renderer.cpp	pending	-
-src/render/renderer.h	pending	-
-src/render/rounded_shape.cpp	pending	-
-src/render/rounded_shape.h	pending	-
+src/render/renderer.cpp	partial	src/render/renderer.rs — opaque backdrop state; texture-set LRU pending
+src/render/renderer.h	partial	src/render/renderer.rs — original draw interface/state, pixel alignment, clips, presentation, fallback draws; native frame/texture/effect backend pending
+src/render/rounded_shape.cpp	ported	src/render/rounded_shape.rs
+src/render/rounded_shape.h	ported	src/render/rounded_shape.rs
 src/render/scanout.h	pending	-
 src/render/shaders/blur_fragment_shader.glsl	ported	src/render/shaders/blur_fragment_shader.glsl — byte-identical asset; runtime integration pending
 src/render/shaders/blur_mask_fragment_shader.glsl	ported	src/render/shaders/blur_mask_fragment_shader.glsl — byte-identical asset; runtime integration pending
@@ -348,14 +348,14 @@ src/scene/genie.cpp	pending	-
 src/scene/genie.h	pending	-
 src/scene/motion.cpp	pending	-
 src/scene/motion.h	pending	-
-src/scene/node.cpp	partial	src/scene/node.rs — parent-owned tree, stacking/LIS, revisions, visibility and color tags; render traversal, paint and retirement pending
-src/scene/node.h	partial	src/scene/node.rs — unique owner with weak handles; render virtual contracts, ColorNode/TextureNode pending
+src/scene/node.cpp	ported	src/scene/node.rs; src/scene/node_behavior.rs — source tree/render/capture/retirement hooks, ColorNode/TextureNode; actual EGL renderer pending
+src/scene/node.h	ported	src/scene/node.rs; src/scene/node_behavior.rs — safe ownership, original virtual behavior via downcast-rs
 src/scene/overlay_candidate.cpp	pending	-
 src/scene/overlay_candidate.h	pending	-
 src/scene/overview_node.cpp	pending	-
 src/scene/overview_node.h	pending	-
-src/scene/scene.cpp	pending	-
-src/scene/scene.h	pending	-
+src/scene/scene.cpp	partial	src/scene/scene.rs — root, size/background, repaint predicate, color tags, draw tree; DamageTracker, backdrop pass, presentation occlusion pending
+src/scene/scene.h	partial	src/scene/scene.rs — root/size/background and drawing subset; output frame damage tracker pending
 src/scene/screen_transition_node.cpp	pending	-
 src/scene/screen_transition_node.h	pending	-
 src/scene/slide_out_node.cpp	pending	-
@@ -1031,7 +1031,7 @@ tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
 tests/scanout_test.cpp	pending	-
-tests/scene_test.cpp	partial	tests/scene_node.rs — tree, geometry, visibility, ordering and reparented color tags; renderer and live scene assertions pending
+tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs — tree, geometry, render/capture ordering, ColorNode/TextureNode, color tags, retirement; actual SurfaceNode/WindowAnimation/GPU integration pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-
 tests/seat_protocol_test.cpp	pending	-
@@ -1111,7 +1111,7 @@ tests/window_debug_service_test.cpp	pending	-
 tests/window_hints_protocol_test.cpp	pending	-
 tests/window_icon_test.cpp	pending	-
 tests/window_visual_pixel_test.cpp	pending	-
-tests/window_visual_test.cpp	pending	-
+tests/window_visual_test.cpp	partial	tests/scene_render.rs — original continuous/circular rounded shape and stretch tests; WM/window visual policy pending
 tests/window_visual_toolkit_test.cpp	pending	-
 tests/wm_test.cpp	pending	-
 tests/work_area_test.cpp	pending	-

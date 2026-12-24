@@ -3,9 +3,11 @@
 
 //! Original scene/node.h and node.cpp: parent-owned trees, child stacking,
 //! accumulated geometry, visibility, change notification and damage history.
-//! Rendering-specific virtual methods follow when the native renderer is attached.
+//! Original virtual node behavior is connected through NodeBehavior.
+use super::node_behavior::{NodeBehavior, PlainNode};
+use crate::render::renderer::Renderer;
 use lawn_toolkit::base::{
-    geometry::{Point, Rect},
+    geometry::{Point, PointF, Rect},
     region::Region,
 };
 use std::{
@@ -94,6 +96,7 @@ struct State {
     event_targeting_blocked: bool,
     excluded_from_capture: bool,
     children_below_parent: usize,
+    behavior: Rc<dyn NodeBehavior>,
 }
 
 /// The unique owning handle, analogous to the original unique_ptr<Node>.
@@ -123,6 +126,9 @@ impl Deref for Node {
 }
 impl Node {
     pub fn new(name: impl Into<String>) -> Self {
+        Self::with_behavior(name, Rc::new(PlainNode))
+    }
+    pub fn with_behavior(name: impl Into<String>, behavior: Rc<dyn NodeBehavior>) -> Self {
         Self {
             view: NodeView {
                 inner: Rc::new(RefCell::new(State {
@@ -147,6 +153,7 @@ impl Node {
                     event_targeting_blocked: false,
                     excluded_from_capture: false,
                     children_below_parent: 0,
+                    behavior,
                 })),
             },
         }
@@ -455,6 +462,151 @@ impl NodeView {
     }
     pub fn subtree_has_color_tags(&self) -> bool {
         self.inner.borrow().color_tag_count != 0
+    }
+
+    fn virtual_behavior(&self) -> Rc<dyn NodeBehavior> {
+        self.inner.borrow().behavior.clone()
+    }
+
+    pub fn behavior<T: NodeBehavior>(&self) -> Option<Rc<T>> {
+        self.virtual_behavior().downcast_rc::<T>().ok()
+    }
+
+    pub fn absolute_paint_bounds(&self) -> Rect {
+        self.virtual_behavior().absolute_paint_bounds(self)
+    }
+    pub fn content(&self) -> Content {
+        self.virtual_behavior().content()
+    }
+    pub fn paints_subtree(&self) -> bool {
+        self.virtual_behavior().paints_subtree()
+    }
+    pub fn requires_full_repaint(&self) -> bool {
+        self.virtual_behavior().requires_full_repaint()
+    }
+    pub fn paints_when_hidden(&self) -> bool {
+        self.virtual_behavior().paints_when_hidden()
+    }
+    pub fn redraws_subtree(&self, viewport: Rect, scale: f64) -> bool {
+        self.virtual_behavior().redraws_subtree(viewport, scale)
+    }
+    pub fn accepts_input(&self, point: PointF) -> bool {
+        self.virtual_behavior().accepts_input(point)
+    }
+    pub fn occludes_output(&self, renderer: &dyn Renderer) -> bool {
+        self.virtual_behavior().occludes_output(self, renderer)
+    }
+    pub fn occludes_viewport(&self, viewport: Rect) -> bool {
+        self.virtual_behavior().occludes_viewport(self, viewport)
+    }
+
+    fn first_unoccluded_child(children: &[NodeRef], renderer: &dyn Renderer) -> usize {
+        children
+            .iter()
+            .rposition(|child| {
+                child
+                    .with(|node| node.is_visible() && node.occludes_output(renderer))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(0)
+    }
+    pub fn subtree_occludes_output(&self, renderer: &dyn Renderer) -> bool {
+        self.is_visible()
+            && (self.occludes_output(renderer)
+                || self.children().iter().any(|child| {
+                    child
+                        .with(|node| node.subtree_occludes_output(renderer))
+                        .unwrap_or(false)
+                }))
+    }
+    pub fn render(&self, renderer: &mut dyn Renderer) {
+        self.virtual_behavior().render(self, renderer);
+    }
+
+    /// Source Node::renderSubtree: draw backdrop, children below, the body,
+    /// then siblings above. Retained/occluding roles may coalesce lower draws.
+    pub fn render_subtree(&self, renderer: &mut dyn Renderer) {
+        let children = self.children();
+        let split = self.children_below_parent().min(children.len());
+        let first = Self::first_unoccluded_child(&children, renderer);
+        let behavior = self.virtual_behavior();
+        if first <= split {
+            behavior.paint_backdrop(self, renderer, self.absolute_geometry());
+        }
+        for child in children.iter().take(split).skip(first) {
+            child.with(|node| node.render(renderer));
+        }
+        if first <= split {
+            behavior.paint_over_children_below(self, renderer, self.absolute_geometry());
+            behavior.paint(self, renderer, self.absolute_geometry());
+        }
+        let mut next = split.max(first);
+        for i in (next.saturating_add(1)..children.len()).rev() {
+            if children[i]
+                .with(|node| {
+                    node.virtual_behavior()
+                        .render_siblings_below(node, renderer, next, i)
+                })
+                .unwrap_or(false)
+            {
+                next = i;
+                break;
+            }
+        }
+        for child in children.iter().skip(next) {
+            child.with(|node| node.render(renderer));
+        }
+    }
+
+    pub fn render_for_capture(&self, renderer: &mut dyn Renderer) {
+        if !self.is_visible() {
+            return;
+        }
+        let children = self.children();
+        let split = self.children_below_parent().min(children.len());
+        let first = Self::first_unoccluded_child(&children, renderer);
+        let behavior = self.virtual_behavior();
+        if first <= split {
+            behavior.paint_backdrop(self, renderer, self.absolute_geometry());
+        }
+        for (i, child) in children.iter().enumerate().skip(first) {
+            if i == split {
+                behavior.paint_over_children_below(self, renderer, self.absolute_geometry());
+                behavior.paint(self, renderer, self.absolute_geometry());
+            }
+            child.with(|node| {
+                if !node.is_excluded_from_capture() {
+                    node.render(renderer);
+                }
+            });
+        }
+        if split >= children.len() && first <= split {
+            behavior.paint_over_children_below(self, renderer, self.absolute_geometry());
+            behavior.paint(self, renderer, self.absolute_geometry());
+        }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.virtual_behavior().is_retired()
+    }
+    pub fn finish_retiring(&self) {
+        self.virtual_behavior().finish_retiring(self);
+    }
+    pub fn release_render_resources(&self) {
+        self.virtual_behavior().release_render_resources(self);
+    }
+    pub fn collect_retired(&self) {
+        for child in self.children() {
+            if child
+                .with(|node| {
+                    node.collect_retired();
+                    node.is_retired()
+                })
+                .unwrap_or(false)
+            {
+                self.remove_child(&child);
+            }
+        }
     }
 
     pub fn is_promoted_to_overlay(&self) -> bool {

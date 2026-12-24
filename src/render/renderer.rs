@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Original renderer.h state and the draw interface required by the base
+//! scene nodes. GPU allocation, offscreen effects and frame methods follow
+//! with the original EGL/GLES implementation.
+use super::{
+    color_description::{ColorDescription, OutputColorMode},
+    glass::GlassParams,
+    output_render_context::OutputRenderContext,
+    presentation::{PresentationContent, PresentationSubmission},
+    rounded_shape::RoundedShape,
+    texture::Texture,
+};
+use lawn_toolkit::base::{
+    geometry::{PointF, Rect, RectF, Size, SizeF},
+    region::Region,
+    transform::AffineTransform,
+};
+use std::{rc::Rc, sync::Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+impl Default for Color {
+    fn default() -> Self {
+        Self {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        }
+    }
+}
+
+static OPAQUE_BACKDROP: Mutex<Option<Color>> = Mutex::new(None);
+pub fn opaque_backdrop() -> Option<Color> {
+    *OPAQUE_BACKDROP.lock().expect("opaque backdrop")
+}
+pub fn set_opaque_backdrop(color: Option<Color>) {
+    *OPAQUE_BACKDROP.lock().expect("opaque backdrop") = color;
+}
+pub fn uses_opaque_backdrop(glass: &GlassParams) -> bool {
+    !glass.ignores_opaque_backdrop && opaque_backdrop().is_some()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeptBackdrop {
+    pub owner: u64,
+    pub changed: Rect,
+    pub stale: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowCorners {
+    pub radius: f64,
+    pub radius_scale: SizeF,
+}
+impl Default for WindowCorners {
+    fn default() -> Self {
+        Self {
+            radius: 0.0,
+            radius_scale: SizeF::new(1.0, 1.0),
+        }
+    }
+}
+
+pub struct RenderState {
+    output_context: OutputRenderContext,
+    raster_scale: f64,
+    source_color_description: ColorDescription,
+    rounded_clips: Vec<RoundedShape>,
+    pub presentation_submission: Option<PresentationSubmission>,
+    pub paint_clip: Option<Rect>,
+    pub suppress_window_outlines: bool,
+    pub suppress_background_blur: bool,
+    pub reveal_hidden_surfaces: bool,
+    pub opacity_scale: f32,
+    pub overwrite_opaque: bool,
+    pub window_corners: Option<WindowCorners>,
+    pub capturing: bool,
+    pub frame_time: f64,
+    pub frame_period: f64,
+}
+impl Default for RenderState {
+    fn default() -> Self {
+        Self {
+            output_context: OutputRenderContext::default(),
+            raster_scale: 1.0,
+            source_color_description: ColorDescription::default(),
+            rounded_clips: Vec::new(),
+            presentation_submission: None,
+            paint_clip: None,
+            suppress_window_outlines: false,
+            suppress_background_blur: false,
+            reveal_hidden_surfaces: false,
+            opacity_scale: 1.0,
+            overwrite_opaque: false,
+            window_corners: None,
+            capturing: false,
+            frame_time: -1.0,
+            frame_period: 0.0,
+        }
+    }
+}
+impl RenderState {
+    pub fn output_context(&self) -> &OutputRenderContext {
+        &self.output_context
+    }
+    pub fn set_output_context(&mut self, context: OutputRenderContext) {
+        self.raster_scale = context.scale;
+        self.output_context = context;
+    }
+    pub fn color_managed(&self) -> bool {
+        self.output_context.has_hdr_content
+            || self.output_context.color_mode == OutputColorMode::HdrPq
+    }
+    pub fn raster_scale(&self) -> f64 {
+        self.raster_scale
+    }
+    pub fn set_raster_scale(&mut self, scale: f64) {
+        self.raster_scale = scale;
+    }
+    pub fn source_color_description(&self) -> ColorDescription {
+        self.source_color_description
+    }
+    pub fn set_source_color_description(&mut self, color: ColorDescription) {
+        self.source_color_description = color;
+    }
+    pub fn rounded_clips(&self) -> &[RoundedShape] {
+        &self.rounded_clips
+    }
+    pub fn draws_into(&self, logical: Rect) -> bool {
+        self.paint_clip.is_none_or(|clip| clip.intersects(logical))
+    }
+    fn origin(&self) -> PointF {
+        let p = self.output_context.logical_viewport.top_left();
+        PointF::new(f64::from(p.x), f64::from(p.y))
+    }
+    pub fn pixel_aligned(&self, logical: PointF) -> PointF {
+        let origin = self.origin();
+        let point = (logical - origin) * self.raster_scale;
+        origin + PointF::new(point.x.round(), point.y.round()) / self.raster_scale
+    }
+    /// Leave out a partially covered pixel; the client owns its antialiasing.
+    pub fn pixels_inside(&self, logical: RectF) -> RectF {
+        const EPSILON: f64 = 0.01;
+        let origin = self.origin();
+        let start = (logical.top_left() - origin) * self.raster_scale;
+        let end = (logical.bottom_right() - origin) * self.raster_scale;
+        let first = PointF::new((start.x - EPSILON).ceil(), (start.y - EPSILON).ceil());
+        let last = PointF::new(
+            (end.x + EPSILON).floor().max(first.x),
+            (end.y + EPSILON).floor().max(first.y),
+        );
+        let top_left = origin + first / self.raster_scale;
+        let bottom_right = origin + last / self.raster_scale;
+        RectF::from_edges(top_left.x, top_left.y, bottom_right.x, bottom_right.y)
+    }
+    pub fn pixels_around(&self, logical: RectF) -> RectF {
+        const EPSILON: f64 = 0.01;
+        let origin = self.origin();
+        let start = (logical.top_left() - origin) * self.raster_scale;
+        let end = (logical.bottom_right() - origin) * self.raster_scale;
+        let first = PointF::new((start.x + EPSILON).floor(), (start.y + EPSILON).floor());
+        let last = PointF::new((end.x - EPSILON).ceil(), (end.y - EPSILON).ceil());
+        let top_left = origin + first / self.raster_scale;
+        let bottom_right = origin + last / self.raster_scale;
+        RectF::from_edges(top_left.x, top_left.y, bottom_right.x, bottom_right.y)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MappedRect {
+    pub target: RectF,
+    pub mapping: AffineTransform,
+}
+
+/// Base draw contract from the original Renderer. Concrete renderer must
+/// implement these draw calls; there is no production no-op renderer.
+pub trait Renderer {
+    fn state(&self) -> &RenderState;
+    fn state_mut(&mut self) -> &mut RenderState;
+    fn viewport_size(&self) -> Size;
+
+    fn clear(&mut self, color: Color);
+    fn fill_rect(&mut self, rect: Rect, color: Color);
+    fn draw_texture(&mut self, texture: &dyn Texture, target: Rect, alpha: f32);
+    fn draw_texture_mapped(
+        &mut self,
+        texture: &dyn Texture,
+        target: Rect,
+        alpha: f32,
+        mapping: &AffineTransform,
+    );
+
+    fn prepare_damage(&mut self, _: &Region, _: &[Rect]) {}
+    fn repaints(&self, _: Rect) -> bool {
+        true
+    }
+    fn can_reuse_texture(&self, _: &dyn Texture) -> bool {
+        true
+    }
+
+    fn set_output_context(&mut self, context: OutputRenderContext) {
+        self.state_mut().set_output_context(context);
+    }
+    fn draws_into(&self, logical: Rect) -> bool {
+        self.state().draws_into(logical)
+    }
+    fn fill_rect_f(&mut self, rect: RectF, color: Color) {
+        self.fill_rect(rect.to_enclosing_rect(), color);
+    }
+    fn draw_texture_f(&mut self, texture: &dyn Texture, target: RectF, alpha: f32) {
+        self.draw_texture(texture, target.to_enclosing_rect(), alpha);
+    }
+    fn draw_cross_fade(
+        &mut self,
+        from: &dyn Texture,
+        from_target: RectF,
+        to: &dyn Texture,
+        to_target: RectF,
+        blend: f32,
+        alpha: f32,
+    ) {
+        self.draw_texture_f(to, to_target, alpha);
+        if blend < 1.0 {
+            self.draw_texture_f(from, from_target, alpha * (1.0 - blend));
+        }
+    }
+    fn draw_texture_transformed(
+        &mut self,
+        texture: &dyn Texture,
+        target: RectF,
+        transform: &AffineTransform,
+        alpha: f32,
+    ) {
+        self.draw_texture_f(texture, transform.map_rect_f(target), alpha);
+    }
+    fn draw_texture_grid(
+        &mut self,
+        texture: &dyn Texture,
+        points: &[PointF],
+        columns: i32,
+        rows: i32,
+        alpha: f32,
+    ) {
+        if points.is_empty() || columns < 1 || rows < 1 {
+            return;
+        }
+        let mut left = points[0].x;
+        let mut right = left;
+        let mut top = points[0].y;
+        let mut bottom = top;
+        for point in points {
+            left = left.min(point.x);
+            right = right.max(point.x);
+            top = top.min(point.y);
+            bottom = bottom.max(point.y);
+        }
+        self.draw_texture_f(texture, RectF::from_edges(left, top, right, bottom), alpha);
+    }
+    fn draw_texture_mapped_rects(
+        &mut self,
+        texture: &dyn Texture,
+        rects: &[MappedRect],
+        alpha: f32,
+    ) {
+        for rect in rects {
+            self.draw_texture_mapped(
+                texture,
+                rect.target.to_enclosing_rect(),
+                alpha,
+                &rect.mapping,
+            );
+        }
+    }
+    fn push_rounded_clip(&mut self, shape: RoundedShape) {
+        self.state_mut().rounded_clips.push(shape);
+    }
+    fn push_excluded_rounded_clip(&mut self, shape: RoundedShape) {
+        self.push_rounded_clip(RoundedShape {
+            excluded: true,
+            ..shape
+        });
+    }
+    fn pop_rounded_clip(&mut self) {
+        self.state_mut().rounded_clips.pop();
+    }
+    fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {}
+
+    fn record_presentation(&mut self, content: Option<&Rc<PresentationContent>>, rect: Rect) {
+        let mut viewport = self.state().output_context.logical_viewport;
+        if viewport.is_empty() {
+            let size = self.viewport_size();
+            let scale = self.state().raster_scale;
+            viewport = Rect::from(Size::new(
+                (f64::from(size.width) / scale).ceil() as i32,
+                (f64::from(size.height) / scale).ceil() as i32,
+            ));
+        }
+        if rect.intersects(viewport) {
+            if let Some(submission) = &mut self.state_mut().presentation_submission {
+                submission.add(content, false);
+            }
+        }
+    }
+}

@@ -266,9 +266,36 @@ remove discards outstanding held closures immediately. No dangling
 pointers or new event loop; actual Wayland roles, renderer and device
 integration remain pending.
 
+## Stage 14 — Original renderer draw contract, scene traversal and rounded shape
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/render/renderer.h/.cpp | src/render/renderer.rs | Output context and raster scale, source color tag, clipping and opacity state, frame metadata, original pixel alignment/inside/around with epsilon, rounded clip stack, clear/fill/texture interface and original fractional/transformed/grid/mapped/crossfade fallback draws. Presentation recording uses existing submission tracker. Opaque-backdrop state preserved. Actual GL frame/texture/blur implementation and texture-set LRU are pending. |
+| src/render/rounded_shape.h/.cpp | src/render/rounded_shape.rs | Original continuous-corner default, cubic/circular corner extents, inclusive hit tests, exact stretched geometry and outline distance. The original rounded_clip.glsl is already retained. |
+| src/scene/node.h/.cpp | src/scene/node.rs; src/scene/node_behavior.rs | Original virtual draw order (backdrop, children below, over-child pass, own body, siblings above), occlusion, capture exclusion and retirement/resource traversal. ColorNode preserves opacity and overwrite behavior; TextureNode keeps a weak non-owning texture like the original raw pointer. Existing downcast-rs 1.2.1 (already a Smithay dependency) provides safe typed virtual node access without duplicate scene graphs. |
+| src/scene/scene.h/.cpp | src/scene/scene.rs | Original root/size/background, viewport fallback, full-repaint predicate and per-viewport color tag traversal including hidden content and animated paint bounds. Draw-tree phase clears only without an occluding subtree and collects retired nodes outside capture; full Scene::render will attach DamageTracker, backdrop pass and presentation occlusion. |
+| tests/scene_test.cpp; tests/window_visual_test.cpp | tests/scene_render.rs | Twelve source-based/contract tests of recording draw order, retained siblings, split and capture, color and weak texture paths, opacity, scene color/occlusion, retirement, pixel alignment/presentation and original continuous/circular stretched corners. Tests use the same style of recording renderer as the original; no actual GPU pixels are claimed. |
+
+Validation: 179 locked tests pass (12 new); locked offline check and fmt
+pass. The recording Renderer exists only in tests; production concrete EGL
+implementation, SurfaceNode application and full scene damage are pending.
+The original source's renderer state and shader behavior are retained; use
+Smithay where the actual native APIs fit, not to replace the draw policies.
+
+**DMA-BUF frontend compatibility gate:** Smithay 0.7.1's actual
+`src/wayland/dmabuf/mod.rs` registers version 5 when default feedback is
+present (line 720 and 733), version 3 otherwise; the nearby documentation
+still says version 4. Original Medusa feedback-capable global advertises
+exactly version 4, legacy fallback 3, and no global without importable
+formats (C++ tests/dmabuf_test.cpp). Preserve the existing Smithay descriptor
+reuse, but do not adopt the entire registration helper unless a supported
+exact-version seam and original feedback/registry tests preserve these
+behaviors. Retain tagged RGB/scanout-tranche policy and the existing single
+SHM/Surface ownership path.
+
 ## Next work
 
-1. Port the remaining original scene nodes, renderer draw/capture traversal and DamageTracker; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Port SurfaceNode and remaining original scene nodes, full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
