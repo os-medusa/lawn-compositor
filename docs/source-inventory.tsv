@@ -284,7 +284,7 @@ src/render/drm_syncobj.cpp	pending	-
 src/render/drm_syncobj.h	pending	-
 src/render/drop_shadow.cpp	pending	-
 src/render/drop_shadow.h	pending	-
-src/render/egl_context.cpp	partial	src/render/egl_context.rs — actual EGL/GBM and surfaceless config selection, context/display lifetime; native hardware validation pending
+src/render/egl_context.cpp	partial	src/render/egl_context.rs — actual EGL/GBM and surfaceless config selection, context/display lifetime; native typed GBM capture allocation; native hardware validation pending
 src/render/egl_context.h	partial	src/render/egl_context.rs — native context API and scoped restoration
 src/render/egl_dmabuf_importer.cpp	implemented	src/render/egl_dmabuf_importer.rs — real EGL format/modifier/device query, exact attrs, native EGLImage/external texture and ownership; hardware DMA-BUF unverified
 src/render/egl_dmabuf_importer.h	implemented	src/render/egl_dmabuf_importer.rs — EglImage and DmaBufDevice native adapter
@@ -292,7 +292,7 @@ src/render/egl_fence.cpp	implemented	src/render/egl_fence.rs — native extensio
 src/render/egl_fence.h	implemented	src/render/egl_fence.rs
 src/render/egl_render_target.cpp	partial	src/render/egl_render_target.rs — native surface, damage/swap state and single-use GBM lock token; hardware target validation pending
 src/render/egl_render_target.h	partial	src/render/egl_render_target.rs — target damage/swap lifecycle and GBM target
-src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen and native output frame blit integrated; effects pending; real guarded SHM create/update integrated
+src/render/egl_renderer.cpp	partial	src/render/egl_renderer.rs — actual native SDR frame lifecycle/damage, GBM swap/acquire; native SDR capture and nested offscreen in gl_render_pass.rs; native FP16 managed color/resolve, EGL native fences and GPU timer integrated; managed capture/transition/offscreen, native output frame blit and EGLImage DMA-BUF capture with real GBM capability probe integrated; hardware capture unverified; effects pending; real guarded SHM create/update integrated
 src/render/egl_renderer.h	partial	src/render/egl_renderer.rs — native SDR renderer state
 src/render/egl_renderer_draw.cpp	partial	src/render/egl_renderer_draw.rs — SDR solid, mapped/transformed texture, grid, crossfade, round clips and outline; managed layer/crossfade and SDR tint integrated; backdrop effects pending
 src/render/gaussian_kernel.cpp	pending	-
@@ -300,7 +300,7 @@ src/render/gaussian_kernel.h	pending	-
 src/render/gl_hdr_color.h	implemented	src/render/gl_hdr_color.rs — original native FP16 working buffers and GL resolve, validated on Mesa
 src/render/gl_program.cpp	implemented	src/render/gl_program.rs — native GLSL compile/link, fixed attributes, cached locations and source assembly
 src/render/gl_program.h	implemented	src/render/gl_program.rs
-src/render/gl_render_pass.cpp	partial	src/render/gl_render_pass.rs — native FBO/capture/readback/offscreen/mipmap/state pass, managed FP16-to-SDR resolve; DMA-BUF capture pending
+src/render/gl_render_pass.cpp	partial	src/render/gl_render_pass.rs — native FBO/capture/readback/offscreen/mipmap/state pass, managed FP16-to-SDR resolve; native EGLImage capture (top-down GPU copy), hardware DMA-BUF unverified
 src/render/gl_render_pass.h	partial	src/render/gl_render_pass.rs — native pass geometry, FBO/cache, scoped state, capture, PBO and fractional offscreen
 src/render/gl_texture.cpp	implemented	src/render/gl_texture.rs — native texture ownership, usage, guarded SHM raw/native and owned padded/damaged upload, mipmap reset
 src/render/gl_texture.h	implemented	src/render/gl_texture.rs
@@ -895,7 +895,7 @@ tests/applications_service_test.cpp	pending	-
 tests/auth_controller_test.cpp	pending	-
 tests/auth_ui_test.cpp	pending	-
 tests/buffer_test.cpp	partial	tests/buffer.rs — attachment/copy/release lifecycle; actual Surface integration pending
-tests/capture_dmabuf_gbm_test.cpp	pending	-
+tests/capture_dmabuf_gbm_test.cpp	partial	src/render/gl_render_pass.rs — four original cases as opt-in native GBM test (not executed without DRM); real GL-backed EGLImage software pixel/state test passed
 tests/capture_pixel_test.cpp	partial	tests/egl_renderer.rs — real Mesa capture repetition, letterbox/transform and delayed readback; tests/hdr_color_pipeline.rs includes original PQ scene SDR capture; copied output source case also tested; remaining cases forthcoming
 tests/check_translation_template.py	pending	-
 tests/chromeos_display_layout_test.cpp	pending	-

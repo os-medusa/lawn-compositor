@@ -98,7 +98,7 @@ pub fn has_ten_bit_framebuffer(gl: &glow::Context) -> bool {
         .all(|p| unsafe { gl.get_parameter_i32(p) >= 10 })
 }
 
-struct ProbeBindings {
+pub(super) struct ProbeBindings {
     context: Rc<EglContext>,
     split: bool,
     draw: Option<glow::Framebuffer>,
@@ -107,7 +107,7 @@ struct ProbeBindings {
     unpack: Option<glow::Buffer>,
 }
 impl ProbeBindings {
-    fn new(context: &Rc<EglContext>) -> Option<Self> {
+    pub(super) fn new(context: &Rc<EglContext>) -> Option<Self> {
         let gl = context.gl()?;
         let split = context.info().version.starts_with("OpenGL ES 3");
         Some(unsafe {

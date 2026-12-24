@@ -9,9 +9,11 @@
 use super::{
     color_description::{ColorDescription, OutputColorMode},
     color_transform::ColorTransform,
+    dmabuf::{DmaBufAttributes, DmaBufFormats, DmaBufPlane},
     egl_context::{CurrentBinding, EglContext},
+    egl_dmabuf_importer::EglImage,
     egl_renderer::EglRenderer,
-    gl_hdr_color::{requires_color_management, working_reference_white},
+    gl_hdr_color::{ProbeBindings, requires_color_management, working_reference_white},
     gl_texture::GlTexture,
     output_render_context::OutputRenderContext,
     presentation::PresentationSubmission,
@@ -611,6 +613,175 @@ impl Drop for GlPendingImage {
 }
 
 impl EglRenderer {
+    /// Advertise only formats actually allocated by this renderer's GBM device,
+    /// imported as EGLImages and accepted as GL color attachments.
+    pub fn capture_dma_buf_formats(&self) -> &DmaBufFormats {
+        &self
+            .capture_formats
+            .get_or_init(|| self.probe_capture_formats())
+            .0
+    }
+    pub fn capture_dma_buf_device(&self) -> libc::dev_t {
+        self.capture_formats
+            .get_or_init(|| self.probe_capture_formats())
+            .1
+    }
+    fn probe_capture_formats(&self) -> (DmaBufFormats, libc::dev_t) {
+        use smithay::{
+            backend::allocator::{Fourcc, Modifier},
+            reexports::drm::node::{DrmNode, NodeType},
+        };
+        let mut formats = DmaBufFormats::new();
+        let context = &self.context;
+        if !context.has_capture_device() {
+            return (formats, 0);
+        }
+        let Ok(_current) = context.scoped_current() else {
+            return (formats, 0);
+        };
+        if context
+            .proc_address("glEGLImageTargetTexture2DOES")
+            .is_none()
+        {
+            return (formats, 0);
+        }
+        let Some(_bindings) = ProbeBindings::new(context) else {
+            return (formats, 0);
+        };
+        let device = DrmNode::from_dev_id(context.scanout_device() as _)
+            .ok()
+            .and_then(|node| node.node_with_type(NodeType::Render))
+            .and_then(Result::ok)
+            .map(|node| node.dev_id() as libc::dev_t)
+            .filter(|&dev| dev != 0)
+            .unwrap_or_else(|| self.importer.main_device());
+        let size = Size::new(16, 16);
+        for format in [Fourcc::Argb8888, Fourcc::Xrgb8888] {
+            let mut modifiers = Vec::new();
+            for explicit in [true, false] {
+                let Some(bo) = context.capture_probe_bo(format, explicit) else {
+                    continue;
+                };
+                let modifier = u64::from(bo.modifier());
+                if (explicit && modifier != u64::from(Modifier::Linear))
+                    || modifiers.contains(&modifier)
+                {
+                    continue;
+                }
+                let Ok(fd) = bo.fd() else {
+                    continue;
+                };
+                let attrs = DmaBufAttributes::new(
+                    size,
+                    format as u32,
+                    modifier,
+                    false,
+                    vec![DmaBufPlane {
+                        fd,
+                        offset: 0,
+                        stride: bo.stride(),
+                    }],
+                );
+                let Some(image) = self.importer.create_image(&attrs) else {
+                    continue;
+                };
+                let Some(texture) = image.bind_2d(context, size, false) else {
+                    continue;
+                };
+                let Some(framebuffer) = GlFramebuffer::new(context) else {
+                    continue;
+                };
+                let complete = framebuffer.attach(texture.name());
+                let gl = context.gl().expect("current probe context");
+                let error = unsafe { gl.get_error() };
+                if complete && error == glow::NO_ERROR {
+                    modifiers.push(modifier);
+                }
+            }
+            if !modifiers.is_empty() {
+                formats.insert(format as u32, modifiers);
+            }
+        }
+        (formats, device)
+    }
+    pub fn capture_to_dma_buf(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        attributes: &DmaBufAttributes,
+        paint: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self.current.is_none()
+            || attributes.size() != size
+            || !self
+                .capture_dma_buf_formats()
+                .get(&attributes.format())
+                .is_some_and(|modifiers| modifiers.contains(&attributes.modifier()))
+        {
+            return false;
+        }
+        let Some(image) = self.importer.create_image(attributes) else {
+            return false;
+        };
+        self.capture_to_image(output, size, &image, paint)
+    }
+    fn capture_to_image(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        image: &EglImage,
+        paint: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self.current.is_none()
+            || self.frame_failed
+            || self
+                .context
+                .proc_address("glEGLImageTargetTexture2DOES")
+                .is_none()
+        {
+            return false;
+        }
+        let context = self.context.clone();
+        let Some(_state) = ScopedGlState::new(context.clone()) else {
+            return false;
+        };
+        let mut guard = RendererStateGuard::new(self, true);
+        let renderer = guard.renderer();
+        let Some(texture) = capture_texture(renderer, &context, output, size, paint) else {
+            return false;
+        };
+        let Some(target) = image.bind_2d(&context, size, true) else {
+            return false;
+        };
+        let Some(framebuffer) = GlFramebuffer::new(&context) else {
+            return false;
+        };
+        if !framebuffer.attach(target.name()) {
+            return false;
+        }
+        renderer.state.set_output_context(OutputRenderContext {
+            output_id: output.output_id.clone(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        renderer.pass.set_geometry(size, PointF::default());
+        renderer.pass.set_blend_mode(BlendMode::Copy);
+        let gl = context.gl().expect("current capture context");
+        unsafe {
+            gl.viewport(0, 0, size.width, size.height);
+            gl.disable(glow::SCISSOR_TEST);
+        }
+        // Capture is bottom-up. Sample it as top-down, replacing every
+        // pixel of the reused client buffer without CPU readback.
+        texture.properties().inverted.set(false);
+        renderer.draw_texture(texture.as_ref(), Rect::from(size), 1.);
+        unsafe {
+            gl.flush();
+            !renderer.frame_failed && gl.get_error() == glow::NO_ERROR
+        }
+    }
     pub fn supports_managed_sdr_capture(&mut self) -> bool {
         self.supports_managed_color()
     }
@@ -1072,5 +1243,391 @@ impl EglRenderer {
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod image_capture_tests {
+    use super::*;
+    use crate::render::egl_render_target::EglRenderTarget;
+    use smithay::backend::allocator::{Fourcc, Modifier};
+
+    #[test]
+    fn native_image_capture_writes_top_down_and_restores_active_output() {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        if !context.supports("EGL_KHR_gl_texture_2D_image")
+            || !context.supports_gl("GL_OES_EGL_image")
+        {
+            return;
+        }
+        let size = Size::new(16, 12);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        assert!(renderer.capture_dma_buf_formats().is_empty());
+        assert_eq!(renderer.capture_dma_buf_device(), 0);
+        let display = OutputRenderContext {
+            output_id: "display".into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        };
+        renderer.set_output_context(display.clone());
+        assert!(renderer.begin_frame(target));
+        renderer.clear(Color {
+            r: 0.,
+            g: 0.,
+            b: 1.,
+            a: 1.,
+        });
+        // Actual EGLImage storage, not a synthetic exported DMA-BUF.
+        let destination = renderer
+            .uploader()
+            .create(
+                size,
+                &vec![255; (size.width * size.height * 4) as usize],
+                (size.width * 4) as i32,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap();
+        let image =
+            EglImage::from_gl_texture(&context, &destination).expect("native GL-backed image");
+        let gl = context.gl().unwrap();
+        let saved_framebuffer = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
+        unsafe {
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(3, 2, 1, 1);
+        }
+        for managed in [false, true] {
+            if managed && !renderer.supports_managed_sdr_capture() {
+                continue;
+            }
+            for transform in 0..4 {
+                let content = Rect::new(2, 1, 12, 10);
+                let logical = if transform % 2 == 0 {
+                    content.size()
+                } else {
+                    content.size().transposed()
+                };
+                let output = OutputRenderContext {
+                    output_id: "capture".into(),
+                    logical_viewport: Rect::from(logical),
+                    native_target_size: size,
+                    native_content_rect: content,
+                    transform,
+                    has_hdr_content: managed,
+                    ..Default::default()
+                };
+                let paint = |r: &mut EglRenderer| {
+                    r.fill_rect(
+                        Rect::new(0, 0, 3, 2),
+                        Color {
+                            r: 1.,
+                            g: 0.,
+                            b: 0.,
+                            a: 1.,
+                        },
+                    );
+                    r.fill_rect(
+                        Rect::new(1, 3, 2, 4),
+                        Color {
+                            r: 0.,
+                            g: 0.5,
+                            b: 0.,
+                            a: 0.5,
+                        },
+                    );
+                };
+                let expected = renderer.capture_image(&output, size, paint);
+                assert_eq!(expected.size(), size);
+                assert!(renderer.capture_to_image(&output, size, &image, paint));
+                assert_eq!(renderer.state.output_context(), &display);
+                assert!(!renderer.state.capturing);
+                assert_eq!(renderer.pass.blend_mode(), BlendMode::SourceOver);
+                assert_eq!(
+                    unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) },
+                    saved_framebuffer
+                );
+                assert!(unsafe { gl.is_enabled(glow::SCISSOR_TEST) });
+                let mut scissor = [0; 4];
+                unsafe {
+                    gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
+                }
+                assert_eq!(scissor, [3, 2, 1, 1]);
+                {
+                    let _restore = ScopedGlState::new(context.clone()).unwrap();
+                    let fbo = GlFramebuffer::new(&context).unwrap();
+                    assert!(fbo.attach(destination.name()));
+                    // Raw GL row zero must equal the top of the scene.
+                    // Unlike read_image, do not mirror.
+                    let mut raw =
+                        Bitmap::new(size.width, size.height, Format::Rgba8888Premultiplied);
+                    pack_alignment(gl, es3(&context));
+                    unsafe {
+                        gl.read_pixels(
+                            0,
+                            0,
+                            size.width,
+                            size.height,
+                            glow::RGBA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelPackData::Slice(Some(raw.bits_mut())),
+                        );
+                    }
+                    raw = raw.converted(Format::Argb32Premultiplied);
+                    assert_eq!(
+                        raw.bits(),
+                        expected.bits(),
+                        "transform {transform}, managed {managed}"
+                    );
+                }
+            }
+        }
+        // Never advertise capture on software without a GBM device, nor paint
+        // into an unsupported format/size.
+        let attrs = DmaBufAttributes::new(
+            size,
+            Fourcc::Argb8888 as u32,
+            u64::from(Modifier::Linear),
+            false,
+            vec![],
+        );
+        assert!(
+            !renderer.capture_to_dma_buf(&display, size, &attrs, |_| panic!(
+                "unsupported software capture"
+            ))
+        );
+        let mut pixel = [0; 4];
+        unsafe {
+            gl.read_pixels(
+                3,
+                3,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+        assert_eq!(pixel, [0, 0, 255, 255]);
+        renderer.cancel_frame();
+        assert!(!renderer.capture_to_image(&display, size, &image, |_| panic!("no active frame")));
+    }
+
+    /// Source CaptureDmaBuf native hardware cases. Deliberately opt in; the
+    /// software EGLImage test above does not stand in for a physical GBM BO.
+    #[test]
+    #[ignore = "requires CUTEFISH_TEST_DRM_DEVICE and native GBM capture support"]
+    fn capture_dmabuf_gbm_source_cases() {
+        use crate::backend::drm::gbm_surface::{DrmGbmSurface, GbmSurfaceOptions};
+        use crate::render::{
+            color_description::{ColorPrimaries, ColorTransfer},
+            egl_render_target::EglGbmTarget,
+        };
+        use smithay::reexports::gbm::{self, BufferObjectFlags as Flags};
+        let path = std::env::var_os("CUTEFISH_TEST_DRM_DEVICE").expect("accessible DRM node");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let device = Rc::new(gbm::Device::new(file).unwrap());
+        let context =
+            EglContext::create_gbm(device.clone(), Fourcc::Xrgb8888 as u32, true).unwrap();
+        let mut renderer = EglRenderer::new(context.clone());
+        if renderer.capture_dma_buf_formats().is_empty() {
+            eprintln!("GPU does not support capture DMA-BUF");
+            return;
+        }
+        assert_ne!(renderer.capture_dma_buf_device(), 0);
+        let mods = renderer.capture_dma_buf_formats()[&(Fourcc::Argb8888 as u32)].clone();
+        let size = Size::new(64, 48);
+        let surface = Rc::new(
+            DrmGbmSurface::new(
+                &device,
+                size,
+                Fourcc::Xrgb8888 as u32,
+                &[],
+                GbmSurfaceOptions::default(),
+            )
+            .unwrap(),
+        );
+        let target = Rc::new(RefCell::new(
+            EglGbmTarget::create(&context, surface).unwrap(),
+        ));
+        let output = OutputRenderContext {
+            output_id: "test".into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        };
+        let attrs_of = |bo: &gbm::BufferObject<()>| {
+            DmaBufAttributes::new(
+                size,
+                Fourcc::Argb8888 as u32,
+                u64::from(bo.modifier()),
+                false,
+                vec![DmaBufPlane {
+                    fd: bo.fd().unwrap(),
+                    offset: 0,
+                    stride: bo.stride(),
+                }],
+            )
+        };
+        let bo = device
+            .create_buffer_object::<()>(64, 48, Fourcc::Argb8888, Flags::RENDERING | Flags::LINEAR)
+            .unwrap();
+        let attrs = attrs_of(&bo);
+        let red = Color {
+            r: 1.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        let blue = Color {
+            r: 0.,
+            g: 0.,
+            b: 1.,
+            a: 1.,
+        };
+        renderer.set_output_context(output.clone());
+        assert!(renderer.begin_frame(target.clone()));
+        let check = |renderer: &EglRenderer,
+                     attrs: &DmaBufAttributes,
+                     coords: &[(i32, i32, [u8; 4], u8)]| {
+            assert!(context.finish());
+            let _state = ScopedGlState::new(context.clone()).unwrap();
+            // Fresh consumer import, not a CPU map (stale on virgl).
+            let image = renderer.importer.create_image(attrs).unwrap();
+            let tex = image.bind_2d(&context, size, false).unwrap();
+            let fbo = GlFramebuffer::new(&context).unwrap();
+            assert!(fbo.attach(tex.name()));
+            let gl = context.gl().unwrap();
+            pack_alignment(gl, es3(&context));
+            for &(x, row, expected, tolerance) in coords {
+                let mut rgba = [0; 4];
+                unsafe {
+                    gl.read_pixels(
+                        x,
+                        row,
+                        1,
+                        1,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut rgba)),
+                    );
+                    assert_eq!(gl.get_error(), glow::NO_ERROR);
+                }
+                assert!(
+                    rgba.iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.abs_diff(b) <= tolerance),
+                    "{rgba:?} != {expected:?}"
+                );
+            }
+        };
+        assert!(renderer.capture_to_dma_buf(&output, size, &attrs, |r| {
+            r.clear(blue);
+            r.fill_rect(Rect::new(0, 0, 8, 8), red);
+            r.fill_rect(
+                Rect::new(56, 40, 8, 8),
+                Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 0.,
+                    a: 1.,
+                },
+            );
+        }));
+        check(
+            &renderer,
+            &attrs,
+            &[
+                (2, 2, [255, 0, 0, 255], 0),
+                (61, 45, [0, 255, 0, 255], 0),
+                (32, 24, [0, 0, 255, 255], 0),
+            ],
+        );
+        assert!(
+            renderer.capture_to_dma_buf(&output, size, &attrs, |r| r.clear(Color {
+                r: 1.,
+                g: 0.,
+                b: 1.,
+                a: 1.
+            }))
+        );
+        assert!(renderer.capture_to_dma_buf(&output, size, &attrs, |r| {
+            r.clear(TRANSPARENT);
+            r.fill_rect(Rect::new(0, 0, 8, 8), red);
+            r.fill_rect(
+                Rect::new(56, 40, 8, 8),
+                Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 0.,
+                    a: 0.5,
+                },
+            );
+        }));
+        check(
+            &renderer,
+            &attrs,
+            &[
+                (2, 2, [255, 0, 0, 255], 0),
+                (32, 24, [0, 0, 0, 0], 0),
+                (61, 45, [0, 128, 0, 128], 1),
+            ],
+        );
+        if mods.contains(&u64::from(Modifier::Linear)) {
+            let explicit = device
+                .create_buffer_object_with_modifiers2::<()>(
+                    64,
+                    48,
+                    Fourcc::Argb8888,
+                    std::iter::once(Modifier::Linear),
+                    Flags::RENDERING,
+                )
+                .unwrap();
+            assert_eq!(explicit.modifier(), Modifier::Linear);
+            let attrs = attrs_of(&explicit);
+            assert!(renderer.capture_to_dma_buf(&output, size, &attrs, |r| {
+                r.clear(blue);
+                r.fill_rect(Rect::new(0, 0, 8, 8), red);
+            }));
+            check(
+                &renderer,
+                &attrs,
+                &[(2, 2, [255, 0, 0, 255], 0), (32, 24, [0, 0, 255, 255], 0)],
+            );
+        }
+        if renderer.supports_managed_sdr_capture() {
+            let mut managed = output.clone();
+            managed.has_hdr_content = true;
+            let patch = renderer
+                .uploader()
+                .create(
+                    Size::new(1, 1),
+                    &[76, 76, 76, 255],
+                    4,
+                    PixelFormat::Rgba8888,
+                )
+                .unwrap();
+            assert!(renderer.capture_to_dma_buf(&managed, size, &attrs, |r| {
+                r.state_mut()
+                    .set_source_color_description(ColorDescription {
+                        primaries: ColorPrimaries::Bt2020,
+                        transfer: ColorTransfer::Pq,
+                        ..Default::default()
+                    });
+                r.draw_texture(patch.as_ref(), Rect::from(size), 1.);
+                r.state_mut()
+                    .set_source_color_description(ColorDescription::default());
+            }));
+            check(&renderer, &attrs, &[(10, 10, [88, 88, 88, 255], 4)]);
+        }
+        renderer.cancel_frame();
     }
 }

@@ -309,12 +309,15 @@ impl CurrentBinding {
     }
 }
 
+type CaptureBoAllocator = dyn Fn(gbm::Format, bool) -> Option<gbm::BufferObject<()>>;
+
 pub struct EglContext {
     owner: Rc<DisplayOwner>,
     context: egl::Context,
     config: egl::Config,
     window_format: u32,
     native_gbm: Option<*const gbm_sys::gbm_device>,
+    capture_bo: Option<Box<CaptureBoAllocator>>,
     scanout_device: libc::dev_t,
     configless: bool,
     extensions: String,
@@ -360,16 +363,52 @@ impl EglContext {
             return Err(EglError::ExtensionCall("eglGetPlatformDisplayEXT"));
         }
         let display = unsafe { egl::Display::from_ptr(raw) };
-        Self::initialize(
+        let mut context = Self::initialize(
             api,
             display,
-            Some(device),
+            Some(device.clone()),
             Some(native),
             scanout_device,
             format,
             -1,
             alternate_formats,
-        )
+        )?;
+        // The same typed GBM allocator as the renderer's display owner.
+        // Only the source's 16x16 probe allocations, no second device.
+        Rc::get_mut(&mut context).expect("new context").capture_bo =
+            Some(Box::new(move |format, explicit| {
+                if explicit {
+                    device
+                        .create_buffer_object_with_modifiers2(
+                            16,
+                            16,
+                            format,
+                            std::iter::once(gbm::Modifier::Linear),
+                            gbm::BufferObjectFlags::RENDERING,
+                        )
+                        .ok()
+                } else {
+                    device
+                        .create_buffer_object(
+                            16,
+                            16,
+                            format,
+                            gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::LINEAR,
+                        )
+                        .ok()
+                }
+            }));
+        Ok(context)
+    }
+    pub(super) fn has_capture_device(&self) -> bool {
+        self.capture_bo.is_some()
+    }
+    pub(super) fn capture_probe_bo(
+        &self,
+        format: gbm::Format,
+        explicit: bool,
+    ) -> Option<gbm::BufferObject<()>> {
+        self.capture_bo.as_ref()?(format, explicit)
     }
     fn initialize(
         api: Rc<EglApi>,
@@ -433,6 +472,7 @@ impl EglContext {
             config,
             window_format: format,
             native_gbm,
+            capture_bo: None,
             scanout_device,
             configless,
             extensions,

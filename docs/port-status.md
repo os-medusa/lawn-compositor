@@ -808,6 +808,31 @@ size/outside-capture rejected.
 Validation: 476 locked tests pass (1 new), fmt/check pass. DMA-BUF capture
 and backdrop/shadow remain.
 
+## Stage 53 — Native EGLImage/DMA-BUF capture and GBM capability probe
+
+Original EglRenderer::captureDmaBufFormats/captureToDmaBuf and
+GlRenderPass::captureToImage: cache only the two original RGB formats
+whose explicit LINEAR or implicit RENDERING|LINEAR GBM BO really imports
+and attaches to a complete native GLES framebuffer. Reuse Smithay's
+typed GBM allocation and DRM render-node lookup, original implicit
+modifier and main-device fallback, preserve split FBO/texture bindings.
+Check active frame, matching size and advertised modifier; import a
+borrowed-plane EGLImage, render the SDR (including FP16-managed resolve)
+capture into its GL_TEXTURE_2D top-down with Copy blending; flush and
+check the final GPU write. All names and image ownership retired in order.
+
+Native software test uses a real GL-backed EGLImage (not a DMA-BUF) and
+compares every byte to CPU readback across four rotations, letterbox,
+alpha replacement, SDR/managed capture and restored presentation/GL
+state. Surfaceless software correctly advertises no GBM formats and
+rejects captures. Original four hardware tests ported together as
+`capture_dmabuf_gbm_source_cases` (opt-in ignored test, requires
+`CUTEFISH_TEST_DRM_DEVICE`); actual GBM import and hardware capture
+remain unverified without a DRM node.
+
+Validation: 477 locked tests pass (1 new software test), 1 explicit
+hardware-only test ignored, fmt/check pass.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

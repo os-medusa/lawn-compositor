@@ -277,6 +277,74 @@ impl EglImage {
             destroy,
         })
     }
+    /// Attach storage to an ordinary GLES texture without transferring image
+    /// ownership. The caller keeps the image alive until that name is retired.
+    pub(super) fn bind_2d(
+        &self,
+        context: &Rc<EglContext>,
+        size: Size,
+        filter: bool,
+    ) -> Option<GlTexture> {
+        if !Rc::ptr_eq(&self.context, context) || !context.is_current() {
+            return None;
+        }
+        let bind: BindImage =
+            unsafe { std::mem::transmute(context.proc_address("glEGLImageTargetTexture2DOES")?) };
+        let gl = context.gl()?;
+        let name = unsafe { gl.create_texture().ok()? };
+        let texture = unsafe {
+            GlTexture::from_owned_name(
+                context.clone(),
+                name,
+                size,
+                PixelFormat::Rgba8888,
+                glow::TEXTURE_2D,
+            )
+        };
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(name));
+            if filter {
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+            }
+            bind(glow::TEXTURE_2D, self.raw());
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if gl.get_error() != glow::NO_ERROR {
+                return None;
+            }
+        }
+        Some(texture)
+    }
+    #[cfg(test)]
+    pub(super) fn from_gl_texture(context: &Rc<EglContext>, source: &GlTexture) -> Option<Self> {
+        let create: CreateImage =
+            unsafe { std::mem::transmute(context.proc_address("eglCreateImageKHR")?) };
+        let destroy: DestroyImage =
+            unsafe { std::mem::transmute(context.proc_address("eglDestroyImageKHR")?) };
+        let attrs = [0x30bc, 0, 0x30d2, 1, EGL_NONE];
+        let raw = unsafe {
+            create(
+                context.native_display(),
+                context.native_context(),
+                0x30b1,
+                source.name().0.get() as usize as *mut c_void,
+                attrs.as_ptr(),
+            )
+        };
+        Some(Self {
+            context: context.clone(),
+            image: NonNull::new(raw)?,
+            destroy,
+        })
+    }
     pub(super) fn raw(&self) -> *mut c_void {
         self.image.as_ptr()
     }

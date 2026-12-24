@@ -35,7 +35,7 @@ use lawn_toolkit::base::{
     region::Region,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     os::fd::AsFd,
     rc::{Rc, Weak},
@@ -244,7 +244,8 @@ pub struct EglRenderer {
     pub(super) uploader: GlTextureUploader,
     pub(super) fences: EglFence,
     timer: GpuTimer,
-    importer: EglDmaBufImporter,
+    pub(super) importer: EglDmaBufImporter,
+    pub(super) capture_formats: OnceCell<(DmaBufFormats, libc::dev_t)>,
     pub(super) swap_state: EglSwapState,
     pub(super) grid_indices: Vec<u16>,
     pub(super) grid_dimensions: (i32, i32),
@@ -257,6 +258,7 @@ impl EglRenderer {
             fences: EglFence::new(context.clone()),
             timer: GpuTimer::new(context.clone()),
             importer: EglDmaBufImporter::new(context.clone()),
+            capture_formats: OnceCell::new(),
             context,
             state: RenderState::default(),
             current: None,
