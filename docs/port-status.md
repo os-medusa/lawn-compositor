@@ -553,6 +553,18 @@ pass. All DrmFramebuffer source branches now expressed; actual native
 GBM BO allocation, renderer surface lock/swap, cross-GPU display and KMS
 still require live device testing.
 
+## Stage 32 — Original multi-device commit and cross-GPU planner
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/backend/drm/drm_multi_device_planner.h/.cpp | src/backend/drm/drm_multi_device_planner.rs | Source TEST all before committing, topology generation checks before/after commits, reverse rollback attempting every previously committed device, exact failure messages and outcomes. Original direct→DMA-BUF import→GPU copy→bounded CPU copy→unavailable precedence. The native dumb copy consumes the same original maximum pixel constant. Complete row-major tiled grouping with bounds/overflow-checked geometry, hardware clone eligibility. |
+| tests/drm_multi_device_planner_test.cpp | tests/drm_multi_device_planner.rs | All seven original cases plus empty/missing callbacks, success, tile ordering/invalid dimensions and unchecked-overflow prevention. |
+
+Validation: 343 locked tests pass (9 new); locked offline check and fmt
+pass. The multi-device transaction policy is ported and tested; the native
+output and display configuration pipeline must supply actual prepared
+per-device test/commit/rollback closures. No multi-GPU hardware claimed.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

@@ -10,6 +10,7 @@
 use super::drm_device_api::{
     AtomicCommitRequest, AtomicTestRequest, DrmFramebufferDevice, FramebufferParams,
 };
+use super::drm_multi_device_planner::MAXIMUM_CPU_COPY_PIXELS;
 use super::dumb_buffer::DumbBufferStorage;
 use super::gbm_import::SharedGbmBuffer;
 use super::renderer_bo::RendererBo;
@@ -146,8 +147,6 @@ impl Drop for PropertyBlob {
     }
 }
 
-// Original drm_multi_device_planner.h bound, shared by CPU transfer.
-pub const MAXIMUM_CPU_COPY_PIXELS: i64 = 3840 * 2160;
 fn pixel_layout(size: Size, pixels: &[u8], stride: u32, format: u32) -> Option<(usize, usize)> {
     if size.is_empty()
         || i64::from(size.width) * i64::from(size.height) > MAXIMUM_CPU_COPY_PIXELS
