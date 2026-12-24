@@ -818,9 +818,9 @@ src/wm/shadow_controller.h	pending	-
 src/wm/shadow_controller_delegate.h	pending	-
 src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
 src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
-src/wm/shell_surface.cpp	pending	-
-src/wm/shell_surface.h	pending	-
-src/wm/shell_surface_geometry.cpp	pending	-
+src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots and lifecycle; popup, content barrier, XDG native and interactive drag/output pending
+src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel Surface/Window and configure state, commit snapshots and lifecycle; popup, content barrier, XDG native and interactive drag/output pending
+src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag/content barrier pending
 src/wm/shell_surface_popup.cpp	pending	-
 src/wm/show_desktop_controller.cpp	pending	-
 src/wm/show_desktop_controller.h	pending	-
@@ -1075,7 +1075,7 @@ tests/shell_surface_crossfade_test.cpp	pending	-
 tests/shell_surface_multi_display_test.cpp	pending	-
 tests/shell_surface_popup_test.cpp	pending	-
 tests/shell_surface_shadow_test.cpp	pending	-
-tests/shell_surface_test.cpp	pending	-
+tests/shell_surface_test.cpp	partial	tests/shell_surface.rs — native SurfaceHierarchy and manager initial configure/map/ack, geometry, size constraints, state and real held-fence snapshot, unmap/remap and transient teardown; interactive drag, crossfade and XDG integration pending
 tests/shell_surface_test_fixture.h	pending	-
 tests/shell_test.cpp	partial	tests/window_renderer.rs — frame scheduling subset only
 tests/shm_pool_test.cpp	ported	tests/shm_pool.rs — real Linux memfd and mapping/truncation; original test cases grouped

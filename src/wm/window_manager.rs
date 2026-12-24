@@ -437,7 +437,7 @@ impl WindowManager {
             self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
     }
-    fn placement_work_area_for_output(&self, output: Rect) -> Rect {
+    pub fn placement_work_area_for_output(&self, output: Rect) -> Rect {
         if output != self.output.get() {
             return Rect::default();
         }
@@ -684,6 +684,32 @@ impl WindowManager {
         adjust_bounds_to_fit(work, bounds);
         true
     }
+    pub fn bounds_for_new_window(
+        &self,
+        t: &SurfaceHierarchy,
+        w: &Window,
+        mut bounds: Rect,
+    ) -> Rect {
+        let root = w.root_surface().and_then(|id| t.surface(id));
+        if let Some(anchor) = root.and_then(|s| s.placement_anchor()) {
+            let work = self.work_area_for(
+                w,
+                Some(Rect::from_origin_size(
+                    anchor.rect.center(),
+                    Size::new(1, 1),
+                )),
+            );
+            if !work.is_empty() {
+                return place_at_anchor(bounds.size(), &anchor, work);
+            }
+        }
+        if !self.requested_placement(t, w, &mut bounds)
+            && !self.restore_placement(t, w, &mut bounds)
+        {
+            bounds = window_positioner::bounds_for_new_window(w, bounds, self.activation());
+        }
+        bounds
+    }
     pub fn create_window(
         &self,
         t: &mut SurfaceHierarchy,
@@ -776,19 +802,7 @@ impl WindowManager {
                     .place(w.frame_insets().outset_size(size), work),
             );
             if init.position_managed {
-                let mut bounds = w.bounds();
-                if let Some(anchor) = root
-                    .and_then(|id| t.surface(id))
-                    .and_then(|s| s.placement_anchor())
-                    .filter(|_| !work.is_empty())
-                {
-                    bounds = place_at_anchor(bounds.size(), &anchor, work);
-                } else if !self.requested_placement(t, &w, &mut bounds)
-                    && !self.restore_placement(t, &w, &mut bounds)
-                {
-                    bounds =
-                        window_positioner::bounds_for_new_window(&w, bounds, self.activation());
-                }
+                let bounds = self.bounds_for_new_window(t, &w, w.bounds());
                 w.set_bounds(t, bounds);
             }
         }

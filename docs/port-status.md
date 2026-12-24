@@ -1630,3 +1630,15 @@ The source security model uses established socketpair identity and native
 client lifetime, not credentials. The private Shell module is verified for
 the source fallback where no display manager is installed, not a complete
 session launch.
+
+## Stage 108 — Original ShellSurface toplevel/configure/geometry slice
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/shell_surface.h/.cpp (toplevel and configure subset) | src/wm/shell_surface.rs; shell_surface_configure.rs | Actual ShellSurface stable native SurfaceObserver and WindowObserver; source role ownership, initial no-buffer configure, toplevel mapping/unmapping, title/app/pid, source geometry/min/max/ack commit snapshots before acquire fence, ordered configure drain and superseded/unknown rejection, scoped configure coalescing, source decoration mode/removal and modal state, native WindowManager placement/state/focus, transient ancestor mapping/destruction, weak callbacks and explicit/fail-safe shutdown. Source content readiness currently handles root content; the moved-ahead subsurface timeout barrier, popup lifecycle/grabs, native XDG request validation and configure wire output, named fullscreen output, source interactive move/resize event handler remain to integrate. |
+| src/wm/shell_surface_geometry.cpp | src/wm/shell_surface_geometry.rs; shell_surface.rs; window_manager.rs | Original visible geometry fallback, client exterior and input insets, resize-edge surface origin anchoring, normal client resize/center and work-area clamp, initial configure bounds and maximizable constraints, source common boundsForNewWindow reused. Remaining crossfade/await-size timeout, actual interactive drag and multi-output integration separate. |
+| tests/shell_surface_test.cpp | tests/shell_surface.rs | Actual ShellSurface/SurfaceHierarchy/WindowManager/Seat toplevel initial map/configure state, serial queue and restore geometry, committed CSD/input insets/min-max and center resize, null buffer/unmap/remap and transient teardown, real held acquire fence commit-state snapshot, actual shell retirement and transient child transfer. No incomplete XDG global is advertised. |
+
+Source popup, interactive drag, subsurface content readiness and native XDG
+roles must still be integrated before declaring the compositor able to run
+arbitrary Wayland applications through the complete protocol.
