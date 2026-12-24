@@ -348,8 +348,8 @@ src/scene/genie.cpp	pending	-
 src/scene/genie.h	pending	-
 src/scene/motion.cpp	pending	-
 src/scene/motion.h	pending	-
-src/scene/node.cpp	pending	-
-src/scene/node.h	pending	-
+src/scene/node.cpp	partial	src/scene/node.rs — parent-owned tree, stacking/LIS, revisions, visibility and color tags; render traversal, paint and retirement pending
+src/scene/node.h	partial	src/scene/node.rs — unique owner with weak handles; render virtual contracts, ColorNode/TextureNode pending
 src/scene/overlay_candidate.cpp	pending	-
 src/scene/overlay_candidate.h	pending	-
 src/scene/overview_node.cpp	pending	-
@@ -1031,7 +1031,7 @@ tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
 tests/scanout_test.cpp	pending	-
-tests/scene_test.cpp	pending	-
+tests/scene_test.cpp	partial	tests/scene_node.rs — tree, geometry, visibility, ordering and reparented color tags; renderer and live scene assertions pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-
 tests/seat_protocol_test.cpp	pending	-

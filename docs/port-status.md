@@ -209,9 +209,25 @@ contracts; the source-derived math stays in this small module using Toolkit
 geometry. Prefer Smithay for subsequent matching native/protocol interfaces
 instead of implementing generic infrastructure again.
 
+## Stage 11 — Parent-owned scene node tree and damage revisions
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/scene/node.h/.cpp (tree and non-render state) | src/scene/node.rs | Unique owning Node with weak NodeRef; non-owning operations scoped to live references. Preserve parent ownership, explicit detached transfer, separate stacking order, raise/lower and original patience-sorting longest increasing subsequence. Original relative/absolute geometry, effective visibility, child split, change callbacks, structural/content revisions, 32-entry damage history, ancestor color-tag counts and overlay/input/capture flags. Reject ancestor cycles; weak handles expire on destruction. |
+| tests/scene_test.cpp (tree and ordering), tests/damage_test.cpp (Node history subset) | tests/scene_node.rs | Source-based parent/ownership, accumulated offsets, position, visibility, stacking and reordering, reparented color tags; additional expiration, cycle prevention, queued callback order/read access, independent revision histories and bounded damage fallback regressions. No renderer or scene fixture is substituted. |
+
+Validation: 147 locked tests pass (11 new), locked offline check and fmt
+pass. Change callbacks retain the original queue-only contract and dispatch
+without RefCell borrows; they are not the original SurfaceObserver list yet.
+The actual scene draw/capture/occlusion traversal, ColorNode/TextureNode,
+SurfaceNode, render resource retirement and DamageTracker remain pending.
+Smithay's desktop Space is not a substitute for the original nested node
+tree and retained effect/subsurface ordering: use Smithay for compatible
+protocol/backend functionality when those modules are integrated.
+
 ## Next work
 
-1. Port lifetime-aware observer dispatch and original scene nodes.
+1. Port lifetime-aware SurfaceObserver dispatch and remaining original scene nodes.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
