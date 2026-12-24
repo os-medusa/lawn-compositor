@@ -293,9 +293,25 @@ exact-version seam and original feedback/registry tests preserve these
 behaviors. Retain tagged RGB/scanout-tranche policy and the existing single
 SHM/Surface ownership path.
 
+## Stage 15 — SurfaceNode texture, color and original glass draw contracts
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/scene/surface_node.h/.cpp | src/scene/surface_node.rs | Source SurfaceNode behavior, owned/shared texture and immutable-import lifetime, original opacity/content shape and per-layer color metadata, presentation owner, acquire fence, hidden-window reveal and promoted overlay/capture rules. Background, below-child and content glass regions preserve exact capture equivalence, filtered lenses, stable blur identities, shape and local old/new damage. Reuses pinned Toolkit Path and geometry; dispatches existing blur material and original GLSL contract rather than adding new effects. Actual SurfaceHierarchy-to-Scene binding, full ScanoutBuffer import cache and native EGL/GPU implementation are pending. |
+| src/render/texture.h; src/render/renderer.h | src/render/texture.rs; src/render/renderer.rs | Original shared contentOpaque/debug label and labelled helper, original bounded fence wait (500 ms default), background blur and item draw methods. Native renderer must implement real draw, shader, texture and sync operations. |
+| tests/scene_test.cpp; tests/damage_test.cpp; tests/dmabuf_test.cpp | tests/surface_node.rs; tests/dmabuf_buffer.rs | Nine added regressions: shared texture color restoration, geometry/opacity/content shape, material-only versus new sample damage, visible moving lens coverage, exact ordering of background / child / subsurface / mapped content / content glass, presentation clipping, capture and hidden-window reveal, and real Smithay Dmabuf descriptor kept alive until the scene texture releases it. Only recording renderer/importer fixtures; no actual rendered pixels or real DMA-BUF hardware. |
+
+Validation: 188 locked tests pass (9 new); locked offline check and fmt
+pass. ImportedTexture carries the real descriptor owner across the node's
+texture lifetime, retaining the existing Smithay path without duplicating
+ownership. The shared texture's color description remains per draw, not a
+property of its storage. Next wire actual Surface cached commits and texture
+update results into the scene and port the original per-output
+DamageTracker, rather than introducing an alternate scene or effects.
+
 ## Next work
 
-1. Port SurfaceNode and remaining original scene nodes, full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
+1. Bind actual Surface/SurfaceHierarchy state and imported textures to SurfaceNode, port full Scene output DamageTracker and presentation integration; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.
    Bind ContentProducer to actual compositor updateTextures and Surface state,
    then integrate real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and

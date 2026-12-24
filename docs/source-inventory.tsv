@@ -313,7 +313,7 @@ src/render/output_scheduler.cpp	pending	-
 src/render/output_scheduler.h	pending	-
 src/render/presentation.h	ported	src/render/presentation.rs
 src/render/renderer.cpp	partial	src/render/renderer.rs — opaque backdrop state; texture-set LRU pending
-src/render/renderer.h	partial	src/render/renderer.rs — original draw interface/state, pixel alignment, clips, presentation, fallback draws; native frame/texture/effect backend pending
+src/render/renderer.h	partial	src/render/renderer.rs — original draw interface/state, pixel alignment, clips, presentation, fallback draws, blur commands and bounded fence wait; native frame/texture/effect backend pending
 src/render/rounded_shape.cpp	ported	src/render/rounded_shape.rs
 src/render/rounded_shape.h	ported	src/render/rounded_shape.rs
 src/render/scanout.h	pending	-
@@ -337,7 +337,7 @@ src/render/shape_mask.cpp	pending	-
 src/render/shape_mask.h	pending	-
 src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
 src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UAPI and fd lifetime; real DRM sync files not tested
-src/render/texture.h	partial	src/render/texture.rs — PixelFormat, predicates and virtual size/format; native implementation, opacity and label pending
+src/render/texture.h	ported	src/render/texture.rs — PixelFormat, virtual size/format, content opacity, debug label and labelled helper; concrete implementation separate
 src/scene/animation_types.h	pending	-
 src/scene/damage_tracker.h	pending	-
 src/scene/desk_switch_node.cpp	pending	-
@@ -362,8 +362,8 @@ src/scene/slide_out_node.cpp	pending	-
 src/scene/slide_out_node.h	pending	-
 src/scene/snap_preview_node.cpp	pending	-
 src/scene/snap_preview_node.h	pending	-
-src/scene/surface_node.cpp	pending	-
-src/scene/surface_node.h	pending	-
+src/scene/surface_node.cpp	partial	src/scene/surface_node.rs — original texture lifetime, color, blur/shape/revisions and draw order; actual Surface-to-scene binding, EGL and KMS import pending
+src/scene/surface_node.h	partial	src/scene/surface_node.rs — typed node behavior, imported texture ownership, metadata, scanout attribute accessor; actual ScanoutBuffer cache and compositor binding pending
 src/scene/wallpaper_node.cpp	pending	-
 src/scene/wallpaper_node.h	pending	-
 src/scene/wallpaper_picture.cpp	pending	-
@@ -909,7 +909,7 @@ tests/core_test.cpp	pending	-
 tests/cursor_test.cpp	pending	-
 tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	pending	-
-tests/damage_test.cpp	partial	tests/render_damage.rs — backdrop reach, sample coverage, output transforms and age history; scene and live rendering pending
+tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs — backdrop reach, sample coverage, output transforms, age history, material-only versus resampled damage; whole-scene damage tracker pending
 tests/data_control_protocol_test.cpp	pending	-
 tests/decoration_look_test.cpp	pending	-
 tests/decoration_test.cpp	pending	-
@@ -928,7 +928,7 @@ tests/display_types_test.cpp	pending	-
 tests/displayctl_pty.py	pending	-
 tests/displayctl_tool_test.cpp	pending	-
 tests/dmabuf_format_gbm_test.cpp	pending	-
-tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs — direct buffer and viewport ownership tests with recording importer; protocol and real GPU tests pending
+tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs — direct buffer and viewport ownership and actual node retaining Smithay descriptor; protocol and real GPU import pending
 tests/dnd/gtk_client.py	pending	-
 tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-
@@ -1031,7 +1031,7 @@ tests/recommended_scale_test.cpp	pending	-
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-
 tests/scanout_test.cpp	pending	-
-tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs — tree, geometry, render/capture ordering, ColorNode/TextureNode, color tags, retirement; actual SurfaceNode/WindowAnimation/GPU integration pending
+tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs — node geometry, render/capture order, texture/color, content glass/ownership; full scene/WindowAnimation/GPU pending
 tests/screen_saver_service_test.cpp	pending	-
 tests/screen_transition_node_test.cpp	pending	-
 tests/seat_protocol_test.cpp	pending	-

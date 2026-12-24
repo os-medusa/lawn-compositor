@@ -25,11 +25,27 @@ impl PixelFormat {
     }
 }
 
-/// Original Texture virtual metadata used by importers. Native rendering and
-/// the opacity/debug label state are connected with the actual renderer.
+/// Original texture opacity and debug label, shared with the scene node.
+#[derive(Default, Debug)]
+pub struct TextureMetadata {
+    pub content_opaque: std::cell::Cell<bool>,
+    pub label: std::cell::Cell<Option<&'static str>>,
+}
+
 pub trait Texture {
+    fn metadata(&self) -> &TextureMetadata;
     fn size(&self) -> lawn_toolkit::base::geometry::Size;
     fn format(&self) -> PixelFormat {
         PixelFormat::Rgba8888
     }
+}
+
+pub fn labelled(
+    texture: Option<Box<dyn Texture>>,
+    label: &'static str,
+) -> Option<Box<dyn Texture>> {
+    if let Some(texture) = &texture {
+        texture.metadata().label.set(Some(label));
+    }
+    texture
 }

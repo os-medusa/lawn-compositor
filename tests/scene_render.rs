@@ -11,7 +11,7 @@ use lawn_compositor::{
         presentation::{PresentationContent, PresentationSubmission},
         renderer::{Color, RenderState, Renderer},
         rounded_shape::RoundedShape,
-        texture::Texture,
+        texture::{Texture, TextureMetadata},
     },
     scene::{
         node::{Content, Node, NodeView},
@@ -242,15 +242,19 @@ fn empty_clipped_and_opacity_scaled_color_draws() {
     );
 }
 
-struct TestTexture;
+#[derive(Default)]
+struct TestTexture(TextureMetadata);
 impl Texture for TestTexture {
+    fn metadata(&self) -> &TextureMetadata {
+        &self.0
+    }
     fn size(&self) -> Size {
         Size::new(64, 64)
     }
 }
 #[test]
 fn texture_node_draws_with_alpha_and_does_not_retain_texture() {
-    let texture: Rc<dyn Texture> = Rc::new(TestTexture);
+    let texture: Rc<dyn Texture> = Rc::new(TestTexture::default());
     let node = TextureNode::create(Some(&texture), "");
     node.set_geometry(Rect::new(4, 8, 64, 64));
     assert!(TextureNode::set_alpha(&node, 0.5));
@@ -536,7 +540,7 @@ fn backdrop_split_and_retained_siblings_follow_original_order() {
 
 #[test]
 fn renderer_original_grid_and_crossfade_fallback_draws() {
-    let texture = TestTexture;
+    let texture = TestTexture::default();
     let mut renderer = RecordingRenderer::default();
     renderer.draw_texture_grid(
         &texture,

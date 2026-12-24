@@ -132,11 +132,7 @@ impl Node {
         Self {
             view: NodeView {
                 inner: Rc::new(RefCell::new(State {
-                    id: DamageId(
-                        NEXT_DAMAGE_ID
-                            .fetch_add(1, Ordering::Relaxed)
-                            .wrapping_add(1),
-                    ),
+                    id: Self::next_damage_id(),
                     color_tag_count: 0,
                     color_tagged: false,
                     revision: 0,
@@ -157,6 +153,13 @@ impl Node {
                 })),
             },
         }
+    }
+    pub(super) fn next_damage_id() -> DamageId {
+        DamageId(
+            NEXT_DAMAGE_ID
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1),
+        )
     }
     pub fn mutations() -> u64 {
         MUTATIONS.load(Ordering::Relaxed)

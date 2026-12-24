@@ -6,10 +6,11 @@
 //! with the original EGL/GLES implementation.
 use super::{
     color_description::{ColorDescription, OutputColorMode},
-    glass::GlassParams,
+    glass::{BackdropItem, GlassParams},
     output_render_context::OutputRenderContext,
     presentation::{PresentationContent, PresentationSubmission},
     rounded_shape::RoundedShape,
+    sync_fence::SyncFence,
     texture::Texture,
 };
 use lawn_toolkit::base::{
@@ -292,6 +293,30 @@ pub trait Renderer {
         self.state_mut().rounded_clips.pop();
     }
     fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {}
+
+    fn draw_background_blur(
+        &mut self,
+        _: Rect,
+        _: i32,
+        _: Rect,
+        _: &GlassParams,
+        _: &lawn_toolkit::ui::path::Path,
+        _: u64,
+    ) {
+    }
+    fn draw_background_blur_items(
+        &mut self,
+        _: Rect,
+        _: &[BackdropItem],
+        _: Rect,
+        _: &GlassParams,
+        _: u64,
+    ) {
+    }
+    /// Original bounded fallback; native GLES overrides with a GPU-side wait.
+    fn wait_fence(&mut self, fence: &SyncFence) {
+        fence.wait(500);
+    }
 
     fn record_presentation(&mut self, content: Option<&Rc<PresentationContent>>, rect: Rect) {
         let mut viewport = self.state().output_context.logical_viewport;

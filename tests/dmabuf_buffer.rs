@@ -13,7 +13,7 @@ use lawn_compositor::{
         dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats, DmaBufPlane, MAX_DMABUF_PLANES},
         dmabuf_color_formats::{has_named_rgb_samples, is_unconverted_sdr_scanout_format},
         sync_fence::SyncFence,
-        texture::{PixelFormat, Texture},
+        texture::{PixelFormat, Texture, TextureMetadata},
     },
 };
 use lawn_toolkit::base::geometry::{Point, RectF, Size};
@@ -29,8 +29,11 @@ use std::{
 const MODIFIER: u64 = 0x0200_0000_0000_0123;
 const UNKNOWN: u32 = 0xfedc_ba98;
 
-struct TestTexture(Size);
+struct TestTexture(Size, TextureMetadata);
 impl Texture for TestTexture {
+    fn metadata(&self) -> &TextureMetadata {
+        &self.1
+    }
     fn size(&self) -> Size {
         self.0
     }
@@ -51,7 +54,9 @@ impl DmaBufDevice for Device {
     }
     fn import_dma_buf(&mut self, attrs: &DmaBufAttributes) -> Option<Box<dyn Texture>> {
         self.imports += 1;
-        (!self.fail_imports).then(|| Box::new(TestTexture(attrs.size())) as Box<dyn Texture>)
+        (!self.fail_imports).then(|| {
+            Box::new(TestTexture(attrs.size(), TextureMetadata::default())) as Box<dyn Texture>
+        })
     }
 }
 
@@ -282,4 +287,22 @@ fn original_rgb_and_direct_scanout_format_policy() {
         assert!(!has_named_rgb_samples(format));
         assert!(!is_unconverted_sdr_scanout_format(format));
     }
+}
+
+#[test]
+fn actual_scene_node_retains_smithay_imported_texture_storage() {
+    use lawn_compositor::scene::surface_node::{SurfaceNode, SurfaceTexture};
+    let mut device = Device::default();
+    let (attrs, mut peer) = make_attributes(Size::new(8, 8));
+    let buffer = DmaBufBuffer::create(Some(&mut device), attrs).unwrap();
+    assert!(buffer.attributes().as_smithay().is_some());
+    let scene_node = SurfaceNode::create("DMA-BUF");
+    SurfaceNode::set_texture(
+        &scene_node,
+        Some(SurfaceTexture::Imported(buffer.texture())),
+    );
+    drop(buffer);
+    assert_open(&mut peer);
+    SurfaceNode::set_texture(&scene_node, None);
+    assert_closed(&mut peer);
 }
