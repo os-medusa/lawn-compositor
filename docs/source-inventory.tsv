@@ -890,6 +890,7 @@ tests/accelerator_dispatch_test.cpp	pending	-
 tests/accelerator_switching_test.cpp	pending	-
 tests/accelerator_test.cpp	pending	-
 tests/accelerator_test_fixture.h	pending	-
+tests/amdgpu_boost_test.cpp	pending	-
 tests/applications_service_test.cpp	pending	-
 tests/auth_controller_test.cpp	pending	-
 tests/auth_ui_test.cpp	pending	-

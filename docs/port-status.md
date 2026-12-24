@@ -1,6 +1,8 @@
 # Source-faithful port status
 
 Original: os-medusa/cutefish-compositor, commit
+`e6f5c43e3d4bf772a574af28801e6d5046f64766`.
+Stages 1–9 were validated against the previous baseline
 `39267e80e1e7ae66e6cb761ec08a47013aee17a8`.
 
 ## Development rules
@@ -163,6 +165,30 @@ and GPU submission still need integration.
 Validation: 126 locked tests pass (10 new event-loop tests); no duplicate
 event-loop implementation. The dispatch owner still requires lifetime-aware
 observer/role callbacks rather than re-entering a mutably borrowed hierarchy.
+
+## Source baseline refresh — 2026-12-24
+
+The Medusa C++ merge adds eight upstream commits and preserves the existing
+fork changes. A comparison of the original baseline to the new baseline
+identifies 25 modified files that are still pending in this inventory and
+one new test file (`tests/amdgpu_boost_test.cpp`). No already-ported core
+source file changed; the earlier clipboard-history fix is identical. The
+inventory now contains 1125 original paths. The pending auth, GPU boost,
+sleep, IME, clipboard protocol and Xwayland regression suites must be ported
+from the new baseline. This is a documentation and source audit only; the
+previous 126-test result is unchanged, not a new test run.
+
+## Smithay integration boundary
+
+Smithay is not currently linked. Evaluate it as modular infrastructure for
+compatible native Wayland, DRM/GBM and input/session work, not as a replacement
+compositor architecture. Preserve the existing original-derived Surface,
+Buffer, SHM, held-commit, hierarchy and fence semantics and the pinned Toolkit
+event loop. Only one SHM SIGBUS recovery mechanism may own the process-wide
+handler. Avoid parallel resource state or a second scene/window-management
+policy. Pin only the specific features actually used and verify original
+protocol versions, regressions and resource lifetimes before publishing
+each integration. Retain the original GLSL and in-process Lawn shell.
 
 ## Next work
 
