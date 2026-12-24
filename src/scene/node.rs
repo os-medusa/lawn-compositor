@@ -494,7 +494,8 @@ impl NodeView {
         self.virtual_behavior().paints_when_hidden()
     }
     pub fn redraws_subtree(&self, viewport: Rect, scale: f64) -> bool {
-        self.virtual_behavior().redraws_subtree(viewport, scale)
+        self.virtual_behavior()
+            .redraws_subtree_for(self, viewport, scale)
     }
     pub fn accepts_input(&self, point: PointF) -> bool {
         self.virtual_behavior().accepts_input(point)

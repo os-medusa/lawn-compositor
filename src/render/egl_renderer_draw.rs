@@ -1048,6 +1048,28 @@ impl Renderer for EglRenderer {
             items,
         );
     }
+    fn render_to_texture(
+        &mut self,
+        texture: &mut Option<Box<dyn Texture>>,
+        bounds: Rect,
+        repaint: Rect,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> bool {
+        EglRenderer::render_to_texture(self, texture, bounds, repaint, |r| paint(r))
+    }
+    fn render_to_image(
+        &mut self,
+        size: Size,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> lawn_toolkit::ui::bitmap::Bitmap<'static> {
+        EglRenderer::render_to_image(self, size, |r| paint(r))
+    }
+    fn enable_trilinear_filtering(&mut self, texture: &dyn Texture) {
+        self.generate_mipmaps(texture);
+    }
+    fn limit_mipmap_level(&mut self, texture: &dyn Texture, level: i32) {
+        EglRenderer::limit_mipmap_level(self, texture, level);
+    }
     fn create_owned_texture(
         &mut self,
         size: Size,

@@ -332,6 +332,26 @@ pub trait Renderer {
     }
     fn draw_rounded_outline(&mut self, _: RoundedShape, _: Color, _: f64) {}
 
+    /// Original virtual native nested render pass. Unsupported renderers
+    /// return false without painting, so animation can draw directly.
+    fn render_to_texture(
+        &mut self,
+        _texture: &mut Option<Box<dyn Texture>>,
+        _bounds: Rect,
+        _repaint: Rect,
+        _paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> bool {
+        false
+    }
+    fn render_to_image(
+        &mut self,
+        _size: Size,
+        _paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> lawn_toolkit::ui::bitmap::Bitmap<'static> {
+        lawn_toolkit::ui::bitmap::Bitmap::default()
+    }
+    fn enable_trilinear_filtering(&mut self, _texture: &dyn Texture) {}
+    fn limit_mipmap_level(&mut self, _texture: &dyn Texture, _level: i32) {}
     fn create_owned_texture(
         &mut self,
         _size: Size,

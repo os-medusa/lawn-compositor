@@ -1048,6 +1048,48 @@ and capture-safe snap preview entrance. No WM/Wayland runtime claim.
 Validation: 546 locked tests pass (21 new), one hardware-only ignored;
 fmt/check pass.
 
+## Stage 62 — Original WindowAnimation with native renderer snapshots
+
+Ported the original WindowAnimation timing/state and render modules:
+open/close/minimize/restore/bounds/drag curves, first presented step and
+late frame correction, waiting for resized content, interruption and
+launchpad close/open handoff, anchored presentation scale, current
+genie rise/dock movement and layer crossing, hold/release, export
+preview then exact landing image, retire frozen snapshots. Source
+snapshot coverage, texture reusability/working color and output checks,
+partial damage, one-in-eight refresh/direct drawing, alternate
+blur-suppressed stash, live backdrop redraw, old/new crossfade and
+exterior radius morph, window outline/body/presented transform and
+blur items, launchpad lower-sibling per-output cache and occlusion
+policy. Existing renderer native nested render, image readback,
+trilinear/mipmap and source GLSL/grid/crossfade exposed also through
+object-safe Renderer, no competing renderer. Source presentation
+participant ownership transferred safely through nested passes; native
+offscreen guards retain context and restore outline/blur/reveal flags.
+
+The source whole-device-pixel snapshot move and fractional-move tests
+exposed a generic damage-track viewport-origin invalidation conflict.
+Only a proven same-sized whole-device-pixel local texture move without
+backdrop reads rebases local damage history; fractional phase/scale
+changes force recapture instead of the direct-update shortcut. This
+preserves the original stated/tested behavior and retains ordinary output
+viewport invalidation.
+
+21 added source tests: visibility/area/Genie/time curves, frame lead-in,
+sampled position/opacity and presentation scale, retained/partial/dirty
+snapshot and phase rules, sparse refresh, capture sharing/promotion and
+other-output skipping, interrupted close/handoff and content wait,
+minimize preview/landing/hold, source crossfade, launchpad underlay,
+blur-suppression/direct/live backdrop, presentation participant
+retention and unsupported renderer fallback. Actual Mesa tests draw
+window snapshots, Genie and landing thumbnail, and compare actual
+settled direct backdrop against native nested snapshot pixels. Remaining
+original WindowAnimation/WM test vectors will be extended as their
+WindowManager, surface events and host are ported; no live session claim.
+
+Validation: 567 locked tests pass (21 new), one hardware-only ignored;
+fmt/check pass.
+
 ## Next work
 
 1. Port native output presentation/visibility and scanout controller; extend SurfaceObserver dispatch alongside the original metadata/protocol modules.

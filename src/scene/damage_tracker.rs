@@ -113,6 +113,19 @@ impl DamageTracker {
     pub fn scope(&self) -> u64 {
         self.scope
     }
+    /// Texture history is stored relative to the tracked root viewport.
+    /// A caller which has independently established a same-size whole-device
+    /// pixel translation can retain the local history. Ordinary output
+    /// viewport changes still invalidate all damage.
+    pub(super) fn rebase_root_viewport(&mut self, viewport: Rect) {
+        if self.root_is_viewport
+            && self.viewport.size() == viewport.size()
+            && self.viewport != viewport
+        {
+            self.viewport = viewport;
+            self.cached.get_mut().take();
+        }
+    }
     pub fn set_child_range(&mut self, begin: usize, end: usize) {
         self.child_begin = begin;
         self.child_end = end;

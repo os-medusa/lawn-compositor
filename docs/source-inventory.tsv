@@ -368,9 +368,9 @@ src/scene/wallpaper_node.cpp	pending	-
 src/scene/wallpaper_node.h	pending	-
 src/scene/wallpaper_picture.cpp	pending	-
 src/scene/wallpaper_picture.h	pending	-
-src/scene/window_animation.cpp	pending	-
-src/scene/window_animation.h	pending	-
-src/scene/window_animation_render.cpp	pending	-
+src/scene/window_animation.cpp	implemented	src/scene/window_animation.rs — source timing/state, interruptions, snapshot exports, Genie and dock transition/crossfade
+src/scene/window_animation.h	implemented	src/scene/window_animation.rs — source WindowAnimation behavior and states
+src/scene/window_animation_render.cpp	implemented	src/scene/window_animation.rs — native nested snapshots, damage/reuse, underlay, presented blurs, morph, occlusion and retirement; local whole-pixel rebase matches source test
 src/scene/window_visual_node.cpp	implemented	src/scene/window_visual_node.rs — source clip, snap, dim animation, physical window/shaped outline and cache
 src/scene/window_visual_node.h	implemented	src/scene/window_visual_node.rs — source WindowVisualState and node behavior
 src/session/applications_service.cpp	pending	-
@@ -1106,7 +1106,7 @@ tests/vt_switch_test.cpp	pending	-
 tests/wallpaper_pixel_test.cpp	pending	-
 tests/wayland_protocol_test.cpp	pending	-
 tests/wayland_server_test.cpp	pending	-
-tests/window_animation_test.cpp	pending	-
+tests/window_animation_test.cpp	partial	tests/window_animation.rs — 21 source state/cache/transition and native snapshot/landing/backdrop cases; remaining cases with full WM/host pending
 tests/window_debug_service_test.cpp	pending	-
 tests/window_hints_protocol_test.cpp	pending	-
 tests/window_icon_test.cpp	pending	-

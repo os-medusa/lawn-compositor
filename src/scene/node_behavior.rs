@@ -47,6 +47,9 @@ pub trait NodeBehavior: Downcast {
     fn redraws_subtree(&self, _: Rect, _: f64) -> bool {
         false
     }
+    fn redraws_subtree_for(&self, _node: &NodeView, viewport: Rect, scale: f64) -> bool {
+        self.redraws_subtree(viewport, scale)
+    }
     fn accepts_input(&self, _: PointF) -> bool {
         true
     }

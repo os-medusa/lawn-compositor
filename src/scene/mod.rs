@@ -10,4 +10,5 @@ pub mod overlay_candidate;
 pub mod scene;
 pub mod snap_preview_node;
 pub mod surface_node;
+pub mod window_animation;
 pub mod window_visual_node;
