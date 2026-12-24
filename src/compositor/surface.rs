@@ -1,0 +1,645 @@
+// Copyright 2015 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+// Upstream: chromium/src/components/exo/surface.h, surface.cc
+// Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
+
+//! Surface's buffer attachment, commit state, damage and frame callbacks.
+//! Scene nodes, hierarchy ordering, protocol observers and DRM timeline events
+//! are separate source modules and are not yet connected.
+use super::{
+    buffer::{Buffer, BufferRelease, ShmBuffer},
+    surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
+};
+use crate::render::{sync_fence::SyncFence, texture::PixelFormat};
+use lawn_toolkit::base::{
+    geometry::{Point, Rect, RectF, Size},
+    region::Region,
+};
+use std::{
+    collections::VecDeque,
+    rc::{Rc, Weak},
+};
+
+/// Metadata and lifetime methods from the original virtual Buffer interface.
+/// Native texture, scanout and DRM syncobj operations will be integrated with
+/// those modules, rather than conflating the buffer's lifetime with its pixels.
+pub trait SurfaceBuffer {
+    fn buffer(&self) -> &Buffer;
+    fn size(&self) -> Size;
+    fn format(&self) -> PixelFormat;
+    fn stride(&self) -> i32;
+    /// None for buffers sampled directly by the renderer; Some(false) for a SHM fault.
+    fn with_pixel_access(&self, read: &mut dyn FnMut(*const u8, usize)) -> Option<bool>;
+    fn implicit_fences(&self) -> Vec<SyncFence> {
+        Vec::new()
+    }
+    fn supports_explicit_sync(&self) -> bool {
+        false
+    }
+}
+
+impl SurfaceBuffer for ShmBuffer {
+    fn buffer(&self) -> &Buffer {
+        self.buffer()
+    }
+    fn size(&self) -> Size {
+        self.size()
+    }
+    fn format(&self) -> PixelFormat {
+        self.format()
+    }
+    fn stride(&self) -> i32 {
+        ShmBuffer::stride(self)
+    }
+    fn with_pixel_access(&self, read: &mut dyn FnMut(*const u8, usize)) -> Option<bool> {
+        Some(ShmBuffer::with_pixel_access(self, read).1)
+    }
+}
+
+pub type FrameCallback = Box<dyn FnOnce(Option<u32>)>;
+
+#[derive(Clone, Default)]
+struct State {
+    mapping: SurfaceMapping,
+    offset: Point,
+    opaque_region: Region,
+    input_region: Option<Region>,
+}
+
+/// Weak, so destroying a committed wl_buffer does not erase the size.
+struct BufferAttachment {
+    buffer: Option<Weak<dyn SurfaceBuffer>>,
+    size: Size,
+}
+
+impl BufferAttachment {
+    fn new(buffer: Option<&Rc<dyn SurfaceBuffer>>) -> Self {
+        Self {
+            buffer: buffer.map(Rc::downgrade),
+            size: buffer.map_or(NO_SIZE, |b| b.size()),
+        }
+    }
+    fn buffer(&self) -> Option<Rc<dyn SurfaceBuffer>> {
+        self.buffer.as_ref().and_then(Weak::upgrade)
+    }
+}
+
+/// Unset pending attachment means no attach request, not a null attachment.
+#[derive(Default)]
+struct ExtendedState {
+    basic: State,
+    buffer: Option<BufferAttachment>,
+    damage: Region,
+    buffer_damage: Region,
+    full_damage: bool,
+    frame_callbacks: Vec<FrameCallback>,
+    acquire_fence: SyncFence,
+    release: Option<Rc<dyn BufferRelease>>,
+}
+
+impl ExtendedState {
+    fn size(&self) -> Size {
+        self.buffer.as_ref().map_or(NO_SIZE, |b| b.size)
+    }
+    fn cancel(&mut self) {
+        for callback in std::mem::take(&mut self.frame_callbacks) {
+            callback(None);
+        }
+        if let Some(release) = self.release.take() {
+            release.signal(SyncFence::default());
+        }
+    }
+}
+
+struct CommitRequest {
+    state: ExtendedState,
+    buffer: Option<Rc<dyn SurfaceBuffer>>,
+    fences: Vec<SyncFence>,
+    synchronized: bool,
+}
+
+impl Drop for CommitRequest {
+    fn drop(&mut self) {
+        self.state.cancel();
+        if let Some(buffer) = self.buffer.take() {
+            buffer.buffer().on_detach(true);
+        }
+    }
+}
+
+/// Owns the copy claim until the renderer finishes, including on failure.
+pub struct UploadBuffer {
+    buffer: Rc<dyn SurfaceBuffer>,
+    pub damage: Region,
+    copy_claim: bool,
+}
+
+impl UploadBuffer {
+    pub fn buffer(&self) -> &Rc<dyn SurfaceBuffer> {
+        &self.buffer
+    }
+}
+
+impl Drop for UploadBuffer {
+    fn drop(&mut self) {
+        if self.copy_claim {
+            self.buffer.buffer().on_copy_finished();
+        }
+    }
+}
+
+/// An explicit null attach clears the texture. Destruction of an already
+/// uploaded wl_buffer does not. The native renderer consumes this result.
+pub enum TextureUpdate {
+    Unchanged,
+    Clear,
+    Upload(UploadBuffer),
+}
+
+pub struct Surface {
+    pending: ExtendedState,
+    cached: ExtendedState,
+    current: ExtendedState,
+    cached_buffer: Option<Rc<dyn SurfaceBuffer>>,
+    upload_buffer: Option<Rc<dyn SurfaceBuffer>>,
+    texture_dirty: bool,
+    upload_damage: Region,
+    upload_all: bool,
+    needs_commit_surface: bool,
+    last_commit_attached_buffer: bool,
+    last_commit_buffer_supports_explicit_sync: bool,
+    external_input_region: Option<Region>,
+    local_hit_test_region: Region,
+    in_flight_frame_callbacks: Vec<FrameCallback>,
+    frame_generation: u64,
+    held_commits: VecDeque<CommitRequest>,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self {
+            pending: ExtendedState::default(),
+            cached: ExtendedState::default(),
+            current: ExtendedState::default(),
+            cached_buffer: None,
+            upload_buffer: None,
+            texture_dirty: false,
+            upload_damage: Region::default(),
+            upload_all: true,
+            needs_commit_surface: false,
+            last_commit_attached_buffer: false,
+            last_commit_buffer_supports_explicit_sync: false,
+            external_input_region: None,
+            local_hit_test_region: Region::default(),
+            in_flight_frame_callbacks: Vec::new(),
+            frame_generation: 0,
+            held_commits: VecDeque::new(),
+        }
+    }
+}
+
+impl Surface {
+    pub fn attach(&mut self, buffer: Option<&Rc<dyn SurfaceBuffer>>, offset: Point) {
+        self.pending.buffer = Some(BufferAttachment::new(buffer));
+        self.pending.basic.offset = offset;
+    }
+
+    pub fn has_pending_attached_buffer(&self) -> bool {
+        self.pending
+            .buffer
+            .as_ref()
+            .and_then(BufferAttachment::buffer)
+            .is_some()
+    }
+
+    pub fn set_acquire_fence(&mut self, fence: SyncFence) {
+        self.pending.acquire_fence = fence;
+    }
+
+    pub fn set_buffer_release(&mut self, release: Option<Rc<dyn BufferRelease>>) {
+        if let Some(old) = self.pending.release.take() {
+            if !release.as_ref().is_some_and(|r| Rc::ptr_eq(r, &old)) {
+                old.signal(SyncFence::default());
+            }
+        }
+        self.pending.release = release;
+    }
+
+    pub fn set_crop(&mut self, crop: Option<RectF>) {
+        self.pending.basic.mapping.crop = crop;
+    }
+    pub fn set_viewport(&mut self, viewport: Option<Size>) {
+        self.pending.basic.mapping.viewport = viewport;
+    }
+    pub fn set_buffer_scale(&mut self, scale: i32) {
+        self.pending.basic.mapping.buffer_scale = scale;
+    }
+    pub fn set_client_scale(&mut self, scale: f64) {
+        self.pending.basic.mapping.set_client_scale(scale);
+    }
+    pub fn set_buffer_transform(&mut self, transform: Transform) {
+        self.pending.basic.mapping.buffer_transform = transform;
+    }
+    pub fn set_opaque_region(&mut self, region: &Region) {
+        self.pending.basic.opaque_region = region.clone();
+    }
+    pub fn set_input_region(&mut self, region: &Region) {
+        self.pending.basic.input_region = Some(region.clone());
+    }
+    pub fn reset_input_region(&mut self) {
+        self.pending.basic.input_region = None;
+    }
+
+    pub fn damage(&mut self, rect: Rect) {
+        self.pending.damage += Region::from(clamp_damage(rect));
+    }
+    pub fn damage_buffer(&mut self, rect: Rect) {
+        self.pending.buffer_damage += Region::from(clamp_damage(rect));
+    }
+    pub fn request_frame_callback(&mut self, callback: impl FnOnce(Option<u32>) + 'static) {
+        self.pending.frame_callbacks.push(Box::new(callback));
+    }
+
+    pub fn mapping(&self) -> &SurfaceMapping {
+        &self.current.basic.mapping
+    }
+    pub fn offset(&self) -> Point {
+        self.current.basic.offset
+    }
+    pub fn opaque_region(&self) -> &Region {
+        &self.current.basic.opaque_region
+    }
+    pub fn input_region(&self) -> Option<&Region> {
+        self.current.basic.input_region.as_ref()
+    }
+    pub fn buffer(&self) -> Option<Rc<dyn SurfaceBuffer>> {
+        self.current
+            .buffer
+            .as_ref()
+            .and_then(BufferAttachment::buffer)
+    }
+    pub fn buffer_size(&self) -> Size {
+        self.current.size()
+    }
+    pub fn content_size(&self) -> Size {
+        self.mapping().content_size(self.buffer_size())
+    }
+    pub fn cached_content_size(&self) -> Size {
+        self.cached.basic.mapping.content_size(self.cached.size())
+    }
+    pub fn cached_viewport_error(&self) -> ViewportError {
+        self.cached.basic.mapping.viewport_error(
+            self.cached.buffer.as_ref().map(|b| b.size),
+            self.buffer_size(),
+        )
+    }
+    pub fn has_contents(&self) -> bool {
+        !self.buffer_size().is_empty()
+    }
+    pub fn pending_damage(&self) -> &Region {
+        &self.pending.damage
+    }
+    pub fn damage_region(&self) -> Region {
+        self.mapping().damage_region(
+            self.buffer_size(),
+            &self.current.damage,
+            &self.current.buffer_damage,
+        )
+    }
+    pub fn pending_frame_callback_count(&self) -> usize {
+        self.pending.frame_callbacks.len()
+    }
+    pub fn committed_frame_callback_count(&self) -> usize {
+        self.current.frame_callbacks.len()
+    }
+    pub fn in_flight_frame_callback_count(&self) -> usize {
+        self.in_flight_frame_callbacks.len()
+    }
+    pub fn held_commit_count(&self) -> usize {
+        self.held_commits.len()
+    }
+    pub fn last_commit_attached_buffer(&self) -> bool {
+        self.last_commit_attached_buffer
+    }
+    pub fn last_commit_buffer_supports_explicit_sync(&self) -> bool {
+        self.last_commit_buffer_supports_explicit_sync
+    }
+
+    /// A root/desynchronized commit. SubSurface will call cache_commit instead
+    /// and apply the cached hierarchy once the parent commits.
+    pub fn commit(&mut self) {
+        self.commit_request(false);
+    }
+    pub fn cache_commit(&mut self) {
+        self.commit_request(true);
+    }
+
+    fn commit_request(&mut self, synchronized: bool) {
+        let state = std::mem::take(&mut self.pending);
+        self.pending.basic = state.basic.clone();
+        self.pending.basic.offset = Point::default();
+        let buffer = state.buffer.as_ref().and_then(BufferAttachment::buffer);
+        if let Some(buffer) = &buffer {
+            buffer.buffer().on_attach(true);
+        }
+        self.last_commit_attached_buffer = buffer.is_some();
+        self.last_commit_buffer_supports_explicit_sync =
+            buffer.as_ref().is_some_and(|b| b.supports_explicit_sync());
+        let mut request = CommitRequest {
+            state,
+            buffer,
+            fences: Vec::new(),
+            synchronized,
+        };
+        if let Some(buffer) = &request.buffer {
+            if request.state.acquire_fence.is_valid() {
+                let wait = request.state.acquire_fence.duplicate();
+                // A failed duplicate is not a completed acquire.
+                if !wait.is_valid() {
+                    return;
+                }
+                request.fences.push(wait);
+            } else {
+                request.fences = buffer.implicit_fences();
+            }
+        }
+        // Within one surface the oldest commit must be applied first. Root-wide
+        // ordering and event-loop watchers belong to the hierarchy integration.
+        self.held_commits.push_back(request);
+        self.apply_ready_commits();
+    }
+
+    pub fn apply_ready_commits(&mut self) {
+        while let Some(request) = self.held_commits.front_mut() {
+            request.fences.retain(|fence| !fence.is_signaled());
+            if !request.fences.is_empty() {
+                break;
+            }
+            let mut request = self.held_commits.pop_front().expect("front was present");
+            self.apply_commit(&mut request);
+        }
+    }
+
+    fn apply_commit(&mut self, request: &mut CommitRequest) {
+        let incoming = &mut request.state;
+        self.needs_commit_surface = true;
+        self.cached.full_damage |= self.cached.basic.mapping != incoming.basic.mapping
+            || self
+                .cached
+                .buffer
+                .as_ref()
+                .zip(incoming.buffer.as_ref())
+                .is_some_and(|(old, new)| old.size != new.size);
+        let offset = self.cached.basic.offset + incoming.basic.offset;
+        self.cached.basic = incoming.basic.clone();
+        self.cached.basic.offset = offset;
+        self.last_commit_attached_buffer = request.buffer.is_some();
+        self.last_commit_buffer_supports_explicit_sync = request
+            .buffer
+            .as_ref()
+            .is_some_and(|b| b.supports_explicit_sync());
+        if incoming.buffer.is_some() {
+            if let Some(old) = self.cached_buffer.take() {
+                old.buffer().on_detach(true);
+            }
+            self.cached_buffer = request.buffer.take();
+            self.cached.buffer = incoming.buffer.take();
+            if let Some(old) = self.cached.release.take() {
+                if !incoming
+                    .release
+                    .as_ref()
+                    .is_some_and(|r| Rc::ptr_eq(&old, r))
+                {
+                    old.signal(SyncFence::default());
+                }
+            }
+            self.cached.acquire_fence = std::mem::take(&mut incoming.acquire_fence);
+            self.cached.release = incoming.release.take();
+        }
+        incoming.acquire_fence.reset();
+        if let Some(release) = incoming.release.take() {
+            release.signal(SyncFence::default());
+        }
+        self.cached.damage += incoming.damage.clone();
+        self.cached.buffer_damage += incoming.buffer_damage.clone();
+        self.cached
+            .frame_callbacks
+            .append(&mut incoming.frame_callbacks);
+        if !request.synchronized {
+            self.apply_cached_state();
+        }
+    }
+
+    /// Apply the ready state of this surface. A future hierarchy traversal
+    /// will call this only when the original synchronization/role conditions hold.
+    pub fn apply_cached_state(&mut self) {
+        if !self.needs_commit_surface {
+            return;
+        }
+        self.needs_commit_surface = false;
+        self.current.damage = self.damage_region();
+        self.current.buffer_damage = Region::default();
+        let old_size = self.content_size();
+        let mapping_changed = self.current.basic.mapping != self.cached.basic.mapping;
+        let offset = self.current.basic.offset + self.cached.basic.offset;
+        self.current.basic = self.cached.basic.clone();
+        self.current.basic.offset = offset;
+        self.cached.basic.offset = Point::default();
+        if self.cached.buffer.is_some() {
+            let incoming = self.cached_buffer.take();
+            // Attach before detach; the cached storage claim is then transferred.
+            if let Some(buffer) = &incoming {
+                buffer.buffer().on_attach(false);
+            }
+            if let Some(outgoing) = self.buffer() {
+                outgoing.buffer().on_detach(false);
+            }
+            if let Some(buffer) = &incoming {
+                buffer.buffer().on_detach(true);
+            }
+            if let Some(buffer) = &incoming {
+                buffer
+                    .buffer()
+                    .set_acquire_fence(std::mem::take(&mut self.cached.acquire_fence));
+                if let Some(release) = self.cached.release.take() {
+                    buffer.buffer().add_release(release);
+                }
+            } else if let Some(release) = self.cached.release.take() {
+                release.signal(SyncFence::default());
+            }
+            self.cached.acquire_fence.reset();
+            self.current.buffer = self.cached.buffer.take();
+            if let Some(buffer) = &incoming {
+                if !buffer.buffer().retains_client_storage() {
+                    buffer.buffer().on_copy_queued();
+                }
+            }
+            let replaced = std::mem::replace(&mut self.upload_buffer, incoming);
+            self.texture_dirty = true;
+            if let Some(buffer) = replaced {
+                if !buffer.buffer().retains_client_storage() {
+                    buffer.buffer().on_copy_finished();
+                }
+            }
+        }
+        if mapping_changed || self.cached.full_damage {
+            self.upload_all = true;
+        } else if !self.upload_all {
+            self.upload_damage += self.cached.buffer_damage.clone();
+            for &rect in &self.cached.damage {
+                self.upload_damage += Region::from(
+                    self.mapping()
+                        .surface_rect_to_buffer(self.buffer_size(), rect),
+                );
+            }
+        }
+        self.current.damage += std::mem::take(&mut self.cached.damage);
+        self.current.buffer_damage += std::mem::take(&mut self.cached.buffer_damage);
+        self.current
+            .frame_callbacks
+            .append(&mut self.cached.frame_callbacks);
+        if (mapping_changed || self.cached.full_damage)
+            && (!old_size.is_empty()
+                || self.mapping().crop.is_some()
+                || self.mapping().viewport.is_some())
+        {
+            self.current.damage += Region::from(Rect::from_origin_size(Point::default(), old_size));
+            self.current.damage += Region::from(Rect::from_origin_size(
+                Point::default(),
+                self.content_size(),
+            ));
+        }
+        self.cached.full_damage = false;
+        self.current.damage = self.damage_region();
+        self.current.buffer_damage = Region::default();
+        self.update_hit_test_region();
+    }
+
+    pub fn set_external_input_region(&mut self, region: Option<Region>) {
+        self.external_input_region = region;
+        self.update_hit_test_region();
+    }
+
+    fn update_hit_test_region(&mut self) {
+        let content = Region::from(Rect::from_origin_size(
+            Point::default(),
+            self.content_size(),
+        ));
+        self.local_hit_test_region = self
+            .input_region()
+            .map_or_else(|| content.clone(), |region| region.intersected(&content));
+        if let Some(region) = &self.external_input_region {
+            self.local_hit_test_region = self.local_hit_test_region.intersected(region);
+        }
+    }
+
+    pub fn local_hit_test_region(&self) -> &Region {
+        &self.local_hit_test_region
+    }
+    pub fn hit_test(&self, point: Point) -> bool {
+        self.local_hit_test_region.contains(point)
+    }
+    pub fn is_fully_opaque(&self) -> bool {
+        let size = self.content_size();
+        !size.is_empty()
+            && (self.buffer().is_some_and(|b| !b.format().has_alpha())
+                || self
+                    .opaque_region()
+                    .contains_rect(Rect::from_origin_size(Point::default(), size)))
+    }
+
+    pub fn defer_texture_upload(&mut self) {
+        self.upload_all = true;
+        self.upload_damage = Region::default();
+        self.current.damage = Region::default();
+        self.current.buffer_damage = Region::default();
+    }
+
+    /// The state/lifetime portion of original updateTexture. Does not upload
+    /// pixels itself. Only a new attachment makes released SHM eligible again.
+    pub fn begin_texture_update(&mut self) -> TextureUpdate {
+        if !std::mem::take(&mut self.texture_dirty) {
+            return TextureUpdate::Unchanged;
+        }
+        self.current.damage = Region::default();
+        self.current.buffer_damage = Region::default();
+        let upload = self.upload_buffer.take();
+        let copy_claim = upload
+            .as_ref()
+            .is_some_and(|b| !b.buffer().retains_client_storage());
+        let Some(buffer) = upload.or_else(|| self.buffer()) else {
+            return if self.has_contents() {
+                TextureUpdate::Unchanged
+            } else {
+                TextureUpdate::Clear
+            };
+        };
+        let damage = if std::mem::replace(&mut self.upload_all, false) {
+            Region::from(Rect::from_origin_size(Point::default(), buffer.size()))
+        } else {
+            self.upload_damage.clone()
+        };
+        self.upload_damage = Region::default();
+        TextureUpdate::Upload(UploadBuffer {
+            buffer,
+            damage,
+            copy_claim,
+        })
+    }
+
+    /// For nonzero generations the native scene supplies its effective visibility.
+    /// Pass generation zero for the original manual frame-submit test path.
+    pub fn frame_submitted(&mut self, generation: u64, effectively_visible: bool) {
+        if generation != 0 && (!self.has_contents() || !effectively_visible) {
+            return;
+        }
+        if self.current.frame_callbacks.is_empty() {
+            return;
+        }
+        self.frame_generation = generation;
+        self.in_flight_frame_callbacks
+            .append(&mut self.current.frame_callbacks);
+    }
+
+    pub fn frame_discarded(&mut self, generation: u64) {
+        if generation != self.frame_generation {
+            return;
+        }
+        self.in_flight_frame_callbacks
+            .append(&mut self.current.frame_callbacks);
+        self.current.frame_callbacks = std::mem::take(&mut self.in_flight_frame_callbacks);
+    }
+
+    pub fn frame_drawn(&mut self, time_ms: u32, generation: u64) {
+        if generation != self.frame_generation {
+            return;
+        }
+        for callback in std::mem::take(&mut self.in_flight_frame_callbacks) {
+            callback(Some(time_ms));
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.held_commits.clear();
+        if let Some(buffer) = self.cached_buffer.take() {
+            buffer.buffer().on_detach(true);
+        }
+        self.pending.cancel();
+        self.cached.cancel();
+        self.current.cancel();
+        for callback in std::mem::take(&mut self.in_flight_frame_callbacks) {
+            callback(None);
+        }
+        if let Some(buffer) = self.buffer() {
+            buffer.buffer().on_detach(false);
+        }
+        if let Some(buffer) = self.upload_buffer.take() {
+            if !buffer.buffer().retains_client_storage() {
+                buffer.buffer().on_copy_finished();
+            }
+        }
+    }
+}

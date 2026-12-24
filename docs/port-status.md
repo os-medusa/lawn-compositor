@@ -106,11 +106,28 @@ not a guarantee about hostile concurrent writes.
 Validation: 64 locked tests pass (11 new mapping tests); no renderer or
 Wayland surface roundtrip is claimed.
 
+## Stage 6 — Surface commit and SHM upload lifetime
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/surface.h/.cpp (pending/cached/current attachments, state and callbacks) | src/compositor/surface.rs | Original weak attachment + size, cached storage claim, attach-before-detach, pending/cached/current mapping and regions, accumulated offset/damage, partial upload region, hidden-copy coalescing, local input/opaque checks, frame callback submit/discard/draw/destruction. Uses actual ShmBuffer/Buffer lifetime methods. The upload request transfers the original pending copy claim into a scoped RAII guard; the renderer must consume pixels and report completion. |
+| src/compositor/surface.cpp (held commit subset) | src/compositor/surface.rs | Snapshots pending state and duplicates native acquire fence, holds FIFO per surface until fences poll ready, cancels releases/callbacks/claims on discard. Actual hierarchy-wide sequence, sync/desync mode changes, event-loop fence watchers, DRM timeline eventfd, roles and observer lifetime/reentry remain pending. This standalone state module must not be used as a complete Wayland server Surface. |
+| tests/surface_test.cpp, tests/viewporter_test.cpp | tests/surface.rs | Pending state, replacement/null attach, actual memfd-backed bytes and release, destroyed wl_buffer, shared/cached attachment, viewport state, opacity/hit testing, callback delivery and cancellation. Native poll FIFO uses socketpair fixtures (not hardware sync_file). Scene, actual GPU upload, protocol roundtrips and observer destruction remain pending. |
+
+Validation: 81 locked tests pass (17 new Surface tests). Tests read actual
+native SHM bytes with the existing scoped SIGBUS guard, not GPU pixels.
+The Rust state owns mutable access; do not invoke foreign role/observer
+callbacks via an externally borrowed Surface until the lifetime-aware
+hierarchy/observer dispatch is ported. The current frame callback generation
+path takes visibility from its caller; scene integration must supply it.
+Native renderer texture creation/import, scanout, presentation feedback,
+window metadata, color/blur/glass and actual hierarchy mapping remain open.
+
 ## Next work
 
-1. Port the original compositor core and scene/surface commit model.
-   Reuse SurfaceMapping, real Lawn Toolkit geometry and Region. Bind ContentProducer to actual
-   compositor updateTextures and surface buffer lifetime.
+1. Port SubSurface, hierarchy commits, observer dispatch and original scene nodes.
+   Bind ContentProducer to actual compositor updateTextures and Surface state,
+   then integrate root-wide fence ordering, real renderer and Wayland resources.
 2. Port PanelTexture's host/texture and damage behavior using real GPUI and
    EGL/GLES tests. Preserve one batch per output frame, resizing within
    frameStarting, toolkit frame callbacks and exact capture tests.
