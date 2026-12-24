@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod activation;
 pub mod anchored_placement;
+pub mod mru_window_tracker;
 pub mod overview;
 pub mod placement;
 pub mod resize_cursor;

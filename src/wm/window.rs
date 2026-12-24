@@ -79,6 +79,10 @@ pub trait WindowHost {
     fn on_window_modality_inputs_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn place_sheet(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn restack_scene(&self, _: &mut SurfaceHierarchy) {}
+    fn allows_activation(&self) -> bool {
+        true
+    }
+    fn raise_window(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn activate(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn deactivate(&self, _: &mut SurfaceHierarchy, window: &Window) {
         let _ = window;

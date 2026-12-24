@@ -1567,3 +1567,16 @@ xdg-shell native popup/resource adapter. No incomplete shell global is advertise
 This stage does not advertise an incomplete xdg-shell/WM global or claim a
 running desktop. Actual activation, stacking, output/work-area ownership,
 frame provider, shell role geometry and protocol binding are subsequent work.
+
+## Stage 103 — Activation, modal event policy, MRU and window-specific stacking layers
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/activation.h/.cpp | src/wm/activation.rs; window.rs | Original activation gate, popup/no-focus/role/drag-preview/minimized/target visibility exclusions, inactive desk eligibility, deepest modal or transient ancestor resolution without locked-session bypass, reverse stacking fallback, loss-before-gain and before/after observer order. Weak active/host/observer ownership and rechecked observer membership. WindowHost raise and activation policy boundaries connect to the source manager in a later stage. |
+| src/wm/window_modality_controller.h/.cpp | src/wm/window_modality_controller.rs | Original modal-in-effect queries, blocked located event consumption (press activates, motion/scroll do not), modality change and active-window reevaluation using the actual Activation object. Native input and manager event wiring remain separate. |
+| src/wm/mru_window_tracker.h/.cpp | src/wm/mru_window_tracker.rs | Original weak tracked MRU order, modal owner normalization, filtered fallback from stacking including minimized/hidden, cycle eligibility and moved-from-deleted-desk deprioritization, actual ActivationObserver registration. Source manager-removal signal currently exposed as explicit callback; manager and desk integration pending. |
+| src/wm/stacking.h/.cpp | src/wm/stacking.rs | Original window-specific layer rules using actual Window/TransientManager: parent sheet, desktop popup, panel popup under-panel/above-dock, inherited always-on-top/above-dock and source coverable panel/dock roles. This completes source stacking helper functions, not WindowManager scene restacking. |
+| tests/wm_test.cpp; tests/desks_test.cpp | tests/wm_activation.rs | Seven tests for actual Activation state and observer order, destruction and minimize fallback, source exclusions/inactive desk, nested modal and lock, blocked press versus scroll, observer removal/reentry, MRU filtering and moved-desk order, and source popup/transient layer mapping. Host fixture supplies ordered windows, session gate and callback wiring, without claiming keyboard focus, native pointer dispatch, or manager scene ordering. |
+
+The source WindowManager still owns the real stacking list, scene order,
+display and desk activation, keyboard focus, pointer target and native inputs.

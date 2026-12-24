@@ -778,8 +778,8 @@ src/wayland/server_util.cpp	partial	src/wayland/server_util.rs — source monoto
 src/wayland/server_util.h	partial	src/wayland/server_util.rs — source monotonic timestamp and bounded client-rect/scale rounding; Stage 85 native surface association and typed resource data; event timestamp adapters pending
 src/wayland/shell_control_channel.cpp	pending	-
 src/wayland/shell_control_channel.h	pending	-
-src/wm/activation.cpp	pending	-
-src/wm/activation.h	pending	-
+src/wm/activation.cpp	partial	src/wm/activation.rs — source activation/observer policy; concrete manager, session gate and focus integration pending
+src/wm/activation.h	partial	src/wm/activation.rs — source activation/observer policy; concrete manager, session gate and focus integration pending
 src/wm/anchored_placement.cpp	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
 src/wm/anchored_placement.h	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
 src/wm/demo_controller.cpp	pending	-
@@ -800,8 +800,8 @@ src/wm/effect_preferences.cpp	pending	-
 src/wm/effect_preferences.h	pending	-
 src/wm/gestures/wm_gesture_handler.cpp	pending	-
 src/wm/gestures/wm_gesture_handler.h	pending	-
-src/wm/mru_window_tracker.cpp	pending	-
-src/wm/mru_window_tracker.h	pending	-
+src/wm/mru_window_tracker.cpp	partial	src/wm/mru_window_tracker.rs — actual ActivationObserver, original weak MRU/cycling/deleted-desk rules; source manager removal signal and desk integration pending
+src/wm/mru_window_tracker.h	partial	src/wm/mru_window_tracker.rs — actual ActivationObserver, original weak MRU/cycling/deleted-desk rules; source manager removal signal and desk integration pending
 src/wm/overview/overview_controller.cpp	pending	-
 src/wm/overview/overview_controller.h	pending	-
 src/wm/overview/overview_layout.cpp	implemented	src/wm/overview/overview_layout.rs — original deterministic spreadLayout; all 2281 window rectangles match 300 original C++ layouts exactly in device pixels
@@ -826,8 +826,8 @@ src/wm/show_desktop_controller.cpp	pending	-
 src/wm/show_desktop_controller.h	pending	-
 src/wm/snap_drag_controller.cpp	pending	-
 src/wm/snap_drag_controller.h	pending	-
-src/wm/stacking.cpp	partial	src/wm/stacking.rs — exact role layer/cover rules; transient/Window-specific mapping pending
-src/wm/stacking.h	partial	src/wm/stacking.rs — exact role layer/cover rules; transient/Window-specific mapping pending
+src/wm/stacking.cpp	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
+src/wm/stacking.h	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
 src/wm/status_items.cpp	pending	-
 src/wm/status_items.h	pending	-
 src/wm/toplevel_drag.cpp	pending	-
@@ -845,8 +845,8 @@ src/wm/window_cycle_controller.h	pending	-
 src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
 src/wm/window_manager.cpp	pending	-
 src/wm/window_manager.h	pending	-
-src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — source modal queries; activation and event controller pending
-src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — source modal queries; activation and event controller pending
+src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
+src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
 src/wm/window_positioner.cpp	pending	-
 src/wm/window_positioner.h	pending	-
@@ -915,7 +915,7 @@ tests/decoration_look_test.cpp	pending	-
 tests/decoration_test.cpp	partial	tests/shadow_geometry.rs, tests/window_visual_node.rs — continuous raster, palette/opaque and observer, native asset cache; Look, WM/input pending
 tests/desk_switch_node_test.cpp	pending	-
 tests/desk_switch_pixel_test.cpp	pending	-
-tests/desks_test.cpp	pending	-
+tests/desks_test.cpp	partial	tests/wm_activation.rs — inactive-desk activation eligibility and MRU deprioritization; actual desktop manager pending
 tests/display_config_service_test.cpp	pending	-
 tests/display_configuration_controller_test.cpp	pending	-
 tests/display_configuration_validator_test.cpp	pending	-
@@ -1113,7 +1113,7 @@ tests/window_icon_test.cpp	pending	-
 tests/window_visual_pixel_test.cpp	partial	tests/window_visual_node.rs — original physical hairline five scales, native clip/dim/snap/cache; WM integration pending
 tests/window_visual_test.cpp	partial	tests/scene_render.rs, tests/window_visual_node.rs, tests/wm_window.rs — continuous/circular shape, revision and actual Window visual geometry, frame, modality and role policy; concrete manager and theme integration pending
 tests/window_visual_toolkit_test.cpp	pending	-
-tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs — original placement, snap, state/restore, dock geometry, transient, callback and scene ownership cases; full manager/input/activation integration pending
+tests/wm_test.cpp	partial	tests/wm_geometry.rs, tests/wm_window.rs, tests/wm_activation.rs — placement/snap/state/restore/dock/transient/lifetime and real activation/modality/stacking helpers; full manager/input integration pending
 tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive zone scope, yielding, no-stack, role layer order and cover policy
 tests/xdg_decoration_protocol_test.cpp	pending	-
 tests/xdg_foreign_protocol_test.cpp	pending	-
