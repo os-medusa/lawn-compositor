@@ -4,11 +4,13 @@
 // Upstream: chromium/src/components/exo/buffer.{h,cc}
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
-//! Original Buffer lifetime/release portion. Shared storage implementations
-//! (SHM and DMA-BUF), texture and scanout accessors are ported separately.
+//! Original Buffer lifetime/release and ShmBuffer. DMA-BUF storage,
+//! texture and scanout accessors are ported separately.
 //! Buffer clones share state like std::shared_ptr<Buffer> in Cutefish.
 
-use crate::render::sync_fence::SyncFence;
+use super::shm_pool::ShmPool;
+use crate::render::{sync_fence::SyncFence, texture::PixelFormat};
+use lawn_toolkit::base::geometry::Size;
 use std::{
     cell::{Ref, RefCell},
     rc::Rc,
@@ -291,5 +293,86 @@ impl Buffer {
         if let Some(callback) = callback {
             callback();
         }
+    }
+}
+
+/// The pool and lifetime state stay alive after the wl_shm_pool is destroyed.
+#[derive(Clone)]
+pub struct ShmBuffer {
+    pool: Rc<ShmPool>,
+    buffer: Buffer,
+    size: Size,
+    offset: i32,
+    stride: i32,
+    format: PixelFormat,
+}
+
+impl ShmBuffer {
+    // Only ShmPool::create_buffer calls this after validating the layout.
+    pub(super) fn new(
+        pool: Rc<ShmPool>,
+        size: Size,
+        offset: i32,
+        stride: i32,
+        format: PixelFormat,
+    ) -> Self {
+        Self {
+            pool,
+            buffer: Buffer::new(false),
+            size,
+            offset,
+            stride,
+            format,
+        }
+    }
+
+    pub fn pool(&self) -> &Rc<ShmPool> {
+        &self.pool
+    }
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+    pub fn size(&self) -> Size {
+        self.size
+    }
+    pub fn offset(&self) -> i32 {
+        self.offset
+    }
+    pub fn stride(&self) -> i32 {
+        self.stride
+    }
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Includes padding between rows, but not after the last row.
+    pub fn span(&self) -> usize {
+        self.stride as usize * (self.size.height as usize - 1) + self.size.width as usize * 4
+    }
+
+    /// Native upload seam, matching beginPixelAccess / pixels / endPixelAccess.
+    /// The fault callback is invoked once, after leaving the native access guard.
+    pub fn with_pixel_access<T>(&self, read: impl FnOnce(*const u8, usize) -> T) -> (T, bool) {
+        let (result, ok) = self
+            .pool
+            .with_access(|ptr, _| read(ptr.wrapping_add(self.offset as usize), self.span()));
+        if !ok {
+            self.buffer.report_fault();
+        }
+        (result, ok)
+    }
+
+    pub fn copy_pixels(&self, output: &mut [u8]) -> bool {
+        if output.len() != self.span() {
+            return false;
+        }
+        let ok = self
+            .pool
+            .copy(self.offset as usize, output)
+            .unwrap_or(false);
+        if !ok {
+            self.buffer.report_fault();
+        }
+        ok
     }
 }

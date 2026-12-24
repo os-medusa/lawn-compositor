@@ -78,6 +78,24 @@ preserved: when merge fails and the additional fence never signals within that
 bound, only the earlier fence is retained. Review this original limitation at
 native integration before claiming safe hardware explicit-sync behavior.
 
+## Stage 4 — Linux SHM storage and pixel formats
+
+| Original | Rust | Coverage and remaining work |
+|---|---|---|
+| src/compositor/shm_pool.h/.cpp | src/compositor/shm_pool.rs | Real Linux owned fd, read-only shared mmap, grow-only mremap, checked 64-bit buffer layout, file coverage, partial/EINTR writes and row-padding preservation. Original SIGBUS recovery remaps the affected pool to anonymous zero pages; nested same-pool access, permanent fault flag and previous-handler forwarding verified. Rust scopes access to callbacks (no borrowed slices of client memory) and denies moving an actively accessed map. |
+| src/compositor/buffer.h/.cpp (ShmBuffer) | src/compositor/buffer.rs | Pool reference lifetime, original format/stride/offset, non-retention, guarded pixel access and once-only fault reporting through existing Buffer callbacks. Actual Wayland resource creation, texture upload, DMA-BUF and Surface still pending. |
+| src/render/texture.h | src/render/texture.rs | Original five PixelFormat values and alpha/BGR predicates; generic Texture/GL implementation deferred. |
+| tests/shm_pool_test.cpp, tests/shm_test_util.h | tests/shm_pool.rs | Original memfd, layout/overflow, growth, nested read, real SIGBUS after truncation, once-only reporting, tight/strided writes, padding, 1080p copy, pool lifetime. Additional actual remap, nested fault, unwind and unrelated-signal forwarding tests. |
+
+Validation: 53 tests passed (21 new SHM/pixel tests), locked cargo check and
+fmt check passed. Real memfd/mmap/mremap/truncate exercised; no GPU upload or
+Wayland protocol roundtrip claimed. The pool follows the original process-wide
+SIGBUS handler ownership model. Do not install a second independent SHM
+SIGBUS handler (e.g. Smithay's SHM global) when integrating the Wayland server.
+The original fstat-before-pwrite check cannot prevent a concurrent client
+truncate between the check and the write; this inherited behavior is documented,
+not a guarantee about hostile concurrent writes.
+
 ## Next work
 
 1. Port the original compositor core and scene/surface commit and damage model.

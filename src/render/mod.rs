@@ -1,2 +1,3 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod sync_fence;
+pub mod texture;

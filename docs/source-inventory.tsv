@@ -108,8 +108,8 @@ src/clipboard/selection.cpp	pending	-
 src/clipboard/selection.h	pending	-
 src/clipboard/stored_source.cpp	pending	-
 src/clipboard/stored_source.h	pending	-
-src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters and fences; ShmBuffer implementation pending
-src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle; SHM/DMA-BUF storage and texture interfaces pending
+src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters, fences and native ShmBuffer; DMA-BUF/texture pending
+src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle and ShmBuffer; DMA-BUF storage and texture interfaces pending
 src/compositor/capture_source.h	pending	-
 src/compositor/compositor.cpp	pending	-
 src/compositor/compositor.h	partial	src/compositor/content_producer.rs — ContentProducer subset only
@@ -118,8 +118,8 @@ src/compositor/dmabuf_buffer.h	pending	-
 src/compositor/menu_model.h	pending	-
 src/compositor/output.h	pending	-
 src/compositor/output_scale.h	ported	src/compositor/output_scale.rs — geometry/parsing algorithm; actual output/input integration pending
-src/compositor/shm_pool.cpp	pending	-
-src/compositor/shm_pool.h	pending	-
+src/compositor/shm_pool.cpp	ported	src/compositor/shm_pool.rs — native SHM mmap, resize, SIGBUS, fd writes and validated layout
+src/compositor/shm_pool.h	ported	src/compositor/shm_pool.rs — scoped guarded access and checked pool/buffer ownership
 src/compositor/sub_surface.cpp	pending	-
 src/compositor/sub_surface.h	pending	-
 src/compositor/surface.cpp	pending	-
@@ -337,7 +337,7 @@ src/render/shape_mask.cpp	pending	-
 src/render/shape_mask.h	pending	-
 src/render/sync_fence.cpp	partial	src/render/sync_fence.rs — poll/ioctl/duplicate/merge; hardware sync_file not verified
 src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UAPI and fd lifetime; real DRM sync files not tested
-src/render/texture.h	pending	-
+src/render/texture.h	partial	src/render/texture.rs — PixelFormat and predicates; Texture interface pending
 src/scene/animation_types.h	pending	-
 src/scene/damage_tracker.h	pending	-
 src/scene/desk_switch_node.cpp	pending	-
@@ -1077,8 +1077,8 @@ tests/shell_surface_shadow_test.cpp	pending	-
 tests/shell_surface_test.cpp	pending	-
 tests/shell_surface_test_fixture.h	pending	-
 tests/shell_test.cpp	partial	tests/window_renderer.rs — frame scheduling subset only
-tests/shm_pool_test.cpp	pending	-
-tests/shm_test_util.h	pending	-
+tests/shm_pool_test.cpp	ported	tests/shm_pool.rs — real Linux memfd and mapping/truncation; original test cases grouped
+tests/shm_test_util.h	ported	tests/shm_pool.rs — native memfd helper and pool fixtures
 tests/show_desktop_test.cpp	pending	-
 tests/sleep_lock_test.cpp	pending	-
 tests/status_item_protocol_test.cpp	pending	-
