@@ -455,8 +455,8 @@ src/shell/controlcenter/tiles.h	pending	-
 src/shell/dock/CMakeLists.txt	pending	-
 src/shell/dock/dock.cpp	pending	-
 src/shell/dock/dock.h	pending	-
-src/shell/dock/dock_icon.cpp	pending	-
-src/shell/dock/dock_icon.h	pending	-
+src/shell/dock/dock_icon.cpp	partial	src/shell/dock/dock_icon_layout.rs — source magnified icon rectangle and edge anchor; paint, icon assets and live view pending
+src/shell/dock/dock_icon.h	partial	src/shell/dock/dock_icon_layout.rs — geometry contract only; live view pending
 src/shell/dock/dock_magnification.cpp	ported	src/shell/dock/dock_magnification.rs — exact source continuous displacement and tracking/held/spring state
 src/shell/dock/dock_magnification.h	ported	src/shell/dock/dock_magnification.rs — original magnification and magnifier APIs
 src/shell/dock/dock_metrics.h	ported	src/shell/dock/dock_metrics.rs — source metrics and drawn interpolation
@@ -471,7 +471,7 @@ src/shell/dock/dock_tooltip.h	pending	-
 src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs — material, radius, window geometry and rounded input region; concrete window and interaction pending
 src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs — material, radius, window geometry and rounded input region; concrete window and interaction pending
 src/shell/dock/dock_window_interaction.cpp	pending	-
-src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs — fitting, thumbnail alignment, device placement, source animated metrics and centered rest panel on actual presentations; icon and view integration pending
+src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs — fitting, alignment, animated centered panel and magnified slots/dividers; actual view lifecycle and scene integration pending
 src/shell/dock/minimized_windows.cpp	pending	-
 src/shell/dock/minimized_windows.h	pending	-
 src/shell/dock/trash_monitor.cpp	pending	-

@@ -2090,3 +2090,14 @@ concrete native DockWindow remain separate. Tests do not claim a live view.
 
 Concrete icon views, native ShellWindow callbacks and scene updates remain
 separate; the port does not claim a live desktop.
+
+## Stage 147 — Source Dock magnified icon and divider layout
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window_layout.cpp (slot placement and drawn panel), src/shell/dock/dock_window.cpp (magnification field) | src/shell/dock/dock_icon_layout.rs | Original rest and drawn slot geometry, independent icon scale/opacity, minimized landing/reveal and trash placement, stable gap, maximum reach, raster size, primary/trailing dividers and matched expanded panel boundary. Uses actual DockPresentation, DockLayoutState and DockMagnifier with Toolkit geometry. |
+| src/shell/dock/dock_icon.cpp/.h (magnifiedIconRect) | src/shell/dock/dock_icon_layout.rs | Source icon growth anchored to bottom, left or right edge. |
+| tests/shell/shell_components_test.cpp (magnification geometry subset) | tests/dock_icon_layout.rs | Real presentation rows and magnifier ticks: exact 96px focus peak, unchanged rest geometry, anchored baseline, constant 16px gap, contiguous slots, divider sizing and edge anchors. |
+
+Live icon artwork, input/scene updates, tooltip and animation handoff are
+separate. The tests do not assert a live dock render.

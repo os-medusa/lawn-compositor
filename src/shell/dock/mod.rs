@@ -9,3 +9,5 @@ pub mod dock_material;
 pub mod dock_window_layout;
 
 pub mod dock_layout_state;
+
+pub mod dock_icon_layout;
