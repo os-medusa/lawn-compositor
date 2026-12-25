@@ -159,6 +159,15 @@ impl OutputFrames {
         self.last_presented_secure = frame.secure;
         self.scanout = Some(frame);
     }
+    /// The source uses only an already scanned-out composited primary as the
+    /// stand-in for overlay validation of this new frame.
+    pub fn scanout_composited_primary(&self) -> Option<&PlaneContent> {
+        self.scanout
+            .as_ref()?
+            .planes
+            .first()
+            .filter(|plane| !plane.is_direct_scanout())
+    }
     pub fn retained_planes(&self) -> Option<&[PlaneContent]> {
         self.pending
             .as_ref()

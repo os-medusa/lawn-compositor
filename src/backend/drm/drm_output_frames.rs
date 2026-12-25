@@ -35,6 +35,7 @@ pub struct DrawRequest {
     pub allow_promotion: bool,
     pub retry: bool,
     pub force_full_repaint: bool,
+    pub previous_composited: PlaneContent,
 }
 /// The result of source renderAttempt, before acceptance into an output slot.
 pub struct PreparedFrame {
@@ -59,6 +60,7 @@ pub trait OutputDrawHost {
         controller: &mut ScanoutController,
     ) -> Option<PreparedFrame>;
     fn presentation_submitted(&mut self, _submission: &PresentationSubmission) {}
+    fn finish_attempt(&mut self) {}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFrameEvent {
@@ -388,12 +390,18 @@ impl DrmOutputFrames {
             allow_promotion,
             retry,
             force_full_repaint: self.retry_full_repaint || retry,
+            previous_composited: self
+                .frames
+                .scanout_composited_primary()
+                .cloned()
+                .unwrap_or_default(),
         };
         let result = host.render_attempt(request, prepared, &mut self.controller);
         if *prepared && !self.outstanding.contains(&frame) {
             self.outstanding.push(frame);
         }
         let Some(result) = result else {
+            host.finish_attempt();
             return false;
         };
         let queue = !modeset && self.frames.pending_frame().is_some();
@@ -401,6 +409,7 @@ impl DrmOutputFrames {
             SyncFence::default()
         } else {
             let Some(fence) = self.commit(&result.planes, modeset, frame) else {
+                host.finish_attempt();
                 return false;
             };
             fence
@@ -429,6 +438,7 @@ impl DrmOutputFrames {
         } else {
             self.frames.committed(submitted, fence);
         }
+        host.finish_attempt();
         true
     }
     fn render_frame(

@@ -134,6 +134,9 @@ impl OutputFrameBinding {
         binding.subscriptions.borrow_mut().extend([events, repaint]);
         Ok(binding)
     }
+    pub fn model(&self) -> Output {
+        self.model.borrow().clone()
+    }
     /// The source binding keeps its generation map when the connector is
     /// retained while its model changes.
     pub fn replace_model(&self, model: Output) -> io::Result<()> {

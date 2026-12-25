@@ -2984,3 +2984,14 @@ future initialized backend; tests use controlled discovery snapshots.
 | Native EGL and frame feedback regression | tests/drm_framebuffer.rs; tests/presentation.rs | Real Mesa software EGL draws the source SHM texture into a native target and verifies red pixel output, controlled KMS frame callback and presentation routing, and multi-output abandoned feedback. |
 
 Physical DRM/GBM output rendering and the production draw host are subsequent work.
+
+## Stage 221 — Source DRM scene draw host
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (renderAttempt) | src/backend/drm/scene_output_host.rs | Native renderer/target draw host, prepare once per generation including retry, source previous composited primary stand-in, validated direct/overlay promotion, layout-change damage, source software tint and untinted swap-buffer repaint, frame draw mark/fence and reset of temporary presentation/time metadata. |
+| Source GBM acquire and frame acceptance | src/backend/drm/scene_output_host.rs; drm_output_frames.rs; submitted_frame.rs | Production GBM target uses existing EGL/GBM swap, import and transfer ownership. Driver clears temporary promotion flags on all attempt results including rejected commit; existing native frame lifecycle still owns presentation and scanout retirement. |
+| Native scene draw host regression | tests/drm_framebuffer.rs | Actual Mesa EGL SHM draw and source presentation through native output runtime with a controlled pbuffer target and fake KMS; verifies pixel, callback and presentation sequencing. |
+
+Production GBM target exists, but full backend assembly, output planner eligibility,
+device tint/HDR policy and real DRM are not yet integrated or verified.

@@ -3791,3 +3791,180 @@ fn source_output_prepare_renders_real_shm_pixels_and_native_frame_feedback() {
     assert_eq!(*captured.borrow(), [[255, 0, 0, 255], [255, 0, 0, 255]]);
     f.flip(2, 2);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
+    use glow::HasContext;
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            scene_output_host::{
+                CompositedTarget, SceneDrawCallbacks, SceneDrawSettings, SceneOutputDrawHost,
+            },
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{
+            fence_watch::SurfaceDispatcher,
+            output::{Output, OutputView},
+            shm_pool::ShmPool,
+        },
+        display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        render::{
+            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+            renderer::Renderer, texture::PixelFormat,
+        },
+        scene::scene::Scene,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    use std::io::Write;
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct PbufferTarget {
+        context: Rc<EglContext>,
+        target: Rc<RefCell<EglRenderTarget>>,
+        captured: Rc<RefCell<Vec<[u8; 4]>>>,
+    }
+    impl CompositedTarget for PbufferTarget {
+        fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
+            renderer.begin_frame(self.target.clone())
+        }
+        fn finish(&mut self, renderer: &mut EglRenderer) -> Option<CompositedBuffer> {
+            // SAFETY: EGL pbuffer current, destination one owned RGBA pixel.
+            let mut pixel = [0; 4];
+            let gl = self.context.gl().unwrap();
+            unsafe {
+                gl.read_pixels(
+                    6,
+                    SIZE.height - 5 - 1,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut pixel)),
+                );
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            self.captured.borrow_mut().push(pixel);
+            if !renderer.end_frame(&self.target) {
+                return None;
+            }
+            Some(CompositedBuffer {
+                primary: composed(55),
+                storage: Box::new(Storage),
+            })
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(Size::new(SIZE.width * 2, SIZE.height));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let model = Output {
+        name: "real-egl-output".into(),
+        display_id: "egl-output".into(),
+        pixel_size: SIZE,
+        position: Point::new(SIZE.width, 0),
+        ..Default::default()
+    };
+    let mut file = std::fs::File::from(
+        rustix::fs::memfd_create("lawn-output-pixel", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    let pixels = [0u8, 0, 255, 255].repeat(8 * 8);
+    file.write_all(&pixels).unwrap();
+    let pool = ShmPool::create(file.into(), pixels.len() as i32).unwrap();
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+        pool.create_buffer(Size::new(8, 8), 0, 32, PixelFormat::Bgra8888)
+            .unwrap(),
+    );
+    let done = Rc::new(Cell::new(0));
+    let feedback = Rc::new(RefCell::new(Vec::new()));
+    let id = compositor
+        .mutate(|tree| {
+            tree.set_output_views(vec![OutputView {
+                id: model.display_id.clone(),
+                wayland_name: model.name.clone(),
+                scale: model.scale,
+                bounds: model.logical_bounds(),
+            }]);
+            let id = tree.create_surface();
+            tree.set_surface_position(id, Point::new(SIZE.width + 6, 5));
+            let surface = tree.surface_mut(id).unwrap();
+            surface.attach(Some(&buffer), Point::default());
+            let done = done.clone();
+            surface.request_frame_callback(move |time| {
+                if time.is_some() {
+                    done.set(done.get() + 1);
+                }
+            });
+            let feedback = feedback.clone();
+            surface.request_presentation_callback(move |result| {
+                feedback.borrow_mut().push(result.valid())
+            });
+            tree.commit(id);
+            id
+        })
+        .unwrap();
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
+    ));
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(context.clone())));
+    let slot = Rc::new(RefCell::new(None));
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let f = NativeRuntimeFixture::new(SceneOutputDrawHost::new(
+        renderer.clone(),
+        PbufferTarget {
+            context,
+            target,
+            captured: captured.clone(),
+        },
+        scene.clone(),
+        slot.clone(),
+        Rc::new(SceneDrawSettings::default()),
+        SceneDrawCallbacks::default(),
+    ));
+    let binding = OutputFrameBinding::new(
+        compositor.clone(),
+        &f.runtime,
+        model,
+        Rc::new(FrameTokens::default()),
+        false,
+    )
+    .unwrap();
+    slot.replace(Some(binding.clone()));
+    let timestamps = Rc::new(RefCell::new(Vec::new()));
+    let copy = timestamps.clone();
+    let _started = compositor
+        .frame_started()
+        .connect(move |time| copy.borrow_mut().push(time));
+    assert!(f.runtime.enable().unwrap());
+    assert_eq!(*captured.borrow(), [[255, 0, 0, 255]]);
+    assert_eq!(done.get(), 1);
+    assert!(feedback.borrow().is_empty());
+    f.flip(1, 1);
+    assert_eq!(*feedback.borrow(), [true]);
+    assert!(!binding.begin_frame(&scene, 123_500_000, false, false));
+    assert_eq!(*timestamps.borrow(), [123.5]);
+    assert!(binding.begin_frame(&scene, 124_000_000, true, false));
+    assert!(binding.begin_frame(&scene, 124_500_000, false, true));
+    compositor
+        .mutate(|tree| {
+            let done = done.clone();
+            tree.surface_mut(id)
+                .unwrap()
+                .request_frame_callback(move |time| {
+                    if time.is_some() {
+                        done.set(done.get() + 1);
+                    }
+                });
+            tree.commit(id);
+        })
+        .unwrap();
+    f.drive_to_commit(2);
+    assert_eq!(done.get(), 2);
+    assert_eq!(*captured.borrow(), [[255, 0, 0, 255], [255, 0, 0, 255]]);
+    f.flip(2, 2);
+    assert_eq!(renderer.borrow().state().frame_time, -1.);
+    assert_eq!(renderer.borrow().state().frame_period, 0.);
+}

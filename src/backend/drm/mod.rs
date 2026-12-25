@@ -24,4 +24,5 @@ pub mod plane_assignment;
 pub mod presentation_tracker;
 pub mod renderer_bo;
 pub mod scanout_controller;
+pub mod scene_output_host;
 pub mod submitted_frame;
