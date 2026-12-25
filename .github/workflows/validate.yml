@@ -34,9 +34,12 @@ jobs:
             ca-certificates curl git python3 build-essential pkg-config \
             libdrm-dev libgbm-dev libegl-dev libgles-dev libgl1-mesa-dri libegl-mesa0 \
             libwayland-dev libxkbcommon-dev libudev-dev libseat-dev libinput-dev \
-            libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev \
-            libxcb1-dev xwayland xauth xkb-data x11-xkb-utils wayland-utils dbus-daemon fonts-dejavu-core xfonts-base
+            fontconfig libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev \
+            libxcb1-dev xwayland xauth xkb-data x11-xkb-utils wayland-utils dbus-daemon fonts-dejavu-core xfonts-base fonts-noto-cjk fonts-noto-color-emoji
           command -v wayland-info
+          # Require actual CJK glyphs and color emoji; never make font tests optional.
+          fc-list ':charset=4e2d' family | grep -F 'Noto Sans CJK'
+          fc-list ':charset=1f600' family | grep -F 'Noto Color Emoji'
           pkg-config --atleast-version=1.23 wayland-server
           pkg-config --atleast-version=1.23 libinput
       - name: Checkout compositor
