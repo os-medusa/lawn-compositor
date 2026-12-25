@@ -1841,3 +1841,15 @@ Production backend registration and real DRM/GBM scanout remain unverified.
 Actual multi-output display/desk/overview host wiring and compositor's
 frame-start emitter are separate source modules; the source overview state
 is explicitly supplied at the controller action boundary rather than guessed.
+
+## Stage 127 — Source application quit and QuitAll
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_manager.cpp/.h (application quit) | src/wm/window_manager.rs | Original transient-root application grouping and shell resolver, close only application windows, app-handled quit, delayed terminate callback only when no application window remains, guard compositor's own PID, source force-quit and not-responding prompt callbacks. Existing native window close/kill delegates; no new direct process signaling backend. |
+| src/wm/quit_all.cpp/.h | src/wm/quit_all.rs | Source 100ms Toolkit timer, window-removal deferred update and weak observer lifetime, group asks and newly opened window handling, strict 2s after observed prompt disappearance versus 10s unresponsive, actual transient descendant prompt chain, single in-flight operation and callback restart. Clock injectable for exact deterministic timeout tests. |
+| tests/wm_test.cpp (application quit and QuitAll subset) | tests/quit_all.rs | Six actual WM test groups cover application resolver/group/grace behavior, app-handled quit, own-PID guard, one running request/new windows/last-window completion, prompt wait then cancel or close, strict unresponsive threshold and restart. Process actions use synthetic callback results only. |
+
+Production Applications D-Bus service, application quit transport and process
+identity/termination host callbacks remain separate and are not claimed
+tested against real processes or the desktop.

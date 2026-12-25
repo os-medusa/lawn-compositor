@@ -47,7 +47,7 @@ use lawn_toolkit::base::{
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -160,6 +160,11 @@ pub struct WindowManager {
     popup_keyboard_root: RefCell<Weak<Window>>,
     popup_keyboard_surface: Cell<Option<SurfaceId>>,
     application_resolver: RefCell<Option<Rc<dyn Fn(&Window) -> String>>>,
+    application_quit: RefCell<Option<Rc<dyn Fn(&Window) -> bool>>>,
+    terminate_process: RefCell<Option<Rc<dyn Fn(i64)>>>,
+    force_quit_process: RefCell<Option<Rc<dyn Fn(i64)>>>,
+    not_responding_prompt: RefCell<Option<Rc<dyn Fn(&Window) -> bool>>>,
+    quit_grace_period: Cell<Duration>,
 }
 impl WindowManager {
     pub fn new(
@@ -206,6 +211,11 @@ impl WindowManager {
             popup_keyboard_root: RefCell::default(),
             popup_keyboard_surface: Cell::new(None),
             application_resolver: RefCell::default(),
+            application_quit: RefCell::default(),
+            terminate_process: RefCell::default(),
+            force_quit_process: RefCell::default(),
+            not_responding_prompt: RefCell::default(),
+            quit_grace_period: Cell::new(Duration::from_millis(3000)),
         });
         let h: Rc<dyn WindowHost> = manager.clone();
         let activation = Rc::new(Activation::new(&h));
@@ -622,6 +632,96 @@ impl WindowManager {
         w.process_id() != 0
             && candidate.application_id().is_empty()
             && candidate.process_id() == w.process_id()
+    }
+    pub fn set_application_quit(&self, callback: Option<Rc<dyn Fn(&Window) -> bool>>) {
+        self.application_quit.replace(callback);
+    }
+    pub fn set_terminate_process(&self, callback: Option<Rc<dyn Fn(i64)>>) {
+        self.terminate_process.replace(callback);
+    }
+    pub fn set_force_quit_process(&self, callback: Option<Rc<dyn Fn(i64)>>) {
+        self.force_quit_process.replace(callback);
+    }
+    pub fn set_not_responding_prompt(&self, callback: Option<Rc<dyn Fn(&Window) -> bool>>) {
+        self.not_responding_prompt.replace(callback);
+    }
+    pub fn set_quit_grace_period(&self, duration: Duration) {
+        self.quit_grace_period.set(duration);
+    }
+    pub fn has_application_window(&self, t: &SurfaceHierarchy, process: i64) -> bool {
+        self.windows()
+            .iter()
+            .any(|w| !w.skip_taskbar(t) && w.process_id() == process)
+    }
+    /// Source application quit hooks are provided by the session host.
+    /// This code does not invent a process-killing backend.
+    pub fn quit_application(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {
+        let Some(mut root) = w.and_then(|w| w.reference().upgrade()) else {
+            return;
+        };
+        while let Some(parent) = root.transient_parent() {
+            root = parent;
+        }
+        if root.skip_taskbar(t) {
+            return;
+        }
+        let callback = self.application_quit.borrow().clone();
+        if callback.is_some_and(|f| f(&root)) {
+            return;
+        }
+        let mut processes = BTreeSet::new();
+        let windows: Vec<_> = self
+            .windows()
+            .into_iter()
+            .filter(|w| w.transient_parent().is_none() && self.belongs_to_application(t, w, &root))
+            .inspect(|w| {
+                let pid = w.process_id();
+                if pid != 0 && pid != i64::from(std::process::id()) {
+                    processes.insert(pid);
+                }
+            })
+            .collect();
+        for w in windows {
+            if self.has_window(&w) && w.can_close() {
+                w.request_close();
+            }
+        }
+        let weak = self.this.clone();
+        self.run_later(
+            self.quit_grace_period.get(),
+            Box::new(move |t| {
+                if let Some(m) = weak.upgrade() {
+                    let callback = m.terminate_process.borrow().clone();
+                    if let Some(callback) = callback {
+                        for p in processes {
+                            if !m.has_application_window(t, p) {
+                                callback(p);
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+    pub fn force_quit(&self, w: &Window) {
+        if !self.has_window(w) {
+            return;
+        }
+        let pid = w.process_id();
+        w.kill();
+        let callback = self.force_quit_process.borrow().clone();
+        if pid != 0 && pid != i64::from(std::process::id()) {
+            if let Some(callback) = callback {
+                callback(pid);
+            }
+        }
+    }
+    pub fn prompt_not_responding(&self, w: &Window) -> bool {
+        if !self.has_window(w) {
+            return false;
+        }
+        let callback = self.not_responding_prompt.borrow().clone();
+        callback.is_some_and(|f| f(w))
     }
     pub fn hide_application(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {
         let Some(w) = w.filter(|w| !w.skip_taskbar(t)) else {
@@ -1267,6 +1367,12 @@ impl WindowHost for WindowManager {
     }
     fn destroy_window(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.destroy_window(t, w)
+    }
+    fn prompt_not_responding(&self, w: &Window) -> bool {
+        WindowManager::prompt_not_responding(self, w)
+    }
+    fn force_quit(&self, w: &Window) {
+        WindowManager::force_quit(self, w)
     }
     fn schedule_repaint(&self) {
         if let Some(n) = &self.container {

@@ -4,6 +4,7 @@ pub mod anchored_placement;
 pub mod mru_window_tracker;
 pub mod overview;
 pub mod placement;
+pub mod quit_all;
 pub mod resize_cursor;
 pub mod resize_handles;
 pub mod shadow_types;
