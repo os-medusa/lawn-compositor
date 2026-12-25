@@ -1976,3 +1976,16 @@ Toolkit D-Bus dependencies. The input-method portion of ProtocolGlobals is
 ready for the future full production compositor host registration; other
 ProtocolGlobals responsibilities and the embedded shell text bridge are
 separate. No real IME, X11 server or desktop session is touched in tests.
+
+## Stage 137 — Embedded Shell text-input bridge
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_text_input.cpp/.h | src/shell/shell_text_input.rs | Source resource-less text input on the existing native relay, actual internal Surface focus and window identity, native Toolkit TextInputState/TextInputEvent types, source purpose/caret rounding, change cause, preedit/deletion/commit delivery, focus/detach/window destruction. Explicit stable relay identity distinguishes a native text resource from an embedded text object and still deactivates during weak object retirement. |
+| src/wayland/protocols/text_input.h (resource-less contract) | src/wayland/protocols/input_method_relay.rs; native_text_input_v1.rs; native_text_input_v3.rs | Shared source TextInput identity and lifetime support for both native resource and resource-less shell; native paths continue using original resource identity. |
+| tests/input_method_protocol_test.cpp (relay eligibility); embedded host integration | tests/input_method_native.rs | Actual Toolkit EmbeddedWindow state-change notifications, real Seat and internal Surface, native method socketpair delivering Unicode edit to the ShellWindow text-event interface. Purpose and fractional caret geometry, input-method cause, keyboard/Seat focus, unfocused updates, window destruction and resource-less destructor deactivation verified. |
+
+The concrete ShellWindow and GPUI event delivery backend are still a host
+integration dependency. The test uses actual Toolkit state/notifications
+and native IME wire events, with an isolated ShellWindow text-event receiver;
+it does not claim a real GPUI text field or live desktop IME.

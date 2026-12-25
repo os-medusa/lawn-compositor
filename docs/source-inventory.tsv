@@ -635,8 +635,8 @@ src/shell/shell_input.cpp	pending	-
 src/shell/shell_input.h	pending	-
 src/shell/shell_style.cpp	pending	-
 src/shell/shell_style.h	pending	-
-src/shell/shell_text_input.cpp	pending	-
-src/shell/shell_text_input.h	pending	-
+src/shell/shell_text_input.cpp	ported	src/shell/shell_text_input.rs — source resource-less bridge and actual native relay, focused Surface, Toolkit state/event, shell host text dispatch interface; concrete ShellWindow host separate
+src/shell/shell_text_input.h	ported	src/shell/shell_text_input.rs — source shell TextInput role/window identity, update, focus/destroy/detach and event dispatch
 src/shell/shell_window.cpp	partial	src/shell/shell_window_frame.rs — PanelBuffer, produceFrame and commit with actual Toolkit Region only
 src/shell/shell_window.h	partial	src/shell/shell_window_frame.rs — render-related fields only
 src/shell/wallpaper/bar_backdrop.cpp	pending	-
@@ -711,7 +711,7 @@ src/wayland/protocols/status_item.cpp	implemented	src/wayland/protocols/status_i
 src/wayland/protocols/status_item.h	implemented	src/wayland/protocols/status_item.rs — native v1 source item resource and callbacks, errors and parentless popup; production registration pending
 src/wayland/protocols/surface_blur.cpp	ported	src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs — native v1 original logical geometry, pending GlassParams and independent subsurface shape/fill, original shape element rules and validation
 src/wayland/protocols/surface_blur.h	ported	src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs — native v1 original logical geometry, pending GlassParams and independent subsurface shape/fill, original shape element rules and validation
-src/wayland/protocols/text_input.h	partial	src/wayland/protocols/text_input.rs; input_method_relay.rs — source state/Edit, validation and safe actual relay interface; shell resource-less integration pending
+src/wayland/protocols/text_input.h	ported	src/wayland/protocols/text_input.rs; input_method_relay.rs; src/shell/shell_text_input.rs — source state/Edit, validation and safe native/resource-less relay interface
 src/wayland/protocols/text_input_v3.cpp	ported	src/wayland/protocols/text_input_v3.rs; native_text_input_v3.rs — source commit/focus state, native seat-validated requests and relay, actual edit/ack events and destruction
 src/wayland/protocols/wayland_keyboard_delegate.cpp	ported	src/wayland/protocols/wayland_keyboard_delegate.rs — native keymap memfd/NUL, repeat/pressed key array/modifiers, actual serial tracker, selection and focus
 src/wayland/protocols/wayland_keyboard_delegate.h	ported	src/wayland/protocols/wayland_keyboard_delegate.rs — native keymap memfd/NUL, repeat/pressed key array/modifiers, actual serial tracker, selection and focus
@@ -973,7 +973,7 @@ tests/idle_notify_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — five 
 tests/image_capture_test.cpp	pending	-
 tests/input_method/launched_client.cpp	ported	tests/input_method_native.rs launched_registry_helper — actual isolated helper binds privileged native globals using inherited Wayland FD, records environment and waits
 tests/input_method_launcher_test.cpp	ported	tests/input_method_launcher.rs; tests/input_method_native.rs — native private child FD, source launch/restart/env/failure/stop, actual authorized registry and blocked ordinary client
-tests/input_method_protocol_test.cpp	partial	tests/input_method_protocol_state.rs; tests/text_input_native.rs; tests/input_method_native.rs; forwarded_keys.rs — actual native v1/v3/v2 requests, Unicode/stale/duplicate/reconnect, popup shape/visibility, grab/repeat/keymap, forwarding/disable/typist/restriction; full host scenario pending
+tests/input_method_protocol_test.cpp	partial	tests/input_method_protocol_state.rs; tests/text_input_native.rs; tests/input_method_native.rs; forwarded_keys.rs — native v1/v3/v2 requests, stale/duplicate/reconnect, popup role/visibility, grab/repeat/keymap, forwarding/disable/typist/restriction, actual embedded Toolkit state and internal Surface shell text bridge; live host pending
 tests/input_method_settings_test.cpp	partial	tests/input_method_settings.rs — first three source groups plus preferences and notification checks; native D-Bus test pending
 tests/input_test.cpp	partial	tests/input_manager.rs; tests/seat_keyboard.rs; tests/seat_pointer.rs; tests/input_hit_test.rs — source physical topology/pointer/keyboard/gesture/secure gate, focus and paired ownership; production hardware backend pending
 tests/input_test_util.h	pending	-

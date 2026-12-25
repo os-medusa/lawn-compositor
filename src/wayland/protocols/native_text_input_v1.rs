@@ -7,7 +7,7 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 use super::{
     ProtocolState,
-    input_method_relay::{InputMethodManager, TextInput},
+    input_method_relay::{InputMethodManager, TextInput, TextInputId},
     native_text_input_v3::ManagerData,
     text_input::{TextInputEdit, TextInputState},
     zwp_text_input_v1::{self, content_hint, content_purpose},
@@ -29,7 +29,7 @@ use wayland_protocols::wp::text_input::zv1::server::{
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
-    backend::{ClientId, GlobalId, ObjectId},
+    backend::{ClientId, GlobalId},
 };
 pub(super) struct NativeTextInputV1 {
     this: Weak<Self>,
@@ -105,8 +105,8 @@ impl NativeTextInputV1 {
     }
 }
 impl TextInput for NativeTextInputV1 {
-    fn id(&self) -> ObjectId {
-        self.resource.id()
+    fn id(&self) -> TextInputId {
+        TextInputId::Native(self.resource.id())
     }
     fn client(&self) -> Option<ClientId> {
         self.resource.upgrade().ok()?.client().map(|c| c.id())
@@ -260,7 +260,11 @@ impl Dispatch<text::ZwpTextInputV1, ManagerData> for ProtocolState {
                 state.mutate_surfaces(|tree| object.deactivate(tree));
             }
             text::Request::Reset => {
-                if object.attached() && relay.active().is_some_and(|t| t.id() == r.id()) {
+                if object.attached()
+                    && relay
+                        .active()
+                        .is_some_and(|t| t.id() == TextInputId::Native(r.id()))
+                {
                     let t: Rc<dyn TextInput> = object.clone();
                     state.mutate_surfaces(|tree| relay.activate(tree, &t, true));
                 }

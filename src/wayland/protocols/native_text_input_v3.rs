@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 use super::{
     ProtocolState,
-    input_method_relay::{InputMethodManager, TextInput},
+    input_method_relay::{InputMethodManager, TextInput, TextInputId},
     text_input::{TextInputEdit, TextInputState},
     text_input_v3::{ApplyCommit, TextInputV3State},
 };
@@ -21,7 +21,7 @@ use wayland_protocols::wp::text_input::zv3::server::{
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
-    backend::{ClientId, GlobalId, ObjectId},
+    backend::{ClientId, GlobalId},
 };
 #[derive(Clone, Copy)]
 pub struct ManagerData(pub(super) u64);
@@ -59,7 +59,9 @@ impl NativeTextInputV3 {
             return;
         };
         let active = manager.active();
-        let active_this = active.as_ref().is_some_and(|a| a.id() == resource.id());
+        let active_this = active
+            .as_ref()
+            .is_some_and(|a| a.id() == TextInputId::Native(resource.id()));
         let active_other = active.is_some() && !active_this;
         let action = self.state.borrow_mut().commit(
             resource
@@ -83,8 +85,8 @@ impl NativeTextInputV3 {
     }
 }
 impl TextInput for NativeTextInputV3 {
-    fn id(&self) -> ObjectId {
-        self.resource.id()
+    fn id(&self) -> TextInputId {
+        TextInputId::Native(self.resource.id())
     }
     fn client(&self) -> Option<ClientId> {
         self.resource.upgrade().ok()?.client().map(|c| c.id())

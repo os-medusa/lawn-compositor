@@ -966,3 +966,183 @@ fn native_protocol_globals_launched_identity_settings_restart_and_shutdown() {
     assert!(!visible);
     worker.join().unwrap();
 }
+
+#[test]
+fn embedded_shell_text_input_reuses_toolkit_state_and_native_relay() {
+    use lawn_compositor::{
+        compositor::sub_surface::SurfaceId,
+        shell::shell_text_input::{ShellTextInput, ShellTextWindow},
+    };
+    use lawn_toolkit::ui::{
+        embedded_host::EmbeddedHost,
+        embedded_window::EmbeddedWindow,
+        event::{TextInputEvent, TextInputState, TextPurpose},
+        geometry::RectF,
+    };
+    use std::cell::RefCell;
+    struct Window {
+        surface: SurfaceId,
+        edits: RefCell<Vec<TextInputEvent>>,
+    }
+    impl ShellTextWindow for Window {
+        fn surface(&self) -> SurfaceId {
+            self.surface
+        }
+        fn text_input(&self, event: TextInputEvent) {
+            self.edits.borrow_mut().push(event);
+        }
+    }
+    struct Host {
+        dispatcher: SurfaceDispatcher,
+        input: Rc<ShellTextInput>,
+        window: Rc<dyn ShellTextWindow>,
+    }
+    impl EmbeddedHost for Host {
+        type DragSource = ();
+        fn text_input_changed(
+            &mut self,
+            _: &EmbeddedWindow,
+            state: Option<&TextInputState>,
+            from_input_method: bool,
+        ) {
+            self.dispatcher
+                .mutate(|tree| {
+                    self.input
+                        .update(tree, Some(&self.window), state, from_input_method)
+                })
+                .unwrap();
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let relay = InputMethodManager::new(&server, seat.clone()).unwrap();
+    let allowed = Arc::new(Mutex::new(Vec::<ClientId>::new()));
+    let authorize: Authorizer = Arc::new({
+        let allowed = allowed.clone();
+        move |c| allowed.lock().unwrap().contains(&c.id())
+    });
+    create_input_method_v2_global(&server, relay.clone(), authorize.clone()).unwrap();
+    create_virtual_keyboard_v1_global(&server, relay.clone(), authorize, Arc::new(|_| false))
+        .unwrap();
+    server.start_on(main.event_loop()).unwrap();
+    let surface = dispatcher
+        .mutate(|tree| {
+            let surface = tree.create_surface();
+            seat.set_focused_surface(tree, Some(surface), false);
+            surface
+        })
+        .unwrap();
+    let window = Rc::new(Window {
+        surface,
+        edits: RefCell::default(),
+    });
+    let text_window: Rc<dyn ShellTextWindow> = window.clone();
+    let input = ShellTextInput::new(&relay);
+    let mut host = Host {
+        dispatcher: dispatcher.clone(),
+        input: input.clone(),
+        window: text_window.clone(),
+    };
+    let mut embedded = EmbeddedWindow::new(1);
+    embedded.set_keyboard_focus(&mut host, true);
+    let mut state = TextInputState {
+        surrounding_text: "a中b".into(),
+        cursor: 4,
+        anchor: 4,
+        cursor_rectangle: RectF {
+            x: 10.25,
+            y: 20.75,
+            width: 0.1,
+            height: 9.5,
+        },
+        purpose: TextPurpose::Email,
+        hints: 77,
+    };
+    embedded.set_text_input(&mut host, Some(state.clone()));
+    let actual = relay.active_state().unwrap();
+    assert_eq!(actual.surrounding.as_deref(), Some("a中b"));
+    assert_eq!(actual.rectangle, Some(Rect::new(10, 20, 1, 11)));
+    assert_eq!(actual.content, Some((0, 6)));
+    assert_eq!(actual.cause, 1);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let ime = server.insert_client(stream).unwrap();
+    allowed.lock().unwrap().push(ime.id());
+    let (it, ir) = mpsc::channel();
+    let (out, incoming) = mpsc::channel();
+    let worker = thread::spawn(move || ime_worker(peer, ir, out));
+    wait(&main, &incoming);
+    let ime_action = |a| {
+        it.send(a).unwrap();
+        wait(&main, &incoming)
+    };
+    let i = ime_action(ImeCommand::Attach);
+    assert_eq!(i.activate, 1);
+    assert_eq!(i.surrounding.as_deref(), Some("a中b"));
+    ime_action(ImeCommand::Preedit);
+    ime_action(ImeCommand::Commit(i.ime_serial));
+    assert_eq!(window.edits.borrow().last().unwrap().preedit, "你好");
+    assert_eq!(
+        window.edits.borrow().last().unwrap().preedit_cursor_begin,
+        6
+    );
+    ime_action(ImeCommand::Replace);
+    let edit = window.edits.borrow().last().unwrap().clone();
+    assert_eq!(edit.commit, "世界");
+    assert_eq!((edit.delete_before, edit.delete_after), (3, 1));
+    assert_eq!(edit.preedit_cursor_begin, -1);
+    embedded.mark_input_method_cause();
+    state.surrounding_text = "世界".into();
+    state.cursor = 6;
+    state.anchor = 6;
+    embedded.set_text_input(&mut host, Some(state.clone()));
+    assert_eq!(relay.active_state().unwrap().cause, 0);
+    assert_eq!(ime_action(ImeCommand::Sync).activate, 1);
+    embedded.set_keyboard_focus(&mut host, false);
+    assert!(relay.active_state().is_none());
+    assert_eq!(ime_action(ImeCommand::Sync).deactivate, 1);
+    embedded.set_keyboard_focus(&mut host, true);
+    embedded.set_text_input(&mut host, Some(state.clone()));
+    assert_eq!(ime_action(ImeCommand::Sync).activate, 2);
+    // Losing actual Seat focus clears the shell context before further
+    // Toolkit state can activate an unfocused window.
+    let other = dispatcher
+        .mutate(|tree| {
+            let id = tree.create_surface();
+            seat.set_focused_surface(tree, Some(id), false);
+            id
+        })
+        .unwrap();
+    assert!(relay.active_state().is_none());
+    assert_eq!(ime_action(ImeCommand::Sync).deactivate, 2);
+    state.purpose = TextPurpose::Password;
+    embedded.set_text_input(&mut host, Some(state.clone()));
+    assert!(relay.active_state().is_none());
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, Some(surface), false))
+        .unwrap();
+    state.cursor_rectangle.width = 0.0;
+    embedded.set_text_input(&mut host, Some(state.clone()));
+    assert_eq!(relay.active_state().unwrap().content, Some((0, 8)));
+    assert_eq!(ime_action(ImeCommand::Sync).activate, 3);
+    input.window_destroying(&text_window);
+    assert!(relay.active_state().is_none());
+    assert_eq!(ime_action(ImeCommand::Sync).deactivate, 3);
+    // The same actual internal surface can subsequently own a new field.
+    state.cursor_rectangle.x = 11.0;
+    embedded.set_text_input(&mut host, Some(state));
+    assert_eq!(ime_action(ImeCommand::Sync).activate, 4);
+    assert_ne!(surface, other);
+    // Resource-less text object destruction still deactivates the native
+    // method even though its weak pointer can no longer upgrade.
+    drop(host);
+    drop(input);
+    assert!(relay.active_state().is_none());
+    assert_eq!(ime_action(ImeCommand::Sync).deactivate, 4);
+    it.send(ImeCommand::Exit).unwrap();
+    worker.join().unwrap();
+}

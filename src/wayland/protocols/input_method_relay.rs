@@ -92,8 +92,13 @@ impl NativeMethod {
 }
 /// Safe equivalent of the source's TextInput base class; stable resource
 /// identities and weak ownership instead of raw pointers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextInputId {
+    Native(ObjectId),
+    Shell(u64),
+}
 pub trait TextInput {
-    fn id(&self) -> ObjectId;
+    fn id(&self) -> TextInputId;
     fn client(&self) -> Option<ClientId>;
     fn state(&self) -> TextInputState;
     fn attached(&self) -> bool;
@@ -128,8 +133,9 @@ pub struct InputMethodManager {
     seat: Rc<Seat>,
     surfaces: SurfaceResources,
     observer: Cell<Option<SeatObserverId>>,
+    next_shell_text_id: Cell<u64>,
     texts: RefCell<Vec<Weak<dyn TextInput>>>,
-    active: RefCell<Option<Weak<dyn TextInput>>>,
+    active: RefCell<Option<(TextInputId, Weak<dyn TextInput>)>>,
     // MethodState is the already ported method protocol transaction.
     // Actual native method resource is attached by the method-v2 adapter.
     method: RefCell<Option<Rc<NativeMethod>>>,
@@ -158,6 +164,7 @@ impl InputMethodManager {
             seat,
             surfaces,
             observer: Cell::new(None),
+            next_shell_text_id: Cell::new(0),
             texts: RefCell::default(),
             active: RefCell::default(),
             method: RefCell::default(),
@@ -258,8 +265,17 @@ impl InputMethodManager {
                 }
             }
     }
+    pub fn next_shell_text_input_id(&self) -> TextInputId {
+        let id = self
+            .next_shell_text_id
+            .get()
+            .checked_add(1)
+            .expect("shell text identity exhausted");
+        self.next_shell_text_id.set(id);
+        TextInputId::Shell(id)
+    }
     pub fn active(&self) -> Option<Rc<dyn TextInput>> {
-        self.active.borrow().as_ref()?.upgrade()
+        self.active.borrow().as_ref()?.1.upgrade()
     }
     pub fn active_state(&self) -> Option<TextInputState> {
         self.active()
@@ -293,11 +309,16 @@ impl InputMethodManager {
         } else {
             restart = true;
         }
-        self.active.replace(Some(Rc::downgrade(t)));
+        self.active.replace(Some((t.id(), Rc::downgrade(t))));
         self.send_state(restart);
     }
     pub fn deactivate(&self, t: &dyn TextInput) {
-        if self.active().is_some_and(|active| active.id() == t.id()) {
+        if self
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|(id, _)| *id == t.id())
+        {
             self.deactivate_method(false);
         }
     }
