@@ -557,3 +557,64 @@ impl WindowManager {
         true
     }
 }
+
+impl crate::input::event_sink::EventSink for WindowManager {
+    fn pointer_motion_in_tree(&self, t: &mut SurfaceHierarchy, ts: Timestamp, p: PointF) -> bool {
+        self.on_pointer_motion(t, ts, p)
+    }
+    fn pointer_button_in_tree(
+        &self,
+        t: &mut SurfaceHierarchy,
+        ts: Timestamp,
+        p: PointF,
+        b: u32,
+        pressed: bool,
+    ) -> bool {
+        self.on_pointer_button(t, ts, p, b, pressed)
+    }
+    fn pointer_axis_in_tree(
+        &self,
+        t: &mut SurfaceHierarchy,
+        ts: Timestamp,
+        p: PointF,
+        o: PointF,
+        d: bool,
+    ) -> bool {
+        self.on_pointer_axis(t, ts, p, o, d)
+    }
+    fn pointer_axis_stop_in_tree(
+        &self,
+        t: &mut SurfaceHierarchy,
+        ts: Timestamp,
+        p: PointF,
+    ) -> bool {
+        self.on_pointer_axis_stop(t, ts, p)
+    }
+    fn key_in_tree(&self, t: &mut SurfaceHierarchy, ts: Timestamp, k: u32, p: bool) -> bool {
+        self.on_key(t, ts, k, p)
+    }
+    fn touch_down_in_tree(
+        &self,
+        t: &mut SurfaceHierarchy,
+        ts: Timestamp,
+        id: i32,
+        p: PointF,
+    ) -> bool {
+        self.on_touch_down(t, ts, id, p)
+    }
+    fn touch_motion_in_tree(
+        &self,
+        t: &mut SurfaceHierarchy,
+        ts: Timestamp,
+        id: i32,
+        p: PointF,
+    ) -> bool {
+        self.on_touch_motion(t, ts, id, p)
+    }
+    fn touch_up_in_tree(&self, t: &mut SurfaceHierarchy, ts: Timestamp, id: i32) -> bool {
+        self.on_touch_up(t, ts, id)
+    }
+    fn touch_cancel_in_tree(&self, t: &mut SurfaceHierarchy, ts: Timestamp) {
+        self.on_touch_cancel(t, ts);
+    }
+}

@@ -1771,3 +1771,14 @@ global registration are not yet ported.
 This is the original WindowManager event-sink policy on the existing real
 hierarchy. The original InputManager still needs to call it in the physical
 pointer/keyboard/touch routing path.
+
+## Stage 121 — Source InputManager and physical event boundary
+
+| Source | Rust | Status |
+|---|---|---|
+| src/input/input_manager.cpp/.h; src/input/gesture_filter.h; src/input/event_sink.h | src/input/input_manager.rs; gesture_filter.rs; event_sink.rs; src/wm/window_manager_input.rs | Source InputManager owns physical-to-Seat routing including device/display scale, absolute/normalized/relative pointer, raw delta, output topology clamp and reprobe, pointer lock/confine/unlock hint, source fallback/client cursor movement, touch contacts and coalesced motion, source gesture claim, positional keyboard translation and physical VT callback, secure gate and paired releases, user activity signal. Actual tree-aware WindowManager sink and deferred DnD cancellation run at the mutable native hierarchy boundary. DisplayInput defines the original display manager boundary; production display/device backend wiring and special secure key handling are pending. |
+| tests/input_test.cpp; tests/touch_test.cpp; tests/xdg_shell_protocol_test.cpp; tests/status_item_protocol_test.cpp (physical routing subset) | tests/input_manager.rs; tests/xdg_shell_protocol.rs | Fifteen physical-input test groups and two additional real native socketpair regressions exercise pointer/keyboard/touch/activity/gesture/fallback cursor, source output placement and reprobing, relative/lock/confine, secure input and pair ownership; actual grabbing status popup outside-bar dismissal and modal blocked press with paired release. |
+
+The native input policy is integrated into the existing actual WindowManager,
+Seat, SurfaceDispatcher and scene. Source production DisplayManager, hardware
+device events and full secure/ShowDesktop policy remain separate.

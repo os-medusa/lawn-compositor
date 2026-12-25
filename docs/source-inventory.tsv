@@ -219,12 +219,12 @@ src/input/dbus_export.cpp	pending	-
 src/input/dbus_export.h	pending	-
 src/input/drag.cpp	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; source return/vanish texture scene animation, native Wayland data device and synchronous ToplevelDrag delegate; top-level frame scheduler/host pending
 src/input/drag.h	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; source return/vanish texture scene animation, native Wayland data device and synchronous ToplevelDrag delegate; top-level frame scheduler/host pending
-src/input/event_sink.h	implemented	src/input/event_sink.rs — original consumption/default callbacks
-src/input/gesture_filter.h	pending	-
+src/input/event_sink.h	implemented	src/input/event_sink.rs — source consumption/default callbacks and tree-aware actual WindowManager sink
+src/input/gesture_filter.h	implemented	src/input/gesture_filter.rs — source claimed gesture sequence until end
 src/input/hit_test.cpp	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate
 src/input/hit_test.h	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate
-src/input/input_manager.cpp	pending	-
-src/input/input_manager.h	pending	-
+src/input/input_manager.cpp	partial	src/input/input_manager.rs — source physical pointer/key/touch/gesture routing, topology, scale, secure gate, pair ownership, user activity; actual Seat/WM and scene, production DisplayManager/device wiring and secure special keys pending
+src/input/input_manager.h	partial	src/input/input_manager.rs — source physical pointer/key/touch/gesture routing, topology, scale, secure gate, pair ownership, user activity; actual Seat/WM and scene, production DisplayManager/device wiring and secure special keys pending
 src/input/input_method_settings.cpp	pending	-
 src/input/input_method_settings.h	pending	-
 src/input/key_translator.cpp	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
@@ -843,8 +843,8 @@ src/wm/window.h	partial	src/wm/window.rs — source Window lifetime, geometry, a
 src/wm/window_cycle_controller.cpp	pending	-
 src/wm/window_cycle_controller.h	pending	-
 src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
-src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; InputManager physical boundary, multi-output/desk/show-desktop/app quit/frame integration pending
-src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; InputManager physical boundary, multi-output/desk/show-desktop/app quit/frame integration pending
+src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; multi-output/desk/show-desktop/app quit/frame integration pending
+src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; multi-output/desk/show-desktop/app quit/frame integration pending
 src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
@@ -975,7 +975,7 @@ tests/input_method/launched_client.cpp	pending	-
 tests/input_method_launcher_test.cpp	pending	-
 tests/input_method_protocol_test.cpp	pending	-
 tests/input_method_settings_test.cpp	pending	-
-tests/input_test.cpp	partial	tests/seat_keyboard.rs; tests/input_hit_test.rs — source focus/keyboard/layout/borrow/repeat/native modifier and hit testing; pointer model cases covered in tests/seat_pointer.rs; touch/full Seat and transport pending
+tests/input_test.cpp	partial	tests/input_manager.rs; tests/seat_keyboard.rs; tests/seat_pointer.rs; tests/input_hit_test.rs — source physical topology/pointer/keyboard/gesture/secure gate, focus and paired ownership; production hardware backend pending
 tests/input_test_util.h	pending	-
 tests/isolate.py	pending	-
 tests/isolate_test.py	pending	-
@@ -1082,7 +1082,7 @@ tests/shm_pool_test.cpp	ported	tests/shm_pool.rs — real Linux memfd and mappin
 tests/shm_test_util.h	ported	tests/shm_pool.rs — native memfd helper and pool fixtures
 tests/show_desktop_test.cpp	pending	-
 tests/sleep_lock_test.cpp	pending	-
-tests/status_item_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — native socketpair actual bar/SHM/Seat, configure/placement/lifetime/order/highlight/popup and errors; source WM outside press/paired release policy ported, full InputManager and source bar routing integration pending
+tests/status_item_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — native socketpair actual bar/SHM/Seat, configure/placement/lifetime/order/highlight/popup and errors; actual InputManager outside-bar press and paired release; production bar routing integration pending
 tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs — role/layout/hierarchy, real scene node ownership and visibility, SHM fixtures; live rendering pending
 tests/subsurface_output_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — original native sync/desync/position/stack/inert roles and all eight invalid relationship errors; native core output metrics/version/membership/withdrawal wired Stage 89; xdg-output wired Stage 90; rendered presentation pending
 tests/surface_blur_protocol_test.cpp	ported	tests/surface_blur_protocol.rs — original pending/commit, clipping/glass, element rules, independent subsurface blur/fill and every error class, native exact object/interface/code; parser 4096 limit
@@ -1093,7 +1093,7 @@ tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture group
 tests/temporary_directory.h	pending	-
 tests/text_test.cpp	pending	-
 tests/texture_grid_test.cpp	pending	-
-tests/touch_test.cpp	partial	tests/touch_and_inhibition.rs — original device-level contact/frame/cancel, ownership and actual hit subsurface; Seat contact tracking covered by tests/seat_touch.rs; drag/event sink/InputManager/secure dispatch integration pending
+tests/touch_test.cpp	partial	tests/input_manager.rs; tests/touch_and_inhibition.rs; tests/seat_touch.rs — source physical contacts, ownership, hover, secure single contact, cursor, coalesced motion and actual Seat; full device/desktop host pending
 tests/touchpad_click_test.cpp	ported	tests/touchpad_click.rs — original recorded two-finger cases, ellipse, moving/resting thumb and palm edge
 tests/touchpad_settings_test.cpp	pending	-
 tests/touchscreen_settings_test.cpp	pending	-
@@ -1118,7 +1118,7 @@ tests/work_area_test.cpp	implemented	tests/wm_geometry.rs — original exclusive
 tests/xdg_decoration_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — native socketpair decoration ordering, mode, geometry and removal, validation, orphan and disconnect with source-style frame fixture
 tests/xdg_foreign_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — real native cross-client parenting, role recreation, export invalidation, inert unknown and exact non-toplevel errors
 tests/xdg_positioner_test.cpp	implemented	tests/xdg_positioner.rs — all ten source cases grouped in six tests with exact results and anchor offset
-tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; dialog and activation native wire, token/serial/lifetime and trusted placement included; source WM popup/modality paired releases; multi-output/full InputManager routing pending
+tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; dialog and activation native wire, token/serial/lifetime and trusted placement included; source WM popup/modality paired releases; actual InputManager popup/modality paired-release integration; production multi-output/device routing pending
 tests/xdg_toplevel_drag_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — all fourteen source scenarios grouped in ten native wire tests: source geometry, preview/fade/resize, drop/dock/unmap/escape/reattach, defunct and native error/order checks
 tests/xkb_tracker_test.cpp	ported	tests/xkb_tracker.rs — actual libxkbcommon native layouts, environment ignore, modifier/lock/group and keystroke cases; shared map preparation and held lock release
 tests/xwayland/x11_client.cpp	pending	-

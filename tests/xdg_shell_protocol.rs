@@ -4157,3 +4157,191 @@ fn native_wm_server_resize_pointer_and_touch_use_actual_window_shape() {
     client.join().unwrap();
     f.drain();
 }
+
+fn physical_input_manager(f: &Fixture) -> Rc<lawn_compositor::input::input_manager::InputManager> {
+    let input = lawn_compositor::input::input_manager::InputManager::new(
+        f.seat.clone(),
+        f.dispatcher.clone(),
+        f.main.event_loop().clone(),
+    );
+    let sink: Rc<dyn lawn_compositor::input::event_sink::EventSink> = f.manager.clone();
+    input.set_event_sink(Some(&sink));
+    f.dispatcher
+        .mutate(|t| input.set_bounds(t, Size::new(1280, 800)))
+        .unwrap();
+    input
+}
+#[test]
+fn native_input_manager_status_popup_anchor_press_reaches_client_and_outside_pair_is_consumed() {
+    let f = Fixture::with_scene(true);
+    let bar = show_status_bar(&f);
+    let input = physical_input_manager(&f);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let s = c.co.create_surface(&c.q.handle(), ());
+        let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+        let id = item.id().protocol_id();
+        c.sync();
+        item.ack_configure(c.status_serial(&item));
+        let b = c.buffer(40, 32);
+        s.attach(Some(&b), 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let (ps, px) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(100, 60);
+        p.set_anchor_rect(0, 0, 40, 32);
+        p.set_anchor(pos::Anchor::Bottom);
+        p.set_gravity(pos::Gravity::Bottom);
+        let popup = px.get_popup(None, &p, &c.q.handle(), ());
+        let pid = popup.id().protocol_id();
+        popup.grab(&c.seat, c.press_serial());
+        item.get_popup(&popup);
+        p.destroy();
+        c.sync();
+        c.ack_attach(&ps, &px, 100, 60);
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Press(_)))
+                .count(),
+            2
+        );
+        assert!(!c.state.events.contains(&Event::Done(pid)));
+        c.checkpoint(&tx, &permit);
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Press(_)))
+                .count(),
+            2
+        );
+        assert!(c.state.events.contains(&Event::Done(pid)));
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .rev()
+                .find(|e| matches!(e, Event::StatusHighlight(..))),
+            Some(&Event::StatusHighlight(id, 0))
+        );
+        popup.destroy();
+        px.destroy();
+        ps.destroy();
+        item.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    layout_status_bar(&f, &bar);
+    f.dispatcher
+        .mutate(|t| {
+            input.on_pointer_motion_absolute(t, 1_000_000, PointF::new(670., 10.));
+            input.on_pointer_button(t, 2_000_000, ev::BTN_LEFT, true);
+            input.on_pointer_button(t, 3_000_000, ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.has_popup_grabs());
+    f.dispatcher
+        .mutate(|t| {
+            input.on_pointer_motion_absolute(t, 4_000_000, PointF::new(680., 12.));
+            input.on_pointer_button(t, 5_000_000, ev::BTN_LEFT, true);
+            input.on_pointer_button(t, 6_000_000, ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(f.manager.has_popup_grabs());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| {
+            input.on_pointer_motion_absolute(t, 7_000_000, PointF::new(100., 12.));
+            input.on_pointer_button(t, 8_000_000, ev::BTN_LEFT, true);
+            input.on_pointer_button(t, 9_000_000, ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(!f.manager.has_popup_grabs());
+    assert_eq!(f.seat.pressed_buttons(), 0);
+    assert!(!input.is_pointer_button_held());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    hide_status_bar(&f, bar);
+}
+#[test]
+fn native_input_manager_modal_consumed_press_never_reaches_client_release() {
+    let f = Fixture::with_scene(true);
+    let input = physical_input_manager(&f);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let parent = c.map(400, 300);
+        parent.t.set_title("parent".into());
+        let child = c.top();
+        child.t.set_title("modal".into());
+        child.t.set_parent(Some(&parent.t));
+        let dialog = c.dialogs.get_xdg_dialog(&child.t, &c.q.handle(), ());
+        dialog.set_modal();
+        child.surface.commit();
+        c.sync();
+        c.ack_attach(&child.surface, &child.x, 200, 100);
+        c.checkpoint(&tx, &permit);
+        dialog.unset_modal();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(!c.state.events.iter().any(|e| matches!(e, Event::Press(_))));
+        dialog.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let parent = ws.iter().find(|w| w.title() == "parent").unwrap();
+    let child = ws.iter().find(|w| w.title() == "modal").unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            parent.set_bounds(t, Rect::new(100, 100, 400, 300));
+            child.set_bounds(t, Rect::new(200, 200, 200, 100));
+            input.on_pointer_motion_absolute(t, 1_000_000, PointF::new(140., 140.));
+            for button in [ev::BTN_LEFT, ev::BTN_RIGHT, ev::BTN_MIDDLE] {
+                input.on_pointer_button(t, 2_000_000, button, true);
+            }
+        })
+        .unwrap();
+    assert!(input.is_pointer_button_held());
+    assert_eq!(f.seat.pressed_buttons(), 0);
+    assert!(child.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!child.is_modal());
+    f.dispatcher
+        .mutate(|t| {
+            for button in [ev::BTN_LEFT, ev::BTN_RIGHT, ev::BTN_MIDDLE] {
+                input.on_pointer_button(t, 3_000_000, button, false);
+            }
+        })
+        .unwrap();
+    assert!(!input.is_pointer_button_held());
+    assert_eq!(f.seat.pressed_buttons(), 0);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}

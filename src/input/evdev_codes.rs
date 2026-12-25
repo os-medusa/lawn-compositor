@@ -54,3 +54,7 @@ pub const BTN_MIDDLE: u32 = 0x112;
 pub const BTN_SIDE: u32 = 0x113;
 pub const BTN_EXTRA: u32 = 0x114;
 pub const KEY_ESC: u32 = 1;
+pub const KEY_F1: u32 = 59;
+pub const KEY_F10: u32 = 68;
+pub const KEY_F11: u32 = 87;
+pub const KEY_F12: u32 = 88;
