@@ -2131,3 +2131,13 @@ and handoff lifecycle remain distinct tasks; no live animation is asserted.
 
 Worker lifecycle, file watches, debounce/retry and D-Bus actions remain
 separate. No real user trash is scanned or modified by tests.
+
+## Stage 151 — Source asynchronous TrashMonitor
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/trash_monitor.cpp/.h (worker, watches, retry) | src/shell/dock/trash_monitor.rs | Original async look on Toolkit global ThreadPool, coalesced pending scan, per-directory filtered FileWatch, 40ms debounce, unreadable directory policy and 2–60s retry, procfs EPOLLPRI watch via actual EventLoop and owned descriptor, original emptyChanged notification and weak lifetime. |
+| tests/shell/dock_test.cpp (monitor subsets) | tests/trash_monitor.rs | Original any-trash full/empty transitions on genuine worker and inotify, parent creation, source execute-only unreadable parent without retry, and monitor-drop callback retirement; all directories temporary. |
+
+FileManager D-Bus actions remain pending; no test touches an actual user
+trash or performs a destructive operation.

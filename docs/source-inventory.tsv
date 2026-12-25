@@ -474,8 +474,8 @@ src/shell/dock/dock_window_interaction.cpp	pending	-
 src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs + dock_minimize_geometry.rs — fitting, animated centered panel, magnified slots/dividers and native minimize target geometry; actual view/model lifecycle pending
 src/shell/dock/minimized_windows.cpp	pending	-
 src/shell/dock/minimized_windows.h	pending	-
-src/shell/dock/trash_monitor.cpp	partial	src/shell/dock/trash_scan.rs — mountinfo parsing, local trash scan and watch targets; async monitor and D-Bus actions pending
-src/shell/dock/trash_monitor.h	partial	src/shell/dock/trash_scan.rs — mountinfo parsing, local trash scan and watch targets; async monitor and D-Bus actions pending
+src/shell/dock/trash_monitor.cpp	partial	src/shell/dock/trash_scan.rs + trash_monitor.rs — local trash scan and native async worker/watcher/retry; D-Bus actions pending
+src/shell/dock/trash_monitor.h	partial	src/shell/dock/trash_scan.rs + trash_monitor.rs — local trash scan and native async worker/watcher/retry; D-Bus actions pending
 src/shell/glass_presence.cpp	ported	src/shell/glass_presence.rs — original spring/material/opacity/transform channels and actual Toolkit Animation/FrameClients animator
 src/shell/glass_presence.h	ported	src/shell/glass_presence.rs — original presence and source animator API using weak frame owner
 src/shell/launchpad/CMakeLists.txt	pending	-
