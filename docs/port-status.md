@@ -2995,3 +2995,14 @@ Physical DRM/GBM output rendering and the production draw host are subsequent wo
 
 Production GBM target exists, but full backend assembly, output planner eligibility,
 device tint/HDR policy and real DRM are not yet integrated or verified.
+
+## Stage 222 — Source native scene output construction and scanout eligibility
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (native output/target construction); src/display/display_runtime.cpp (bindFrames) | src/display/native_scene_output.rs | Construct the source disabled output from its typed native config and existing GBM renderer, framebuffer importer, native page-flip source, renderer/scene and global generation allocator. Wire source binding before first modeset; shared owners do not open a second device. |
+| src/display/display_runtime.cpp (scanout planner and full repaint query) | src/display/native_scene_output.rs; src/backend/drm/drm_output_frames.rs | Source direct/overlay eligibility: active HDR, experimental managed color, missing/split/mirrored applied configuration, pending capture, non-origin/rotation/render-scale mismatch all disable promotion. Existing source scene proposer and KMS validator perform the actual selection. Query scene full repaint on all scheduled requests including internal source warm-up. |
+| Source scene binding regression | tests/drm_framebuffer.rs; tests/overlay_candidate.rs | Construct bound output with real software Mesa EGL and controlled KMS before enable; image pixels, draw and presentation sequencing, exact planner gates with real scene candidate, full repaint query for external/internal requests. |
+
+Physical GBM/DRM device tests and complete native backend enumeration/transaction
+owner and embedded shell integration remain pending.

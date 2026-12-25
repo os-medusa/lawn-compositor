@@ -99,6 +99,7 @@ pub struct DrmOutputFrames {
     enabled: bool,
     blanked: bool,
     force_frame: bool,
+    full_repaint_query: Option<Rc<dyn Fn() -> bool>>,
     retry_full_repaint: bool,
     compositor_change: bool,
     direct_scanout: bool,
@@ -151,6 +152,7 @@ impl DrmOutputFrames {
             enabled: false,
             blanked: false,
             force_frame: true,
+            full_repaint_query: None,
             retry_full_repaint: false,
             compositor_change: false,
             direct_scanout: true,
@@ -262,6 +264,9 @@ impl DrmOutputFrames {
     pub fn note_compositor_change(&mut self) {
         self.compositor_change = true;
     }
+    pub fn set_full_repaint_query(&mut self, query: Option<Rc<dyn Fn() -> bool>>) {
+        self.full_repaint_query = query;
+    }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
         if self.blanked {
             return;
@@ -269,7 +274,11 @@ impl DrmOutputFrames {
         if matches!(reason, Reason::Startup | Reason::Resume) {
             self.force_frame = true;
         }
-        self.scheduler.request(reason, full_repaint);
+        let scene_full = self
+            .full_repaint_query
+            .as_ref()
+            .is_some_and(|query| query());
+        self.scheduler.request(reason, full_repaint || scene_full);
     }
     pub fn warm_up(&mut self) {
         if !self.blanked {

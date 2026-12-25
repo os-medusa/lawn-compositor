@@ -1,0 +1,225 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Source DrmOutput target construction and DisplayRuntime::bindFrames.
+//! Device and renderer ownership are supplied by the backend: this does not
+//! open another native device or replace the shared scene/renderer.
+use crate::{
+    backend::drm::{
+        drm_framebuffer::DrmFramebufferImporter,
+        drm_output_discovery::NativeOutputConfig,
+        drm_output_frames::DrmOutputFrames,
+        drm_output_runtime::DrmOutputRuntime,
+        gbm_surface::{DrmGbmSurface, GbmSurfaceOptions},
+        page_flip_events::DrmPageFlipSource,
+        scanout_controller::ScanoutController,
+        scene_output_host::{
+            CompositedTarget, GbmCompositedTarget, SceneDrawCallbacks, SceneDrawSettings,
+            SceneOutputDrawHost,
+        },
+    },
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        output::{Output, OutputTransform},
+    },
+    display::{
+        display_manager::DisplayManager,
+        display_types::AppliedConfiguration,
+        output_frame_binding::{FrameTokens, OutputFrameBinding, OutputRenderColor},
+    },
+    render::{egl_render_target::EglGbmTarget, egl_renderer::EglRenderer, output_scheduler::Time},
+    scene::{
+        overlay_candidate::{OverlayPlan, propose_overlays},
+        scene::Scene,
+    },
+};
+use lawn_toolkit::base::{
+    event_loop::EventLoop,
+    geometry::{Point, Size, fuzzy_compare},
+};
+use smithay::reexports::gbm;
+use std::{cell::RefCell, io, os::fd::AsFd, rc::Rc};
+
+/// The source's direct/overlay eligibility precedes the existing geometric
+/// proposer and KMS validation. In particular physical mirrors still compose.
+pub fn propose_output_overlays(
+    scene: &Scene,
+    model: &Output,
+    applied: Option<&AppliedConfiguration>,
+    color: OutputRenderColor,
+    capture_pending: bool,
+    size: Size,
+    max_overlays: usize,
+) -> OverlayPlan {
+    if color.hdr_active
+        || (color.experimental_hdr_enabled
+            && scene.has_color_managed_content(model.logical_bounds()))
+        || applied.is_none_or(|applied| {
+            applied.logical_displays.len() != 1
+                || applied.logical_displays[0].destinations.len() != 1
+        })
+        || capture_pending
+        || model.position != Point::default()
+        || model.transform != OutputTransform::Normal
+        || !fuzzy_compare(model.render_scale, model.scale.value())
+    {
+        return OverlayPlan::default();
+    }
+    propose_overlays(scene.root(), size, max_overlays, model.scale.value())
+}
+
+/// Source runtime dependencies shared between every output of the same
+/// compositor. Each output has its own model, target and frame binding.
+pub struct SceneOutputContext {
+    pub renderer: Rc<RefCell<EglRenderer>>,
+    pub scene: Rc<Scene>,
+    pub manager: Rc<DisplayManager>,
+    pub compositor: SurfaceDispatcher,
+    pub tokens: Rc<FrameTokens>,
+    pub event_loop: Rc<EventLoop>,
+}
+pub struct SceneOutputBinding {
+    pub runtime: DrmOutputRuntime,
+    pub binding: Rc<OutputFrameBinding>,
+    pub settings: Rc<SceneDrawSettings>,
+}
+impl SceneOutputBinding {
+    /// Install the source callbacks before the first modeset. The runtime is
+    /// returned disabled; enable is controlled by native display transactions.
+    pub fn new<T: CompositedTarget + 'static>(
+        driver: DrmOutputFrames,
+        target: T,
+        context: &SceneOutputContext,
+        model: Output,
+        settings: Rc<SceneDrawSettings>,
+        mut callbacks: SceneDrawCallbacks,
+        secure_scanout: bool,
+    ) -> io::Result<Self> {
+        let slot = Rc::new(RefCell::<Option<Rc<OutputFrameBinding>>>::new(None));
+        callbacks.scanout_planner = Some(Rc::new({
+            let scene = context.scene.clone();
+            let manager = context.manager.clone();
+            let settings = settings.clone();
+            let slot = slot.clone();
+            let capture_pending = callbacks.capture_pending.clone();
+            move |size, max_overlays| {
+                let Some(binding) = slot.borrow().clone() else {
+                    return OverlayPlan::default();
+                };
+                let model = binding.model();
+                let applied = manager.applied();
+                propose_output_overlays(
+                    &scene,
+                    &model,
+                    applied.as_ref(),
+                    settings.color.get(),
+                    capture_pending
+                        .as_ref()
+                        .is_some_and(|pending| pending(&model.name)),
+                    size,
+                    max_overlays,
+                )
+            }
+        }));
+        let host = SceneOutputDrawHost::new(
+            context.renderer.clone(),
+            target,
+            context.scene.clone(),
+            slot.clone(),
+            settings.clone(),
+            callbacks,
+        );
+        let runtime = DrmOutputRuntime::new(driver, host, context.event_loop.clone());
+        let binding = OutputFrameBinding::new(
+            context.compositor.clone(),
+            &runtime,
+            model,
+            context.tokens.clone(),
+            secure_scanout,
+        )?;
+        slot.replace(Some(binding.clone()));
+        runtime.update(|driver| {
+            let scene = context.scene.clone();
+            let binding = Rc::downgrade(&binding);
+            driver.set_full_repaint_query(Some(Rc::new(move || {
+                binding.upgrade().is_some_and(|binding| {
+                    scene.requires_full_repaint(binding.model().logical_bounds())
+                })
+            })));
+        })?;
+        Ok(Self {
+            runtime,
+            binding,
+            settings,
+        })
+    }
+}
+
+/// Driver-specific timing from the native backend.
+pub struct NativeOutputTiming {
+    pub now: Rc<dyn Fn() -> Time>,
+    pub monotonic: bool,
+    pub flip_times_mark_refresh: bool,
+    pub session_active: Rc<dyn Fn() -> bool>,
+}
+
+/// Production construction for the source output's native config. The
+/// renderer GBM device, scanout importer and event source are deliberately
+/// supplied from their existing owners, including foreign-GPU outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn create_native_scene_output<D: AsFd + 'static>(
+    config: NativeOutputConfig,
+    model: Output,
+    renderer_gbm: &Rc<gbm::Device<D>>,
+    importer: DrmFramebufferImporter,
+    page_flips: Rc<DrmPageFlipSource>,
+    backend_format: u32,
+    requested_format: u32,
+    options: GbmSurfaceOptions,
+    timing: NativeOutputTiming,
+    context: &SceneOutputContext,
+    settings: Rc<SceneDrawSettings>,
+    callbacks: SceneDrawCallbacks,
+    secure_scanout: bool,
+) -> io::Result<SceneOutputBinding> {
+    let gbm = Rc::new(DrmGbmSurface::for_output(
+        renderer_gbm,
+        &config,
+        backend_format,
+        requested_format,
+        options,
+    )?);
+    let egl = context
+        .renderer
+        .try_borrow()
+        .map_err(|_| io::ErrorKind::WouldBlock)?
+        .context()
+        .clone();
+    let target = Rc::new(RefCell::new(
+        EglGbmTarget::create(&egl, gbm).map_err(io::Error::other)?,
+    ));
+    let primary = config.primary_plane_id;
+    let controller = ScanoutController::new(importer.clone(), config.scanout);
+    if !controller.has_primary_plane() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let now = timing.now;
+    let session_active = timing.session_active;
+    let driver = DrmOutputFrames::new_native(
+        controller,
+        page_flips,
+        config.mode,
+        move || now(),
+        timing.monotonic,
+        timing.flip_times_mark_refresh,
+        move || session_active(),
+    );
+    SceneOutputBinding::new(
+        driver,
+        GbmCompositedTarget::new(target, importer, primary),
+        context,
+        model,
+        settings,
+        callbacks,
+        secure_scanout,
+    )
+}

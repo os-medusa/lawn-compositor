@@ -2771,10 +2771,21 @@ struct NativeRuntimeFixture {
 }
 impl NativeRuntimeFixture {
     fn new(host: impl OutputDrawHost + 'static) -> Self {
+        Self::new_with(MainLoop::new().unwrap(), move |driver, loop_| {
+            (DrmOutputRuntime::new(driver, host, loop_), ())
+        })
+        .0
+    }
+    fn new_with<T>(
+        main: MainLoop,
+        build: impl FnOnce(
+            DrmOutputFrames,
+            Rc<lawn_toolkit::base::event_loop::EventLoop>,
+        ) -> (DrmOutputRuntime, T),
+    ) -> (Self, T) {
         let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
         let controller =
             ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
-        let main = MainLoop::new().unwrap();
         let (reader, writer) = UnixDatagram::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         let source =
@@ -2789,14 +2800,17 @@ impl NativeRuntimeFixture {
             true,
             || true,
         );
-        let runtime = DrmOutputRuntime::new(driver, host, main.event_loop().clone());
-        Self {
-            main,
-            writer,
-            runtime,
-            device,
-            _source: source,
-        }
+        let (runtime, bound) = build(driver, main.event_loop().clone());
+        (
+            Self {
+                main,
+                writer,
+                runtime,
+                device,
+                _source: source,
+            },
+            bound,
+        )
     }
     fn raw_flip(&self, token: u64, sequence: u32) {
         let now = monotonic_now();
@@ -3799,9 +3813,7 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     use lawn_compositor::{
         backend::drm::{
             composited_buffer::CompositedBuffer,
-            scene_output_host::{
-                CompositedTarget, SceneDrawCallbacks, SceneDrawSettings, SceneOutputDrawHost,
-            },
+            scene_output_host::{CompositedTarget, SceneDrawCallbacks, SceneDrawSettings},
             submitted_frame::CompositedFrameStorage,
         },
         compositor::{
@@ -3809,7 +3821,11 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
             output::{Output, OutputView},
             shm_pool::ShmPool,
         },
-        display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        display::{
+            display_manager::DisplayManager,
+            native_scene_output::{SceneOutputBinding, SceneOutputContext},
+            output_frame_binding::FrameTokens,
+        },
         render::{
             egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
             renderer::Renderer, texture::PixelFormat,
@@ -3910,34 +3926,38 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
         EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
     ));
     let renderer = Rc::new(RefCell::new(EglRenderer::new(context.clone())));
-    let slot = Rc::new(RefCell::new(None));
     let captured = Rc::new(RefCell::new(Vec::new()));
-    let f = NativeRuntimeFixture::new(SceneOutputDrawHost::new(
-        renderer.clone(),
-        PbufferTarget {
-            context,
-            target,
-            captured: captured.clone(),
-        },
-        scene.clone(),
-        slot.clone(),
-        Rc::new(SceneDrawSettings::default()),
-        SceneDrawCallbacks::default(),
-    ));
-    let binding = OutputFrameBinding::new(
-        compositor.clone(),
-        &f.runtime,
-        model,
-        Rc::new(FrameTokens::default()),
-        false,
-    )
-    .unwrap();
-    slot.replace(Some(binding.clone()));
+    let (f, bound) = NativeRuntimeFixture::new_with(main, |driver, event_loop| {
+        let bound = SceneOutputBinding::new(
+            driver,
+            PbufferTarget {
+                context,
+                target,
+                captured: captured.clone(),
+            },
+            &SceneOutputContext {
+                renderer: renderer.clone(),
+                scene: scene.clone(),
+                manager: Rc::new(DisplayManager::default()),
+                compositor: compositor.clone(),
+                tokens: Rc::new(FrameTokens::default()),
+                event_loop,
+            },
+            model,
+            Rc::new(SceneDrawSettings::default()),
+            SceneDrawCallbacks::default(),
+            false,
+        )
+        .unwrap();
+        (bound.runtime.clone(), bound)
+    });
+    let binding = bound.binding.clone();
     let timestamps = Rc::new(RefCell::new(Vec::new()));
     let copy = timestamps.clone();
     let _started = compositor
         .frame_started()
         .connect(move |time| copy.borrow_mut().push(time));
+    assert!(captured.borrow().is_empty());
     assert!(f.runtime.enable().unwrap());
     assert_eq!(*captured.borrow(), [[255, 0, 0, 255]]);
     assert_eq!(done.get(), 1);
@@ -3967,4 +3987,27 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     f.flip(2, 2);
     assert_eq!(renderer.borrow().state().frame_time, -1.);
     assert_eq!(renderer.borrow().state().frame_period, 0.);
+}
+
+#[test]
+fn source_output_full_repaint_query_is_used_for_external_and_internal_requests() {
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    let calls = Rc::new(Cell::new(0));
+    f.runtime
+        .update(|driver| {
+            let calls = calls.clone();
+            driver.set_full_repaint_query(Some(Rc::new(move || {
+                calls.set(calls.get() + 1);
+                true
+            })));
+        })
+        .unwrap();
+    assert!(f.runtime.enable().unwrap());
+    let baseline = calls.get();
+    f.runtime.schedule_frame(Reason::Scene, false);
+    assert_eq!(calls.get(), baseline + 1);
+    f.runtime.withdraw_secure_presentation();
+    assert_eq!(calls.get(), baseline + 2);
+    f.runtime.update(|driver| driver.warm_up()).unwrap();
+    assert_eq!(calls.get(), baseline + 3);
 }

@@ -572,3 +572,98 @@ fn source_visible_shadow_blocks_overlay_behind_even_without_window_overlap() {
     });
     assert_eq!(propose(&scene).overlays.len(), 1);
 }
+
+#[test]
+fn source_display_runtime_scanout_eligibility_and_native_scene_plan() {
+    use lawn_compositor::{
+        compositor::output::{Output, OutputTransform},
+        display::{
+            display_types::{AppliedConfiguration, DisplayId, LogicalDisplay},
+            native_scene_output::propose_output_overlays,
+            output_frame_binding::OutputRenderColor,
+        },
+        render::color_description::{ColorDescription, ColorTransfer},
+    };
+    use lawn_toolkit::base::geometry::Point;
+    let _lock = lock();
+    let scene = scene();
+    let node = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    let model = Output {
+        pixel_size: OUTPUT,
+        ..Default::default()
+    };
+    let mut applied = AppliedConfiguration {
+        logical_displays: vec![LogicalDisplay {
+            destinations: vec![DisplayId::new("one")],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let color = OutputRenderColor::default();
+    let plan = |model: &Output, applied: Option<&AppliedConfiguration>, color, capture| {
+        propose_output_overlays(&scene, model, applied, color, capture, OUTPUT, 2)
+    };
+    assert!(plan(&model, Some(&applied), color, false).has_direct_scanout());
+    assert!(!plan(&model, None, color, false).has_direct_scanout());
+    assert!(!plan(&model, Some(&applied), color, true).has_direct_scanout());
+    assert!(
+        !plan(
+            &model,
+            Some(&applied),
+            OutputRenderColor {
+                hdr_active: true,
+                ..color
+            },
+            false
+        )
+        .has_direct_scanout()
+    );
+
+    let mut changed = model.clone();
+    changed.position = Point::new(1, 0);
+    assert!(!plan(&changed, Some(&applied), color, false).has_direct_scanout());
+    changed = model.clone();
+    changed.transform = OutputTransform::Rotate180;
+    assert!(!plan(&changed, Some(&applied), color, false).has_direct_scanout());
+    changed = model.clone();
+    changed.render_scale = 1.25;
+    assert!(!plan(&changed, Some(&applied), color, false).has_direct_scanout());
+
+    applied.logical_displays[0]
+        .destinations
+        .push(DisplayId::new("mirror"));
+    assert!(!plan(&model, Some(&applied), color, false).has_direct_scanout());
+    applied.logical_displays[0].destinations.pop();
+    applied.logical_displays.push(LogicalDisplay {
+        destinations: vec![DisplayId::new("two")],
+        ..Default::default()
+    });
+    assert!(!plan(&model, Some(&applied), color, false).has_direct_scanout());
+    applied.logical_displays.pop();
+
+    node.with(|node| {
+        SurfaceNode::set_color_description(
+            node,
+            ColorDescription {
+                transfer: ColorTransfer::Pq,
+                ..Default::default()
+            },
+        )
+    });
+    assert!(scene.has_color_managed_content(model.logical_bounds()));
+    assert!(
+        !plan(
+            &model,
+            Some(&applied),
+            OutputRenderColor {
+                experimental_hdr_enabled: true,
+                ..color
+            },
+            false
+        )
+        .has_direct_scanout()
+    );
+    // Source color-management gate is experimental; a tagged node falls
+    // back when it is active, even if the CRTC itself remains SDR.
+    assert!(plan(&model, Some(&applied), color, false).has_direct_scanout());
+}
