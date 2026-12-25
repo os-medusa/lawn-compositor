@@ -3328,3 +3328,15 @@ The verified second parallel wave passed 191 combined target cases together;
 the native change passed its focused source policy, physical-device-removed
 controlled KMS and hotplug tests. Full suite is the publication gate, without
 a physical GPU or live desktop claim.
+
+## Stages 260–261 — PanelTexture and third parallel source wave
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| Source toolkit_host PanelTexture | src/toolkit/panel_texture.rs; src/render/renderer.rs; src/render/egl_renderer_draw.rs | Source pending upload, CPU damage/cache, GPU texture retention and size/scale fallback; verified actual Mesa GL pixels. Actual embedded GPUI host not connected. |
+| Accelerators 5–6 and desks 5–7 | src/accelerators; src/wm/overview; src/wm/desks; src/input | Actual WindowManager overview, gesture and accelerator runtime owner with source lifecycle; source dispatch tests. |
+| XWayland 5–7 | src/xwayland | Native asynchronous selection requests, exports and save restoration, real isolated X11 wire peer. No launched X server. |
+| Notifications, control center, launchpad initial slices | src/shell/{notification,controlcenter,launchpad} | Source data, services, layout/controller policies and source search/paging behavior; embedded visual shell incomplete. |
+
+Third parallel wave verified 254 combined targeted cases; PanelTexture passed
+two native Mesa cases. Full-suite check is the publication gate.

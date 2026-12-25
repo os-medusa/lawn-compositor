@@ -1,0 +1,244 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+#![allow(unsafe_code)]
+use glow::HasContext;
+use lawn_compositor::{
+    render::{
+        egl_context::EglContext,
+        egl_render_target::EglRenderTarget,
+        egl_renderer::EglRenderer,
+        gl_texture::{GlTexture, GlTextureUploader},
+        output_render_context::OutputRenderContext,
+        renderer::{Color, Renderer},
+        texture::PixelFormat,
+    },
+    toolkit::panel_texture::{PanelFrameBackend, PanelTexture},
+};
+use lawn_toolkit::{
+    base::{
+        geometry::{Rect, Size},
+        region::Region,
+    },
+    ui::{embedded_window::Frame, geometry::Rect as UiRect},
+};
+use std::{cell::RefCell, rc::Rc};
+struct Host {
+    frame: Frame,
+    gpu: bool,
+    available: bool,
+    cpu_calls: usize,
+    gpu_calls: usize,
+    begun: usize,
+    release: usize,
+    keeps: Vec<bool>,
+}
+impl Host {
+    fn new() -> Self {
+        Self {
+            frame: Frame {
+                pixels: Some([255, 0, 0, 255].repeat(4)),
+                width: 2,
+                height: 2,
+                stride: 8,
+                damage: vec![UiRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                }],
+            },
+            gpu: false,
+            available: false,
+            cpu_calls: 0,
+            gpu_calls: 0,
+            begun: 0,
+            release: 0,
+            keeps: vec![],
+        }
+    }
+    fn pixels(&mut self, pixels: Vec<u8>, damage: UiRect) {
+        self.frame.pixels = Some(pixels);
+        self.frame.damage = vec![damage];
+    }
+}
+impl PanelFrameBackend for Host {
+    fn gpu_allowed(&self) -> bool {
+        self.gpu
+    }
+    fn begin_frame(&mut self, _: u64) {
+        self.begun += 1;
+    }
+    fn pixel_size(&self) -> Size {
+        Size::new(self.frame.width, self.frame.height)
+    }
+    fn render_cpu(&mut self, _: u64) -> Option<(&Frame, f64)> {
+        self.cpu_calls += 1;
+        Some((&self.frame, 1.))
+    }
+    fn current_gpu(&mut self, _: &Rc<EglContext>) -> bool {
+        self.available
+    }
+    fn open_batch(&mut self) {}
+    fn close_batch(&mut self) {}
+    fn render_gpu(&mut self, texture: &GlTexture, keeps: bool, _: u64) -> Option<&Frame> {
+        self.gpu_calls += 1;
+        self.keeps.push(keeps);
+        let damage = if keeps {
+            Region::from_rects(
+                &self
+                    .frame
+                    .damage
+                    .iter()
+                    .map(|r| Rect::new(r.x, r.y, r.width, r.height))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            Region::from(Rect::from(self.pixel_size()))
+        };
+        let mut upload = GlTextureUploader::new(texture.context().clone());
+        upload
+            .update_damage(
+                texture,
+                self.frame.pixels.as_ref()?,
+                self.frame.stride as i32,
+                PixelFormat::Rgba8888,
+                &damage,
+            )
+            .then_some(&self.frame)
+    }
+    fn release_gpu_resources(&mut self) {
+        self.release += 1;
+    }
+}
+struct Draw {
+    renderer: EglRenderer,
+    context: Rc<EglContext>,
+    _target: Rc<RefCell<EglRenderTarget>>,
+}
+impl Draw {
+    fn new() -> Self {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        let size = Size::new(2, 2);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        renderer.set_output_context(OutputRenderContext {
+            output_id: "panel".into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        Self {
+            renderer,
+            context,
+            _target: target,
+        }
+    }
+    fn draw(&mut self, texture: &dyn lawn_compositor::render::texture::Texture) {
+        self.renderer.clear(Color::default());
+        self.renderer
+            .draw_texture(texture, Rect::new(0, 0, 2, 2), 1.);
+    }
+    fn pixel(&self, x: i32, y: i32) -> [u8; 4] {
+        let mut pixel = [0; 4];
+        let gl = self.context.gl().unwrap();
+        unsafe {
+            gl.read_pixels(
+                x,
+                1 - y,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+        }
+        pixel
+    }
+}
+#[test]
+fn panel_cpu_partial_damage_reuses_real_texture_and_ignores_pixels_outside_damage() {
+    let mut draw = Draw::new();
+    let mut host = Host::new();
+    let mut panel = PanelTexture::default();
+    let first = panel
+        .shared_texture(&mut draw.renderer, &mut host, true)
+        .unwrap();
+    assert_eq!(panel.last_damage().bounding_rect(), Rect::new(0, 0, 2, 2));
+    let mut next = [0, 255, 0, 255].repeat(4);
+    next[0..4].copy_from_slice(&[0, 0, 255, 255]);
+    host.pixels(
+        next,
+        UiRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+    );
+    let second = panel
+        .shared_texture(&mut draw.renderer, &mut host, true)
+        .unwrap();
+    assert!(Rc::ptr_eq(&first, &second));
+    assert_eq!(panel.last_damage().bounding_rect(), Rect::new(0, 0, 1, 1));
+    draw.draw(second.as_ref());
+    assert_eq!(draw.pixel(0, 0), [0, 0, 255, 255]);
+    assert_eq!(draw.pixel(1, 1), [255, 0, 0, 255]);
+    let third = panel
+        .shared_texture(&mut draw.renderer, &mut host, false)
+        .unwrap();
+    assert!(Rc::ptr_eq(&second, &third));
+    assert!(panel.last_damage().is_empty());
+    assert_eq!(host.cpu_calls, 2);
+}
+#[test]
+fn panel_gpu_transport_switch_and_cpu_image_behind_require_whole_update() {
+    let mut draw = Draw::new();
+    let mut host = Host::new();
+    let mut panel = PanelTexture::default();
+    let cpu = panel
+        .shared_texture(&mut draw.renderer, &mut host, true)
+        .unwrap();
+    host.gpu = true;
+    host.available = true;
+    let gpu = panel
+        .shared_texture(&mut draw.renderer, &mut host, true)
+        .unwrap();
+    assert!(!Rc::ptr_eq(&cpu, &gpu));
+    assert!(panel.last_frame_on_gpu());
+    assert_eq!(host.keeps, [false]);
+    assert_eq!(panel.last_damage().bounding_rect(), Rect::new(0, 0, 2, 2));
+    let same = panel
+        .shared_texture(&mut draw.renderer, &mut host, false)
+        .unwrap();
+    assert!(Rc::ptr_eq(&gpu, &same));
+    assert_eq!(host.gpu_calls, 1);
+    host.pixels(
+        [0, 255, 0, 255].repeat(4),
+        UiRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+    );
+    let gpu2 = panel
+        .shared_texture(&mut draw.renderer, &mut host, true)
+        .unwrap();
+    assert!(Rc::ptr_eq(&gpu, &gpu2));
+    assert_eq!(host.keeps, [false, true]);
+    assert_eq!(panel.last_damage().bounding_rect(), Rect::new(0, 0, 1, 1));
+    host.available = false;
+    let recovered = panel
+        .shared_texture(&mut draw.renderer, &mut host, true)
+        .unwrap();
+    assert!(!panel.last_frame_on_gpu());
+    assert_eq!(panel.last_damage().bounding_rect(), Rect::new(0, 0, 2, 2));
+    draw.draw(recovered.as_ref());
+    assert_eq!(draw.pixel(0, 0), [0, 255, 0, 255]);
+    assert_eq!(draw.pixel(1, 1), [0, 255, 0, 255]);
+    panel.release_render_resources(&mut host);
+    assert_eq!(host.release, 1);
+}

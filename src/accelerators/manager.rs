@@ -131,17 +131,25 @@ impl AcceleratorManager {
         t.is_some_and(|t| t.can_handle_accelerators())
     }
     pub fn process(&self, a: Accelerator) -> bool {
-        let original = self
-            .accelerators
-            .borrow()
-            .find(a)
-            .map(|t| t.targets.clone())
-            .unwrap_or_default();
+        // TargetInfo::tryProcess resolves the map once. A handler can change the
+        // current layout or unregister another target without redirecting this event.
+        let (key, original) = {
+            let m = self.accelerators.borrow();
+            let key = m.remap(a);
+            (
+                key,
+                m.map
+                    .get(&key)
+                    .map(|i| i.targets.clone())
+                    .unwrap_or_default(),
+            )
+        };
         for t in original {
             let live = self
                 .accelerators
                 .borrow()
-                .find(a)
+                .map
+                .get(&key)
                 .is_some_and(|i| i.targets.iter().any(|m| Rc::ptr_eq(m, &t)));
             if live && t.can_handle_accelerators() && t.accelerator_pressed(a) {
                 return true;

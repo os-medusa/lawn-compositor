@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod fd_watch;
 pub mod launch;
+pub mod native_selection;
 pub mod runtime_directory;
 pub mod selection_bridge;
 pub mod selection_export;
+pub mod selection_exports;
 pub mod selection_import;
+pub mod selection_requests;
+pub mod selection_save;
 pub mod surface_association;
 pub mod window_icon;
 pub mod xwayland_keyboard_grab;

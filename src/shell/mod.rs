@@ -23,3 +23,6 @@ pub mod menubar;
 pub mod wallpaper;
 
 pub mod clipboard;
+pub mod controlcenter;
+pub mod launchpad;
+pub mod notification;

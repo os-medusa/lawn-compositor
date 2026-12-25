@@ -161,3 +161,31 @@ fn action_names_and_defaults() {
         }
     }
 }
+#[test]
+fn callback_can_unregister_and_change_layout_during_one_dispatch() {
+    struct Flip(std::rc::Weak<AcceleratorManager>, Target);
+    impl AcceleratorTarget for Flip {
+        fn accelerator_pressed(&self, _: Accelerator) -> bool {
+            let m = self.0.upgrade().unwrap();
+            m.set_positional_lookup(false);
+            m.unregister_all(&self.1);
+            false
+        }
+        fn can_handle_accelerators(&self) -> bool {
+            true
+        }
+    }
+    let m = Rc::new(AcceleratorManager::default());
+    let key = Accelerator::new(KEY_bracketright, ALT);
+    let native = Accelerator::at(KEY_plus, 27, ALT, KeyState::Pressed);
+    let (retained, yes) = count(true);
+    let (removed, no) = count(false);
+    let flip: Target = Rc::new(Flip(Rc::downgrade(&m), removed.clone()));
+    m.register(&[key], false, &retained);
+    m.register(&[key], false, &removed);
+    m.register(&[key], true, &flip);
+    m.set_positional_lookup(true);
+    assert!(m.process(native));
+    assert_eq!((yes.get(), no.get()), (1, 0));
+    assert!(!m.process(native));
+}

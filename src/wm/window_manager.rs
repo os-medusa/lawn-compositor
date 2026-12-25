@@ -139,6 +139,7 @@ pub struct WindowManager {
     status_items: OnceCell<Rc<super::status_items::StatusItems>>,
     show_desktop: OnceCell<Rc<super::show_desktop_controller::ShowDesktopController>>,
     desks: OnceCell<Rc<super::desks::DesksController>>,
+    overview: OnceCell<Rc<super::overview::overview_controller::OverviewController>>,
     owned: RefCell<Vec<Rc<Window>>>,
     stacking: WindowStacking,
     frame_provider: RefCell<Option<Rc<dyn FrameProvider>>>,
@@ -197,6 +198,7 @@ impl WindowManager {
             status_items: OnceCell::new(),
             show_desktop: OnceCell::new(),
             desks: OnceCell::new(),
+            overview: OnceCell::new(),
             owned: RefCell::default(),
             stacking: WindowStacking::new(),
             frame_provider: RefCell::default(),
@@ -272,7 +274,26 @@ impl WindowManager {
                 .set(super::desks::DesksController::new(&manager))
                 .is_ok()
         );
+        assert!(
+            manager
+                .overview
+                .set(super::overview::overview_controller::OverviewController::new(&manager))
+                .is_ok()
+        );
         manager
+    }
+    pub fn overview(&self) -> &Rc<super::overview::overview_controller::OverviewController> {
+        self.overview.get().unwrap()
+    }
+    pub(crate) fn overview_pointer_moved(
+        &self,
+        t: &mut SurfaceHierarchy,
+        p: lawn_toolkit::base::geometry::PointF,
+    ) {
+        self.notify(t, |o, t| o.on_pointer_moved(t, p));
+    }
+    pub(crate) fn overview_pointer_targets_changed(&self, t: &mut SurfaceHierarchy) {
+        self.notify(t, |o, t| o.on_pointer_targets_changed(t));
     }
     pub fn desks(&self) -> &Rc<super::desks::DesksController> {
         self.desks.get().unwrap()
@@ -340,6 +361,7 @@ impl WindowManager {
     pub fn on_frame_started_at(&self, t: &mut SurfaceHierarchy, frame_time_ms: f64) {
         self.event_handler().on_frame_started(t);
         self.show_desktop().advance(t, frame_time_ms);
+        self.overview().advance(frame_time_ms);
     }
     pub fn cancel_interactions(&self, t: &mut SurfaceHierarchy) {
         self.event_handler().complete_drag(t, DragResult::Success);

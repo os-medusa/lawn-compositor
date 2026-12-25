@@ -5,7 +5,7 @@
 // Revision: aa8a57908bdcff297e229679dc3240b1b108f57e
 //! The sending half of SelectionBridge::readPipe and notify.
 use crate::clipboard::selection::create_selection_pipe;
-use std::{io, os::fd::OwnedFd};
+use std::{io, os::fd::OwnedFd, rc::Rc};
 use x11rb::{
     connection::Connection,
     errors::ConnectionError,
@@ -17,7 +17,7 @@ use x11rb::{
 };
 pub const CHUNK_SIZE: usize = 65536;
 pub struct Outgoing {
-    fd: OwnedFd,
+    fd: Rc<OwnedFd>,
     request: SelectionRequestEvent,
     target: Atom,
     incr: Atom,
@@ -109,7 +109,7 @@ impl Outgoing {
         let (fd, w) = create_selection_pipe()?;
         Ok((
             Self {
-                fd,
+                fd: Rc::new(fd),
                 request: r,
                 target,
                 incr,
@@ -125,6 +125,9 @@ impl Outgoing {
     pub fn fd(&self) -> &OwnedFd {
         &self.fd
     }
+    pub(super) fn fd_handle(&self) -> Rc<OwnedFd> {
+        self.fd.clone()
+    }
     pub fn request(&self) -> &SelectionRequestEvent {
         &self.request
     }
@@ -138,7 +141,14 @@ impl Outgoing {
         self.pending = false;
     }
     pub fn read_pipe(&mut self, c: &impl Connection) -> Result<WriteAction, ConnectionError> {
-        self.advance(&mut X11(c))
+        self.read_pipe_with(c, || {})
+    }
+    pub(super) fn read_pipe_with(
+        &mut self,
+        c: &impl Connection,
+        progress: impl FnMut(),
+    ) -> Result<WriteAction, ConnectionError> {
+        self.advance_with(&mut X11(c), progress)
     }
     pub fn cancel(&self, c: &impl Connection) -> Result<(), ConnectionError> {
         if !self.notified {
@@ -146,16 +156,30 @@ impl Outgoing {
         }
         c.flush()
     }
+    #[cfg(test)]
     fn advance<S: Sink>(&mut self, sink: &mut S) -> Result<WriteAction, S::Error> {
+        self.advance_with(sink, || {})
+    }
+    fn advance_with<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        mut progress: impl FnMut(),
+    ) -> Result<WriteAction, S::Error> {
         if self.pending {
             return Ok(WriteAction::WaitDelete);
         }
         let mut buf = [0; 8192];
         while !self.eof && self.data.len() < CHUNK_SIZE {
             let count = (CHUNK_SIZE - self.data.len()).min(buf.len());
-            match rustix::io::read(&self.fd, &mut buf[..count]) {
-                Ok(0) => self.eof = true,
-                Ok(n) => self.data.extend_from_slice(&buf[..n]),
+            match rustix::io::read(self.fd.as_ref(), &mut buf[..count]) {
+                Ok(0) => {
+                    self.eof = true;
+                    progress();
+                }
+                Ok(n) => {
+                    self.data.extend_from_slice(&buf[..n]);
+                    progress();
+                }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(rustix::io::Errno::AGAIN) => return Ok(WriteAction::WaitRead),
                 Err(_) => {

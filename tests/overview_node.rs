@@ -42,6 +42,20 @@ fn red() -> Color {
         a: 1.,
     }
 }
+struct CountedFrame(Size, TextureMetadata, Rc<Cell<i32>>);
+impl Drop for CountedFrame {
+    fn drop(&mut self) {
+        self.2.set(self.2.get() - 1);
+    }
+}
+impl Texture for CountedFrame {
+    fn metadata(&self) -> &TextureMetadata {
+        &self.1
+    }
+    fn size(&self) -> Size {
+        self.0
+    }
+}
 struct Frame(Size, TextureMetadata);
 impl Texture for Frame {
     fn metadata(&self) -> &TextureMetadata {
@@ -59,6 +73,7 @@ struct Recorder {
     trilinear: i32,
     outlines: i32,
     rings: Vec<(RectF, f32)>,
+    preview_count: Option<Rc<Cell<i32>>>,
 }
 impl Renderer for Recorder {
     fn state(&self) -> &RenderState {
@@ -94,7 +109,22 @@ impl Renderer for Recorder {
         p: &mut dyn FnMut(&mut dyn Renderer),
     ) -> bool {
         p(self);
-        *out = Some(Box::new(Frame(v.size(), Default::default())));
+        if let Some(live) = self
+            .preview_count
+            .as_ref()
+            .filter(|_| v.size() == Size::new(100, 60))
+        {
+            if out.as_ref().is_none_or(|t| t.size() != v.size()) {
+                live.set(live.get() + 1);
+                *out = Some(Box::new(CountedFrame(
+                    v.size(),
+                    Default::default(),
+                    live.clone(),
+                )));
+            }
+        } else {
+            *out = Some(Box::new(Frame(v.size(), Default::default())));
+        }
         true
     }
     fn create_owned_texture(
@@ -583,4 +613,27 @@ fn close_diameter_and_overhang_and_cache_are_device_sized() {
         RectF::new(329., 15., 20., 20.)
     );
     assert!(r.targets.contains(&RectF::new(322., 8., 34., 34.)));
+}
+
+#[test]
+fn source_preview_lifetime_follows_desk_and_output_identity() {
+    let f = Fixture::standard();
+    let n = f.bar();
+    let mut r = Recorder::default();
+    let live = Rc::new(Cell::new(0));
+    r.preview_count = Some(live.clone());
+    set_bars(&n, bar(vec![bd(1, 340.), bd(2, 450.)], 560.));
+    f.paint(&mut r);
+    assert_eq!(live.get(), 1, "one thumbnail per render");
+    f.tick(16);
+    f.paint(&mut r);
+    assert_eq!(live.get(), 2);
+    n.with(|v| v.behavior::<DeskBar>().unwrap().set_bars(v, Vec::new()));
+    assert_eq!(live.get(), 2);
+    set_bars(&n, bar(vec![bd(1, 400.)], 510.));
+    assert_eq!(live.get(), 1);
+    let mut moved = bar(vec![bd(1, 400.)], 510.);
+    moved.output = Rect::new(0, 0, 1200, 800);
+    set_bars(&n, moved);
+    assert_eq!(live.get(), 0);
 }

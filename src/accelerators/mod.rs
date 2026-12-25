@@ -12,5 +12,6 @@ pub mod hot_corner_settings;
 pub mod layout_chord;
 pub mod manager;
 pub mod menu_shortcut;
+pub mod runtime;
 pub mod service;
 pub mod table;

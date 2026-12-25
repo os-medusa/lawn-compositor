@@ -25,7 +25,7 @@ use crate::{
 use lawn_toolkit::base::{
     event_loop::EventLoop,
     geometry::{Point, PointF, Rect, Size},
-    signal::Signal,
+    signal::{Signal, Subscription},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -44,6 +44,7 @@ pub trait DisplayInput {
 pub trait PhysicalKeySink {
     fn on_physical_key(&self, physical: u32, pressed: bool);
 }
+type TreeMotion = dyn Fn(&mut SurfaceHierarchy, PointF);
 type VtSwitch = Rc<dyn Fn(i32)>;
 pub struct InputManager {
     this: Weak<Self>,
@@ -78,6 +79,7 @@ pub struct InputManager {
     fallback_hotspot: Cell<Point>,
     pub user_activity: Signal<()>,
     pub pointer_moved: Signal<PointF>,
+    tree_motion: RefCell<Vec<Weak<TreeMotion>>>,
 }
 impl InputManager {
     pub fn new(
@@ -117,6 +119,7 @@ impl InputManager {
             fallback_cursor: RefCell::default(),
             fallback_hotspot: Cell::default(),
             user_activity: Signal::default(),
+            tree_motion: RefCell::default(),
             pointer_moved: Signal::default(),
         });
         let observer: Rc<dyn SeatObserver> = this.clone();
@@ -132,8 +135,32 @@ impl InputManager {
             })));
         this
     }
+    pub(crate) fn surface_dispatcher(&self) -> &SurfaceDispatcher {
+        &self.dispatcher
+    }
     pub fn seat(&self) -> &Rc<Seat> {
         &self.seat
+    }
+    /// Source pointerMoved's synchronous scene-mutating observers. Emitted at
+    /// the same post-clamp point as pointer_moved, before normal sink dispatch;
+    /// subscribers receive the already borrowed tree, never a deferred reacquisition.
+    pub fn observe_pointer_in_tree(
+        self: &Rc<Self>,
+        handler: impl Fn(&mut SurfaceHierarchy, PointF) + 'static,
+    ) -> Subscription {
+        let handler: Rc<TreeMotion> = Rc::new(handler);
+        let w = Rc::downgrade(&handler);
+        self.tree_motion.borrow_mut().push(w.clone());
+        let owner = Rc::downgrade(self);
+        Subscription::new(move || {
+            if let Some(owner) = owner.upgrade() {
+                owner
+                    .tree_motion
+                    .borrow_mut()
+                    .retain(|other| !other.ptr_eq(&w));
+            }
+            drop(handler);
+        })
     }
     pub fn set_display_manager(&self, display: Option<&Rc<dyn DisplayInput>>) {
         self.display.replace(display.map(Rc::downgrade));
@@ -366,6 +393,12 @@ impl InputManager {
             return;
         }
         self.pointer_moved.emit(self.pointer_position());
+        let snapshot = self.tree_motion.borrow().clone();
+        for weak in snapshot {
+            if let Some(observer) = weak.upgrade() {
+                observer(t, self.pointer_position());
+            }
+        }
         self.seat.begin_pointer_motion();
         let consumed = !self.seat.drag().grabs_input()
             && self.event_sink().is_some_and(|sink| {

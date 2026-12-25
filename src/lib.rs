@@ -19,3 +19,5 @@ pub mod shell;
 pub mod wayland;
 pub mod wm;
 pub mod xwayland;
+
+pub mod toolkit;

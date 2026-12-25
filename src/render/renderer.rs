@@ -361,6 +361,17 @@ pub trait Renderer {
     ) -> Option<Box<dyn Texture>> {
         None
     }
+    /// Source renderer updateTexture for owned, validated CPU image data.
+    fn update_owned_texture(
+        &mut self,
+        _texture: &dyn Texture,
+        _pixels: &[u8],
+        _stride: i32,
+        _format: PixelFormat,
+        _damage: &Region,
+    ) -> bool {
+        false
+    }
     /// Paint the caster in an unclipped one-device-pixel coordinate system.
     fn render_shadow(
         &mut self,

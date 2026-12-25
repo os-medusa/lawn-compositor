@@ -1082,6 +1082,19 @@ impl Renderer for EglRenderer {
             .create(size, pixels, stride, format)
             .map(|texture| texture as Box<dyn Texture>)
     }
+    fn update_owned_texture(
+        &mut self,
+        texture: &dyn Texture,
+        pixels: &[u8],
+        stride: i32,
+        format: super::texture::PixelFormat,
+        damage: &Region,
+    ) -> bool {
+        self.current_draw()
+            && self
+                .uploader
+                .update_damage(texture, pixels, stride, format, damage)
+    }
     fn render_shadow(
         &mut self,
         size: Size,

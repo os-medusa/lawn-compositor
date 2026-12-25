@@ -158,6 +158,15 @@ pub struct ImportedSource {
     delegate: Rc<SourceDelegate>,
 }
 impl ImportedSource {
+    pub(super) fn generation(&self) -> u64 {
+        self.delegate.generation
+    }
+    pub(super) fn target(&self, mime: &[u8]) -> Option<Atom> {
+        self.delegate.targets.borrow().get(mime).copied()
+    }
+    pub(super) fn targets(&self) -> BTreeMap<Vec<u8>, Atom> {
+        self.delegate.targets.borrow().clone()
+    }
     pub fn new(receive: &Rc<Receive>, generation: u64) -> Self {
         let delegate = Rc::new(SourceDelegate {
             source: RefCell::default(),
@@ -224,6 +233,16 @@ pub enum OwnerReply {
     Discover,
 }
 impl OwnerState {
+    pub(super) fn proxy(&self) -> Option<Rc<ImportedSource>> {
+        self.source.borrow().clone()
+    }
+    pub(super) fn owner_gone(&self, ctl: &SelectionController) {
+        self.next();
+        self.retire(ctl);
+    }
+    pub(super) fn advance(&self) {
+        self.next();
+    }
     pub fn generation(&self) -> u64 {
         self.generation.get()
     }
@@ -261,6 +280,16 @@ impl OwnerState {
         let source = Rc::new(ImportedSource::new(receive, generation));
         *self.source.borrow_mut() = Some(source.clone());
         Some(source)
+    }
+    pub(super) fn is_proxy(&self, s: &Rc<DataSource>) -> bool {
+        self.source
+            .borrow()
+            .as_ref()
+            .is_some_and(|proxy| Rc::ptr_eq(s, &proxy.source))
+    }
+    pub(super) fn retire(&self, controller: &SelectionController) {
+        self.remove_previous(controller);
+        self.source.borrow_mut().take();
     }
     pub(super) fn is_current(&self, s: &Rc<ImportedSource>) -> bool {
         self.source
@@ -365,7 +394,7 @@ pub enum ReadAction {
 /// watch/timeout and generation. Offset always counts the original X property
 /// in four-byte units, not the size of its transcoded output.
 pub struct Incoming {
-    fd: OwnedFd,
+    fd: Rc<OwnedFd>,
     target: Atom,
     incremental: bool,
     data: Vec<u8>,
@@ -378,7 +407,7 @@ impl Incoming {
         use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
         fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
         Ok(Self {
-            fd,
+            fd: Rc::new(fd),
             target,
             incremental: false,
             data: vec![],
@@ -388,6 +417,23 @@ impl Incoming {
         })
     }
     pub fn read_property(&mut self, a: Atoms, r: Option<&GetPropertyReply>) -> ReadAction {
+        self.read_property_with(a, r, || {})
+    }
+    pub(super) fn fd(&self) -> Rc<OwnedFd> {
+        self.fd.clone()
+    }
+    pub(super) fn is_incremental(&self) -> bool {
+        self.incremental
+    }
+    pub(super) fn has_data(&self) -> bool {
+        !self.data.is_empty()
+    }
+    pub(super) fn read_property_with(
+        &mut self,
+        a: Atoms,
+        r: Option<&GetPropertyReply>,
+        progress: impl FnMut(),
+    ) -> ReadAction {
         let Some(r) = r.filter(|r| r.type_ != x11rb::NONE) else {
             return ReadAction::Finish(false);
         };
@@ -417,13 +463,19 @@ impl Incoming {
         if self.incremental && self.data.is_empty() {
             return ReadAction::Finish(true);
         }
-        self.write_pipe()
+        self.write_pipe_with(progress)
     }
     pub fn write_pipe(&mut self) -> ReadAction {
+        self.write_pipe_with(|| {})
+    }
+    pub(super) fn write_pipe_with(&mut self, mut progress: impl FnMut()) -> ReadAction {
         while self.offset < self.data.len() {
-            match rustix::io::write(&self.fd, &self.data[self.offset..]) {
+            match rustix::io::write(self.fd.as_ref(), &self.data[self.offset..]) {
                 Ok(0) => return ReadAction::Finish(false),
-                Ok(n) => self.offset += n,
+                Ok(n) => {
+                    self.offset += n;
+                    progress();
+                }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(rustix::io::Errno::AGAIN) => return ReadAction::WaitWritable,
                 Err(_) => return ReadAction::Finish(false),

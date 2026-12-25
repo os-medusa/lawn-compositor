@@ -11,7 +11,7 @@ use lawn_compositor::{
         filter::AcceleratorFilter,
         layout_chord::LayoutSwitch,
     },
-    compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy},
+    compositor::fence_watch::SurfaceDispatcher,
     core::main_loop::MainLoop,
     input::{
         evdev_codes::*,
@@ -401,4 +401,417 @@ fn custom_command_never_spawns_without_supplied_launcher() {
             .method,
         "stopRecording"
     );
+}
+
+use lawn_compositor::{
+    accelerators::{
+        configuration::ConfigResult, filter::uses_positional_shortcuts, service::AcceleratorService,
+    },
+    compositor::sub_surface::SurfaceId,
+    input::{
+        keyboard::Keyboard,
+        keyboard_delegate::{KeyboardDelegate, PressedKeys},
+        shortcuts_inhibition::ShortcutsInhibitorDelegate,
+        types::{KeyboardModifiers, ShortcutConvention},
+    },
+};
+#[derive(Default)]
+struct ClientKeys(RefCell<Vec<(u32, bool)>>);
+impl KeyboardDelegate for ClientKeys {
+    fn can_accept_keyboard_events_for_surface(&self, _: SurfaceId) -> bool {
+        true
+    }
+    fn on_keyboard_enter(&self, _: SurfaceId, _: &PressedKeys) {}
+    fn on_keyboard_leave(&self, _: SurfaceId) {}
+    fn on_keyboard_key(&self, _: i64, code: u32, pressed: bool) -> u32 {
+        self.0.borrow_mut().push((code, pressed));
+        1
+    }
+    fn on_keyboard_modifiers(&self, _: KeyboardModifiers) {}
+    fn on_key_repeat_settings_changed(&self, _: KeyRepeatSettings) {}
+    fn on_keyboard_layout_updated(&self, _: &str) {}
+}
+impl F {
+    fn layout(&self, layouts: &[&str], active: &str) {
+        assert!(self.seat.set_keyboard_layouts(
+            &layouts.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+            active
+        ));
+        self.c
+            .set_positional_lookup(uses_positional_shortcuts(&self.seat.xkb_tracker()));
+    }
+    fn client(&self, w: &Window) -> (Rc<Keyboard>, Rc<ClientKeys>) {
+        let client = Rc::new(ClientKeys::default());
+        let kb = self
+            .tree
+            .mutate(|t| {
+                self.seat.set_focused_surface(t, w.root_surface(), false);
+                Keyboard::new(t, &self.seat, client.clone())
+            })
+            .unwrap();
+        (kb, client)
+    }
+    fn chord2(&self, m1: u32, m2: u32, key: u32) {
+        self.key(m1, true);
+        self.chord(m2, key);
+        self.key(m1, false);
+    }
+}
+#[test]
+fn system_chords_across_scripts_keep_native_client_keymap() {
+    use xkbcommon::xkb::keysyms::KEY_v;
+    let f = F::new(SessionState::Active);
+    let w = f.window("client");
+    let (_kb, client) = f.client(&w);
+    let seen = Rc::new(Cell::new(0));
+    let observation = seen.clone();
+    *f.filter.key_pressed.borrow_mut() = Some(Rc::new(move |a| {
+        if a.evdev_code == KEY_V {
+            observation.set(a.keysym)
+        }
+    }));
+    let mut count = 0;
+    for layout in ["ru", "gr", "ara", "il"] {
+        for list in [vec![layout], vec!["us", layout], vec![layout, "us"]] {
+            f.layout(&list, layout);
+            let native = f.seat.xkb_tracker().base_keysym(KEY_V);
+            assert_ne!(native, 0);
+            assert_ne!(native, KEY_v);
+            f.chord(KEY_LEFTMETA, KEY_V);
+            count += 1;
+            assert_eq!(f.record.actions.borrow().len(), count);
+            assert_eq!(
+                f.record.actions.borrow().last(),
+                Some(&ToggleClipboardHistory)
+            );
+            assert_eq!(seen.get(), native);
+            assert_eq!(
+                client.0.take(),
+                [(KEY_LEFTMETA, true), (KEY_LEFTMETA, false)]
+            );
+            f.key(KEY_V, true);
+            f.key(KEY_V, false);
+            assert_eq!(client.0.take(), [(KEY_V, true), (KEY_V, false)]);
+            assert_eq!(f.seat.client_xkb_tracker().base_keysym(KEY_V), native);
+            f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_V);
+            assert_eq!(f.record.actions.borrow().len(), count);
+            client.0.take();
+        }
+    }
+    f.layout(&["gr"], "gr");
+    f.chord2(KEY_LEFTMETA, KEY_RIGHTALT, KEY_V);
+    assert_eq!(f.record.actions.borrow().len(), count);
+    f.layout(&["ru", "us"], "ru");
+    f.seat.set_shortcut_convention(ShortcutConvention::Command);
+    f.c.configuration
+        .borrow_mut()
+        .set_convention(ShortcutConvention::Command);
+    f.chord2(KEY_LEFTCTRL, KEY_LEFTALT, KEY_V);
+    assert_eq!(f.record.actions.borrow().len(), count + 1);
+    f.chord(KEY_LEFTALT, KEY_V);
+    assert_eq!(f.record.actions.borrow().len(), count + 1);
+}
+#[test]
+fn resolves_configured_azerty_and_dvorak_not_qwerty_punctuation() {
+    let f = F::new(SessionState::Active);
+    let service = AcceleratorService::new(f.c.clone(), Some(&f.seat), f.tree.clone());
+    let mut cfg = f.c.configuration.borrow_mut();
+    let slot = cfg.set_custom_command(None, "Test", "record only").unwrap();
+    assert_eq!(
+        cfg.add(slot, Accelerator::new(xkbcommon::xkb::keysyms::KEY_q, META)),
+        ConfigResult::Success
+    );
+    drop(cfg);
+    for active in ["fr", "ru"] {
+        f.layout(&["ru", "fr"], active);
+        let json = lawn_toolkit::base::json::Value::parse(&service.describe(KEY_A, 0)).unwrap();
+        assert_eq!(json["keyName"].as_str(""), "q");
+        let count = f.record.commands.borrow().len();
+        f.chord(KEY_LEFTMETA, KEY_A);
+        assert_eq!(f.record.commands.borrow().len(), count + 1);
+        f.chord(KEY_LEFTMETA, KEY_Q);
+        assert_eq!(f.record.commands.borrow().len(), count + 1);
+    }
+    for active in ["us-dvorak", "ru"] {
+        f.layout(&["ru", "us-dvorak"], active);
+        let count = f.record.actions.borrow().len();
+        f.chord(KEY_LEFTMETA, KEY_DOT);
+        assert_eq!(f.record.actions.borrow().len(), count + 1);
+        f.chord(KEY_LEFTMETA, KEY_V);
+        assert_eq!(f.record.actions.borrow().len(), count + 1);
+    }
+}
+#[test]
+fn explicit_native_binding_precedes_latin_and_recorded_binding_travels() {
+    let f = F::new(SessionState::Active);
+    let service = AcceleratorService::new(f.c.clone(), Some(&f.seat), f.tree.clone());
+    f.layout(&["ru", "us"], "ru");
+    let native = f.seat.xkb_tracker().base_keysym(KEY_V);
+    let slot =
+        f.c.configuration
+            .borrow_mut()
+            .set_custom_command(None, "Test", "record only")
+            .unwrap();
+    assert_eq!(
+        f.c.configuration
+            .borrow_mut()
+            .add(slot, Accelerator::new(native, META)),
+        ConfigResult::Success
+    );
+    f.chord(KEY_LEFTMETA, KEY_V);
+    assert_eq!(f.record.commands.borrow().len(), 1);
+    assert!(f.record.actions.borrow().is_empty());
+    f.layout(&["ru", "us"], "us");
+    f.chord(KEY_LEFTMETA, KEY_V);
+    assert_eq!(*f.record.actions.borrow(), [ToggleClipboardHistory]);
+    f.layout(&["ru", "us"], "ru");
+    let json =
+        lawn_toolkit::base::json::Value::parse(&service.add("toggle-app-list", KEY_K, 0, META))
+            .unwrap();
+    assert_eq!(json["result"].as_str(""), "success");
+    for active in ["ru", "us"] {
+        f.layout(&["ru", "us"], active);
+        let n = f.record.actions.borrow().len();
+        f.chord(KEY_LEFTMETA, KEY_K);
+        assert_eq!(f.record.actions.borrow().len(), n + 1);
+        assert_eq!(f.record.actions.borrow().last(), Some(&ToggleAppList));
+    }
+    assert_eq!(
+        lawn_toolkit::base::json::Value::parse(&service.remove("toggle-app-list", KEY_k, META))
+            .unwrap()["result"]
+            .as_str(""),
+        "success"
+    );
+}
+#[test]
+fn native_but_ineligible_binding_does_not_fall_back_to_clipboard() {
+    let f = F::new(SessionState::Active);
+    f.layout(&["ru"], "ru");
+    assert_eq!(
+        f.c.configuration.borrow_mut().add(
+            CloseWindow.id(),
+            Accelerator::new(f.seat.xkb_tracker().base_keysym(KEY_V), META)
+        ),
+        ConfigResult::Success
+    );
+    f.chord(KEY_LEFTMETA, KEY_V);
+    assert!(f.record.actions.borrow().is_empty());
+}
+#[test]
+fn repeat_stops_on_physical_release_after_switching_xkb_group() {
+    let f = F::new(SessionState::Active);
+    f.filter.set_key_repeat_settings(KeyRepeatSettings {
+        enabled: true,
+        delay: Duration::from_millis(4),
+        interval: Duration::from_millis(3),
+    });
+    f.layout(&["ru", "us"], "ru");
+    assert_eq!(
+        f.c.configuration
+            .borrow_mut()
+            .add(VolumeUp.id(), Accelerator::new(KEY_j, META)),
+        ConfigResult::Success
+    );
+    f.key(KEY_LEFTMETA, true);
+    f.key(KEY_J, true);
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(3));
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert!(f.record.actions.borrow().len() >= 2);
+    f.layout(&["ru", "us"], "us");
+    f.key(KEY_J, false);
+    let n = f.record.actions.borrow().len();
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(3));
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(f.record.actions.borrow().len(), n);
+    f.key(KEY_LEFTMETA, false);
+}
+#[test]
+fn focused_shortcut_inhibitor_receives_media_and_releases_on_meta_escape() {
+    struct Inhibitor(Option<SurfaceId>, Cell<bool>);
+    impl ShortcutsInhibitorDelegate for Inhibitor {
+        fn inhibited_surface(&self) -> Option<SurfaceId> {
+            self.0
+        }
+        fn on_inhibitor_activated(&self) {
+            self.1.set(true)
+        }
+        fn on_inhibitor_deactivated(&self) {
+            self.1.set(false)
+        }
+    }
+    let f = F::new(SessionState::Active);
+    let w = f.window("client");
+    let (_kb, client) = f.client(&w);
+    let i = Rc::new(Inhibitor(w.root_surface(), Cell::new(false)));
+    let delegate: Rc<dyn ShortcutsInhibitorDelegate> = i.clone();
+    f.tree
+        .mutate(|t| assert!(f.seat.shortcuts_inhibition().add(t, &*f.seat, &delegate)))
+        .unwrap();
+    assert!(i.1.get());
+    f.layout(&["ru", "us"], "ru");
+    f.chord(KEY_LEFTMETA, KEY_V);
+    assert!(f.record.actions.borrow().is_empty());
+    assert_eq!(client.0.take().len(), 4);
+    f.chord(KEY_LEFTMETA, 103);
+    assert_eq!(w.state_type(), WindowStateType::Normal);
+    f.chord(KEY_LEFTALT, KEY_TAB);
+    assert!(!f.c.context.cycle.as_ref().unwrap().is_cycling());
+    assert_eq!(client.0.take().len(), 8);
+    f.key(115, true);
+    f.key(115, false);
+    assert_eq!(client.0.take().len(), 2);
+    assert!(f.record.actions.borrow().is_empty());
+    f.chord(KEY_LEFTMETA, KEY_ESC);
+    assert!(!i.1.get());
+    assert_eq!(
+        client.0.take(),
+        [(KEY_LEFTMETA, true), (KEY_LEFTMETA, false)]
+    );
+    f.chord(KEY_LEFTMETA, 103);
+    assert_eq!(w.state_type(), WindowStateType::Maximized);
+    f.tree
+        .mutate(|t| {
+            f.seat
+                .shortcuts_inhibition()
+                .on_pointer_pressed(t, &*f.seat, w.root_surface());
+            assert!(i.1.get());
+            f.seat.shortcuts_inhibition().remove(t, &delegate);
+        })
+        .unwrap();
+    client.0.take();
+    f.chord(KEY_LEFTMETA, KEY_ESC);
+    assert_eq!(client.0.take().len(), 4);
+}
+#[test]
+fn original_chromium_menu_zoom_matrix_on_live_xkb() {
+    use ShortcutConvention::{Command, Pc};
+    use lawn_compositor::accelerators::menu_shortcut::{
+        MenuShortcutContext, MenuShortcutPress, menu_shortcut_can_match, pressed_key,
+    };
+    let f = F::new(SessionState::Active);
+    let key = Rc::new(Cell::new(None));
+    let seen = key.clone();
+    *f.filter.key_pressed.borrow_mut() = Some(Rc::new(move |a| seen.set(Some(a))));
+    let entries = |convention, modifiers: &[u32], code| {
+        key.set(None);
+        for &m in modifiers {
+            f.key(m, true);
+        }
+        f.key(code, true);
+        let a = key.get().unwrap();
+        let mut result = String::new();
+        if menu_shortcut_can_match(a.keysym, a.modifiers()) {
+            let lookup = |k| f.c.configuration.borrow().find(k);
+            let p = MenuShortcutPress::new(
+                MenuShortcutContext {
+                    convention,
+                    terminal: false,
+                    binds_command: false,
+                    lookup: Some(&lookup),
+                },
+                pressed_key(&f.seat.xkb_tracker(), a.keysym, a.modifiers(), a.evdev_code),
+            );
+            for symbol in ["+", "-", "0", "?"] {
+                if p.matches(symbol, CONTROL) {
+                    result.push_str(symbol)
+                }
+            }
+        }
+        f.key(code, false);
+        for &m in modifiers.iter().rev() {
+            f.key(m, false);
+        }
+        result
+    };
+    let cmd = &[KEY_LEFTMETA][..];
+    let ctrl = &[KEY_LEFTCTRL][..];
+    for (conv, mods, code, expected) in [
+        (Command, cmd, 13, "+"),
+        (Command, &[KEY_LEFTMETA, KEY_LEFTSHIFT], 13, "+"),
+        (Command, cmd, 78, "+"),
+        (Command, cmd, 12, "-"),
+        (Command, cmd, 74, "-"),
+        (Command, cmd, KEY_0, "0"),
+        (Command, ctrl, 13, ""),
+        (Pc, ctrl, 13, "+"),
+        (Pc, &[KEY_RIGHTCTRL, KEY_RIGHTSHIFT], 13, "+"),
+        (Pc, ctrl, 12, "-"),
+        (Command, &[KEY_LEFTMETA, KEY_LEFTSHIFT], KEY_SLASH, "?"),
+        (Command, cmd, KEY_SLASH, ""),
+    ] {
+        assert_eq!(entries(conv, mods, code), expected);
+    }
+    f.key(KEY_NUMLOCK, true);
+    f.key(KEY_NUMLOCK, false);
+    assert_eq!(entries(Command, cmd, 78), "+");
+    assert_eq!(entries(Command, cmd, 74), "-");
+    f.key(KEY_NUMLOCK, true);
+    f.key(KEY_NUMLOCK, false);
+    f.layout(&["de"], "de");
+    assert_eq!(entries(Command, cmd, KEY_RIGHTBRACE), "+");
+    assert_eq!(entries(Command, cmd, KEY_SLASH), "-");
+    assert_eq!(entries(Command, cmd, 13), "");
+}
+#[test]
+fn fixed_size_window_keeps_original_state_but_can_exit_fullscreen() {
+    let f = F::new(SessionState::Active);
+    let w = f.window("fixed");
+    w.set_resizable(false);
+    f.chord(KEY_LEFTMETA, 103);
+    assert_eq!(w.state_type(), WindowStateType::Normal);
+    f.chord(KEY_LEFTMETA, KEY_F);
+    assert_eq!(w.state_type(), WindowStateType::Normal);
+    f.tree.mutate(|t| w.set_fullscreen(t, true)).unwrap();
+    assert_eq!(w.state_type(), WindowStateType::Fullscreen);
+    f.chord(KEY_LEFTMETA, KEY_F);
+    assert_eq!(w.state_type(), WindowStateType::Normal);
+}
+#[test]
+fn swallowed_keys_and_system_releases_never_reach_keyboard_client() {
+    let f = F::new(SessionState::Active);
+    let w = f.window("client");
+    let (_kb, client) = f.client(&w);
+    f.chord(KEY_LEFTMETA, 103);
+    assert_eq!(
+        client.0.take(),
+        [(KEY_LEFTMETA, true), (KEY_LEFTMETA, false)]
+    );
+    f.chord(KEY_LEFTCTRL, KEY_C);
+    assert_eq!(
+        client.0.take(),
+        [
+            (KEY_LEFTCTRL, true),
+            (KEY_C, true),
+            (KEY_C, false),
+            (KEY_LEFTCTRL, false)
+        ]
+    );
+    f.key(115, true);
+    f.key(115, false);
+    f.chord(KEY_LEFTSHIFT, 224);
+    for code in [113, 248, 230] {
+        f.key(code, true);
+        f.key(code, false);
+    }
+    assert_eq!(
+        client.0.take(),
+        [(KEY_LEFTSHIFT, true), (KEY_LEFTSHIFT, false)]
+    );
+    assert_eq!(
+        *f.record.actions.borrow(),
+        [
+            VolumeUp,
+            VolumeMuteToggle,
+            MicrophoneMuteToggle,
+            KeyboardBrightnessUp
+        ]
+    );
+    f.key(164, true);
+    f.key(164, false);
+    assert!(client.0.take().is_empty());
+    assert_eq!(f.record.actions.borrow().last(), Some(&MediaPlayPause));
 }

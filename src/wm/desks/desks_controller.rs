@@ -277,7 +277,13 @@ impl DesksController {
                 return;
             }
         }
-        if d.is_active() && src != DesksCreationRemovalSource::DesksRestore {
+        if d.is_active()
+            && src != DesksCreationRemovalSource::DesksRestore
+            && !self
+                .manager
+                .upgrade()
+                .is_some_and(|m| m.overview().is_active())
+        {
             self.launch_removal(t, self.desk_index(d));
         } else {
             self.remove_internal(t, d, false);

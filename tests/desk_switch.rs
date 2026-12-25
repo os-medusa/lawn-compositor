@@ -811,3 +811,331 @@ fn single_desk_ignores_swipe_and_vertical_claim_does_not_turn_horizontal() {
     assert!(g.f.m.desks().animation().is_none());
     assert_eq!(g.f.m.desks().active_desk_index(), 0);
 }
+// RandomRunsKeepEveryInvariant, original four seeds and 2,500 operations per seed.
+// Test-only std::mt19937 and libstdc++'s full-range u32 multiply/reject sampler:
+// keep the seed and step useful when tracing the same sequence on Linux.
+struct TraceRng {
+    mt: [u32; 624],
+    i: usize,
+}
+impl TraceRng {
+    fn new(seed: u32) -> Self {
+        let mut mt = [0u32; 624];
+        mt[0] = seed;
+        for i in 1..624 {
+            mt[i] = (mt[i - 1] ^ (mt[i - 1] >> 30))
+                .wrapping_mul(1812433253)
+                .wrapping_add(i as u32);
+        }
+        Self { mt, i: 624 }
+    }
+    fn sample(&mut self) -> u32 {
+        if self.i == 624 {
+            for j in 0..624 {
+                let y = (self.mt[j] & 0x80000000) | (self.mt[(j + 1) % 624] & 0x7fffffff);
+                self.mt[j] =
+                    self.mt[(j + 397) % 624] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908b0df } else { 0 };
+            }
+            self.i = 0;
+        }
+        let mut y = self.mt[self.i];
+        self.i += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680;
+        y ^= (y << 15) & 0xefc60000;
+        y ^ (y >> 18)
+    }
+    fn pick(&mut self, n: i32) -> i32 {
+        let n = n as u32;
+        loop {
+            let v = self.sample() as u64 * n as u64;
+            if (v as u32) >= n.wrapping_neg() % n {
+                return (v >> 32) as i32;
+            }
+        }
+    }
+}
+#[test]
+fn random_runs_keep_every_source_invariant() {
+    use lawn_compositor::{
+        compositor::{shm_pool::ShmPool, surface::SurfaceBuffer},
+        render::texture::PixelFormat,
+        scene::slide_out_node::SlideOutNode,
+        wm::{
+            desks::{DesksCreationRemovalSource::*, DesksSwitchSource::*},
+            types::WindowRole,
+            window_manager::WindowInit,
+        },
+    };
+    use lawn_toolkit::base::geometry::Point;
+    assert_eq!(TraceRng::new(1).sample(), 1791095845);
+    let g = Gestures::new(0);
+    let f = &g.f;
+    let m = &f.m;
+    let ds = m.desks();
+    let file = std::fs::File::from(
+        rustix::fs::memfd_create("desks-stress", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(1 << 20).unwrap();
+    let pool = ShmPool::create(file.into(), 1 << 20).unwrap();
+    let clock = f.now.clone();
+    let slide = f
+        ._scene
+        .root()
+        .add_child(SlideOutNode::create(Some(Box::new(move || clock.get()))))
+        .unwrap();
+    ds.set_window_move_node(Some(slide.clone()));
+    f.tree
+        .mutate(|t| m.set_desk_overlays(t, vec![f.node.clone(), slide.clone()]))
+        .unwrap();
+    let fail = Rc::new(Cell::new(false));
+    let fl = fail.clone();
+    let renderer = f.renderer.clone();
+    ds.set_screenshotter(Some(Rc::new(move |paint| {
+        if fl.get() {
+            return Default::default();
+        }
+        paint(&mut *renderer.borrow_mut());
+        frames(&["out"])
+    })));
+    let check = |seed: u32, step: i32, op: i32| {
+        let list = ds.desks();
+        let ctx = || format!("seed={seed} step={step} op={op}");
+        assert!((1..=8).contains(&list.len()), "{}", ctx());
+        assert_eq!(
+            list.iter().filter(|d| d.is_active()).count(),
+            1,
+            "{}",
+            ctx()
+        );
+        assert!(ds.active_desk().is_active(), "{}", ctx());
+        let mut seen = std::collections::HashSet::new();
+        for d in list {
+            for w in d.windows() {
+                assert!(seen.insert(w.id()), "duplicate {}", ctx());
+                assert_eq!(ds.desk_of(&w).map(|d| d.id()), Some(d.id()), "{}", ctx());
+            }
+        }
+        for w in m.windows() {
+            let d = ds.desk_of(&w);
+            assert!(
+                !d.as_ref().is_some_and(|d| ds.desk_index(d) < 0),
+                "removed {}",
+                ctx()
+            );
+            assert_eq!(
+                w.is_desk_hidden(),
+                d.as_ref().is_some_and(|d| !d.is_active()),
+                "desk visibility {} {}",
+                w.application_id(),
+                ctx()
+            );
+            assert_eq!(
+                w.is_visible(),
+                w.target_visibility() && !w.is_desk_hidden(),
+                "visibility {}",
+                ctx()
+            );
+            let root = w.transient_parent().is_none_or(|p| !m.has_window(&p));
+            if root && w.role() == WindowRole::Normal && !w.is_popup() && !w.is_always_on_top() {
+                assert!(
+                    d.is_some() || ds.is_visible_on_all_desks(&w),
+                    "no desk {} {}",
+                    w.application_id(),
+                    ctx()
+                );
+            }
+        }
+        assert!(
+            m.activation()
+                .active_window()
+                .is_none_or(|w| w.is_visible()),
+            "invisible active {}",
+            ctx()
+        );
+    };
+    for seed in [1, 7, 42, 2026] {
+        let mut rand = TraceRng::new(seed);
+        let mut swiping = false;
+        let mut created = 0;
+        let any = |r: &mut TraceRng| {
+            let all = m.windows();
+            (!all.is_empty()).then(|| all[r.pick(all.len() as i32) as usize].clone())
+        };
+        for step in 0..2500 {
+            let op = rand.pick(22);
+            match op {
+                0 | 1 => {
+                    let parent = if rand.pick(4) == 0 {
+                        any(&mut rand)
+                    } else {
+                        None
+                    };
+                    created += 1;
+                    let sz = Size::new(200, 150);
+                    let b: Rc<dyn SurfaceBuffer> = Rc::new(
+                        pool.create_buffer(sz, 0, 800, PixelFormat::Bgrx8888)
+                            .unwrap(),
+                    );
+                    f.tree
+                        .mutate(|t| {
+                            let id = t.create_surface();
+                            t.surface_mut(id)
+                                .unwrap()
+                                .attach(Some(&b), Point::default());
+                            t.commit(id);
+                            let w = m
+                                .create_window(
+                                    t,
+                                    Some(id),
+                                    WindowInit {
+                                        requested_size: sz,
+                                        application_id: format!("w{created}"),
+                                        transient_parent: parent,
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                            if rand.pick(2) != 0 {
+                                m.activation().activate(t, Some(&w));
+                            }
+                        })
+                        .unwrap();
+                }
+                2..=7 => {
+                    if let Some(w) = any(&mut rand) {
+                        f.tree
+                            .mutate(|t| match op {
+                                2 => m.destroy_window(t, &w),
+                                3 | 4 => m.activation().activate(t, Some(&w)),
+                                5 => {
+                                    if w.state().is_minimized() {
+                                        w.restore(t)
+                                    } else {
+                                        w.minimize(t)
+                                    }
+                                }
+                                6 => w.set_hidden(t, !w.is_hidden()),
+                                7 => w.set_always_on_top(t, !w.is_always_on_top()),
+                                _ => unreachable!(),
+                            })
+                            .unwrap();
+                    }
+                }
+                8 => {
+                    if let Some(d) = ds.new_desk(Keyboard, "") {
+                        if rand.pick(2) != 0 {
+                            f.tree
+                                .mutate(|t| ds.activate_desk(t, &d, NewDeskShortcut))
+                                .unwrap();
+                        }
+                    }
+                }
+                9 => {
+                    if ds.can_remove_desks() && !ds.are_desks_being_modified() {
+                        let ix = rand.pick(ds.desks().len() as i32);
+                        f.tree
+                            .mutate(|t| ds.remove_desk(t, &ds.desk_at(ix).unwrap(), Keyboard))
+                            .unwrap();
+                    }
+                }
+                10 | 11 => {
+                    let left = rand.pick(2) != 0;
+                    f.tree
+                        .mutate(|t| ds.activate_adjacent_desk(t, left, DeskSwitchShortcut))
+                        .unwrap();
+                }
+                12 => {
+                    let ix = rand.pick(ds.desks().len() as i32);
+                    if !ds.are_desks_being_modified() {
+                        let src = if rand.pick(2) != 0 {
+                            ApiSwitch
+                        } else {
+                            IndexedDeskSwitchShortcut
+                        };
+                        f.tree
+                            .mutate(|t| ds.activate_desk(t, &ds.desk_at(ix).unwrap(), src))
+                            .unwrap();
+                    }
+                }
+                13 => {
+                    if let Some(w) = any(&mut rand) {
+                        let ix = rand.pick(ds.desks().len() as i32);
+                        f.tree
+                            .mutate(|t| ds.send_to_desk_at_index(t, &w, ix))
+                            .unwrap();
+                    }
+                }
+                14 => {
+                    if let Some(w) = any(&mut rand) {
+                        f.tree
+                            .mutate(|t| {
+                                ds.set_visible_on_all_desks(t, &w, !ds.is_visible_on_all_desks(&w))
+                            })
+                            .unwrap();
+                    }
+                }
+                15 => {
+                    if let Some(d) = any(&mut rand).and_then(|w| ds.desk_of(&w)) {
+                        ds.set_desk_name(&d, if rand.pick(2) != 0 { "x" } else { "" });
+                    }
+                }
+                16 => {
+                    if !swiping {
+                        g.begin();
+                        swiping = true;
+                    }
+                    g.go(rand.pick(20) as i64);
+                    let y = rand.pick(60) - 30;
+                    let x = rand.pick(600) - 300;
+                    let p = PointF::new(x as f64, y as f64);
+                    g.input.on_pointer_gesture_update(
+                        f.now.get() * 1000000,
+                        GestureType::Swipe,
+                        p,
+                        p,
+                        1.,
+                        0.,
+                    );
+                }
+                17 => {
+                    if swiping {
+                        g.input.on_pointer_gesture_end(
+                            f.now.get() * 1000000,
+                            GestureType::Swipe,
+                            rand.pick(5) == 0,
+                        );
+                    }
+                    swiping = false;
+                }
+                18 => fail.set(rand.pick(6) == 0),
+                _ => {
+                    g.go(rand.pick(400) as i64);
+                    f.paint("out");
+                    slide.with(|n| n.render(&mut *f.renderer.borrow_mut()));
+                }
+            }
+            check(seed, step, op);
+        }
+        if swiping {
+            g.end();
+        }
+        f.finish();
+        g.go(1000);
+        f.finish();
+        assert!(ds.animation().is_none(), "seed {seed}");
+        check(seed, 2500, -1);
+        f.tree
+            .mutate(|t| {
+                while let Some(w) = m.windows().last() {
+                    m.destroy_window(t, w);
+                }
+                while ds.can_remove_desks() {
+                    let last = ds.desks().last().unwrap().clone();
+                    ds.remove_desk(t, &last, DesksRestore);
+                }
+            })
+            .unwrap();
+        f._scene.root().collect_retired();
+    }
+}

@@ -231,3 +231,70 @@ fn real_input_manager_and_window_manager_drive_the_runtime() {
     assert_eq!(actions.borrow().len(), 2);
     std::fs::remove_file(file).unwrap();
 }
+#[test]
+fn hot_corner_wm_action_runs_before_pointer_sink_with_live_tree() {
+    use lawn_compositor::{
+        accelerators::{
+            configuration::AcceleratorConfiguration,
+            controller::{AcceleratorController, CommandContext},
+        },
+        compositor::fence_watch::SurfaceDispatcher,
+        core::main_loop::MainLoop,
+        input::{event_sink::EventSink, input_manager::InputManager, seat::Seat},
+        scene::scene::Scene,
+        wm::window_manager::{WindowInit, WindowManager},
+    };
+    use lawn_toolkit::base::geometry::Size;
+    struct Next(Rc<WindowManager>, Rc<std::cell::Cell<bool>>);
+    impl EventSink for Next {
+        fn on_pointer_motion(&self, _: i64, _: PointF) -> bool {
+            self.1.set(self.0.show_desktop().is_active());
+            false
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let d = SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let wm = WindowManager::new(d.clone(), main.event_loop().clone(), Some(seat.clone()));
+    let input = InputManager::new(seat, d.clone(), main.event_loop().clone());
+    d.mutate(|t| {
+        wm.set_output_bounds(t, left());
+        input.set_bounds(t, Size::new(1000, 800));
+        let root = t.create_surface();
+        wm.create_window(
+            t,
+            Some(root),
+            WindowInit {
+                requested_size: Size::new(200, 100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    })
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("lawn-tree-corner-{}.conf", std::process::id()));
+    let set = HotCornerSettings::new(Some(path.clone()));
+    set.set_corner("bottom-right", "toggle-show-desktop", 0);
+    let cfg = Rc::new(RefCell::new(AcceleratorConfiguration::new(Some(
+        path.clone(),
+    ))));
+    let c = AcceleratorController::new(
+        cfg,
+        CommandContext {
+            manager: Some(wm.clone()),
+            ..Default::default()
+        },
+    );
+    let _runtime = HotCornerRuntime::attach_in_tree(&set, &input, &wm, move |t, a| {
+        c.perform_without_key(t, a)
+    });
+    let seen = Rc::new(std::cell::Cell::new(false));
+    let next: Rc<dyn EventSink> = Rc::new(Next(wm.clone(), seen.clone()));
+    input.set_event_sink(Some(&next));
+    d.mutate(|t| input.on_pointer_motion_logical(t, 17, PointF::new(999., 799.)))
+        .unwrap();
+    assert!(wm.show_desktop().is_active());
+    assert!(seen.get());
+    std::fs::remove_file(path).unwrap();
+}

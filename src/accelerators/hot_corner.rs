@@ -121,6 +121,14 @@ impl HotCornerController {
         .sum()
     }
     pub fn on_pointer_moved(&self, pos: PointF, dragging: bool) {
+        self.on_pointer_moved_with(pos, dragging, |a| (self.perform)(a));
+    }
+    fn on_pointer_moved_with(
+        &self,
+        pos: PointF,
+        dragging: bool,
+        mut perform: impl FnMut(Action) -> bool,
+    ) {
         self.last.set(pos);
         let p = Point::new(pos.x.floor() as i32, pos.y.floor() as i32);
         let count = self.corners.borrow().len();
@@ -153,7 +161,7 @@ impl HotCornerController {
             let b = self.bindings.get()[kind as usize];
             if let Some(a) = b.action {
                 if b.modifiers == 0 || b.modifiers == self.held_modifiers() {
-                    (self.perform)(a);
+                    perform(a);
                 }
             }
         }
@@ -175,7 +183,46 @@ impl HotCornerRuntime {
         wm: &Rc<WindowManager>,
         perform: impl Fn(Action) -> bool + 'static,
     ) -> Rc<Self> {
-        let c = Rc::new(HotCornerController::new(Some(input.seat()), perform));
+        Self::attach_impl(
+            settings,
+            input,
+            wm,
+            HotCornerController::new(Some(input.seat()), perform),
+            None,
+        )
+    }
+    pub fn attach_in_tree(
+        settings: &Rc<HotCornerSettings>,
+        input: &Rc<InputManager>,
+        wm: &Rc<WindowManager>,
+        perform: impl Fn(&mut SurfaceHierarchy, Action) -> bool + 'static,
+    ) -> Rc<Self> {
+        let perform = Rc::new(perform);
+        // Source callers outside InputManager can still deliver a pointer position.
+        // The native event itself always uses the in-tree handler below, synchronously.
+        let dispatch = input.surface_dispatcher().clone();
+        let direct = perform.clone();
+        let controller = HotCornerController::new(Some(input.seat()), move |a| {
+            let direct = direct.clone();
+            if dispatch.can_mutate_now() {
+                dispatch.mutate(|t| direct(t, a)).unwrap_or(false)
+            } else {
+                dispatch.mutate_when_idle(move |t| {
+                    direct(t, a);
+                });
+                true
+            }
+        });
+        Self::attach_impl(settings, input, wm, controller, Some(perform))
+    }
+    fn attach_impl(
+        settings: &Rc<HotCornerSettings>,
+        input: &Rc<InputManager>,
+        wm: &Rc<WindowManager>,
+        controller: HotCornerController,
+        tree_perform: Option<Rc<dyn Fn(&mut SurfaceHierarchy, Action) -> bool>>,
+    ) -> Rc<Self> {
+        let c = Rc::new(controller);
         let w = Rc::downgrade(&c);
         settings.set_modifier_source(move || w.upgrade().map_or(0, |c| c.held_modifiers()));
         let sync = {
@@ -194,11 +241,23 @@ impl HotCornerRuntime {
         let pointer = {
             let c = c.clone();
             let i = Rc::downgrade(input);
-            input.pointer_moved.connect(move |p| {
-                if let Some(i) = i.upgrade() {
-                    c.on_pointer_moved(p, i.is_pointer_button_held() || i.seat().drag().busy())
-                }
-            })
+            if let Some(perform) = tree_perform {
+                input.observe_pointer_in_tree(move |t, p| {
+                    if let Some(i) = i.upgrade() {
+                        c.on_pointer_moved_with(
+                            p,
+                            i.is_pointer_button_held() || i.seat().drag().busy(),
+                            |a| perform(t, a),
+                        );
+                    }
+                })
+            } else {
+                input.pointer_moved.connect(move |p| {
+                    if let Some(i) = i.upgrade() {
+                        c.on_pointer_moved(p, i.is_pointer_button_held() || i.seat().drag().busy())
+                    }
+                })
+            }
         };
         let r = Rc::new(Self {
             controller: c,
