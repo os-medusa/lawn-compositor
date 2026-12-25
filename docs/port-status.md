@@ -2494,3 +2494,17 @@ desktop focus/grab/drag/key/cursor capture), trusted authentication, compositor
 startup and the actual presented-frame scheduling/capture/direct-scanout
 integration remain pending. No lock screen is exposed as a complete feature.
 The applied display configuration/mirror coordinator is not yet ported.
+
+## Stage 181 — Native SessionTeardown delegate
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/session/session_teardown.cpp/.h | src/session/session_teardown.rs | Original teardown order uses actual Seat, WindowManager, InputManager, drag and clipboard controllers: cancels touches/popups/drag/window interactions/cycle, clears focus and cursor, preserves physical held keys for release, isolates both selections and notifies cursor/capture callbacks. Unlock restores selections, keyboard grab, and old active window or visible normal window on the same desk. Weak owners avoid a cycle with installed SessionGate. |
+| session_controller.cpp delegate transitions | src/session/session_controller.rs | Source synchronous delegate receives the active mutable hierarchy when called from an existing input/output callback; outside it the original dispatcher drains the mutation, without a second tree. |
+| tests/session_lock_test.cpp | tests/session.rs | Real native Scene/Seat/WM/InputManager, touch point cancellation, active focus and refusal while locked, physical key retained, clipboard and primary source identity restored, cursor callbacks, actual drag source and icon retirement, new drag refused, visible-desk fallback and initial login isolation. |
+
+The source capture abort and cursor reset callbacks have been implemented as
+owner hooks and tested with counters; connection to actual image capture and
+hardware cursor plane remains part of the compositor shell/runtime port.
+Authenticating a lock and presenting settled frames on the real display
+remain unverified, and live direct-scanout/capture policy wiring is pending.

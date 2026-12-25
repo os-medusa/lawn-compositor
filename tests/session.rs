@@ -215,3 +215,270 @@ fn source_session_login_gate_observers_and_sleep_notifications() {
     assert!(s.request_lock());
     assert_eq!(observer.states.borrow().len(), 3);
 }
+
+#[test]
+fn source_session_teardown_native_focus_touch_selections_and_cursor_restore() {
+    use lawn_compositor::{
+        clipboard::selection::{DataSource, DataSourceDelegate},
+        compositor::{
+            fence_watch::SurfaceDispatcher, shell_buffer::ShellBitmapBuffer, surface::SurfaceBuffer,
+        },
+        input::{
+            cursor_shape::CursorShape, evdev_codes::KEY_A, input_manager::InputManager, seat::Seat,
+        },
+        render::output_scheduler::monotonic_now,
+        session::session_teardown::SessionTeardown,
+        wm::window_manager::{WindowInit, WindowManager},
+    };
+    use lawn_toolkit::{
+        base::geometry::{Point, PointF},
+        ui::bitmap::{Bitmap, Format},
+    };
+    struct Source;
+    impl DataSourceDelegate for Source {
+        fn send(&self, _: &[u8], _: std::os::fd::OwnedFd) {}
+    }
+    let f = Fixture::new(SessionState::Active);
+    // Separate native scene with real surface container and secure shield.
+    let scene = Scene::default();
+    scene.set_size(Size::new(160, 120));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(f._main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        f._main.event_loop().clone(),
+        Some(seat.clone()),
+    );
+    let input = InputManager::new(
+        seat.clone(),
+        dispatcher.clone(),
+        f._main.event_loop().clone(),
+    );
+    let sink: Rc<dyn EventSink> = manager.clone();
+    input.set_event_sink(Some(&sink));
+    let teardown = SessionTeardown::new(dispatcher.clone(), &seat, &manager, Some(&input));
+    let cursor_calls = Rc::new(Cell::new(0));
+    teardown.set_cursor_reset(Some(Rc::new({
+        let n = cursor_calls.clone();
+        move || n.set(n.get() + 1)
+    })));
+    let abort_calls = Rc::new(Cell::new(0));
+    teardown.set_capture_abort(Some(Rc::new({
+        let n = abort_calls.clone();
+        move || n.set(n.get() + 1)
+    })));
+    let secure_node = scene.root().add_child(Node::new("secure")).unwrap();
+    let secure = SecureContainer::with_settings(
+        secure_node,
+        f._main.event_loop(),
+        f.directory.join("services.conf"),
+    );
+    let session = SessionController::new(
+        Some(secure.clone()),
+        Some(teardown.clone()),
+        SessionState::Active,
+    );
+    seat.set_session_gate(Some(session.clone()));
+    manager.set_session_gate(Some(session.clone()));
+    let clipboard = DataSource::new(Rc::new(Source));
+    let primary = DataSource::new(Rc::new(Source));
+    clipboard.offer(b"text/plain");
+    primary.offer(b"text/plain");
+    assert!(seat.selection().set_source(Some(clipboard.clone())));
+    assert!(seat.primary_selection().set_source(Some(primary.clone())));
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 160, 120));
+            input.set_bounds(t, Size::new(160, 120));
+            session.set_outputs_in_tree(
+                t,
+                vec![SecureOutput {
+                    name: "panel".into(),
+                    bounds: Rect::new(0, 0, 160, 120),
+                    scale: 1.,
+                    primary: true,
+                    pixel_size: Size::new(160, 120),
+                }],
+            );
+            let root = t.create_surface();
+            let mut image = Bitmap::new(80, 60, Format::Argb32Premultiplied);
+            image.fill(0xff203040);
+            let buffer: Rc<dyn SurfaceBuffer> = ShellBitmapBuffer::new(image);
+            t.surface_mut(root)
+                .unwrap()
+                .attach(Some(&buffer), Point::default());
+            t.commit(root);
+            let w = manager
+                .create_window(
+                    t,
+                    Some(root),
+                    WindowInit {
+                        requested_size: Size::new(80, 60),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            w.set_bounds(t, Rect::new(10, 10, 80, 60));
+            w.activate(t);
+            assert_eq!(seat.focused_surface(), Some(root));
+            seat.set_cursor_override(Some(CursorShape::Grabbing));
+            seat.set_compositor_cursor_shape(CursorShape::Pointer);
+            seat.update_key_state(KEY_A, true);
+            seat.on_touch_down(t, monotonic_now(), 1, PointF::new(25., 25.));
+            assert!(seat.touch_point_on(t, Some(root), None).is_some());
+            assert!(session.request_lock_in_tree(t));
+            assert_eq!(session.state(), SessionState::Locking);
+            assert!(seat.touch_point_on(t, Some(root), None).is_none());
+            assert!(seat.focused_surface().is_none());
+            assert!(manager.activation().active_window().is_none());
+            assert!(seat.selection().is_isolated() && seat.primary_selection().is_isolated());
+            assert!(
+                seat.selection().source().is_none() && seat.primary_selection().source().is_none()
+            );
+            assert!(seat.cursor_override().is_none());
+            assert_eq!(seat.compositor_cursor_shape(), CursorShape::Default);
+            assert!(seat.pressed_keys().contains_key(&KEY_A));
+            assert!(!seat.key_suppressed(KEY_A));
+            assert_eq!(abort_calls.get(), 1);
+            assert_eq!(cursor_calls.get(), 1);
+            w.activate(t);
+            assert!(seat.focused_surface().is_none());
+            session.notify_output_presented_in_tree(t, "panel");
+            assert_eq!(session.state(), SessionState::Locked);
+            assert!(session.request_unlock_in_tree(t));
+            assert!(seat.selection().is_isolated());
+            session.notify_output_presented_in_tree(t, "panel");
+            assert_eq!(session.state(), SessionState::Active);
+            assert_eq!(seat.focused_surface(), Some(root));
+            assert!(Rc::ptr_eq(&seat.selection().source().unwrap(), &clipboard));
+            assert!(Rc::ptr_eq(
+                &seat.primary_selection().source().unwrap(),
+                &primary
+            ));
+            assert_eq!(cursor_calls.get(), 2);
+            assert!(seat.update_key_state(KEY_A, false));
+            // Actual pointer drag and icon role must retire before the lock
+            // can be presented, and a new ordinary drag must be refused.
+            let icon = t.create_surface();
+            let mut icon_image = Bitmap::new(12, 12, Format::Argb32Premultiplied);
+            icon_image.fill(0xff112233);
+            let icon_buffer: Rc<dyn SurfaceBuffer> = ShellBitmapBuffer::new(icon_image);
+            t.surface_mut(icon)
+                .unwrap()
+                .attach(Some(&icon_buffer), Point::default());
+            t.commit(icon);
+            let icon_layer = scene.root().add_child(Node::new("drag icon")).unwrap();
+            seat.set_drag_icon_container(Some(icon_layer.clone()));
+            let drag_source = DataSource::new(Rc::new(Source));
+            drag_source.offer(b"text/plain");
+            assert!(
+                seat.drag()
+                    .start(t, root, Some(icon), Some(drag_source.clone()), 7, 1)
+            );
+            assert!(seat.drag().active() && t.has_role(icon));
+            assert!(session.request_lock_in_tree(t));
+            assert!(!seat.drag().busy() && !t.has_role(icon) && !drag_source.alive());
+            assert!(icon_layer.with(|n| n.children().is_empty()).unwrap());
+            let refused = DataSource::new(Rc::new(Source));
+            assert!(
+                !seat
+                    .drag()
+                    .start(t, root, Some(icon), Some(refused.clone()), 7, 1)
+            );
+            assert!(refused.alive() && !refused.used());
+            session.notify_output_presented_in_tree(t, "panel");
+            assert!(session.request_unlock_in_tree(t));
+            session.notify_output_presented_in_tree(t, "panel");
+            // A direct owner request outside hierarchy uses its dispatcher.
+        })
+        .unwrap();
+    assert!(session.request_lock());
+    assert!(seat.selection().is_isolated());
+    session.notify_frame_presented();
+    assert!(session.request_unlock());
+    session.notify_frame_presented();
+    assert!(!seat.selection().is_isolated());
+    dispatcher.mutate(|t| manager.shutdown(t)).unwrap();
+    seat.set_session_gate(None);
+    manager.set_session_gate(None);
+}
+
+#[test]
+fn source_session_teardown_fallback_stays_on_visible_desk_and_initial_login_isolates() {
+    use lawn_compositor::{
+        compositor::fence_watch::SurfaceDispatcher,
+        input::seat::Seat,
+        session::session_teardown::SessionTeardown,
+        wm::window_manager::{WindowInit, WindowManager},
+    };
+    let f = Fixture::new(SessionState::Active);
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(f._main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        f._main.event_loop().clone(),
+        Some(seat.clone()),
+    );
+    let teardown = SessionTeardown::new(dispatcher.clone(), &seat, &manager, None);
+    let session = SessionController::new(
+        Some(f.secure.clone()),
+        Some(teardown.clone()),
+        SessionState::Active,
+    );
+    seat.set_session_gate(Some(session.clone()));
+    manager.set_session_gate(Some(session.clone()));
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 100, 100));
+            session.set_outputs_in_tree(t, vec![output("panel", 0)]);
+            let make = |t: &mut lawn_compositor::compositor::sub_surface::SurfaceHierarchy| {
+                let id = t.create_surface();
+                manager
+                    .create_window(
+                        t,
+                        Some(id),
+                        WindowInit {
+                            requested_size: Size::new(60, 60),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+            };
+            let visible = make(t);
+            let other_desk = make(t);
+            let active = make(t);
+            other_desk.set_desk_hidden(t, true);
+            active.activate(t);
+            assert_eq!(
+                manager.activation().active_window().unwrap().id(),
+                active.id()
+            );
+            assert!(session.request_lock_in_tree(t));
+            t.destroy_surface(active.root_surface().unwrap());
+            session.notify_output_presented_in_tree(t, "panel");
+            assert!(session.request_unlock_in_tree(t));
+            session.notify_output_presented_in_tree(t, "panel");
+            assert_eq!(
+                manager.activation().active_window().unwrap().id(),
+                visible.id()
+            );
+            assert!(other_desk.is_desk_hidden());
+        })
+        .unwrap();
+    seat.set_session_gate(None);
+    manager.set_session_gate(None);
+    let login = SessionController::new(Some(f.secure.clone()), Some(teardown), SessionState::Login);
+    seat.set_session_gate(Some(login.clone()));
+    manager.set_session_gate(Some(login.clone()));
+    assert!(seat.selection().is_isolated() && seat.primary_selection().is_isolated());
+    login.set_outputs(vec![output("panel", 0)]);
+    assert!(login.request_unlock());
+    login.notify_frame_presented();
+    assert!(!seat.selection().is_isolated() && !seat.primary_selection().is_isolated());
+    dispatcher.mutate(|t| manager.shutdown(t)).unwrap();
+    seat.set_session_gate(None);
+    manager.set_session_gate(None);
+}

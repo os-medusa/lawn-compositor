@@ -9,7 +9,7 @@ use super::{
     session_state::{SessionObserver, SessionState},
 };
 use crate::{
-    compositor::sub_surface::SurfaceId,
+    compositor::sub_surface::{SurfaceHierarchy, SurfaceId},
     input::{event_sink::EventSink, session_gate::SessionGate},
     scene::node::NodeRef,
 };
@@ -21,6 +21,12 @@ use std::{
 pub trait SessionDelegate {
     fn on_session_blocked(&self) {}
     fn on_session_unblocked(&self) {}
+    fn on_session_blocked_in_tree(&self, _: &mut SurfaceHierarchy) {
+        self.on_session_blocked();
+    }
+    fn on_session_unblocked_in_tree(&self, _: &mut SurfaceHierarchy) {
+        self.on_session_unblocked();
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionObserverId(u64);
@@ -87,7 +93,7 @@ impl SessionController {
             .filter_map(|entry| entry.observer.upgrade())
             .collect()
     }
-    fn set_state(&self, state: SessionState) {
+    fn set_state(&self, state: SessionState, tree: Option<&mut SurfaceHierarchy>) {
         let previous = self.state.replace(state);
         if previous == state {
             return;
@@ -107,10 +113,11 @@ impl SessionController {
         if blocked != previous.is_blocked()
             && let Some(delegate) = &self.delegate
         {
-            if blocked {
-                delegate.on_session_blocked();
-            } else {
-                delegate.on_session_unblocked();
+            match (blocked, tree) {
+                (true, Some(tree)) => delegate.on_session_blocked_in_tree(tree),
+                (false, Some(tree)) => delegate.on_session_unblocked_in_tree(tree),
+                (true, None) => delegate.on_session_blocked(),
+                (false, None) => delegate.on_session_unblocked(),
             }
         }
         for observer in self.observers() {
@@ -125,10 +132,16 @@ impl SessionController {
         }
     }
     pub fn request_lock(&self) -> bool {
+        self.request_lock_with(None)
+    }
+    pub fn request_lock_in_tree(&self, tree: &mut SurfaceHierarchy) -> bool {
+        self.request_lock_with(Some(tree))
+    }
+    fn request_lock_with(&self, tree: Option<&mut SurfaceHierarchy>) -> bool {
         if self.state() == SessionState::Unlocking
             && self.unlocking_from.get() == SessionState::Locked
         {
-            self.set_state(SessionState::Locking);
+            self.set_state(SessionState::Locking, tree);
             if let Some(secure) = &self.secure {
                 secure.set_covered(true, false);
             }
@@ -137,10 +150,16 @@ impl SessionController {
         if self.is_blocked() {
             return false;
         }
-        self.set_state(SessionState::Locking);
+        self.set_state(SessionState::Locking, tree);
         true
     }
     pub fn set_outputs(&self, outputs: Vec<SecureOutput>) {
+        self.set_outputs_with(outputs, None);
+    }
+    pub fn set_outputs_in_tree(&self, tree: &mut SurfaceHierarchy, outputs: Vec<SecureOutput>) {
+        self.set_outputs_with(outputs, Some(tree));
+    }
+    fn set_outputs_with(&self, outputs: Vec<SecureOutput>, tree: Option<&mut SurfaceHierarchy>) {
         if let Some(secure) = &self.secure {
             let old = secure.outputs();
             if old != outputs {
@@ -156,7 +175,7 @@ impl SessionController {
                 }
             }
         }
-        self.finish_transition();
+        self.finish_transition(tree);
     }
     fn every_output_presented(&self) -> bool {
         let Some(secure) = &self.secure else {
@@ -168,17 +187,23 @@ impl SessionController {
                 .iter()
                 .all(|o| self.presented.borrow().contains(&o.name))
     }
-    fn finish_transition(&self) {
+    fn finish_transition(&self, tree: Option<&mut SurfaceHierarchy>) {
         if !self.every_output_presented() {
             return;
         }
         match self.state() {
-            SessionState::Locking => self.set_state(SessionState::Locked),
-            SessionState::Unlocking => self.set_state(SessionState::Active),
+            SessionState::Locking => self.set_state(SessionState::Locked, tree),
+            SessionState::Unlocking => self.set_state(SessionState::Active, tree),
             _ => {}
         }
     }
     pub fn notify_output_presented(&self, output: &str) {
+        self.notify_output_presented_with(output, None);
+    }
+    pub fn notify_output_presented_in_tree(&self, tree: &mut SurfaceHierarchy, output: &str) {
+        self.notify_output_presented_with(output, Some(tree));
+    }
+    fn notify_output_presented_with(&self, output: &str, tree: Option<&mut SurfaceHierarchy>) {
         if !matches!(
             self.state(),
             SessionState::Locking | SessionState::Unlocking
@@ -186,9 +211,15 @@ impl SessionController {
             return;
         }
         self.presented.borrow_mut().insert(output.to_string());
-        self.finish_transition();
+        self.finish_transition(tree);
     }
     pub fn notify_frame_presented(&self) {
+        self.notify_frame_presented_with(None);
+    }
+    pub fn notify_frame_presented_in_tree(&self, tree: &mut SurfaceHierarchy) {
+        self.notify_frame_presented_with(Some(tree));
+    }
+    fn notify_frame_presented_with(&self, tree: Option<&mut SurfaceHierarchy>) {
         if !matches!(
             self.state(),
             SessionState::Locking | SessionState::Unlocking
@@ -200,14 +231,20 @@ impl SessionController {
                 .borrow_mut()
                 .extend(secure.outputs().into_iter().map(|o| o.name));
         }
-        self.finish_transition();
+        self.finish_transition(tree);
     }
     pub fn request_unlock(&self) -> bool {
+        self.request_unlock_with(None)
+    }
+    pub fn request_unlock_in_tree(&self, tree: &mut SurfaceHierarchy) -> bool {
+        self.request_unlock_with(Some(tree))
+    }
+    fn request_unlock_with(&self, tree: Option<&mut SurfaceHierarchy>) -> bool {
         if !matches!(self.state(), SessionState::Locked | SessionState::Login) {
             return false;
         }
         self.unlocking_from.set(self.state());
-        self.set_state(SessionState::Unlocking);
+        self.set_state(SessionState::Unlocking, tree);
         true
     }
     pub fn add_observer(&self, observer: &Rc<dyn SessionObserver>) -> SessionObserverId {

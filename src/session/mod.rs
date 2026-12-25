@@ -2,3 +2,4 @@
 pub mod secure_container;
 pub mod session_controller;
 pub mod session_state;
+pub mod session_teardown;
