@@ -5,6 +5,7 @@ pub mod backend;
 pub mod clipboard;
 pub mod compositor;
 pub mod core;
+pub mod cursor;
 pub mod decoration;
 pub mod display;
 pub mod input;

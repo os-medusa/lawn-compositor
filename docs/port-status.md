@@ -2672,3 +2672,20 @@ no device nodes were opened or hotplug events synthesized on the user's system.
 The higher-level cursor object, scene sink, output cursor routing, fractional
 scale and lock-session cursor integration are distinct source modules. No
 physical cursor plane, DRM master, or real display hardware was changed.
+
+## Stage 195 — Cursor sink, output router and native theme lookup
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/render/cursor_sink.h, src/cursor/output_cursor_router.h/.cpp | src/render/cursor_sink.rs; src/cursor/output_cursor_router.rs | Source borrowed ARGB image interface, owned cached image, half-open logical output selection, mirrored destinations via original MirrorTransform, gap behavior, stationary refresh and active target replacement. Weak sink ownership prevents retaining retired outputs. |
+| src/cursor/theme.h/.cpp | src/cursor/theme.rs | Source resource names, bounded selected-nominal Xcursor parser, larger tie, header/type/hotspot/pixel and delay limits, ordered deduplicated paths, bounded theme inheritance, legacy aliases, default/Adwaita search, original built-in arrow polygon using Toolkit BitmapPainter. |
+| tests/output_cursor_router_test.cpp; tests/cursor_test.cpp (theme cases) | tests/output_cursor_router.rs; tests/cursor_theme.rs | All six routing and seven theme source cases, failure recovery and dead sink, strict data limits, extended header/nominal tie/order, all 34 standard shapes at four fallback sizes. |
+
+The generic xcursor 0.3.10 parser was inspected: it parses every image size,
+permits larger dimensions and allocates before checking truncation, and
+requires exact chunk headers/versions. Those differ from the source's
+bounded selected-size behavior, so the port reuses Toolkit's safe ByteReader
+and bitmap APIs instead. No additional parser or raster engine is needed.
+The source scene Cursor, preferences observer and actual DRM sink integration
+remain pending; fallback raster geometry is source-equivalent, not claimed
+pixel-identical to the original Skia renderer.

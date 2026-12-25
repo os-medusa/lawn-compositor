@@ -3,6 +3,7 @@ pub mod backdrop_capture;
 pub mod backdrop_filter;
 pub mod color_description;
 pub mod color_transform;
+pub mod cursor_sink;
 pub mod damage;
 pub mod dmabuf;
 pub mod dmabuf_color_formats;

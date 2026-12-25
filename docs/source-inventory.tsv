@@ -152,12 +152,12 @@ src/core/process_environment.h	ported	src/core/process_environment.rs — origin
 src/core/scoped_fd.h	pending	-
 src/cursor/cursor.cpp	pending	-
 src/cursor/cursor.h	pending	-
-src/cursor/output_cursor_router.cpp	pending	-
-src/cursor/output_cursor_router.h	pending	-
+src/cursor/output_cursor_router.cpp	ported	src/cursor/output_cursor_router.rs — source target selection, mirror mapping, desktop gaps, stationary refresh and active-target replacement; weak native sink ownership
+src/cursor/output_cursor_router.h	ported	src/cursor/output_cursor_router.rs — source target selection, mirror mapping, desktop gaps, stationary refresh and active-target replacement; weak native sink ownership
 src/cursor/preferences.cpp	pending	-
 src/cursor/preferences.h	pending	-
-src/cursor/theme.cpp	pending	-
-src/cursor/theme.h	pending	-
+src/cursor/theme.cpp	ported	src/cursor/theme.rs — source bounded selected-size Xcursor parsing, nominal tie, inherited theme paths and aliases, Toolkit Bitmap/BitmapPainter fallback
+src/cursor/theme.h	ported	src/cursor/theme.rs — source bounded selected-size Xcursor parsing, nominal tie, inherited theme paths and aliases, Toolkit Bitmap/BitmapPainter fallback
 src/decoration/caption_button.cpp	pending	-
 src/decoration/caption_button.h	pending	-
 src/decoration/decoration.cpp	pending	-
@@ -276,7 +276,7 @@ src/render/backdrop_filter.cpp	implemented	src/render/backdrop_capture.rs, src/r
 src/render/backdrop_filter.h	implemented	src/render/backdrop_filter.rs — native scratch/kept/mask user caches, frame/idle release, Frost cache
 src/render/color_description.h	ported	src/render/color_description.rs
 src/render/color_transform.h	ported	src/render/color_transform.rs — original encoded-value RGB gains and identity
-src/render/cursor_sink.h	pending	-
+src/render/cursor_sink.h	ported	src/render/cursor_sink.rs — source typed borrowed ARGB cursor image and sink contract
 src/render/damage.h	ported	src/render/damage.rs
 src/render/dmabuf.h	ported	src/render/dmabuf.rs — Smithay storage, raw fallback for unrecognized EGL FourCCs, importing device contract
 src/render/dmabuf_color_formats.h	ported	src/render/dmabuf_color_formats.rs — exact whitelist using Smithay Fourcc and four newer raw formats
@@ -906,7 +906,7 @@ tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/s
 tests/commit_readiness_test.cpp	partial	tests/fence_watch.rs; tests/linux_dmabuf_protocol.rs — actual held root/child fence queue and native explicit timeline eventfd/fallback/discard, release and eight exact errors with mock timelines; hardware syncobj not verified
 tests/computer_control_test.cpp	pending	-
 tests/core_test.cpp	ported	tests/compositor_options.rs; tests/input_method_settings.rs; tests/input_method_launcher.rs; tests/input_method_native.rs — source CLI/default/validation/FD, logging, preferences and actual child environment
-tests/cursor_test.cpp	pending	-
+tests/cursor_test.cpp	partial	tests/cursor_theme.rs — source parsing, search, fallback, aliases/inheritance, standard shapes; scene/animation/theme switching integration remains pending
 tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial/full color comparisons and missing age; tests/surface_texture.rs adds 48 actual guarded SHM filtered texture comparisons; remaining effects pending
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
@@ -1005,7 +1005,7 @@ tests/motion_test.cpp	implemented	tests/motion.rs — source closed forms, veloc
 tests/mouse_settings_test.cpp	pending	-
 tests/native_display_delegate_test.cpp	pending	-
 tests/night_light_test.cpp	ported	tests/night_light.rs — original scales, immediate/linear/retarget/clamp/same strength cases using native Toolkit Timer
-tests/output_cursor_router_test.cpp	pending	-
+tests/output_cursor_router_test.cpp	ported	tests/output_cursor_router.rs — all six source routing cases plus failure recovery, validated owned image and retired sink
 tests/output_scale_test.cpp	partial	tests/output_scale.rs — original parsing and coverage groups; input and scene integration pending
 tests/output_scheduler_test.cpp	partial	tests/output_scheduler.rs — all 26 original SchedulerTest cases; real scene/WM integrated cases pending
 tests/overlay_candidate_test.cpp	partial	tests/overlay_candidate.rs — original scene overlay policy scenarios; animation/visual tests exercise role hooks only, native WindowAnimation/WindowVisualNode pending
