@@ -1,0 +1,254 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+use crate::compositor::output_scale::OutputScale;
+use lawn_toolkit::base::{
+    command_line::{CommandLineOption, CommandLineParser},
+    logging::{LogCategory, LogLevel},
+    strings::{to_double, to_number},
+};
+#[derive(Clone, Debug)]
+pub struct CompositorOptions {
+    pub socket_name: String,
+    pub drm_device: String,
+    pub no_drm: bool,
+    pub headless_outputs: i32,
+    pub wm_demo: bool,
+    pub wm_demo_script: bool,
+    pub shell_control_socket: String,
+    pub login: bool,
+    pub ready_fd: i32,
+    pub clipboard_clients: Vec<String>,
+    pub capture_clients: Vec<String>,
+    pub computer_control_clients: Vec<String>,
+    pub window_placement_clients: Vec<String>,
+    pub input_method_id: String,
+    pub scale: OutputScale,
+    pub animation_duration_scale: f64,
+    pub display_config_service: String,
+    pub xwayland: bool,
+    pub xwayland_software: bool,
+    pub xwayland_ready_file: String,
+    pub log_rules: String,
+}
+impl CompositorOptions {
+    /// The host passes whether the original optional XWayland frontend is
+    /// compiled in. Do not advertise unavailable frontend options.
+    pub fn parse<S: AsRef<str>>(arguments: &[S], xwayland_supported: bool) -> Option<Self> {
+        let mut parser = CommandLineParser::default();
+        parser.set_application_description("Cutefish Wayland compositor");
+        parser.set_application_version("1.0");
+        parser.add_help_option();
+        parser.add_version_option();
+        let mut add = |name, description, value, default| {
+            parser.add_option(CommandLineOption::new([name], description, value, default))
+        };
+        add("socket", "Wayland socket name to listen on.", "name", "");
+        add(
+            "drm-device",
+            "DRM device to drive, e.g. /dev/dri/card0.",
+            "path",
+            "",
+        );
+        add(
+            "no-drm",
+            "Run the Wayland server only, without acquiring a display.",
+            "",
+            "",
+        );
+        add(
+            "headless-outputs",
+            "Number of deterministic virtual outputs in --no-drm mode.",
+            "count",
+            "1",
+        );
+        add(
+            "wm-demo",
+            "Enable development-only F1–F9 WM shortcuts.",
+            "",
+            "",
+        );
+        add(
+            "wm-demo-script",
+            "Development only: drive the window manager through a timed sequence instead of waiting for the demo keys.",
+            "",
+            "",
+        );
+        add(
+            "shell-control-socket",
+            "Path of the control socket the session passes trusted shell connections over.",
+            "path",
+            "",
+        );
+        add(
+            "login",
+            "Start the internal login screen for greetd session handoff.",
+            "",
+            "",
+        );
+        add(
+            "ready-fd",
+            "Session startup notification file descriptor.",
+            "fd",
+            "",
+        );
+        add(
+            "clipboard-client",
+            "Executable permitted to manage clipboard contents; may be repeated.",
+            "path",
+            "",
+        );
+        add(
+            "capture-client",
+            "Allow this executable to capture outputs (repeatable).",
+            "path",
+            "",
+        );
+        add(
+            "computer-control-client",
+            "Allow this executable to ask for control of the computer (repeatable).",
+            "path",
+            "",
+        );
+        add(
+            "window-placement-client",
+            "Allow this executable to place its own windows (repeatable).",
+            "path",
+            "",
+        );
+        add(
+            "input-method",
+            "Development only: run this input-method desktop file id instead of the saved selection, also without a display.",
+            "id",
+            "",
+        );
+        add(
+            "scale",
+            "Output scale, a decimal from 1.0 through 4.0.",
+            "factor",
+            "1.0",
+        );
+        add(
+            "display-config-service",
+            "Session D-Bus name for native display configuration.",
+            "name",
+            "org.cutefish.DisplayConfig",
+        );
+        if xwayland_supported {
+            add(
+                "xwayland",
+                "Enable the X11 frontend (enabled by default).",
+                "",
+                "",
+            );
+            add(
+                "no-xwayland",
+                "Disable the X11 frontend; overrides --xwayland.",
+                "",
+                "",
+            );
+            add(
+                "xwayland-shm",
+                "Use Xwayland software buffers for diagnostics.",
+                "",
+                "",
+            );
+        }
+        add(
+            "xwayland-ready-file",
+            "Publish DISPLAY/XAUTHORITY as JSON when available.",
+            "path",
+            "",
+        );
+        add(
+            "animation-duration-scale",
+            "Stretch every animation by this factor, to judge motion slowly.",
+            "factor",
+            "1",
+        );
+        add(
+            "log-rules",
+            "Logging rules, e.g. \"cutefish.compositor.debug=true;cutefish.drm=true\".",
+            "rules",
+            "",
+        );
+        parser.process(arguments);
+        fn invalid(message: &str) -> Option<CompositorOptions> {
+            LogCategory::default_category().log(LogLevel::Critical, |s| {
+                s.append(message);
+            });
+            None
+        }
+        let Some(scale) = OutputScale::parse(parser.value("scale")) else {
+            return invalid("Invalid output scale; expected a decimal from 1.0 through 4.0");
+        };
+        let Some(animation_duration_scale) =
+            to_double(parser.value("animation-duration-scale")).filter(|value| *value > 0.)
+        else {
+            return invalid("Invalid --animation-duration-scale; expected a positive number");
+        };
+        let mut ready_fd = -1;
+        if parser.is_set("ready-fd") {
+            let Some(fd) = to_number::<i32>(parser.value("ready-fd"), 10)
+                .filter(|fd| *fd >= 3 && set_ready_fd_cloexec(*fd))
+            else {
+                return invalid("Invalid session startup file descriptor");
+            };
+            ready_fd = fd;
+        }
+        let no_drm = parser.is_set("no-drm");
+        let headless_outputs = if no_drm {
+            let Some(count) = to_number::<i32>(parser.value("headless-outputs"), 10)
+                .filter(|count| (1..=16).contains(count))
+            else {
+                return invalid("Invalid --headless-outputs count; expected 1 through 16");
+            };
+            count
+        } else {
+            1
+        };
+        let value = |name| parser.value(name).to_owned();
+        let values = |name| parser.values(name).to_vec();
+        let is_set = |name| parser.is_set(name);
+        Some(Self {
+            socket_name: value("socket"),
+            drm_device: value("drm-device"),
+            no_drm,
+            headless_outputs,
+            wm_demo: is_set("wm-demo"),
+            wm_demo_script: is_set("wm-demo-script"),
+            shell_control_socket: value("shell-control-socket"),
+            login: is_set("login"),
+            ready_fd,
+            clipboard_clients: values("clipboard-client"),
+            capture_clients: values("capture-client"),
+            computer_control_clients: values("computer-control-client"),
+            window_placement_clients: values("window-placement-client"),
+            input_method_id: value("input-method"),
+            scale,
+            animation_duration_scale,
+            display_config_service: value("display-config-service"),
+            xwayland: xwayland_supported && !is_set("no-xwayland"),
+            xwayland_software: xwayland_supported && is_set("xwayland-shm"),
+            xwayland_ready_file: value("xwayland-ready-file"),
+            log_rules: value("log-rules"),
+        })
+    }
+    pub fn demo_enabled(&self) -> bool {
+        self.wm_demo || self.wm_demo_script
+    }
+    /// Original capture allowlist starts with the build's installed portal
+    /// backend, never the screenshot or recorder executables.
+    pub fn capture_executables(&self, portal_backend: &str) -> Vec<String> {
+        std::iter::once(portal_backend.to_owned())
+            .chain(self.capture_clients.iter().cloned())
+            .collect()
+    }
+}
+#[allow(unsafe_code)]
+fn set_ready_fd_cloexec(fd: i32) -> bool {
+    // SAFETY: the numeric descriptor is passed directly to an integer-only
+    // fcntl command. Invalid/closed descriptors return EBADF; no borrowed
+    // Rust FD is constructed before validation, and ownership is unchanged.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0 }
+}

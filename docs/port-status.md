@@ -1989,3 +1989,16 @@ The concrete ShellWindow and GPUI event delivery backend are still a host
 integration dependency. The test uses actual Toolkit state/notifications
 and native IME wire events, with an isolated ShellWindow text-event receiver;
 it does not claim a real GPUI text field or live desktop IME.
+
+## Stage 138 — Original compositor command-line options and logging
+
+| Source | Rust | Status |
+|---|---|---|
+| src/core/compositor_options.cpp/.h | src/core/compositor_options.rs | Original option names/defaults/version/description, repeatable lists and headless validation, exact shared OutputScale and Toolkit numeric/command-line parser, source optional XWayland option availability (host supplies actual compiled frontend support), positive animation duration, inherited ready descriptor validation and CLOEXEC without taking ownership, source portal-backend-plus-explicit-capture allowlist. None of these options starts a backend until the production host exists. |
+| src/core/logging.cpp/.h | src/core/logging.rs | Original named categories and rule application using existing Toolkit LogCategory and logging registry, with lazy lifetime-safe category initialization. |
+| tests/core_test.cpp (options/logging) | tests/compositor_options.rs | Five source test groups for defaults and frontend availability, options/repeated/capture lists, invalid values, native pipe ready descriptor, named category rules and actual handler-formatted line. Preferences and child environment were covered by stages 131/132/136. |
+
+Production executable/CompositorShell invocation and build-configured paths
+remain separate. The portal executable is supplied by the actual host
+build configuration, not discovered by PATH or inferred from the operator's
+session. No real privileged capture or control action is performed.

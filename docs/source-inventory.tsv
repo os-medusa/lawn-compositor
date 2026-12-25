@@ -132,14 +132,14 @@ src/computer_control/permission_consent.h	pending	-
 src/computer_control/remembered_apps.cpp	pending	-
 src/computer_control/remembered_apps.h	pending	-
 src/core/client_work.h	ported	src/core/client_work.rs
-src/core/compositor_options.cpp	pending	-
-src/core/compositor_options.h	pending	-
+src/core/compositor_options.cpp	ported	src/core/compositor_options.rs — source CLI options, validation, ready FD CLOEXEC, capture list and optional XWayland compile-time config; production invocation pending
+src/core/compositor_options.h	ported	src/core/compositor_options.rs — source parsed options, demo state and capture executable list
 src/core/compositor_shell.cpp	pending	-
 src/core/compositor_shell.h	pending	-
 src/core/computer_control_environment.cpp	pending	-
 src/core/computer_control_environment.h	pending	-
-src/core/logging.cpp	pending	-
-src/core/logging.h	pending	-
+src/core/logging.cpp	ported	src/core/logging.rs — source named categories and rules through existing Toolkit logging
+src/core/logging.h	ported	src/core/logging.rs — original category accessors and rules through Toolkit
 src/core/look.cpp	pending	-
 src/core/look.h	pending	-
 src/core/main_loop.cpp	ported	src/core/main_loop.rs (native Toolkit loop owner)
@@ -905,7 +905,7 @@ tests/clipboard_test_util.h	pending	-
 tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/surface_observer.rs — common output encoding and synchronized color state; wire protocol and HDR composition pending
 tests/commit_readiness_test.cpp	partial	tests/fence_watch.rs; tests/linux_dmabuf_protocol.rs — actual held root/child fence queue and native explicit timeline eventfd/fallback/discard, release and eight exact errors with mock timelines; hardware syncobj not verified
 tests/computer_control_test.cpp	pending	-
-tests/core_test.cpp	pending	-
+tests/core_test.cpp	ported	tests/compositor_options.rs; tests/input_method_settings.rs; tests/input_method_launcher.rs; tests/input_method_native.rs — source CLI/default/validation/FD, logging, preferences and actual child environment
 tests/cursor_test.cpp	pending	-
 tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial/full color comparisons and missing age; tests/surface_texture.rs adds 48 actual guarded SHM filtered texture comparisons; remaining effects pending
