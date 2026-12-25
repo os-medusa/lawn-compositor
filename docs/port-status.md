@@ -2796,3 +2796,13 @@ Toolkit EventLoop; it neither creates fake periodic frames nor a second
 Wayland compositor. Headless clock and callback behavior are verified, but
 the executable, actual GPUI shell and named Wayland socket startup remain
 separate runtime integration work.
+
+## Stage 204 — Native headless Wayland event-loop regression
+
+| Source | Rust | Status |
+|---|---|---|
+| tests/headless_backend_test.cpp; src/core/compositor_shell.cpp (headless timer and Wayland integration) | tests/xdg_shell_protocol.rs | A real Wayland client uses an adopted socket pair and native registry, wl_output metrics, SHM and XDG toplevel configure/ack/mapping into the existing WindowManager scene. The Toolkit event loop watches server readiness and flushes outbound events while the headless timer remains single-shot. After mapping and settling, two separate frame-only commits restart the idle clock and each deliver exactly one native wl_callback.done, without new buffer damage or simulated presentation. |
+
+This covers wire behavior, not a completed compositor executable. The
+fixture intentionally creates existing production modules, without a
+public listening socket, desktop shell or physical DRM.

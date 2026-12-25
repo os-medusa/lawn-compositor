@@ -53,9 +53,9 @@ use wayland_client::{
     backend::WaylandError,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-        wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
-        wl_subsurface, wl_surface, wl_touch,
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_data_source, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::xdg::shell::client::{
@@ -219,6 +219,9 @@ enum Event {
 #[derive(Default)]
 struct State {
     events: Vec<Event>,
+    frames: Vec<u32>,
+    output_name: Option<String>,
+    output_mode: Option<(i32, i32, i32)>,
     drag_offer: Option<wl_data_offer::WlDataOffer>,
     foreign_handles: Vec<toplevel_handle::ExtForeignToplevelHandleV1>,
 }
@@ -5830,5 +5833,170 @@ fn native_main_menu_item_limits_submenu_transfer_and_shared_root_replacement() {
     assert!(shared.root().children.is_empty());
     go.send(()).unwrap();
     f.drain();
+    client.join().unwrap();
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            state.frames.push(callback_data);
+        }
+    }
+}
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Name { name } => state.output_name = Some(name),
+            wl_output::Event::Mode {
+                width,
+                height,
+                refresh,
+                ..
+            } => {
+                state.output_mode = Some((width, height, refresh));
+            }
+            _ => {}
+        }
+    }
+}
+#[test]
+fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
+    use lawn_compositor::{
+        backend::headless::headless_backend::HeadlessBackend,
+        compositor::output::{Output, OutputView},
+    };
+    use std::cell::Cell;
+    let f = Fixture::with_scene(true);
+    let scene = f._scene.as_ref().unwrap();
+    scene.set_size(HeadlessBackend::output_size());
+    let backend = HeadlessBackend::new(f.dispatcher.clone(), f.main.event_loop(), 1);
+    let mut output = Output::default();
+    assert!(backend.create_outputs(&mut output).is_empty());
+    let registry = f.server.with_state(|s| s.outputs.clone()).unwrap();
+    registry.create(&f.server.handle(), output.clone(), f.main.event_loop());
+    f.dispatcher
+        .mutate(|tree| {
+            f.manager.set_output_bounds(tree, output.logical_bounds());
+            tree.set_output_views(vec![OutputView {
+                id: output.name.clone(),
+                bounds: output.logical_bounds(),
+                scale: output.scale,
+                wayland_name: output.name.clone(),
+            }]);
+        })
+        .unwrap();
+    // The toolkit event loop handles native Wayland socket readiness,
+    // outbound flush, and the backend's one-shot frame timer.
+    f.server.start_on(f.main.event_loop()).unwrap();
+    let frames = Rc::new(Cell::new(0));
+    let copy = frames.clone();
+    let _subscription = backend
+        .about_to_present
+        .connect(move |_| copy.set(copy.get() + 1));
+    let pump = || {
+        f.main.event_loop().dispatch().unwrap();
+        assert!(f.server.last_error().is_none());
+        thread::sleep(Duration::from_millis(1));
+    };
+    let until = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "native headless event loop deadline"
+            );
+            pump();
+        }
+    };
+    let idle = || {
+        let deadline = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < deadline {
+            pump();
+        }
+    };
+    backend.start_clock();
+    until(&|| frames.get() == 1);
+    idle();
+    assert_eq!(frames.get(), 1);
+    let peer = f.peer();
+    let (stage, reports) = mpsc::channel();
+    let (permit, next) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _output: wl_output::WlOutput = c.globals.bind(&c.q.handle(), 4..=4, ()).unwrap();
+        c.sync();
+        assert_eq!(c.state.output_name.as_deref(), Some("Cutefish-1"));
+        assert_eq!(c.state.output_mode, Some((1920, 1080, 60000)));
+        let t = c.map(128, 64);
+        stage.send(Vec::new()).unwrap();
+        next.recv().unwrap();
+
+        // The mapped XDG surface is attached to the actual window scene.
+        // Each frame-only commit wakes the idle headless backend without
+        // new buffer damage or manually injected frame completion.
+        for expected in 1..=2 {
+            let _callback = t.surface.frame(&c.q.handle(), ());
+            t.surface.commit();
+            c.sync();
+            while c.state.frames.len() < expected {
+                c.q.blocking_dispatch(&mut c.state).unwrap();
+            }
+            stage.send(c.state.frames.clone()).unwrap();
+            next.recv().unwrap();
+        }
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.sync();
+    });
+    let recv = || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match reports.try_recv() {
+                Ok(report) => return report,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("headless wire client failed"),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(Instant::now() < deadline, "headless callback deadline");
+            pump();
+        }
+    };
+    assert!(recv().is_empty());
+    idle();
+    let mapped_frames = frames.get();
+    assert!(mapped_frames >= 2);
+    let window = f.only();
+    assert!(
+        f.dispatcher
+            .read(|tree| tree.is_shown_on_any_output(window.root_surface().unwrap()))
+    );
+    permit.send(()).unwrap();
+    let first = recv();
+    assert_eq!(first.len(), 1);
+    idle();
+    assert_eq!(frames.get(), mapped_frames + 1);
+    permit.send(()).unwrap();
+    let second = recv();
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[0], first[0]);
+    assert!(second[1].wrapping_sub(second[0]) >= 16);
+    idle();
+    assert_eq!(frames.get(), mapped_frames + 2);
+    permit.send(()).unwrap();
+    until(&|| client.is_finished());
     client.join().unwrap();
 }
