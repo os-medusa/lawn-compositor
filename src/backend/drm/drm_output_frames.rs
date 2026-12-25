@@ -256,7 +256,7 @@ impl DrmOutputFrames {
         self.cursor.clone()
     }
     pub fn set_cursor_image(&mut self, image: CursorImage<'_>) -> bool {
-        if self.blanked || !self.enabled {
+        if self.blanked || !self.enabled || !(self.session_active)() {
             return true;
         }
         if self.hdr_active() {
@@ -398,6 +398,11 @@ impl DrmOutputFrames {
         (self.scheduler.frame_time() + self.scheduler.period()) as u64
     }
     fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
+        // A nested seat-disable event can arrive during a Rust renderer
+        // borrow; never perform the KMS commit after the seat became inactive.
+        if !(self.session_active)() {
+            return None;
+        }
         let mut fence = SyncFence::default();
         let incoming = self.incoming.clone();
         let ready = self.event_ready.clone();
@@ -439,7 +444,7 @@ impl DrmOutputFrames {
         if self.enabled {
             return true;
         }
-        if !self.create_mode_blob() {
+        if !(self.session_active)() || !self.create_mode_blob() {
             return false;
         }
         if let Some(retained) = self.frames.retained_planes().map(<[PlaneContent]>::to_vec) {
@@ -487,7 +492,7 @@ impl DrmOutputFrames {
         prepared: &mut bool,
         host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
-        if !self.enabled || self.blanked {
+        if !self.enabled || self.blanked || !(self.session_active)() {
             return false;
         }
         let blended = self.blends_color_transform();

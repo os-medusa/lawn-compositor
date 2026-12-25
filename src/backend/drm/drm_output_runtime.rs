@@ -37,6 +37,7 @@ struct Inner {
     wakeup_due: Cell<bool>,
     timeout_due: Cell<bool>,
     disable_requested: Cell<bool>,
+    compositor_change_pending: Cell<bool>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
     color_changes: RefCell<VecDeque<ColorTransform>>,
@@ -150,6 +151,9 @@ impl Inner {
                     CursorChange::Move(position) => driver.move_cursor(position),
                 }
             }
+            if self.compositor_change_pending.replace(false) {
+                driver.note_compositor_change();
+            }
             let requests = std::mem::take(&mut *self.pending_requests.borrow_mut());
             for (reason, full) in requests {
                 driver.schedule_frame(reason, full);
@@ -171,6 +175,7 @@ impl Inner {
             if !self.disable_requested.get()
                 && !self.timeout_due.get()
                 && !self.wakeup_due.get()
+                && !self.compositor_change_pending.get()
                 && self.pending_requests.borrow().is_empty()
                 && self.secure_changes.borrow().is_empty()
                 && self.color_changes.borrow().is_empty()
@@ -232,6 +237,7 @@ impl DrmOutputRuntime {
             wakeup_due: Cell::new(false),
             timeout_due: Cell::new(false),
             disable_requested: Cell::new(false),
+            compositor_change_pending: Cell::new(false),
             pending_requests: RefCell::default(),
             secure_changes: RefCell::default(),
             color_changes: RefCell::default(),
@@ -271,6 +277,12 @@ impl DrmOutputRuntime {
         drop(driver);
         self.0.service();
         Ok(result)
+    }
+    pub fn schedule_scene_change(&self, compositor_change: bool) {
+        if compositor_change {
+            self.0.compositor_change_pending.set(true);
+        }
+        self.schedule_frame(Reason::Scene, false);
     }
     pub fn schedule_frame(&self, reason: Reason, full_repaint: bool) {
         self.0

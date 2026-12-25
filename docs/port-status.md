@@ -3083,3 +3083,15 @@ Wayland global installation and real session remain pending.
 
 Full native backend startup with physical libseat/DRM, dynamic reprobe,
 native configuration application and shell activation remain unverified.
+
+## Stage 230 — Source native session and compositor scene scheduling
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (seat activeChanged, scene change, secure presentation, initDrm); drm_backend.cpp (onSessionActiveChanged) | src/core/native_session_runtime.rs; src/display/native_initial_outputs.rs | Actual native backend startup can bind source initial display/runtime, source secure presentation observer, GPU sleep/active signal and native libinput backend; source scene requests distinguish client work vs compositor/drag, and actual presented secure output ID routed to the session controller. Seat loss disables output runtimes, cancels drag/retires closing scene and pauses input; activation emits source topology invalidation rather than blindly enabling. |
+| Source output frame safety under provider disable | src/backend/drm/drm_output_frames.rs; drm_output_runtime.rs | Native seat active check prevents modeset/commit after nested provider disable, including if it occurred during renderer draw; retain original scanout ownership on inactive session. Scene-change request coalesces compositor flag into existing source scheduler. |
+| Native session integration regression | tests/drm_framebuffer.rs | Controlled actual bound two-output native runtime with real Mesa renderer, source scene requests, fake synchronous provider disable stops both native outputs without KMS, resume invalidates; provider inactive during controlled host draw cannot reach KMS. |
+
+Production libseat/input startup not run in cloud. Native output configuration
+transaction, Wayland capability/output global installation and dynamic reprobe
+remain pending.

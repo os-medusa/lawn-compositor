@@ -20,6 +20,7 @@ use crate::{
         },
     },
     compositor::{output::Output, output_scale::OutputScale},
+    core::session_policies::SecurePresentationRuntime,
     cursor::{
         cursor::Cursor,
         output_cursor_router::{OutputCursorRouter, Target},
@@ -89,6 +90,18 @@ pub struct NativeBoundHead {
 pub struct NativeInitialOutputs {
     pub heads: Vec<NativeBoundHead>,
     pub cursor_router: Rc<OutputCursorRouter>,
+}
+impl SecurePresentationRuntime for NativeInitialOutputs {
+    fn set_secure_scanout(&self, secure: bool) {
+        for head in &self.heads {
+            head.output.runtime.set_secure_scanout(secure);
+        }
+    }
+    fn withdraw_secure_presentation(&self) {
+        for head in &self.heads {
+            head.output.runtime.withdraw_secure_presentation();
+        }
+    }
 }
 impl NativeInitialOutputs {
     pub fn models(&self) -> Vec<Output> {

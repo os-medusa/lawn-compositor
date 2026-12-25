@@ -4405,6 +4405,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             submitted_frame::CompositedFrameStorage,
         },
         compositor::{fence_watch::SurfaceDispatcher, output_scale::OutputScale},
+        core::native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
         cursor::cursor::Cursor,
         display::{
             display_manager::DisplayManager,
@@ -4424,6 +4425,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             renderer::Renderer,
         },
         scene::scene::Scene,
+        session::{session_controller::SessionController, session_state::SessionState},
         wm::window_manager::WindowManager,
     };
     use lawn_toolkit::base::geometry::{Point, PointF};
@@ -4446,6 +4448,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         }
     }
     let main = MainLoop::new().unwrap();
+    let native_seat = Rc::new(ControlledNativeSeat::new());
     let scene = Rc::new(Scene::default());
     let compositor =
         SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
@@ -4505,7 +4508,10 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             monotonic_now,
             true,
             true,
-            || true,
+            {
+                let native_seat = native_seat.clone();
+                move || native_seat.active.get()
+            },
         );
         let hardware_cursor = Rc::new(RecordingNativeCursor::default());
         driver.install_cursor(DrmCursor::create(hardware_cursor.clone(), CRTC));
@@ -4531,22 +4537,24 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         cursors.push(hardware_cursor);
         writers.push(writer);
     }
-    let bound = bind_initial_native_outputs(
-        heads,
-        NativeInitialDependencies {
-            context: &context,
-            input: &input,
-            window_manager: &windows,
-            cursor: &cursor,
-        },
-        "native-initial",
-        &[],
-        false,
-        false,
-        ColorTransform::default(),
-        |_| SceneDrawCallbacks::default(),
-    )
-    .unwrap();
+    let bound = Rc::new(
+        bind_initial_native_outputs(
+            heads,
+            NativeInitialDependencies {
+                context: &context,
+                input: &input,
+                window_manager: &windows,
+                cursor: &cursor,
+            },
+            "native-initial",
+            &[],
+            false,
+            false,
+            ColorTransform::default(),
+            |_| SceneDrawCallbacks::default(),
+        )
+        .unwrap(),
+    );
     let models = bound.models();
     assert_eq!(
         [models[0].name.as_str(), models[1].name.as_str()],
@@ -4586,6 +4594,27 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                 .unwrap()
         );
     }
+    let session = SessionController::new(None, None, SessionState::Active);
+    let native_runtime = NativeSessionRuntime::attach(
+        bound.clone(),
+        NativeSessionContext {
+            seat: native_seat.clone(),
+            session,
+            manager: manager.clone(),
+            compositor: compositor.clone(),
+            scene: scene.clone(),
+            window_manager: windows.clone(),
+            input: input.clone(),
+            input_backend: None,
+            scene_sync: None,
+        },
+        None,
+    );
+    let invalidated = Rc::new(Cell::new(0));
+    let _invalidated = native_runtime.outputs_invalidated.connect({
+        let invalidated = invalidated.clone();
+        move |_| invalidated.set(invalidated.get() + 1)
+    });
     // Both controlled native outputs can now start with their one shared real
     // renderer, without a second EGL context or making the targets collide.
     for (head, device) in bound.heads.iter().zip(&devices) {
@@ -4613,5 +4642,129 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(manager.install_applied(mixed, None));
     assert!(!bound.update_cursor_targets(&manager, &cursor));
     assert!(!cursor.is_hardware());
+    // Source scene callbacks schedule every output; seat disable first
+    // stops native outputs before the provider acknowledgement.
+    let requests = bound
+        .heads
+        .iter()
+        .map(|h| {
+            h.output
+                .runtime
+                .inspect(|d| d.scheduler().stats().requests)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    scene.root().notify_changed();
+    for (head, previous) in bound.heads.iter().zip(requests) {
+        assert!(
+            head.output
+                .runtime
+                .inspect(|d| d.scheduler().stats().requests)
+                .unwrap()
+                > previous
+        );
+    }
+    native_seat.set_active(false);
+    for (head, device) in bound.heads.iter().zip(&devices) {
+        assert!(!head.output.runtime.inspect(|d| d.enabled()).unwrap());
+        assert_eq!(commits(device).len(), 1); // no KMS after seat lost.
+    }
+    native_seat.set_active(true);
+    assert_eq!(invalidated.get(), 1);
+    assert!(
+        bound
+            .heads
+            .iter()
+            .all(|head| !head.output.runtime.inspect(|d| d.enabled()).unwrap())
+    );
     drop(writers);
+}
+
+struct ControlledNativeSeat {
+    active: Cell<bool>,
+    changes: lawn_toolkit::base::signal::Signal<bool>,
+}
+impl ControlledNativeSeat {
+    fn new() -> Self {
+        Self {
+            active: Cell::new(true),
+            changes: Default::default(),
+        }
+    }
+    fn set_active(&self, active: bool) {
+        self.active.set(active);
+        self.changes.emit(active);
+    }
+}
+impl lawn_compositor::backend::session::session::Session for ControlledNativeSeat {
+    fn seat_name(&self) -> String {
+        "seat0".into()
+    }
+    fn is_active(&self) -> bool {
+        self.active.get()
+    }
+    fn open_device(
+        &self,
+        _: &std::path::Path,
+    ) -> Option<lawn_compositor::backend::session::session::OpenedDevice> {
+        None
+    }
+    fn close_device(&self, _: lawn_compositor::backend::session::session::DeviceId) {}
+    fn open_device_owned(
+        &self,
+        _: &std::path::Path,
+    ) -> Result<
+        (
+            lawn_compositor::backend::session::session::DeviceId,
+            std::os::fd::OwnedFd,
+        ),
+        i32,
+    > {
+        Err(libc::ENODEV)
+    }
+    fn close_device_owned(
+        &self,
+        _: lawn_compositor::backend::session::session::DeviceId,
+        _: std::os::fd::OwnedFd,
+    ) {
+    }
+    fn with_device_fd(
+        &self,
+        _: lawn_compositor::backend::session::session::DeviceId,
+        _: &mut dyn FnMut(BorrowedFd<'_>),
+    ) -> bool {
+        false
+    }
+    fn switch_session(&self, _: i32) {}
+    fn active_changed(&self) -> &lawn_toolkit::base::signal::Signal<bool> {
+        &self.changes
+    }
+}
+
+#[test]
+fn source_native_seat_lost_inside_draw_refuses_kms_after_provider_disable() {
+    struct LoseSeat {
+        active: Rc<Cell<bool>>,
+        host: DrawHost,
+    }
+    impl OutputDrawHost for LoseSeat {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            self.active.set(false); // provider disabled during nested draw
+            self.host.render_attempt(req, prepared, controller)
+        }
+    }
+    let f = OutputFixture::new(true, true);
+    let mut driver = f.driver;
+    let mut host = LoseSeat {
+        active: f.session_active.clone(),
+        host: DrawHost::default(),
+    };
+    assert!(!driver.enable(&mut host));
+    assert!(commits(&f.device).is_empty());
+    assert!(!driver.enabled());
 }

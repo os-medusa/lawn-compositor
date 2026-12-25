@@ -1,0 +1,274 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Source native CompositorShell scene-change, seat and secure-presentation
+//! observers around the actual bound DRM output runtimes.
+use crate::{
+    backend::{
+        drm::{amdgpu_boost::AmdgpuBoost, drm_output_frames::OutputFrameEvent},
+        input::libinput_backend::LibinputBackend,
+        session::session::Session,
+    },
+    compositor::fence_watch::SurfaceDispatcher,
+    core::{
+        client_work::ClientWorkScope,
+        scene_sync::SceneSync,
+        session_policies::{GpuSleepPolicy, SecurePresentationRuntime, SecureScanoutPolicy},
+    },
+    display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
+    input::input_manager::InputManager,
+    scene::scene::Scene,
+    session::session_controller::SessionController,
+    wm::window_manager::WindowManager,
+};
+use lawn_toolkit::base::signal::{Signal, Subscription};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+
+pub struct NativeSessionContext {
+    pub seat: Rc<dyn Session>,
+    pub session: Rc<SessionController>,
+    pub manager: Rc<DisplayManager>,
+    pub compositor: SurfaceDispatcher,
+    pub scene: Rc<Scene>,
+    pub window_manager: Rc<WindowManager>,
+    pub input: Rc<InputManager>,
+    pub input_backend: Option<Rc<LibinputBackend>>,
+    pub scene_sync: Option<Rc<SceneSync>>,
+}
+pub struct NativeSessionRuntime {
+    pub outputs: Rc<NativeInitialOutputs>,
+    pub outputs_invalidated: Signal<()>,
+    context: NativeSessionContext,
+    boost: Weak<AmdgpuBoost>,
+    _secure_policy: Rc<SecureScanoutPolicy>,
+    _sleep_policy: Rc<GpuSleepPolicy>,
+    subscriptions: RefCell<Vec<Subscription>>,
+}
+impl NativeSessionRuntime {
+    pub fn attach(
+        outputs: Rc<NativeInitialOutputs>,
+        context: NativeSessionContext,
+        boost: Option<&Rc<AmdgpuBoost>>,
+    ) -> Rc<Self> {
+        let secure_policy = SecureScanoutPolicy::new(&context.session);
+        let runtime: Rc<dyn SecurePresentationRuntime> = outputs.clone();
+        secure_policy.set_runtime(Some(&runtime));
+        let sleep_policy = GpuSleepPolicy::new(&context.session);
+        sleep_policy.set_boost(boost);
+        if let Some(boost) = boost {
+            boost.set_active(context.seat.is_active());
+            boost.set_sleeping(context.session.is_sleeping());
+        }
+        if let Some(applied) = context.manager.applied() {
+            let session = context.session.clone();
+            context.compositor.mutate_when_idle(move |tree| {
+                session.set_display_configuration_in_tree(tree, &applied)
+            });
+        }
+        let this = Rc::new(Self {
+            outputs,
+            outputs_invalidated: Signal::default(),
+            context,
+            boost: boost.map_or_else(Weak::new, Rc::downgrade),
+            _secure_policy: secure_policy,
+            _sleep_policy: sleep_policy,
+            subscriptions: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&this);
+        this.context
+            .scene
+            .root()
+            .set_change_callback(Some(Rc::new(move || {
+                if let Some(this) = weak.upgrade() {
+                    if let Some(sync) = &this.context.scene_sync {
+                        sync.schedule();
+                    }
+                    let compositor_change = !ClientWorkScope::active()
+                        || this.context.window_manager.event_handler().is_dragging();
+                    for head in &this.outputs.heads {
+                        head.output.runtime.schedule_scene_change(compositor_change);
+                    }
+                }
+            })));
+        let weak = Rc::downgrade(&this);
+        let seat_change = this.context.seat.active_changed().connect(move |active| {
+            if let Some(this) = weak.upgrade() {
+                this.seat_active_changed(active);
+            }
+        });
+        this.subscriptions.borrow_mut().push(seat_change);
+        for head in &this.outputs.heads {
+            let weak = Rc::downgrade(&this);
+            let secure = head
+                .output
+                .binding
+                .securely_presented
+                .connect(move |output| {
+                    if let Some(this) = weak.upgrade() {
+                        let session = this.context.session.clone();
+                        let output = output.clone();
+                        this.context.compositor.mutate_when_idle(move |tree| {
+                            session.notify_output_presented_in_tree(tree, &output)
+                        });
+                    }
+                });
+            let weak = Rc::downgrade(&this);
+            let boost = head.output.runtime.events().connect(move |event| {
+                if matches!(event, OutputFrameEvent::CompositorFrameDrawn) {
+                    if let Some(boost) = weak.upgrade().and_then(|this| this.boost.upgrade()) {
+                        boost.compositor_frame();
+                    }
+                }
+            });
+            this.subscriptions.borrow_mut().extend([secure, boost]);
+        }
+        if let Some(sync) = &this.context.scene_sync {
+            let weak = Rc::downgrade(sync);
+            let repaint = this.context.compositor.read(|tree| {
+                tree.repaint_needed.connect(move |_| {
+                    if let Some(sync) = weak.upgrade() {
+                        sync.schedule();
+                    }
+                })
+            });
+            this.subscriptions.borrow_mut().push(repaint);
+        }
+        this
+    }
+    fn seat_active_changed(&self, active: bool) {
+        if let Some(boost) = self.boost.upgrade() {
+            boost.set_active(active);
+        }
+        if active {
+            // Source output reprobe/transaction listener handles re-enable.
+            self.outputs_invalidated.emit(());
+        } else {
+            for head in &self.outputs.heads {
+                head.output.runtime.disable();
+            }
+            let seat = self.context.input.seat().clone();
+            let scene = self.context.scene.clone();
+            self.context.compositor.mutate_when_idle(move |tree| {
+                seat.drag().cancel(tree);
+                scene.retire_closing();
+            });
+        }
+        if let Some(input) = &self.context.input_backend {
+            input.set_active(active);
+        }
+    }
+}
+impl Drop for NativeSessionRuntime {
+    fn drop(&mut self) {
+        self.context.scene.root().set_change_callback(None);
+        for head in &self.outputs.heads {
+            head.output.runtime.disable();
+        }
+    }
+}
+
+/// The source backend is retained until after the output/session runtime.
+pub struct NativeBackendSession {
+    pub runtime: Rc<NativeSessionRuntime>,
+    pub backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+}
+pub struct NativeBackendSessionDependencies {
+    pub session: Rc<SessionController>,
+    pub manager: Rc<DisplayManager>,
+    pub compositor: SurfaceDispatcher,
+    pub scene: Rc<Scene>,
+    pub window_manager: Rc<WindowManager>,
+    pub input: Rc<InputManager>,
+    pub cursor: Rc<crate::cursor::cursor::Cursor>,
+    pub event_loop: Rc<lawn_toolkit::base::event_loop::EventLoop>,
+    pub scene_sync: Option<Rc<SceneSync>>,
+}
+impl NativeBackendSession {
+    /// Bind the source startup outputs, session and native input. Native
+    /// display transaction/application and global installation are separate
+    /// source phases; this function does not modeset or advertise them.
+    pub fn bind(
+        mut backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+        dependencies: NativeBackendSessionDependencies,
+        instance: &str,
+        persistent_keys: &[String],
+        experimental_hdr_enabled: bool,
+        initial_color: crate::render::color_transform::ColorTransform,
+        mut callbacks: impl FnMut(
+            &crate::compositor::output::Output,
+        ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks,
+    ) -> std::io::Result<Self> {
+        use crate::display::{
+            native_initial_outputs::{NativeInitialDependencies, bind_initial_native_outputs},
+            native_scene_output::SceneOutputContext,
+            output_frame_binding::FrameTokens,
+        };
+        let d = dependencies;
+        let context = SceneOutputContext {
+            renderer: backend.renderer.clone(),
+            scene: d.scene.clone(),
+            manager: d.manager.clone(),
+            compositor: d.compositor.clone(),
+            tokens: Rc::new(FrameTokens::default()),
+            event_loop: d.event_loop.clone(),
+        };
+        let secure = d
+            .session
+            .secure_container()
+            .map(|container| Rc::downgrade(&container));
+        let outputs = Rc::new(bind_initial_native_outputs(
+            std::mem::take(&mut backend.heads),
+            NativeInitialDependencies {
+                context: &context,
+                input: &d.input,
+                window_manager: &d.window_manager,
+                cursor: &d.cursor,
+            },
+            instance,
+            persistent_keys,
+            experimental_hdr_enabled,
+            d.session.is_blocked(),
+            initial_color,
+            |model| {
+                let mut callbacks = callbacks(model);
+                let secure = secure.clone();
+                callbacks.secure_content_settled = Some(Rc::new(move |time| {
+                    secure
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .is_none_or(|container| container.is_settled(time))
+                }));
+                callbacks
+            },
+        )?);
+        let input_backend = LibinputBackend::create(
+            backend.session.clone(),
+            d.input.clone(),
+            d.compositor.clone(),
+            d.event_loop.clone(),
+        );
+        if input_backend.is_none() {
+            crate::core::logging::cf_input().log(crate::core::logging::LogLevel::Warning, |log| {
+                log.append("Continuing without input devices");
+            });
+        }
+        let runtime = NativeSessionRuntime::attach(
+            outputs,
+            NativeSessionContext {
+                seat: backend.session.clone(),
+                session: d.session,
+                manager: d.manager,
+                compositor: d.compositor,
+                scene: d.scene,
+                window_manager: d.window_manager,
+                input: d.input,
+                input_backend,
+                scene_sync: d.scene_sync,
+            },
+            backend.primary.boost_handle(),
+        );
+        Ok(Self { runtime, backend })
+    }
+}

@@ -228,6 +228,9 @@ impl NativeBackendDevice {
             fd,
         })
     }
+    pub(crate) fn boost_handle(&self) -> Option<&Rc<AmdgpuBoost>> {
+        self.boost.as_ref()
+    }
     pub fn boost(&self) -> Option<&AmdgpuBoost> {
         self.boost.as_deref()
     }
