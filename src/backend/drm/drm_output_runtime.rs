@@ -16,6 +16,10 @@ use std::{
     time::Duration,
 };
 
+enum SecureChange {
+    Policy(bool),
+    Withdraw,
+}
 struct Inner {
     driver: RefCell<DrmOutputFrames>,
     host: RefCell<Box<dyn OutputDrawHost>>,
@@ -26,6 +30,7 @@ struct Inner {
     timeout_due: Cell<bool>,
     disable_requested: Cell<bool>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
+    secure_changes: RefCell<VecDeque<SecureChange>>,
     events: Signal<OutputFrameEvent>,
     event_queue: RefCell<VecDeque<OutputFrameEvent>>,
     emitting: Cell<bool>,
@@ -98,6 +103,15 @@ impl Inner {
             Err(error) => *self.last_error.borrow_mut() = Some(error),
         }
     }
+    fn drain_secure_changes(&self, driver: &mut DrmOutputFrames) {
+        let changes = std::mem::take(&mut *self.secure_changes.borrow_mut());
+        for change in changes {
+            match change {
+                SecureChange::Policy(secure) => driver.set_secure_scanout(secure),
+                SecureChange::Withdraw => driver.withdraw_secure_presentation(),
+            }
+        }
+    }
     fn service(self: &Rc<Self>) {
         // A scene, presentation or host callback may reenter the loop.
         // Queue requests/records, then drain after the outer draw/commit
@@ -109,7 +123,9 @@ impl Inner {
             if self.disable_requested.replace(false) {
                 driver.disable();
             }
+            self.drain_secure_changes(&mut driver);
             driver.dispatch_events();
+            self.drain_secure_changes(&mut driver);
             if self.timeout_due.replace(false) {
                 driver.on_flip_timeout();
             }
@@ -126,13 +142,16 @@ impl Inner {
                     break;
                 }
             }
-            // A host or presentation callback can queue further requests while
-            // the driver is borrowed. Drain them after the scheduler snapshot.
+            // A secure phase may change in a render callback. Withdraw
+            // accepted/pending/queued frame security before processing flips
+            // and before emitting any presentation event to the session.
+            self.drain_secure_changes(&mut driver);
             driver.dispatch_events();
             if !self.disable_requested.get()
                 && !self.timeout_due.get()
                 && !self.wakeup_due.get()
                 && self.pending_requests.borrow().is_empty()
+                && self.secure_changes.borrow().is_empty()
             {
                 break;
             }
@@ -191,6 +210,7 @@ impl DrmOutputRuntime {
             timeout_due: Cell::new(false),
             disable_requested: Cell::new(false),
             pending_requests: RefCell::default(),
+            secure_changes: RefCell::default(),
             events: Signal::default(),
             event_queue: RefCell::default(),
             emitting: Cell::new(false),
@@ -233,6 +253,31 @@ impl DrmOutputRuntime {
             .borrow_mut()
             .push((reason, full_repaint));
         self.0.service();
+    }
+    pub fn set_secure_scanout(&self, secure: bool) {
+        self.0
+            .secure_changes
+            .borrow_mut()
+            .push_back(SecureChange::Policy(secure));
+        self.0.service();
+    }
+    pub fn withdraw_secure_presentation(&self) {
+        self.0
+            .secure_changes
+            .borrow_mut()
+            .push_back(SecureChange::Withdraw);
+        self.0.service();
+    }
+    /// A pending policy transition or a reentrant draw cannot certify a
+    /// presentation to the session until the output owner has drained it.
+    pub fn last_presented_secure(&self) -> bool {
+        if !self.0.secure_changes.borrow().is_empty() {
+            return false;
+        }
+        self.0
+            .driver
+            .try_borrow()
+            .is_ok_and(|driver| driver.last_presented_secure())
     }
     pub fn disable(&self) {
         self.0.disable_requested.set(true);

@@ -2932,3 +2932,12 @@ readiness, capture/control and graphics-dependent globals remain pending.
 This closes the source frame-ownership/barrier discrepancy, but session
 observer wiring, HDR suspension/restoration and physical DRM verification
 are separate work. Tests use controlled fake KMS, not physical output.
+
+## Stage 216 — Native DRM runtime secure policy ordering
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (secure policy and explicit withdrawal) | src/backend/drm/drm_output_runtime.rs | Apply source secure scanout and presentation withdrawal on the existing output event loop. Queue policy changes during reentrant rendering and invalidate stale frame security before processing flips or publishing frame events. A pending/reentrant policy transition cannot certify secure presentation. |
+| Native runtime regression | tests/drm_framebuffer.rs | Fake KMS with actual loop/page flip cookie; a render callback requests secure withdrawal while driver is borrowed, stale frame cannot certify presentation, subsequent new secure frame does, redundant same-value setting is a no-op. |
+
+No physical DRM, HDR transition, or full session-to-DRM host verification.

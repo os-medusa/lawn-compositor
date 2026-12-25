@@ -3275,3 +3275,63 @@ fn source_secure_transition_forces_redraw_and_rejects_stale_flip_without_scene_d
     f.flip(5, 5);
     assert!(!f.driver.last_presented_secure());
 }
+
+#[test]
+fn native_runtime_reentrant_secure_withdrawal_precedes_stale_page_flip() {
+    struct SecureReentrant {
+        weak: Rc<RefCell<Option<WeakDrmOutputRuntime>>>,
+        withdraw: Rc<Cell<bool>>,
+        observed: Rc<Cell<bool>>,
+        host: DrawHost,
+    }
+    impl OutputDrawHost for SecureReentrant {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            if self.withdraw.replace(false) {
+                let runtime = self
+                    .weak
+                    .borrow()
+                    .as_ref()
+                    .and_then(WeakDrmOutputRuntime::upgrade)
+                    .unwrap();
+                // Render callback runs while the driver is mutably borrowed.
+                // The actual source phase invalidation must not be lost.
+                runtime.withdraw_secure_presentation();
+                self.observed.set(!runtime.last_presented_secure());
+            }
+            self.host.render_attempt(req, prepared, controller)
+        }
+    }
+    let weak = Rc::new(RefCell::new(None));
+    let withdraw = Rc::new(Cell::new(false));
+    let observed = Rc::new(Cell::new(false));
+    let f = NativeRuntimeFixture::new(SecureReentrant {
+        weak: weak.clone(),
+        withdraw: withdraw.clone(),
+        observed: observed.clone(),
+        host: DrawHost::default(),
+    });
+    weak.replace(Some(f.runtime.downgrade()));
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    f.runtime.set_secure_scanout(true);
+    f.drive_to_commit(2);
+    f.flip(2, 2);
+    assert!(f.runtime.last_presented_secure());
+    withdraw.set(true);
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.drive_to_commit(3);
+    assert!(observed.get());
+    f.flip(3, 3);
+    assert!(!f.runtime.last_presented_secure());
+    f.drive_to_commit(4);
+    f.flip(4, 4);
+    assert!(f.runtime.last_presented_secure());
+    f.runtime.set_secure_scanout(true);
+    assert!(f.runtime.last_presented_secure());
+    assert!(f.runtime.take_error().is_none());
+}
