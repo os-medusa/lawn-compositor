@@ -111,6 +111,7 @@ fn locale_format_field(letter: char, count: usize) -> Option<String> {
         'h' | 'K' => "h".repeat(count.min(2)),
         'H' | 'k' => "H".repeat(count.min(2)),
         'm' => "m".repeat(count.min(2)),
+        's' => "s".repeat(count.min(2)),
         'a' | 'b' | 'B' => "Ap".into(),
         _ => return None,
     })
@@ -173,27 +174,55 @@ pub fn shows_seconds(format: &str) -> bool {
     false
 }
 pub fn pattern(locale_name: &str, twenty_four_hour: bool) -> String {
+    pattern_with_options(locale_name, twenty_four_hour, true, false)
+}
+/// Source e6f5c43 supports optional date and seconds independently.
+pub fn pattern_with_options(
+    locale_name: &str,
+    twenty_four_hour: bool,
+    show_date: bool,
+    show_seconds: bool,
+) -> String {
     static ICU: OnceLock<Option<Icu>> = OnceLock::new();
     if let Some(generator) = ICU
         .get_or_init(Icu::load)
         .as_ref()
         .and_then(|icu| Generator::open(icu, locale_name))
     {
-        if let (Some(date), Some(time)) = (
-            generator.best_pattern("EEEMMMd"),
-            generator.best_pattern(if twenty_four_hour { "Hmm" } else { "hmm" }),
-        ) {
-            let date = to_locale_format(&date);
-            let time = to_locale_format(&time);
-            if !date.is_empty() && !time.is_empty() {
+        let skeleton = match (twenty_four_hour, show_seconds) {
+            (true, true) => "Hmmss",
+            (true, false) => "Hmm",
+            (false, true) => "hmmss",
+            (false, false) => "hmm",
+        };
+        if let Some(time) = generator
+            .best_pattern(skeleton)
+            .map(|time| to_locale_format(&time))
+            .filter(|time| !time.is_empty())
+        {
+            if !show_date {
+                return time;
+            }
+            if let Some(date) = generator
+                .best_pattern("EEEMMMd")
+                .map(|date| to_locale_format(&date))
+                .filter(|date| !date.is_empty())
+            {
                 return format!("{date}  {time}");
             }
         }
     }
-    if twenty_four_hour {
-        "ddd MMM d  HH:mm"
+    let mut fallback = if show_date {
+        "ddd MMM d  ".to_owned()
     } else {
-        "ddd MMM d  h:mm AP"
+        String::new()
+    };
+    fallback.push_str(if twenty_four_hour { "HH:mm" } else { "h:mm" });
+    if show_seconds {
+        fallback.push_str(":ss");
     }
-    .into()
+    if !twenty_four_hour {
+        fallback.push_str(" AP");
+    }
+    fallback
 }

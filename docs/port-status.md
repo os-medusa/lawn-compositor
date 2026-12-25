@@ -2438,3 +2438,18 @@ still; desktop and secure lock must share that still and existing cache.
 The shared Core parser/selector and local time/theme/file-watch/session seam
 are pending, not raw HEIC import or network location. Overview/display owner
 and actual D-Bus service transport remain separate.
+
+## Stage 177 — Exact source pin correction and Medusa managed asset selector
+
+| Source | Rust | Status |
+|---|---|
+| e6f5c43 src/shell/menubar/clock_format.cpp/.h | src/shell/menubar/clock_format.rs | Restores pinned date toggle and second token/skeleton (Hmmss/hmmss), optional date and exact fallback combinations. Default two-argument wrapper preserves existing source-default behavior. Actual ICU regional pattern regression. |
+| Medusa Core 215bb9d1428812b260df332c0f0659846a905a07 cutefish-services/appearance/include/medusa/wallpaper/heic_asset.h (blob 76b78dc811167118f0f576134c07a74db43c3a77, BSD-3-Clause) | src/shell/wallpaper/managed_heic_asset.rs | Faithful managed cover/owner/marker and bounded TSV parser, poster IDs, phase/time/light/dark validation, local civil-time selector and original solar ephemeris/dot-product ranking, missing/nonregular poster fallback. No raw HEIC decoder, persistence or network location. Scoped localtime_r only. |
+| Source selector and clock regression | src/shell/wallpaper/managed_heic_asset.rs; tests/menubar_clock_format.rs | Isolated synthetic registered metadata with theme, circular local phase, solar override/invalid coordinates, missing/symlink still and malformed/unregistered cover; pinned actual ICU date/seconds options and fallback. |
+
+The dynamic owner is still partial: keep registered selection separate from
+displayed still, implement source file watchers/timer/sleep/resume and broken
+poster fallback, and wire the same existing cache/picture identity into the
+secure lock. Converge this selector with the shared Rust Core implementation
+when available. The exact source reference and remaining revalidation list
+are recorded in [source-reference-audit.md](source-reference-audit.md).

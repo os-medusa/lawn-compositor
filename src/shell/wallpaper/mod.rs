@@ -6,3 +6,5 @@ pub mod wallpaper_cache_files;
 pub mod wallpaper_cache;
 
 pub mod wallpaper;
+
+pub mod managed_heic_asset;

@@ -519,8 +519,8 @@ src/shell/menubar/battery.cpp	pending	-
 src/shell/menubar/battery.h	pending	-
 src/shell/menubar/brightness.cpp	pending	-
 src/shell/menubar/brightness.h	pending	-
-src/shell/menubar/clock_format.cpp	implemented	src/shell/menubar/clock_format.rs — source native ICU skeleton generation and format syntax, actual ICU patterns; Toolkit DateTime label integration remains separate
-src/shell/menubar/clock_format.h	implemented	src/shell/menubar/clock_format.rs — pattern, conversion, seconds
+src/shell/menubar/clock_format.cpp	implemented	src/shell/menubar/clock_format.rs — exact pinned ICU date/seconds options, skeleton and format syntax, actual ICU patterns; Toolkit DateTime label integration separate
+src/shell/menubar/clock_format.h	implemented	src/shell/menubar/clock_format.rs — pinned pattern date/seconds options, conversion, seconds
 src/shell/menubar/dbus_menu.cpp	pending	-
 src/shell/menubar/dbus_menu.h	pending	-
 src/shell/menubar/device_usage.cpp	pending	-
@@ -641,8 +641,8 @@ src/shell/shell_window.cpp	partial	src/shell/shell_window_frame.rs + src/composi
 src/shell/shell_window.h	partial	src/shell/shell_window_frame.rs + shell_window_surface.rs — render and native role/lifetime fields; actual Toolkit EmbeddedWindow state/scale, activation observation and real panel buffer, actual GPUI host pending
 src/shell/wallpaper/bar_backdrop.cpp	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
 src/shell/wallpaper/bar_backdrop.h	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
-src/shell/wallpaper/wallpaper.cpp	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed Core dynamic phases/shared secure lock, Appearance transport/overview pending
-src/shell/wallpaper/wallpaper.h	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed Core dynamic phases/shared secure lock, Appearance transport/overview pending
+src/shell/wallpaper/wallpaper.cpp	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed Core selector implemented in managed_heic_asset.rs; dynamic owner/shared secure lock, Appearance transport/overview pending
+src/shell/wallpaper/wallpaper.h	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed Core selector implemented in managed_heic_asset.rs; dynamic owner/shared secure lock, Appearance transport/overview pending
 src/shell/wallpaper/wallpaper_cache.cpp	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — native decode/CFWP, shared async request and native picture MRU/expiry
 src/shell/wallpaper/wallpaper_cache.h	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — source cache API, shared native picture and weak request/expiry state
 src/shell/window_renderer.cpp	partial	src/shell/window_renderer.rs — scheduling and batch; actual toolkit/renderer host pending

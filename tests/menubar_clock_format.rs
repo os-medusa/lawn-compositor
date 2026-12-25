@@ -30,3 +30,36 @@ fn source_clock_seconds_only_unquoted() {
     assert!(shows_seconds("H:mm:ss"));
     assert!(shows_seconds("'a''b' s"));
 }
+
+#[test]
+fn source_pinned_clock_date_and_seconds_respect_regional_clock() {
+    use lawn_compositor::shell::menubar::clock_format::pattern_with_options;
+    assert_eq!(
+        pattern_with_options("en_US", false, false, false),
+        "h':'mm'\u{202f}'Ap"
+    );
+    assert_eq!(
+        pattern_with_options("en_US", false, false, true),
+        "h':'mm':'ss'\u{202f}'Ap"
+    );
+    assert_eq!(
+        pattern_with_options("en_US", true, false, true),
+        "HH':'mm':'ss"
+    );
+    let chinese = pattern_with_options("zh_CN", false, true, false);
+    assert_eq!(
+        pattern_with_options("zh_CN", false, true, true),
+        format!("{chinese}':'ss")
+    );
+    assert!(shows_seconds(&pattern_with_options(
+        "en_US", true, true, true
+    )));
+    assert_eq!(
+        pattern_with_options("bad\0locale", false, false, true),
+        "h:mm:ss AP"
+    );
+    assert_eq!(
+        pattern_with_options("bad\0locale", true, true, true),
+        "ddd MMM d  HH:mm:ss"
+    );
+}
