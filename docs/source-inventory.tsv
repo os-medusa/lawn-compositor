@@ -267,8 +267,8 @@ src/input/types.cpp	implemented	src/input/types.rs — source button flags, mono
 src/input/types.h	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
 src/input/xkb_tracker.cpp	implemented	src/input/xkb_tracker.rs — native xkbcommon 0.8.0 (same as Smithay), shared keymap, group/layout/lock handling, effective/base/shifted/Latin shortcut syms and keystroke; tested real layouts
 src/input/xkb_tracker.h	implemented	src/input/xkb_tracker.rs — native xkbcommon 0.8.0 (same as Smithay), shared keymap, group/layout/lock handling, effective/base/shifted/Latin shortcut syms and keystroke; tested real layouts
-src/ipc/display_config_service.cpp	pending	-
-src/ipc/display_config_service.h	pending	-
+src/ipc/display_config_service.cpp	ported	src/ipc/display_config_service.rs; local_dispatch.rs — native Toolkit/zbus interface, exact source authorization, display transaction/preview/signal, docked mode, Night Light, HDR color diagnostics
+src/ipc/display_config_service.h	ported	src/ipc/display_config_service.rs; local_dispatch.rs — native Toolkit/zbus interface, exact source authorization, display transaction/preview/signal, docked mode, Night Light, HDR color diagnostics
 src/ipc/display_dbus_types.cpp	ported	src/ipc/display_dbus_types.rs — exact legacy zvariant tuples, native state and raw enum conversion, result and preview payloads
 src/ipc/display_dbus_types.h	ported	src/ipc/display_dbus_types.rs — exact legacy zvariant tuples, native state and raw enum conversion, result and preview payloads
 src/main.cpp	pending	-
@@ -916,7 +916,7 @@ tests/decoration_test.cpp	partial	tests/shadow_geometry.rs, tests/window_visual_
 tests/desk_switch_node_test.cpp	pending	-
 tests/desk_switch_pixel_test.cpp	pending	-
 tests/desks_test.cpp	partial	tests/wm_activation.rs — inactive-desk activation eligibility and MRU deprioritization; actual desktop manager pending
-tests/display_config_service_test.cpp	pending	-
+tests/display_config_service_test.cpp	ported	src/ipc/display_config_service_tests.rs — authenticated in-process native D-Bus methods/signatures/introspection, owner disconnect, both signal orderings, Night Light, docked power and HDR diagnostics; no physical hardware
 tests/display_configuration_controller_test.cpp	ported	tests/display_configuration_controller.rs; tests/display_configurator.rs — original transaction tests including owner, timeout, stale/invalidation, mode/color/mirror, rollback on persistence failure; deliberate global power unchanged
 tests/display_configuration_validator_test.cpp	ported	tests/display_configuration_validator.rs — mixed scale/rotation, stale/unknown/mode/disabled, raw enum rejection, different-mode mirror and property validation
 tests/display_layout_test.cpp	ported	tests/display_layout.rs — original negative coordinates/clamping, reroot, cycles/missing/overlap, single output and oversized safe rejection

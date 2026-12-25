@@ -1,0 +1,880 @@
+// Copyright 2018 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE.chromium file.
+//
+// Upstream: chromium/src/ash/display/cros_display_config.h/.cc
+// Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
+#![allow(non_snake_case)] // Preserve source D-Bus argument names in introspection.
+use super::{
+    display_dbus_types as wire,
+    local_dispatch::{LocalEndpoint, LocalProxy},
+};
+use crate::display::{
+    display_configuration_controller::DisplayConfigurationController,
+    display_manager::DisplayManager,
+    display_types::*,
+    hdr_state::{HdrOutputState, HdrRequestResult},
+    native_display_delegate::PowerState,
+};
+use futures_lite::StreamExt;
+use lawn_toolkit::base::{
+    dbus::{Connection, Match, MatchRule, Object},
+    event_loop::EventLoop,
+    json::Value,
+    signal::Subscription,
+    uuid::Uuid,
+};
+use std::{
+    cell::RefCell,
+    fmt,
+    rc::{Rc, Weak},
+};
+use zbus::{
+    message::Header,
+    names::ErrorName,
+    object_server::{ResponseDispatchNotifier, SignalEmitter},
+};
+pub const PATH: &str = "/org/cutefish/DisplayConfig1";
+pub const INTERFACE: &str = "org.cutefish.DisplayConfig1";
+const UNAUTHORIZED: &str = "org.cutefish.DisplayConfig1.Error.Unauthorized";
+const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+const STALE: &str = "org.cutefish.DisplayConfig1.Error.StaleConfiguration";
+#[derive(Debug, Clone)]
+pub struct ServiceError {
+    pub name: &'static str,
+    pub message: String,
+}
+impl ServiceError {
+    fn new(name: &'static str, message: &str) -> Self {
+        Self {
+            name,
+            message: message.into(),
+        }
+    }
+    fn unavailable() -> Self {
+        Self::new(
+            "org.freedesktop.DBus.Error.Failed",
+            "Display service is unavailable",
+        )
+    }
+}
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.name, self.message)
+    }
+}
+impl std::error::Error for ServiceError {}
+impl zbus::DBusError for ServiceError {
+    fn create_reply(&self, call: &Header<'_>) -> zbus::Result<zbus::Message> {
+        zbus::Message::error(call, self.name())?.build(&(self.message.as_str(),))
+    }
+    fn name(&self) -> ErrorName<'_> {
+        ErrorName::try_from(self.name).expect("source error name")
+    }
+    fn description(&self) -> Option<&str> {
+        Some(&self.message)
+    }
+}
+type Result<T> = std::result::Result<T, ServiceError>;
+pub type NightLightHandler = Rc<dyn Fn(f64, u32)>;
+pub type ReadHdr = Rc<dyn Fn(&DisplayId) -> HdrOutputState>;
+pub type WriteHdr = Rc<dyn Fn(&DisplayId, bool) -> HdrRequestResult>;
+pub struct DisplayConfigService {
+    manager: Rc<DisplayManager>,
+    controller: Rc<DisplayConfigurationController>,
+    session_active: Rc<dyn Fn() -> bool>,
+    endpoint: RefCell<Option<LocalEndpoint<Self>>>,
+    connection: RefCell<Option<Connection>>,
+    service_name: RefCell<String>,
+    object: RefCell<Option<Object<WireService>>>,
+    owner_changes: RefCell<Match>,
+    _subscriptions: Vec<Subscription>,
+    night_light: RefCell<Option<NightLightHandler>>,
+    read_hdr: RefCell<Option<ReadHdr>>,
+    write_hdr: RefCell<Option<WriteHdr>>,
+}
+fn unavailable_hdr() -> HdrOutputState {
+    HdrOutputState {
+        detail: "HDR is unavailable on this backend".into(),
+        ..Default::default()
+    }
+}
+fn object<const N: usize>(items: [(&str, Value); N]) -> Value {
+    Value::object(
+        items
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect(),
+    )
+}
+fn text(value: impl Into<String>) -> Value {
+    Value::String(value.into())
+}
+fn number(value: i32) -> Value {
+    Value::Number(f64::from(value))
+}
+impl DisplayConfigService {
+    pub fn new(
+        ev: &Rc<EventLoop>,
+        manager: Rc<DisplayManager>,
+        controller: Rc<DisplayConfigurationController>,
+        session_active: Rc<dyn Fn() -> bool>,
+    ) -> Rc<Self> {
+        let this = Rc::new_cyclic(|weak: &Weak<Self>| {
+            let w = weak.clone();
+            let changed = manager
+                .displays_changed
+                .connect(move |(generation, revision)| {
+                    if let Some(this) = w.upgrade() {
+                        this.emit("StateChanged", &(generation, revision));
+                    }
+                });
+            let w = weak.clone();
+            let preview = controller
+                .preview_changed
+                .connect(move |(token, deadline)| {
+                    if let Some(this) = w.upgrade() {
+                        this.emit(
+                            "PreviewChanged",
+                            &wire::preview_changed(&this.manager, token, deadline),
+                        );
+                    }
+                });
+            let w = weak.clone();
+            let operation = controller
+                .operation_finished
+                .connect(move |(token, result)| {
+                    if let Some(this) = w.upgrade() {
+                        this.emit(
+                            "OperationFinished",
+                            &wire::operation_finished(&this.manager, token, result),
+                        );
+                    }
+                });
+            Self {
+                manager,
+                controller,
+                session_active,
+                endpoint: RefCell::default(),
+                connection: RefCell::default(),
+                service_name: RefCell::default(),
+                object: RefCell::default(),
+                owner_changes: RefCell::default(),
+                _subscriptions: vec![changed, preview, operation],
+                night_light: RefCell::default(),
+                read_hdr: RefCell::default(),
+                write_hdr: RefCell::default(),
+            }
+        });
+        this.endpoint
+            .replace(Some(LocalEndpoint::register(&this, ev)));
+        this
+    }
+    pub fn register_service(&self, connection: Connection, service_name: &str) -> bool {
+        self.register_service_inner(connection, service_name, "org.freedesktop.DBus")
+    }
+    // The nonproduction authority address is only used by the authenticated
+    // in-process peer tests. Production always queries dbus-daemon.
+    fn register_service_inner(
+        &self,
+        connection: Connection,
+        service_name: &str,
+        authority: &str,
+    ) -> bool {
+        if service_name.is_empty() || self.object.borrow().is_some() {
+            return false;
+        }
+        let proxy = self.endpoint.borrow().as_ref().unwrap().proxy();
+        let interface = WireService {
+            local: proxy.clone(),
+            connection: connection.clone(),
+            authority: authority.into(),
+        };
+        let Ok(object) = async_io::block_on(Object::publish(&connection, PATH, interface)) else {
+            return false;
+        };
+        self.connection.replace(Some(connection.clone()));
+        self.object.replace(Some(object));
+        self.service_name.replace(service_name.into());
+        let owned = async_io::block_on(connection.request_name(service_name)).unwrap_or(false);
+        let rule = MatchRule {
+            sender: authority.into(),
+            path: "/org/freedesktop/DBus".into(),
+            interface: "org.freedesktop.DBus".into(),
+            member: "NameOwnerChanged".into(),
+            ..Default::default()
+        };
+        if let Ok(mut stream) = async_io::block_on(connection.subscribe(&rule)) {
+            let slot = connection.spawn(async move {
+                while let Some(Ok(message)) = stream.next().await {
+                    if let Ok((name, old_owner, new_owner)) =
+                        message.body().deserialize::<(String, String, String)>()
+                        && !old_owner.is_empty()
+                        && new_owner.is_empty()
+                    {
+                        proxy.post(move |service| service.controller.owner_disconnected(&name));
+                    }
+                }
+            });
+            drop(self.owner_changes.replace(slot));
+        }
+        owned
+    }
+    pub fn set_night_light_handler(&self, handler: Option<NightLightHandler>) {
+        self.night_light.replace(handler);
+    }
+    pub fn set_hdr_handlers(&self, read: Option<ReadHdr>, write: Option<WriteHdr>) {
+        self.read_hdr.replace(read);
+        self.write_hdr.replace(write);
+    }
+    fn read_hdr(&self, id: &DisplayId) -> HdrOutputState {
+        let read = self.read_hdr.borrow().clone();
+        read.map_or_else(unavailable_hdr, |read| read(id))
+    }
+    fn emit<B: serde::Serialize + zbus::zvariant::DynamicType>(&self, member: &str, body: &B) {
+        let connection = self.connection.borrow().clone();
+        if let Some(connection) = connection {
+            // Source emits the synchronous rejection/result before method reply.
+            let _ = async_io::block_on(connection.emit_signal(PATH, INTERFACE, member, body));
+        }
+    }
+    pub fn notify_output_color_changed(&self, id: String) {
+        self.emit("OutputColorChanged", &(id,));
+    }
+    fn reject(&self, code: DisplayErrorCode, message: &str) -> String {
+        let token = format!("rejected-{}", Uuid::generate());
+        let result = ConfigurationResult {
+            error: DisplayError {
+                code,
+                message: message.into(),
+                affected_displays: vec![],
+            },
+            ..Default::default()
+        };
+        self.emit(
+            "OperationFinished",
+            &wire::operation_finished(&self.manager, token.clone(), result),
+        );
+        token
+    }
+    fn authorize(&self, uid: Option<u32>, require_active: bool) -> Result<()> {
+        if require_active && !(self.session_active)() {
+            return Err(ServiceError::new(
+                UNAUTHORIZED,
+                "The graphical session is inactive",
+            ));
+        }
+        if uid != Some(rustix::process::getuid().as_raw()) {
+            return Err(ServiceError::new(
+                UNAUTHORIZED,
+                "The caller does not own this user session",
+            ));
+        }
+        Ok(())
+    }
+    fn set_power(&self, values: Vec<String>, state: u32) -> String {
+        let state = match state {
+            0 => PowerState::On,
+            1 => PowerState::Off,
+            2 => PowerState::Suspend,
+            _ => {
+                return self.reject(
+                    DisplayErrorCode::UnsupportedProperty,
+                    "The display power state is invalid",
+                );
+            }
+        };
+        self.controller.set_power(
+            &values.into_iter().map(DisplayId::new).collect::<Vec<_>>(),
+            state,
+        )
+    }
+    fn docked_lid(&self, closed: bool) -> String {
+        let Some(hardware) = self.manager.hardware() else {
+            return self.reject(
+                DisplayErrorCode::Unavailable,
+                "Display hardware is unavailable",
+            );
+        };
+        let applied = self.manager.applied();
+        if closed && applied.is_none() {
+            return self.reject(DisplayErrorCode::Busy, "A display change is in progress");
+        }
+        let mut internal = vec![];
+        let mut usable_external = false;
+        for physical in &hardware.displays {
+            if physical.connection_type == DisplayConnectionType::Internal {
+                internal.push(physical.session_id.clone());
+            } else if closed && let Some(applied) = &applied {
+                usable_external |= applied
+                    .logical_displays
+                    .iter()
+                    .any(|logical| logical.has_destination(&physical.session_id));
+            }
+        }
+        // Ordinary SetDisplayPower([]) deliberately means every display.
+        // Docked mode must never forward this empty target list.
+        if internal.is_empty() {
+            return self.reject(
+                DisplayErrorCode::UnsupportedProperty,
+                "No internal display is available for docked mode",
+            );
+        }
+        if closed && !usable_external {
+            return self.reject(
+                DisplayErrorCode::NoEnabledOutput,
+                "No active external display is available for docked mode",
+            );
+        }
+        self.controller.set_power(
+            &internal,
+            if closed {
+                PowerState::Off
+            } else {
+                PowerState::On
+            },
+        )
+    }
+    fn get_hdr_state(&self) -> Vec<wire::HdrState> {
+        self.manager.hardware().map_or(vec![], |hardware| {
+            hardware
+                .displays
+                .iter()
+                .map(|output| {
+                    wire::hdr_to_wire(&output.session_id, &self.read_hdr(&output.session_id))
+                })
+                .collect()
+        })
+    }
+    fn get_output_color_state(&self) -> String {
+        let hardware = self.manager.hardware();
+        let requested = self.controller.current_request();
+        let mut outputs = vec![];
+        if let Some(hardware) = &hardware {
+            for output in &hardware.displays {
+                let state = self.read_hdr(&output.session_id);
+                let legacy = wire::hdr_to_wire(&output.session_id, &state);
+                let color = requested
+                    .as_ref()
+                    .and_then(|requested| {
+                        requested
+                            .displays
+                            .iter()
+                            .find(|request| request.display == output.session_id)
+                    })
+                    .and_then(|request| request.color)
+                    .unwrap_or(output.color);
+                outputs.push(object([
+                    ("id", text(output.session_id.value())),
+                    ("connector", text(&output.connector_name)),
+                    ("supported", Value::Bool(state.supported)),
+                    ("requested", Value::Bool(state.requested || color.hdr)),
+                    ("active", Value::Bool(state.active)),
+                    ("status", text(legacy.4)),
+                    ("reason", text(&state.detail)),
+                    ("referenceWhite", number(color.reference_white)),
+                    (
+                        "effectiveReferenceWhite",
+                        if state.active {
+                            number(state.reference_white)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                    (
+                        "scanoutBitsPerChannel",
+                        if state.scanout_bits_per_channel != 0 {
+                            number(state.scanout_bits_per_channel)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                    ("linkBitsPerChannel", Value::Null),
+                    (
+                        "targetPeakLuminance",
+                        if state.peak_luminance != 0 {
+                            number(state.peak_luminance)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                    (
+                        "outputEncoding",
+                        text(if state.active {
+                            "BT.2020 RGB / ST 2084 (PQ)"
+                        } else {
+                            "SDR"
+                        }),
+                    ),
+                    ("iccSelectable", Value::Bool(false)),
+                ]));
+            }
+        }
+        object([
+            ("version", number(1)),
+            (
+                "instance",
+                text(
+                    hardware
+                        .as_ref()
+                        .map_or("", |h| h.compositor_instance_id.as_str()),
+                ),
+            ),
+            (
+                "generation",
+                text(
+                    hardware
+                        .as_ref()
+                        .map_or(0, |h| h.topology_generation)
+                        .to_string(),
+                ),
+            ),
+            (
+                "revision",
+                text(self.manager.applied().map_or(0, |a| a.revision).to_string()),
+            ),
+            ("outputs", Value::Array(outputs)),
+        ])
+        .serialize(true)
+    }
+    fn preview_output_color(
+        &self,
+        owner: String,
+        instance: String,
+        generation: u64,
+        revision: u64,
+        value: String,
+        hdr: bool,
+        white: i32,
+    ) -> Result<String> {
+        if value.is_empty() || !(80..=400).contains(&white) {
+            return Err(ServiceError::new(
+                INVALID_ARGS,
+                "Specify an output and reference white of 80–400 cd/m²",
+            ));
+        }
+        let Some(mut request) = self.controller.current_request().filter(|request| {
+            request.base.compositor_instance_id == instance
+                && request.base.topology_generation == generation
+                && request.base.applied_revision == revision
+        }) else {
+            return Err(ServiceError::new(
+                STALE,
+                "Display configuration changed; refresh before applying",
+            ));
+        };
+        let Some(entry) = request
+            .displays
+            .iter_mut()
+            .find(|entry| entry.display.value() == value)
+        else {
+            return Err(ServiceError::new(INVALID_ARGS, "No such physical output"));
+        };
+        entry.color = Some(OutputColorSettings {
+            hdr,
+            reference_white: white,
+        });
+        Ok(self.controller.apply(&request, &owner, 15000))
+    }
+    fn set_hdr_enabled(&self, value: String, enabled: bool) -> Result<(bool, wire::HdrState)> {
+        if value.is_empty() {
+            return Err(ServiceError::new(
+                INVALID_ARGS,
+                "Specify one physical display ID",
+            ));
+        }
+        let id = DisplayId::new(value);
+        if self.manager.hardware().is_none_or(|hardware| {
+            !hardware
+                .displays
+                .iter()
+                .any(|output| output.session_id == id)
+        }) {
+            return Err(ServiceError::new(
+                INVALID_ARGS,
+                "The physical display ID is not present",
+            ));
+        }
+        if !self.controller.can_change_output_color_mode() {
+            let mut state = self.read_hdr(&id);
+            state.detail =
+                "A display configuration, preview, or topology change is in progress".into();
+            return Ok((false, wire::hdr_to_wire(&id, &state)));
+        }
+        let write = self.write_hdr.borrow().clone();
+        let result = write.map_or_else(
+            || HdrRequestResult {
+                accepted: false,
+                state: unavailable_hdr(),
+            },
+            |write| write(&id, enabled),
+        );
+        if result.accepted {
+            self.manager.record_hdr_preference(&id, enabled);
+        }
+        Ok((result.accepted, wire::hdr_to_wire(&id, &result.state)))
+    }
+}
+impl Drop for DisplayConfigService {
+    fn drop(&mut self) {
+        self.owner_changes.get_mut().reset();
+        self.endpoint.get_mut().take();
+        if let Some(connection) = self.connection.get_mut().take() {
+            let name = self.service_name.get_mut().clone();
+            if !name.is_empty() {
+                let _ = async_io::block_on(connection.release_name(&name));
+            }
+        }
+    }
+}
+struct WireService {
+    local: LocalProxy<DisplayConfigService>,
+    connection: Connection,
+    authority: String,
+}
+impl WireService {
+    async fn dispatch<R: Send + 'static>(
+        &self,
+        action: impl FnOnce(Rc<DisplayConfigService>) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.local
+            .call(action)
+            .await
+            .ok_or_else(ServiceError::unavailable)?
+    }
+    async fn authorized<R: Send + 'static>(
+        &self,
+        header: Header<'_>,
+        require_active: bool,
+        action: impl FnOnce(Rc<DisplayConfigService>, String) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        if require_active {
+            self.dispatch(|service| {
+                if (service.session_active)() {
+                    Ok(())
+                } else {
+                    Err(ServiceError::new(
+                        UNAUTHORIZED,
+                        "The graphical session is inactive",
+                    ))
+                }
+            })
+            .await?;
+        }
+        let sender = header
+            .sender()
+            .map_or(String::new(), |name| name.as_str().to_string());
+        let bus = self.connection.proxy(
+            &self.authority,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        );
+        let uid = if sender.is_empty() {
+            None
+        } else {
+            bus.call::<_, u32>("GetConnectionUnixUser", &(sender.as_str(),))
+                .await
+                .ok()
+        };
+        self.dispatch(move |service| {
+            service.authorize(uid, require_active)?;
+            action(service, sender)
+        })
+        .await
+    }
+}
+#[allow(non_snake_case)]
+#[zbus::interface(name = "org.cutefish.DisplayConfig1")]
+impl WireService {
+    #[zbus(out_args(
+        "instanceId",
+        "seatId",
+        "topologyGeneration",
+        "appliedRevision",
+        "physicalDisplays",
+        "logicalDisplays",
+        "placements",
+        "previewToken",
+        "previewDeadlineMs"
+    ))]
+    async fn get_state(
+        &self,
+    ) -> Result<(
+        String,
+        String,
+        u64,
+        u64,
+        Vec<wire::PhysicalDisplay>,
+        Vec<wire::LogicalDisplay>,
+        Vec<wire::Placement>,
+        String,
+        u64,
+    )> {
+        self.dispatch(|service| Ok(wire::get_state(&service.manager, &service.controller)))
+            .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn test_configuration(
+        &self,
+        instanceId: String,
+        topologyGeneration: u64,
+        appliedRevision: u64,
+        displays: Vec<wire::DisplayRequest>,
+        primary: String,
+        placements: Vec<wire::Placement>,
+        mirrorGroups: wire::MirrorGroups,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        let request = wire::from_wire((
+            instanceId,
+            topologyGeneration,
+            appliedRevision,
+            displays,
+            primary,
+            placements,
+            mirrorGroups,
+        ));
+        self.authorized(header, true, move |service, _| {
+            Ok(service.controller.test(&request))
+        })
+        .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn apply_configuration(
+        &self,
+        instanceId: String,
+        topologyGeneration: u64,
+        appliedRevision: u64,
+        displays: Vec<wire::DisplayRequest>,
+        primary: String,
+        placements: Vec<wire::Placement>,
+        mirrorGroups: wire::MirrorGroups,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        let request = wire::from_wire((
+            instanceId,
+            topologyGeneration,
+            appliedRevision,
+            displays,
+            primary,
+            placements,
+            mirrorGroups,
+        ));
+        self.authorized(header, true, move |service, owner| {
+            Ok(service.controller.apply(&request, &owner, 15000))
+        })
+        .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn set_configuration(
+        &self,
+        instanceId: String,
+        topologyGeneration: u64,
+        appliedRevision: u64,
+        displays: Vec<wire::DisplayRequest>,
+        primary: String,
+        placements: Vec<wire::Placement>,
+        mirrorGroups: wire::MirrorGroups,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        let request = wire::from_wire((
+            instanceId,
+            topologyGeneration,
+            appliedRevision,
+            displays,
+            primary,
+            placements,
+            mirrorGroups,
+        ));
+        self.authorized(header, true, move |service, owner| {
+            Ok(service.controller.apply(&request, &owner, 0))
+        })
+        .await
+    }
+    async fn confirm_configuration(
+        &self,
+        previewToken: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<()> {
+        self.authorized(header, true, move |service, owner| {
+            service.controller.confirm(&previewToken, &owner);
+            Ok(())
+        })
+        .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn confirm_configuration_with_result(
+        &self,
+        previewToken: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        self.authorized(header, true, move |service, owner| {
+            Ok(service.controller.confirm(&previewToken, &owner))
+        })
+        .await
+    }
+    async fn revert_configuration(
+        &self,
+        previewToken: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<()> {
+        self.authorized(header, true, move |service, owner| {
+            service.controller.revert(&previewToken, &owner);
+            Ok(())
+        })
+        .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn revert_configuration_with_result(
+        &self,
+        previewToken: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        self.authorized(header, true, move |service, owner| {
+            Ok(service.controller.revert(&previewToken, &owner))
+        })
+        .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn set_display_power(
+        &self,
+        displayIds: Vec<String>,
+        state: u32,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        self.authorized(header, true, move |service, _| {
+            Ok(service.set_power(displayIds, state))
+        })
+        .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn set_docked_lid_closed(
+        &self,
+        closed: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        self.authorized(header, true, move |service, _| {
+            Ok(service.docked_lid(closed))
+        })
+        .await
+    }
+    async fn set_night_light(
+        &self,
+        strength: f64,
+        durationMs: u32,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<()> {
+        self.authorized(header, false, move |service, _| {
+            if !strength.is_finite() {
+                return Err(ServiceError::new(
+                    INVALID_ARGS,
+                    "The strength is not a number",
+                ));
+            }
+            let handler = service.night_light.borrow().clone();
+            if let Some(handler) = handler {
+                handler(strength.clamp(0., 1.), durationMs);
+            }
+            Ok(())
+        })
+        .await
+    }
+    #[zbus(out_args("json"))]
+    async fn get_output_color_state(&self) -> Result<String> {
+        self.dispatch(|service| Ok(service.get_output_color_state()))
+            .await
+    }
+    #[zbus(out_args("operationToken"))]
+    async fn preview_output_color(
+        &self,
+        instance: String,
+        generation: u64,
+        revision: u64,
+        id: String,
+        enabled: bool,
+        referenceWhite: i32,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String> {
+        self.authorized(header, true, move |service, owner| {
+            service.preview_output_color(
+                owner,
+                instance,
+                generation,
+                revision,
+                id,
+                enabled,
+                referenceWhite,
+            )
+        })
+        .await
+    }
+    #[zbus(out_args("outputs"))]
+    async fn get_hdr_state(&self) -> Result<Vec<wire::HdrState>> {
+        self.dispatch(|service| Ok(service.get_hdr_state())).await
+    }
+    #[zbus(out_args("accepted", "output"))]
+    async fn set_hdr_enabled(
+        &self,
+        physicalDisplayId: String,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(ResponseDispatchNotifier<bool>, wire::HdrState)> {
+        let id = physicalDisplayId.clone();
+        let (accepted, output) = self
+            .authorized(header, true, move |service, _| {
+                service.set_hdr_enabled(physicalDisplayId, enabled)
+            })
+            .await?;
+        // Source replies before emitting OutputColorChanged. zbus's native
+        // notifier wraps the bool without changing its D-Bus type or the
+        // method's two individually named output arguments.
+        let (response, dispatched) = ResponseDispatchNotifier::new(accepted);
+        if accepted {
+            let local = self.local.clone();
+            self.connection
+                .native()
+                .executor()
+                .spawn(
+                    async move {
+                        dispatched.await;
+                        local.post(move |service| service.notify_output_color_changed(id));
+                    },
+                    "display-hdr-reply-signal",
+                )
+                .detach();
+        }
+        Ok((response, output))
+    }
+    #[zbus(signal)]
+    async fn output_color_changed(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn state_changed(
+        emitter: &SignalEmitter<'_>,
+        topologyGeneration: u64,
+        appliedRevision: u64,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn operation_finished(
+        emitter: &SignalEmitter<'_>,
+        operationToken: &str,
+        succeeded: bool,
+        degraded: bool,
+        errorCode: u32,
+        errorMessage: &str,
+        affectedDisplayIds: Vec<String>,
+        topologyGeneration: u64,
+        appliedRevision: u64,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn preview_changed(
+        emitter: &SignalEmitter<'_>,
+        previewToken: &str,
+        deadlineMs: u64,
+        topologyGeneration: u64,
+        appliedRevision: u64,
+    ) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+#[path = "display_config_service_tests.rs"]
+mod tests;

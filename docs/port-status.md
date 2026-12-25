@@ -2619,3 +2619,16 @@ No device color mode, tint or physical HDR state was changed by these tests.
 The service registration, sender authorization and method dispatch are the next
 source module. Native display management is tested with synthetic fixtures, not
 physical DRM hardware.
+
+## Stage 191 — Native D-Bus display configuration service
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/ipc/display_config_service.h/.cpp | src/ipc/display_config_service.rs; local_dispatch.rs | Native Toolkit/zbus interface with exact legacy names, signatures and argument order. Session UID verified through dbus-daemon, inactive session rejects writes except authorized Night Light, source finite strength/limits, transaction/confirmation/preview ownership, owner loss rollback, power and docked lid policy, HDR requested/effective state and diagnostic JSON. Original single-thread owner remains Rc-local; only weak endpoint identifiers and typed results cross asynchronous transport. |
+| tests/display_config_service_test.cpp | src/ipc/display_config_service_tests.rs | Actual authenticated in-process D-Bus peer exchange and source tests, including external-only docked mode not forwarding the empty/all-outputs target, ordinary global power, internal-only targets, actual rejected operation signal before reply and HDR notification after reply, exact introspection, preview rollback on owner disappearance. |
+
+The display service has passed its real native D-Bus peer tests with the
+original isolated display manager, configurator, and synthetic hardware
+callbacks. The real session bus, actual runtime service registration and
+physical DRM power/color programming remain to be verified in the integrated
+compositor. No user's displays, session settings or hardware were changed.

@@ -1107,9 +1107,12 @@ dependencies = [
 name = "lawn-compositor"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "async-io",
  "bitflags",
  "downcast-rs",
  "drm-ffi",
+ "futures-lite",
  "gbm-sys",
  "glow",
  "khronos-egl",
@@ -1120,6 +1123,7 @@ dependencies = [
  "linesweeper",
  "linux-raw-sys 0.12.1",
  "rustix 1.1.7",
+ "serde",
  "smithay",
  "wayland-backend",
  "wayland-client",
@@ -1127,6 +1131,7 @@ dependencies = [
  "wayland-scanner",
  "wayland-server",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]

@@ -39,6 +39,14 @@ bitflags = "=2.13.2" # Used by generated protocol bitfield enums.
 wayland-backend = { version = "=0.3.17", features = ["libwayland_server_1_23"] }
 wayland-protocols = { version = "=0.32.8", features = ["server", "staging", "unstable"] }
 
+# Reuse Toolkit's pinned D-Bus transport and async event-loop adapter.
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+async-channel = "=2.5.0"
+async-io = "=2.7.0"
+futures-lite = "=2.7.0"
+serde = "1"
+
 [dev-dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["bus-impl", "p2p"] }
 wayland-client = "=0.31.11"
 wayland-protocols = { version = "=0.32.8", features = ["client"] }

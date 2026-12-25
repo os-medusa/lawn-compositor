@@ -1,0 +1,691 @@
+// Source: tests/display_config_service_test.cpp, e6f5c43.
+// Real authenticated in-process D-Bus peers; no user's bus or native hardware.
+use super::*;
+use crate::{
+    core::main_loop::MainLoop,
+    display::{
+        display_preferences::DisplayPreferences, hdr_state::HdrStatus, native_display_delegate::*,
+    },
+};
+use lawn_toolkit::base::{
+    dbus::Error,
+    geometry::{Rect, Size},
+    signal::Signal,
+};
+use std::{
+    cell::Cell,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+#[derive(Default)]
+struct FakeDelegate {
+    power: RefCell<Vec<(Vec<DisplayId>, PowerState)>>,
+    invalidated: Signal<u64>,
+}
+impl NativeDisplayDelegate for FakeDelegate {
+    fn take_display_control(&self, callback: ControlCallback) {
+        callback(true);
+    }
+    fn query_hardware(&self, callback: QueryCallback) {
+        callback(None, DisplayError::default());
+    }
+    fn configure(&self, _: &DisplayConfiguration, _: ConfigureMode, callback: ConfigureCallback) {
+        callback(ConfigurationResult {
+            succeeded: true,
+            ..Default::default()
+        });
+    }
+    fn set_display_power(
+        &self,
+        displays: &[DisplayId],
+        state: PowerState,
+        callback: ConfigureCallback,
+    ) {
+        self.power.borrow_mut().push((displays.to_vec(), state));
+        callback(ConfigurationResult {
+            succeeded: true,
+            ..Default::default()
+        });
+    }
+    fn hardware_invalidated(&self) -> &Signal<u64> {
+        &self.invalidated
+    }
+}
+struct Authority {
+    uid: Arc<AtomicU32>,
+    calls: Arc<AtomicU32>,
+}
+#[zbus::interface(name = "org.freedesktop.DBus")]
+impl Authority {
+    fn get_connection_unix_user(&self, name: &str) -> u32 {
+        assert_eq!(name, ":1.11");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.uid.load(Ordering::SeqCst)
+    }
+}
+struct Ready;
+#[zbus::interface(name = "org.lawn.Ready")]
+impl Ready {
+    fn ping(&self) -> bool {
+        true
+    }
+}
+struct Fixture {
+    service: Rc<DisplayConfigService>,
+    client: Connection,
+    main: MainLoop,
+    manager: Rc<DisplayManager>,
+    controller: Rc<DisplayConfigurationController>,
+    delegate: Rc<FakeDelegate>,
+    active: Rc<Cell<bool>>,
+    uid: Arc<AtomicU32>,
+    calls: Arc<AtomicU32>,
+    directory: std::path::PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let main = MainLoop::new().unwrap();
+        let manager = Rc::new(DisplayManager::default());
+        let delegate = Rc::new(FakeDelegate::default());
+        let directory = std::env::temp_dir().join(format!("lawn-service-{}", Uuid::generate()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let controller = DisplayConfigurationController::new(
+            main.event_loop(),
+            manager.clone(),
+            delegate.clone(),
+            DisplayPreferences::new(directory.join("display.json")),
+        );
+        let active = Rc::new(Cell::new(false));
+        let observed = active.clone();
+        let service = DisplayConfigService::new(
+            main.event_loop(),
+            manager.clone(),
+            controller.clone(),
+            Rc::new(move || observed.get()),
+        );
+        let uid = Arc::new(AtomicU32::new(rustix::process::getuid().as_raw()));
+        let calls = Arc::new(AtomicU32::new(0));
+        let (server, client) = async_io::block_on(async {
+            use zbus::{
+                Guid,
+                connection::{Builder, socket::Channel},
+            };
+            let (a, b) = Channel::pair();
+            let guid = Guid::generate();
+            let server = Builder::authenticated_socket(a, guid.clone())
+                .unwrap()
+                .p2p()
+                .unique_name(":1.10")
+                .unwrap()
+                .serve_at("/org/lawn/Ready", Ready)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let client = Builder::authenticated_socket(b, guid)
+                .unwrap()
+                .p2p()
+                .unique_name(":1.11")
+                .unwrap()
+                .serve_at(
+                    "/org/freedesktop/DBus",
+                    Authority {
+                        uid: uid.clone(),
+                        calls: calls.clone(),
+                    },
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            (
+                Connection::from_native(server),
+                Connection::from_native(client),
+            )
+        });
+        assert!(service.register_service_inner(
+            server,
+            "org.cutefish.DisplayConfig1.Test",
+            ":1.11"
+        ));
+        Self {
+            service,
+            client,
+            main,
+            manager,
+            controller,
+            delegate,
+            active,
+            uid,
+            calls,
+            directory,
+        }
+    }
+    fn run<T: Send + 'static>(&self, future: impl Future<Output = T> + Send + 'static) -> T {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let _ = tx.send(async_io::block_on(future));
+        });
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            match rx.try_recv() {
+                Ok(result) => {
+                    worker.join().unwrap();
+                    return result;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("peer worker failed"),
+                _ => {}
+            }
+            self.main.event_loop().dispatch().unwrap();
+            assert!(Instant::now() < end, "D-Bus reply timeout");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn call<B, R>(&self, method: &'static str, body: B) -> std::result::Result<R, Error>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType + Send + Sync + 'static,
+        R: for<'a> zbus::zvariant::DynamicDeserialize<'a> + Send + 'static,
+    {
+        let client = self.client.clone();
+        self.run(async move {
+            client
+                .proxy(":1.10", PATH, INTERFACE)
+                .call(method, &body)
+                .await
+        })
+    }
+    fn install(&self, internal: bool, external: bool, active: Option<(bool, bool)>) {
+        let mut displays = vec![];
+        let mode = DisplayMode {
+            pixel_size: Size::new(1920, 1080),
+            refresh_millihz: 60000,
+            pixel_clock_khz: 148500,
+            horizontal_total: 2200,
+            vertical_total: 1125,
+            flags: 0,
+            name: "mode".into(),
+            preferred: true,
+        };
+        for (name, kind, enabled) in [
+            ("internal", DisplayConnectionType::Internal, internal),
+            ("external", DisplayConnectionType::External, external),
+        ] {
+            if enabled {
+                displays.push(DisplaySnapshot {
+                    session_id: DisplayId::new(name),
+                    persistent_key: format!("edid-{name}"),
+                    port_key: format!("port-{name}"),
+                    connector_name: name.into(),
+                    device_path: "/dev/dri/card0".into(),
+                    connection_type: kind,
+                    physical_size_mm: Size::new(600, 340),
+                    modes: vec![mode.clone()],
+                    current_mode: Some(mode.clone()),
+                    capabilities: DisplayCapability::Power.into(),
+                    ..Default::default()
+                });
+            }
+        }
+        assert!(self.manager.install_hardware(
+            HardwareSnapshot {
+                compositor_instance_id: "instance".into(),
+                seat_id: "seat0".into(),
+                topology_generation: 1,
+                displays: displays.clone()
+            },
+            None
+        ));
+        if let Some((i, e)) = active {
+            let logical_displays: Vec<_> = displays
+                .iter()
+                .filter(|d| {
+                    if d.connection_type == DisplayConnectionType::Internal {
+                        i
+                    } else {
+                        e
+                    }
+                })
+                .enumerate()
+                .map(|(index, d)| {
+                    let bounds = Rect::new(index as i32 * 1920, 0, 1920, 1080);
+                    LogicalDisplay {
+                        id: d.session_id.clone(),
+                        destinations: vec![d.session_id.clone()],
+                        wayland_name: d.connector_name.clone(),
+                        bounds,
+                        work_area: bounds,
+                        primary: index == 0,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let placements = if logical_displays.len() == 2 {
+                vec![DisplayPlacement {
+                    display: DisplayId::new("external"),
+                    parent: DisplayId::new("internal"),
+                    edge: LayoutEdge::Right,
+                    offset: 0,
+                }]
+            } else {
+                vec![]
+            };
+            assert!(self.manager.install_applied(
+                AppliedConfiguration {
+                    compositor_instance_id: "instance".into(),
+                    topology_generation: 1,
+                    revision: 1,
+                    physical_displays: displays,
+                    logical_displays,
+                    placements
+                },
+                None
+            ));
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+#[test]
+fn source_night_light_inactive_clamped_and_authorized() {
+    let f = Fixture::new();
+    let value = Rc::new(Cell::new(None));
+    let v = value.clone();
+    f.service
+        .set_night_light_handler(Some(Rc::new(move |s, d| v.set(Some((s, d))))));
+    for (input, expected) in [(0.5, 0.5), (2.5, 1.), (-1., 0.)] {
+        f.call::<_, ()>("SetNightLight", (input, 1000u32)).unwrap();
+        assert_eq!(value.get(), Some((expected, 1000)));
+    }
+    assert_eq!(
+        f.call::<_, ()>("SetNightLight", (f64::NAN, 0u32))
+            .unwrap_err()
+            .name,
+        INVALID_ARGS
+    );
+    let calls = f.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        f.call::<_, String>("SetDockedLidClosed", (true,))
+            .unwrap_err()
+            .name,
+        UNAUTHORIZED
+    );
+    assert_eq!(f.calls.load(Ordering::SeqCst), calls);
+    f.uid.store(
+        rustix::process::getuid().as_raw().wrapping_add(1),
+        Ordering::SeqCst,
+    );
+    assert_eq!(
+        f.call::<_, ()>("SetNightLight", (0.5f64, 0u32))
+            .unwrap_err()
+            .name,
+        UNAUTHORIZED
+    );
+    f.active.set(true);
+    assert_eq!(
+        f.call::<_, String>("SetDockedLidClosed", (true,))
+            .unwrap_err()
+            .name,
+        UNAUTHORIZED
+    );
+}
+#[test]
+fn source_docked_external_only_rejects_without_global_power() {
+    let f = Fixture::new();
+    f.active.set(true);
+    f.install(false, true, Some((false, true)));
+    for closed in [true, false] {
+        let client = f.client.clone();
+        let (token, signal) = f.run(async move {
+            let mut stream = zbus::MessageStream::from(client.native());
+            let reply = client
+                .native()
+                .call_method(
+                    Some(":1.10"),
+                    PATH,
+                    Some(INTERFACE),
+                    "SetDockedLidClosed",
+                    &(closed,),
+                )
+                .await
+                .unwrap();
+            let token = reply.body().deserialize::<String>().unwrap();
+            let serial = reply.header().reply_serial();
+            let mut signal = None;
+            while let Some(Ok(message)) = stream.next().await {
+                let h = message.header();
+                if h.message_type() == zbus::message::Type::Signal
+                    && h.member()
+                        .is_some_and(|m| m.as_str() == "OperationFinished")
+                {
+                    let row = message
+                        .body()
+                        .deserialize::<wire::OperationFinished>()
+                        .unwrap();
+                    if row.0 == token {
+                        signal = Some(row);
+                    }
+                }
+                if h.message_type() == zbus::message::Type::MethodReturn
+                    && h.reply_serial() == serial
+                {
+                    break;
+                }
+            }
+            (
+                token,
+                signal.expect("operation signal must precede method reply"),
+            )
+        });
+        assert!(token.starts_with("rejected-"));
+        assert!(!signal.1);
+        assert_eq!(signal.3, DisplayErrorCode::UnsupportedProperty as u32);
+        assert!(f.delegate.power.borrow().is_empty());
+    }
+    f.call::<_, String>("SetDisplayPower", (Vec::<String>::new(), 1u32))
+        .unwrap();
+    assert_eq!(*f.delegate.power.borrow(), vec![(vec![], PowerState::Off)]);
+}
+#[test]
+fn source_docked_internal_and_external_targets_only_internal() {
+    let f = Fixture::new();
+    f.active.set(true);
+    f.install(true, true, Some((true, true)));
+    for closed in [true, false] {
+        assert!(
+            !f.call::<_, String>("SetDockedLidClosed", (closed,))
+                .unwrap()
+                .starts_with("rejected-")
+        );
+    }
+    assert_eq!(
+        *f.delegate.power.borrow(),
+        vec![
+            (vec![DisplayId::new("internal")], PowerState::Off),
+            (vec![DisplayId::new("internal")], PowerState::On)
+        ]
+    );
+}
+#[test]
+fn source_docked_without_available_external_or_applied_state() {
+    let f = Fixture::new();
+    f.active.set(true);
+    assert!(
+        f.call::<_, String>("SetDockedLidClosed", (true,))
+            .unwrap()
+            .starts_with("rejected-")
+    );
+    f.install(true, true, None);
+    assert!(
+        f.call::<_, String>("SetDockedLidClosed", (true,))
+            .unwrap()
+            .starts_with("rejected-")
+    );
+    assert!(f.delegate.power.borrow().is_empty());
+    drop(f);
+    let f = Fixture::new();
+    f.active.set(true);
+    f.install(true, true, Some((true, false)));
+    assert!(
+        f.call::<_, String>("SetDockedLidClosed", (true,))
+            .unwrap()
+            .starts_with("rejected-")
+    );
+    assert!(f.delegate.power.borrow().is_empty());
+    f.call::<_, String>("SetDockedLidClosed", (false,)).unwrap();
+    assert_eq!(
+        *f.delegate.power.borrow(),
+        vec![(vec![DisplayId::new("internal")], PowerState::On)]
+    );
+}
+#[test]
+fn source_service_reply_signature_and_introspection() {
+    let f = Fixture::new();
+    let client = f.client.clone();
+    let (sig, xml) = f.run(async move {
+        let reply = client
+            .native()
+            .call_method(Some(":1.10"), PATH, Some(INTERFACE), "GetState", &())
+            .await
+            .unwrap();
+        let sig = reply.body().signature().to_string_no_parens();
+        let xml = client
+            .proxy(":1.10", PATH, INTERFACE)
+            .introspect()
+            .await
+            .unwrap();
+        (sig, xml)
+    });
+    assert_eq!(
+        sig,
+        "sstta(sssssssasssiiuuua(iiiiiiubbs))a(ssasiiiiiiiiuub)a(ssui)st"
+    );
+    for name in [
+        "displays",
+        "operationToken",
+        "physicalDisplays",
+        "previewDeadlineMs",
+        "strength",
+        "affectedDisplayIds",
+        "deadlineMs",
+    ] {
+        assert!(xml.contains(&format!("name=\"{name}\"")), "{name}: {xml}");
+    }
+}
+#[test]
+fn source_hdr_status_and_color_diagnostics_are_distinct() {
+    let f = Fixture::new();
+    f.active.set(true);
+    f.install(false, true, None);
+    let state = Rc::new(RefCell::new(HdrOutputState {
+        supported: true,
+        status: HdrStatus::Off,
+        peak_luminance: 1000,
+        ..Default::default()
+    }));
+    let r = state.clone();
+    let w = state.clone();
+    let writes = Rc::new(Cell::new(0));
+    let c = writes.clone();
+    f.service.set_hdr_handlers(
+        Some(Rc::new(move |_| r.borrow().clone())),
+        Some(Rc::new(move |_, enabled| {
+            c.set(c.get() + 1);
+            let mut state = w.borrow_mut();
+            state.requested = enabled;
+            state.status = if enabled {
+                HdrStatus::Requested
+            } else {
+                HdrStatus::Off
+            };
+            state.detail = if enabled {
+                "Waiting for verified output".into()
+            } else {
+                String::new()
+            };
+            HdrRequestResult {
+                accepted: true,
+                state: state.clone(),
+            }
+        })),
+    );
+    let client = f.client.clone();
+    let (accepted, row): (bool, wire::HdrState) = f.run(async move {
+        let mut stream = zbus::MessageStream::from(client.native());
+        let reply = client
+            .native()
+            .call_method(
+                Some(":1.10"),
+                PATH,
+                Some(INTERFACE),
+                "SetHdrEnabled",
+                &("external", true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.body().signature().to_string_no_parens(), "b(sbbbss)");
+        let result = reply
+            .body()
+            .deserialize::<(bool, wire::HdrState)>()
+            .unwrap();
+        let serial = reply.header().reply_serial();
+        let mut replied = false;
+        while let Some(Ok(message)) = stream.next().await {
+            let h = message.header();
+            if h.message_type() == zbus::message::Type::MethodReturn && h.reply_serial() == serial {
+                replied = true;
+            }
+            if h.message_type() == zbus::message::Type::Signal
+                && h.member()
+                    .is_some_and(|m| m.as_str() == "OutputColorChanged")
+            {
+                assert!(replied, "source color notification is sent after the reply");
+                assert_eq!(message.body().deserialize::<String>().unwrap(), "external");
+                break;
+            }
+        }
+        assert!(replied);
+        result
+    });
+    assert!(accepted && row.1 && row.2 && !row.3);
+    assert_eq!(row.4, "requested");
+    assert_eq!(
+        f.call::<_, Vec<wire::HdrState>>("GetHdrState", ()).unwrap(),
+        vec![row]
+    );
+    let json: String = f.call("GetOutputColorState", ()).unwrap();
+    let doc = Value::parse(&json).unwrap();
+    let rows = doc["outputs"].to_array();
+    let row = &rows[0];
+    assert_eq!(row["linkBitsPerChannel"], Value::Null);
+    assert_eq!(row["scanoutBitsPerChannel"], Value::Null);
+    assert_eq!(row["effectiveReferenceWhite"], Value::Null);
+    assert_eq!(row["targetPeakLuminance"], Value::Number(1000.));
+    f.controller.set_topology_pending(true);
+    assert!(
+        !f.call::<_, (bool, wire::HdrState)>("SetHdrEnabled", ("external", false))
+            .unwrap()
+            .0
+    );
+    assert_eq!(writes.get(), 1);
+    f.controller.set_topology_pending(false);
+    let (accepted, row) = f
+        .call::<_, (bool, wire::HdrState)>("SetHdrEnabled", ("external", false))
+        .unwrap();
+    assert!(accepted && !row.2 && !row.3);
+    assert_eq!(row.4, "off");
+    for id in ["", "not-a-display"] {
+        assert_eq!(
+            f.call::<_, (bool, wire::HdrState)>("SetHdrEnabled", (id, true))
+                .unwrap_err()
+                .name,
+            INVALID_ARGS
+        );
+    }
+    assert_eq!(writes.get(), 2);
+    assert_eq!(
+        f.call::<_, String>(
+            "PreviewOutputColor",
+            ("stale", 1u64, 0u64, "external", true, 203i32)
+        )
+        .unwrap_err()
+        .name,
+        STALE
+    );
+    assert_eq!(
+        f.call::<_, String>(
+            "PreviewOutputColor",
+            ("instance", 1u64, 0u64, "external", true, 401i32)
+        )
+        .unwrap_err()
+        .name,
+        INVALID_ARGS
+    );
+}
+
+#[test]
+fn source_preview_owner_disappearing_rolls_back_over_real_dbus_signal() {
+    let f = Fixture::new();
+    f.active.set(true);
+    f.install(false, true, Some((false, true)));
+    let body: wire::Configuration = (
+        "instance".into(),
+        1,
+        1,
+        vec![(
+            "external".into(),
+            true,
+            (
+                1920,
+                1080,
+                60000,
+                148500,
+                2200,
+                1125,
+                0,
+                true,
+                "mode".into(),
+            ),
+            120,
+            0,
+        )],
+        "external".into(),
+        vec![],
+        vec![],
+    );
+    let token: String = f.call("ApplyConfiguration", body).unwrap();
+    assert!(token.starts_with("apply-"));
+    let preview = f.controller.preview_token();
+    assert!(!preview.is_empty());
+    assert_eq!(f.manager.applied().unwrap().revision, 2);
+    // The authenticated peer is the test bus authority. Ignore ownership
+    // changes with an owner still present, then process its disappearance.
+    let client = f.client.clone();
+    f.run(async move {
+        client
+            .emit_signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                &(":1.11", ":1.11", ":1.12"),
+            )
+            .await
+            .unwrap();
+    });
+    let end = Instant::now() + Duration::from_millis(30);
+    while Instant::now() < end {
+        f.main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(f.controller.preview_token(), preview);
+    let client = f.client.clone();
+    f.run(async move {
+        client
+            .emit_signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                &(":1.11", ":1.11", ""),
+            )
+            .await
+            .unwrap();
+    });
+    let end = Instant::now() + Duration::from_secs(3);
+    while !f.controller.preview_token().is_empty() {
+        f.main.event_loop().dispatch().unwrap();
+        assert!(
+            Instant::now() < end,
+            "owner-disconnected signal did not clear preview"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(f.manager.applied().unwrap().revision, 3);
+}
