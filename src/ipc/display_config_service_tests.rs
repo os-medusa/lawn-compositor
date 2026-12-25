@@ -689,3 +689,221 @@ fn source_preview_owner_disappearing_rolls_back_over_real_dbus_signal() {
     }
     assert_eq!(f.manager.applied().unwrap().revision, 3);
 }
+
+// tools/displayctl.cpp integration, source tests/displayctl_tool_test.cpp.
+// This reuses the real DisplayConfigService fake-native delegate and closed
+// authenticated peer; never connects to or modifies any real display.
+use crate::tools::displayctl::{self, PreviewDecision};
+impl Fixture {
+    fn install_tool_output(&self) {
+        let mode = DisplayMode {
+            pixel_size: Size::new(1920, 1080),
+            refresh_millihz: 60000,
+            pixel_clock_khz: 148500,
+            horizontal_total: 2020,
+            vertical_total: 1130,
+            flags: 0,
+            preferred: true,
+            name: "mode".into(),
+        };
+        let id = DisplayId::new("internal");
+        let output = DisplaySnapshot {
+            session_id: id.clone(),
+            persistent_key: "edid-internal".into(),
+            port_key: "port-internal".into(),
+            connector_name: "internal".into(),
+            device_path: "/dev/dri/card0".into(),
+            physical_size_mm: Size::new(600, 340),
+            connection_type: DisplayConnectionType::Internal,
+            modes: vec![mode.clone()],
+            current_mode: Some(mode),
+            capabilities: DisplayCapability::Scale | DisplayCapability::Power,
+            ..Default::default()
+        };
+        assert!(self.manager.install_hardware(
+            HardwareSnapshot {
+                compositor_instance_id: "instance".into(),
+                seat_id: "seat0".into(),
+                topology_generation: 3,
+                displays: vec![output.clone()]
+            },
+            None
+        ));
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        assert!(self.manager.install_applied(
+            AppliedConfiguration {
+                compositor_instance_id: "instance".into(),
+                topology_generation: 3,
+                revision: 7,
+                physical_displays: vec![output],
+                logical_displays: vec![LogicalDisplay {
+                    id: id.clone(),
+                    destinations: vec![id],
+                    wayland_name: "eDP-1".into(),
+                    bounds,
+                    work_area: bounds,
+                    primary: true,
+                    ..Default::default()
+                }],
+                placements: vec![]
+            },
+            None
+        ));
+        self.active.set(true);
+        std::fs::write(self.directory.join("request.json"),r#"{"instanceId":"instance","topologyGeneration":"3","appliedRevision":"7","primary":"internal","displays":[{"id":"internal","enabled":true,"scale120":150,"mode":{"width":1920,"height":1080,"refreshMilliHz":60000,"pixelClockKHz":148500,"horizontalTotal":2020,"verticalTotal":1130,"flags":0,"name":"mode","preferred":true}}]}"#).unwrap();
+    }
+    fn run_displayctl(
+        &self,
+        args: Vec<String>,
+        json: bool,
+        answer: Option<PreviewDecision>,
+    ) -> (i32, String, String) {
+        let client = self.client.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = async_io::block_on(displayctl::run(
+                &client,
+                ":1.10",
+                &args,
+                json,
+                &mut out,
+                &mut err,
+                |deadline, _| {
+                    assert!(deadline > displayctl::now_ms());
+                    answer.expect("only interactive tests may prompt")
+                },
+                Duration::from_secs(3),
+            ));
+            tx.send((
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ))
+            .unwrap();
+        });
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            match rx.try_recv() {
+                Ok(result) => {
+                    worker.join().unwrap();
+                    return result;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("displayctl worker failed"),
+                _ => (),
+            };
+            self.main.event_loop().dispatch().unwrap();
+            assert!(Instant::now() < end, "displayctl timeout");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn config_args(&self, command: &str) -> Vec<String> {
+        vec![
+            command.into(),
+            self.directory
+                .join("request.json")
+                .to_string_lossy()
+                .into_owned(),
+        ]
+    }
+}
+#[test]
+fn displayctl_method_reply_token_does_not_mean_operation_succeeded() {
+    let f = Fixture::new();
+    f.active.set(true);
+    std::fs::write(f.directory.join("request.json"), "{}").unwrap();
+    let (code, out, err) = f.run_displayctl(f.config_args("test"), false, None);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("No display hardware state"), "{err}");
+}
+#[test]
+fn displayctl_preview_confirmation_and_decline_keep_same_peer() {
+    for keep in [false, true] {
+        let f = Fixture::new();
+        f.install_tool_output();
+        let (code, out, err) = f.run_displayctl(
+            f.config_args("apply"),
+            false,
+            Some(if keep {
+                PreviewDecision::Confirm
+            } else {
+                PreviewDecision::Revert
+            }),
+        );
+        assert_eq!(code, if keep { 0 } else { 1 }, "{err}");
+        if keep {
+            assert!(out.starts_with("apply-"), "{out}");
+        } else {
+            assert!(err.contains("not saved"), "{err}");
+            assert!(out.is_empty());
+        }
+        assert!(f.controller.preview_token().is_empty());
+        assert_eq!(f.directory.join("display.json").exists(), keep);
+        assert_eq!(
+            f.manager.applied().unwrap().logical_displays[0]
+                .scale
+                .numerator(),
+            if keep { 150 } else { 120 }
+        );
+    }
+}
+#[test]
+fn displayctl_color_details_exact_filter_and_color_preview_decision() {
+    let f = Fixture::new();
+    f.install_tool_output();
+    let (code, out, err) = f.run_displayctl(vec!["hdr".into(), "internal".into()], true, None);
+    assert_eq!(code, 0, "{err}");
+    let json = Value::parse(&out).unwrap();
+    assert_eq!(json["outputs"].size(), 1);
+    let output = &json["outputs"].to_array()[0];
+    assert_eq!(output["id"].as_str(""), "internal");
+    assert_eq!(output["linkBitsPerChannel"], Value::Null);
+    for keep in [false, true] {
+        let (code, out, err) = f.run_displayctl(
+            ["hdr", "preview", "internal", "on", "260"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            false,
+            Some(if keep {
+                PreviewDecision::Confirm
+            } else {
+                PreviewDecision::Revert
+            }),
+        );
+        assert_eq!(code, if keep { 0 } else { 1 }, "{err}\n{out}");
+        assert!(f.controller.preview_token().is_empty());
+        let a = f.manager.applied().unwrap();
+        assert_eq!(a.physical_displays[0].color.hdr, keep);
+        assert_eq!(
+            a.physical_displays[0].color.reference_white,
+            if keep { 260 } else { 203 }
+        );
+        assert_eq!(f.directory.join("display.json").exists(), keep);
+    }
+}
+#[test]
+fn displayctl_list_outputs_and_large_string_counters() {
+    let f = Fixture::new();
+    f.install_tool_output();
+    let (code, out, err) = f.run_displayctl(vec!["list".into()], false, None);
+    assert_eq!(code, 0, "{err}");
+    let json = Value::parse(&out).unwrap();
+    assert_eq!(json["instanceId"].as_str(""), "instance");
+    assert_eq!(json["topologyGeneration"].as_str(""), "3");
+    assert_eq!(json["appliedRevision"].as_str(""), "7");
+    let p = &json["physicalDisplays"].to_array()[0];
+    assert_eq!(p["id"].as_str(""), "internal");
+    assert!(p["modes"].to_array()[0]["current"].to_bool(false));
+    let row = &json["logicalDisplays"].to_array()[0];
+    assert_eq!(row["name"].as_str(""), "eDP-1");
+    assert_eq!(row["width"].to_int(0), 1920);
+    let parsed=displayctl::parse_configuration(r#"{"topologyGeneration":"18446744073709551615","appliedRevision":"9007199254740993","displays":[{"scale120":120.5,"mode":{"width":99999999999999}},{"enabled":false,"scale120":200}]}"#).unwrap();
+    assert_eq!((parsed.1, parsed.2), (u64::MAX, 9007199254740993));
+    assert_eq!(parsed.3[0].3, 120);
+    assert_eq!(parsed.3[0].2.0, 0);
+    assert!(parsed.3[0].1);
+    assert!(!parsed.3[1].1);
+    assert_eq!(parsed.3[1].3, 200);
+}

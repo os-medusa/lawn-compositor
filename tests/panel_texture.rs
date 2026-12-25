@@ -31,6 +31,7 @@ struct Host {
     begun: usize,
     release: usize,
     keeps: Vec<bool>,
+    render_hook: Option<Box<dyn FnMut()>>,
 }
 impl Host {
     fn new() -> Self {
@@ -54,6 +55,7 @@ impl Host {
             begun: 0,
             release: 0,
             keeps: vec![],
+            render_hook: None,
         }
     }
     fn pixels(&mut self, pixels: Vec<u8>, damage: UiRect) {
@@ -73,6 +75,9 @@ impl PanelFrameBackend for Host {
     }
     fn render_cpu(&mut self, _: u64) -> Option<(&Frame, f64)> {
         self.cpu_calls += 1;
+        if let Some(hook) = &mut self.render_hook {
+            hook();
+        }
         Some((&self.frame, 1.))
     }
     fn current_gpu(&mut self, _: &Rc<EglContext>) -> bool {
@@ -330,4 +335,120 @@ fn panel_production_commits_native_shell_buffer_and_retains_damage() {
             assert_eq!(host.cpu_calls, 2);
         })
         .unwrap();
+}
+
+#[test]
+fn native_panel_scheduler_batches_all_windows_and_render_induced_changes() {
+    use lawn_compositor::{
+        backend::drm::scene_output_host::SceneDrawCallbacks,
+        compositor::fence_watch::SurfaceDispatcher,
+        core::main_loop::MainLoop,
+        input::seat::Seat,
+        scene::scene::Scene,
+        shell::{
+            panel_runtime::{BatchHooks, ShellPanelRuntime},
+            shell_window_surface::ShellWindowSurface,
+            window_renderer::ShellWindowId,
+        },
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    use lawn_toolkit::ui::theme::Theme;
+    use std::cell::Cell;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(10, 2));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let mut draw = Draw::new();
+    let starts = Rc::new(Cell::new(0));
+    let ends = Rc::new(Cell::new(0));
+    let runtime = ShellPanelRuntime::new(
+        dispatcher.clone(),
+        Rc::new(Theme::light),
+        BatchHooks {
+            begin: Rc::new({
+                let n = starts.clone();
+                move || n.set(n.get() + 1)
+            }),
+            end: Rc::new({
+                let n = ends.clone();
+                move || n.set(n.get() + 1)
+            }),
+        },
+    );
+    let mut callbacks = SceneDrawCallbacks::default();
+    runtime.attach_callbacks(&mut callbacks);
+    let ids = [ShellWindowId::new(1), ShellWindowId::new(2)];
+    let windows = dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 10, 2));
+            let make = |t: &mut _, id, x| {
+                let mut window = ShellWindowSurface::new(
+                    t,
+                    dispatcher.clone(),
+                    manager.clone(),
+                    id,
+                    WindowRole::Osd,
+                )
+                .unwrap();
+                window.set_geometry(t, Rect::new(x, 0, 2, 2));
+                window.show(t);
+                Rc::new(RefCell::new(window))
+            };
+            [make(t, 1, 0), make(t, 2, 5)]
+        })
+        .unwrap();
+    let mut first = Host::new();
+    let weak = Rc::downgrade(&runtime);
+    first.render_hook = Some(Box::new(move || {
+        if let Some(runtime) = weak.upgrade() {
+            runtime.request(ids[1]);
+        }
+    }));
+    let mut second = Host::new();
+    second.frame.pixels = Some([0, 0, 255, 255].repeat(4));
+    assert!(runtime.register(ids[0], &windows[0], Box::new(first)));
+    assert!(runtime.register(ids[1], &windows[1], Box::new(second)));
+    runtime.request(ids[0]);
+    runtime.request(ids[0]);
+    assert!(callbacks.producer_pending.as_ref().unwrap()(Rect::new(
+        0, 0, 2, 2
+    )));
+    assert!(!callbacks.producer_pending.as_ref().unwrap()(Rect::new(
+        5, 0, 2, 2
+    )));
+    dispatcher
+        .mutate(|t| {
+            callbacks.produce_content.as_ref().unwrap()(t, &mut draw.renderer);
+            for (index, window) in windows.iter().enumerate() {
+                let id = window.borrow().surface();
+                let buffer = t.surface(id).unwrap().buffer().unwrap();
+                let texture = buffer.shared_texture().unwrap();
+                assert!(t.update_surface_texture(id, &mut draw.renderer));
+                draw.draw(texture.as_ref());
+                assert_eq!(
+                    draw.pixel(1, 1),
+                    if index == 0 {
+                        [255, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    }
+                );
+            }
+        })
+        .unwrap();
+    assert_eq!((starts.get(), ends.get()), (1, 1));
+    assert!(!callbacks.producer_pending.as_ref().unwrap()(Rect::new(
+        0, 0, 10, 2
+    )));
+    runtime.unregister(ids[1]);
+    runtime.request(ids[1]);
+    assert!(!callbacks.producer_pending.as_ref().unwrap()(Rect::new(
+        0, 0, 10, 2
+    )));
 }

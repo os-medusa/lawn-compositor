@@ -52,6 +52,7 @@ struct Binding {
     extensions: RefCell<Vec<(ObjectId, WlWeak<zxdg_output_v1::ZxdgOutputV1>)>>,
 }
 struct OutputState {
+    capture: Rc<crate::compositor::capture_source::CaptureSource>,
     metrics: RefCell<Output>,
     active: Cell<bool>,
     global: GlobalId,
@@ -104,6 +105,10 @@ impl OutputRegistry {
         registry.outputs.insert(
             id,
             Rc::new(OutputState {
+                capture: Rc::new(crate::compositor::capture_source::CaptureSource {
+                    output: RefCell::new(metrics.clone()),
+                    ..Default::default()
+                }),
                 metrics: RefCell::new(metrics),
                 active: Cell::new(true),
                 global,
@@ -126,7 +131,12 @@ impl OutputRegistry {
         let Some(output) = self.get(id).filter(|o| o.active.get()) else {
             return false;
         };
+        let size_changed = output.capture.pixel_size() != metrics.pixel_size;
+        output.capture.output.replace(metrics.clone());
         *output.metrics.borrow_mut() = metrics;
+        if size_changed {
+            output.capture.changed.emit(());
+        }
         for binding in output.ordered_bindings() {
             send_metrics(server, &output, &binding, false);
         }
@@ -222,6 +232,8 @@ impl OutputRegistry {
         })?;
         output.removal.set(Some(timer));
         output.active.set(false);
+        output.capture.active.set(false);
+        output.capture.changed.emit(());
         for binding in output.ordered_bindings() {
             if let Ok(resource) = binding.resource.upgrade() {
                 for (_, surface) in std::mem::take(&mut *binding.members.borrow_mut()) {
@@ -233,6 +245,18 @@ impl OutputRegistry {
         }
         handle.disable_global::<ProtocolState>(output.global.clone());
         Ok(true)
+    }
+    pub fn capture_source(
+        &self,
+        resource: &wl_output::WlOutput,
+    ) -> Option<Rc<crate::compositor::capture_source::CaptureSource>> {
+        let output = self.get(resource.data::<OutputData>()?.0)?;
+        output
+            .bindings
+            .borrow()
+            .get(&resource.id())
+            .filter(|b| b.reference.identifies(resource))?;
+        Some(output.capture.clone())
     }
     pub fn output_name_from_resource(&self, resource: &wl_output::WlOutput) -> Option<String> {
         let output = self.get(resource.data::<OutputData>()?.0)?;

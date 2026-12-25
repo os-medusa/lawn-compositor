@@ -26,7 +26,7 @@ use lawn_toolkit::{
     },
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     rc::{Rc, Weak},
 };
@@ -159,6 +159,7 @@ impl Default for TextureCache {
 pub struct Theme {
     metrics: Cell<Metrics>,
     look: RefCell<Look>,
+    text: OnceCell<super::text::TextRenderer>,
     dark_mode: Cell<bool>,
     accent_color: Cell<i32>,
     reduce_transparency: Cell<bool>,
@@ -194,6 +195,9 @@ impl Theme {
     }
     pub fn metrics(&self) -> Metrics {
         self.metrics.get()
+    }
+    pub fn text_renderer(&self) -> &super::text::TextRenderer {
+        self.text.get_or_init(super::text::TextRenderer::new)
     }
     pub fn look(&self) -> Look {
         self.look.borrow().clone()

@@ -592,3 +592,119 @@ fn dbus_facade_exact_lowercase_methods_dispatch_on_main_loop_and_own_lifetime() 
     call("show").unwrap();
     assert!(other.is_shown());
 }
+#[test]
+fn drag_geometry_reorder_cancel_and_deferred_drop_merge_follow_source() {
+    use super::{
+        launchpad_cell::icon_rect,
+        launchpad_drag::{LaunchpadDrag, Target, grid_target},
+        launchpad_metrics::LaunchpadMetrics,
+    };
+    use lawn_toolkit::base::geometry::{PointF, Size};
+    let f = Fixture::new("");
+    let c = controller(&f, Rc::new(Windows::default()), 3);
+    c.show();
+    let m = c.applications();
+    let d = LaunchpadDrag::new(&f.ev, c.clone());
+    let metrics = LaunchpadMetrics::compute(Size::new(800, 500));
+    assert!(!d.start("zeta", "", false, false));
+    assert!(d.start("zeta", "", false, true));
+    let slot = metrics.cell_rect(0);
+    let icon = icon_rect(&metrics);
+    let p = PointF::new(
+        slot.x() as f64 + icon.x() + 2.,
+        slot.y() as f64 + icon.y() + 2.,
+    );
+    let t = grid_target(&metrics, &m.rows(), true, false, false, 0, 1, 0., "zeta", p);
+    assert_eq!(t.merge, "alpha");
+    assert!(t.hovered.is_empty());
+    d.update(Target {
+        hovered: "alpha".into(),
+        ..Default::default()
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while ids(m)[0] != "zeta" {
+        f.ev.dispatch().unwrap();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    d.finish(false);
+    assert_eq!(ids(m), ["alpha", "mid", "zeta"]);
+    assert!(d.start("zeta", "", false, true));
+    d.drop_target(t);
+    d.finish(true);
+    f.ev.dispatch().unwrap();
+    assert_eq!(ids(m), ["folder:1", "mid"]);
+    assert_eq!(children(m, "folder:1"), ["alpha", "zeta"]);
+    assert!(d.start("zeta", "folder:1", false, true));
+    d.leave_folder();
+    assert!(d.detached());
+    assert_eq!(ids(m), ["alpha", "zeta", "mid"]);
+    d.finish(false);
+    assert_eq!(children(m, "folder:1"), ["alpha", "zeta"]);
+}
+#[test]
+fn view_owned_drag_is_cancelled_by_hiding_and_edge_timer_changes_page() {
+    use super::{launchpad_drag::Target, launchpad_view::LaunchpadView};
+    use lawn_toolkit::base::geometry::Size;
+    let f = Fixture::new("");
+    for i in 0..30 {
+        f.apps.add(&format!("app-{i}"), &format!("App {i}"), "");
+    }
+    let c = controller(&f, Rc::new(Windows::default()), 33);
+    c.show();
+    let v = LaunchpadView::new(&f.ev, c.clone(), Size::new(800, 500));
+    assert_eq!(v.current_page(), 0);
+    assert!(v.begin_cell_drag("zeta", true));
+    v.drag_controller().update(Target {
+        edge: 1,
+        ..Default::default()
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while v.current_page() == 0 {
+        f.ev.dispatch().unwrap();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(v.current_page(), 1);
+    c.hide();
+    assert!(!c.is_dragging());
+    assert!(v.drag_controller().dragged_id().is_empty());
+}
+#[test]
+fn context_actions_preserve_favorites_separate_from_dock_and_disallow_filtered_reorder() {
+    use super::{
+        launchpad_menu::{Action, allows},
+        launchpad_view::LaunchpadView,
+    };
+    use lawn_toolkit::base::geometry::Size;
+    let f = Fixture::new("");
+    let c = controller(&f, Rc::new(Windows::default()), 3);
+    let v = LaunchpadView::new(&f.ev, c.clone(), Size::new(800, 500));
+    c.show();
+    let m = c.applications();
+    assert!(allows(&v.context_entries("alpha"), &Action::NewFolder));
+    assert!(v.context_action("alpha", Action::NewFolder, None));
+    assert!(v.folder_snapshot().name_focus());
+    assert_eq!(m.folder_of("alpha"), "folder:1");
+    v.close_folder();
+    assert!(allows(
+        &v.context_entries("zeta"),
+        &Action::MoveToFolder("folder:1".into())
+    ));
+    assert!(v.context_action("zeta", Action::MoveToFolder("folder:1".into()), None));
+    assert!(v.context_action("zeta", Action::SetFavorite(true), None));
+    assert!(m.is_favorite("zeta"));
+    assert!(!c.is_pinned_in_dock("zeta"));
+    v.select_category("Favorites");
+    assert!(!allows(
+        &v.context_entries("zeta"),
+        &Action::RemoveFromFolder
+    ));
+    assert!(!v.context_action("zeta", Action::RemoveFromFolder, None));
+    assert!(v.context_action("zeta", Action::SetFavorite(false), None));
+    assert!(!m.is_favorite("zeta"));
+    assert!(v.empty_favorites());
+    v.select_category("All");
+    assert!(v.context_action("folder:1", Action::Ungroup, None));
+    assert_eq!(ids(m), ["alpha", "zeta", "mid"]);
+}

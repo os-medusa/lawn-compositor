@@ -44,6 +44,9 @@ impl sealed::Sealed for ShmBuffer {}
 impl sealed::Sealed for super::dmabuf_buffer::DmaBufBuffer {}
 
 pub trait SurfaceBuffer: sealed::Sealed {
+    fn capture_shm(&self) -> Option<&ShmBuffer> {
+        None
+    }
     fn buffer(&self) -> &Buffer;
     fn size(&self) -> Size;
     fn format(&self) -> PixelFormat;
@@ -75,6 +78,9 @@ pub trait SurfaceBuffer: sealed::Sealed {
 }
 
 impl SurfaceBuffer for ShmBuffer {
+    fn capture_shm(&self) -> Option<&ShmBuffer> {
+        Some(self)
+    }
     fn buffer(&self) -> &Buffer {
         self.buffer()
     }

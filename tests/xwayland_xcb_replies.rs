@@ -2324,3 +2324,160 @@ mod claim {
         run(Mode::MissingOwner);
     }
 }
+
+#[test]
+fn async_xres_preserves_complete_clients_and_lazy_stop_requires_two_consecutive_idle_replies() {
+    use lawn_compositor::xwayland::{
+        xwm_clients::{IdleMonitor, client_pid, clients},
+        xwm_loop::XwmLoop,
+    };
+    use lawn_toolkit::base::event_loop::EventLoop;
+    use std::{
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    let (app, mut peer) = UnixStream::pair().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    let done_queries = Rc::new(Cell::new(0));
+    let server = thread::spawn(move || {
+        begin(&mut peer);
+        let mut seq = 0u16;
+        while let Some(r) = startup::read(&mut peer) {
+            seq = seq.wrapping_add(1);
+            let out = match r[0] {
+                QUERY_EXTENSION_REQUEST => {
+                    let n = startup::u16_at(&r, 4) as usize;
+                    let yes = &r[8..8 + n] == b"X-Resource";
+                    QueryExtensionReply {
+                        sequence: seq,
+                        length: 0,
+                        present: yes,
+                        major_opcode: if yes { 144 } else { 0 },
+                        first_event: 0,
+                        first_error: 0,
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                144 => {
+                    let n = startup::word(&r, 4);
+                    assert_eq!(r[1], 4);
+                    let mut body = vec![];
+                    let mut entries = 0;
+                    let mut entry = |client: u32, mask: u32, data: Option<u32>| {
+                        entries += 1;
+                        body.extend(client.to_ne_bytes());
+                        body.extend(mask.to_ne_bytes());
+                        body.extend((if data.is_some() { 4u32 } else { 0 }).to_ne_bytes());
+                        if let Some(v) = data {
+                            body.extend(v.to_ne_bytes())
+                        }
+                    };
+                    let invalid = if n == 1 {
+                        assert_eq!((startup::word(&r, 8), startup::word(&r, 12)), (429, 2));
+                        entry(256, 2, Some(123));
+                        false
+                    } else {
+                        assert_eq!(n, 2);
+                        assert_eq!([8, 12, 16, 20].map(|i| startup::word(&r, i)), [0, 1, 0, 2]);
+                        match counted.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                entry(0, 2, Some(100));
+                                entry(0x20_0000, 2, Some(200));
+                                entry(56, 1, None);
+                                entry(41, 2, Some(123));
+                                entry(41, 1, None);
+                                true
+                            }
+                            1 | 3 => {
+                                entry(41, 2, Some(123));
+                                false
+                            } // only background
+                            2 => {
+                                entry(56, 1, None);
+                                false
+                            } // unknown PID is busy
+                            _ => false,
+                        }
+                    };
+                    if invalid {
+                        entries += 1;
+                        body.extend(12345u32.to_ne_bytes());
+                        body.extend(2u32.to_ne_bytes());
+                        body.extend(8u32.to_ne_bytes());
+                    } // incomplete final record
+                    let mut out = vec![0; 32];
+                    out[0] = 1;
+                    out[2..4].copy_from_slice(&seq.to_ne_bytes());
+                    out[4..8].copy_from_slice(&((body.len() / 4) as u32).to_ne_bytes());
+                    out[8..12].copy_from_slice(&(entries as u32).to_ne_bytes());
+                    out.extend(body);
+                    out
+                }
+                _ => panic!("unexpected XRes opcode {}", r[0]),
+            };
+            let mut out = out;
+            out.resize(out.len().max(32), 0);
+            peer.write_all(&out).unwrap();
+        }
+    });
+    let p = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
+    let ev = EventLoop::new().unwrap();
+    let driver = XwmLoop::attach(
+        p.clone(),
+        ev.clone(),
+        |_| Ok(()),
+        || {},
+        |e| panic!("XCB error {e}"),
+    )
+    .unwrap();
+    clients(&p, false, |_| panic!("no X-Resource 1.2")).unwrap();
+    let d = done_queries.clone();
+    client_pid(&p, 429, move |pid| {
+        assert_eq!(pid, 123);
+        d.set(d.get() + 1)
+    })
+    .unwrap();
+    let d = done_queries.clone();
+    clients(&p, true, move |pids| {
+        assert_eq!(pids, [123, 0]);
+        d.set(d.get() + 1)
+    })
+    .unwrap();
+    p.connection().flush().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while done_queries.get() < 2 {
+        ev.dispatch().unwrap();
+        assert!(Instant::now() < end);
+    }
+    let stops = Rc::new(Cell::new(0));
+    let hh = stops.clone();
+    let pp = p.clone();
+    let idle = IdleMonitor::start(
+        p.clone(),
+        &ev,
+        true,
+        8,
+        Some(Rc::new(|pid| pid == 123)),
+        move || {
+            // A zero timer, outside the XWM drain (a recursive drain would omit roots).
+            let outer = Cell::new(false);
+            pp.drain(|_| Ok(()), || outer.set(true)).unwrap();
+            assert!(outer.get());
+            hh.set(hh.get() + 1);
+        },
+    )
+    .unwrap();
+    while stops.get() == 0 {
+        ev.dispatch().unwrap();
+        assert!(Instant::now() < end);
+    }
+    assert_eq!(stops.get(), 1);
+    assert!(requests.load(Ordering::SeqCst) >= 5);
+    drop((idle, driver, p));
+    server.join().unwrap();
+}

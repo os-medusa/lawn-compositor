@@ -20,15 +20,22 @@ struct Values {
     theme: String,
     size: i32,
 }
+pub fn x11_cursor_size(size: i32, scale: f64, requested: &str) -> (i32, String) {
+    let pixels = round_to_int(f64::from(size) * scale);
+    let cursor = theme::load(CursorShape::Default, pixels, requested);
+    (
+        cursor.nominal.unwrap_or(pixels),
+        cursor.provider.unwrap_or_else(|| requested.to_owned()),
+    )
+}
 impl Values {
     fn new(size: i32, scale: f64, requested: &str) -> Self {
-        let pixels = round_to_int(f64::from(size) * scale);
-        let cursor = theme::load(CursorShape::Default, pixels, requested);
+        let (size, theme) = x11_cursor_size(size, scale, requested);
         Self {
             dpi: round_to_int(96. * scale),
             window_scale: (scale.floor() as i32).max(1),
-            theme: cursor.provider.unwrap_or_else(|| requested.to_owned()),
-            size: cursor.nominal.unwrap_or(pixels),
+            theme,
+            size,
         }
     }
     fn xrm(&self, prior: &[u8]) -> Vec<u8> {

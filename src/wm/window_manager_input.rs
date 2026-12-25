@@ -363,7 +363,7 @@ impl WindowManager {
         if let Some(w) = self.window_tracking_frame_press() {
             return w
                 .frame()
-                .is_some_and(|f| f.on_pointer_button(timestamp, location, pressed));
+                .is_some_and(|f| f.on_pointer_button_in_tree(t, timestamp, location, pressed));
         }
         if !pressed
             || self
@@ -412,7 +412,7 @@ impl WindowManager {
             }
             self.set_frame_hover(Some(&w));
             if let Some(frame) = w.frame() {
-                frame.on_pointer_button(timestamp, location, true);
+                frame.on_pointer_button_in_tree(t, timestamp, location, true);
             }
             return true;
         }
@@ -461,7 +461,7 @@ impl WindowManager {
             w.ping();
             if let Some(frame) = w.frame() {
                 self.frame_touches.borrow_mut().insert(id, w.reference());
-                frame.on_touch_down(timestamp, id, location);
+                frame.on_touch_down_in_tree(t, timestamp, id, location);
             }
             return true;
         }
@@ -504,7 +504,7 @@ impl WindowManager {
             return false;
         };
         if let Some(frame) = w.frame() {
-            frame.on_touch_up(timestamp, id);
+            frame.on_touch_up_in_tree(t, timestamp, id);
         }
         true
     }

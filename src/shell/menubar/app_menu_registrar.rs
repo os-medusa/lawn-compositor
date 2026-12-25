@@ -282,6 +282,13 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+    struct Ready;
+    #[zbus::interface(name = "org.lawn.Ready")]
+    impl Ready {
+        fn ping(&self) -> bool {
+            true
+        }
+    }
     struct Authority;
     #[zbus::interface(name = "org.freedesktop.DBus")]
     impl Authority {
@@ -336,6 +343,8 @@ mod tests {
                 .p2p()
                 .unique_name(":1.10")
                 .unwrap()
+                .serve_at("/org/lawn/Ready", Ready)
+                .unwrap()
                 .build()
                 .await
                 .unwrap();
@@ -354,6 +363,15 @@ mod tests {
                 Connection::from_native(client),
             )
         });
+        let ready = async_io::block_on(client.native().call_method(
+            Some(":1.10"),
+            "/org/lawn/Ready",
+            Some("org.lawn.Ready"),
+            "Ping",
+            &(),
+        ))
+        .unwrap();
+        assert!(ready.body().deserialize::<bool>().unwrap());
         let c = AppMenuRegistrar::new(&ev, &server);
         assert!(c.register_service_inner(":1.11"));
         let reg = Rc::new(RefCell::new(vec![]));
@@ -364,7 +382,7 @@ mod tests {
         let _gone = c
             .window_unregistered
             .connect(move |id| g.borrow_mut().push(id));
-        let p = client.proxy(SERVICE, PATH, SERVICE);
+        let p = client.proxy(":1.10", PATH, SERVICE);
         for (id, path) in [(7, "/menu/7"), (8, "/menu/8")] {
             let _: () = call(
                 &ev,

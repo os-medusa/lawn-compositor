@@ -18,3 +18,5 @@ pub mod text_match;
 pub(crate) mod native_icu;
 
 pub mod mime_icons;
+
+pub mod running_applications;

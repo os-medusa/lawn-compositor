@@ -26,3 +26,11 @@ pub mod clipboard;
 pub mod controlcenter;
 pub mod launchpad;
 pub mod notification;
+
+pub mod osd;
+
+pub mod screenshot;
+
+pub mod notresponding;
+
+pub mod panel_runtime;

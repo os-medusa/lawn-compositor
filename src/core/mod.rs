@@ -18,3 +18,5 @@ pub mod session_security;
 pub mod wayland_initialization;
 
 pub mod look;
+
+pub mod shell_desks_runtime;

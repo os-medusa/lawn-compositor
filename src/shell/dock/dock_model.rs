@@ -1,13 +1,14 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-// Source DockModel with the original optional RunningApplications absent.
+// Source DockModel with the optional RunningApplications catalogue.
 use super::{dock_settings::BASE_ICON_SIZE, pinned_applications};
 use crate::compositor::{menu_model::MenuModel, sub_surface::SurfaceHierarchy};
 use crate::shell::common::{
     app_launcher::ApplicationLauncher, applications::DesktopEntryPtr,
-    file_thread::run_on_file_thread, list_model::ListModelSignals, task_manager::TaskManager,
-    task_windows::TaskWindow, text_match::to_lower,
+    file_thread::run_on_file_thread, list_model::ListModelSignals,
+    running_applications::RunningApplications, task_manager::TaskManager, task_windows::TaskWindow,
+    text_match::to_lower,
 };
 use lawn_toolkit::{
     base::{
@@ -108,6 +109,7 @@ pub struct DockModel {
     launched: RefCell<Option<Rc<dyn Fn(&str)>>>,
     quit_timers: RefCell<Vec<Rc<Timer>>>,
     tasks: Rc<TaskManager>,
+    running: Rc<RunningApplications>,
     launcher: Rc<ApplicationLauncher>,
     pins_path: PathBuf,
     theme: RefCell<Theme>,
@@ -129,7 +131,9 @@ impl DockModel {
         pins_path: PathBuf,
         theme: Theme,
     ) -> Rc<Self> {
+        let running = RunningApplications::new(ev, tasks.clone());
         let m = Rc::new_cyclic(|weak| Self {
+            running: running.clone(),
             this: weak.clone(),
             ev: ev.clone(),
             hide_launchpad: RefCell::default(),
@@ -207,6 +211,14 @@ impl DockModel {
                     }
                 }
             }));
+        let weak = m.this.clone();
+        m.subscriptions
+            .borrow_mut()
+            .push(running.changed.connect(move |app| {
+                if let Some(m) = weak.upgrade() {
+                    m.sync_application(&app);
+                }
+            }));
         let path = m.pins_path.clone();
         let weak = m.this.clone();
         let job = run_on_file_thread(
@@ -221,6 +233,9 @@ impl DockModel {
         );
         drop(m.pins_job.replace(job));
         m
+    }
+    pub fn running_applications(&self) -> &Rc<RunningApplications> {
+        &self.running
     }
     pub fn is_loaded(&self) -> bool {
         self.loaded.get()
@@ -298,6 +313,9 @@ impl DockModel {
         let saved = self.saved_pins.borrow().clone().unwrap();
         self.load_pins(saved);
         for app in self.tasks.applications() {
+            self.sync_application(&app);
+        }
+        for app in self.running.applications() {
             self.sync_application(&app);
         }
         self.check_installed();
@@ -436,8 +454,8 @@ impl DockModel {
         }
         let windows = self.tasks.windows(application);
         let row = self.index_of(application);
-        // Source branch without RunningApplications: runs iff a task has windows.
-        if windows.is_empty() {
+        let runs_without_windows = windows.is_empty() && self.running.shows_in_dock(application);
+        if windows.is_empty() && !runs_without_windows {
             let Some(item) = self.at(row) else {
                 return;
             };
@@ -475,8 +493,22 @@ impl DockModel {
         } else if item.current_active >= item.windows.len() {
             item.current_active = 0;
         }
-        if let Some(entry) = self.tasks.entry(application) {
+        let entry = self.tasks.entry(application).or_else(|| {
+            if runs_without_windows {
+                self.running.entry(application)
+            } else {
+                None
+            }
+        });
+        if let Some(entry) = entry {
             item.update_from_entry(&entry);
+        } else if runs_without_windows {
+            if item.visible_name.is_empty() {
+                item.visible_name = application.into();
+            }
+            if item.icon_name.is_empty() {
+                item.icon_name = to_lower(application);
+            }
         } else if item.desktop_path.is_empty() {
             let client = self.tasks.task_windows().window(item.windows[0]);
             item.visible_name = client
@@ -917,6 +949,9 @@ impl DockModel {
             return;
         };
         if item.windows.is_empty() {
+            if item.running {
+                self.running.quit(&item.id);
+            }
             return;
         }
         let mut quit_ids = Vec::new();
@@ -962,5 +997,160 @@ impl DockModel {
         let mut timers = self.quit_timers.borrow_mut();
         timers.retain(|timer| timer.is_active());
         timers.push(timer);
+    }
+}
+#[cfg(test)]
+mod running_integration_tests {
+    use super::*;
+    use crate::{
+        compositor::sub_surface::SurfaceHierarchy,
+        shell::common::{
+            applications::Applications,
+            file_thread::wait_for_file_thread,
+            task_windows::{TaskWindowSignals, TaskWindows},
+        },
+    };
+    use std::{
+        fs,
+        sync::atomic::{AtomicU32, Ordering},
+        time::Instant,
+    };
+    #[derive(Default)]
+    struct Registry {
+        changed: Signal<()>,
+    }
+    impl Applications for Registry {
+        fn is_loading(&self) -> bool {
+            false
+        }
+        fn by_id(&self, id: &str) -> Option<DesktopEntryPtr> {
+            (id == "fixture-desktop").then(|| {
+                Rc::new(DesktopEntry {
+                    id: id.into(),
+                    path: "/fixture/Foo.desktop".into(),
+                    icon: "application-x-executable".into(),
+                    name: "Fixture App".into(),
+                    exec: "/never-executed".into(),
+                    ..Default::default()
+                })
+            })
+        }
+        fn by_path(&self, path: &Path) -> Option<DesktopEntryPtr> {
+            (path == Path::new("/fixture/Foo.desktop"))
+                .then(|| self.by_id("fixture-desktop"))
+                .flatten()
+        }
+        fn resolve_window(&self, app: &str, _: &str, _: &str, _: &str) -> Option<DesktopEntryPtr> {
+            (app == "fixture-app")
+                .then(|| self.by_id("fixture-desktop"))
+                .flatten()
+        }
+        fn applications(&self) -> Vec<DesktopEntryPtr> {
+            self.by_id("fixture-desktop").into_iter().collect()
+        }
+        fn changed(&self) -> &Signal<()> {
+            &self.changed
+        }
+    }
+    #[derive(Default)]
+    struct Windows {
+        signals: TaskWindowSignals,
+    }
+    impl TaskWindows for Windows {
+        fn windows(&self) -> Vec<u64> {
+            vec![]
+        }
+        fn window(&self, _: u64) -> Option<TaskWindow> {
+            None
+        }
+        fn active_window(&self) -> u64 {
+            0
+        }
+        fn minimized_snapshot(&self, _: u64) -> Option<lawn_toolkit::ui::bitmap::Bitmap<'static>> {
+            None
+        }
+        fn signals(&self) -> &TaskWindowSignals {
+            &self.signals
+        }
+        fn activate(&self, _: &mut SurfaceHierarchy, _: u64) {}
+        fn minimize(&self, _: &mut SurfaceHierarchy, _: u64) {}
+        fn set_hidden(&self, _: &mut SurfaceHierarchy, _: u64, _: bool) {}
+        fn close(&self, _: u64) {}
+        fn quit_application(&self, _: &mut SurfaceHierarchy, _: u64) {}
+        fn hide_application(&self, _: &mut SurfaceHierarchy, _: u64) {}
+        fn hide_other_applications(&self, _: &mut SurfaceHierarchy, _: u64) {}
+    }
+    #[test]
+    fn runtime_only_apps_keep_pins_and_appear_without_toplevel_then_disappear() {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        struct Dir(PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Dir(std::env::temp_dir().join(format!(
+            "lawn-dock-runtime-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&root.0).unwrap();
+        let path = root.0.join("shell.conf");
+        let mut settings = lawn_toolkit::base::settings::Settings::new(&path);
+        settings.set_string_list::<&str>("Dock/Pinned", &[]);
+        settings.sync().unwrap();
+        drop(settings);
+        let ev = EventLoop::new().unwrap();
+        let windows = Rc::new(Windows::default());
+        let registry = Rc::new(Registry::default());
+        let tasks = TaskManager::new(
+            windows,
+            registry,
+            Some(Rc::new(|_| Default::default())),
+            Some(Rc::new(|_| 0)),
+        );
+        let model = DockModel::new(
+            &ev,
+            tasks,
+            Rc::new(ApplicationLauncher::new(&ev, None)),
+            path,
+            Theme::default(),
+        );
+        let until = Instant::now() + Duration::from_secs(3);
+        while !model.is_loaded() {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let running = model.running_applications();
+        let app = "org.cutefish.Application.Test";
+        assert_eq!(model.count(), 1);
+        running.fixture_instance(app, "fixture-app", 555, true);
+        let row = model.index_of("fixture-desktop");
+        assert!(row >= 0);
+        let item = model.at(row).unwrap();
+        assert!(item.running);
+        assert!(item.windows.is_empty());
+        assert_eq!(item.visible_name, "Fixture App");
+        assert_eq!(item.icon_name, "application-x-executable");
+        model.pin("fixture-desktop");
+        assert!(
+            model
+                .at(model.index_of("fixture-desktop"))
+                .unwrap()
+                .is_pinned
+        );
+        running.fixture_remove(app);
+        let item = model.at(model.index_of("fixture-desktop")).unwrap();
+        assert!(!item.running && item.is_pinned);
+        model.un_pin("fixture-desktop");
+        assert_eq!(model.index_of("fixture-desktop"), -1);
+        running.fixture_instance(app, "unclaimed", 555, true);
+        let row = model.index_of("unclaimed");
+        assert_eq!(model.at(row).unwrap().visible_name, "unclaimed");
+        running.fixture_remove(app);
+        assert_eq!(model.index_of("unclaimed"), -1);
+        drop(model);
+        wait_for_file_thread();
     }
 }

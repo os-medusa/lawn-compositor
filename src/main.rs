@@ -137,6 +137,7 @@ fn run() -> io::Result<i32> {
         event_loop: main.event_loop(),
         input_method_settings: Rc::new(InputMethodSettings::new(None, vec![])),
         secure_settings: &preferences_file("services"),
+        appearance_bus: lawn_toolkit::base::dbus::Connection::session().ok(),
         dependency_bindir: bindir,
         portal_backend: portal,
         instance: &instance,

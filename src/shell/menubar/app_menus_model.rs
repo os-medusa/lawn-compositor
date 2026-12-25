@@ -410,6 +410,15 @@ impl AppMenusModel {
         self.rows_changed.emit(());
         drop(gone);
     }
+    pub(crate) fn do_application_action(&self, action: u32) {
+        let app = self.application.clone();
+        self.dispatcher.mutate_when_idle(move |t| match action {
+            0 => app.hide_application(t),
+            1 => app.hide_other_applications(t),
+            2 => app.quit_application(t),
+            _ => (),
+        });
+    }
     pub fn set_shortcut_text(&self, shortcut: Option<ShortcutText>) {
         self.shortcut_text.replace(shortcut);
     }

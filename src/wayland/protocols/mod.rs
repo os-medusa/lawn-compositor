@@ -13,6 +13,7 @@ pub mod ext_background_effect;
 pub mod foreign_toplevel_list;
 pub mod gtk_shell;
 pub mod idle_notify;
+pub mod image_capture;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
 pub mod main_menu;
@@ -78,6 +79,7 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    pub(crate) capture_registry: image_capture::CaptureRegistry,
     next_foreign_toplevel_list: u64,
     foreign_toplevel_lists: HashMap<u64, Weak<foreign_toplevel_list::ForeignToplevelList>>,
     idle_globals: Option<Rc<idle_notify::IdleGlobals>>,
@@ -187,6 +189,7 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            capture_registry: Default::default(),
             next_foreign_toplevel_list: 0,
             foreign_toplevel_lists: HashMap::new(),
             idle_globals: None,

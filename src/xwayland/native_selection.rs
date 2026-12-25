@@ -374,9 +374,12 @@ impl SelectionBridge {
         }
     }
 }
-impl Drop for SelectionBridge {
-    fn drop(&mut self) {
-        if let Some(r) = self.running.get_mut().take() {
+impl SelectionBridge {
+    // XDND tears down its selection (including all transfers) before its
+    // public proxy window, while the controller is still alive.
+    pub(super) fn stop(&self) {
+        let running = self.running.borrow_mut().take();
+        if let Some(r) = running {
             if let Some(save) = &r.save {
                 save.finish(false);
             }
@@ -389,5 +392,11 @@ impl Drop for SelectionBridge {
             let c = self.pump.connection();
             let _ = c.destroy_window(r.window);
         }
+    }
+}
+
+impl Drop for SelectionBridge {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

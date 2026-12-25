@@ -547,7 +547,8 @@ impl Window {
             let Some(provider) = provider else {
                 return;
             };
-            self.frame.replace(provider.create_frame(self));
+            self.frame
+                .replace(provider.create_frame_in_tree(tree, self));
         } else if !self.is_decorated() && self.frame().is_some() {
             let frame = self.frame.borrow_mut().take();
             drop(frame);

@@ -2,7 +2,9 @@
 pub mod launchpad;
 pub mod launchpad_category;
 pub mod launchpad_cell;
+pub mod launchpad_drag;
 pub mod launchpad_folder_view;
+pub mod launchpad_menu;
 pub mod launchpad_metrics;
 pub mod launchpad_model;
 pub mod launchpad_navigation;

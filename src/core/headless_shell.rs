@@ -6,12 +6,14 @@
 use super::{
     compositor_options::CompositorOptions,
     compositor_shell::{HeadlessDependencies, HeadlessInitialization, init_headless},
+    shell_desks_runtime::ShellDesksRuntime,
     shell_layers::ShellLayers,
     wayland_initialization::{WaylandDependencies, WaylandInitialization},
 };
 use crate::{
     compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy},
     cursor::cursor::Cursor,
+    decoration::runtime::DecorationRuntime,
     display::display_manager::DisplayManager,
     input::{
         event_sink::EventSink,
@@ -29,7 +31,7 @@ use crate::{
         window_manager_observer::WindowManagerObserver,
     },
 };
-use lawn_toolkit::base::{event_loop::EventLoop, signal::Subscription};
+use lawn_toolkit::base::{dbus::Connection, event_loop::EventLoop, signal::Subscription};
 use std::{
     io,
     path::Path,
@@ -43,6 +45,7 @@ pub struct HeadlessShellDependencies<'a> {
     pub event_loop: &'a Rc<EventLoop>,
     pub input_method_settings: Rc<InputMethodSettings>,
     pub secure_settings: &'a Path,
+    pub appearance_bus: Option<Connection>,
     pub dependency_bindir: &'a Path,
     pub portal_backend: &'a Path,
     pub instance: &'a str,
@@ -68,6 +71,8 @@ pub struct HeadlessShell {
     pub cursor: Rc<Cursor>,
     pub scene: Rc<Scene>,
     pub layers: ShellLayers,
+    pub decoration: Rc<DecorationRuntime>,
+    pub desk_overlays: ShellDesksRuntime,
     _secure_outputs: Subscription,
     pointer_observer_id: ManagerObserverId,
     _pointer_observer: Rc<dyn WindowManagerObserver>,
@@ -99,6 +104,16 @@ impl HeadlessShell {
         seat.set_cursor_container(Some(layers.client_cursors.clone()));
         let windows =
             WindowManager::new(compositor.clone(), d.event_loop.clone(), Some(seat.clone()));
+        let decoration = DecorationRuntime::with_settings(
+            &windows,
+            scene.root().reference(),
+            d.event_loop,
+            d.secure_settings.to_owned(),
+            d.appearance_bus,
+            "org.cutefish.Services",
+        );
+        let desk_overlays =
+            ShellDesksRuntime::attach(&windows, &layers.surfaces, &decoration.theme)?;
         let input = InputManager::new(seat.clone(), compositor.clone(), d.event_loop.clone());
         let display = Rc::new(DisplayManager::default());
         let display_input: Rc<dyn DisplayInput> = display.clone();
@@ -142,7 +157,9 @@ impl HeadlessShell {
         seat.set_session_gate(Some(session.clone()));
         windows.set_session_gate(Some(session.clone()));
         let sink: Rc<dyn EventSink> = windows.clone();
-        input.set_event_sink(Some(&sink));
+        windows.overview().set_next(Some(&sink));
+        let overview: Rc<dyn EventSink> = windows.overview().clone();
+        input.set_event_sink(Some(&overview));
         let observer: Rc<dyn WindowManagerObserver> =
             Rc::new(PointerTargets(Rc::downgrade(&input)));
         let observer_id = windows.add_observer(&observer);
@@ -189,6 +206,8 @@ impl HeadlessShell {
             cursor,
             scene,
             layers,
+            decoration,
+            desk_overlays,
             _secure_outputs: secure_outputs,
             pointer_observer_id: observer_id,
             _pointer_observer: observer,
@@ -199,6 +218,7 @@ impl HeadlessShell {
     }
     pub fn shutdown(&self) -> io::Result<()> {
         self.input.set_event_sink(None);
+        self.windows.overview().set_next(None);
         self.windows.remove_observer(self.pointer_observer_id);
         self.scene.root().set_change_callback(None);
         self.wayland.shutdown()?;

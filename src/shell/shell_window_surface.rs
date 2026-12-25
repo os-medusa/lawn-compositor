@@ -807,7 +807,7 @@ impl ShellWindowSurface {
         t: &mut SurfaceHierarchy,
         renderer: &mut dyn Renderer,
         panel: &mut PanelTexture,
-        backend: &mut impl PanelFrameBackend,
+        backend: &mut (impl PanelFrameBackend + ?Sized),
         theme: &Theme,
         frame_time_ns: u64,
     ) -> bool {

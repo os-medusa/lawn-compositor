@@ -93,3 +93,128 @@ fn preferences_defaults_and_atomic_file_replacement() {
     drop(p);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn native_appearance_signals_and_async_property_have_original_signatures() {
+    use lawn_toolkit::base::dbus::Connection;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use zbus::{
+        Guid,
+        connection::{Builder, socket::Channel},
+    };
+    struct Appearance(Arc<AtomicU32>);
+    #[zbus::interface(name = "org.cutefish.Services.Appearance")]
+    impl Appearance {
+        #[zbus(property, name = "systemFontPointSize")]
+        fn caption(&self) -> f64 {
+            f64::from(self.0.load(Ordering::Relaxed)) / 2.
+        }
+    }
+    let points = Arc::new(AtomicU32::new(27));
+    let prop = points.clone();
+    let (server, client) = async_io::block_on(async move {
+        let (a, b) = Channel::pair();
+        let guid = Guid::generate();
+        let server = Builder::authenticated_socket(a, guid.clone())
+            .unwrap()
+            .p2p()
+            .unique_name(":1.10")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = Builder::authenticated_socket(b, guid)
+            .unwrap()
+            .p2p()
+            .unique_name(":1.11")
+            .unwrap()
+            .serve_at("/org/cutefish/Services/Appearance", Appearance(prop))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        (
+            Connection::from_native(server),
+            Connection::from_native(client),
+        )
+    });
+    // The synthetic provider must remain connected even after the
+    // preferences owner unsubscribes. This real property round-trip also
+    // establishes the already-published peer before signal subscription.
+    let ready = async_io::block_on(server.native().call_method(
+        Some(":1.11"),
+        "/org/cutefish/Services/Appearance",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.cutefish.Services.Appearance", "systemFontPointSize"),
+    ))
+    .unwrap();
+    let v: zbus::zvariant::OwnedValue = ready.body().deserialize().unwrap();
+    assert_eq!(f64::try_from(v).unwrap(), 13.5);
+    let main = MainLoop::new().unwrap();
+    let theme = Rc::new(Theme::default());
+    let dir = std::env::temp_dir().join(format!("lawn-deco-bus-{}", Uuid::generate()));
+    let p = ThemePreferences::with_settings(
+        &theme,
+        main.event_loop(),
+        dir.join("services.conf"),
+        Some(server.clone()),
+        ":1.11",
+    );
+    let wait = |condition: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            main.event_loop().dispatch().unwrap();
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let signal = |name: &str, value: bool| {
+        async_io::block_on(client.emit_signal(
+            "/org/cutefish/Services/Appearance",
+            "org.cutefish.Services.Appearance",
+            name,
+            &(value,),
+        ))
+        .unwrap()
+    };
+    signal("darkModeChanged", true);
+    signal("reduceTransparencyChanged", true);
+    signal("coloredWindowControlsChanged", true);
+    wait(&|| theme.dark_mode() && theme.reduce_transparency() && theme.colored_window_controls());
+    async_io::block_on(client.emit_signal(
+        "/org/cutefish/Services/Appearance",
+        "org.cutefish.Services.Appearance",
+        "accentColorChanged",
+        &(3i32,),
+    ))
+    .unwrap();
+    wait(&|| theme.accent_color() == 3);
+    async_io::block_on(client.emit_signal(
+        "/org/cutefish/Services/Appearance",
+        "org.cutefish.Services.Appearance",
+        "systemFontPointSizeChanged",
+        &(),
+    ))
+    .unwrap();
+    wait(&|| theme.metrics().text_pixel_size == 18);
+    points.store(33, Ordering::Relaxed);
+    async_io::block_on(client.emit_signal(
+        "/org/cutefish/Services/Appearance",
+        "org.cutefish.Services.Appearance",
+        "systemFontPointSizeChanged",
+        &(),
+    ))
+    .unwrap();
+    wait(&|| theme.metrics().text_pixel_size == 22);
+    drop(p);
+    signal("darkModeChanged", false);
+    for _ in 0..5 {
+        main.event_loop().dispatch().unwrap();
+    }
+    assert!(theme.dark_mode());
+    std::fs::remove_dir_all(dir).unwrap();
+}

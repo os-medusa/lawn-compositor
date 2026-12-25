@@ -197,6 +197,20 @@ impl ReplyPump {
         ) -> Result<Cookie<'c, XCBConnection, R>, ConnectionError>,
         callback: impl FnOnce(Option<R>) + 'static,
     ) -> Result<(), ConnectionError> {
+        self.reply_bytes(send, move |bytes| {
+            callback(bytes.and_then(|buf| R::try_parse(buf).ok().map(|(r, _)| r)))
+        })
+    }
+    /// A few XWM source replies have deliberately prefix-tolerant parsers.
+    /// Use the same checked typed request, but hand that parser the libxcb-owned
+    /// response for the duration of the callback only.
+    pub(super) fn reply_bytes<R: TryParse + 'static>(
+        &self,
+        send: impl for<'c> FnOnce(
+            &'c XCBConnection,
+        ) -> Result<Cookie<'c, XCBConnection, R>, ConnectionError>,
+        callback: impl FnOnce(Option<&[u8]>) + 'static,
+    ) -> Result<(), ConnectionError> {
         let cookie = send(&self.connection)?;
         let sequence = cookie.sequence_number();
         // x11rb 0.13.2 Cookie contains only the borrow, sequence and PhantomData;
@@ -206,9 +220,7 @@ impl ReplyPump {
         std::mem::forget(cookie);
         self.queue.borrow_mut().push_back(Pending {
             sequence,
-            handler: Box::new(move |bytes| {
-                callback(bytes.and_then(|buf| R::try_parse(buf).ok().map(|(r, _)| r)))
-            }),
+            handler: Box::new(callback),
         });
         Ok(())
     }

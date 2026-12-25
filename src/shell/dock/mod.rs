@@ -30,3 +30,7 @@ pub mod minimized_windows;
 pub mod dock_window_rows;
 
 pub mod dock_window_controller;
+
+pub mod dock_tooltip;
+
+pub mod dock_window_interaction;

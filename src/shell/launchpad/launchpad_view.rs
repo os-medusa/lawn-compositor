@@ -6,9 +6,11 @@
 use super::{
     launchpad::Launchpad,
     launchpad_category::{CATEGORIES, Category, FAVORITES},
+    launchpad_drag::LaunchpadDrag,
     launchpad_folder_view::FolderView,
+    launchpad_menu::{self, Action, Entry},
     launchpad_metrics::{Direction, LaunchpadMetrics, move_launchpad_selection},
-    launchpad_model::LaunchpadModel,
+    launchpad_model::{LaunchpadItem, LaunchpadModel},
     launchpad_navigation::register_launchpad_glyphs,
     launchpad_search_field::SearchField,
 };
@@ -22,6 +24,7 @@ use std::{
 };
 pub struct LaunchpadView {
     controller: Rc<Launchpad>,
+    drag: Rc<LaunchpadDrag>,
     model: Rc<LaunchpadModel>,
     metrics: RefCell<LaunchpadMetrics>,
     shown: Cell<bool>,
@@ -42,7 +45,9 @@ pub struct LaunchpadView {
 impl LaunchpadView {
     pub fn new(ev: &Rc<EventLoop>, controller: Rc<Launchpad>, size: Size) -> Rc<Self> {
         register_launchpad_glyphs();
+        let drag = LaunchpadDrag::new(ev, controller.clone());
         let a = Rc::new(Self {
+            drag,
             model: controller.applications().clone(),
             controller,
             metrics: LaunchpadMetrics::compute(size).into(),
@@ -114,11 +119,91 @@ impl LaunchpadView {
                 a.controller.hide();
             }
         }));
+        let w = Rc::downgrade(&a);
+        s.push(a.drag.edge_turn.connect(move |delta| {
+            if let Some(a) = w.upgrade() {
+                let page = a
+                    .folder
+                    .borrow()
+                    .is_open()
+                    .then(|| a.folder.borrow().page());
+                if let Some(page) = page {
+                    a.folder_go_to_page(page + delta);
+                } else {
+                    a.go_to_page(a.current_page().max(0) + delta);
+                }
+            }
+        }));
         drop(s);
         a.model
             .clear_new_installed(&a.controller.take_opened_applications());
         a.sync();
         a
+    }
+    pub fn drag_controller(&self) -> &Rc<LaunchpadDrag> {
+        &self.drag
+    }
+    pub fn begin_cell_drag(&self, id: &str, native_started: bool) -> bool {
+        let folder = self.folder.borrow().folder().to_owned();
+        self.drag
+            .start(id, &folder, self.is_searching(), native_started)
+    }
+    pub fn context_entries(&self, id: &str) -> Vec<Entry> {
+        launchpad_menu::entries(&self.controller, id, self.is_searching())
+    }
+    pub fn set_menu_open(&self, open: bool) {
+        self.menu.set(open);
+    }
+    pub fn is_menu_open(&self) -> bool {
+        self.menu.get()
+    }
+    pub fn context_action(
+        &self,
+        id: &str,
+        action: Action,
+        desktop: Option<std::path::PathBuf>,
+    ) -> bool {
+        let rows = self.context_entries(id);
+        if !launchpad_menu::allows(&rows, &action) {
+            return false;
+        }
+        self.menu.set(false);
+        match action {
+            Action::Open => {
+                if LaunchpadItem::is_folder_id(id) {
+                    self.open_folder(id, false);
+                } else {
+                    self.model.launch(id);
+                }
+            }
+            Action::Rename => {
+                self.open_folder(id, true);
+            }
+            Action::Ungroup => self.model.ungroup_folder(id),
+            Action::NewFolder => {
+                let created = self
+                    .model
+                    .create_folder(id, &launchpad_menu::new_folder_name(&self.model));
+                if !created.is_empty() {
+                    self.open_folder(&created, true);
+                }
+            }
+            Action::RemoveFromFolder => self.model.remove_from_folder(id),
+            Action::MoveToFolder(target) => {
+                self.model
+                    .merge(id, &target, &launchpad_menu::new_folder_name(&self.model));
+            }
+            Action::SendToDesktop => {
+                let Some(path) = desktop else {
+                    return false;
+                };
+                self.model.send_to_desktop(id, path);
+            }
+            Action::SendToDock => self.controller.send_to_dock(id),
+            Action::RemoveFromDock => self.controller.remove_from_dock(id),
+            Action::SetFavorite(value) => self.model.set_favorite(id, value),
+        }
+        true
     }
     pub fn metrics(&self) -> LaunchpadMetrics {
         self.metrics.borrow().clone()
@@ -201,8 +286,9 @@ impl LaunchpadView {
     pub fn go_to_page(&self, page: i32) {
         if page >= 0 && page < self.page_total() && page != self.page.get() {
             self.page.set(page);
-            self.settle_until
-                .set(Some(Instant::now() + Duration::from_millis(300)));
+            let until = Instant::now() + Duration::from_millis(300);
+            self.settle_until.set(Some(until));
+            self.drag.content_settling(until);
         }
     }
     pub fn set_shown(&self, shown: bool) {
@@ -225,8 +311,7 @@ impl LaunchpadView {
         }
         self.selected.set(-1);
         self.folder.borrow_mut().close();
-        self.model.end_reorder(false);
-        self.controller.set_dragging(false);
+        self.drag.finish(false);
     }
     pub fn select_category(&self, id: &str) {
         self.folder.borrow_mut().close();

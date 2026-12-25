@@ -13,7 +13,11 @@ use lawn_toolkit::base::{
     file_watcher::FileWatch,
     settings::Settings,
 };
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 const SERVICE: &str = "org.cutefish.Services";
 const PATH: &str = "/org/cutefish/Services/Appearance";
 const INTERFACE: &str = "org.cutefish.Services.Appearance";
@@ -24,6 +28,7 @@ pub struct ThemePreferences {
     _signals: RefCell<Vec<Match>>,
     endpoint: RefCell<Option<LocalEndpoint<Self>>>,
     pending: RefCell<Option<PendingCall>>,
+    caption_request: Cell<u64>,
     bus: Option<Connection>,
     sender: String,
 }
@@ -51,6 +56,7 @@ impl ThemePreferences {
             _signals: Default::default(),
             endpoint: Default::default(),
             pending: Default::default(),
+            caption_request: Default::default(),
             bus,
             sender: sender.into(),
         });
@@ -163,6 +169,8 @@ impl ThemePreferences {
         let Some(local) = self.endpoint.borrow().as_ref().map(LocalEndpoint::proxy) else {
             return;
         };
+        let request = self.caption_request.get().wrapping_add(1);
+        self.caption_request.set(request);
         self.pending.take();
         self.pending.replace(Some(
             bus.proxy(&self.sender, PATH, INTERFACE).get_property_async(
@@ -174,6 +182,9 @@ impl ThemePreferences {
                             .or_else(|| i32::try_from(v).ok().map(f64::from))
                     });
                     local.post(move |p| {
+                        if p.caption_request.get() != request {
+                            return;
+                        }
                         let _done = p.pending.take();
                         if let Some(v) = v {
                             p.set_caption_point_size(v)

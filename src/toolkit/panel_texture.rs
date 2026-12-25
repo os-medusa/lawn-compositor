@@ -77,7 +77,7 @@ impl PanelTexture {
     pub fn last_frame_on_gpu(&self) -> bool {
         self.last_on_gpu
     }
-    pub fn render_image(&mut self, backend: &mut impl PanelFrameBackend) -> bool {
+    pub fn render_image(&mut self, backend: &mut (impl PanelFrameBackend + ?Sized)) -> bool {
         let Some((frame, scale)) = backend.render_cpu(self.frame_time_ns) else {
             return false;
         };
@@ -130,7 +130,7 @@ impl PanelTexture {
     pub fn shared_texture(
         &mut self,
         renderer: &mut dyn Renderer,
-        backend: &mut impl PanelFrameBackend,
+        backend: &mut (impl PanelFrameBackend + ?Sized),
         dirty: bool,
     ) -> Option<Rc<dyn Texture>> {
         let was_on_gpu = self.last_on_gpu;
@@ -154,7 +154,7 @@ impl PanelTexture {
     fn gpu_texture(
         &mut self,
         renderer: &mut dyn Renderer,
-        backend: &mut impl PanelFrameBackend,
+        backend: &mut (impl PanelFrameBackend + ?Sized),
         dirty: bool,
     ) -> Option<Rc<dyn Texture>> {
         let renderer_identity = renderer.state() as *const _ as usize;
@@ -230,7 +230,7 @@ impl PanelTexture {
     fn cpu_texture(
         &mut self,
         renderer: &mut dyn Renderer,
-        backend: &mut impl PanelFrameBackend,
+        backend: &mut (impl PanelFrameBackend + ?Sized),
         dirty: bool,
     ) -> Option<Rc<dyn Texture>> {
         backend.close_batch();
@@ -271,7 +271,7 @@ impl PanelTexture {
         self.pending_upload.clear();
         self.cpu_texture.clone()
     }
-    pub fn release_render_resources(&mut self, backend: &mut impl PanelFrameBackend) {
+    pub fn release_render_resources(&mut self, backend: &mut (impl PanelFrameBackend + ?Sized)) {
         self.cpu_renderer = None;
         self.cpu_texture = None;
         self.gpu_texture = None;

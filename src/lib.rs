@@ -20,4 +20,8 @@ pub mod wayland;
 pub mod wm;
 pub mod xwayland;
 
+pub mod switcher;
+
+pub mod tools;
+
 pub mod toolkit;

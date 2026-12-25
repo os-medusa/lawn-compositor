@@ -37,3 +37,16 @@ stacking order and active window (xwm_geometry.rs, xwm_roots.rs). An end-to-end
 test pairs a private X11 WL_SURFACE_SERIAL event with a committed xwayland-shell-v1
 surface over independent real libxcb/libwayland socketpairs. Copied client events
 cannot consume the compositor's serial. These slices are not the complete XWM map lifecycle.
+
+dnd_bridge.{h,cpp} → dnd_bridge/{mod,incoming,outgoing}.rs. Actual Xdnd v3..v5 bridging,
+private XdndSelection, proxy validation/mapping, typed X messages, Wayland DragOffer
+feedback and imported selection bytes. Uses existing DragController, Seat, timers and
+mapped compositor surfaces, not a second synthetic drag model. Wire tests cover both
+directions, link→copy fallback, an invalid XdndProxy, delayed Status and drop time.
+
+server_scale.rs ports XwaylandServer client/cursor scale: set the authorized
+client's future surface scale, update owned wl_surface pending state, then restore
+the cursor-specific physical scale on actual wl_pointer cursor surfaces.
+xwm_clients.rs ports X-Resource 1.2 client PID enumeration and the two-consecutive-
+idle-replies rule with the real toolkit timers. The stop callback is deferred
+outside the XWM reply stack.

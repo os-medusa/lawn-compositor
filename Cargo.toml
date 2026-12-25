@@ -1,5 +1,6 @@
 [package]
 name = "lawn-compositor"
+default-run = "lawn-compositor"
 version = "0.1.0"
 edition = "2024"
 # The locked dependencies require at least Rust 1.89; exact MSRV is not yet verified.

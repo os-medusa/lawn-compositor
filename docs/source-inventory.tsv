@@ -158,26 +158,26 @@ src/cursor/preferences.cpp	ported	src/cursor/preferences.rs — Toolkit settings
 src/cursor/preferences.h	ported	src/cursor/preferences.rs — Toolkit settings, parent directory watch, native appearance signal subscription, source default and valid size conversion
 src/cursor/theme.cpp	ported	src/cursor/theme.rs — source bounded selected-size Xcursor parsing, nominal tie, inherited theme paths and aliases, Toolkit Bitmap/BitmapPainter fallback
 src/cursor/theme.h	ported	src/cursor/theme.rs — source bounded selected-size Xcursor parsing, nominal tie, inherited theme paths and aliases, Toolkit Bitmap/BitmapPainter fallback
-src/decoration/caption_button.cpp	pending	-
-src/decoration/caption_button.h	pending	-
-src/decoration/decoration.cpp	pending	-
-src/decoration/decoration.h	pending	-
-src/decoration/decoration_node.cpp	pending	-
-src/decoration/decoration_node.h	pending	-
+src/decoration/caption_button.cpp	partial	src/decoration/caption_button.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/caption_button.h	partial	src/decoration/caption_button.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/decoration.cpp	partial	src/decoration/decoration.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/decoration.h	partial	src/decoration/decoration.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/decoration_node.cpp	partial	src/decoration/decoration_node.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/decoration_node.h	partial	src/decoration/decoration_node.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
 src/decoration/decoration_theme.cpp	partial	src/decoration/decoration_theme.rs — metrics/palette, appearance settings, safe observers and renderer-specific native texture cache; Look/TextRenderer integration pending
 src/decoration/decoration_theme.h	partial	src/decoration/decoration_theme.rs — Metrics, Palette, Theme and observer; Look/TextRenderer pending
-src/decoration/overview_window_frame.cpp	pending	-
-src/decoration/overview_window_frame.h	pending	-
+src/decoration/overview_window_frame.cpp	partial	src/decoration/overview_window_frame.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/overview_window_frame.h	partial	src/decoration/overview_window_frame.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
 src/decoration/raster.cpp	implemented	src/decoration/raster.rs — exact original custom 4x4 coverage, solid-pixel fast path, circular/continuous rounding and premultiplied source-over using Toolkit Bitmap
 src/decoration/raster.h	implemented	src/decoration/raster.rs — Image and Corners
 src/decoration/shadow.cpp	implemented	src/decoration/shadow.rs — source geometry, silhouette straight runs and GPU mask, nine-slice and stretched-slice painting, source renderer cache; Toolkit arbitrary path raster parity caveat
 src/decoration/shadow.h	implemented	src/decoration/shadow.rs — ShadowLayer/Style/Geometry
 src/decoration/shadow_node.cpp	implemented	src/decoration/shadow_node.rs — actual native source ShadowNode geometry, WM Shadow/ShadowProvider, presented content/glass clipping/silhouette/stack/lifetime; production host registration pending
 src/decoration/shadow_node.h	implemented	src/decoration/shadow_node.rs — source ShadowNode and real WindowShadow/ShadowProvider
-src/decoration/text.cpp	pending	-
-src/decoration/text.h	pending	-
-src/decoration/theme_preferences.cpp	pending	-
-src/decoration/theme_preferences.h	pending	-
+src/decoration/text.cpp	partial	src/decoration/text.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/text.h	partial	src/decoration/text.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/theme_preferences.cpp	partial	src/decoration/theme_preferences.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
+src/decoration/theme_preferences.h	partial	src/decoration/theme_preferences.rs — Source decoration/shape/text/theme owner, actual Mesa and isolated preferences; live hardware/UI pending.
 src/decoration/window_visual_style.cpp	implemented	src/decoration/window_visual_style.rs — source light/dark window, dock, shell and accent/snap palette, radius clamp
 src/decoration/window_visual_style.h	implemented	src/decoration/window_visual_style.rs
 src/display/callback_native_display_delegate.cpp	ported	src/display/callback_native_display_delegate.rs — original asynchronous event-loop backend handler/epoch invalidation, control/query/power and weak lifetime; actual DRM runtime handler pending
@@ -421,8 +421,8 @@ src/shell/common/mime_icons.h	partial	src/shell/common/mime_icons.rs — source-
 src/shell/common/pending_calls.h	pending	-
 src/shell/common/process_info.cpp	ported	src/shell/common/process_info.rs — source procfs command and parent process extraction
 src/shell/common/process_info.h	ported	src/shell/common/process_info.rs — source procfs command and parent process extraction
-src/shell/common/running_applications.cpp	pending	-
-src/shell/common/running_applications.h	pending	-
+src/shell/common/running_applications.cpp	partial	src/shell/common/running_applications.rs — Source application D-Bus properties and owner generation with verified peer; real app service pending.
+src/shell/common/running_applications.h	partial	src/shell/common/running_applications.rs — Source application D-Bus properties and owner generation with verified peer; real app service pending.
 src/shell/common/sender_filter.h	pending	-
 src/shell/common/service_owner.h	pending	-
 src/shell/common/synced_list.h	pending	-
@@ -434,24 +434,24 @@ src/shell/common/text_match.h	ported	src/shell/common/text_match.rs + native_icu
 src/shell/common/wm_task_windows.cpp	ported	src/shell/common/wm_task_windows.rs — actual manager/window/surface observers, history, actions and lifetime
 src/shell/common/wm_task_windows.h	ported	src/shell/common/wm_task_windows.rs — actual manager/window/surface observers, history, actions and lifetime
 src/shell/components.cmake	pending	-
-src/shell/controlcenter/control_center.cpp	pending	-
-src/shell/controlcenter/control_center.h	pending	-
-src/shell/controlcenter/control_center_services.h	pending	-
-src/shell/controlcenter/control_center_view.cpp	pending	-
-src/shell/controlcenter/control_center_view.h	pending	-
-src/shell/controlcenter/level_slider.cpp	pending	-
-src/shell/controlcenter/level_slider.h	pending	-
-src/shell/controlcenter/panel_style.cpp	pending	-
-src/shell/controlcenter/panel_style.h	pending	-
-src/shell/controlcenter/power_dialog.cpp	pending	-
-src/shell/controlcenter/power_dialog.h	pending	-
-src/shell/controlcenter/session_services.cpp	pending	-
-src/shell/controlcenter/session_services.h	pending	-
-src/shell/controlcenter/status_panel.cpp	pending	-
-src/shell/controlcenter/status_panel.h	pending	-
-src/shell/controlcenter/status_panels.cpp	pending	-
-src/shell/controlcenter/tiles.cpp	pending	-
-src/shell/controlcenter/tiles.h	pending	-
+src/shell/controlcenter/control_center.cpp	partial	src/shell/controlcenter/control_center.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/control_center.h	partial	src/shell/controlcenter/control_center.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/control_center_services.h	partial	src/shell/controlcenter/control_center_services.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/control_center_view.cpp	partial	src/shell/controlcenter/control_center_view.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/control_center_view.h	partial	src/shell/controlcenter/control_center_view.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/level_slider.cpp	partial	src/shell/controlcenter/level_slider.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/level_slider.h	partial	src/shell/controlcenter/level_slider.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/panel_style.cpp	partial	src/shell/controlcenter/panel_style.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/panel_style.h	partial	src/shell/controlcenter/panel_style.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/power_dialog.cpp	partial	src/shell/controlcenter/power_dialog.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/power_dialog.h	partial	src/shell/controlcenter/power_dialog.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/session_services.cpp	partial	src/shell/controlcenter/session_services.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/session_services.h	partial	src/shell/controlcenter/session_services.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/status_panel.cpp	partial	src/shell/controlcenter/status_panels.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/status_panel.h	partial	src/shell/controlcenter/status_panels.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/status_panels.cpp	partial	src/shell/controlcenter/status_panels.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/tiles.cpp	partial	src/shell/controlcenter/tiles.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
+src/shell/controlcenter/tiles.h	partial	src/shell/controlcenter/tiles.rs — Source controller/model, native protocol/peer fixtures; actual embedded widgets and live system services pending.
 src/shell/dock/CMakeLists.txt	pending	-
 src/shell/dock/dock.cpp	partial	src/shell/dock/dock.rs — actual source aggregate without session bus; service export/RunningApplications pending
 src/shell/dock/dock.h	partial	src/shell/dock/dock.rs — actual source aggregate without session bus; service export/RunningApplications pending
@@ -466,11 +466,11 @@ src/shell/dock/dock_presentation.cpp	ported	src/shell/dock/dock_presentation.rs 
 src/shell/dock/dock_presentation.h	ported	src/shell/dock/dock_presentation.rs — original presentation state, tweens and source frame registry
 src/shell/dock/dock_settings.cpp	ported	src/shell/dock/dock_settings.rs — async source defaults/notification/persistence and independent delayed saves using Toolkit
 src/shell/dock/dock_settings.h	ported	src/shell/dock/dock_settings.rs — source Dock settings and signal APIs
-src/shell/dock/dock_tooltip.cpp	pending	-
-src/shell/dock/dock_tooltip.h	pending	-
+src/shell/dock/dock_tooltip.cpp	partial	src/shell/dock/dock_tooltip.rs — Source dock model/interaction and isolated D-Bus; actual view host and application launches pending.
+src/shell/dock/dock_tooltip.h	partial	src/shell/dock/dock_tooltip.rs — Source dock model/interaction and isolated D-Bus; actual view host and application launches pending.
 src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs + dock_window_controller.rs — original geometry, model subscriptions, native frame magnifier and source event policy; actual view/host and interactions pending
 src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs + dock_window_controller.rs — original geometry, model subscriptions, native frame magnifier and source event policy; actual view/host and interactions pending
-src/shell/dock/dock_window_interaction.cpp	pending	-
+src/shell/dock/dock_window_interaction.cpp	partial	src/shell/dock/dock_window_interaction.rs — Source dock model/interaction and isolated D-Bus; actual view host and application launches pending.
 src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs + dock_minimize_geometry.rs + dock_window_rows.rs — source real-model rebuild, animated rows, geometry and retirement keys; native view/host pending
 src/shell/dock/minimized_windows.cpp	ported	src/shell/dock/minimized_windows.rs — original task/setting model, landing timer, hidden minimized and restore callbacks
 src/shell/dock/minimized_windows.h	ported	src/shell/dock/minimized_windows.rs — original task/setting model, landing timer, hidden minimized and restore callbacks
@@ -479,38 +479,38 @@ src/shell/dock/trash_monitor.h	partial	src/shell/dock/trash_scan.rs + trash_moni
 src/shell/glass_presence.cpp	ported	src/shell/glass_presence.rs — original spring/material/opacity/transform channels and actual Toolkit Animation/FrameClients animator
 src/shell/glass_presence.h	ported	src/shell/glass_presence.rs — original presence and source animator API using weak frame owner
 src/shell/launchpad/CMakeLists.txt	pending	-
-src/shell/launchpad/launchpad.cpp	pending	-
-src/shell/launchpad/launchpad.h	pending	-
-src/shell/launchpad/launchpad_category.h	pending	-
-src/shell/launchpad/launchpad_cell.cpp	pending	-
-src/shell/launchpad/launchpad_cell.h	pending	-
-src/shell/launchpad/launchpad_folder_view.cpp	pending	-
-src/shell/launchpad/launchpad_folder_view.h	pending	-
-src/shell/launchpad/launchpad_metrics.cpp	pending	-
-src/shell/launchpad/launchpad_metrics.h	pending	-
-src/shell/launchpad/launchpad_model.cpp	pending	-
-src/shell/launchpad/launchpad_model.h	pending	-
-src/shell/launchpad/launchpad_navigation.cpp	pending	-
-src/shell/launchpad/launchpad_navigation.h	pending	-
-src/shell/launchpad/launchpad_page_indicator.cpp	pending	-
-src/shell/launchpad/launchpad_page_indicator.h	pending	-
-src/shell/launchpad/launchpad_search_field.cpp	pending	-
-src/shell/launchpad/launchpad_search_field.h	pending	-
-src/shell/launchpad/launchpad_tween.h	pending	-
-src/shell/launchpad/launchpad_view.cpp	pending	-
-src/shell/launchpad/launchpad_view.h	pending	-
-src/shell/launchpad/launchpad_wallpaper.cpp	pending	-
-src/shell/launchpad/launchpad_wallpaper.h	pending	-
-src/shell/launchpad/launchpad_window.cpp	pending	-
-src/shell/launchpad/launchpad_window.h	pending	-
+src/shell/launchpad/launchpad.cpp	partial	src/shell/launchpad/launchpad.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad.h	partial	src/shell/launchpad/launchpad.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_category.h	partial	src/shell/launchpad/launchpad_category.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_cell.cpp	partial	src/shell/launchpad/launchpad_cell.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_cell.h	partial	src/shell/launchpad/launchpad_cell.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_folder_view.cpp	partial	src/shell/launchpad/launchpad_folder_view.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_folder_view.h	partial	src/shell/launchpad/launchpad_folder_view.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_metrics.cpp	partial	src/shell/launchpad/launchpad_metrics.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_metrics.h	partial	src/shell/launchpad/launchpad_metrics.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_model.cpp	partial	src/shell/launchpad/launchpad_model.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_model.h	partial	src/shell/launchpad/launchpad_model.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_navigation.cpp	partial	src/shell/launchpad/launchpad_navigation.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_navigation.h	partial	src/shell/launchpad/launchpad_navigation.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_page_indicator.cpp	partial	src/shell/launchpad/launchpad_page_indicator.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_page_indicator.h	partial	src/shell/launchpad/launchpad_page_indicator.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_search_field.cpp	partial	src/shell/launchpad/launchpad_search_field.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_search_field.h	partial	src/shell/launchpad/launchpad_search_field.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_tween.h	partial	src/shell/launchpad/launchpad_tween.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_view.cpp	partial	src/shell/launchpad/launchpad_view.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_view.h	partial	src/shell/launchpad/launchpad_view.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_wallpaper.cpp	partial	src/shell/launchpad/launchpad_wallpaper.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_wallpaper.h	partial	src/shell/launchpad/launchpad_wallpaper.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_window.cpp	partial	src/shell/launchpad/launchpad_window.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
+src/shell/launchpad/launchpad_window.h	partial	src/shell/launchpad/launchpad_window.rs — Source launchpad model, navigation, paging, drag and action policies; embedded content renderer pending.
 src/shell/menubar/CMakeLists.txt	pending	-
-src/shell/menubar/app_menu_registrar.cpp	pending	-
-src/shell/menubar/app_menu_registrar.h	pending	-
+src/shell/menubar/app_menu_registrar.cpp	partial	src/shell/menubar/app_menu_registrar.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/app_menu_registrar.h	partial	src/shell/menubar/app_menu_registrar.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/app_menus.cmake	pending	-
 src/shell/menubar/app_menus_model.cpp	partial	src/shell/menubar/app_menus_model.rs — native desktop/active mainMenu selection, row updates, trigger and held shortcut; actual popup UI/rebinding and imported activation pending
 src/shell/menubar/app_menus_model.h	partial	src/shell/menubar/app_menus_model.rs — native row selection and signals, view/popup ownership pending
-src/shell/menubar/app_menus_view.cpp	pending	-
-src/shell/menubar/app_menus_view.h	pending	-
+src/shell/menubar/app_menus_view.cpp	partial	src/shell/menubar/app_menus_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/app_menus_view.h	partial	src/shell/menubar/app_menus_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/application_menu.cpp	partial	src/shell/menubar/application_menu.rs — source native mainMenu/no-bus selection, coalesced title/lifetime and actions; D-Bus/GTK import/registrar/pending timeout pending
 src/shell/menubar/application_menu.h	partial	src/shell/menubar/application_menu.rs — no-bus state, title and selection signals/actions; import state pending
 src/shell/menubar/bar_item.cpp	pending	-
@@ -521,29 +521,29 @@ src/shell/menubar/brightness.cpp	pending	-
 src/shell/menubar/brightness.h	pending	-
 src/shell/menubar/clock_format.cpp	implemented	src/shell/menubar/clock_format.rs — exact pinned ICU date/seconds options, skeleton and format syntax, actual ICU patterns; Toolkit DateTime label integration separate
 src/shell/menubar/clock_format.h	implemented	src/shell/menubar/clock_format.rs — pinned pattern date/seconds options, conversion, seconds
-src/shell/menubar/dbus_menu.cpp	pending	-
-src/shell/menubar/dbus_menu.h	pending	-
+src/shell/menubar/dbus_menu.cpp	partial	src/shell/menubar/dbus_menu.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/dbus_menu.h	partial	src/shell/menubar/dbus_menu.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/device_usage.cpp	pending	-
 src/shell/menubar/device_usage.h	pending	-
-src/shell/menubar/gtk_menu.cpp	pending	-
-src/shell/menubar/gtk_menu.h	pending	-
-src/shell/menubar/gtk_settings.cpp	pending	-
-src/shell/menubar/gtk_settings.h	pending	-
+src/shell/menubar/gtk_menu.cpp	partial	src/shell/menubar/gtk_menu.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/gtk_menu.h	partial	src/shell/menubar/gtk_menu.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/gtk_settings.cpp	partial	src/shell/menubar/gtk_settings.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/gtk_settings.h	partial	src/shell/menubar/gtk_settings.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/menu_bar.cpp	pending	-
 src/shell/menubar/menu_bar.h	pending	-
-src/shell/menubar/menu_bar_app_menus.h	pending	-
+src/shell/menubar/menu_bar_app_menus.h	partial	src/shell/menubar/menu_bar_app_menus.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/menu_bar_backdrop.cpp	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
 src/shell/menubar/menu_bar_backdrop.h	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
 src/shell/menubar/menu_bar_panels.h	pending	-
 src/shell/menubar/menu_bar_window.cpp	pending	-
 src/shell/menubar/menu_bar_window.h	pending	-
-src/shell/menubar/menu_popup.cpp	pending	-
-src/shell/menubar/menu_popup.h	pending	-
-src/shell/menubar/mpris.cpp	pending	-
-src/shell/menubar/mpris.h	pending	-
+src/shell/menubar/menu_popup.cpp	partial	src/shell/menubar/menu_popup.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/menu_popup.h	partial	src/shell/menubar/menu_popup.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/mpris.cpp	partial	src/shell/menubar/mpris.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/mpris.h	partial	src/shell/menubar/mpris.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/pipewire_reconnect.h	pending	-
-src/shell/menubar/power_actions.cpp	pending	-
-src/shell/menubar/power_actions.h	pending	-
+src/shell/menubar/power_actions.cpp	partial	src/shell/menubar/power_actions.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/power_actions.h	partial	src/shell/menubar/power_actions.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/status_icon.cpp	pending	-
 src/shell/menubar/status_icon.h	pending	-
 src/shell/menubar/status_items_view.cpp	pending	-
@@ -561,52 +561,52 @@ src/shell/menubar/vpn_notifier.h	pending	-
 src/shell/menubar/wireless_status.cpp	pending	-
 src/shell/menubar/wireless_status.h	pending	-
 src/shell/notification/CMakeLists.txt	pending	-
-src/shell/notification/notification.cpp	pending	-
-src/shell/notification/notification.h	pending	-
-src/shell/notification/notification_card.cpp	pending	-
-src/shell/notification/notification_card.h	pending	-
-src/shell/notification/notification_centre.cpp	pending	-
-src/shell/notification/notification_centre.h	pending	-
+src/shell/notification/notification.cpp	partial	src/shell/notification/notification.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification.h	partial	src/shell/notification/notification.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_card.cpp	partial	src/shell/notification/notification_card.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_card.h	partial	src/shell/notification/notification_card.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_centre.cpp	partial	src/shell/notification/notification_centre.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_centre.h	partial	src/shell/notification/notification_centre.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
 src/shell/notification/notification_centre_items.cpp	pending	-
-src/shell/notification/notification_controls.cpp	pending	-
-src/shell/notification/notification_controls.h	pending	-
-src/shell/notification/notification_images.cpp	pending	-
-src/shell/notification/notification_images.h	pending	-
-src/shell/notification/notification_models.cpp	pending	-
-src/shell/notification/notification_models.h	pending	-
-src/shell/notification/notification_motion.cpp	pending	-
-src/shell/notification/notification_motion.h	pending	-
-src/shell/notification/notification_popups.cpp	pending	-
-src/shell/notification/notification_popups.h	pending	-
-src/shell/notification/notification_server.cpp	pending	-
-src/shell/notification/notification_server.h	pending	-
-src/shell/notification/notification_settings.cpp	pending	-
-src/shell/notification/notification_settings.h	pending	-
+src/shell/notification/notification_controls.cpp	partial	src/shell/notification/notification_controls.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_controls.h	partial	src/shell/notification/notification_controls.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_images.cpp	partial	src/shell/notification/notification_images.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_images.h	partial	src/shell/notification/notification_images.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_models.cpp	partial	src/shell/notification/notification_models.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_models.h	partial	src/shell/notification/notification_models.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_motion.cpp	partial	src/shell/notification/notification_motion.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_motion.h	partial	src/shell/notification/notification_motion.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_popups.cpp	partial	src/shell/notification/notification_popups.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_popups.h	partial	src/shell/notification/notification_popups.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_server.cpp	partial	src/shell/notification/notification_server.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_server.h	partial	src/shell/notification/notification_server.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_settings.cpp	partial	src/shell/notification/notification_settings.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notification_settings.h	partial	src/shell/notification/notification_settings.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
 src/shell/notification/notification_ui.cpp	pending	-
 src/shell/notification/notification_ui.h	pending	-
-src/shell/notification/notifications.cpp	pending	-
-src/shell/notification/notifications.h	pending	-
-src/shell/notresponding/not_responding_sheets.cpp	pending	-
-src/shell/notresponding/not_responding_sheets.h	pending	-
-src/shell/osd/level_track.cpp	pending	-
-src/shell/osd/level_track.h	pending	-
-src/shell/osd/osd.cpp	pending	-
-src/shell/osd/osd.h	pending	-
-src/shell/osd/osd_levels.cpp	pending	-
-src/shell/screenshot/capture_clipboard.cpp	pending	-
-src/shell/screenshot/capture_clipboard.h	pending	-
+src/shell/notification/notifications.cpp	partial	src/shell/notification/notifications.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notification/notifications.h	partial	src/shell/notification/notifications.rs — Source notification models, timing, settings, native isolated bus and role; actual embedded widget presentation pending.
+src/shell/notresponding/not_responding_sheets.cpp	partial	src/shell/notresponding — Source native sheet, real WM ping/Wait/Force Quit policy with synthetic hook; embedded presentation pending.
+src/shell/notresponding/not_responding_sheets.h	partial	src/shell/notresponding — Source native sheet, real WM ping/Wait/Force Quit policy with synthetic hook; embedded presentation pending.
+src/shell/osd/level_track.cpp	partial	src/shell/osd/level_track.rs — Source level/animation/layout and actual native role; real system service adapters and embedded widget presentation pending.
+src/shell/osd/level_track.h	partial	src/shell/osd/level_track.rs — Source level/animation/layout and actual native role; real system service adapters and embedded widget presentation pending.
+src/shell/osd/osd.cpp	partial	src/shell/osd/osd.rs — Source level/animation/layout and actual native role; real system service adapters and embedded widget presentation pending.
+src/shell/osd/osd.h	partial	src/shell/osd/osd.rs — Source level/animation/layout and actual native role; real system service adapters and embedded widget presentation pending.
+src/shell/osd/osd_levels.cpp	partial	src/shell/osd/osd_levels.rs — Source level/animation/layout and actual native role; real system service adapters and embedded widget presentation pending.
+src/shell/screenshot/capture_clipboard.cpp	partial	src/shell/screenshot/capture_clipboard.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
+src/shell/screenshot/capture_clipboard.h	partial	src/shell/screenshot/capture_clipboard.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
 src/shell/screenshot/capture_notifier.cpp	pending	-
 src/shell/screenshot/capture_notifier.h	pending	-
 src/shell/screenshot/capture_overlay.cpp	pending	-
 src/shell/screenshot/capture_overlay.h	pending	-
-src/shell/screenshot/capture_settings.cpp	pending	-
-src/shell/screenshot/capture_settings.h	pending	-
+src/shell/screenshot/capture_settings.cpp	partial	src/shell/screenshot/capture_settings.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
+src/shell/screenshot/capture_settings.h	partial	src/shell/screenshot/capture_settings.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
 src/shell/screenshot/capture_toolbar.cpp	pending	-
 src/shell/screenshot/capture_toolbar.h	pending	-
-src/shell/screenshot/screen_capture.cpp	pending	-
-src/shell/screenshot/screen_capture.h	pending	-
-src/shell/screenshot/screen_grabber.cpp	pending	-
-src/shell/screenshot/screen_grabber.h	pending	-
+src/shell/screenshot/screen_capture.cpp	partial	src/shell/screenshot/screen_capture.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
+src/shell/screenshot/screen_capture.h	partial	src/shell/screenshot/screen_capture.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
+src/shell/screenshot/screen_grabber.cpp	partial	src/shell/screenshot/screen_grabber.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
+src/shell/screenshot/screen_grabber.h	partial	src/shell/screenshot/screen_grabber.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
 src/shell/screenshot/screen_recording.cpp	pending	-
 src/shell/screenshot/screen_recording.h	pending	-
 src/shell/secrets/bluetooth_pairing_dialog.cpp	pending	-
@@ -647,17 +647,17 @@ src/shell/wallpaper/wallpaper_cache.cpp	implemented	src/shell/wallpaper/wallpape
 src/shell/wallpaper/wallpaper_cache.h	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — source cache API, shared native picture and weak request/expiry state
 src/shell/window_renderer.cpp	partial	src/shell/window_renderer.rs — scheduling and batch; actual toolkit/renderer host pending
 src/shell/window_renderer.h	partial	src/shell/window_renderer.rs — scheduling and real Toolkit Rect; compositor registration pending
-src/switcher/application_info.cpp	pending	-
-src/switcher/application_info.h	pending	-
-src/switcher/switcher_view.cpp	pending	-
-src/switcher/switcher_view.h	pending	-
+src/switcher/application_info.cpp	partial	src/switcher/application_info.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
+src/switcher/application_info.h	partial	src/switcher/application_info.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
+src/switcher/switcher_view.cpp	partial	src/switcher/switcher_view.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
+src/switcher/switcher_view.h	partial	src/switcher/switcher_view.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
 src/toolkit/close_button_style.h	pending	-
 src/toolkit/compositor_colors.cpp	pending	-
 src/toolkit/compositor_colors.h	pending	-
-src/toolkit/toolkit_host.cpp	pending	-
-src/toolkit/toolkit_host.h	pending	-
-src/tools/displayctl.cpp	pending	-
-src/tools/displayctl_hdr.h	pending	-
+src/toolkit/toolkit_host.cpp	partial	src/toolkit/panel_texture.rs — Source PanelTexture CPU/GPU cache, damage and shared texture in actual Mesa; GPUI native embedded host remains unavailable.
+src/toolkit/toolkit_host.h	partial	src/toolkit/panel_texture.rs — Source PanelTexture CPU/GPU cache, damage and shared texture in actual Mesa; GPUI native embedded host remains unavailable.
+src/tools/displayctl.cpp	partial	src/tools/displayctl.rs — Source compatible CLI, native isolated IPC/PTY and exact preview rollback; no live display changes.
+src/tools/displayctl_hdr.h	partial	src/tools/displayctl_hdr.rs — Source typed HDR/white-point state and preview handling; no live hardware changes.
 src/tools/screenshot.cpp	pending	-
 src/wayland/client_tracker.cpp	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
 src/wayland/client_tracker.h	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
@@ -865,10 +865,10 @@ src/wm/wm_shadow_controller_delegate.cpp	implemented	src/wm/wm_shadow_controller
 src/wm/wm_shadow_controller_delegate.h	implemented	src/wm/wm_shadow_controller_delegate.rs — source native shadow policy
 src/wm/work_area.cpp	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
 src/wm/work_area.h	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
-src/xwayland/dnd_bridge.cpp	pending	-
-src/xwayland/dnd_bridge.h	pending	-
+src/xwayland/dnd_bridge.cpp	partial	src/xwayland/dnd_bridge — Actual X11 socketpair ↔ Wayland Seat/DragController wire paths; launched XWayland and live OS session not verified.
+src/xwayland/dnd_bridge.h	partial	src/xwayland/dnd_bridge — Actual X11 socketpair ↔ Wayland Seat/DragController wire paths; launched XWayland and live OS session not verified.
 src/xwayland/fd_watch.h	partial	src/xwayland/fd_watch.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/xwayland/root_cursor.cpp	pending	-
+src/xwayland/root_cursor.cpp	partial	src/xwayland/root_cursor.rs — Source root/ARGB cursor via native isolated X11 wire startup; live X11 server not verified.
 src/xwayland/runtime_directory.cpp	partial	src/xwayland/runtime_directory.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/runtime_directory.h	partial	src/xwayland/runtime_directory.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/selection_bridge.cpp	partial	src/xwayland/selection_bridge.rs, selection_export.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
@@ -883,8 +883,8 @@ src/xwayland/xwayland_server.cpp	partial	src/xwayland/xwayland_server.rs — sou
 src/xwayland/xwayland_server.h	partial	src/xwayland/xwayland_server.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/xwayland_shell.cpp	partial	src/xwayland/xwayland_shell.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/xwayland_shell.h	partial	src/xwayland/xwayland_shell.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/xwayland/xwm.cpp	pending	-
-src/xwayland/xwm.h	pending	-
+src/xwayland/xwm.cpp	partial	src/xwayland — Source native X11 setup, XFixes/selection, window association/config/root properties and DnD; full XWM owner/live server pending.
+src/xwayland/xwm.h	partial	src/xwayland — Source native X11 setup, XFixes/selection, window association/config/root properties and DnD; full XWM owner/live server pending.
 tests/CMakeLists.txt	pending	-
 tests/accelerator_dispatch_test.cpp	pending	-
 tests/accelerator_switching_test.cpp	partial	tests/window_cycle.rs — eight actual controller/WM/Seat source switching cases and native timer; physical chord filter and shortcut-inhibitor precedence pending

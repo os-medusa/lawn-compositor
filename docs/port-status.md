@@ -3363,3 +3363,21 @@ full suite remains publication gate.
 
 Focused 22 cases passed; actual GPUI embedded backend remains a dependency
 boundary, not simulated as a completed desktop.
+
+## Stages 265–267 — Fifth parallel wave, real source startup owners and panel scheduler
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| XWayland 12–15 | src/xwayland; tests/xwayland_dnd_protocol.rs; xwayland_session_clipboard.rs | Native bidirectional DnD, XRes/scale, bounded process spawn/reap, actual Seat/Session lock restoration and independent CLIPBOARD/PRIMARY. Controlled child and native socketpairs; late source-owned XFixes NONE edge documented, no live X server/desktop. |
+| Launchpad 6–7; Dock 1–2 | src/shell/launchpad; src/shell/dock; common/running_applications.rs | Source drag, timing, folder rollback, actions, Dock tooltip/interaction, exact isolated native D-Bus surface and runtime-only application entries. Actual embedded views and real external app services pending. |
+| MenuBar 5–6 | src/shell/menubar | Source AppMenusView interaction and power menu policy, native isolated MPRIS and GTK Settings peers; physical bar/popup host and actual session services pending. |
+| Decoration 2–5 | src/decoration; src/wm | Actual WM frame resize/actions, FreeType/Fontconfig/ICU/HarfBuzz text, real Mesa title/shadow/overview rendering and shared ThemePreferences owner. |
+| Source CompositorShell constructor (headless owner) | src/core/headless_shell.rs; shell_desks_runtime.rs | Actual DecorationRuntime, overview/desk/switch/move/bar nodes in source container, real WM/input sink and frame-start advance with the same theme; no GPU screenshotter in headless mode. |
+| OSD 1–2; Switcher 1–2; notresponding 1 | src/shell/osd; src/switcher; src/shell/notresponding | Source real OSD role/level/timers, scene switcher shader/shadow and existing cycle controller, native one-sheet-per-PID actual WM ping flow. Real framework services and GPUI widget rendering pending. |
+| Capture 1–3 | src/wayland/protocols/image_capture.rs; src/shell/screenshot | Native protocol lifecycle, isolated actual Wayland/Mesa/SHM and crop/rotation/countdown, strict owner/epoch/privacy and canceled source handling. No default production capture global or live capture. |
+| Source displayctl | src/bin/cutefish-displayctl.rs; src/tools/displayctl.rs; displayctl_hdr.rs | Source-compatible typed CLI, isolated actual DisplayConfigService and PTY preview/confirm/revert; no physical output changes. |
+| Source WindowRenderer / PanelBatch integration | src/shell/panel_runtime.rs; window_renderer.rs; shell_window_surface.rs | Actual real ShellWindowSurface and PanelTexture native renderer callback owner; shared batch, dirty windows across outputs, native surface commits, cancellation and render-induced scheduling; targeted two-window real Mesa pixel test and original scheduling tests. GPUI native EmbeddedWindow backend remains dependency boundary. |
+
+Inventory updated from pending to partial only when the respective Rust
+module is present and the remaining source owner/transport limitation is
+explicit. No claim of complete graphical desktop or physical GPU.

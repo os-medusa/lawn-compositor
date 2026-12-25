@@ -6207,6 +6207,7 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
             vec![dir.clone()],
         )),
         secure_settings: &dir.join("services.conf"),
+        appearance_bus: None,
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),
         instance: "headless-shell-shm-frame",
@@ -6235,6 +6236,20 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
         Some(false)
     );
     assert!(shell.input.event_sink().is_some());
+    assert_eq!(
+        shell.windows.overview().node(),
+        Some(shell.desk_overlays.overview.clone())
+    );
+    assert_eq!(
+        shell.windows.overview().desk_bar(),
+        Some(shell.desk_overlays.bar.clone())
+    );
+    use lawn_compositor::wm::window::WindowHost;
+    assert!(shell.windows.frame_provider().is_some());
+    assert_eq!(
+        shell.windows.visual_style(),
+        shell.decoration.theme.visual_style()
+    );
     let server = &shell.wayland.server;
     server.start_on(main.event_loop()).unwrap();
     let (accepted, peer) = UnixStream::pair().unwrap();

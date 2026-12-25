@@ -97,9 +97,17 @@ impl WindowRenderer {
     }
 
     pub fn has_pending_content<H: WindowRendererHost>(&self, host: &H, viewport: &Rect) -> bool {
+        self.has_pending_bounds(viewport, |window| host.drawn_bounds(window))
+    }
+
+    pub fn has_pending_bounds(
+        &self,
+        viewport: &Rect,
+        bounds: impl Fn(ShellWindowId) -> Rect,
+    ) -> bool {
         self.scheduled
             .iter()
-            .any(|&window| host.drawn_bounds(window).intersects(*viewport))
+            .any(|&window| bounds(window).intersects(*viewport))
     }
 
     pub fn produce_content<H: WindowRendererHost>(

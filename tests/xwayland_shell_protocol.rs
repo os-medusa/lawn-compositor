@@ -46,6 +46,7 @@ wayland_client::delegate_noop!(Peer: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(Peer: ignore shell::XwaylandShellV1);
 wayland_client::delegate_noop!(Peer: ignore surface::XwaylandSurfaceV1);
 struct Fixture {
+    _scene: lawn_compositor::scene::scene::Scene,
     authorized: wayland_server::Client,
     _main: MainLoop,
     owner: Rc<XwaylandShell>,
@@ -56,7 +57,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> (Self, UnixStream) {
         let main = MainLoop::new().unwrap();
-        let surfaces = SurfaceDispatcher::new(main.event_loop().clone());
+        let scene = lawn_compositor::scene::scene::Scene::default();
+        let surfaces =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
         let server = ProtocolState::create_server(surfaces.clone(), false).unwrap();
         create_compositor_global(&server.handle());
         let (s, c) = UnixStream::pair().unwrap();
@@ -66,6 +69,7 @@ impl Fixture {
         (
             Self {
                 authorized: client,
+                _scene: scene,
                 _main: main,
                 owner,
                 assoc,
@@ -349,4 +353,160 @@ fn keyboard_grab_uses_owner_seat_duplicate_is_inert_and_untrusted_cannot_bind() 
     assert_eq!(f.recv(&rx), 6);
     assert!(!owner_seat.shortcuts_inhibition().is_active());
     worker.join().unwrap();
+}
+
+mod scale {
+    use super::*;
+    use lawn_compositor::{
+        compositor::{shm_pool::ShmPool, surface::SurfaceBuffer},
+        input::seat::Seat,
+        render::texture::PixelFormat,
+        wayland::protocols::wl_seat::create_seat_global,
+        xwayland::server_scale::apply_scale,
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF, Size};
+    use std::fs::File;
+    use wayland_client::{
+        Proxy,
+        protocol::{wl_pointer, wl_seat},
+    };
+    #[derive(Default)]
+    struct State {
+        serial: Option<u32>,
+    }
+    impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    wayland_client::delegate_noop!(State:ignore wl_surface::WlSurface);
+    wayland_client::delegate_noop!(State:ignore wl_compositor::WlCompositor);
+    wayland_client::delegate_noop!(State:ignore wl_seat::WlSeat);
+    impl wayland_client::Dispatch<wl_pointer::WlPointer, ()> for State {
+        fn event(
+            s: &mut Self,
+            _: &wl_pointer::WlPointer,
+            e: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Enter { serial, .. } = e {
+                s.serial = Some(serial);
+            }
+        }
+    }
+    #[test]
+    fn scale_updates_only_child_surfaces_and_applies_cursor_nominal_after_regular_scale_at_commit()
+    {
+        let (f, peer) = Fixture::new();
+        let seat = Seat::new();
+        create_seat_global(&f.server, seat.clone()).unwrap();
+        let server = f.server.clone();
+        let (tx, rx) = mpsc::channel();
+        let (go, step) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let c = Connection::from_socket(peer).unwrap();
+            let (g, mut q) = registry_queue_init::<State>(&c).unwrap();
+            let h = q.handle();
+            let mut s = State::default();
+            let comp: wl_compositor::WlCompositor = g.bind(&h, 1..=4, ()).unwrap();
+            let seat: wl_seat::WlSeat = g.bind(&h, 1..=7, ()).unwrap();
+            let pointer = seat.get_pointer(&h, ());
+            let normal = comp.create_surface(&h, ());
+            let cursor = comp.create_surface(&h, ());
+            q.roundtrip(&mut s).unwrap();
+            tx.send((normal.id().protocol_id(), cursor.id().protocol_id()))
+                .unwrap();
+            step.recv().unwrap();
+            q.roundtrip(&mut s).unwrap();
+            pointer.set_cursor(s.serial.unwrap(), Some(&cursor), 0, 0);
+            q.roundtrip(&mut s).unwrap();
+            tx.send((0, 0)).unwrap();
+            step.recv().unwrap();
+            normal.commit();
+            cursor.commit();
+            let newer = comp.create_surface(&h, ());
+            newer.commit();
+            q.roundtrip(&mut s).unwrap();
+            tx.send((newer.id().protocol_id(), 0)).unwrap();
+            step.recv().unwrap();
+        });
+        let (normal, cursor) = f.recv(&rx);
+        let resolve = |id| {
+            server
+                .with_state(|s| {
+                    s.surface_resources
+                        .surfaces()
+                        .into_iter()
+                        .find(|&i| {
+                            s.surface_resources
+                                .resource_for_surface(i)
+                                .is_some_and(|r| {
+                                    wayland_server::Resource::id(&r).protocol_id() == id
+                                })
+                        })
+                        .unwrap()
+                })
+                .unwrap()
+        };
+        let normal = resolve(normal);
+        let cursor = resolve(cursor);
+        let file = File::from(
+            rustix::fs::memfd_create(c"x11-scale", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        file.set_len(40000).unwrap();
+        let pool = ShmPool::create(file.into(), 40000).unwrap();
+        let buf: Rc<dyn SurfaceBuffer> = Rc::new(
+            pool.create_buffer(Size::new(100, 100), 0, 400, PixelFormat::Bgra8888)
+                .unwrap(),
+        );
+        f.surfaces
+            .mutate(|t| {
+                t.set_hidden(normal, false);
+                t.reparent_surface_node(normal, Some(&f._scene.root().reference()));
+                t.surface_mut(normal)
+                    .unwrap()
+                    .attach(Some(&buf), Point::default());
+                t.commit(normal);
+                seat.on_pointer_motion(t, 1, PointF::new(5., 8.), None);
+            })
+            .unwrap();
+        go.send(()).unwrap();
+        f.recv(&rx);
+        // Empty theme tree forces original fallback: 8×1.25 asks for 10 px,
+        // clamped to the 16 px cursor, so its wl_surface gets scale 2.
+        lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![
+            std::env::current_exe().unwrap(),
+        ]);
+        apply_scale(&server, &f.authorized, 1.25, 8, "fixture").unwrap();
+        assert_eq!(server.cursor_scale(&f.authorized.id()), 2.);
+        assert_eq!(server.client_scale(&f.authorized.id()), 1.25);
+        let (other, other_peer) = UnixStream::pair().unwrap();
+        let other = server.insert_client(other).unwrap();
+        assert_eq!(server.client_scale(&other.id()), 1.);
+        assert_eq!(server.cursor_scale(&other.id()), 1.);
+        drop(other_peer);
+        assert_eq!(
+            f.surfaces
+                .read(|t| t.surface(normal).unwrap().mapping().client_scale()),
+            1.
+        );
+        go.send(()).unwrap();
+        let (new, _) = f.recv(&rx);
+        let new = resolve(new);
+        let scales = f.surfaces.read(|t| {
+            [normal, cursor, new].map(|s| t.surface(s).unwrap().mapping().client_scale())
+        });
+        assert_eq!(scales, [1.25, 2., 1.25]);
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![]);
+    }
 }
