@@ -14,7 +14,7 @@ use crate::{
     },
     render::{egl_context::EglContext, egl_renderer::EglRenderer, output_scheduler::monotonic_now},
 };
-use smithay::backend::allocator::Fourcc;
+use smithay::{backend::allocator::Fourcc, reexports::gbm};
 use std::{cell::RefCell, io, rc::Rc};
 
 /// The first discovery is independent of renderer initialization. Only a
@@ -68,7 +68,14 @@ impl NativeRendererOutputs {
                     EglContext::create_gbm(gbm.clone(), discovery.format, alternates)
                         .map_err(io::Error::other)?,
                 )));
-                Self::prepare_targets(device, renderer, discovery, alternates)
+                Self::prepare_targets(
+                    device,
+                    gbm,
+                    renderer,
+                    discovery,
+                    alternates,
+                    GbmSurfaceOptions::default(),
+                )
             },
             || {
                 let discovery = device.query_outputs(&[], format, 0, true)?;
@@ -80,13 +87,48 @@ impl NativeRendererOutputs {
         )
     }
 
+    /// Source secondary DrmBackend::initRenderer uses the primary EGL and
+    /// GBM device, but its own connector/CRTC, framebuffer importer and fd.
+    pub fn prepare_foreign(
+        device: &NativeBackendDevice,
+        renderer_device: &NativeBackendDevice,
+        renderer: Rc<RefCell<EglRenderer>>,
+    ) -> io::Result<Self> {
+        if device.gbm.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "foreign scanout owns a renderer device",
+            ));
+        }
+        let gbm = renderer_device
+            .gbm
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let discovery = device.query_outputs(&[], Fourcc::Xrgb8888 as u32, 0, false)?;
+        if !discovery.succeeded {
+            return Err(io::Error::other("failed to discover secondary DRM outputs"));
+        }
+        Self::prepare_targets(
+            device,
+            gbm,
+            renderer,
+            discovery,
+            false,
+            GbmSurfaceOptions {
+                foreign_renderer: true,
+                linear_buffers: false,
+            },
+        )
+    }
+
     fn prepare_targets(
         device: &NativeBackendDevice,
+        gbm: &Rc<gbm::Device<SessionDrmFd>>,
         renderer: Rc<RefCell<EglRenderer>>,
         discovery: DrmDiscoveryResult,
         alternate_formats: bool,
+        options: GbmSurfaceOptions,
     ) -> io::Result<Self> {
-        let gbm = device.gbm.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let mut outputs = Vec::with_capacity(discovery.outputs.len());
         for config in discovery.outputs {
             let fd = device.fd().clone();
@@ -98,7 +140,7 @@ impl NativeRendererOutputs {
                 device.page_flips.clone(),
                 discovery.format,
                 0,
-                GbmSurfaceOptions::default(),
+                options,
                 NativeOutputTiming {
                     now: Rc::new(monotonic_now),
                     monotonic: device.monotonic_presentation_clock,

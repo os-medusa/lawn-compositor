@@ -3072,3 +3072,14 @@ backend, display model binding and first modeset transaction remain pending.
 
 The source native multi-device boot/reprobe/configuration transaction owner,
 Wayland global installation and real session remain pending.
+
+## Stage 229 — Source initial automatic multi-device DRM backend startup
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_backend.cpp (refreshDevices startup); src/core/compositor_shell.cpp (native session/backend startup) | src/backend/drm/native_backend_startup.rs | Actual libseat session, original primary backend/device selection then initialized primary renderer; automatic secondary primary-node enumeration sorted by path, skip primary/known, skip and log failed secondary, fail enumeration itself; explicit single-device path never enumerates others. Retain ordered heads and native device owners with targets destroyed before renderer/device. |
+| Source foreign-renderer output initialization | src/backend/drm/native_renderer_outputs.rs; src/display/native_initial_outputs.rs | Each foreign device probes its own connector/planes and owns its actual KMS importer/cursor/page flips, shares primary GBM/EGL renderer, uses source foreign linear-first allocation and rejects HDR. Keep primary-first native heads with actual device identity. |
+| Startup policy regression | src/backend/drm/native_backend_startup.rs (unit tests) | Source sorted secondary order, duplicate/primary skip, failed secondary does not prevent others, enumeration failure aborts and explicit device never enumerates others. |
+
+Full native backend startup with physical libseat/DRM, dynamic reprobe,
+native configuration application and shell activation remain unverified.

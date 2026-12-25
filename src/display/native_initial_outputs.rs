@@ -62,7 +62,14 @@ impl NativeRendererOutputs {
         self,
         device: &NativeBackendDevice,
     ) -> Vec<PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>> {
-        let info = NativeOutputDevice::from_backend(device, false);
+        self.into_heads(device, false)
+    }
+    pub fn into_heads(
+        self,
+        device: &NativeBackendDevice,
+        foreign_renderer: bool,
+    ) -> Vec<PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>> {
+        let info = NativeOutputDevice::from_backend(device, foreign_renderer);
         self.outputs
             .into_iter()
             .map(|output| PreparedNativeHead {
