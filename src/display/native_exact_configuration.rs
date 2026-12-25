@@ -10,7 +10,7 @@ use super::{
         DisplayErrorCode, DisplayId, DisplayMode, HardwareSnapshot, OutputColorSettings,
     },
     native_configuration::{NativeConfigurationOptions, NativeModeChange},
-    native_display_delegate::ConfigureMode,
+    native_display_delegate::{ConfigureMode, PowerState},
     native_initial_outputs::NativeInitialOutputs,
 };
 use crate::{
@@ -83,7 +83,8 @@ pub fn native_output_states(
 }
 #[derive(Default)]
 pub struct NativeColorPowerPolicy {
-    pub powered_off: BTreeSet<DisplayId>,
+    pub power_states: BTreeMap<DisplayId, PowerState>,
+    pub wake_on_input: BTreeSet<DisplayId>,
     pub suspended_color: BTreeSet<DisplayId>,
     pub hdr_notes: BTreeMap<DisplayId, String>,
     pub experimental_hdr_enabled: bool,
@@ -121,7 +122,7 @@ fn geometry(mode: Mode) -> Size {
     let (w, h) = mode.size();
     Size::new(i32::from(w), i32::from(h))
 }
-fn exact_native_mode(native: Mode, requested: &DisplayMode) -> bool {
+pub(crate) fn exact_native_mode(native: Mode, requested: &DisplayMode) -> bool {
     let raw: drm_ffi::drm_mode_modeinfo = native.into();
     geometry(native) == requested.pixel_size
         && raw.clock as i32 == requested.pixel_clock_khz
@@ -189,7 +190,7 @@ pub fn plan_exact_native_configuration(
                         vec![output.id.clone()],
                     )
                 })?;
-            let powered_off = policy.powered_off.contains(&output.id);
+            let powered_off = policy.is_powered_off(&output.id);
             let blanked = request.enabled
                 && powered_off
                 && matches!(output.driver.as_str(), "virtio_gpu" | "vmwgfx" | "qxl");
@@ -266,6 +267,11 @@ pub fn plan_exact_native_configuration(
     })
 }
 impl NativeColorPowerPolicy {
+    pub fn is_powered_off(&self, id: &DisplayId) -> bool {
+        self.power_states
+            .get(id)
+            .is_some_and(|state| *state != PowerState::On)
+    }
     pub fn configure_exact(
         &mut self,
         backend: &NativeBackendSession,

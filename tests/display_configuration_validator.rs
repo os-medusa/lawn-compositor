@@ -270,7 +270,10 @@ fn source_configure_exact_powered_off_virtual_driver_uses_software_blank_and_exa
     let applied = source_applied(&hardware);
     let request = configuration(&hardware);
     let mut policy = NativeColorPowerPolicy::default();
-    policy.powered_off.insert(id("external"));
+    policy.power_states.insert(
+        id("external"),
+        lawn_compositor::display::native_display_delegate::PowerState::Off,
+    );
     states[1].driver = "virtio_gpu".into();
     let plan =
         plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
@@ -399,4 +402,116 @@ fn source_configure_exact_hdr_clone_requires_independent_crtcs_on_renderer_gpu()
         plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
             .is_err()
     );
+}
+
+use lawn_compositor::display::{
+    native_display_delegate::PowerState, native_power::plan_native_power,
+};
+fn lit_applied(hardware: &HardwareSnapshot) -> AppliedConfiguration {
+    let mut applied = source_applied(hardware);
+    for (index, physical) in hardware.displays.iter().enumerate() {
+        applied.logical_displays.push(LogicalDisplay {
+            id: physical.session_id.clone(),
+            destinations: vec![physical.session_id.clone()],
+            wayland_name: physical.connector_name.clone(),
+            bounds: Rect::new(index as i32 * 1920, 0, 1920, 1080),
+            work_area: Rect::new(index as i32 * 1920, 0, 1920, 1080),
+            primary: index == 0,
+            ..Default::default()
+        });
+    }
+    applied
+}
+
+#[test]
+fn source_power_global_idle_locks_last_lit_and_wakes_only_previously_on_destinations() {
+    let hardware = hardware();
+    let mut states = native_state(&hardware);
+    states[1].driver = "virtio_gpu".into();
+    states[1].reference_white = 250;
+    let applied = lit_applied(&hardware);
+    let mut policy = NativeColorPowerPolicy::default();
+    let off = plan_native_power(&applied, &states, &policy, &[], PowerState::Off).unwrap();
+    assert!(off.lock_last_lit && !off.any_will_be_on);
+    assert_eq!(
+        off.wake_on_input,
+        [id("internal"), id("external")].into_iter().collect()
+    );
+    assert_eq!(off.changes.len(), 2);
+    assert!(!off.changes[0].enabled && !off.changes[0].blanked);
+    assert!(off.changes[1].enabled && off.changes[1].blanked);
+    assert!(!off.changes[1].hdr);
+    assert_eq!(off.changes[1].reference_white, 250);
+    policy.power_states = off.next;
+    policy.wake_on_input = off.wake_on_input;
+    // Explicit already-off request (e.g. lid) removes only that idle wake.
+    let explicit = plan_native_power(
+        &applied,
+        &states,
+        &policy,
+        &[id("internal")],
+        PowerState::Suspend,
+    )
+    .unwrap();
+    assert!(explicit.changes.is_empty());
+    assert_eq!(
+        explicit.wake_on_input,
+        [id("external")].into_iter().collect()
+    );
+    policy.power_states = explicit.next;
+    policy.wake_on_input = explicit.wake_on_input;
+    let wake = plan_native_power(
+        &applied,
+        &states,
+        &policy,
+        &[id("external")],
+        PowerState::On,
+    )
+    .unwrap();
+    assert!(wake.any_will_be_on && !wake.lock_last_lit);
+    assert_eq!(wake.changes.len(), 1);
+    assert_eq!(wake.changes[0].display, id("external"));
+    assert!(wake.changes[0].enabled && !wake.changes[0].blanked);
+    assert!(wake.wake_on_input.is_empty());
+}
+
+#[test]
+fn source_power_unknown_and_unavailable_modes_rejected_only_on_affected_route() {
+    let hardware = hardware();
+    let mut states = native_state(&hardware);
+    let applied = lit_applied(&hardware);
+    let policy = NativeColorPowerPolicy::default();
+    let unknown = plan_native_power(
+        &applied,
+        &states,
+        &policy,
+        &[id("missing")],
+        PowerState::Off,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(unknown.code, DisplayErrorCode::UnknownOutput);
+    states[1].modes.clear();
+    let first_only = plan_native_power(
+        &applied,
+        &states,
+        &policy,
+        &[id("internal")],
+        PowerState::Off,
+    )
+    .unwrap();
+    assert_eq!(first_only.changes.len(), 1);
+    assert!(!first_only.lock_last_lit && first_only.any_will_be_on);
+    assert!(first_only.wake_on_input.is_empty());
+    let missing = plan_native_power(
+        &applied,
+        &states,
+        &policy,
+        &[id("external")],
+        PowerState::Off,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(missing.code, DisplayErrorCode::UnsupportedMode);
+    assert_eq!(missing.affected_displays, [id("external")]);
 }

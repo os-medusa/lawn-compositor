@@ -150,7 +150,7 @@ impl NativeOutputPublisher {
                     logical
                         .destinations
                         .iter()
-                        .all(|id| policy.powered_off.contains(id))
+                        .all(|id| policy.is_powered_off(id))
                 })
                 .map(|logical| logical.id.value().to_owned())
                 .collect()

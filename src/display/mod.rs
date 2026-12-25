@@ -20,6 +20,7 @@ pub mod native_display_delegate;
 pub mod native_exact_configuration;
 pub mod native_initial_outputs;
 pub mod native_output_publisher;
+pub mod native_power;
 pub mod native_scene_output;
 pub mod night_light;
 pub mod output_frame_binding;

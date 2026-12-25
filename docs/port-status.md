@@ -3175,3 +3175,15 @@ remain pending.
 
 Source rotation/startup transition capture, topology reprobe and complete
 shell runtime owner remain pending.
+
+## Stage 238 — Source native power planning and transaction
+
+| Source | Rust | Status |
+|---|---|
+| e6f5c43 src/display/display_runtime.cpp (setPower) | src/display/native_power.rs; native_exact_configuration.rs | Source physical target validation, On/Off/Suspend map, changed-active destinations only, source off/virtual software blank, exact applied mode selection and previous requested white. Global idle wake set and explicit per-display override; last lit transition requests lock before KMS, power state changes only after actual grouped commit. Prior active HDR is recorded as suspended when powered down. |
+| Native power/session operations | src/core/native_session_runtime.rs; src/display/native_output_publisher.rs | Source lock shield transition, secure dark output acknowledgement, closing scene retirement, lit-view power query and rollback recovery. |
+| Source power policy regression | tests/display_configuration_validator.rs | Global last-lit lock, virtual blanking, explicit already-off idle wake override, targeted wake and unaffected route, unknown and exact missing mode rejection. |
+
+The source suspended HDR restoration/Night Light owner, input wake
+and high-level delegate publication hook are next. Real DPMS/KMS hardware
+remains unverified.

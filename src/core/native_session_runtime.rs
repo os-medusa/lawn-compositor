@@ -23,6 +23,7 @@ use crate::{
 use lawn_toolkit::base::signal::{Signal, Subscription};
 use std::{
     cell::{Cell, RefCell},
+    io,
     rc::{Rc, Weak},
 };
 
@@ -162,6 +163,35 @@ impl NativeSessionRuntime {
         self.topology_epoch
             .set(self.topology_epoch.get().wrapping_add(1));
         self.outputs_invalidated.emit(());
+    }
+    pub fn session_blocked(&self) -> bool {
+        self.context.session.is_blocked()
+    }
+    pub fn lock_for_power(&self) -> io::Result<()> {
+        self.context.compositor.mutate(|tree| {
+            self.context.session.request_lock_in_tree(tree);
+            if let Some(secure) = self.context.session.secure_container() {
+                secure.finish_transition();
+            }
+        })?;
+        Ok(())
+    }
+    pub fn retire_closing(&self) {
+        self.context.scene.retire_closing();
+    }
+    pub fn acknowledge_secure_dark_outputs(&self) {
+        if !self.context.session.is_blocked() {
+            return;
+        }
+        for head in &self.outputs.heads {
+            if head.output.runtime.last_presented_secure() {
+                let id = head.output.binding.model().display_id;
+                let session = self.context.session.clone();
+                self.context.compositor.mutate_when_idle(move |tree| {
+                    session.notify_output_presented_in_tree(tree, &id)
+                });
+            }
+        }
     }
     fn seat_active_changed(&self, active: bool) {
         if let Some(boost) = self.boost.upgrade() {
