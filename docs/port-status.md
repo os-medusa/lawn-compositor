@@ -1917,3 +1917,19 @@ Actual input-method-v2 registry filtering and shell integration follow
 the native protocol manager; this stage tests the exact authorization gate
 directly, not visibility of the not-yet-registered protocol. Test children
 are isolated shell fixtures; no real input method is launched.
+
+## Stage 133 — Source text-input and input-method transaction state
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/text_input.h | src/wayland/protocols/text_input.rs | Original application state/edit contracts in UTF-8 bytes and v3 content units; 4000-byte limit, offsets on UTF-8 boundaries, rectangle overflow checks, invalid-state request behavior. |
+| src/wayland/protocols/text_input_v3.cpp | src/wayland/protocols/text_input_v3.rs | Original pending/current enable and state, focus reset, refusal to replace another active text input, each commit increments serial, source transition result for relay, actual native delete/commit/preedit/done events, null empty preedit for GTK and done-only unfocused acknowledgement. |
+| src/wayland/protocols/zwp_text_input_v1.cpp | src/wayland/protocols/zwp_text_input_v1.rs | Original hint/purpose mapping, XKB modifiers array, surrounding byte deletion offset, preedit underline/highlight/cursor and serial-bearing actual native edit events. |
+| src/wayland/protocols/input_method.cpp/.h | src/wayland/protocols/input_method.rs | Original input-method transaction pending/current edit, state serial, stale/inactive commit rejection and pending reset, validated preedit and deletion, current preedit reset, source popup placement/flip/clamp with wide arithmetic. |
+| tests/input_method_protocol_test.cpp | tests/input_method_protocol_state.rs | Six source transaction/validation/placement test groups plus native socketpair fixture for v1/v3 actual event order, text, null-preedit and serials. |
+
+Native relay resource ownership and actual Seat focus/lifecycle,
+input-method-v2 authorization, keyboard grabs, virtual keyboard and popup
+scene integration remain pending. No incomplete production protocol global
+is advertised; the socketpair test registers fixture globals solely to
+exercise the actual generated event methods.

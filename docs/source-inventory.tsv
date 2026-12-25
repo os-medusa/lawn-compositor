@@ -697,8 +697,8 @@ src/wayland/protocols/idle_notify.cpp	implemented	src/wayland/protocols/idle_not
 src/wayland/protocols/idle_notify.h	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
 src/wayland/protocols/image_capture.cpp	pending	-
 src/wayland/protocols/image_capture.h	pending	-
-src/wayland/protocols/input_method.cpp	pending	-
-src/wayland/protocols/input_method.h	pending	-
+src/wayland/protocols/input_method.cpp	partial	src/wayland/protocols/input_method.rs — validated transaction/state serial/current preedit and source popup geometry; native relay, grab, popup, virtual keyboard pending
+src/wayland/protocols/input_method.h	partial	src/wayland/protocols/input_method.rs — transaction and popup placement; manager contract pending
 src/wayland/protocols/linux_dmabuf.cpp	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
 src/wayland/protocols/linux_dmabuf.h	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
 src/wayland/protocols/linux_drm_syncobj.cpp	ported	src/wayland/protocols/linux_drm_syncobj.rs; compositor/surface.rs — generated native v1, actual pending/held timeline acquire, exactly-once release and validation, source probe and resource lifetime
@@ -711,8 +711,8 @@ src/wayland/protocols/status_item.cpp	implemented	src/wayland/protocols/status_i
 src/wayland/protocols/status_item.h	implemented	src/wayland/protocols/status_item.rs — native v1 source item resource and callbacks, errors and parentless popup; production registration pending
 src/wayland/protocols/surface_blur.cpp	ported	src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs — native v1 original logical geometry, pending GlassParams and independent subsurface shape/fill, original shape element rules and validation
 src/wayland/protocols/surface_blur.h	ported	src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs — native v1 original logical geometry, pending GlassParams and independent subsurface shape/fill, original shape element rules and validation
-src/wayland/protocols/text_input.h	pending	-
-src/wayland/protocols/text_input_v3.cpp	pending	-
+src/wayland/protocols/text_input.h	partial	src/wayland/protocols/text_input.rs — shared source state/Edit and UTF-8/rect validation; relay resource interface pending
+src/wayland/protocols/text_input_v3.cpp	partial	src/wayland/protocols/text_input_v3.rs — source commit/focus state, actual v3 edit/ack events; native request/relay lifecycle pending
 src/wayland/protocols/wayland_keyboard_delegate.cpp	ported	src/wayland/protocols/wayland_keyboard_delegate.rs — native keymap memfd/NUL, repeat/pressed key array/modifiers, actual serial tracker, selection and focus
 src/wayland/protocols/wayland_keyboard_delegate.h	ported	src/wayland/protocols/wayland_keyboard_delegate.rs — native keymap memfd/NUL, repeat/pressed key array/modifiers, actual serial tracker, selection and focus
 src/wayland/protocols/wayland_pointer_delegate.cpp	ported	src/wayland/protocols/wayland_pointer_delegate.rs — native enter/leave/motion/buttons/frame/axis/value120/legacy accumulator and selection-interaction-drag serials
@@ -765,7 +765,7 @@ src/wayland/protocols/zwp_pointer_gestures.cpp	ported	src/wayland/protocols/zwp_
 src/wayland/protocols/zwp_pointer_gestures.h	ported	src/wayland/protocols/zwp_pointer_gestures.rs — native generated v3 swipe/pinch/hold, source Pointer gesture owner and native serial/time, scaled deltas, weak resources
 src/wayland/protocols/zwp_relative_pointer_manager.cpp	ported	src/wayland/protocols/zwp_relative_pointer_manager.rs — native generated v1 relative events on actual Pointer; 64-bit usec, scaled accelerated delta/raw unaccelerated, weak delegate lifetime
 src/wayland/protocols/zwp_relative_pointer_manager.h	ported	src/wayland/protocols/zwp_relative_pointer_manager.rs — native generated v1 relative events on actual Pointer; 64-bit usec, scaled accelerated delta/raw unaccelerated, weak delegate lifetime
-src/wayland/protocols/zwp_text_input_v1.cpp	pending	-
+src/wayland/protocols/zwp_text_input_v1.cpp	partial	src/wayland/protocols/zwp_text_input_v1.rs — source hint/purpose, modifiers/deletion/styles and native edit events; focus activation and resource lifecycle pending
 src/wayland/resource_reference.h	ported	src/wayland/resource_reference.rs — weak backend and generation-tagged native ObjectId, live checkout with no raw listener
 src/wayland/scoped_wl.h	partial	wayland-rs Display/ListeningSocket/resource handles and native Rust owned FDs replace raw manual Wayland destruction; other protocol types not yet integrated
 src/wayland/security_delegate.cpp	pending	-
@@ -973,7 +973,7 @@ tests/idle_notify_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — five 
 tests/image_capture_test.cpp	pending	-
 tests/input_method/launched_client.cpp	partial	tests/input_method_launcher.rs — actual child and socketpair fixtures for launch/authorization/retry/environment/failure/exit; wire registry visibility pending input method protocol
 tests/input_method_launcher_test.cpp	partial	tests/input_method_launcher.rs — actual child and socketpair fixtures for launch/authorization/retry/environment/failure/exit; wire registry visibility pending input method protocol
-tests/input_method_protocol_test.cpp	pending	-
+tests/input_method_protocol_test.cpp	partial	tests/input_method_protocol_state.rs — grouped state/validation/placement cases plus real native v1/v3 edit wire events; full relay tests pending
 tests/input_method_settings_test.cpp	partial	tests/input_method_settings.rs — first three source groups plus preferences and notification checks; native D-Bus test pending
 tests/input_test.cpp	partial	tests/input_manager.rs; tests/seat_keyboard.rs; tests/seat_pointer.rs; tests/input_hit_test.rs — source physical topology/pointer/keyboard/gesture/secure gate, focus and paired ownership; production hardware backend pending
 tests/input_test_util.h	pending	-

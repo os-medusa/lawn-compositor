@@ -312,3 +312,8 @@ impl Drop for ProtocolState {
         self.outputs.clear(); // cancel removed-output timers even if host retained registry
     }
 }
+
+pub mod input_method;
+pub mod text_input;
+pub mod text_input_v3;
+pub mod zwp_text_input_v1;
