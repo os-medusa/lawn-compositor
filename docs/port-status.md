@@ -2632,3 +2632,17 @@ original isolated display manager, configurator, and synthetic hardware
 callbacks. The real session bus, actual runtime service registration and
 physical DRM power/color programming remain to be verified in the integrated
 compositor. No user's displays, session settings or hardware were changed.
+
+## Stage 192 — Source GPU boost policy and AMDGPU context worker
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/gpu_boost_policy.h/.cpp | src/backend/drm/gpu_boost_policy.rs | Source 100ms inclusive streak, 500ms linger, expected-animation hold and inactive-session reset, monotonic time. |
+| src/backend/drm/amdgpu_boost.h/.cpp | src/backend/drm/amdgpu_boost.rs | Source Performance/session/sleep gates, existing Toolkit single-shot timer, serialized blocking worker with bounded sleep release wait; same libdrm native AMDGPU context operations behind a narrow guarded FFI boundary, fan-forcing family exclusion and context-owning descriptor. |
+| tests/gpu_boost_policy_test.cpp, tests/amdgpu_boost_test.cpp | tests/gpu_boost_policy.rs; tests/amdgpu_boost.rs | All eight original time vectors and five original worker cases, real release timer, rejected non-DRM descriptor. Local Linux UAPI header layout checked. |
+
+No real peak pstate has been requested. DRM runtime wiring is still pending;
+the source policy is not itself a completed implementation of Lawn issue #5.
+When wiring it, only actual system animation should feed the boost, not
+ordinary client frames; lock, DPMS, inactive seat, suspend and teardown
+must release it. No hardware or battery savings are claimed.
