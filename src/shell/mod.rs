@@ -3,3 +3,6 @@ pub mod shell_window_frame;
 pub mod window_renderer;
 
 pub mod shell_text_input;
+
+pub mod shell_data;
+pub mod shell_style;

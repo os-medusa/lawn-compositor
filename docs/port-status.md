@@ -2013,3 +2013,14 @@ session. No real privileged capture or control action is performed.
 The original shell style consumer, glass presence animation and actual
 component views are separate; this stage ports only the source Look model
 and reader.
+
+## Stage 140 — Original Shell glass and Look application
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_data.cpp/.h | src/shell/shell_data.rs | Source build-configured shell data path and test override, exact original 24.8 fixed material rounding and 16-bit color rounding, FishUI and popup defaults using the already ported actual renderer GlassParams. The default install prefix is the original CMake default; production packaging can set CUTEFISH_SHELL_DATA_DIR at build. |
+| src/shell/shell_style.cpp/.h | src/shell/shell_style.rs | Original active Look styles/generation, per-component material override, bevel-to-depth behavior and separate explicit depth/profile/rim, light/dark tint conversion, Control Center module/media inheritance, original Reduce Transparency precedence via actual renderer opaque_backdrop(), whole-pixel component radius. |
+| tests/shell/shell_style_test.cpp | tests/shell_style.rs | All seven source tests plus source glass quantization, generation, media and data path coverage; original renderer GlassParams are used directly, without new material implementation. |
+
+Component views and native host install/assets remain separate; no live shell
+visual is asserted by these material tests.
