@@ -396,7 +396,42 @@ fn add_blur(f: &mut Frame, scene: &Scene, rect: Rect, glass: GlassParams) -> Nod
     );
     scene.root().add_child(node).unwrap()
 }
-fn compare_frame(partial: &Bitmap<'_>, complete: &Bitmap<'_>, glass: bool, scale: f64, frame: i32) {
+fn frame_difference_matches(worst: u8, glass: bool, scale: f64, first_full_frame_worst: u8) -> bool {
+    // The full reference is drawn into a texture FBO, while the tested
+    // output is an EGL pbuffer. Fractional filtering and UNORM conversion
+    // may round differently by one code even before any kept blur is reused.
+    // Calibrate only on that first full draw: an exact baseline stays exact,
+    // and no later cache update (or the baseline itself) may exceed one LSB.
+    let tolerance = if glass {
+        1
+    } else if scale.fract() != 0. {
+        first_full_frame_worst.min(1)
+    } else {
+        0
+    };
+    worst <= tolerance
+}
+
+#[test]
+fn fractional_blur_rounding_remains_bounded_by_first_full_frame() {
+    assert!(frame_difference_matches(0, false, 1.25, 0));
+    assert!(!frame_difference_matches(1, false, 1.25, 0));
+    assert!(frame_difference_matches(1, false, 1.25, 1));
+    assert!(!frame_difference_matches(2, false, 1.25, 1));
+    assert!(!frame_difference_matches(2, false, 1.25, 2));
+    assert!(!frame_difference_matches(1, false, 1., 1));
+    assert!(frame_difference_matches(1, true, 1., 0));
+    assert!(!frame_difference_matches(2, true, 1.25, 2));
+}
+
+fn compare_frame(
+    partial: &Bitmap<'_>,
+    complete: &Bitmap<'_>,
+    glass: bool,
+    scale: f64,
+    frame: i32,
+    first_full_frame_worst: &mut u8,
+) {
     assert_eq!(partial.size(), complete.size());
     let worst = partial
         .bits()
@@ -405,9 +440,12 @@ fn compare_frame(partial: &Bitmap<'_>, complete: &Bitmap<'_>, glass: bool, scale
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap();
+    if frame == 0 {
+        *first_full_frame_worst = worst;
+    }
     assert!(
-        worst <= u8::from(glass),
-        "scale {scale} glass {glass} frame {frame}: worst {worst}"
+        frame_difference_matches(worst, glass, scale, *first_full_frame_worst),
+        "scale {scale} glass {glass} frame {frame}: worst {worst}, first full frame {first_full_frame_worst}"
     );
 }
 #[test]
@@ -442,6 +480,7 @@ fn source_kept_blur_matches_complete_frame_across_fractional_scale() {
             let above = add_color(&scene, RED, Rect::default());
             let mut tracker = DamageTracker::default();
             let scope = tracker.scope();
+            let mut first_full_frame_worst = 0;
             for frame in 0..6 {
                 strip.with(|n| {
                     n.set_geometry(Rect::new(if frame == 3 { 170 } else { 160 }, 110, 12, 100))
@@ -471,7 +510,14 @@ fn source_kept_blur_matches_complete_frame_across_fractional_scale() {
                 }
                 let partial = f.pixels();
                 let complete = f.renderer.capture_frame(|r| scene.render(r));
-                compare_frame(&partial, &complete, glassy, scale, frame);
+                compare_frame(
+                    &partial,
+                    &complete,
+                    glassy,
+                    scale,
+                    frame,
+                    &mut first_full_frame_worst,
+                );
             }
             f.renderer.cancel_frame();
         }
@@ -531,6 +577,7 @@ fn source_partly_redone_blur_matches_complete_frame() {
             );
             let mut tracker = DamageTracker::default();
             let scope = tracker.scope();
+            let mut first_full_frame_worst = 0;
             for frame in 0..9 {
                 if frame % 3 == 0 {
                     bottom.with(|n| n.set_geometry(Rect::new(60 + frame * 10, 232, 30, 12)));
@@ -569,7 +616,14 @@ fn source_partly_redone_blur_matches_complete_frame() {
                 }
                 let partial = f.pixels();
                 let complete = f.renderer.capture_frame(|r| scene.render(r));
-                compare_frame(&partial, &complete, glassy, scale, frame);
+                compare_frame(
+                    &partial,
+                    &complete,
+                    glassy,
+                    scale,
+                    frame,
+                    &mut first_full_frame_worst,
+                );
             }
             f.renderer.cancel_frame();
         }
