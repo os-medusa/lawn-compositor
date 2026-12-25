@@ -13,6 +13,7 @@ use super::output::{OutputView, preferred_scale_for};
 use super::output_scale::OutputScale;
 use super::surface::{CommitRequest, MenuAddress, Surface, WindowLevel};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
+use super::visibility::{ViewportCoverage, VisibilityUse};
 use crate::scene::{
     node::{DamageId, Node, NodeRef, NodeView},
     surface_node::SurfaceNode,
@@ -20,6 +21,7 @@ use crate::scene::{
 use lawn_toolkit::base::{
     geometry::{Point, Rect},
     region::Region,
+    signal::Signal,
 };
 use lawn_toolkit::ui::path::Path;
 use std::collections::{BTreeMap, VecDeque};
@@ -130,6 +132,10 @@ pub struct SurfaceHierarchy {
     output_views: Vec<OutputView>,
     output_views_observers: Vec<Weak<OutputViewsObserver>>,
     have_output_views: bool,
+    unlit_views: Vec<String>,
+    extra_visibility: Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>>,
+    pub repaint_needed: Signal<bool>,
+    pub output_visibility_changed: Signal<()>,
     destroying: BTreeMap<SurfaceId, HierarchySurface>,
     roles: BTreeMap<SubSurfaceId, SubSurface>,
     surface_container: Option<NodeRef>,
@@ -627,6 +633,7 @@ impl SurfaceHierarchy {
         }
         self.output_scale = scale;
         self.refresh_output_scales();
+        self.schedule_repaint(false);
         true
     }
     pub fn set_output_views(&mut self, views: Vec<OutputView>) -> bool {
@@ -643,7 +650,9 @@ impl SurfaceHierarchy {
                 observer(self);
             }
         }
+        self.output_visibility_changed.emit(());
         self.refresh_output_scales();
+        self.schedule_repaint(false);
         true
     }
     pub fn preferred_scale_for(&self, surface: Option<SurfaceId>) -> u32 {
@@ -747,6 +756,7 @@ impl SurfaceHierarchy {
         self.detach_scene_node(child);
         self.update_subsurface_stacking(parent);
         self.update_hit_regions(self.root_surface(parent));
+        self.schedule_repaint(false);
     }
 
     pub fn destroy_subsurface(&mut self, id: SubSurfaceId) {
@@ -836,6 +846,7 @@ impl SurfaceHierarchy {
                 parent.with(|parent| parent.remove_child(node));
             }
         }
+        self.schedule_repaint(false);
     }
 
     pub fn set_position(&mut self, role: SubSurfaceId, position: Point) {
@@ -940,10 +951,15 @@ impl SurfaceHierarchy {
     }
 
     pub fn set_hidden(&mut self, id: SurfaceId, hidden: bool) {
-        if let Some(s) = self.surfaces.get_mut(&id) {
-            s.hidden = hidden;
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        if s.hidden == hidden {
+            return;
         }
+        s.hidden = hidden;
         self.update_mapping(id);
+        self.schedule_repaint(false);
     }
 
     fn update_mapping(&mut self, id: SurfaceId) {
@@ -1262,6 +1278,11 @@ impl SurfaceHierarchy {
         }
         self.update_hit_region(id);
         self.update_mapping(id);
+        // Source schedules a repaint on application of visible surface state,
+        // including a committed frame callback without pixel damage.
+        if synchronized && self.effectively_visible(id) {
+            self.schedule_repaint(false);
+        }
     }
 
     pub fn sub_surface_stack(&self, id: SurfaceId) -> Option<&[SubSurfaceEntry]> {
@@ -1309,6 +1330,119 @@ impl SurfaceHierarchy {
             .hit_test_region = region;
     }
 
+    /// Source Compositor::scheduleRepaint. Receivers queue work rather
+    /// than reentering a borrowed hierarchy.
+    pub fn schedule_repaint(&self, decoration: bool) {
+        self.repaint_needed.emit(decoration);
+    }
+    pub fn surface_ids(&self) -> Vec<SurfaceId> {
+        self.surfaces.keys().copied().collect()
+    }
+    pub fn set_unlit_views(&mut self, ids: Vec<String>) {
+        if self.unlit_views == ids {
+            return;
+        }
+        self.unlit_views = ids;
+        self.output_visibility_changed.emit(());
+    }
+    pub fn set_extra_visibility(
+        &mut self,
+        visible: Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>>,
+    ) {
+        self.extra_visibility = visible;
+    }
+    fn visible_extra(&self, node: &NodeRef, purpose: VisibilityUse) -> bool {
+        self.extra_visibility
+            .as_ref()
+            .is_some_and(|visible| visible(node, purpose))
+    }
+    pub fn is_shown_on_any_output(&self, id: SurfaceId) -> bool {
+        if !self.is_mapped(id) {
+            return false;
+        }
+        let Some(node) = self.surface_node(id) else {
+            return false;
+        };
+        let Some(bounds) = node
+            .with(|node| {
+                (node.parent().is_some() && node.is_effectively_visible())
+                    .then(|| node.absolute_geometry())
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        self.output_views.iter().any(|output| {
+            bounds.intersects(output.bounds)
+                && !self.unlit_views.contains(&output.id)
+                && (!ViewportCoverage::new(output.bounds).covered(&node)
+                    || self.visible_extra(&node, VisibilityUse::OnScreen))
+        })
+    }
+    pub fn awaits_frame(&self, viewport: Rect, producer_pending: bool) -> bool {
+        if producer_pending {
+            return true;
+        }
+        let mut coverage = ViewportCoverage::new(viewport);
+        self.surfaces.iter().any(|(&id, state)| {
+            let Some(node) = state.node.as_ref() else {
+                return false;
+            };
+            self.is_mapped(id)
+                && node
+                    .with(|node| {
+                        node.parent().is_some()
+                            && node.is_effectively_visible()
+                            && node.absolute_geometry().intersects(viewport)
+                            && (state.surface.committed_frame_callback_count() != 0
+                                || node
+                                    .behavior::<SurfaceNode>()
+                                    .and_then(|node| node.presentation_content())
+                                    .is_some_and(|content| content.is_pending()))
+                    })
+                    .unwrap_or(false)
+                && (!coverage.covered(node)
+                    || self.visible_extra(node, VisibilityUse::FrameCallbacks))
+        })
+    }
+    pub fn frame_submitted_all(&mut self, generation: u64) {
+        if generation != 0 && self.have_output_views {
+            let views = self.output_views.clone();
+            for output in views {
+                if !self.unlit_views.contains(&output.id) {
+                    self.frame_submitted_for_output(output.bounds, generation);
+                }
+            }
+            return;
+        }
+        for id in self.surface_ids() {
+            self.frame_submitted(id, generation);
+        }
+    }
+    pub fn frame_submitted_for_output(&mut self, viewport: Rect, generation: u64) {
+        let mut coverage = ViewportCoverage::new(viewport);
+        let ids: Vec<_> = self
+            .surfaces
+            .iter()
+            .filter_map(|(&id, state)| {
+                let node = state.node.as_ref()?;
+                (state.surface.committed_frame_callback_count() != 0
+                    && node
+                        .with(|node| {
+                            node.parent().is_some()
+                                && node.is_effectively_visible()
+                                && node.absolute_geometry().intersects(viewport)
+                        })
+                        .unwrap_or(false)
+                    && (!coverage.covered(node)
+                        || self.visible_extra(node, VisibilityUse::FrameCallbacks)))
+                .then_some(id)
+            })
+            .collect();
+        for id in ids {
+            self.frame_submitted(id, generation);
+        }
+    }
     pub fn frame_submitted(&mut self, id: SurfaceId, generation: u64) {
         let visible = self.effectively_visible(id);
         let mapped = self.is_mapped(id);

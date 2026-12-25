@@ -2782,3 +2782,17 @@ Native configuration/event APIs compile and use the existing libinput library,
 including its 1.23 custom acceleration support; tests do not grab or enumerate
 the user's real input devices. Physical hardware event coverage, live seat
 registration and full compositor runtime are unverified.
+
+## Stage 203 — Demand-driven headless output and aggregate frame callbacks
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/headless/headless_backend.h/.cpp | src/backend/headless/headless_backend.rs | Source 1920×1080 60 Hz output identity, independent additional outputs, existing Toolkit 16ms single-shot timer coalesces demand without a recurring idle tick; aboutToPresent precedes submission and native monotonic frame completion. |
+| src/compositor/compositor.h/.cpp; surface.cpp (visible-state repaint, frame submission/drawn, visibility) | src/compositor/sub_surface.rs; visibility.rs; fence_watch.rs | Source repaint demand and output visibility notifications, per-query viewport coverage via node occlusion proof, lit-view/extra visibility rules, per-output callback submit and stable snapshot completion, pending frame demand. The dispatcher permits callback-triggered destruction between surface completions without reentrant mutable aliasing. |
+| tests/headless_backend_test.cpp | tests/headless_backend.rs | Both source headless clock tests, actual native SHM surface with two consecutive callback-only commits, source output metadata and coverage, destruction of a subsequent surface during an earlier completion. |
+
+This is the real headless backend clock over existing SurfaceHierarchy and
+Toolkit EventLoop; it neither creates fake periodic frames nor a second
+Wayland compositor. Headless clock and callback behavior are verified, but
+the executable, actual GPUI shell and named Wayland socket startup remain
+separate runtime integration work.

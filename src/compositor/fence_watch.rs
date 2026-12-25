@@ -240,6 +240,20 @@ impl SurfaceDispatcher {
             self.0.post_deferred();
         }
     }
+    /// Snapshot live surface IDs before completing callbacks; callbacks that
+    /// enqueue dispatcher edits may remove a different surface before its
+    /// turn. Process each surface with a separate exclusive owner borrow.
+    pub fn frame_drawn_all(&self, time_ms: u32, generation: u64) -> io::Result<()> {
+        let ids = self.read(|tree| tree.surface_ids());
+        for id in ids {
+            self.mutate(|tree| {
+                if let Some(surface) = tree.surface_mut(id) {
+                    surface.frame_drawn(time_ms, generation);
+                }
+            })?;
+        }
+        Ok(())
+    }
     pub fn watch_count(&self) -> usize {
         self.0.watches.borrow().len()
     }

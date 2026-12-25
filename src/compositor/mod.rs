@@ -13,5 +13,6 @@ pub mod surface;
 pub mod surface_mapping;
 pub mod surface_observer;
 pub mod texture_upload;
+pub mod visibility;
 
 pub mod shell_buffer;

@@ -95,8 +95,8 @@ src/backend/drm/plane_assignment.h	ported	src/backend/drm/plane_assignment.rs �
 src/backend/drm/presentation_tracker.h	ported	src/backend/drm/presentation_tracker.rs (tracker logic; page-flip source pending)
 src/backend/drm/scanout_controller.cpp	ported	src/backend/drm/scanout_controller.rs — original cached import, plane validation, atomic TEST_ONLY and geometry; native commit, active plane/secure cleanup, CTM/LUT and driver tint fallback; output retirement pending
 src/backend/drm/scanout_controller.h	ported	src/backend/drm/scanout_controller.rs — config, plane content, validated plan; native commit, active plane/secure cleanup, CTM/LUT and driver tint fallback; output retirement pending
-src/backend/headless/headless_backend.cpp	pending	-
-src/backend/headless/headless_backend.h	pending	-
+src/backend/headless/headless_backend.cpp	ported	src/backend/headless/headless_backend.rs — original output metadata, coalesced 16ms single-shot repaint clock, aboutToPresent and native surface callback delivery
+src/backend/headless/headless_backend.h	ported	src/backend/headless/headless_backend.rs — original output metadata, coalesced 16ms single-shot repaint clock, aboutToPresent and native surface callback delivery
 src/backend/input/libinput_backend.cpp	ported	src/backend/input/libinput_context.rs; libinput_backend.rs; device_buttons.rs — source native lifecycle, udev classification, settings/LED, button holder and keyboard seat counts, pointer/touch/gesture InputManager dispatch; live udev seat/hardware pending
 src/backend/input/libinput_backend.h	ported	src/backend/input/libinput_backend.rs; libinput_context.rs — source settings/observer/VT adapter and native event dispatch, live compositor registration pending
 src/backend/input/touchpad_contacts.cpp	ported	src/backend/input/touchpad_contacts.rs — source native evdev MT slot snapshot, tracking origin and timestamps, palm and physical click state, bounded ioctl reads on already-open fd; native libinput device association and close-path cleanup; physical touchpad verification pending
@@ -111,7 +111,7 @@ src/clipboard/stored_source.h	ported	src/clipboard/stored_source.rs — native T
 src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters, fences and native ShmBuffer; DMA-BUF/texture pending
 src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle and ShmBuffer; DMA-BUF storage and texture interfaces pending
 src/compositor/capture_source.h	implemented	src/compositor/capture_source.rs — native output/window capture-source descriptor, source rounding/rendered output and active/changed weak scene lifetime; image-copy transport pending
-src/compositor/compositor.cpp	partial	src/compositor/sub_surface.rs; src/compositor/texture_upload.rs — actual scene container/node identity, destruction and source surface texture update/defer; source outputViewsChanged before scale refresh; ContentProducer/output host integration pending
+src/compositor/compositor.cpp	partial	src/compositor/sub_surface.rs; src/compositor/texture_upload.rs — actual scene container/node identity, destruction and source surface texture update/defer; source outputViewsChanged before scale refresh, repaint signal, visibility coverage and aggregate frame callbacks; ContentProducer/output host integration pending
 src/compositor/compositor.h	partial	src/compositor/content_producer.rs; src/compositor/sub_surface.rs — ContentProducer contract and Surface/Scene container association; source outputViewsChanged observer
 src/compositor/dmabuf_buffer.cpp	partial	src/compositor/dmabuf_buffer.rs — single import, retained storage, native read-fence export; EGL and hardware verification pending
 src/compositor/dmabuf_buffer.h	partial	src/compositor/dmabuf_buffer.rs — imported texture lifetime, buffer metadata and sync; actual ScanoutBuffer/DRM integration pending
@@ -964,7 +964,7 @@ tests/hdr-probe/README.md	pending	-
 tests/hdr-probe/probe.cpp	pending	-
 tests/hdr-probe/run.sh	pending	-
 tests/hdr_color_pipeline_test.cpp	implemented	tests/hdr_color_pipeline.rs — all seven original CPU and native FP16 cases; PQ hardware output not claimed
-tests/headless_backend_test.cpp	pending	-
+tests/headless_backend_test.cpp	ported	tests/headless_backend.rs — both source idle/callback scheduling cases, output metadata, source visibility gating and teardown-safe completion snapshot
 tests/heic_fixtures/cool.jpg	pending	-
 tests/heic_fixtures/cover.jpg	pending	-
 tests/heic_fixtures/warm.jpg	pending	-
