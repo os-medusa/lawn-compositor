@@ -3381,3 +3381,22 @@ boundary, not simulated as a completed desktop.
 Inventory updated from pending to partial only when the respective Rust
 module is present and the remaining source owner/transport limitation is
 explicit. No claim of complete graphical desktop or physical GPU.
+
+## Next integrated source wave — XWM lifecycle, shell interaction, secure capture and common owners
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| XWayland 16–20 | src/xwayland | Native setup owner, child-specific Wayland globals, launch-generation/ready and restart supervision, external socket lifecycle source policy on private fixtures and passed FDs. Real display socket bind, ordinary X11 managed window owner and live XWayland remain pending. |
+| Source CompositorShell keyboard/accelerators/session | src/core/shell_interaction_runtime.rs; headless_shell.rs | Shared actual WM/Seat/Overview/ShortcutRuntime, cycle and lock teardown, focused terminal/command policy and explicit source D-Bus settings, no-DRM gating; headless source owner retains runtime. Actual real shell delegates/embedded switcher pending. |
+| Source desk effect extra visibility | src/core/shell_desks_runtime.rs | Source active Overview/DeskSwitch/SlideOut bypasses normal visibility proof for all three queries; source capture owner can chain it without overriding visibility. |
+| Native capture owner | src/core/capture_runtime.rs; native_session_runtime.rs; src/display/output_frame_binding.rs; src/wayland/restricted_globals.rs; src/shell/screenshot/screenshot_owner.rs | Explicit opt-in actual native output callbacks, source authorization, epoch, actual renderer formats, global frame tokens, protected descendants fail closed. Source owner mock PNG and real Mesa/native frame fixture; no default production capture globals or host capture. |
+| MenuBar 7–12 | src/shell/menubar | Source StatusNotifier, MenuBar IPC/settings, native status items/actual Panel/WM and primary-output updates; authenticated synthetic peers with deterministic readiness. Embedded bar/tray icon view and native Framework service transports pending. |
+| Dock 3/common application runtime | src/shell/common/{app_launcher,application_badges}.rs | Source exact asynchronous AppRuntime and Unity badge isolated wire and deadline/token/fallback behavior; tests use synthetic peer/subprocess only. |
+| Secrets 1–3 and notresponding 2 | src/shell/secrets; src/shell/notresponding | Source authenticated Secret Service/NetworkManager peer lifecycle, cancel/retry and no stale prompt/OTP persistence, native protected role and input/Wait source interaction. No live keyring, network services or GPUI content host. |
+| Computer consent and controller model | src/computer_control | Source remembered identity/consent and inert fail-closed admission/lifetime, explicit test policy; no control global, real input, capture, protected surfaces or clipboard access enabled. |
+| Source compositor colors and close style | src/toolkit/{compositor_colors,close_button_style}.rs; src/scene/overview_desk_bar.rs; src/shell/notification/notification_controls.rs | Existing Toolkit ColorMixer exact 17 recipes/34 values, shared actual overview/notification style and native Mesa checks; no alternate graphics system. |
+| Source WM demo/effect preferences | src/wm/{demo_controller,effect_preferences}.rs | Explicit dev-only original timed WM actions and Genie settings file reload with native WM fixture; no production default execution. |
+
+Source inventory marks newly present but incomplete source modules partial,
+with the unresolved native/host integrations recorded. The integrated full
+suite remains the publication gate.

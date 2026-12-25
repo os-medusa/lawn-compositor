@@ -6207,6 +6207,7 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
             vec![dir.clone()],
         )),
         secure_settings: &dir.join("services.conf"),
+        compositor_settings: &dir.join("compositor.conf"),
         appearance_bus: None,
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),
@@ -6235,7 +6236,15 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
         shell.layers.secure.with(|node| node.is_visible()),
         Some(false)
     );
-    assert!(shell.input.event_sink().is_some());
+    let filter: Rc<dyn lawn_compositor::input::event_sink::EventSink> =
+        shell.interaction.shortcuts.filter.clone();
+    assert!(
+        shell
+            .input
+            .event_sink()
+            .is_some_and(|sink| Rc::ptr_eq(&sink, &filter))
+    );
+    assert!(shell.interaction.services_registered.is_none());
     assert_eq!(
         shell.windows.overview().node(),
         Some(shell.desk_overlays.overview.clone())

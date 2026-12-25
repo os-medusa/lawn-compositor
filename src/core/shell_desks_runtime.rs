@@ -3,6 +3,7 @@
 //! Source CompositorShell creates overview/desk overlays under the same
 //! surface container before clients, with the common decoration theme.
 use crate::{
+    compositor::visibility::VisibilityUse,
     decoration::{decoration_theme::Theme, overview_window_frame::configure_overview},
     scene::{
         desk_switch_node::DeskSwitchNode,
@@ -30,6 +31,28 @@ fn add(parent: &NodeRef, node: Node) -> io::Result<NodeRef> {
         .map_err(|_| io::Error::other("could not attach source desk overlay"))
 }
 impl ShellDesksRuntime {
+    /// The source effects draw windows separately from their normal scene
+    /// position. While any is active, texture/frame/on-screen queries must
+    /// not discard an otherwise occluded normal surface.
+    pub fn visibility_predicate(&self) -> Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool> {
+        let overview = self.overview.clone();
+        let switch = self.switch.clone();
+        let move_window = self.move_window.clone();
+        Rc::new(move |_, _| {
+            overview
+                .with(|n| n.behavior::<OverviewNode>().is_some_and(|n| n.is_active()))
+                .unwrap_or(false)
+                || switch
+                    .with(|n| {
+                        n.behavior::<DeskSwitchNode>()
+                            .is_some_and(|n| n.is_active())
+                    })
+                    .unwrap_or(false)
+                || move_window
+                    .with(|n| n.behavior::<SlideOutNode>().is_some_and(|n| n.is_active()))
+                    .unwrap_or(false)
+        })
+    }
     pub fn attach(
         manager: &Rc<WindowManager>,
         parent: &NodeRef,

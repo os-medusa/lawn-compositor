@@ -134,6 +134,17 @@ impl OutputFrameBinding {
         binding.subscriptions.borrow_mut().extend([events, repaint]);
         Ok(binding)
     }
+    pub fn belongs_to(&self, compositor: &SurfaceDispatcher) -> bool {
+        self.compositor.same_instance(compositor)
+    }
+    pub fn owns_frame_token(&self, token: u64) -> bool {
+        token != 0
+            && self
+                .tokens
+                .borrow()
+                .values()
+                .any(|current| *current == token)
+    }
     pub fn model(&self) -> Output {
         self.model.borrow().clone()
     }

@@ -30,10 +30,20 @@ pub struct ServerProcess {
     watch: Cell<Option<u64>>,
     failure: Rc<Timer>,
     error: RefCell<String>,
+    shared_defer: bool,
     failed: Box<dyn Fn(String)>,
 }
 impl ServerProcess {
     pub fn new(ev: Rc<EventLoop>, failed: impl Fn(String) + 'static) -> Rc<Self> {
+        Self::with_sink(ev, false, failed)
+    }
+    /// The enclosing XwaylandServer owns the single failure timer shared
+    /// between the process, private Wayland connection and XWM.
+    pub(super) fn with_sink(
+        ev: Rc<EventLoop>,
+        shared_defer: bool,
+        failed: impl Fn(String) + 'static,
+    ) -> Rc<Self> {
         let failure = Timer::new(&ev);
         failure.set_single_shot(true);
         let this = Rc::new(Self {
@@ -43,6 +53,7 @@ impl ServerProcess {
             watch: Default::default(),
             failure,
             error: Default::default(),
+            shared_defer,
             failed: Box::new(failed),
         });
         let w = Rc::downgrade(&this);
@@ -169,6 +180,10 @@ impl ServerProcess {
         Ok(())
     }
     fn defer_failure(&self, error: String) {
+        if self.shared_defer {
+            (self.failed)(error);
+            return;
+        }
         if self.failure.is_active() {
             return;
         }

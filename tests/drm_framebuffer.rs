@@ -5711,3 +5711,347 @@ fn source_physical_device_removal_does_not_submit_another_kms_request() {
     f.request();
     assert!(f.driver.scheduler().deadline().is_none());
 }
+
+#[test]
+fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announces_screenshot() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            scene_output_host::{CompositedTarget, SceneDrawCallbacks, SceneDrawSettings},
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        core::{
+            capture_runtime::{CaptureDependencies, CaptureRuntime},
+            shell_layers::ShellLayers,
+        },
+        display::{
+            display_manager::DisplayManager,
+            native_scene_output::{SceneOutputBinding, SceneOutputContext},
+            output_frame_binding::FrameTokens,
+        },
+        input::{
+            input_manager::InputManager, input_method_settings::InputMethodSettings, seat::Seat,
+        },
+        render::{
+            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+            renderer::Color,
+        },
+        scene::{node_behavior::ColorNode, scene::Scene},
+        session::{
+            session_controller::SessionController, session_state::SessionState,
+            session_teardown::SessionTeardown,
+        },
+        shell::screenshot::{
+            screen_capture::Output as CaptureOutput,
+            screenshot_owner::{ScreenshotOwner, ScreenshotShellHost},
+            screenshot_service::ScreenshotBackend,
+        },
+        wayland::{
+            protocol_globals::register_core_globals,
+            protocols::ProtocolState,
+            restricted_globals::{RestrictedDependencies, RestrictedGlobals},
+            security_delegate::ExecutableSecurityDelegate,
+        },
+        wm::window_manager::WindowManager,
+    };
+    use lawn_toolkit::{base::uuid::Uuid, ui::bitmap::Bitmap};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct Pbuffer {
+        target: Rc<RefCell<EglRenderTarget>>,
+    }
+    impl CompositedTarget for Pbuffer {
+        fn begin(&mut self, r: &mut EglRenderer) -> bool {
+            r.begin_frame(self.target.clone())
+        }
+        fn finish(&mut self, r: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            if !r.end_frame(&self.target) {
+                return (false, None);
+            }
+            (
+                true,
+                Some(CompositedBuffer {
+                    primary: composed(55),
+                    storage: Box::new(Storage),
+                }),
+            )
+        }
+    }
+    #[derive(Default)]
+    struct Notice {
+        images: RefCell<Vec<u32>>,
+        memory: Cell<u32>,
+    }
+    impl ScreenshotShellHost for Notice {
+        fn recording(&self) -> bool {
+            false
+        }
+        fn take_screenshot(&self, _: bool) {
+            panic!("UI not invoked in owner test");
+        }
+        fn take_partial_screenshot(&self, _: bool) {
+            panic!("UI not invoked in owner test");
+        }
+        fn start_capture_mode(&self) {
+            panic!("UI not invoked in owner test");
+        }
+        fn stop_recording(&self) {
+            panic!("Recording not invoked in owner test");
+        }
+        fn announce_taken(&self, image: &Bitmap<'_>) -> bool {
+            self.images.borrow_mut().push(image.pixel(2, 2));
+            true
+        }
+        fn release_freed_memory_soon(&self) {
+            self.memory.set(self.memory.get() + 1);
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let event_loop = main.event_loop().clone();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(SIZE);
+    let layers = ShellLayers::new(&scene).unwrap();
+    let compositor = layers
+        .surfaces
+        .with(|node| SurfaceDispatcher::with_surface_container(event_loop.clone(), node))
+        .unwrap();
+    let server = ProtocolState::create_server(compositor.clone(), false).unwrap();
+    let seat = Seat::new();
+    let windows = WindowManager::new(compositor.clone(), event_loop.clone(), Some(seat.clone()));
+    let input = InputManager::new(seat.clone(), compositor.clone(), event_loop.clone());
+    let _core = register_core_globals(&server, &seat, &input, &windows).unwrap();
+    let temp = std::env::temp_dir().join(format!("lawn-native-capture-owner-{}", Uuid::generate()));
+    std::fs::create_dir(&temp).unwrap();
+    let security = Arc::new(ExecutableSecurityDelegate::new(
+        &[],
+        &[],
+        &[],
+        false,
+        &[],
+        &[],
+    ));
+    let restricted = RestrictedGlobals::register(RestrictedDependencies {
+        server: &server,
+        seat: &seat,
+        manager: &windows,
+        security,
+        input_method_popup_layer: layers.input_method.clone(),
+        placement_area: None,
+        input_method_settings: Rc::new(InputMethodSettings::new(
+            Some(temp.join("config")),
+            vec![temp.clone()],
+        )),
+        launch_input_method: false,
+        input_method_override: String::new(),
+    })
+    .unwrap();
+    let teardown = SessionTeardown::new(compositor.clone(), &seat, &windows, Some(&input));
+    let session = SessionController::new(None, Some(teardown.clone()), SessionState::Active);
+    seat.set_session_gate(Some(session.clone()));
+    windows.set_session_gate(Some(session.clone()));
+    let owner = CaptureRuntime::register(CaptureDependencies {
+        server: &server,
+        restricted: &restricted,
+        event_loop: &event_loop,
+        compositor: compositor.clone(),
+        scene: scene.clone(),
+        layers: &layers,
+        session: session.clone(),
+        teardown,
+        seat,
+        windows,
+        cursor: None,
+        control_grants: None,
+        shadow_bounds: None,
+        effects_visible: None,
+    })
+    .unwrap();
+    // Synthetic background and excluded screenshot UI. Never read a host screen.
+    let red = layers
+        .surfaces
+        .with(|n| {
+            n.add_child(ColorNode::create(
+                Color {
+                    r: 1.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                },
+                "test red",
+            ))
+            .unwrap()
+        })
+        .unwrap();
+    red.with(|n| n.set_geometry(Rect::from(SIZE)));
+    let green = layers
+        .surfaces
+        .with(|n| {
+            n.add_child(ColorNode::create(
+                Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 0.,
+                    a: 0.5,
+                },
+                "excluded test overlay",
+            ))
+            .unwrap()
+        })
+        .unwrap();
+    green.with(|n| {
+        n.set_geometry(Rect::from(SIZE));
+        n.set_excluded_from_capture(true);
+    });
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
+    ));
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(context)));
+    let model = Output {
+        name: "synthetic-native".into(),
+        display_id: "mock".into(),
+        pixel_size: SIZE,
+        logical_extent: SIZE,
+        ..Default::default()
+    };
+    let (f, bound) =
+        NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
+            let bound = SceneOutputBinding::new(
+                driver,
+                Pbuffer { target },
+                &SceneOutputContext {
+                    renderer: renderer.clone(),
+                    scene: scene.clone(),
+                    manager: Rc::new(DisplayManager::default()),
+                    compositor: compositor.clone(),
+                    tokens: Rc::new(FrameTokens::default()),
+                    event_loop,
+                },
+                model,
+                Rc::new(SceneDrawSettings::default()),
+                owner.draw_callbacks(SceneDrawCallbacks::default()),
+                false,
+            )
+            .unwrap();
+            (bound.runtime.clone(), bound)
+        });
+    owner.set_renderer(Some(&renderer.borrow()));
+    owner.bind_output_frames([bound.binding.clone()]);
+    let result = Rc::new(RefCell::new(None));
+    let r = result.clone();
+    let _handle = owner.manager.capture(
+        Some(
+            lawn_compositor::wayland::protocols::image_capture::ImageCaptureManager::output_source(
+                "synthetic-native",
+            ),
+        ),
+        false,
+        Box::new(move |image, _| {
+            r.replace(Some(image));
+        }),
+    );
+    assert!(f.runtime.enable().unwrap());
+    assert!(result.borrow().is_none());
+    f.flip(1, 1);
+    f.main.event_loop().dispatch().unwrap();
+    let image = result
+        .take()
+        .expect("capture from actual output presentation");
+    assert_eq!(image.pixel(2, 2), 0xffff0000);
+    let notices = Rc::new(Notice::default());
+    let screenshots = ScreenshotOwner::new(
+        owner.clone(),
+        &event_loop,
+        Rc::new(|| {
+            vec![CaptureOutput {
+                name: "synthetic-native".into(),
+                bounds: Rect::from(SIZE),
+            }]
+        }),
+        notices.clone(),
+    );
+    let result = Rc::new(RefCell::new(None));
+    let r = result.clone();
+    screenshots.capture_output(
+        "synthetic-native".into(),
+        false,
+        Box::new(move |png| {
+            r.replace(Some(png));
+        }),
+    );
+    f.drive_to_commit(2);
+    f.flip(2, 2);
+    let end = Instant::now() + Duration::from_secs(6);
+    while result.borrow().is_none() {
+        f.main.event_loop().dispatch().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(Instant::now() < end);
+    }
+    let png = result.take().unwrap().unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(notices.images.borrow().as_slice(), [0xffff0000]);
+    assert_eq!(notices.memory.get(), 1);
+    // A protected descendant is not a source-level direct overlay. Fail
+    // closed rather than let the regular subtree renderer reveal its pixels.
+    let nested = red
+        .with(|n| {
+            n.add_child(ColorNode::create(
+                Color {
+                    r: 0.,
+                    g: 0.,
+                    b: 1.,
+                    a: 1.,
+                },
+                "nested protected pixels",
+            ))
+            .unwrap()
+        })
+        .unwrap();
+    nested.with(|n| {
+        n.set_geometry(Rect::from(SIZE));
+        n.set_excluded_from_capture(true);
+    });
+    let denied = Rc::new(RefCell::new(None));
+    let r = denied.clone();
+    screenshots.capture_output(
+        "synthetic-native".into(),
+        false,
+        Box::new(move |png| {
+            r.replace(Some(png));
+        }),
+    );
+    // The privacy failure resolves at paint, before presentation. It may
+    // suppress an unnecessary third DRM commit, so do not require a flip.
+    f.runtime.schedule_scene_change(true);
+    let end = Instant::now() + Duration::from_secs(6);
+    while denied.borrow().is_none() {
+        f.main.event_loop().dispatch().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(Instant::now() < end);
+    }
+    assert!(denied.take().unwrap().is_err());
+    assert_eq!(notices.images.borrow().as_slice(), [0xffff0000]);
+    // Source session lock is purely a synthetic state transition here. No
+    // OS power, lock, capture, or input action is issued.
+    assert!(session.request_lock());
+    assert!(!owner.allowed());
+    let denied = Rc::new(RefCell::new(None));
+    let r = denied.clone();
+    screenshots.capture_output(
+        "synthetic-native".into(),
+        false,
+        Box::new(move |png| {
+            r.replace(Some(png));
+        }),
+    );
+    assert!(denied.take().unwrap().is_err());
+    assert_eq!(notices.images.borrow().as_slice(), [0xffff0000]);
+    owner.shutdown();
+    restricted.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(temp);
+}

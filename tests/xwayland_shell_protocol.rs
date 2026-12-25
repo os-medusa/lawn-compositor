@@ -510,3 +510,128 @@ mod scale {
         lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![]);
     }
 }
+
+#[test]
+fn adopted_server_child_alone_sees_both_globals_and_lifetime_notifies_only_unplanned_disconnect() {
+    use lawn_compositor::{
+        input::seat::Seat, scene::scene::Scene, wm::window_manager::WindowManager,
+        xwayland::server_client::ServerClient,
+    };
+    use lawn_toolkit::base::geometry::{Point, Rect};
+    use std::cell::Cell;
+    for explicit_stop in [false, true] {
+        let main = MainLoop::new().unwrap();
+        let ev = main.event_loop();
+        let scene = Scene::default();
+        let tree = SurfaceDispatcher::with_surface_container(ev.clone(), scene.root());
+        let server = ProtocolState::create_server(tree.clone(), false).unwrap();
+        create_compositor_global(&server.handle());
+        let manager = WindowManager::new(tree.clone(), ev.clone(), Some(Seat::new()));
+        tree.mutate(|t| manager.set_output_bounds(t, Rect::new(-270, 90, 400, 300)))
+            .unwrap();
+        let (srv, peer) = UnixStream::pair().unwrap();
+        let (srv2, peer2) = UnixStream::pair().unwrap();
+        let ordinary = server.insert_client(srv2).unwrap();
+        let bound = Rc::new(Cell::new(0));
+        let b = bound.clone();
+        let lost = Rc::new(RefCell::new(Vec::new()));
+        let l = lost.clone();
+        lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![
+            std::env::current_exe().unwrap(),
+        ]);
+        let owner = ServerClient::adopt(
+            srv,
+            server.clone(),
+            ev,
+            &manager,
+            1.5,
+            24,
+            "fixture",
+            move || b.set(b.get() + 1),
+            move |err| l.borrow_mut().push(err),
+        )
+        .unwrap();
+        let id = owner.client().unwrap().id();
+        assert_eq!(server.client_scale(&id), 1.5);
+        assert_eq!(server.cursor_scale(&id), 1.5);
+        assert_eq!(server.output_origin(&id), Point::new(-270, 90));
+        assert!(server.client_surfaces_initially_hidden(&id));
+        assert_eq!(server.client_scale(&ordinary.id()), 1.);
+        assert!(!server.client_surfaces_initially_hidden(&ordinary.id()));
+        let connect = |peer| {
+            let (out, rx) = mpsc::channel();
+            let (release, done) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let c = Connection::from_socket(peer).unwrap();
+                let (g, mut q) = registry_queue_init::<Peer>(&c).unwrap();
+                let shell: Result<shell::XwaylandShellV1, _> = g.bind(&q.handle(), 1..=1, ());
+                let grab: Result<km::ZwpXwaylandKeyboardGrabManagerV1, _> =
+                    g.bind(&q.handle(), 1..=1, ());
+                q.roundtrip(&mut Peer).unwrap();
+                out.send((shell.is_ok(), grab.is_ok())).unwrap();
+                done.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            (rx, release, worker)
+        };
+        let run = || {
+            server.dispatch(Duration::ZERO).unwrap();
+            server.flush().unwrap();
+            ev.dispatch().unwrap();
+            thread::yield_now();
+        };
+        let await_flags = |rx: &Receiver<_>| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(v) = rx.try_recv() {
+                    break v;
+                }
+                run();
+                assert!(Instant::now() < until);
+            }
+        };
+        let (rx, release, worker) = connect(peer);
+        let (other, release2, other_worker) = connect(peer2);
+        assert_eq!(await_flags(&rx), (true, true));
+        assert_eq!(await_flags(&other), (false, false));
+        assert!(owner.shell_bound());
+        assert_eq!(bound.get(), 1);
+        tree.mutate(|t| manager.set_output_bounds(t, Rect::new(58, -22, 800, 400)))
+            .unwrap();
+        assert_eq!(server.output_origin(&id), Point::new(58, -22));
+        owner.apply_scale(2., 24, "fixture").unwrap();
+        assert_eq!(server.client_scale(&id), 2.);
+        assert_eq!(server.client_scale(&ordinary.id()), 1.);
+        if explicit_stop {
+            owner.stop();
+            assert!(owner.client().is_none());
+        }
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !server.is_client_destroyed(&id) || (!explicit_stop && lost.borrow().is_empty()) {
+            run();
+            assert!(Instant::now() < end);
+        }
+        assert!(owner.client().is_none());
+        assert!(!owner.shell_bound());
+        owner.stop();
+        owner.stop();
+        for _ in 0..2 {
+            run();
+        }
+        assert_eq!(
+            lost.borrow().as_slice(),
+            if explicit_stop {
+                &[][..]
+            } else {
+                &["Wayland connection lost"]
+            }
+        );
+        assert_eq!(server.client_scale(&id), 1.);
+        assert_eq!(server.output_origin(&id), Point::default());
+        assert!(!server.is_client_destroyed(&ordinary.id()));
+        release2.send(()).unwrap();
+        other_worker.join().unwrap();
+        lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![]);
+    }
+}

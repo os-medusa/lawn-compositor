@@ -48,6 +48,7 @@ pub struct NativeSessionRuntime {
     _sleep_policy: Rc<GpuSleepPolicy>,
     subscriptions: RefCell<Vec<Subscription>>,
     head_subscriptions: RefCell<Vec<Subscription>>,
+    capture_owner: RefCell<Option<Weak<crate::core::capture_runtime::CaptureRuntime>>>,
 }
 impl NativeSessionRuntime {
     pub fn attach(
@@ -80,6 +81,7 @@ impl NativeSessionRuntime {
             _sleep_policy: sleep_policy,
             subscriptions: RefCell::default(),
             head_subscriptions: RefCell::default(),
+            capture_owner: Default::default(),
         });
         let weak = Rc::downgrade(&this);
         this.context
@@ -162,6 +164,65 @@ impl NativeSessionRuntime {
             });
             self.head_subscriptions.borrow_mut().extend([secure, boost]);
         }
+        if let Some(owner) = self
+            .capture_owner
+            .borrow()
+            .as_ref()
+            .and_then(|owner| owner.upgrade())
+        {
+            owner.bind_output_frames(
+                self.outputs
+                    .heads()
+                    .into_iter()
+                    .map(|head| head.output.binding.clone()),
+            );
+        }
+    }
+    /// Explicit attachment only after the source capture owner and its gated
+    /// draw callbacks have been installed. Native default never calls this.
+    pub fn attach_capture_owner(
+        self: &Rc<Self>,
+        owner: Option<&Rc<crate::core::capture_runtime::CaptureRuntime>>,
+    ) -> io::Result<()> {
+        if owner.is_some_and(|owner| {
+            !owner.matches(
+                &self.context.session,
+                &self.context.scene,
+                &self.context.compositor,
+            )
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Capture owner belongs to a different native session",
+            ));
+        }
+        if let Some(previous) = self
+            .capture_owner
+            .borrow_mut()
+            .take()
+            .and_then(|o| o.upgrade())
+        {
+            previous.bind_output_frames(std::iter::empty());
+            previous.set_output_repaint(None);
+        }
+        self.capture_owner.replace(owner.map(Rc::downgrade));
+        if let Some(owner) = owner {
+            let weak = Rc::downgrade(self);
+            owner.set_output_repaint(Some(Rc::new(move || {
+                if let Some(runtime) = weak.upgrade() {
+                    for head in runtime.outputs.heads() {
+                        head.output.runtime.schedule_scene_change(true);
+                    }
+                }
+            })));
+            owner.bind_output_frames(
+                self.outputs
+                    .heads()
+                    .into_iter()
+                    .map(|head| head.output.binding.clone()),
+            );
+        }
+        Ok(())
     }
     pub fn topology_epoch(&self) -> u64 {
         self.topology_epoch.get()
@@ -347,6 +408,54 @@ impl NativeBackendSession {
             output_context: context,
             callbacks: RefCell::new(callbacks),
         })
+    }
+    /// Native startup with an explicitly registered source capture owner.
+    /// Keep the owner alive for the shell lifetime. The same callback factory
+    /// is reused for initial and reprobed outputs; set the native renderer's
+    /// advertised DMA-BUF constraints before clients can bind.
+    pub fn bind_with_capture(
+        backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+        dependencies: NativeBackendSessionDependencies,
+        instance: &str,
+        persistent_keys: &[String],
+        experimental_hdr_enabled: bool,
+        initial_color: crate::render::color_transform::ColorTransform,
+        capture: &Rc<crate::core::capture_runtime::CaptureRuntime>,
+        mut callbacks: impl FnMut(
+            &crate::compositor::output::Output,
+        ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks
+        + 'static,
+    ) -> io::Result<Self> {
+        if !capture.matches(
+            &dependencies.session,
+            &dependencies.scene,
+            &dependencies.compositor,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Capture owner does not belong to the native session",
+            ));
+        }
+        let weak = Rc::downgrade(capture);
+        let bound = Self::bind(
+            backend,
+            dependencies,
+            instance,
+            persistent_keys,
+            experimental_hdr_enabled,
+            initial_color,
+            move |model| {
+                let draw = callbacks(model);
+                if let Some(capture) = weak.upgrade() {
+                    capture.draw_callbacks(draw)
+                } else {
+                    draw
+                }
+            },
+        )?;
+        capture.set_renderer(Some(&bound.output_context.renderer.borrow()));
+        bound.runtime.attach_capture_owner(Some(capture))?;
+        Ok(bound)
     }
     pub fn bind_reprobe_heads(
         &self,

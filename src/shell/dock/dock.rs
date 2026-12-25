@@ -86,6 +86,7 @@ impl Dock {
         self.service.borrow().is_some()
     }
     pub fn attach_runtime(&self, connection: &lawn_toolkit::base::dbus::Connection) -> bool {
+        self.applications.launcher().attach(connection.clone());
         self.applications
             .running_applications()
             .attach(connection.clone())

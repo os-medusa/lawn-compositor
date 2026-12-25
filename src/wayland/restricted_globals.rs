@@ -32,6 +32,7 @@ use wayland_server::backend::GlobalId;
 pub struct RestrictedGlobals {
     server: Weak<Server<ProtocolState>>,
     pub privileged: PrivilegedClients<ProtocolState>,
+    security: Arc<dyn SecurityDelegate>,
     pub input_method: Rc<InputMethodGlobals>,
     clipboard_globals: (GlobalId, GlobalId),
     placement_global: GlobalId,
@@ -76,7 +77,7 @@ impl RestrictedGlobals {
             gate.is_trusted(client) || security.can_manage_clipboard(client)
         });
         let clipboard_globals = create_data_control_globals(d.server, d.seat, clipboard)?;
-        let security = d.security;
+        let security = d.security.clone();
         let placement_global = create_window_placement_global(
             d.server,
             d.manager,
@@ -86,12 +87,43 @@ impl RestrictedGlobals {
         Ok(Self {
             server: Rc::downgrade(d.server),
             privileged,
+            security: d.security,
             input_method,
             clipboard_globals,
             placement_global,
             shell_global,
             stopped: Cell::new(false),
         })
+    }
+    /// ProtocolGlobals::registerCapture: the same restricted owner, exact
+    /// executable policy and optionally the trusted computer-control grants.
+    /// Early computer-control visibility never authorizes a captured source.
+    pub fn capture_authorizers(
+        &self,
+        server: &Rc<Server<ProtocolState>>,
+        control: Option<ClientAuthorizer>,
+    ) -> io::Result<(ClientAuthorizer, ClientAuthorizer)> {
+        if self.stopped.get()
+            || !self
+                .server
+                .upgrade()
+                .is_some_and(|s| Rc::ptr_eq(&s, server))
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let gate = self.privileged.gate();
+        let security = self.security.clone();
+        let authorize: ClientAuthorizer = Arc::new(move |client| {
+            gate.is_trusted(client)
+                || gate.is_capture_connection(client)
+                || security.can_capture_outputs(client)
+                || control.as_ref().is_some_and(|grant| grant(client))
+        });
+        let security = self.security.clone();
+        let allowed = authorize.clone();
+        let visible: ClientAuthorizer =
+            Arc::new(move |client| allowed(client) || security.can_control_computer(client));
+        Ok((authorize, visible))
     }
     /// Source shutdown is after clients are gone and before the native
     /// display is destroyed. Do not remove globals under live resources.

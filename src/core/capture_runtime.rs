@@ -1,0 +1,615 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+// Source ProtocolGlobals::registerCapture and CompositorShell::initWayland
+// outputRendered/Drawn/Presented/Discarded, captureCursorBounds and session
+// teardown. Explicit opt-in owner; register_core_globals/default startup
+// deliberately do not call this until the complete native shell can use it.
+use crate::{
+    backend::drm::scene_output_host::SceneDrawCallbacks,
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        sub_surface::{SurfaceHierarchy, SurfaceId},
+        visibility::VisibilityUse,
+    },
+    core::shell_layers::ShellLayers,
+    cursor::cursor::Cursor,
+    display::output_frame_binding::OutputFrameBinding,
+    input::{
+        seat::Seat,
+        seat_observer::{SeatObserver, SeatObserverId},
+    },
+    render::{egl_renderer::EglRenderer, renderer::Renderer},
+    scene::{
+        node::{Content, NodeRef, NodeView},
+        scene::Scene,
+    },
+    session::{session_controller::SessionController, session_teardown::SessionTeardown},
+    wayland::{
+        protocols::{
+            ProtocolState,
+            foreign_toplevel_list::{
+                ForeignToplevelList, ShadowBounds, create_foreign_toplevel_list_global,
+            },
+            image_capture::{Composited, ImageCaptureManager, Painters},
+        },
+        restricted_globals::RestrictedGlobals,
+        security_delegate::ClientAuthorizer,
+        server::Server,
+    },
+    wm::window_manager::WindowManager,
+};
+use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect, signal::Subscription};
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    rc::{Rc, Weak},
+};
+type Visibility = Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>;
+type SignalCallback = Rc<dyn Fn()>;
+pub struct CaptureDependencies<'a> {
+    pub server: &'a Rc<Server<ProtocolState>>,
+    pub restricted: &'a RestrictedGlobals,
+    pub event_loop: &'a Rc<EventLoop>,
+    pub compositor: SurfaceDispatcher,
+    pub scene: Rc<Scene>,
+    pub layers: &'a ShellLayers,
+    pub session: Rc<SessionController>,
+    pub teardown: Rc<SessionTeardown>,
+    pub seat: Rc<Seat>,
+    pub windows: Rc<WindowManager>,
+    pub cursor: Option<Rc<Cursor>>,
+    pub control_grants: Option<ClientAuthorizer>,
+    pub shadow_bounds: Option<ShadowBounds>,
+    // Active overview/desk-switch/window-move effects provide the source's
+    // extra viewport visibility only through an actual owner.
+    pub effects_visible: Option<Rc<dyn Fn() -> bool>>,
+}
+#[derive(Clone)]
+struct CaptureLayers {
+    surface: NodeRef,
+    input_method: NodeRef,
+    switcher: NodeRef,
+    screen_transition: NodeRef,
+    secure: NodeRef,
+    startup_cover: NodeRef,
+    cursor: NodeRef,
+    drag_icons: NodeRef,
+    client_cursors: NodeRef,
+}
+impl From<&ShellLayers> for CaptureLayers {
+    fn from(s: &ShellLayers) -> Self {
+        Self {
+            surface: s.surfaces.clone(),
+            input_method: s.input_method.clone(),
+            switcher: s.switcher.clone(),
+            screen_transition: s.screen_transition.clone(),
+            secure: s.secure.clone(),
+            startup_cover: s.startup_cover.clone(),
+            cursor: s.cursor.clone(),
+            drag_icons: s.drag_icons.clone(),
+            client_cursors: s.client_cursors.clone(),
+        }
+    }
+}
+pub struct CaptureRuntime {
+    pub manager: Rc<ImageCaptureManager>,
+    pub toplevel: Rc<ForeignToplevelList>,
+    scene: Rc<Scene>,
+    layers: CaptureLayers,
+    session: Rc<SessionController>,
+    compositor: SurfaceDispatcher,
+    seat: Rc<Seat>,
+    seat_observer: Cell<Option<SeatObserverId>>,
+    cursor: Option<Rc<Cursor>>,
+    cursor_signal: RefCell<Option<Subscription>>,
+    visibility_previous: Option<Visibility>,
+    visibility_hook: RefCell<Option<Visibility>>,
+    cursor_previous: Option<SignalCallback>,
+    cursor_hook: RefCell<Option<SignalCallback>>,
+    teardown: Rc<SessionTeardown>,
+    abort_previous: Option<SignalCallback>,
+    abort_hook: RefCell<Option<SignalCallback>>,
+    outputs_repaint: Rc<RefCell<Option<SignalCallback>>>,
+    output_hooks: RefCell<Vec<Subscription>>,
+    frame_bindings: RefCell<Vec<Weak<OutputFrameBinding>>>,
+    stopped: Cell<bool>,
+    this: Weak<Self>,
+}
+fn draws(node: &NodeView) -> bool {
+    (node.is_visible() || node.paints_when_hidden())
+        && (node.content() != Content::None
+            || node
+                .children()
+                .iter()
+                .any(|child| child.with(draws).unwrap_or(false)))
+}
+fn draws_at(node: &NodeRef) -> bool {
+    node.with(draws).unwrap_or(false)
+}
+fn contains_excluded(node: &NodeView) -> bool {
+    node.is_excluded_from_capture()
+        || node
+            .children()
+            .iter()
+            .any(|n| n.with(contains_excluded).unwrap_or(false))
+}
+fn unsafe_nested_surface(surface: &NodeRef) -> bool {
+    surface
+        .with(|n| {
+            n.children().iter().any(|child| {
+                child
+                    .with(|n| {
+                        !n.is_excluded_from_capture()
+                            && n.children()
+                                .iter()
+                                .any(|c| c.with(contains_excluded).unwrap_or(false))
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(true)
+}
+fn include_cursor_bounds(node: &NodeView, bounds: &mut Rect) {
+    if !node.is_visible() {
+        return;
+    }
+    *bounds = bounds.united(node.absolute_paint_bounds());
+    for child in node.children() {
+        child.with(|n| include_cursor_bounds(n, bounds));
+    }
+}
+impl CaptureRuntime {
+    pub fn register(deps: CaptureDependencies<'_>) -> io::Result<Rc<Self>> {
+        let d = deps;
+        if !d
+            .server
+            .with_state(|s| s.surfaces.same_instance(&d.compositor))?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Capture compositor does not own this Wayland server",
+            ));
+        }
+        let root = d.scene.root().reference();
+        if [
+            &d.layers.surfaces,
+            &d.layers.input_method,
+            &d.layers.switcher,
+            &d.layers.screen_transition,
+            &d.layers.secure,
+            &d.layers.startup_cover,
+            &d.layers.cursor,
+        ]
+        .into_iter()
+        .any(|n| n.with(|n| n.parent()).flatten() != Some(root.clone()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Capture layer does not belong to the supplied scene",
+            ));
+        }
+
+        if [&d.layers.drag_icons, &d.layers.client_cursors]
+            .into_iter()
+            .any(|n| n.with(|n| n.parent()).flatten() != Some(d.layers.cursor.clone()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Capture cursor layer does not belong to the supplied scene",
+            ));
+        }
+        if d.server.tracked_client_count() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Capture must be installed with restricted globals before clients",
+            ));
+        }
+        let (authorize, visible) = d
+            .restricted
+            .capture_authorizers(d.server, d.control_grants)?;
+        let repaint: Rc<RefCell<Option<SignalCallback>>> = Rc::new(RefCell::new(None));
+        let session = d.session.clone();
+        let signal = repaint.clone();
+        let compositor = d.compositor.clone();
+        let manager = ImageCaptureManager::new(
+            d.server,
+            d.event_loop,
+            authorize.clone(),
+            Some(visible),
+            Rc::new(move || session.allows_capture()),
+            Rc::new(move || {
+                compositor.mutate_when_idle(|t| t.schedule_repaint(false));
+                if let Some(repaint) = signal.borrow().clone() {
+                    repaint();
+                }
+            }),
+        )?;
+        manager.observe_session(d.session.clone());
+        let (_, toplevel) = create_foreign_toplevel_list_global(d.server, &d.windows, authorize)?;
+        let weak = Rc::downgrade(&toplevel);
+        manager.set_toplevel_source_resolver(Some(Rc::new(move |r| {
+            weak.upgrade().and_then(|l| l.source_for(r))
+        })));
+        if let Some(bounds) = d.shadow_bounds {
+            d.compositor
+                .read(|tree| toplevel.set_shadow_bounds(tree, Some(bounds)));
+        }
+        let layers = CaptureLayers::from(d.layers);
+        let cursor_previous = layers
+            .client_cursors
+            .with(|n| n.change_callback())
+            .flatten();
+        let visibility_previous = d.compositor.read(|t| t.extra_visibility());
+        let abort_previous = d.teardown.capture_abort();
+        let this = Rc::new_cyclic(|weak| Self {
+            manager,
+            toplevel,
+            scene: d.scene,
+            layers,
+            session: d.session,
+            compositor: d.compositor,
+            seat: d.seat,
+            seat_observer: Cell::new(None),
+            cursor: d.cursor,
+            cursor_signal: Default::default(),
+            visibility_previous,
+            visibility_hook: Default::default(),
+            cursor_previous,
+            cursor_hook: Default::default(),
+            teardown: d.teardown,
+            abort_previous,
+            abort_hook: Default::default(),
+            outputs_repaint: repaint,
+            output_hooks: Default::default(),
+            frame_bindings: Default::default(),
+            stopped: Cell::new(false),
+            this: weak.clone(),
+        });
+        let previous = this.visibility_previous.clone();
+        let weak = Rc::downgrade(&this);
+        let effects = d.effects_visible;
+        let visibility: Visibility = Rc::new(move |node, use_| {
+            if previous.as_ref().is_some_and(|visible| visible(node, use_))
+                || effects.as_ref().is_some_and(|active| active())
+            {
+                return true;
+            }
+            use_ != VisibilityUse::OnScreen
+                && weak.upgrade().is_some_and(|owner| {
+                    node.with(|node| owner.manager.needs_surface_frames(node))
+                        .unwrap_or(false)
+                })
+        });
+        this.compositor
+            .mutate(|t| t.set_extra_visibility(Some(visibility.clone())))?;
+        this.visibility_hook.replace(Some(visibility));
+        let weak = Rc::downgrade(&this);
+        let previous = this.abort_previous.clone();
+        let abort: SignalCallback = Rc::new(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.manager.fail_pending();
+            }
+            if let Some(prior) = &previous {
+                prior();
+            }
+        });
+        this.teardown.set_capture_abort(Some(abort.clone()));
+        this.abort_hook.replace(Some(abort));
+        let observer: Rc<dyn SeatObserver> = this.clone();
+        this.seat_observer
+            .set(Some(this.seat.add_observer(&observer)));
+        let weak = Rc::downgrade(&this);
+        let previous = this.cursor_previous.clone();
+        let hook: SignalCallback = Rc::new(move || {
+            if let Some(prior) = &previous {
+                prior();
+            }
+            if let Some(owner) = weak.upgrade() {
+                owner.on_cursor_change();
+            }
+        });
+        this.layers
+            .client_cursors
+            .with(|n| n.set_change_callback(Some(hook.clone())));
+        this.cursor_hook.replace(Some(hook));
+        if let Some(cursor) = &this.cursor {
+            let weak = Rc::downgrade(&this);
+            this.cursor_signal
+                .replace(Some(cursor.capture_frame_changed.connect(move |_| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.on_cursor_change();
+                    }
+                })));
+        }
+        this.on_cursor_change();
+        Ok(this)
+    }
+    pub fn matches(
+        &self,
+        session: &Rc<SessionController>,
+        scene: &Rc<Scene>,
+        compositor: &SurfaceDispatcher,
+    ) -> bool {
+        Rc::ptr_eq(session, &self.session)
+            && Rc::ptr_eq(scene, &self.scene)
+            && self.compositor.same_instance(compositor)
+    }
+    pub fn allowed(&self) -> bool {
+        !self.stopped.get() && self.session.allows_capture() && self.manager.allowed()
+    }
+    pub fn capture_cursor_bounds(&self) -> Rect {
+        let mut bounds = self.cursor.as_ref().map_or_else(Rect::default, |cursor| {
+            cursor.capture_bounds().to_enclosing_rect()
+        });
+        self.layers
+            .client_cursors
+            .with(|node| include_cursor_bounds(node, &mut bounds));
+        bounds
+    }
+    fn on_cursor_change(&self) {
+        if !self.stopped.get() {
+            self.manager
+                .cursor_changed(Some(self.capture_cursor_bounds()));
+        }
+    }
+    fn safe_scene(&self) -> bool {
+        // Source only excludes direct surface children. Missing layer identities
+        // or deeper excluded nodes in a mixed layer must fail closed instead of
+        // calling the normal subtree painter on protected content.
+        !self.scene.root().is_excluded_from_capture()
+            && self
+                .layers
+                .surface
+                .with(|n| !n.is_excluded_from_capture())
+                .unwrap_or(false)
+            && self
+                .layers
+                .cursor
+                .with(|n| !n.is_excluded_from_capture())
+                .unwrap_or(false)
+            && !unsafe_nested_surface(&self.layers.surface)
+            && [
+                &self.layers.input_method,
+                &self.layers.switcher,
+                &self.layers.drag_icons,
+                &self.layers.client_cursors,
+            ]
+            .into_iter()
+            .all(|n| n.with(|n| !contains_excluded(n)).unwrap_or(false))
+    }
+    fn composited(&self) -> Composited {
+        let l = &self.layers;
+        if [&l.screen_transition, &l.secure, &l.startup_cover]
+            .into_iter()
+            .any(draws_at)
+        {
+            return Composited::Unusable;
+        }
+        if l.surface
+            .with(|n| {
+                n.children().iter().any(|child| {
+                    child
+                        .with(|n| n.is_excluded_from_capture() && draws(n))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(true)
+        {
+            return Composited::Unusable;
+        }
+        // Future scene sibling layers not explicitly known to the capture path
+        // may contain secure/overlay content. Never reuse a composited frame then.
+        if self.scene.root().children().iter().any(|n| {
+            ![
+                &l.surface,
+                &l.input_method,
+                &l.switcher,
+                &l.screen_transition,
+                &l.secure,
+                &l.startup_cover,
+                &l.cursor,
+            ]
+            .into_iter()
+            .any(|known| known == n)
+                && draws_at(n)
+        }) {
+            return Composited::Unusable;
+        }
+        let cursors = l
+            .cursor
+            .with(|n| {
+                n.children()
+                    .iter()
+                    .any(|child| *child != l.drag_icons && draws_at(child))
+            })
+            .unwrap_or(false);
+        if cursors {
+            Composited::WithCursor
+        } else {
+            Composited::WithoutCursor
+        }
+    }
+    fn paint_cursor(&self, renderer: &mut EglRenderer) {
+        self.layers.client_cursors.with(|n| n.render(renderer));
+        if let Some(cursor) = &self.cursor {
+            cursor.paint_for_capture(renderer);
+        }
+    }
+    pub fn render_pending(&self, renderer: &mut EglRenderer) {
+        if !self.allowed() {
+            return;
+        }
+        let context = renderer.state().output_context();
+        let output = context.output_id.clone();
+        if !self
+            .frame_bindings
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|binding| {
+                binding.model().name == output && binding.owns_frame_token(context.frame)
+            })
+        {
+            return;
+        }
+        if !self.manager.has_pending(&output) {
+            return;
+        }
+        if !self.safe_scene() {
+            self.manager.fail_pending();
+            return;
+        }
+        let mut cursors = |r: &mut EglRenderer| self.paint_cursor(r);
+        let mut scene = |r: &mut EglRenderer, with_cursor: bool| {
+            r.clear(self.scene.background());
+            self.layers.surface.with(|n| n.render_for_capture(r));
+            for layer in [
+                &self.layers.input_method,
+                &self.layers.switcher,
+                &self.layers.drag_icons,
+            ] {
+                layer.with(|n| n.render(r));
+            }
+            if with_cursor {
+                self.paint_cursor(r);
+            }
+        };
+        self.manager.render_pending(
+            renderer,
+            &mut Painters {
+                scene: &mut scene,
+                composited: Some(&|| self.composited()),
+                cursors: Some(&mut cursors),
+                cursor_bounds: Some(self.capture_cursor_bounds()),
+                root: Some(self.scene.root().reference()),
+            },
+        );
+    }
+    /// Apply to the actual native SceneDrawCallbacks factory, before
+    /// NativeBackendSession::bind creates the initial and hotplug targets.
+    pub fn draw_callbacks(&self, mut callbacks: SceneDrawCallbacks) -> SceneDrawCallbacks {
+        let weak = self.this.clone();
+        let prior = callbacks.capture_pending.take();
+        callbacks.capture_pending = Some(Rc::new(move |output| {
+            prior.as_ref().is_some_and(|p| p(output))
+                || weak
+                    .upgrade()
+                    .is_some_and(|owner| owner.allowed() && owner.manager.needs_composition(output))
+        }));
+        let weak = self.this.clone();
+        let prior = callbacks.output_rendered.take();
+        callbacks.output_rendered = Some(Rc::new(move |renderer| {
+            if let Some(prior) = &prior {
+                prior(renderer);
+            }
+            if let Some(owner) = weak.upgrade() {
+                owner.render_pending(renderer);
+            }
+        }));
+        callbacks
+    }
+    /// Source output events are the actual OutputFrameBinding frame tokens,
+    /// not local CRTC generations; retain these subscriptions across hotplug.
+    pub fn bind_output_frames(&self, bindings: impl IntoIterator<Item = Rc<OutputFrameBinding>>) {
+        self.output_hooks.borrow_mut().clear();
+        self.frame_bindings.borrow_mut().clear();
+        for binding in bindings {
+            if !binding.belongs_to(&self.compositor) {
+                continue;
+            }
+            self.frame_bindings
+                .borrow_mut()
+                .push(Rc::downgrade(&binding));
+            let manager = Rc::downgrade(&self.manager);
+            let rendered = binding.output_drawn.connect(move |(token, aimed)| {
+                if let Some(m) = manager.upgrade() {
+                    m.drawn(token, aimed);
+                }
+            });
+            let manager = Rc::downgrade(&self.manager);
+            let presented = binding.output_presented.connect(move |(token, ns)| {
+                if let Some(m) = manager.upgrade() {
+                    m.presented(token, ns);
+                }
+            });
+            let manager = Rc::downgrade(&self.manager);
+            let discarded = binding.output_discarded.connect(move |token| {
+                if let Some(m) = manager.upgrade() {
+                    m.discarded(token);
+                }
+            });
+            self.output_hooks
+                .borrow_mut()
+                .extend([rendered, presented, discarded]);
+        }
+    }
+    pub fn set_output_repaint(&self, repaint: Option<SignalCallback>) {
+        self.outputs_repaint.replace(repaint);
+    }
+    pub fn set_renderer(&self, renderer: Option<&EglRenderer>) {
+        self.manager.set_renderer(renderer);
+    }
+    pub fn shutdown(&self) {
+        if self.stopped.replace(true) {
+            return;
+        }
+        self.manager.shutdown();
+        self.toplevel.shutdown();
+        self.output_hooks.borrow_mut().clear();
+        self.frame_bindings.borrow_mut().clear();
+        self.outputs_repaint.take();
+        self.cursor_signal.take();
+        if let Some(id) = self.seat_observer.take() {
+            self.seat.remove_observer(id);
+        }
+        if let Some(hook) = self.cursor_hook.take() {
+            self.layers.client_cursors.with(|n| {
+                if n.change_callback().is_some_and(|f| Rc::ptr_eq(&f, &hook)) {
+                    n.set_change_callback(self.cursor_previous.clone());
+                }
+            });
+        }
+        if let Some(hook) = self.abort_hook.take() {
+            if self
+                .teardown
+                .capture_abort()
+                .is_some_and(|f| Rc::ptr_eq(&f, &hook))
+            {
+                self.teardown.set_capture_abort(self.abort_previous.clone());
+            }
+        }
+        if let Some(hook) = self.visibility_hook.take() {
+            let previous = self.visibility_previous.clone();
+            self.compositor.mutate_when_idle(move |tree| {
+                if tree
+                    .extra_visibility()
+                    .is_some_and(|v| Rc::ptr_eq(&v, &hook))
+                {
+                    tree.set_extra_visibility(previous);
+                }
+            });
+        }
+    }
+}
+impl Drop for CaptureRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+impl SeatObserver for CaptureRuntime {
+    fn on_surface_focused(
+        &self,
+        _: &Seat,
+        _: &mut SurfaceHierarchy,
+        _: Option<SurfaceId>,
+        _: Option<SurfaceId>,
+    ) {
+    }
+    fn on_cursor_changed(&self, _: &Seat) {
+        self.on_cursor_change();
+    }
+    fn on_cursor_position_changed(&self, _: &Seat) {
+        self.on_cursor_change();
+    }
+}

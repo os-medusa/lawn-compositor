@@ -7,6 +7,10 @@ use super::{
     compositor_options::CompositorOptions,
     compositor_shell::{HeadlessDependencies, HeadlessInitialization, init_headless},
     shell_desks_runtime::ShellDesksRuntime,
+    shell_interaction_runtime::{
+        InteractionDependencies, InteractionHooks, InteractionMode, InteractionSettings,
+        ShellInteractionRuntime,
+    },
     shell_layers::ShellLayers,
     wayland_initialization::{WaylandDependencies, WaylandInitialization},
 };
@@ -45,6 +49,7 @@ pub struct HeadlessShellDependencies<'a> {
     pub event_loop: &'a Rc<EventLoop>,
     pub input_method_settings: Rc<InputMethodSettings>,
     pub secure_settings: &'a Path,
+    pub compositor_settings: &'a Path,
     pub appearance_bus: Option<Connection>,
     pub dependency_bindir: &'a Path,
     pub portal_backend: &'a Path,
@@ -73,6 +78,7 @@ pub struct HeadlessShell {
     pub layers: ShellLayers,
     pub decoration: Rc<DecorationRuntime>,
     pub desk_overlays: ShellDesksRuntime,
+    pub interaction: Rc<ShellInteractionRuntime>,
     _secure_outputs: Subscription,
     pointer_observer_id: ManagerObserverId,
     _pointer_observer: Rc<dyn WindowManagerObserver>,
@@ -104,6 +110,7 @@ impl HeadlessShell {
         seat.set_cursor_container(Some(layers.client_cursors.clone()));
         let windows =
             WindowManager::new(compositor.clone(), d.event_loop.clone(), Some(seat.clone()));
+        let session_bus = d.appearance_bus.clone();
         let decoration = DecorationRuntime::with_settings(
             &windows,
             scene.root().reference(),
@@ -114,6 +121,8 @@ impl HeadlessShell {
         );
         let desk_overlays =
             ShellDesksRuntime::attach(&windows, &layers.surfaces, &decoration.theme)?;
+        compositor
+            .mutate(|tree| tree.set_extra_visibility(Some(desk_overlays.visibility_predicate())))?;
         let input = InputManager::new(seat.clone(), compositor.clone(), d.event_loop.clone());
         let display = Rc::new(DisplayManager::default());
         let display_input: Rc<dyn DisplayInput> = display.clone();
@@ -136,7 +145,8 @@ impl HeadlessShell {
                 }
             }
         })));
-        let session = SessionController::new(Some(secure), Some(teardown), SessionState::Active);
+        let session =
+            SessionController::new(Some(secure), Some(teardown.clone()), SessionState::Active);
         let secure_outputs = display.displays_changed.connect({
             let session = Rc::downgrade(&session);
             let display = Rc::downgrade(&display);
@@ -160,6 +170,19 @@ impl HeadlessShell {
         windows.overview().set_next(Some(&sink));
         let overview: Rc<dyn EventSink> = windows.overview().clone();
         input.set_event_sink(Some(&overview));
+        let interaction = ShellInteractionRuntime::attach(InteractionDependencies {
+            event_loop: d.event_loop,
+            tree: compositor.clone(),
+            manager: &windows,
+            input: &input,
+            session: &session,
+            teardown: &teardown,
+            mode: InteractionMode::default(),
+            settings: InteractionSettings::new(Some(d.compositor_settings.to_owned())),
+            session_bus,
+            system_bus: None,
+            hooks: InteractionHooks::default(),
+        })?;
         let observer: Rc<dyn WindowManagerObserver> =
             Rc::new(PointerTargets(Rc::downgrade(&input)));
         let observer_id = windows.add_observer(&observer);
@@ -177,6 +200,7 @@ impl HeadlessShell {
             portal_backend: d.portal_backend,
             packed_rgb10_shm: false,
         })?;
+        interaction.set_security(Some(wayland.security.clone()));
         let headless = init_headless(
             HeadlessDependencies {
                 event_loop: d.event_loop,
@@ -208,6 +232,7 @@ impl HeadlessShell {
             layers,
             decoration,
             desk_overlays,
+            interaction,
             _secure_outputs: secure_outputs,
             pointer_observer_id: observer_id,
             _pointer_observer: observer,
@@ -222,7 +247,10 @@ impl HeadlessShell {
         self.windows.remove_observer(self.pointer_observer_id);
         self.scene.root().set_change_callback(None);
         self.wayland.shutdown()?;
-        self.compositor.mutate(|tree| self.seat.shutdown(tree))?;
+        self.compositor.mutate(|tree| {
+            self.interaction.cycle.cancel_cycling(tree);
+            self.seat.shutdown(tree);
+        })?;
         Ok(())
     }
 }

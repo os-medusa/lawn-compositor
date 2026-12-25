@@ -1164,6 +1164,7 @@ dependencies = [
  "downcast-rs",
  "drm-ffi",
  "futures-lite",
+ "futures-util",
  "gbm-sys",
  "glow",
  "input",

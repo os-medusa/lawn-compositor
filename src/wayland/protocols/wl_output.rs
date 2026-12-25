@@ -131,12 +131,9 @@ impl OutputRegistry {
         let Some(output) = self.get(id).filter(|o| o.active.get()) else {
             return false;
         };
-        let size_changed = output.capture.pixel_size() != metrics.pixel_size;
         output.capture.output.replace(metrics.clone());
         *output.metrics.borrow_mut() = metrics;
-        if size_changed {
-            output.capture.changed.emit(());
-        }
+        output.capture.changed.emit(());
         for binding in output.ordered_bindings() {
             send_metrics(server, &output, &binding, false);
         }

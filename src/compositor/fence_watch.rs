@@ -191,6 +191,9 @@ impl SurfaceDispatcher {
             frame_started: Signal::default(),
         }))
     }
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
     pub fn read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> T {
         let result = read(&self.0.tree.borrow());
         self.0.finish_deferred();

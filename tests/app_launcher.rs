@@ -52,7 +52,7 @@ fn source_detached_launch_preserves_token_workdir_and_argument() {
         main.event_loop(),
         Some(Rc::new(|| "lawn-test-token".into())),
     );
-    let done = Cell::new(None);
+    let done = Rc::new(Cell::new(None));
     launcher.launch_command(
         &[
             "/bin/sh".into(),
@@ -63,20 +63,29 @@ fn source_detached_launch_preserves_token_workdir_and_argument() {
         ],
         f.0.to_str().unwrap(),
         "test",
-        |ok| done.set(Some(ok)),
+        {
+            let done = done.clone();
+            move |ok| done.set(Some(ok))
+        },
     );
     assert_eq!(done.get(), Some(true));
     assert_eq!(
         wait_for(&f.0.join("result")),
         format!("lawn-test-token|{}|a b", f.0.display())
     );
-    launcher.launch_command(&[], f.0.to_str().unwrap(), "test", |ok| done.set(Some(ok)));
+    launcher.launch_command(&[], f.0.to_str().unwrap(), "test", {
+        let done = done.clone();
+        move |ok| done.set(Some(ok))
+    });
     assert_eq!(done.get(), Some(false));
     let entry = DesktopEntry {
         exec: "".into(),
         ..Default::default()
     };
-    launcher.launch(&entry, &[], |ok| done.set(Some(ok)));
+    launcher.launch(&entry, &[], {
+        let done = done.clone();
+        move |ok| done.set(Some(ok))
+    });
     assert_eq!(done.get(), Some(false));
     assert!(!launcher.quit_application("test"));
     assert!(!ApplicationLauncher::open_in_file_manager("test"));

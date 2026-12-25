@@ -38,6 +38,8 @@ pub mod wm_event;
 pub mod wm_shadow_controller_delegate;
 pub mod work_area;
 
+pub mod demo_controller;
+pub mod effect_preferences;
 pub mod window_manager;
 pub mod window_manager_observer;
 mod window_manager_stacking;

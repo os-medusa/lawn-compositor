@@ -506,6 +506,10 @@ impl ImageCaptureManager {
         server.with_state_mut(|s| {
             s.capture_registry.managers.insert(id, Rc::downgrade(&this));
         })?;
+        let toplevel = GlobalData {
+            manager: id,
+            bindable: authorize.clone(),
+        };
         let global = GlobalData {
             manager: id,
             bindable: bindable.unwrap_or(authorize),
@@ -513,7 +517,7 @@ impl ImageCaptureManager {
         let handle = server.handle();
         this.globals.replace(vec![
  handle.create_global::<ProtocolState,output_manager::ExtOutputImageCaptureSourceManagerV1,_>(1,global.clone()),
- handle.create_global::<ProtocolState,toplevel_manager::ExtForeignToplevelImageCaptureSourceManagerV1,_>(1,global.clone()),
+ handle.create_global::<ProtocolState,toplevel_manager::ExtForeignToplevelImageCaptureSourceManagerV1,_>(1,toplevel),
  handle.create_global::<ProtocolState,copy_manager::ExtImageCopyCaptureManagerV1,_>(1,global)]);
         Ok(this)
     }
@@ -1159,6 +1163,25 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for ProtocolState {
     }
 }
 
+fn window_capture_excluded(node: &NodeRef) -> bool {
+    fn subtree(n: &NodeView) -> bool {
+        n.is_excluded_from_capture()
+            || n.children()
+                .iter()
+                .any(|c| c.with(subtree).unwrap_or(false))
+    }
+    if node.with(subtree).unwrap_or(true) {
+        return true;
+    }
+    let mut parent = node.with(|n| n.parent()).flatten();
+    while let Some(n) = parent {
+        if n.with(|n| n.is_excluded_from_capture()).unwrap_or(true) {
+            return true;
+        }
+        parent = n.with(|n| n.parent()).flatten();
+    }
+    false
+}
 #[derive(Clone, Default)]
 struct CaptureImage {
     later: Option<Rc<GlPendingImage>>,
@@ -1232,6 +1255,10 @@ impl ImageCaptureManager {
                     .is_some_and(|a| renderer.capture_dma_buf_formats().contains_key(&a.format()));
             if !f.internal() && (!size_ok || !format_ok) {
                 f.fail(frame::FailureReason::BufferConstraints);
+                continue;
+            }
+            if window && node.as_ref().is_some_and(window_capture_excluded) {
+                f.fail(frame::FailureReason::Stopped);
                 continue;
             }
             if window && node.as_ref().is_none_or(|n| !n.is_alive()) {

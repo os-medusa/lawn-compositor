@@ -144,6 +144,9 @@ impl NotRespondingView {
         self.body.set_color(Some(theme.disabled_text.into()));
         theme.second_background
     }
+    pub fn initial_focus(&self) -> SheetAction {
+        SheetAction::Wait
+    }
     pub fn text_width(width: f64) -> f64 {
         width - 2. * PADDING - ICON_SIZE - ROW_SPACING
     }
@@ -161,6 +164,14 @@ struct Sheet {
 pub enum SheetAction {
     Wait,
     ForceQuit,
+}
+impl SheetAction {
+    pub fn primary(self) -> bool {
+        self == Self::ForceQuit
+    }
+    pub fn destructive(self) -> bool {
+        self == Self::ForceQuit
+    }
 }
 
 pub struct NotRespondingSheets {

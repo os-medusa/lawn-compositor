@@ -369,6 +369,9 @@ impl NodeView {
 
     /// Callbacks queue work; they must not mutate or render the scene inline.
     /// Copy the callback handles before invoking them, never a RefCell borrow.
+    pub fn change_callback(&self) -> Option<Rc<dyn Fn()>> {
+        self.inner.borrow().changed.clone()
+    }
     pub fn set_change_callback(&self, callback: Option<Rc<dyn Fn()>>) {
         self.inner.borrow_mut().changed = callback;
     }

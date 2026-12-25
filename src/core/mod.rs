@@ -20,3 +20,7 @@ pub mod wayland_initialization;
 pub mod look;
 
 pub mod shell_desks_runtime;
+
+pub mod shell_interaction_runtime;
+
+pub mod capture_runtime;

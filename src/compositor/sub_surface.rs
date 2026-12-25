@@ -1376,6 +1376,9 @@ impl SurfaceHierarchy {
         self.unlit_views = ids;
         self.output_visibility_changed.emit(());
     }
+    pub fn extra_visibility(&self) -> Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>> {
+        self.extra_visibility.clone()
+    }
     pub fn set_extra_visibility(
         &mut self,
         visible: Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>>,

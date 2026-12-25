@@ -7,6 +7,7 @@ use super::notification_motion::{Tween, out_cubic};
 use crate::{
     render::glass::GlassParams,
     shell::shell_data::{glass_fixed, popup_glass},
+    toolkit::close_button_style::{CLOSE_BUTTON_BLUR_SIGMA, CLOSE_BUTTON_GLASS_ALPHA},
 };
 use lawn_toolkit::{
     base::signal::Signal,
@@ -63,11 +64,11 @@ pub fn pill_fill(surface: Color, hovered: bool, pressed: bool) -> Color {
 }
 pub fn close_button_glass(dark: bool) -> GlassParams {
     let mut glass = if dark {
-        popup_glass(0.17, 0.17, 0.19, 0.6)
+        popup_glass(0.17, 0.17, 0.19, CLOSE_BUTTON_GLASS_ALPHA)
     } else {
-        popup_glass(1., 1., 1., 0.6)
+        popup_glass(1., 1., 1., CLOSE_BUTTON_GLASS_ALPHA)
     };
-    glass.blur_sigma = glass_fixed(14.);
+    glass.blur_sigma = glass_fixed(CLOSE_BUTTON_BLUR_SIGMA);
     glass
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -42,14 +42,23 @@ impl XwaylandKeyboardGrab {
         client: &Client,
         seat: &Rc<Seat>,
     ) -> io::Result<Self> {
+        Self::for_seat(server, client, Some(seat))
+    }
+    pub(super) fn for_seat(
+        server: &Rc<Server<ProtocolState>>,
+        client: &Client,
+        seat: Option<&Rc<Seat>>,
+    ) -> io::Result<Self> {
         let gate = Gate(Arc::new(client.id()));
         server.with_state_mut(|s| {
             s.xwayland_grabs
                 .seats
                 .retain(|(id, seat)| id.strong_count() > 0 && seat.strong_count() > 0);
-            s.xwayland_grabs
-                .seats
-                .push((Arc::downgrade(&gate.0), Rc::downgrade(seat)));
+            if let Some(seat) = seat {
+                s.xwayland_grabs
+                    .seats
+                    .push((Arc::downgrade(&gate.0), Rc::downgrade(seat)));
+            }
         })?;
         let global = server
             .handle()

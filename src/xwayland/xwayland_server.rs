@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
 pub struct Options {
     pub executable: PathBuf,
     pub readiness_file: PathBuf,

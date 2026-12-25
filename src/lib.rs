@@ -6,6 +6,7 @@ pub mod auth;
 pub mod backend;
 pub mod clipboard;
 pub mod compositor;
+pub mod computer_control;
 pub mod core;
 pub mod cursor;
 pub mod decoration;

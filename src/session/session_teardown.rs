@@ -53,6 +53,9 @@ impl SessionTeardown {
     pub fn set_cursor_reset(&self, reset: Option<Callback>) {
         self.cursor_reset.replace(reset);
     }
+    pub fn capture_abort(&self) -> Option<Rc<dyn Fn()>> {
+        self.capture_abort.borrow().clone()
+    }
     pub fn set_capture_abort(&self, abort: Option<Callback>) {
         self.capture_abort.replace(abort);
     }

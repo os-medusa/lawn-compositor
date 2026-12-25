@@ -4,6 +4,9 @@
 use super::*;
 use crate::render::glass::BackdropItem;
 use crate::scene::wallpaper_node::WallpaperNode;
+use crate::toolkit::close_button_style::{
+    CLOSE_BUTTON_BLUR_SIGMA, CLOSE_BUTTON_GLASS_ALPHA, close_button_border, close_button_fill,
+};
 use lawn_toolkit::ui::{
     bitmap_painter::BitmapPainter,
     geometry::{Color as UiColor, PointF as UiPoint, RectF as UiRect},
@@ -116,7 +119,7 @@ fn popup_glass(dark: bool) -> GlassParams {
         tint_red: if dark { 0.17 } else { 1. },
         tint_green: if dark { 0.17 } else { 1. },
         tint_blue: if dark { 0.19 } else { 1. },
-        tint_alpha: 0.6,
+        tint_alpha: CLOSE_BUTTON_GLASS_ALPHA as f32,
         ..Default::default()
     }
 }
@@ -208,23 +211,10 @@ impl OverviewChromeCache {
         {
             let mut p = BitmapPainter::new(&mut b);
             p.set_antialiasing(true);
-            let a = match (state, dark) {
-                (Button::Pressed, true) => 0.18,
-                (Button::Pressed, false) => 0.10,
-                (Button::Hovered, true) => 0.20,
-                (Button::Hovered, false) => 0.55,
-                (Button::Rest, true) => 0.10,
-                (Button::Rest, false) => 0.30,
-            };
-            let mut fill = if state == Button::Pressed {
-                Color::default()
-            } else {
-                WHITE
-            };
-            fill.a = a;
+            let fill = close_button_fill(dark, state == Button::Pressed, state == Button::Hovered);
             p.fill_ellipse(
                 ur(pad as f64, pad as f64, diam as f64, diam as f64),
-                ui(fill),
+                fill.toolkit_color(),
             );
             let mut border = Path::default();
             border.add_ellipse(ur(
@@ -233,12 +223,14 @@ impl OverviewChromeCache {
                 diam as f64 - 1.,
                 diam as f64 - 1.,
             ));
-            let edge = if dark {
-                faded(WHITE, 0.12)
-            } else {
-                faded(Color::default(), 0.07)
-            };
-            p.stroke_path(&border, ui(edge), 1., LineCap::Butt, LineJoin::Miter, 4.);
+            p.stroke_path(
+                &border,
+                close_button_border(dark).toolkit_color(),
+                1.,
+                LineCap::Butt,
+                LineJoin::Miter,
+                4.,
+            );
             let half = diam as f64 * 0.45 / 2.;
             let thickness = 0.5 * density;
             let mut ink = theme.text;
@@ -662,7 +654,7 @@ impl OverviewDeskBarNode {
             let theme = self.theme.borrow().clone();
             let glass = popup_glass(theme.dark_mode);
             let lens = GlassParams {
-                blur_sigma: 14.,
+                blur_sigma: CLOSE_BUTTON_BLUR_SIGMA as f32,
                 ..glass
             };
             r.draw_background_blur_items(

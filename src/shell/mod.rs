@@ -34,3 +34,5 @@ pub mod screenshot;
 pub mod notresponding;
 
 pub mod panel_runtime;
+
+pub mod secrets;

@@ -896,7 +896,7 @@ impl DockModel {
                 self.launcher.launch(&bundle, &[], |_| {});
             }
             Some(e) if e.bundle && e.exec.is_empty() => {
-                ApplicationLauncher::open_in_file_manager(&e.path);
+                self.launcher.open_bundle_in_file_manager(&e.path);
             }
             Some(e) => {
                 self.launcher.launch(e, &[], |_| {});

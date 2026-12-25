@@ -35,6 +35,7 @@ impl Fixture {
     fn new() -> Self {
         let main = MainLoop::new().unwrap();
         let scene = Scene::default();
+        scene.set_size(Rect::new(0, 0, 1440, 960).size());
         let dispatcher =
             SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
         let manager = WindowManager::new(
@@ -97,6 +98,30 @@ impl Fixture {
     }
     fn open(&self, t: &mut SurfaceHierarchy, bounds: Rect, pid: i64) -> Rc<Window> {
         let s = t.create_surface();
+        // Original test maps a synthetic SHM buffer before creating the WM window.
+        let bytes = bounds.width() * bounds.height() * 4;
+        let file = std::fs::File::from(
+            rustix::fs::memfd_create("notresponding-fixture", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap(),
+        );
+        file.set_len(bytes as u64).unwrap();
+        let pool =
+            lawn_compositor::compositor::shm_pool::ShmPool::create(file.into(), bytes).unwrap();
+        let buffer: Rc<dyn lawn_compositor::compositor::surface::SurfaceBuffer> = Rc::new(
+            pool.create_buffer(
+                bounds.size(),
+                0,
+                bounds.width() * 4,
+                lawn_compositor::render::texture::PixelFormat::Bgra8888,
+            )
+            .unwrap(),
+        );
+        t.surface_mut(s).unwrap().attach(
+            Some(&buffer),
+            lawn_toolkit::base::geometry::Point::default(),
+        );
+        t.commit(s);
+
         let w = self
             .manager
             .create_window(
@@ -146,6 +171,8 @@ fn source_ping_hangs_a_native_sheet_and_wait_suppresses_close_until_responsive()
     assert_eq!(sheet.title(), "“Terminal” is not responding");
     let (view, layout) = f.sheets.view(PID).unwrap();
     assert_eq!(view.icon, "utilities-terminal");
+    assert_eq!(view.initial_focus(), SheetAction::Wait);
+    assert!(SheetAction::ForceQuit.primary() && SheetAction::ForceQuit.destructive());
     assert_eq!(view.title.text(), sheet.title());
     assert_eq!(layout.height, 140.);
     assert_eq!(
@@ -249,4 +276,37 @@ fn source_unknown_pid_is_per_window_and_waiting_is_pruned_on_last_application_re
         assert!(!f.sheets.is_waiting(first_app));
     });
     assert_eq!(f.sheets.sheet_count(), 1);
+}
+
+#[test]
+fn source_native_pointer_press_on_mapped_unresponsive_window_prompts() {
+    use lawn_compositor::input::{
+        evdev_codes as ev, event_sink::EventSink, input_manager::InputManager,
+    };
+    use lawn_toolkit::base::geometry::PointF;
+    let f = Fixture::new();
+    let input = InputManager::new(
+        f.manager.seat().unwrap(),
+        f.dispatcher.clone(),
+        f.main.event_loop().clone(),
+    );
+    let sink: Rc<dyn EventSink> = f.manager.clone();
+    input.set_event_sink(Some(&sink));
+    let w = f.edit(|t| {
+        input.set_bounds(t, Rect::new(0, 0, 1440, 960).size());
+        f.open(t, Rect::new(292, 175, 856, 546), PID)
+    });
+    let click = |ts| {
+        f.edit(|t| {
+            input.on_pointer_motion_logical(t, ts, PointF::new(400., 400.));
+            input.on_pointer_button(t, ts + 1, ev::BTN_LEFT, true);
+            input.on_pointer_button(t, ts + 2, ev::BTN_LEFT, false);
+        })
+    };
+    click(1);
+    assert_eq!(f.sheets.sheet_count(), 0);
+    f.edit(|t| w.set_responsive(t, false));
+    click(4);
+    assert_eq!(f.sheets.sheet_count(), 1);
+    assert_eq!(f.sheets.parent_window(PID), w.id());
 }

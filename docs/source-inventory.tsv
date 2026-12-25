@@ -16,8 +16,8 @@ src/accelerators/accelerator.cpp	partial	src/accelerators/accelerator.rs — sou
 src/accelerators/accelerator.h	partial	src/accelerators/accelerator.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_actions.cpp	partial	src/accelerators/actions.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_actions.h	partial	src/accelerators/actions.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/accelerators/accelerator_commands.cpp	pending	-
-src/accelerators/accelerator_commands.h	pending	-
+src/accelerators/accelerator_commands.cpp	partial	src/accelerators/controller.rs; src/accelerators/delegate.rs — Source command policies and actual WM/Seat/ScreenSaver/input owner, injected external service delegates.
+src/accelerators/accelerator_commands.h	partial	src/accelerators/actions.rs; src/accelerators/controller.rs — Source command identifiers and policy; native shell hosts for unported actions pending.
 src/accelerators/accelerator_configuration.cpp	partial	src/accelerators/configuration.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_configuration.h	partial	src/accelerators/configuration.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_controller.cpp	partial	src/accelerators/controller.rs — second source slice with isolated native/model tests, production shell owner pending
@@ -125,12 +125,12 @@ src/compositor/sub_surface.h	partial	src/compositor/sub_surface.rs — stable ro
 src/compositor/surface.cpp	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs; src/compositor/fence_watch.rs; src/compositor/texture_upload.rs — applied scene state, texture update/defer, hierarchy, epoll, feedback and observer; remaining protocol/Surface metadata pending; original registered app-menu sources and shared direct menu models with synchronous notifications; actual guarded SHM upload via EglRenderer TextureUploader and gl_texture.rs tested on Mesa; direct source PlacementAnchor and immediate window hints, body shape, restore hints, fullscreen bars with registered observer dispatch; committed blur/region/glass and actual node binding; source shell PanelBuffer/BitmapBuffer direct and owned texture upload
 src/compositor/surface.h	partial	src/compositor/surface.rs; src/compositor/surface_mapping.rs; src/compositor/sub_surface.rs — Surface, coordinates, scene binding, hierarchy/color/observer hooks, DMA-BUF accessors; direct source PlacementAnchor and immediate window hints, body shape, restore hints, fullscreen bars with registered observer dispatch; committed blur/region/glass and actual node binding
 src/compositor/surface_observer.h	partial	src/compositor/surface_observer.rs; src/compositor/sub_surface.rs — requested/install/commit, veto, color, scale and destroying hooks; menu/bars/hints dispatch pending
-src/computer_control/controller.cpp	pending	-
-src/computer_control/controller.h	pending	-
-src/computer_control/permission_consent.cpp	pending	-
-src/computer_control/permission_consent.h	pending	-
-src/computer_control/remembered_apps.cpp	pending	-
-src/computer_control/remembered_apps.h	pending	-
+src/computer_control/controller.cpp	partial	src/computer_control/controller_model.rs — Source consent/remembered application identity and inert admission/lifetime model, fail-closed and synthetic tests; actual control protocol/input/capture intentionally not enabled.
+src/computer_control/controller.h	partial	src/computer_control/controller_model.rs — Source consent/remembered application identity and inert admission/lifetime model, fail-closed and synthetic tests; actual control protocol/input/capture intentionally not enabled.
+src/computer_control/permission_consent.cpp	partial	src/computer_control/permission_consent.rs — Source consent/remembered application identity and inert admission/lifetime model, fail-closed and synthetic tests; actual control protocol/input/capture intentionally not enabled.
+src/computer_control/permission_consent.h	partial	src/computer_control/permission_consent.rs — Source consent/remembered application identity and inert admission/lifetime model, fail-closed and synthetic tests; actual control protocol/input/capture intentionally not enabled.
+src/computer_control/remembered_apps.cpp	partial	src/computer_control/remembered_apps.rs — Source consent/remembered application identity and inert admission/lifetime model, fail-closed and synthetic tests; actual control protocol/input/capture intentionally not enabled.
+src/computer_control/remembered_apps.h	partial	src/computer_control/remembered_apps.rs — Source consent/remembered application identity and inert admission/lifetime model, fail-closed and synthetic tests; actual control protocol/input/capture intentionally not enabled.
 src/core/client_work.h	ported	src/core/client_work.rs
 src/core/compositor_options.cpp	ported	src/core/compositor_options.rs — source CLI options, validation, ready FD CLOEXEC, capture list and optional XWayland compile-time config; production invocation pending
 src/core/compositor_options.h	ported	src/core/compositor_options.rs — source parsed options, demo state and capture executable list
@@ -513,12 +513,12 @@ src/shell/menubar/app_menus_view.cpp	partial	src/shell/menubar/app_menus_view.rs
 src/shell/menubar/app_menus_view.h	partial	src/shell/menubar/app_menus_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/application_menu.cpp	partial	src/shell/menubar/application_menu.rs — source native mainMenu/no-bus selection, coalesced title/lifetime and actions; D-Bus/GTK import/registrar/pending timeout pending
 src/shell/menubar/application_menu.h	partial	src/shell/menubar/application_menu.rs — no-bus state, title and selection signals/actions; import state pending
-src/shell/menubar/bar_item.cpp	pending	-
-src/shell/menubar/bar_item.h	pending	-
-src/shell/menubar/battery.cpp	pending	-
-src/shell/menubar/battery.h	pending	-
-src/shell/menubar/brightness.cpp	pending	-
-src/shell/menubar/brightness.h	pending	-
+src/shell/menubar/bar_item.cpp	partial	src/shell/menubar/bar_item.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/bar_item.h	partial	src/shell/menubar/bar_item.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/battery.cpp	partial	src/shell/menubar/battery.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/battery.h	partial	src/shell/menubar/battery.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/brightness.cpp	partial	src/shell/menubar/brightness.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/brightness.h	partial	src/shell/menubar/brightness.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/clock_format.cpp	implemented	src/shell/menubar/clock_format.rs — exact pinned ICU date/seconds options, skeleton and format syntax, actual ICU patterns; Toolkit DateTime label integration separate
 src/shell/menubar/clock_format.h	implemented	src/shell/menubar/clock_format.rs — pinned pattern date/seconds options, conversion, seconds
 src/shell/menubar/dbus_menu.cpp	partial	src/shell/menubar/dbus_menu.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
@@ -529,8 +529,8 @@ src/shell/menubar/gtk_menu.cpp	partial	src/shell/menubar/gtk_menu.rs — Source 
 src/shell/menubar/gtk_menu.h	partial	src/shell/menubar/gtk_menu.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/gtk_settings.cpp	partial	src/shell/menubar/gtk_settings.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/gtk_settings.h	partial	src/shell/menubar/gtk_settings.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
-src/shell/menubar/menu_bar.cpp	pending	-
-src/shell/menubar/menu_bar.h	pending	-
+src/shell/menubar/menu_bar.cpp	partial	src/shell/menubar/menu_bar.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/menu_bar.h	partial	src/shell/menubar/menu_bar.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/menu_bar_app_menus.h	partial	src/shell/menubar/menu_bar_app_menus.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/menu_bar_backdrop.cpp	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
 src/shell/menubar/menu_bar_backdrop.h	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
@@ -546,18 +546,18 @@ src/shell/menubar/power_actions.cpp	partial	src/shell/menubar/power_actions.rs �
 src/shell/menubar/power_actions.h	partial	src/shell/menubar/power_actions.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/status_icon.cpp	pending	-
 src/shell/menubar/status_icon.h	pending	-
-src/shell/menubar/status_items_view.cpp	pending	-
-src/shell/menubar/status_items_view.h	pending	-
-src/shell/menubar/status_notifier_item.cpp	pending	-
-src/shell/menubar/status_notifier_item.h	pending	-
-src/shell/menubar/status_notifier_watcher.cpp	pending	-
-src/shell/menubar/status_notifier_watcher.h	pending	-
-src/shell/menubar/system_tray_model.cpp	pending	-
-src/shell/menubar/system_tray_model.h	pending	-
+src/shell/menubar/status_items_view.cpp	partial	src/shell/menubar/status_items_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/status_items_view.h	partial	src/shell/menubar/status_items_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/status_notifier_item.cpp	partial	src/shell/menubar/status_notifier_item.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/status_notifier_item.h	partial	src/shell/menubar/status_notifier_item.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/status_notifier_watcher.cpp	partial	src/shell/menubar/status_notifier_watcher.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/status_notifier_watcher.h	partial	src/shell/menubar/status_notifier_watcher.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/system_tray_model.cpp	partial	src/shell/menubar/system_tray_model.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/system_tray_model.h	partial	src/shell/menubar/system_tray_model.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/system_tray_view.cpp	pending	-
 src/shell/menubar/system_tray_view.h	pending	-
-src/shell/menubar/vpn_notifier.cpp	pending	-
-src/shell/menubar/vpn_notifier.h	pending	-
+src/shell/menubar/vpn_notifier.cpp	partial	src/shell/menubar/vpn_notifier.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/vpn_notifier.h	partial	src/shell/menubar/vpn_notifier.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/wireless_status.cpp	pending	-
 src/shell/menubar/wireless_status.h	pending	-
 src/shell/notification/CMakeLists.txt	pending	-
@@ -609,20 +609,20 @@ src/shell/screenshot/screen_grabber.cpp	partial	src/shell/screenshot/screen_grab
 src/shell/screenshot/screen_grabber.h	partial	src/shell/screenshot/screen_grabber.rs — Source capture/selection/model/settings and isolated SHM/peer; secure global and native capture owner integration pending.
 src/shell/screenshot/screen_recording.cpp	pending	-
 src/shell/screenshot/screen_recording.h	pending	-
-src/shell/secrets/bluetooth_pairing_dialog.cpp	pending	-
-src/shell/secrets/bluetooth_pairing_dialog.h	pending	-
-src/shell/secrets/network_dialogs.cpp	pending	-
-src/shell/secrets/network_dialogs.h	pending	-
-src/shell/secrets/network_secret_agent.cpp	pending	-
-src/shell/secrets/network_secret_agent.h	pending	-
-src/shell/secrets/secret_dialog.cpp	pending	-
-src/shell/secrets/secret_dialog.h	pending	-
-src/shell/secrets/secret_prompts.cpp	pending	-
-src/shell/secrets/secret_prompts.h	pending	-
-src/shell/secrets/secret_store.cpp	pending	-
-src/shell/secrets/secret_store.h	pending	-
-src/shell/secrets/vpn_secret_fields.cpp	pending	-
-src/shell/secrets/vpn_secret_fields.h	pending	-
+src/shell/secrets/bluetooth_pairing_dialog.cpp	partial	src/shell/secrets/bluetooth_pairing_dialog.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/bluetooth_pairing_dialog.h	partial	src/shell/secrets/bluetooth_pairing_dialog.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/network_dialogs.cpp	partial	src/shell/secrets/network_dialogs.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/network_dialogs.h	partial	src/shell/secrets/network_dialogs.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/network_secret_agent.cpp	partial	src/shell/secrets/network_secret_agent.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/network_secret_agent.h	partial	src/shell/secrets/network_secret_agent.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/secret_dialog.cpp	partial	src/shell/secrets/secret_dialog.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/secret_dialog.h	partial	src/shell/secrets/secret_dialog.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/secret_prompts.cpp	partial	src/shell/secrets/secret_prompts.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/secret_prompts.h	partial	src/shell/secrets/secret_prompts.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/secret_store.cpp	partial	src/shell/secrets/secret_store.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/secret_store.h	partial	src/shell/secrets/secret_store.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/vpn_secret_fields.cpp	partial	src/shell/secrets/vpn_secret_fields.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
+src/shell/secrets/vpn_secret_fields.h	partial	src/shell/secrets/vpn_secret_fields.rs — Source Secret Service/NM typed isolated peers, authenticated owner and native protected role policies; live service adapters and widget presentation pending.
 src/shell/shell.cpp	partial	src/shell/wallpaper/wallpaper.rs — Shell::updateOutputs logical output mapping, primary order, first mirror destination pixels/fallback; actual shell runtime/lifecycle pending
 src/shell/shell.h	partial	src/shell/wallpaper/wallpaper.rs — Shell::updateOutputs logical output mapping, primary order, first mirror destination pixels/fallback; actual shell runtime/lifecycle pending
 src/shell/shell_data.cpp	ported	src/shell/shell_data.rs — source shell resource path, FishUI/popup glass and quantization on actual renderer material
@@ -651,9 +651,9 @@ src/switcher/application_info.cpp	partial	src/switcher/application_info.rs — S
 src/switcher/application_info.h	partial	src/switcher/application_info.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
 src/switcher/switcher_view.cpp	partial	src/switcher/switcher_view.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
 src/switcher/switcher_view.h	partial	src/switcher/switcher_view.rs — Source scene/controller bridge and actual Mesa panel effects; native toolkit widget rendering pending.
-src/toolkit/close_button_style.h	pending	-
-src/toolkit/compositor_colors.cpp	pending	-
-src/toolkit/compositor_colors.h	pending	-
+src/toolkit/close_button_style.h	partial	src/toolkit/close_button_style.rs — Source shared toolkit color/style/texture adapters using native Toolkit; actual GPUI embedded host pending.
+src/toolkit/compositor_colors.cpp	partial	src/toolkit/compositor_colors.rs — Source shared toolkit color/style/texture adapters using native Toolkit; actual GPUI embedded host pending.
+src/toolkit/compositor_colors.h	partial	src/toolkit/compositor_colors.rs — Source shared toolkit color/style/texture adapters using native Toolkit; actual GPUI embedded host pending.
 src/toolkit/toolkit_host.cpp	partial	src/toolkit/panel_texture.rs — Source PanelTexture CPU/GPU cache, damage and shared texture in actual Mesa; GPUI native embedded host remains unavailable.
 src/toolkit/toolkit_host.h	partial	src/toolkit/panel_texture.rs — Source PanelTexture CPU/GPU cache, damage and shared texture in actual Mesa; GPUI native embedded host remains unavailable.
 src/tools/displayctl.cpp	partial	src/tools/displayctl.rs — Source compatible CLI, native isolated IPC/PTY and exact preview rollback; no live display changes.
@@ -695,8 +695,8 @@ src/wayland/protocols/gtk_shell.cpp	implemented	src/wayland/protocols/gtk_shell.
 src/wayland/protocols/gtk_shell.h	implemented	src/wayland/protocols/gtk_shell.rs — native v1 global/menu address and inert surface lifetime; production registration pending where applicable
 src/wayland/protocols/idle_notify.cpp	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
 src/wayland/protocols/idle_notify.h	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
-src/wayland/protocols/image_capture.cpp	pending	-
-src/wayland/protocols/image_capture.h	pending	-
+src/wayland/protocols/image_capture.cpp	partial	src/wayland/protocols/image_capture.rs; src/core/capture_runtime.rs — Actual isolated native capture, authorization/epoch and explicit output owner. Production default globals and live capture pending.
+src/wayland/protocols/image_capture.h	partial	src/wayland/protocols/image_capture.rs; src/core/capture_runtime.rs — Actual isolated native capture protocol lifecycle and explicit output owner.
 src/wayland/protocols/input_method.cpp	partial	src/wayland/protocols/input_method.rs; input_method_relay.rs; native_input_method_v2.rs; input_method_popup.rs; keyboard_grab.rs; forwarded_keys.rs; virtual_keyboard.rs — native relay, method/popup/grab/virtual keyboard and complete resource shutdown; full shell and desktop host pending
 src/wayland/protocols/input_method.h	partial	src/wayland/protocols/input_method.rs; input_method_relay.rs; native_input_method_v2.rs; virtual_keyboard.rs — native dispatch, method/relay and placement, resource shutdown; full shell/desktop host pending
 src/wayland/protocols/linux_dmabuf.cpp	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
@@ -782,8 +782,8 @@ src/wm/activation.cpp	partial	src/wm/activation.rs — source activation/observe
 src/wm/activation.h	partial	src/wm/activation.rs — source activation/observer policy; concrete manager, session gate and focus integration pending
 src/wm/anchored_placement.cpp	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
 src/wm/anchored_placement.h	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
-src/wm/demo_controller.cpp	pending	-
-src/wm/demo_controller.h	pending	-
+src/wm/demo_controller.cpp	partial	src/wm/demo_controller.rs — Source dev-only WM demo actions/timed script with explicit option and synthetic WM tests; default live startup remains off.
+src/wm/demo_controller.h	partial	src/wm/demo_controller.rs — Source dev-only WM demo actions/timed script with explicit option and synthetic WM tests; default live startup remains off.
 src/wm/desks/desk.cpp	partial	src/wm/desks/desk.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/wm/desks/desk.h	partial	src/wm/desks/desk.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/wm/desks/desk_animation.cpp	partial	src/wm/desks/desk_animation.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
@@ -796,14 +796,14 @@ src/wm/dock_layout_manager.cpp	pending	-
 src/wm/dock_layout_manager.h	pending	-
 src/wm/dock_preferences.cpp	pending	-
 src/wm/dock_preferences.h	pending	-
-src/wm/effect_preferences.cpp	pending	-
-src/wm/effect_preferences.h	pending	-
+src/wm/effect_preferences.cpp	partial	src/wm/effect_preferences.rs — Source settings reload and Genie effect preference mapping, native Toolkit settings fixture.
+src/wm/effect_preferences.h	partial	src/wm/effect_preferences.rs — Source settings reload and Genie effect preference mapping, native Toolkit settings fixture.
 src/wm/gestures/wm_gesture_handler.cpp	partial	src/wm/gestures/wm_gesture_handler.rs — second source slice with isolated native/model tests, production shell owner pending
 src/wm/gestures/wm_gesture_handler.h	partial	src/wm/gestures/wm_gesture_handler.rs — second source slice with isolated native/model tests, production shell owner pending
 src/wm/mru_window_tracker.cpp	partial	src/wm/mru_window_tracker.rs — actual ActivationObserver, original weak MRU/cycling/deleted-desk rules; source manager removal signal and desk integration pending
 src/wm/mru_window_tracker.h	partial	src/wm/mru_window_tracker.rs — actual ActivationObserver, original weak MRU/cycling/deleted-desk rules; source manager removal signal and desk integration pending
-src/wm/overview/overview_controller.cpp	pending	-
-src/wm/overview/overview_controller.h	pending	-
+src/wm/overview/overview_controller.cpp	partial	src/wm/overview/overview_controller.rs; src/core/shell_desks_runtime.rs — Actual WM overview, source interaction/activation and real scene nodes, headless owner; native output screenshots pending.
+src/wm/overview/overview_controller.h	partial	src/wm/overview/overview_controller.rs — Native WM controller and source lifecycle, live desktop pending.
 src/wm/overview/overview_layout.cpp	implemented	src/wm/overview/overview_layout.rs — original deterministic spreadLayout; all 2281 window rectangles match 300 original C++ layouts exactly in device pixels
 src/wm/overview/overview_layout.h	implemented	src/wm/overview/overview_layout.rs — original deterministic spreadLayout; all 2281 window rectangles match 300 original C++ layouts exactly in device pixels
 src/wm/placement.cpp	implemented	src/wm/placement.rs — source center/transient/visibility/fit
@@ -886,9 +886,9 @@ src/xwayland/xwayland_shell.h	partial	src/xwayland/xwayland_shell.rs — source-
 src/xwayland/xwm.cpp	partial	src/xwayland — Source native X11 setup, XFixes/selection, window association/config/root properties and DnD; full XWM owner/live server pending.
 src/xwayland/xwm.h	partial	src/xwayland — Source native X11 setup, XFixes/selection, window association/config/root properties and DnD; full XWM owner/live server pending.
 tests/CMakeLists.txt	pending	-
-tests/accelerator_dispatch_test.cpp	pending	-
+tests/accelerator_dispatch_test.cpp	partial	tests/accelerator_dispatch.rs; tests/shell_interaction_runtime.rs — Source native dispatch, focused client and screen-lock behavior.
 tests/accelerator_switching_test.cpp	partial	tests/window_cycle.rs — eight actual controller/WM/Seat source switching cases and native timer; physical chord filter and shortcut-inhibitor precedence pending
-tests/accelerator_test.cpp	pending	-
+tests/accelerator_test.cpp	partial	tests/accelerator_core.rs; tests/accelerator_configuration.rs — Source parsing/configuration and action regression subset.
 tests/accelerator_test_fixture.h	pending	-
 tests/amdgpu_boost_test.cpp	ported	tests/amdgpu_boost.rs — five source worker cases, real release timer and non-DRM descriptor refusal
 tests/applications_service_test.cpp	pending	-
@@ -911,10 +911,10 @@ tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial/full color comparisons and missing age; tests/surface_texture.rs adds 48 actual guarded SHM filtered texture comparisons; remaining effects pending
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
 tests/data_control_protocol_test.cpp	partial	tests/data_control_protocol.rs — seven native socketpair protocol groups, cross-client binary FD/shared selections, focus/primary/v1/auth/errors/invalid seat/cleanup; external clipboard service persistence/password cases pending
-tests/decoration_look_test.cpp	pending	-
+tests/decoration_look_test.cpp	partial	tests/decoration_preferences.rs; tests/decoration_frame.rs — Source ThemePreferences and real native decoration fixtures.
 tests/decoration_test.cpp	partial	tests/shadow_geometry.rs, tests/window_visual_node.rs — continuous raster, palette/opaque and observer, native asset cache; Look, WM/input pending
-tests/desk_switch_node_test.cpp	pending	-
-tests/desk_switch_pixel_test.cpp	pending	-
+tests/desk_switch_node_test.cpp	partial	tests/desk_switch.rs — Source desk switch geometry/animation/interaction.
+tests/desk_switch_pixel_test.cpp	partial	tests/desk_switch.rs — Source Mesa desk strip, pixel and motion invariants.
 tests/desks_test.cpp	partial	tests/wm_activation.rs — inactive-desk activation eligibility and MRU deprioritization; actual desktop manager pending
 tests/display_config_service_test.cpp	ported	src/ipc/display_config_service_tests.rs — authenticated in-process native D-Bus methods/signatures/introspection, owner disconnect, both signal orderings, Night Light, docked power and HDR diagnostics; no physical hardware
 tests/display_configuration_controller_test.cpp	ported	tests/display_configuration_controller.rs; tests/display_configurator.rs — original transaction tests including owner, timeout, stale/invalidation, mode/color/mirror, rollback on persistence failure; deliberate global power unchanged
@@ -925,8 +925,8 @@ tests/display_preferences_test.cpp	ported	tests/display_preferences.rs — exact
 tests/display_runtime_test.cpp	partial	tests/display_identity.rs; tests/display_configurator.rs — source identities, native callback/epoch barrier and recovery fallback; tests/display_topology_coordinator.rs — source retry/operation waits, saved mirror and zero outputs, DPI defaults, insertion reorder/Busy; physical runtime tests pending
 tests/display_transform_test.cpp	ported	tests/display_transform.rs — source fractional extent, rotation roundtrip and half-open adjacent bounds
 tests/display_types_test.cpp	ported	tests/display_types.rs — actual original mode timing identity, snapshot identity uniqueness, mode list membership and applied pixel/rotation/flags regression
-tests/displayctl_pty.py	pending	-
-tests/displayctl_tool_test.cpp	pending	-
+tests/displayctl_pty.py	partial	tests/displayctl_tool.rs — Source PTY preview and mandatory TTY isolated tests.
+tests/displayctl_tool_test.cpp	partial	tests/displayctl_tool.rs; src/ipc/display_config_service_tests.rs — Source option/model/service wire and isolated native peer tests.
 tests/dmabuf_format_gbm_test.cpp	pending	-
 tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs; tests/linux_dmabuf_protocol.rs — seven native wire tests for versions/capability/feedback/candidate/managed/FD/params/15 exact errors/failed async, actual surface retention and teardown with mock device; native GPU import/scanout requires physical hardware; actual WM fullscreen scanout hint transition and cleanup native wire test; native_wayland_globals.rs source capability registration and scanout provider
 tests/dnd/gtk_client.py	pending	-
@@ -940,7 +940,7 @@ tests/drm_output_test.cpp	partial	tests/drm_page_flip_events.rs — exact event 
 tests/drm_properties_test.cpp	ported	tests/drm_plane_assignment.rs; tests/drm_hdr_properties.rs — property map, HDR/SDR metadata, native failure path
 tests/drm_selection_test.cpp	ported	tests/drm_selection.rs — all original selection scenarios grouped, plus exact interface names and refresh timing flags
 tests/edid_test.cpp	ported	tests/edid.rs — all original identity/model/checksum/HDR CTA cases plus split PQ/Type1 rejection
-tests/effect_preferences_test.cpp	pending	-
+tests/effect_preferences_test.cpp	partial	tests/wm_demo.rs — Source Genie preference file and explicit development owner fixture.
 tests/egl_test_util.h	pending	-
 tests/ext_background_effect_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — native discovery, scaled copied region/commit, content resize/re-expansion, resource/manager independence, null/destroy pending and exact two fatal errors; further native render and fence cases in existing core tests
 tests/fake_backend.h	pending	-
@@ -956,7 +956,7 @@ tests/fractional_scale_pixel_test.cpp	pending	-
 tests/fractional_scale_protocol_test.cpp	partial	tests/wl_shm_protocol.rs; tests/output_metrics.rs — real preferred_scale initial/live views/unmapped/moved, manager/duplicate/child roles; core wl_output wired Stage 89; xdg-output cases wired Stage 90; other rendering/output integration pending
 tests/genie_test.cpp	implemented	tests/genie.rs — source geometry, envelope, reverse and actual native grid pixel test
 tests/gpu_boost_policy_test.cpp	ported	tests/gpu_boost_policy.rs — all eight source time vectors
-tests/greetd_backend_test.cpp	pending	-
+tests/greetd_backend_test.cpp	partial	src/auth/tests.rs — Source protocol/backend state with isolated mock peer; live login not exercised.
 tests/gtest_toolkit_main.cpp	pending	-
 tests/gtk_shell_protocol_test.cpp	ported	tests/menu_protocol.rs — native registry/capability, exact properties, invalid names/paths and root lifetime; KDE appmenu fallback included
 tests/hardware_cursor_test.cpp	partial	tests/drm_cursor.rs; tests/cursor_scene.rs — source backend, sink/fallback, fractional scaling and reprogramming tests; source lock-session client cursor removal, hardware refresh and refusing sink fallback tested
@@ -968,9 +968,9 @@ tests/headless_backend_test.cpp	ported	tests/headless_backend.rs — both source
 tests/heic_fixtures/cool.jpg	pending	-
 tests/heic_fixtures/cover.jpg	pending	-
 tests/heic_fixtures/warm.jpg	pending	-
-tests/hot_corner_test.cpp	pending	-
+tests/hot_corner_test.cpp	partial	tests/hot_corner.rs — Source native motion/trigger/action policy fixtures.
 tests/idle_notify_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — five socketpair groups covering six source cases, real physical activity, timers, shared/ignored count, mapped/hidden/ancestor/WM visibility and resource lifetime
-tests/image_capture_test.cpp	pending	-
+tests/image_capture_test.cpp	partial	tests/image_capture.rs; tests/capture_owner.rs — Source wire/lifecycle, protected regions, actual Mesa/pbuffer SHM and isolated permissions. Physical GPU tests pending.
 tests/input_method/launched_client.cpp	ported	tests/input_method_native.rs launched_registry_helper — actual isolated helper binds privileged native globals using inherited Wayland FD, records environment and waits
 tests/input_method_launcher_test.cpp	ported	tests/input_method_launcher.rs; tests/input_method_native.rs — native private child FD, source launch/restart/env/failure/stop, actual authorized registry and blocked ordinary client
 tests/input_method_protocol_test.cpp	partial	tests/input_method_protocol_state.rs; tests/text_input_native.rs; tests/input_method_native.rs; forwarded_keys.rs — native v1/v3/v2 requests, stale/duplicate/reconnect, popup role/visibility, grab/repeat/keymap, forwarding/disable/typist/restriction, actual embedded Toolkit state and internal Surface shell text bridge; live host pending
@@ -982,7 +982,7 @@ tests/isolate_test.py	pending	-
 tests/kept_blur_pixel_test.cpp	partial	tests/backdrop_filter.rs — original kept/partly redone blur compare full capture at fractional scales; further reflection/movement/stacked cases pending
 tests/key_translator_test.cpp	ported	tests/key_translator.rs — 14 combined source cases incl actual XKB delivered state and duplicate/release
 tests/keyboard_modifier_layout_test.cpp	ported	tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv — all source cases and 325 gain / 150*64 profile oracle values
-tests/keyboard_settings_test.cpp	pending	-
+tests/keyboard_settings_test.cpp	partial	tests/keyboard_settings.rs — Source keyboard settings and native peer behavior.
 tests/libseat_session_test.cpp	ported	tests/libseat_session.rs; libseat_session unit test — real native noop subprocess close tests and source pause-before-ack order
 tests/lock_wallpaper_test.cpp	partial	tests/surface_texture.rs; tests/wallpaper.rs — real Mesa shared texture, wallpaper retained while blocked, fractional output pixels; native SessionController lock/unlock barrier, native mirror first-destination pixel size and physical presentation acknowledgments; actual display runtime/compositor presentation pending
 tests/look_test.cpp	ported	tests/look.rs — all 15 original source test groups
@@ -999,7 +999,7 @@ tests/manual/shm_client.cpp	pending	-
 tests/manual/subsurface_client.cpp	pending	-
 tests/manual/xdg_client.cpp	pending	-
 tests/manual/xwayland_startup_fault.cpp	pending	-
-tests/menu_shortcut_test.cpp	pending	-
+tests/menu_shortcut_test.cpp	partial	tests/menu_shortcut.rs — Source shortcut convention and display text cases.
 tests/mirror_transform_test.cpp	ported	tests/display_transform.rs — source letterbox, all-rotation and fractional native-pixel roundtrips
 tests/motion_test.cpp	implemented	tests/motion.rs — source closed forms, velocity, retargeting, fast tween and preview
 tests/mouse_settings_test.cpp	ported	tests/input_settings.rs — isolated source values/defaults/persistence and native D-Bus peer method/property/signal/restart tests
@@ -1010,10 +1010,10 @@ tests/output_scale_test.cpp	partial	tests/output_scale.rs — original parsing a
 tests/output_scheduler_test.cpp	partial	tests/output_scheduler.rs — all 26 original SchedulerTest cases; real scene/WM integrated cases pending
 tests/overlay_candidate_test.cpp	partial	tests/overlay_candidate.rs — original scene overlay policy scenarios; animation/visual tests exercise role hooks only, native WindowAnimation/WindowVisualNode pending
 tests/overview_layout_test.cpp	ported	tests/overview_layout.rs; tests/fixtures/overview_layout_cpp.tsv; tests/fixtures/overview_layout_oracle.cpp — eight tests incl all 300 seeded source layouts at four device scales; exact 2281 rectangles
-tests/overview_node_test.cpp	pending	-
-tests/overview_pixel_test.cpp	pending	-
-tests/overview_test.cpp	pending	-
-tests/panel_gpu_pixel_test.cpp	pending	-
+tests/overview_node_test.cpp	partial	tests/overview_node.rs — Source scene overview geometry and pixels with Mesa.
+tests/overview_pixel_test.cpp	partial	tests/decoration_overview.rs; tests/overview_node.rs — Native Mesa source overview paint regression subset.
+tests/overview_test.cpp	partial	tests/overview_controller.rs — Source controller/WM interactions; live hardware pending.
+tests/panel_gpu_pixel_test.cpp	partial	tests/panel_texture.rs; tests/surface_texture.rs — Actual PanelTexture and native shared Mesa texture pixels; GPUI content host pending.
 tests/pipewire_reconnect_test.cpp	pending	-
 tests/pixel_test_util.h	pending	-
 tests/plane_assignment_test.cpp	ported	tests/drm_plane_assignment.rs — all original format/CRTC/assignment cases plus checked IN_FORMATS
@@ -1028,11 +1028,11 @@ tests/protocol_binding_test.cpp	pending	-
 tests/protocol_fuzzer.cpp	pending	-
 tests/protocol_interfaces.h	pending	-
 tests/recommended_scale_test.cpp	ported	tests/recommended_scale.rs — all source internal/external density, native mode and invalid size/virtual cases
-tests/remembered_apps_test.cpp	pending	-
+tests/remembered_apps_test.cpp	partial	src/computer_control — Source consent identity/temp remembered settings and synthetic admission model; real control unenabled.
 tests/render_internals_test.cpp	pending	-; tests/backdrop_filter.rs — real Toolkit timer, rotated backdrop, exact cached masks and native kept/mask/scratch retirement source cases
 tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM validation and commit/controller tests; native events through epoll fixtures, shared GBM ownership; renderer BO cache and dumb copy tested via recording BO/device; native hardware paths unverified; CTM/LUT tested
 tests/scene_test.cpp	partial	tests/scene_node.rs; tests/scene_render.rs; tests/surface_node.rs; tests/scene_damage.rs — actual node/scene geometry, render, per-output damage/capture, color/texture; WindowAnimation/GPU pending
-tests/screen_saver_service_test.cpp	pending	-
+tests/screen_saver_service_test.cpp	partial	tests/session_services.rs — Source ScreenSaver authenticated mock D-Bus and session gate; real session not used.
 tests/screen_transition_node_test.cpp	ported	tests/screen_transitions.rs — source rotation state/geometry/easing/capture tests, actual native rotation/fade and slide-out pixels
 tests/seat_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — actual seat v3/v4/v7/v8 keymap/capability/serial/cursor/wheel/touch/focus; native relative/gestures/cursor-shape Stage 95; native constraints/shortcut inhibition Stage 96; actual top-level window manager/device integration and remaining native subcases pending
 tests/selection_test.cpp	ported	tests/selection.rs — source ownership, reentrant cancel/destruction, opaque MIME and serial/focus/isolation; native pipe transfer and timeout
@@ -1087,8 +1087,8 @@ tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs 
 tests/subsurface_output_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — original native sync/desync/position/stack/inert roles and all eight invalid relationship errors; native core output metrics/version/membership/withdrawal wired Stage 89; xdg-output wired Stage 90; rendered presentation pending
 tests/surface_blur_protocol_test.cpp	ported	tests/surface_blur_protocol.rs — original pending/commit, clipping/glass, element rules, independent subsurface blur/fill and every error class, native exact object/interface/code; parser 4096 limit
 tests/surface_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs; tests/surface_observer.rs; tests/surface_scene.rs; tests/surface_texture.rs — state, real SHM upload/fault, mapping, scene, visibility and lifecycle; native GPU/protocol pending
-tests/switcher_gpu_pixel_test.cpp	pending	-
-tests/switcher_view_test.cpp	pending	-
+tests/switcher_gpu_pixel_test.cpp	partial	tests/switcher_view.rs — Actual native shader/scene switcher pixels with supplied texture; GPUI widget drawing pending.
+tests/switcher_view_test.cpp	partial	tests/switcher_view.rs — Source switcher layout/state/caching/visibility and native scene tests.
 tests/sync_fence_test.cpp	partial	tests/sync_fence.rs — original fixture groups and reentrant releases; hardware tests pending
 tests/temporary_directory.h	pending	-
 tests/text_test.cpp	pending	-

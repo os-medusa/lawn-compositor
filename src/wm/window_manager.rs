@@ -752,7 +752,7 @@ impl WindowManager {
             self.hidden_docks.borrow_mut().remove(&dock.id());
         }
     }
-    fn has_maximized_window(&self, output: Rect) -> bool {
+    pub(crate) fn has_maximized_window(&self, output: Rect) -> bool {
         self.windows().iter().any(|w| {
             w.role() == WindowRole::Normal
                 && !w.is_popup()
@@ -1569,6 +1569,12 @@ impl WindowManager {
     }
 }
 impl WindowHost for WindowManager {
+    fn genie_duration_ms(&self) -> i32 {
+        super::effect_preferences::effect_preferences().genie_duration_ms as i32
+    }
+    fn genie_grid_resolution(&self) -> i32 {
+        super::effect_preferences::effect_preferences().genie_grid_resolution as i32
+    }
     fn frame_provider(&self) -> Option<Rc<dyn FrameProvider>> {
         self.frame_provider.borrow().clone()
     }

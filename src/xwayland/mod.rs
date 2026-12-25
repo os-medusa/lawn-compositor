@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod display_sockets;
 pub mod dnd_bridge;
 pub mod fd_watch;
 pub mod launch;
@@ -11,8 +12,11 @@ pub mod selection_exports;
 pub mod selection_import;
 pub mod selection_requests;
 pub mod selection_save;
+pub mod server_client;
+pub mod server_epoch;
 pub mod server_process;
 pub mod server_scale;
+pub mod server_session;
 pub mod surface_association;
 pub mod window_icon;
 pub mod xwayland_keyboard_grab;
@@ -25,4 +29,5 @@ pub mod xwm_loop;
 pub mod xwm_replies;
 pub mod xwm_resources;
 pub mod xwm_roots;
+pub mod xwm_setup;
 pub mod xwm_start;

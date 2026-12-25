@@ -21,3 +21,21 @@ pub mod power_actions;
 
 pub mod gtk_settings;
 pub mod mpris;
+
+pub mod status_notifier_watcher;
+
+pub mod battery;
+
+pub mod menu_bar;
+
+pub mod status_notifier_item;
+pub mod system_tray_model;
+
+pub mod brightness;
+pub mod vpn_notifier;
+
+pub mod bar_item;
+
+pub mod status_items_view;
+
+pub mod menu_bar_runtime;

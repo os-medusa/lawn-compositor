@@ -173,6 +173,16 @@ pub fn shows_seconds(format: &str) -> bool {
     }
     false
 }
+static ICU: OnceLock<Option<Icu>> = OnceLock::new();
+/// ICU's locale-preferred hour skeleton; the Toolkit has no equivalent public
+/// method at the pinned revision. Explicit regional hours preference is in formats_id.
+pub fn uses_twenty_four_hour_time(locale_name: &str) -> bool {
+    ICU.get_or_init(Icu::load)
+        .as_ref()
+        .and_then(|icu| Generator::open(icu, locale_name))
+        .and_then(|g| g.best_pattern("jm"))
+        .is_some_and(|p| p.contains('H') || p.contains('k'))
+}
 pub fn pattern(locale_name: &str, twenty_four_hour: bool) -> String {
     pattern_with_options(locale_name, twenty_four_hour, true, false)
 }
@@ -183,7 +193,6 @@ pub fn pattern_with_options(
     show_date: bool,
     show_seconds: bool,
 ) -> String {
-    static ICU: OnceLock<Option<Icu>> = OnceLock::new();
     if let Some(generator) = ICU
         .get_or_init(Icu::load)
         .as_ref()
