@@ -10,6 +10,7 @@ use super::{
     window_visual_style::WindowVisualStyle,
 };
 use crate::{
+    core::look::Look,
     render::{
         renderer::{Color, Renderer, set_opaque_backdrop},
         rounded_shape::{continuous_corners, set_continuous_corners},
@@ -157,6 +158,7 @@ impl Default for TextureCache {
 #[derive(Default)]
 pub struct Theme {
     metrics: Cell<Metrics>,
+    look: RefCell<Look>,
     dark_mode: Cell<bool>,
     accent_color: Cell<i32>,
     reduce_transparency: Cell<bool>,
@@ -192,6 +194,24 @@ impl Theme {
     }
     pub fn metrics(&self) -> Metrics {
         self.metrics.get()
+    }
+    pub fn look(&self) -> Look {
+        self.look.borrow().clone()
+    }
+    pub fn set_look(&self, look: Look) {
+        if *self.look.borrow() == look {
+            return;
+        }
+        let mut metrics = self.metrics();
+        metrics.dock_shadow = look
+            .style
+            .dock
+            .shadow
+            .unwrap_or(Metrics::DOCK_SHADOW as f64) as f32;
+        metrics.osd_shadow = look.style.osd.shadow.unwrap_or(Metrics::OSD_SHADOW as f64) as f32;
+        self.look.replace(look);
+        self.metrics.set(metrics);
+        self.notify_observers();
     }
     pub fn palette(&self) -> &'static Palette {
         if self.dark_mode.get() { &DARK } else { &LIGHT }

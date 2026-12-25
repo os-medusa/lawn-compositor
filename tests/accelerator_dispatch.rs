@@ -815,3 +815,79 @@ fn swallowed_keys_and_system_releases_never_reach_keyboard_client() {
     assert!(client.0.take().is_empty());
     assert_eq!(f.record.actions.borrow().last(), Some(&MediaPlayPause));
 }
+
+#[test]
+fn real_desk_shortcuts_add_switch_send_pin_remove_in_both_conventions() {
+    let f = F::new(SessionState::Active);
+    let w = f.window("desk-app");
+    let d = f.wm.desks();
+    let check_assignment =
+        |index: i32| assert_eq!(d.desk_of(&w).unwrap().id(), d.desk_at(index).unwrap().id());
+    f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, 13);
+    assert_eq!((d.desks().len(), d.active_desk_index()), (2, 1));
+    assert!(!w.is_visible());
+    f.chord(KEY_LEFTMETA, 26);
+    assert_eq!(d.active_desk_index(), 0);
+    assert_eq!(f.wm.activation().active_window().unwrap().id(), w.id());
+    f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, 27);
+    assert_eq!(d.active_desk_index(), 0);
+    check_assignment(1);
+    f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, 3);
+    assert_eq!(d.active_desk_index(), 1);
+    assert_eq!(f.wm.activation().active_window().unwrap().id(), w.id());
+    f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_A);
+    assert!(d.is_visible_on_all_desks(&w));
+    f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_A);
+    check_assignment(1);
+    f.chord2(KEY_LEFTMETA, KEY_LEFTSHIFT, 12);
+    assert_eq!(d.desks().len(), 1);
+    assert!(w.is_visible());
+    f.seat.set_shortcut_convention(ShortcutConvention::Command);
+    f.c.configuration
+        .borrow_mut()
+        .set_convention(ShortcutConvention::Command);
+    f.chord2(KEY_LEFTCTRL, KEY_LEFTALT, 13);
+    assert_eq!((d.desks().len(), d.active_desk_index()), (2, 1));
+    f.chord2(KEY_LEFTCTRL, KEY_LEFTALT, 26);
+    assert_eq!(d.active_desk_index(), 0);
+    f.chord2(KEY_LEFTCTRL, KEY_LEFTALT, 3);
+    assert_eq!(d.active_desk_index(), 1);
+    f.chord2(KEY_LEFTCTRL, KEY_LEFTALT, 2);
+    f.chord(KEY_LEFTCTRL, 106);
+    f.chord(KEY_LEFTCTRL, 3);
+    assert_eq!(d.active_desk_index(), 0);
+    f.key(KEY_LEFTCTRL, true);
+    f.chord2(KEY_LEFTALT, KEY_LEFTSHIFT, 27);
+    f.key(KEY_LEFTCTRL, false);
+    check_assignment(1);
+    f.chord2(KEY_LEFTCTRL, KEY_LEFTALT, 12);
+    assert_eq!(d.desks().len(), 1);
+}
+#[test]
+fn real_overview_blocks_window_chords_until_exiting() {
+    use lawn_compositor::scene::overview_node::OverviewNode;
+    use lawn_compositor::wm::overview::overview_controller::State;
+    let f = F::new(SessionState::Active);
+    let o = f.wm.overview();
+    let node = f
+        ._scene
+        .root()
+        .add_child(OverviewNode::create(Some(Box::new(|| 0))))
+        .unwrap();
+    o.set_nodes(Some(node), None);
+    let w = f.window("ordinary");
+    let closed = Rc::new(Cell::new(0));
+    let n = closed.clone();
+    w.set_close_callback(Some(Rc::new(move || n.set(n.get() + 1))));
+    assert!(f.tree.mutate(|t| o.enter(t)).unwrap());
+    f.chord(KEY_LEFTMETA, 103);
+    f.chord(KEY_LEFTALT, 62);
+    assert_eq!(w.state_type(), WindowStateType::Normal);
+    assert_eq!(closed.get(), 0);
+    f.chord(KEY_LEFTMETA, KEY_TAB);
+    assert_eq!(o.state(), State::Exiting);
+    f.chord(KEY_LEFTMETA, 103);
+    assert_eq!(w.state_type(), WindowStateType::Maximized);
+    f.tree.mutate(|t| o.exit_immediately(t)).unwrap();
+    o.set_nodes(None, None);
+}

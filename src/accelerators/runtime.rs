@@ -45,13 +45,14 @@ pub struct ShortcutRuntime {
     pub corner_settings: Option<Rc<HotCornerSettings>>,
     input: Weak<InputManager>,
     next: Option<Rc<dyn EventSink>>,
+    inserted_overview: bool,
     login: bool,
     no_drm: bool,
     observer: Cell<Option<SeatObserverId>>,
     _connections: Vec<Subscription>,
 }
 impl ShortcutRuntime {
-    /// Install only after the previous event sink is ready (overview in a non-login shell).
+    /// Install after the WM event sink is ready; non-login input passes through the owned overview.
     /// Reading/writing settings uses the explicit objects supplied by the desktop owner.
     /// Registration on either a supplied or the real bus is a separate step.
     pub fn attach(
@@ -77,13 +78,26 @@ impl ShortcutRuntime {
         controller.set_positional_lookup(uses_positional_shortcuts(&seat.xkb_tracker()));
         let layout = (!login).then(|| LayoutSwitch::for_settings(seat, &keyboard));
         let next = input.event_sink();
+        // Source chain: accelerators -> overview (non-login) -> previous WM/shell sink.
+        // Keep an already installed overview, including its own downstream handler.
+        let mut inserted_overview = false;
+        let downstream = if let Some(m) = wm.as_ref().filter(|_| !login) {
+            let overview: Rc<dyn EventSink> = m.overview().clone();
+            if !next.as_ref().is_some_and(|n| Rc::ptr_eq(n, &overview)) {
+                m.overview().set_next(next.as_ref());
+                inserted_overview = true;
+            }
+            Some(overview)
+        } else {
+            next.clone()
+        };
         let filter = AcceleratorFilter::new(
             ev,
             tree.clone(),
             seat.clone(),
             controller.clone(),
             layout,
-            next.clone(),
+            downstream,
         );
         filter.install(input);
         let mut links = Vec::new();
@@ -175,6 +189,7 @@ impl ShortcutRuntime {
             corner_settings,
             input: Rc::downgrade(input),
             next,
+            inserted_overview,
             login,
             no_drm,
             observer: Default::default(),
@@ -221,6 +236,11 @@ impl Drop for ShortcutRuntime {
                 .is_some_and(|current| Rc::ptr_eq(&current, &f))
             {
                 i.set_event_sink(self.next.as_ref());
+                if self.inserted_overview
+                    && let Some(m) = &self.controller.context.manager
+                {
+                    m.overview().set_next(None);
+                }
                 i.seat().key_translator().set_passthrough_provider(None);
             }
         }

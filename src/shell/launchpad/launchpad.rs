@@ -1,6 +1,7 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+mod service;
 use super::launchpad_model::{LaunchActions, LaunchpadModel};
 use crate::shell::{common::task_manager::TaskManager, dock::dock_model::DockModel};
 use lawn_toolkit::base::{
@@ -13,6 +14,8 @@ use std::{
     rc::Rc,
 };
 pub struct Launchpad {
+    ev: Rc<EventLoop>,
+    service: RefCell<Option<service::Service>>,
     tasks: Rc<TaskManager>,
     dock: Option<Rc<DockModel>>,
     model: Rc<LaunchpadModel>,
@@ -38,6 +41,8 @@ impl Launchpad {
     ) -> Rc<Self> {
         let model = LaunchpadModel::new(ev, tasks.application_source().clone(), launcher, path);
         let a = Rc::new(Self {
+            ev: ev.clone(),
+            service: Default::default(),
             tasks,
             dock,
             model,
@@ -76,6 +81,22 @@ impl Launchpad {
             a.note_running();
         }
         a
+    }
+    pub fn register_service(
+        self: &Rc<Self>,
+        connection: Option<&lawn_toolkit::base::dbus::Connection>,
+    ) -> bool {
+        if self.service.borrow().is_some() {
+            return true;
+        }
+        let Some(connection) = connection else {
+            return false;
+        };
+        let Some(service) = service::Service::register(self, &self.ev, connection) else {
+            return false;
+        };
+        self.service.replace(Some(service));
+        true
     }
     pub fn applications(&self) -> &Rc<LaunchpadModel> {
         &self.model
@@ -143,5 +164,11 @@ impl Launchpad {
     pub fn take_opened_applications(&self) -> Vec<String> {
         self.opened_taken.set(true);
         self.opened.take()
+    }
+}
+
+impl Drop for Launchpad {
+    fn drop(&mut self) {
+        self.service.take();
     }
 }

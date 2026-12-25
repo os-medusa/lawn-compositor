@@ -735,3 +735,279 @@ fn source_privacy_usage_and_media_caps_and_power_dialog_and_geometry() {
     );
     assert_eq!(whole_at(1.25, 33.9), 32.);
 }
+#[test]
+fn source_grouped_and_module_layouts_and_pager_morph() {
+    use lawn_compositor::core::look::DetailsStyle;
+    use lawn_compositor::shell::controlcenter::control_center_layout::*;
+    use lawn_toolkit::base::geometry::{RectF, SizeF};
+    let f = Fixture::new();
+    f.clients.modify(|s| {
+        s.network_devices.wifi = true;
+        s.network.wireless_hw_enabled = true;
+        s.bluetooth.available = true;
+        s.brightness_enabled = true;
+        s.audio.has_sink = true;
+    });
+    let c = ControlCenter::new(
+        f.main.event_loop(),
+        f.services.clone(),
+        ShellStyle::default(),
+        false,
+    );
+    c.open(Panel::ControlCenter);
+    let v = c.view().unwrap();
+    let m = Measurements {
+        privacy_width: 80.,
+        privacy_height: 28.,
+        brightness_height: 64.,
+        sound_height: 64.,
+    };
+    assert_eq!(v.connection_target(), 66.);
+    let grouped = v.layout(m, v.connection_target(), 1.);
+    let bounds = |model: &CenterLayout, module| {
+        model
+            .placements
+            .iter()
+            .find(|p| p.module == module)
+            .unwrap()
+            .bounds
+    };
+    assert_eq!(grouped.size, SizeF::new(330., 422.));
+    assert_eq!(
+        bounds(&grouped, Module::Card(Tile::Wireless)),
+        RectF::new(10., 10., 150., 56.)
+    );
+    assert_eq!(
+        bounds(&grouped, Module::Card(Tile::Bluetooth)),
+        RectF::new(10., 76., 150., 56.)
+    );
+    assert_eq!(
+        bounds(&grouped, Module::Media),
+        RectF::new(170., 10., 150., 122.)
+    );
+    let shrinking = v.layout(m, 33., 1.);
+    assert!(
+        shrinking
+            .placements
+            .iter()
+            .find(|p| p.module == Module::Card(Tile::Wireless))
+            .unwrap()
+            .clipped
+    );
+    let mut style = ShellStyle::default();
+    style.control_center.modules = ModulesStyle::Separate;
+    c.set_style(style);
+    c.open(Panel::ControlCenter);
+    let v = c.view().unwrap();
+    let separate = v.layout(m, 0., 1.25);
+    assert_eq!(separate.size, SizeF::new(292., 368.));
+    assert_eq!(
+        bounds(&separate, Module::Media),
+        RectF::new(152., 0., 140., 140.)
+    );
+    assert_eq!(
+        bounds(&separate, Module::Card(Tile::Microphone)),
+        RectF::new(228., 304., 64., 64.)
+    );
+    let slide = page_presentation(
+        DetailsStyle::Slide,
+        330.,
+        422.,
+        Some(201.5),
+        None,
+        12.,
+        16.,
+        0.5,
+        1.25,
+    );
+    assert_eq!(slide.window_height, 312.);
+    assert_eq!(slide.main_opacity, 0.5);
+    assert_eq!(slide.detail_opacity, 0.5);
+    assert_eq!(slide.main_offset, -44.8);
+    assert_eq!(slide.detail_offset, 44.8);
+    assert!(slide.sheet.is_none());
+    let grow = page_presentation(
+        DetailsStyle::FromModule,
+        292.,
+        368.,
+        Some(200.),
+        Some(RectF::new(0., 0., 140., 64.)),
+        32.,
+        16.,
+        0.5,
+        1.,
+    );
+    assert_eq!(grow.window_height, 368.);
+    assert!(grow.holds_room);
+    assert_eq!(grow.sheet, Some(RectF::new(0., 0., 216., 132.)));
+    assert_eq!(grow.sheet_radius, 24.);
+    let settled = page_presentation(
+        DetailsStyle::FromModule,
+        292.,
+        368.,
+        Some(200.),
+        None,
+        16.,
+        16.,
+        1.,
+        1.,
+    );
+    assert_eq!(settled.window_height, 200.);
+    assert!(!settled.holds_room);
+    assert_eq!(settled.detail_opacity, 1.);
+}
+#[test]
+fn source_status_metrics_and_shrink_keep_old_reach_until_settled() {
+    use lawn_compositor::shell::controlcenter::status_panel::*;
+    use lawn_toolkit::base::geometry::RectF;
+    assert_eq!(row_height(20., None), 36.);
+    assert_eq!(row_height(20., Some(19.)), 50.);
+    assert_eq!(list_height(&[36., 50.]), 88.);
+    let mut m = PanelMetrics {
+        width: 0.,
+        maximum_height: 240.,
+        title_cap_height: 12.,
+        link_cap_height: 10.,
+        body_visible: true,
+        body_height: 99.,
+        body_ink_inset: 4.,
+        scale: 1.,
+    };
+    assert_eq!(m.header_height(), 24.);
+    assert_eq!(m.footer_height(), 43.);
+    assert_eq!(m.content_height(), 192.);
+    assert_eq!(m.body_maximum_height(), 147.);
+    assert_eq!(m.clip(192.), RectF::new(0., 12., 320., 131.));
+    assert_eq!(m.list_body_height(true, &[100., 100.]), 147.);
+    m.body_visible = false;
+    assert_eq!(m.content_height(), 81.);
+    let mut h = PanelHeight::default();
+    h.set_target(192., false);
+    h.shown = true;
+    h.set_target(81., true);
+    assert_eq!(h.reach, 192.);
+    h.sample(0.5);
+    assert!(h.shown_bottom > 81. && h.shown_bottom < 136.5);
+    assert_eq!(h.reach, 192.);
+    h.sample(1.);
+    assert_eq!(h.shown_bottom, 81.);
+    assert_eq!(h.reach, 81.);
+}
+#[test]
+fn source_notification_settings_key_roundtrip_does_not_overwrite_other_settings() {
+    use lawn_toolkit::base::settings::Settings;
+    let f = Fixture::new();
+    let path = f.dir.join("mock-settings");
+    let mut settings = Settings::new(&path);
+    assert!(!read_do_not_disturb(&settings));
+    settings.set_value("Notifications/Applications/mock/Name", "mock");
+    write_do_not_disturb(&mut settings, true);
+    settings.sync().unwrap();
+    let settings = Settings::new(&path);
+    assert!(read_do_not_disturb(&settings));
+    assert_eq!(
+        settings.string_value("Notifications/Applications/mock/Name", ""),
+        "mock"
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains("DoNotDisturb=true"));
+}
+#[test]
+fn source_bluetooth_optimistic_request_expires_when_owner_never_responds() {
+    let f = Fixture::new();
+    f.clients.modify(|s| s.bluetooth.available = true);
+    let c = ControlCenter::new(
+        f.main.event_loop(),
+        f.services.clone(),
+        ShellStyle::default(),
+        false,
+    );
+    c.open(Panel::Bluetooth);
+    let panel = c.status(Panel::Bluetooth).unwrap();
+    panel.toggle(true);
+    assert_eq!(panel.state().switch, Some((true, true)));
+    let start = Instant::now();
+    f.until(|| panel.state().switch == Some((true, false)));
+    assert!(start.elapsed() >= Duration::from_millis(4900));
+}
+#[test]
+fn source_module_and_held_knob_use_existing_backdrop_capture_parameters() {
+    use lawn_compositor::shell::controlcenter::{
+        control_center_layout::*,
+        level_slider::{knob_glass, knob_glass_params},
+        panel_style as style,
+    };
+    use lawn_compositor::shell::glass_presence::GlassPresence;
+    use lawn_toolkit::base::geometry::{RectF, SizeF};
+    let fitted = style::fitted_glass(style::panel_glass(false), 20.);
+    assert_eq!(fitted.bevel, 10.);
+    assert!((fitted.depth - 11.4296875).abs() < 0.001);
+    assert_eq!(fitted.displacement, 18.);
+    let params = knob_glass_params(33.);
+    assert!(params.enabled && params.ignores_opaque_backdrop);
+    assert_eq!(params.blur_sigma, 0.);
+    assert_eq!(params.tint_alpha, 0.);
+    assert_eq!(params.sample_reach, 25.);
+    assert!(knob_glass(RectF::new(10., 15., 20., 20.), false, 0., 1., true).is_none());
+    let item = knob_glass(RectF::new(10., 15., 20., 20.), true, 0.5, 0.6, true).unwrap();
+    assert_eq!(item.rect, RectF::new(7., 12., 26., 26.));
+    assert_eq!(item.radius, 13.);
+    assert!(item.circular);
+    assert!((item.opacity - 0.3).abs() < 1e-6);
+    let layout = CenterLayout {
+        size: SizeF::new(292., 216.),
+        placements: vec![
+            Placement {
+                module: Module::Card(Tile::Wireless),
+                bounds: RectF::new(0., 0., 140., 64.),
+                clipped: false,
+            },
+            Placement {
+                module: Module::Media,
+                bounds: RectF::new(152., 0., 140., 140.),
+                clipped: false,
+            },
+        ],
+    };
+    let glass = style::append_glass(&layout, false, 1., GlassPresence::default(), None);
+    assert_eq!(glass.len(), 2);
+    assert!(glass[0].circular);
+    assert_eq!(glass[0].radius, 32.);
+    assert!(!glass[1].circular);
+    let glass = style::append_glass(
+        &layout,
+        false,
+        0.4,
+        GlassPresence::default(),
+        Some(Module::Media),
+    );
+    assert_eq!(glass.len(), 1);
+    assert!((glass[0].opacity - 0.4).abs() < 1e-6);
+}
+#[test]
+fn source_device_users_use_injected_privacy_owner_and_notify() {
+    let f = Fixture::new();
+    let user = DeviceUser {
+        name: "mock session".into(),
+        camera: true,
+        ..Default::default()
+    };
+    f.clients.modify(|s| s.device_users = vec![user.clone()]);
+    assert!(f.services.state().device_users.is_empty());
+    let users = Rc::new(RefCell::new(vec![user.clone()]));
+    let source = users.clone();
+    f.services
+        .set_device_users_source(Some(Rc::new(move || source.borrow().clone())));
+    assert_eq!(f.services.state().device_users, [user]);
+    let center = ControlCenter::new(
+        f.main.event_loop(),
+        f.services.clone(),
+        ShellStyle::default(),
+        false,
+    );
+    center.open(Panel::ControlCenter);
+    assert!(center.view().unwrap().state().users_visible);
+    users.borrow_mut().clear();
+    f.services.device_users_changed();
+    f.until(|| !center.view().unwrap().state().users_visible);
+}

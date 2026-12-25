@@ -357,3 +357,238 @@ fn launch_uses_mock_callbacks_and_send_to_desktop_creates_only_fixture_link() {
         PathBuf::from("/fixture/alpha.desktop")
     );
 }
+#[derive(Default)]
+struct Windows {
+    list: RefCell<Vec<crate::shell::common::task_windows::TaskWindow>>,
+    signals: crate::shell::common::task_windows::TaskWindowSignals,
+}
+use crate::{
+    compositor::sub_surface::SurfaceHierarchy,
+    shell::common::{
+        task_manager::TaskManager,
+        task_windows::{TaskWindow, TaskWindowSignals, TaskWindows},
+    },
+};
+impl TaskWindows for Windows {
+    fn windows(&self) -> Vec<u64> {
+        self.list.borrow().iter().map(|w| w.id).collect()
+    }
+    fn window(&self, id: u64) -> Option<TaskWindow> {
+        self.list.borrow().iter().find(|w| w.id == id).cloned()
+    }
+    fn active_window(&self) -> u64 {
+        0
+    }
+    fn minimized_snapshot(&self, _: u64) -> Option<lawn_toolkit::ui::bitmap::Bitmap<'static>> {
+        None
+    }
+    fn signals(&self) -> &TaskWindowSignals {
+        &self.signals
+    }
+    fn activate(&self, _: &mut SurfaceHierarchy, _: u64) {}
+    fn minimize(&self, _: &mut SurfaceHierarchy, _: u64) {}
+    fn set_hidden(&self, _: &mut SurfaceHierarchy, _: u64, _: bool) {}
+    fn close(&self, _: u64) {}
+    fn quit_application(&self, _: &mut SurfaceHierarchy, _: u64) {}
+    fn hide_application(&self, _: &mut SurfaceHierarchy, _: u64) {}
+    fn hide_other_applications(&self, _: &mut SurfaceHierarchy, _: u64) {}
+}
+fn controller(f: &Fixture, windows: Rc<Windows>, count: i32) -> Rc<super::launchpad::Launchpad> {
+    use super::launchpad::Launchpad;
+    let tasks = TaskManager::new(
+        windows,
+        f.apps.clone(),
+        Some(Rc::new(|_| Default::default())),
+        Some(Rc::new(|_| 0)),
+    );
+    let c = Launchpad::new(
+        &f.ev,
+        tasks,
+        f.launcher.clone(),
+        None,
+        f.root.join("shell.conf"),
+    );
+    let limit = Instant::now() + Duration::from_secs(3);
+    while c.applications().count() != count {
+        f.ev.dispatch().unwrap();
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    c
+}
+#[test]
+fn view_search_debounce_unicode_keyboard_categories_and_home_page() {
+    use super::launchpad_view::LaunchpadView;
+    use lawn_toolkit::base::geometry::Size;
+    use xkbcommon::xkb::keysyms::*;
+    let f = Fixture::new("");
+    for i in 0..30 {
+        f.apps.add(
+            &format!("fixture-{i}"),
+            &format!("Fixture {i}"),
+            "Categories=Utility;",
+        );
+    }
+    f.apps.add("alpha", "Альфа браузер", "Categories=Game;");
+    let c = controller(&f, Rc::new(Windows::default()), 33);
+    let v = LaunchpadView::new(&f.ev, c.clone(), Size::new(800, 500));
+    c.show();
+    v.jump_to_page(1);
+    assert_eq!(v.current_page(), 1);
+    assert!(v.key(KEY_a, "А", false, false));
+    v.flush_search();
+    assert_eq!(v.current_page(), 0);
+    assert_eq!(v.grid_title(), "Search results");
+    assert_eq!(ids(c.applications()), ["alpha"]);
+    v.set_search_text("");
+    assert_eq!(v.current_page(), 1);
+    assert_eq!(v.selected_index(), -1);
+    v.select_category("Game");
+    assert_eq!(v.current_page(), 0);
+    assert_eq!(v.grid_title(), "Games");
+    assert_eq!(ids(c.applications()), ["alpha"]);
+    v.select_category("All");
+    assert_eq!(v.current_page(), 1);
+    v.select_category("Favorites");
+    assert!(v.empty_favorites());
+    c.applications().set_favorite("alpha", true);
+    assert_eq!(ids(c.applications()), ["alpha"]);
+    assert!(!v.empty_favorites());
+    v.key(KEY_Return, "", false, false);
+    assert!(c.is_shown());
+    v.key(KEY_Down, "", false, false);
+    v.key(KEY_Return, "", false, false);
+    assert!(!c.is_shown());
+    assert_eq!(f.launcher.cmd.borrow().len(), 1);
+    assert_eq!(c.applications().category(), "All");
+    c.show();
+    assert_eq!(v.selected_index(), -1);
+}
+#[test]
+fn folder_pages_only_launch_visible_selected_and_controller_deactivation() {
+    use super::launchpad_view::LaunchpadView;
+    use lawn_toolkit::base::geometry::Size;
+    use xkbcommon::xkb::keysyms::*;
+    let f = Fixture::new("");
+    for i in 0..14 {
+        f.apps.add(&format!("a{i}"), &format!("A{i}"), "");
+    }
+    let c = controller(&f, Rc::new(Windows::default()), 17);
+    let m = c.applications();
+    let folder = m.create_folder("alpha", "Collection");
+    for i in 0..14 {
+        m.merge(&format!("a{i}"), &folder, "");
+    }
+    let v = LaunchpadView::new(&f.ev, c.clone(), Size::new(800, 500));
+    c.show();
+    assert!(v.open_folder(&folder, false));
+    let fstate = v.folder_snapshot();
+    assert_eq!(fstate.page_total(m, &v.metrics()), 2);
+    v.key(KEY_Down, "", false, false);
+    assert_eq!(v.folder_snapshot().selected_index(m, &v.metrics()), 0);
+    v.folder_go_to_page(1);
+    assert_eq!(v.folder_snapshot().selected_index(m, &v.metrics()), -1);
+    v.key(KEY_Return, "", false, false);
+    assert!(f.launcher.cmd.borrow().is_empty());
+    v.key(KEY_Down, "", false, false);
+    assert_eq!(v.folder_snapshot().selected_index(m, &v.metrics()), 12);
+    v.key(KEY_Escape, "", false, false);
+    assert!(!v.folder_snapshot().is_open());
+    assert!(c.is_shown());
+    c.set_dragging(true);
+    c.deactivated();
+    assert!(c.is_shown());
+    c.set_dragging(false);
+    c.deactivated();
+    assert!(!c.is_shown());
+}
+#[test]
+fn dbus_facade_exact_lowercase_methods_dispatch_on_main_loop_and_own_lifetime() {
+    use lawn_toolkit::base::dbus::Connection;
+    use std::{sync::mpsc, thread};
+    use zbus::{
+        Guid,
+        connection::{Builder, socket::Channel},
+    };
+    struct Ready;
+    #[zbus::interface(name = "org.lawn.Ready")]
+    impl Ready {
+        fn ping(&self) -> bool {
+            true
+        }
+    }
+    let f = Fixture::new("");
+    let a = controller(&f, Rc::new(Windows::default()), 3);
+    let (server, client) = async_io::block_on(async {
+        let (s, c) = Channel::pair();
+        let guid = Guid::generate();
+        let server = Builder::authenticated_socket(s, guid.clone())
+            .unwrap()
+            .p2p()
+            .unique_name(":1.31")
+            .unwrap()
+            .serve_at("/org/lawn/Ready", Ready)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = Builder::authenticated_socket(c, guid)
+            .unwrap()
+            .p2p()
+            .unique_name(":1.32")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        (
+            Connection::from_native(server),
+            Connection::from_native(client),
+        )
+    });
+    assert!(!a.register_service(None));
+    assert!(a.register_service(Some(&server)));
+    assert!(a.register_service(None));
+    let other = controller(&f, Rc::new(Windows::default()), 3);
+    assert!(!other.register_service(Some(&server)));
+    let call = |method: &'static str| {
+        let client = client.clone();
+        let (send, recv) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let result: lawn_toolkit::base::dbus::Reply<()> = async_io::block_on(
+                client
+                    .proxy(":1.31", "/Launchpad", "org.cutefish.Launchpad")
+                    .call(method, &()),
+            );
+            let _ = send.send(result);
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match recv.try_recv() {
+                Ok(result) => {
+                    worker.join().unwrap();
+                    break result;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("peer closed"),
+                _ => {}
+            }
+            f.ev.dispatch().unwrap();
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert!(!a.is_shown());
+    call("show").unwrap();
+    assert!(a.is_shown());
+    call("toggle").unwrap();
+    assert!(!a.is_shown());
+    call("toggle").unwrap();
+    assert!(a.is_shown());
+    call("hide").unwrap();
+    assert!(!a.is_shown());
+    assert!(call("Show").is_err());
+    drop(a);
+    assert!(call("show").is_err());
+    assert!(other.register_service(Some(&server)));
+    call("show").unwrap();
+    assert!(other.is_shown());
+}

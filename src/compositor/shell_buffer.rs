@@ -18,23 +18,23 @@ use std::rc::Rc;
 
 /// Native surface adapter keeps the existing frame PanelBuffer's identity
 /// and texture. The ShellWindow owns one adapter for each distinct panel.
-pub struct ShellPanelBuffer<T: Texture> {
-    panel: SharedPanelBuffer<T>,
+pub struct ShellPanelBuffer {
+    panel: SharedPanelBuffer<dyn Texture>,
     buffer: Buffer,
 }
-impl<T: Texture> ShellPanelBuffer<T> {
-    pub fn new(panel: SharedPanelBuffer<T>) -> Rc<Self> {
+impl ShellPanelBuffer {
+    pub fn new(panel: SharedPanelBuffer<dyn Texture>) -> Rc<Self> {
         Rc::new(Self {
             panel,
             buffer: Buffer::new(true),
         })
     }
-    pub fn panel(&self) -> &SharedPanelBuffer<T> {
+    pub fn panel(&self) -> &SharedPanelBuffer<dyn Texture> {
         &self.panel
     }
 }
-impl<T: Texture> Sealed for ShellPanelBuffer<T> {}
-impl<T: Texture> SurfaceBuffer for ShellPanelBuffer<T> {
+impl Sealed for ShellPanelBuffer {}
+impl SurfaceBuffer for ShellPanelBuffer {
     fn buffer(&self) -> &Buffer {
         &self.buffer
     }
@@ -51,10 +51,7 @@ impl<T: Texture> SurfaceBuffer for ShellPanelBuffer<T> {
         None
     }
     fn shared_texture(&self) -> Option<Rc<dyn Texture>> {
-        self.panel
-            .borrow()
-            .texture()
-            .map(|texture| texture as Rc<dyn Texture>)
+        self.panel.borrow().texture()
     }
 }
 /// Original own-pixel cursor/shell buffer, converted to premultiplied ARGB32.

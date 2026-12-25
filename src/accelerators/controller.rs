@@ -29,31 +29,6 @@ use std::{
     time::Duration,
 };
 use xkbcommon::xkb::keysyms::{KEY_Super_L, KEY_Super_R};
-/// Source operations on overview / virtual desks. The matching shell controllers
-/// are not present on the stage248 baseline; clients supply their real owners.
-pub trait OverviewCommands {
-    fn has_node(&self) -> bool;
-    fn captures_input(&self) -> bool;
-    fn active(&self) -> bool;
-    fn toggle(&self, t: &mut SurfaceHierarchy);
-}
-pub trait DeskCommands {
-    fn activate_adjacent_for_shortcut(&self, t: &mut SurfaceHierarchy, left: bool);
-    fn modifying(&self) -> bool;
-    fn active_index(&self) -> i32;
-    fn has_desk(&self, index: i32) -> bool;
-    fn activate_indexed_shortcut(&self, t: &mut SurfaceHierarchy, index: i32);
-    fn hit_wall(&self, t: &mut SurfaceHierarchy, left: bool);
-    fn belongs_to_active(&self, w: &Window) -> bool;
-    fn send_to(&self, t: &mut SurfaceHierarchy, w: &Window, i: i32);
-    fn can_create(&self) -> bool;
-    fn new_from_keyboard(&self, t: &mut SurfaceHierarchy) -> Option<i32>;
-    fn activate_new_shortcut(&self, t: &mut SurfaceHierarchy, i: i32);
-    fn can_remove(&self) -> bool;
-    fn remove_active_from_keyboard(&self, t: &mut SurfaceHierarchy);
-    fn on_all(&self, w: &Window) -> bool;
-    fn set_on_all(&self, t: &mut SurfaceHierarchy, w: &Window, on: bool);
-}
 #[derive(Default)]
 pub struct CommandContext {
     pub manager: Option<Rc<WindowManager>>,
@@ -61,8 +36,6 @@ pub struct CommandContext {
     pub session: Option<Rc<SessionController>>,
     pub screen_saver_lock: Option<Rc<dyn Fn(&mut SurfaceHierarchy)>>,
     pub delegate: Option<Rc<dyn AcceleratorDelegate>>,
-    pub overview: Option<Rc<dyn OverviewCommands>>,
-    pub desks: Option<Rc<dyn DeskCommands>>,
 }
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Restriction {
@@ -133,12 +106,11 @@ impl AcceleratorController {
                 .is_some_and(|s| s.is_blocked())
                 && !ACTIONS_ALLOWED_AT_LOCK_SCREEN.contains(&a)
             || ACTIONS_BLOCKED_IN_OVERVIEW.contains(&a)
-                && self.context.manager.is_some()
                 && self
                     .context
-                    .overview
+                    .manager
                     .as_ref()
-                    .is_some_and(|o| o.captures_input())
+                    .is_some_and(|m| m.overview().captures_input())
         {
             return Restriction::PreventProcessing;
         }
@@ -200,10 +172,11 @@ impl AcceleratorController {
                 self.target().is_some_and(|w| w.is_resizable())
             }
             CloseWindow => self.target().is_some_and(|w| w.can_close()),
-            ToggleOverview => {
-                self.context.manager.is_some()
-                    && self.context.overview.as_ref().is_some_and(|o| o.has_node())
-            }
+            ToggleOverview => self
+                .context
+                .manager
+                .as_ref()
+                .is_some_and(|m| m.overview().node().is_some()),
             ToggleShowDesktop => self.context.manager.is_some(),
             _ => true,
         }
@@ -326,14 +299,13 @@ impl AcceleratorController {
                 }
             }
             ToggleOverview => {
-                if let Some(o) = &ctx.overview {
-                    o.toggle(t)
+                if let Some(m) = &ctx.manager {
+                    m.overview().toggle(t)
                 }
             }
             ToggleShowDesktop => {
                 if let Some(m) = &ctx.manager {
-                    m.show_desktop()
-                        .toggle(t, ctx.overview.as_ref().is_some_and(|o| o.active()));
+                    m.show_desktop().toggle(t, m.overview().is_active());
                 }
             }
             MoveActiveWindowBetweenDisplays => self.move_active_between_displays(t),
@@ -398,42 +370,46 @@ impl AcceleratorController {
         }
     }
     fn perform_desk(&self, t: &mut SurfaceHierarchy, a: Action) {
+        use crate::wm::desks::{DesksCreationRemovalSource as Change, DesksSwitchSource as Switch};
         use Action::*;
-        let Some(d) = &self.context.desks else { return };
+        let Some(m) = &self.context.manager else {
+            return;
+        };
+        let d = m.desks();
         match a {
             DesksActivateDeskLeft | DesksActivateDeskRight => {
-                d.activate_adjacent_for_shortcut(t, a == DesksActivateDeskLeft)
+                d.activate_adjacent_desk(t, a == DesksActivateDeskLeft, Switch::DeskSwitchShortcut);
             }
             DesksActivate0 | DesksActivate1 | DesksActivate2 | DesksActivate3 | DesksActivate4
             | DesksActivate5 | DesksActivate6 | DesksActivate7 => {
-                if d.modifying() {
+                if d.are_desks_being_modified() {
                     return;
                 }
                 let i = (a.id() - DesksActivate0.id()) as i32;
-                if d.has_desk(i) {
-                    d.activate_indexed_shortcut(t, i)
+                if let Some(desk) = d.desk_at(i) {
+                    d.activate_desk(t, &desk, Switch::IndexedDeskSwitchShortcut)
                 } else {
-                    d.hit_wall(t, false)
+                    d.perform_hit_the_wall_animation(false)
                 }
             }
             DesksMoveActiveItemLeft | DesksMoveActiveItemRight => {
-                if d.modifying() {
+                if d.are_desks_being_modified() {
                     return;
                 }
-                let Some(w) = self.target().filter(|w| d.belongs_to_active(w)) else {
+                let Some(w) = self.target().filter(|w| d.belongs_to_active_desk(w)) else {
                     return;
                 };
-                let i = d.active_index() + if a == DesksMoveActiveItemLeft { -1 } else { 1 };
-                if d.has_desk(i) {
-                    d.send_to(t, &w, i)
+                let i = d.active_desk_index() + if a == DesksMoveActiveItemLeft { -1 } else { 1 };
+                if d.desk_at(i).is_some() {
+                    d.send_to_desk_at_index(t, &w, i)
                 }
             }
             DesksNewDesk => {
-                if d.can_create()
-                    && !d.modifying()
-                    && let Some(i) = d.new_from_keyboard(t)
+                if d.can_create_desks()
+                    && !d.are_desks_being_modified()
+                    && let Some(desk) = d.new_desk(Change::Keyboard, "")
                 {
-                    d.activate_new_shortcut(t, i)
+                    d.activate_desk(t, &desk, Switch::NewDeskShortcut)
                 }
             }
             DesksRemoveCurrentDesk => {
@@ -445,16 +421,16 @@ impl AcceleratorController {
                 {
                     return;
                 }
-                if d.can_remove() && !d.modifying() {
-                    d.remove_active_from_keyboard(t)
+                if d.can_remove_desks() && !d.are_desks_being_modified() {
+                    d.remove_desk(t, &d.active_desk(), Change::Keyboard)
                 }
             }
             DesksToggleAssignToAllDesks => {
                 if let Some(w) = self
                     .target()
-                    .filter(|w| d.belongs_to_active(w) || d.on_all(w))
+                    .filter(|w| d.belongs_to_active_desk(w) || d.is_visible_on_all_desks(w))
                 {
-                    d.set_on_all(t, &w, !d.on_all(&w))
+                    d.set_visible_on_all_desks(t, &w, !d.is_visible_on_all_desks(&w))
                 }
             }
             _ => {}

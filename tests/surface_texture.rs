@@ -554,7 +554,7 @@ fn source_shell_panel_texture_reuses_actual_gpu_texture_without_cpu_copy() {
     let surface = tree.create_surface();
     let (_context, _target, mut renderer) = native_renderer(Size::new(8, 8));
     let size = Size::new(4, 3);
-    let panel = Rc::new(RefCell::new(PanelBuffer::<GlTexture>::new(size)));
+    let panel = Rc::new(RefCell::new(PanelBuffer::<dyn Texture>::new(size)));
     let adapter: Rc<dyn SurfaceBuffer> = ShellPanelBuffer::new(panel.clone());
     attach(&mut tree, surface, &adapter);
     assert!(!tree.update_surface_texture(surface, &mut renderer));

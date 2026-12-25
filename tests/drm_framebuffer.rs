@@ -3832,8 +3832,17 @@ fn source_output_prepare_renders_real_shm_pixels_and_native_frame_feedback() {
 }
 
 #[test]
-#[allow(unsafe_code)]
 fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
+    source_scene_draw_host_fixture(false);
+}
+
+#[test]
+fn source_scene_draw_host_produces_content_before_upload_and_submit() {
+    source_scene_draw_host_fixture(true);
+}
+
+#[allow(unsafe_code)]
+fn source_scene_draw_host_fixture(produce_first: bool) {
     use glow::HasContext;
     use lawn_compositor::{
         backend::drm::{
@@ -3938,19 +3947,21 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
             }]);
             let id = tree.create_surface();
             tree.set_surface_position(id, Point::new(SIZE.width + 6, 5));
-            let surface = tree.surface_mut(id).unwrap();
-            surface.attach(Some(&buffer), Point::default());
-            let done = done.clone();
-            surface.request_frame_callback(move |time| {
-                if time.is_some() {
-                    done.set(done.get() + 1);
-                }
-            });
-            let feedback = feedback.clone();
-            surface.request_presentation_callback(move |result| {
-                feedback.borrow_mut().push(result.valid())
-            });
-            tree.commit(id);
+            if !produce_first {
+                let surface = tree.surface_mut(id).unwrap();
+                surface.attach(Some(&buffer), Point::default());
+                let done = done.clone();
+                surface.request_frame_callback(move |time| {
+                    if time.is_some() {
+                        done.set(done.get() + 1);
+                    }
+                });
+                let feedback = feedback.clone();
+                surface.request_presentation_callback(move |result| {
+                    feedback.borrow_mut().push(result.valid())
+                });
+                tree.commit(id);
+            }
             id
         })
         .unwrap();
@@ -3963,6 +3974,8 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     let untinted = Rc::new(RefCell::<Vec<[u8; 4]>>::new(Vec::new()));
     let cursor_tints = Rc::new(RefCell::new(Vec::new()));
     let native_cursor = Rc::new(RecordingNativeCursor::default());
+    let produced = Rc::new(Cell::new(0));
+    let pending = Rc::new(Cell::new(produce_first));
     let (f, bound) =
         NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
             driver.install_cursor(DrmCursor::create(native_cursor.clone(), CRTC));
@@ -3984,6 +3997,36 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
                 model,
                 Rc::new(SceneDrawSettings::default()),
                 SceneDrawCallbacks {
+                    producer_pending: Some(Rc::new({
+                        let pending = pending.clone();
+                        move |_| pending.get()
+                    })),
+                    produce_content: Some(Rc::new({
+                        let pending = pending.clone();
+                        let produced = produced.clone();
+                        let buffer = buffer.clone();
+                        let done = done.clone();
+                        let feedback = feedback.clone();
+                        move |tree, renderer| {
+                            assert!(renderer.in_frame());
+                            produced.set(produced.get() + 1);
+                            if pending.replace(false) {
+                                let surface = tree.surface_mut(id).unwrap();
+                                surface.attach(Some(&buffer), Point::default());
+                                let done = done.clone();
+                                surface.request_frame_callback(move |time| {
+                                    if time.is_some() {
+                                        done.set(done.get() + 1);
+                                    }
+                                });
+                                let feedback = feedback.clone();
+                                surface.request_presentation_callback(move |result| {
+                                    feedback.borrow_mut().push(result.valid())
+                                });
+                                tree.commit(id);
+                            }
+                        }
+                    })),
                     output_rendered: Some(Rc::new({
                         let untinted = untinted.clone();
                         move |renderer| {
@@ -4026,6 +4069,8 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     assert!(captured.borrow().is_empty());
     assert!(f.runtime.enable().unwrap());
     assert_eq!(*captured.borrow(), [[255, 0, 0, 255]]);
+    assert_eq!(produced.get(), 1);
+    assert!(!pending.get());
     assert_eq!(done.get(), 1);
     assert!(feedback.borrow().is_empty());
     f.flip(1, 1);
@@ -4037,6 +4082,12 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     }));
     assert_eq!(native_cursor.last_pixel(), [255; 4]);
     assert_eq!(*feedback.borrow(), [true]);
+    // The content producer's commit legitimately requests another repaint.
+    // Its first prepared frame already proved native upload and presentation.
+    // The independent precommitted case below checks unchanged-frame tinting.
+    if produce_first {
+        return;
+    }
     assert!(!binding.begin_frame(&scene, 123_500_000, false, false));
     assert_eq!(*timestamps.borrow(), [123.5]);
     assert!(binding.begin_frame(&scene, 124_000_000, true, false));
@@ -4077,6 +4128,7 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     assert_eq!(cursor_tints.borrow()[2], ColorTransform::default());
     assert_eq!(native_cursor.last_pixel(), [255; 4]);
     f.flip(3, 3);
+    assert_eq!(produced.get(), 3);
     assert_eq!(renderer.borrow().state().frame_time, -1.);
     assert_eq!(renderer.borrow().state().frame_period, 0.);
 }

@@ -188,3 +188,63 @@ impl LevelSlider {
         }
     }
 }
+/// The held knob lens uses the existing compositor's backdrop capture. No
+/// texture generation, shader, new renderer, or GPU copy path is added.
+use crate::render::{
+    damage::lens_bend,
+    glass::{BackdropItem, GlassParams},
+};
+use lawn_toolkit::base::geometry::RectF;
+pub const LIFT_DURATION_MS: u64 = 150;
+pub const LIFTED_SCALE: f64 = 1.5;
+pub const LINE_LIFTED_SCALE: f64 = 1.6;
+pub fn knob_glass_params(side: f64) -> GlassParams {
+    let bevel = (side / 2.) as f32;
+    let mut glass = GlassParams {
+        enabled: true,
+        ignores_opaque_backdrop: true,
+        blur_sigma: 0.,
+        bevel,
+        depth: (f64::from(bevel) * 16. / 14.) as f32,
+        displacement: 10.,
+        chroma: 0.02,
+        saturation: 1.,
+        rim: 1.,
+        tint_alpha: 0.,
+        ..Default::default()
+    };
+    glass.sample_reach = lens_bend(&glass).ceil() as f32 + 2.;
+    glass
+}
+pub fn knob_glass(
+    knob: RectF,
+    line: bool,
+    lift: f64,
+    knob_opacity: f64,
+    visible: bool,
+) -> Option<BackdropItem> {
+    if lift <= 0. || !visible {
+        return None;
+    }
+    let lifted = if line {
+        LINE_LIFTED_SCALE
+    } else {
+        LIFTED_SCALE
+    };
+    let grow = 1. + (lifted - 1.) * lift;
+    let width = knob.width() * grow;
+    let height = knob.height() * grow;
+    Some(BackdropItem {
+        rect: RectF::new(
+            knob.x() + (knob.width() - width) / 2.,
+            knob.y() + (knob.height() - height) / 2.,
+            width,
+            height,
+        ),
+        radius: height / 2.,
+        circular: true,
+        opacity: (lift * if line { knob_opacity } else { 1. }) as f32,
+        glass: Some(knob_glass_params(knob.height() * lifted)),
+        ..Default::default()
+    })
+}

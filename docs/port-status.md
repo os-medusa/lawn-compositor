@@ -3340,3 +3340,26 @@ a physical GPU or live desktop claim.
 
 Third parallel wave verified 254 combined targeted cases; PanelTexture passed
 two native Mesa cases. Full-suite check is the publication gate.
+
+## Stage 264 — Fourth parallel source wave
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| XWayland 8–11 | src/xwayland | Native XFixes/Composite/Shape/Sync/Res/Render startup, root XSETTINGS/ARGB cursor, native X11 surface serial and Wayland commit association, window configure/ICCCM gravity and EWMH root properties from real WM. |
+| Notifications 2–3; ControlCenter 2 | src/shell/{notification,controlcenter} | Native synthetic peer services and actual protected surface role; source timing/lifecycle/settings/tile policies. Actual desktop services and widget rendering pending. |
+| Launchpad 2–5 | src/shell/launchpad | Source search, synchronized folder/cell model, navigation, wallpaper, DBus and page geometry. |
+| MenuBar 1–4 and Decoration 1 | src/shell/menubar; src/decoration | Real isolated DBusMenu, GTK menu and registrar protocols plus source ApplicationMenu/native WM sources; source decoration font/caption/theme. |
+| Accelerator stage 7 | src/accelerators; src/wm; src/input | Actual existing Desk/Overview controller linkage with source shortcut dispatch without independent policy. |
+
+The fourth wave passed all-target check and 154 combined target tests; the
+full suite remains publication gate.
+
+## Stages 262–263 — Embedded panel surface and output prepare
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| Source ShellWindow::produceFrame / PanelBuffer | src/shell/shell_window_surface.rs; shell_window_frame.rs; src/compositor/shell_buffer.rs | Actual PanelTexture shared renderer texture committed to existing surface and viewport, preserves buffer identity/damage and hides safely. Native Mesa pixel test and surface regressions. |
+| Source Compositor::updateTextures / output prepare | src/display/output_frame_binding.rs; src/backend/drm/scene_output_host.rs | Actual native renderer's producer callback before surface upload and frame submission, once per prepared frame. Controlled KMS and real Mesa output/callback/presentation regression, including first buffer created during prepare. |
+
+Focused 22 cases passed; actual GPUI embedded backend remains a dependency
+boundary, not simulated as a completed desktop.

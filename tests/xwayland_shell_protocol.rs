@@ -27,6 +27,8 @@ use wayland_client::{
 use wayland_protocols::xwayland::shell::v1::client::{
     xwayland_shell_v1 as shell, xwayland_surface_v1 as surface,
 };
+#[path = "support/xwm_wire.rs"]
+mod xwm_wire;
 struct Peer;
 impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for Peer {
     fn event(
@@ -140,11 +142,53 @@ fn commit_timing_and_wrapper_lifetime() {
     let matched = Rc::new(RefCell::new(None));
     let m = matched.clone();
     f.assoc.borrow_mut().associated = Some(Box::new(move |x, s| *m.borrow_mut() = Some((x, s))));
-    assert!(
-        f.assoc
-            .borrow_mut()
-            .add_window(SurfaceAssociation::serial(7, 9), 77)
-    );
+    // The serial's other half comes from the private libxcb fd, rather
+    // than a direct table insertion. A client SendEvent is not a server serial.
+    {
+        use lawn_compositor::xwayland::{
+            xwm_loop::XwmLoop, xwm_replies::NativeConnection, xwm_roots::window_serial,
+        };
+        use std::io::Write;
+        use x11rb::{
+            protocol::{Event, xproto::ClientMessageEvent},
+            x11_utils::Serialize,
+        };
+        let (app, mut peer) = UnixStream::pair().unwrap();
+        let (close, hold) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            xwm_wire::begin(&mut peer);
+            let real = ClientMessageEvent::new(32, 77, 4242u32, [7, 9, 0, 0, 0]);
+            let mut client = ClientMessageEvent::new(32, 77, 4242u32, [8, 9, 0, 0, 0]);
+            client.response_type |= 0x80;
+            peer.write_all(&client.serialize()).unwrap();
+            peer.write_all(&real.serialize()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let p = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
+        let a = f.assoc.clone();
+        let driver = XwmLoop::attach(
+            p.clone(),
+            f._main.event_loop().clone(),
+            move |e| {
+                let Event::ClientMessage(e) = e else {
+                    return Ok(());
+                };
+                assert!(window_serial(&mut a.borrow_mut(), e.window == 77, 4242, e));
+                Ok(())
+            },
+            || {},
+            |err| panic!("XWM fd failed: {err}"),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while matched.borrow().is_none() {
+            f._main.event_loop().dispatch().unwrap();
+            assert!(Instant::now() < until);
+        }
+        drop((driver, p));
+        close.send(()).unwrap();
+        worker.join().unwrap();
+    }
     assert_eq!(*matched.borrow(), Some((77, id)));
     go.send(()).unwrap();
     assert_eq!(f.recv(&rx), 5);

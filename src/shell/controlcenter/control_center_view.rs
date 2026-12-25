@@ -168,6 +168,31 @@ impl ControlCenterView {
     pub fn state(&self) -> ViewState {
         self.state.borrow().clone()
     }
+    pub fn connection_target(&self) -> f64 {
+        if self.separate
+            || !self.state.borrow().cards.iter().any(|c| {
+                c.visible && matches!(c.tile, Tile::Wireless | Tile::Bluetooth | Tile::Ethernet)
+            })
+        {
+            0.
+        } else {
+            super::control_center_layout::ROW_STEP
+        }
+    }
+    pub fn layout(
+        &self,
+        measurements: super::control_center_layout::Measurements,
+        connection_extent: f64,
+        scale: f64,
+    ) -> super::control_center_layout::CenterLayout {
+        super::control_center_layout::layout(
+            &self.state.borrow(),
+            self.separate,
+            measurements,
+            connection_extent,
+            scale,
+        )
+    }
     pub fn separate(&self) -> bool {
         self.separate
     }

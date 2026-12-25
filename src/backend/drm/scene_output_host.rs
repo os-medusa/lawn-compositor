@@ -9,6 +9,7 @@ use super::{
     scanout_controller::ScanoutController,
 };
 use crate::{
+    compositor::sub_surface::SurfaceHierarchy,
     display::output_frame_binding::{OutputFrameBinding, OutputRenderColor},
     render::{
         color_description::OutputColorMode, color_transform::ColorTransform,
@@ -87,6 +88,7 @@ impl<D: AsFd + 'static> CompositedTarget for GbmCompositedTarget<D> {
 #[derive(Default)]
 pub struct SceneDrawCallbacks {
     pub producer_pending: Option<Rc<dyn Fn(Rect) -> bool>>,
+    pub produce_content: Option<Rc<dyn Fn(&mut SurfaceHierarchy, &mut EglRenderer)>>,
     pub capture_pending: Option<Rc<dyn Fn(&str) -> bool>>,
     pub scanout_planner: Option<Rc<dyn Fn(Size, usize, OutputRenderColor) -> OverlayPlan>>,
     pub output_rendered: Option<Rc<dyn Fn(&mut EglRenderer)>>,
@@ -201,12 +203,17 @@ impl OutputDrawHost for SceneOutputDrawHost {
         let result = (|| {
             if !*prepared {
                 binding
-                    .prepare_renderer(
+                    .prepare_renderer_with_content(
                         req.frame,
                         req.sample_time,
                         &self.scene,
                         &mut *renderer,
                         color,
+                        |tree, renderer| {
+                            if let Some(produce) = &self.callbacks.produce_content {
+                                produce(tree, renderer);
+                            }
+                        },
                     )
                     .ok()?;
                 *prepared = true;

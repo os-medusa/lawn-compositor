@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 // Source AppMenusModel rows, native desktop selection and key-equivalent
 // behavior. Actual popup views and bus-imported menus are separate.
-use super::application_menu::ApplicationMenu;
+use super::{
+    application_menu::ApplicationMenu,
+    menu_popup::{MenuPopup, PopupMenu, ShortcutText},
+};
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
@@ -31,7 +34,7 @@ use lawn_toolkit::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -67,7 +70,12 @@ pub struct AppMenusModel {
     pub rows_changed: Signal<()>,
     pub switched: Signal<()>,
     pub key_activated: Signal<usize>,
+    pub activation_requested: Signal<usize>,
     pub key_released: Signal<()>,
+    pub menu_closed: Signal<()>,
+    popups: RefCell<BTreeMap<i32, (Rc<MenuPopup>, Subscription)>>,
+    shortcut_text: RefCell<Option<ShortcutText>>,
+    icon_theme: RefCell<String>,
 }
 fn same_menu(a: &Option<Rc<dyn MenuModel>>, b: &Option<Rc<dyn MenuModel>>) -> bool {
     match (a, b) {
@@ -104,7 +112,12 @@ impl AppMenusModel {
             rows_changed: Signal::default(),
             switched: Signal::default(),
             key_activated: Signal::default(),
+            activation_requested: Signal::default(),
             key_released: Signal::default(),
+            menu_closed: Signal::default(),
+            popups: Default::default(),
+            shortcut_text: Default::default(),
+            icon_theme: RefCell::new(lawn_toolkit::ui::theme::Theme::default().icon_theme),
         });
         this.rows_timer.set_single_shot(true);
         let weak = this.this.clone();
@@ -119,6 +132,20 @@ impl AppMenusModel {
             .push(this.application.switched.connect(move |_| {
                 if let Some(model) = weak.upgrade() {
                     model.update_shown();
+                }
+            }));
+        let weak = this.this.clone();
+        this.subscriptions
+            .borrow_mut()
+            .push(this.application.activation_requested.connect(move |id| {
+                if let Some(m) = weak.upgrade() {
+                    if same_menu(&m.shown_menu(), &m.application.menu()) {
+                        for (i, row) in m.rows().iter().enumerate() {
+                            if row.kind != Kind::User && row.id == id {
+                                m.activation_requested.emit(i);
+                            }
+                        }
+                    }
                 }
             }));
         let weak = this.this.clone();
@@ -252,16 +279,16 @@ impl AppMenusModel {
         } else {
             self.application.menu()
         };
-        let previous = if !same_menu(&shown, &self.shown.borrow()) {
+        let (mut previous, mut previous_popups) = (None, BTreeMap::new());
+        if !same_menu(&shown, &self.shown.borrow()) {
             self.shown_subscriptions.borrow_mut().clear();
-            let previous = self.shown.replace(shown);
+            previous = self.shown.replace(shown);
             self.watch_shown();
-            previous
-        } else {
-            None
-        };
+            previous_popups = self.popups.take();
+        }
         self.clear_held_key();
         self.switched.emit(());
+        drop(previous_popups);
         drop(previous);
         self.update_rows();
     }
@@ -331,9 +358,100 @@ impl AppMenusModel {
         if *self.rows.borrow() == rows {
             return;
         }
-        self.rows.replace(rows);
+        let previous = self.rows.replace(rows);
+        let old = self.popups.take();
+        let current = self.rows();
+        let (mut kept, mut removed) = (BTreeMap::new(), Vec::new());
+        for (id, p) in old {
+            if current
+                .iter()
+                .any(|row| row.kind != Kind::User && row.id == id)
+            {
+                kept.insert(id, p);
+            } else {
+                removed.push((id, p));
+            }
+        }
+        let mut gone = Vec::new();
+        for (id, p) in removed {
+            let next = if p.0.menu().is_open() {
+                previous
+                    .iter()
+                    .position(|r| r.kind != Kind::User && r.id == id)
+                    .and_then(|ix| {
+                        let r = &previous[ix];
+                        let fits = |idx: usize| {
+                            current.get(idx).is_some_and(|v| {
+                                v.kind == r.kind
+                                    && v.title == r.title
+                                    && v.id >= 0
+                                    && !kept.contains_key(&v.id)
+                                    && self.has_menu(idx)
+                            })
+                        };
+                        if fits(ix) {
+                            Some(current[ix].id)
+                        } else {
+                            (0..current.len()).find(|i| fits(*i)).map(|i| current[i].id)
+                        }
+                    })
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                p.0.rebind(next);
+                kept.insert(next, p);
+            } else {
+                gone.push(p);
+            }
+        }
+        self.popups.replace(kept);
         self.clear_held_key();
         self.rows_changed.emit(());
+        drop(gone);
+    }
+    pub fn set_shortcut_text(&self, shortcut: Option<ShortcutText>) {
+        self.shortcut_text.replace(shortcut);
+    }
+    pub fn set_icon_theme(&self, theme: String) {
+        self.icon_theme.replace(theme.clone());
+        for (p, _) in self.popups.borrow().values() {
+            p.set_icon_theme(theme.clone());
+        }
+    }
+    /// Imported and native exported menu popups are stable while open.
+    /// Local user/application fallback menus are provided by the bar host.
+    pub fn imported_popup_at(&self, row: usize) -> Option<Rc<MenuPopup>> {
+        let r = self.rows.borrow().get(row)?.clone();
+        if r.kind == Kind::User || r.id < 0 || !self.has_menu(row) {
+            return None;
+        }
+        if let Some((p, _)) = self.popups.borrow().get(&r.id) {
+            return Some(p.clone());
+        }
+        let menu = self.shown_menu()?;
+        let popup = MenuPopup::new(menu, r.id, self.shortcut_text.borrow().clone());
+        popup.set_icon_theme(self.icon_theme.borrow().clone());
+        let w = self.this.clone();
+        let closed = popup.closed().connect(move |_| {
+            if let Some(m) = w.upgrade() {
+                m.menu_closed.emit(());
+            }
+        });
+        self.popups
+            .borrow_mut()
+            .insert(r.id, (popup.clone(), closed));
+        Some(popup)
+    }
+    pub fn row_of_popup(&self, menu: &Rc<PopupMenu>) -> Option<usize> {
+        let popups = self.popups.borrow();
+        self.rows.borrow().iter().position(|r| {
+            r.kind != Kind::User
+                && r.id >= 0
+                && popups
+                    .get(&r.id)
+                    .is_some_and(|(p, _)| Rc::ptr_eq(p.menu(), menu))
+        })
     }
     pub fn has_menu(&self, row: usize) -> bool {
         let Some(row) = self.rows.borrow().get(row).cloned() else {

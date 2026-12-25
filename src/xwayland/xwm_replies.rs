@@ -1,7 +1,12 @@
+// Copyright 2017 The ChromiumOS Authors
+// Copyright 2021 The ChromiumOS Authors
+// Use of this source code is governed by the BSD license in LICENSE.sommelier.
+// Upstream: chromiumos/platform2/vm_tools/sommelier/{sommelier,sommelier-window}.cc
+// Revision: aa8a57908bdcff297e229679dc3240b1b108f57e
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-// Port of Xwm::reply and the FIFO reply phase of Xwm::drain in src/xwayland/xwm.cpp.
+// Port of Xwm::reply and the budgeted event/reply/queued-event phases of Xwm::drain in src/xwayland/xwm.cpp.
 // libxcb owns the connection and wire buffers; x11rb owns protocol request serialization
 // and reply parsing. Never call a blocking reply() on the compositor thread.
 use libloading::Library;
@@ -14,13 +19,22 @@ use std::{
     os::unix::net::UnixStream,
     ptr::{self, NonNull},
 };
-use x11rb::{cookie::Cookie, errors::ConnectionError, x11_utils::TryParse, xcb_ffi::XCBConnection};
+use x11rb::{
+    connection::{Connection, RequestConnection},
+    cookie::Cookie,
+    errors::{ConnectionError, ParseError},
+    protocol::{Event, xproto::GE_GENERIC_EVENT},
+    x11_utils::TryParse,
+    xcb_ffi::XCBConnection,
+};
 type Connect = unsafe extern "C" fn(libc::c_int, *mut c_void) -> *mut c_void;
 type HasError = unsafe extern "C" fn(*mut c_void) -> libc::c_int;
 type Disconnect = unsafe extern "C" fn(*mut c_void);
 type Poll =
     unsafe extern "C" fn(*mut c_void, u64, *mut *mut c_void, *mut *mut c_void) -> libc::c_int;
+type PollQueued = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 struct Api {
+    poll_queued: PollQueued,
     connect: Connect,
     has_error: HasError,
     disconnect: Disconnect,
@@ -35,6 +49,9 @@ impl Api {
         unsafe {
             let lib = Library::new("libxcb.so.1").map_err(io::Error::other)?;
             Ok(Self {
+                poll_queued: *lib
+                    .get(b"xcb_poll_for_queued_event\0")
+                    .map_err(io::Error::other)?,
                 connect: *lib.get(b"xcb_connect_to_fd\0").map_err(io::Error::other)?,
                 has_error: *lib
                     .get(b"xcb_connection_has_error\0")
@@ -52,11 +69,32 @@ struct Allocation(NonNull<c_void>);
 impl Drop for Allocation {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: xcb_poll_for_reply64 yields distinct caller-owned malloc allocations.
+        // SAFETY: libxcb returns caller-owned malloc allocations for replies, errors and events.
         unsafe { libc::free(self.0.as_ptr()) }
     }
 }
 impl Allocation {
+    #[allow(unsafe_code)]
+    fn event(&mut self, connection: &XCBConnection) -> Result<Event, ParseError> {
+        // SAFETY: all libxcb events have 32 bytes of wire header, then a
+        // full_sequence u32. For XGE only, libxcb allocates the complete wire
+        // payload after that u32. Match x11rb XCBConnection::wrap_event,
+        // using overlap-safe copy and exclusive allocation ownership.
+        unsafe {
+            let p = self.0.as_ptr().cast::<u8>();
+            let mut len = 32;
+            if *p & 0x7f == GE_GENERIC_EVENT {
+                let words = ptr::read_unaligned(p.add(4).cast::<u32>()) as usize;
+                let n = words
+                    .checked_mul(4)
+                    .filter(|n| *n <= isize::MAX as usize - 36)
+                    .ok_or(ParseError::ConversionFailed)?;
+                ptr::copy(p.add(36), p.add(32), n);
+                len += n;
+            }
+            connection.parse_event(std::slice::from_raw_parts(p, len))
+        }
+    }
     #[allow(unsafe_code)]
     fn reply(&self) -> Option<&[u8]> {
         // SAFETY: libxcb has received and allocated a complete standard X11
@@ -89,6 +127,21 @@ pub struct Drain {
     pub delivered: usize,
     pub reschedule: bool,
 }
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EventDrain {
+    pub events: usize,
+    pub replies: usize,
+    pub queued: usize,
+    /// The owning event loop schedules another invocation at zero delay.
+    pub reschedule: bool,
+}
+struct Reset<'a>(&'a Cell<bool>);
+impl Drop for Reset<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub struct NativeConnection {
     connection: XCBConnection,
     api: Api,
@@ -117,6 +170,9 @@ impl NativeConnection {
                 .map_err(io::Error::other)?;
             Ok(Self { connection, api })
         }
+    }
+    pub(crate) fn wire(&self) -> &XCBConnection {
+        &self.connection
     }
     pub fn into_pump(self) -> ReplyPump {
         ReplyPump {
@@ -156,18 +212,64 @@ impl ReplyPump {
         });
         Ok(())
     }
-    #[allow(unsafe_code)]
-    pub fn drain_replies(&self) -> Drain {
+    fn enter(&self) -> Option<Reset<'_>> {
         if self.draining.replace(true) {
+            None
+        } else {
+            Some(Reset(&self.draining))
+        }
+    }
+    pub fn drain_replies(&self) -> Drain {
+        let Some(_reset) = self.enter() else {
             return Drain::default();
+        };
+        self.replies()
+    }
+    /// Poll only libxcb's already-read event queue: reply polling and
+    /// flushing may consume data from the fd without another readiness edge.
+    #[allow(unsafe_code)]
+    fn poll_queued(&self) -> Result<Option<Event>, ConnectionError> {
+        // SAFETY: the XCBConnection is live and owns this connection; non-null
+        // results are transferred into Allocation, which frees exactly once.
+        let raw = unsafe { (self.api.poll_queued)(self.connection.get_raw_xcb_connection()) };
+        NonNull::new(raw)
+            .map(|p| Allocation(p).event(&self.connection))
+            .transpose()
+            .map_err(Into::into)
+    }
+    /// Xwm::drain. The middle hook checks readiness and output/workarea changes.
+    /// A returned connection error is terminal (disable the notifier); a
+    /// saturated budget is rescheduled, never dispatched recursively.
+    pub fn drain(
+        &self,
+        mut event: impl FnMut(&Event) -> Result<(), ConnectionError>,
+        roots: impl FnOnce(),
+    ) -> Result<EventDrain, ConnectionError> {
+        let Some(_reset) = self.enter() else {
+            return Ok(EventDrain::default());
+        };
+        let mut out = EventDrain::default();
+        while out.events < 256 {
+            let Some(e) = self.connection.poll_for_event()? else {
+                break;
+            };
+            event(&e)?;
+            out.events += 1;
         }
-        struct Reset<'a>(&'a Cell<bool>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
+        let replies = self.replies();
+        out.replies = replies.delivered;
+        roots();
+        while out.queued < 256 {
+            self.connection.flush()?;
+            let Some(e) = self.poll_queued()? else { break };
+            event(&e)?;
+            out.queued += 1;
         }
-        let _reset = Reset(&self.draining);
+        out.reschedule = out.events == 256 || replies.reschedule || out.queued == 256;
+        Ok(out)
+    }
+    #[allow(unsafe_code)]
+    fn replies(&self) -> Drain {
         let mut n = 0;
         while n < 256 {
             let Some(seq) = self.queue.borrow().front().map(|p| p.sequence) else {

@@ -101,6 +101,7 @@ pub struct NotificationServer {
     endpoint: RefCell<Option<LocalEndpoint<Self>>>,
     settings_ready: RefCell<Subscription>,
     calls: RefCell<BTreeMap<u64, Slot>>,
+    relaunch_entries: RefCell<BTreeMap<u64, DesktopEntryPtr>>,
     next_call: Cell<u64>,
     next_id: Cell<u32>,
     last: RefCell<Notification>,
@@ -274,6 +275,7 @@ impl NotificationServer {
             endpoint: Default::default(),
             settings_ready: Default::default(),
             calls: Default::default(),
+            relaunch_entries: Default::default(),
             next_call: Cell::new(1),
             next_id: Cell::new(1),
             last: Default::default(),
@@ -448,10 +450,10 @@ impl NotificationServer {
         let local = self.local();
         let call = self.call_token();
         let slot = bus.spawn(async move {
-            let pid = proxy
+            let reply = proxy
                 .call::<_, u32>("GetConnectionUnixProcessID", &(sender,))
-                .await
-                .unwrap_or(0);
+                .await;
+            let pid = reply.unwrap_or(0);
             local.post(move |s| {
                 s.calls.borrow_mut().remove(&call);
                 s.sender_resolved(token, i64::from(pid));
@@ -645,7 +647,6 @@ impl NotificationServer {
         let Some(entry) = sender.entry else {
             return;
         };
-        let entry_id = entry.id.clone();
         let service = sender.service;
         let argument = format!(
             "cutefish-notification:{}?action={}",
@@ -659,6 +660,7 @@ impl NotificationServer {
         );
         let local = self.local();
         let call = self.call_token();
+        self.relaunch_entries.borrow_mut().insert(call, entry);
         let slot = bus.spawn(async move {
             let has = proxy
                 .call::<_, bool>("NameHasOwner", &(service,))
@@ -666,9 +668,10 @@ impl NotificationServer {
                 .unwrap_or(true);
             local.post(move |s| {
                 s.calls.borrow_mut().remove(&call);
+                let entry = s.relaunch_entries.borrow_mut().remove(&call);
                 if !has
                     && let Some(launcher) = &s.launcher
-                    && let Some(entry) = s.apps.by_id(&entry_id)
+                    && let Some(entry) = entry
                 {
                     launcher.launch(&entry, &[argument], |_| {});
                 }
@@ -688,3 +691,7 @@ impl Drop for NotificationServer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "notification_server_tests.rs"]
+mod tests;

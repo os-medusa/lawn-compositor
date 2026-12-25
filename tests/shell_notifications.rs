@@ -646,3 +646,348 @@ fn pending_close_and_fifo_resolution_before_settings_ready() {
     assert!(!s.is_open(first));
     assert_eq!(n.banners().notifications()[0].id, second);
 }
+
+#[test]
+fn native_frame_registry_curve_and_banner_timeouts_stack_hover() {
+    use lawn_compositor::shell::notification::{
+        notification_motion::{MOTION_DURATION, Tween, motion_easing, out_cubic},
+        notification_popups::{Banner, NotificationPopups},
+    };
+    use lawn_toolkit::{
+        base::geometry::{Point, Rect},
+        ui::frame_client::FrameClients,
+    };
+    assert_eq!(motion_easing(0.), 0.);
+    assert_eq!(motion_easing(1.), 1.);
+    assert!((motion_easing(0.2) - 0.5960).abs() < 1e-3);
+    assert!((motion_easing(0.5) - 0.9341).abs() < 1e-3);
+    assert!((out_cubic(0.5) - 0.875).abs() < 1e-9);
+    let frames = FrameClients::new(|| {});
+    let tween = Tween::new(Some(&frames), MOTION_DURATION, motion_easing);
+    tween.snap(50.);
+    tween.set_target(150., true);
+    frames.tick(1_000_000_000);
+    assert_eq!(tween.value(), 50.);
+    frames.tick(1_190_000_000);
+    assert!(tween.value() > 143. && tween.value() < 144.);
+    frames.tick(1_380_000_000);
+    assert_eq!(tween.value(), 150.);
+    assert!(!tween.is_ticking());
+    let f = Fixture::new(None, None);
+    let e = f.ev.clone();
+    let m = f.n.banners().clone();
+    let frames_ref = frames.clone();
+    let popups = NotificationPopups::new(
+        &f.ev,
+        f.n.banners().clone(),
+        Rc::new(move |n| Banner::new(&e, m.clone(), n, Some(&frames_ref), 150)),
+    );
+    popups.set_work_area(Some(Rect::new(0, 32, 1440, 840)));
+    f.ev.dispatch().unwrap();
+    let s = f.n.server();
+    let short = s.notify(
+        ":1.60",
+        Request {
+            summary: "Short".into(),
+            expire_timeout: 1000,
+            ..Default::default()
+        },
+    );
+    let long = s.notify(
+        ":1.60",
+        Request {
+            summary: "Long".into(),
+            expire_timeout: 9000,
+            ..Default::default()
+        },
+    );
+    let sticky = s.notify(
+        ":1.60",
+        Request {
+            summary: "Sticky".into(),
+            expire_timeout: 0,
+            ..Default::default()
+        },
+    );
+    let critical = s.notify(
+        ":1.60",
+        Request {
+            summary: "Critical".into(),
+            hints: HashMap::from([("urgency".into(), OwnedValue::from(2u8))]),
+            ..Default::default()
+        },
+    );
+    f.until(|| popups.banners().len() == 4);
+    let rows = popups.banners();
+    assert_eq!(
+        rows.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        [short, long, sticky, critical]
+    );
+    assert_eq!(rows[0].timeout(), Duration::from_secs(3));
+    assert_eq!(rows[1].timeout(), Duration::from_secs(9));
+    assert_eq!(rows[2].timeout(), Duration::ZERO);
+    assert_eq!(rows[3].timeout(), Duration::ZERO);
+    assert_eq!(rows[3].stack_position(), Point::new(1072, 40));
+    assert_eq!(rows[3].window_position(), Point::new(1057, 30));
+    assert!(!rows[0].is_shown());
+    assert!(!rows[0].is_timer_running());
+    assert!(rows[1].is_shown());
+    assert!(rows[1].is_timer_running());
+    rows[1].set_hovered_with_close(true);
+    assert!(!rows[1].is_timer_running());
+    rows[1].set_hovered_with_close(false);
+    assert!(rows[1].is_timer_running());
+    rows[3].click_close();
+    f.until(|| popups.banners().len() == 3);
+    assert!(rows[0].is_shown());
+    assert!(rows[0].is_timer_running());
+    rows[0].set_hovered_with_close(true);
+    assert!(!rows[0].is_timer_running());
+    rows[0].set_hovered_with_close(false);
+    f.until(|| popups.banners().len() == 2);
+    assert!(f.n.history().notifications().iter().any(|n| n.id == short));
+}
+#[test]
+fn centre_collapses_fans_out_and_commits_pending_removals() {
+    use lawn_compositor::shell::notification::notification_centre::{
+        NotificationCentre, placement_for,
+    };
+    use lawn_toolkit::base::geometry::{Point, Rect};
+    let f = Fixture::new(None, None);
+    let h = f.n.history();
+    for (app, summary) in [
+        ("Mail", "Mail 1"),
+        ("Chat", "Chat 1"),
+        ("Chat", "Chat 2"),
+        ("Chat", "Chat 3"),
+    ] {
+        h.add(&Notification {
+            app_name: app.into(),
+            summary: summary.into(),
+            ..Default::default()
+        });
+    }
+    let c = NotificationCentre::new(
+        &f.ev,
+        h.clone(),
+        f.n.banners().clone(),
+        Rc::new(|_, d| if d { 140. } else { 80. }),
+    );
+    let r = placement_for(
+        Some(Rect::new(0, 0, 1440, 960)),
+        Rect::new(0, 32, 1440, 840),
+        Point::new(1320, 32),
+    );
+    assert_eq!(r, Rect::new(1036, 32, 404, 840));
+    c.set_view(0., 840.);
+    c.open(1, r);
+    assert!(c.is_open());
+    assert!(f.n.banners().banners_suppressed());
+    let rows = c.rows();
+    assert_eq!(rows[0].notification().summary, "Chat 3");
+    assert!(rows[0].is_stacked());
+    assert_eq!(rows[0].stack_count.get(), 2);
+    assert_eq!(rows[0].peek_count(), 2);
+    assert_eq!(rows[0].target_height(), 104.);
+    assert!(!rows[1].is_shown());
+    assert_eq!(rows[3].target_y(), 116.);
+    assert_eq!(c.live_count(), 4);
+    c.set_expanded("chat", true);
+    assert!(c.is_in_motion());
+    assert_eq!(rows[0].target_y(), 48.);
+    assert!(rows[1].is_shown());
+    assert_eq!(c.group_headers().len(), 1);
+    assert!(c.group_headers()[0].shown);
+    c.set_expanded("chat", false);
+    assert!(rows[0].is_stacked());
+    c.toggle_detail(3);
+    assert!(rows[3].detailed.get());
+    c.dismiss_row(3);
+    assert!(rows[3].dismissing.get());
+    assert_eq!(h.count(), 4);
+    f.until(|| rows[3].gone.get());
+    assert_eq!(h.count(), 4);
+    f.until(|| h.count() == 3);
+    c.set_expanded("chat", true);
+    c.toggle_detail(1);
+    c.dismiss_row(1);
+    assert_eq!(h.count(), 3);
+    c.close();
+    assert_eq!(h.count(), 2);
+    assert!(!c.is_expanded("chat"));
+    assert!(!f.n.banners().banners_suppressed());
+    c.open(1, r);
+    assert!(c.rows()[0].is_stacked());
+    assert!(!c.rows()[0].detailed.get());
+    c.dismiss_all();
+    f.until(|| h.count() == 0);
+    assert_eq!(c.live_count(), 0);
+}
+
+#[test]
+fn markup_to_toolkit_spans_and_ink_and_clear_control() {
+    use lawn_compositor::shell::notification::{
+        notification_card::styled_text_spans,
+        notification_controls::{ClearButton, ClearKind, ink_is_dark, ink_on, rgba},
+    };
+    use lawn_toolkit::ui::{event::MouseButton, frame_client::FrameClients, geometry::Color};
+    let link = Color {
+        r: 1,
+        g: 2,
+        b: 3,
+        a: 255,
+    };
+    let spans = styled_text_spans(
+        "A <b>bold</b> &amp; <a href=\"x\">link</a><br/>next &#x263A;",
+        link,
+    );
+    assert_eq!(
+        spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+        "A bold & link\nnext ☺"
+    );
+    assert_eq!(spans[1].weight, 700);
+    assert_eq!(spans[1].text, "bold");
+    assert_eq!(spans[3].link, "x");
+    assert_eq!(spans[3].color.as_ref().unwrap().fixed_color(), Some(link));
+    let spans = styled_text_spans(
+        "<i>it</i><u>under</u><a href='https://e.org/a b'>go</a>",
+        link,
+    );
+    assert_eq!(spans.len(), 3);
+    assert!(spans[0].italic);
+    assert!(spans[1].underline);
+    assert!(!spans[1].italic);
+    assert_eq!(spans[2].link, "https://e.org/a b");
+    assert!(!ink_is_dark(rgba(
+        240. / 255.,
+        240. / 255.,
+        240. / 255.,
+        0.82
+    )));
+    assert!(ink_is_dark(rgba(77. / 255., 77. / 255., 77. / 255., 0.65)));
+    assert!(ink_is_dark(Color::rgb(0x2c2c2d)));
+    assert_eq!(
+        ink_on(Color::rgb(0xffffff), 0.06),
+        Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 15
+        }
+    );
+    let frames = FrameClients::new(|| {});
+    let button = ClearButton::new(ClearKind::CardClose, Some(&frames));
+    button.set_confirm(true);
+    let clicks = Rc::new(std::cell::Cell::new(0));
+    let c = clicks.clone();
+    let _sub = button.clicked.connect(move |()| c.set(c.get() + 1));
+    button.pointer_press(MouseButton::Left);
+    button.pointer_release(true);
+    assert!(button.is_armed());
+    assert_eq!(clicks.get(), 0);
+    frames.tick(1_000_000_000);
+    frames.tick(1_240_000_000);
+    assert_eq!(button.progress.value(), 1.);
+    assert_eq!(button.current_width(32.), 52.);
+    button.disarm_unless(true, false);
+    assert!(!button.is_armed());
+    button.pointer_press(MouseButton::Left);
+    button.pointer_release(true);
+    button.pointer_press(MouseButton::Left);
+    button.pointer_release(true);
+    assert_eq!(clicks.get(), 1);
+    let clear = ClearButton::new(ClearKind::Clear, None);
+    clear.pointer_enter();
+    assert!(clear.is_armed());
+    clear.pointer_leave();
+    assert!(!clear.is_armed());
+}
+
+#[test]
+fn native_banner_applies_compositor_role_glass_input_and_keeps_focus_policy() {
+    use lawn_compositor::{
+        compositor::{
+            fence_watch::SurfaceDispatcher, shell_buffer::ShellBitmapBuffer, surface::SurfaceBuffer,
+        },
+        input::seat::Seat,
+        scene::scene::Scene,
+        shell::notification::{
+            notification_controls::close_button_glass, notification_native as native,
+            notification_popups::Banner,
+        },
+        wm::{
+            types::{FocusPolicy, WindowRole},
+            window_manager::WindowManager,
+        },
+    };
+    use lawn_toolkit::{
+        base::{
+            geometry::{Point, Rect},
+            region::Region,
+        },
+        ui::geometry::RectF,
+    };
+    let f = Fixture::new(None, None);
+    let scene = Scene::default();
+    let dispatcher = SurfaceDispatcher::with_surface_container(f.ev.clone(), scene.root());
+    let seat = Seat::new();
+    let wm = WindowManager::new(dispatcher.clone(), f.ev.clone(), Some(seat.clone()));
+    let n = Notification {
+        id: 1,
+        summary: "Synthetic".into(),
+        timeout: 0,
+        ..Default::default()
+    };
+    let banner = Banner::new(&f.ev, f.n.banners().clone(), n, None, 100);
+    banner.place(Point::new(1072, 40));
+    banner.set_shown(true);
+    let mut window = dispatcher
+        .mutate(|t| {
+            wm.set_output_bounds(t, Rect::new(0, 0, 1440, 960));
+            native::create_window(t, dispatcher.clone(), wm.clone(), 500).unwrap()
+        })
+        .unwrap();
+    let surface = window.surface();
+    dispatcher
+        .mutate(|t| {
+            // A fixture's existing real bitmap buffer maps the host surface. This
+            // test exercises role and material, not actual notification pixels.
+            window.set_size(t, banner.window_size());
+            let buffer: Rc<dyn SurfaceBuffer> =
+                ShellBitmapBuffer::new(Bitmap::new(375, 110, Format::Argb32Premultiplied));
+            window.set_buffer(t, buffer, &Region::default());
+            let close = RectF {
+                x: 6.,
+                y: 6.,
+                width: 22.,
+                height: 22.,
+            };
+            native::apply_presentation(t, &mut window, &banner, "", Some(close), false);
+            assert_eq!(window.geometry(), Rect::new(1057, 30, 375, 110));
+            let w = window.window().unwrap();
+            assert_eq!(w.role(), WindowRole::Notification);
+            assert_eq!(w.focus_policy(), FocusPolicy::NoFocus);
+            assert!(seat.focused_surface().is_none());
+            let s = t.surface(surface).unwrap();
+            let items = s.background_blur_items();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].radius, 20.);
+            assert_eq!(items[1].radius, 11.);
+            assert!(items[1].circular);
+            assert_eq!(items[1].glass, Some(close_button_glass(false)));
+            let input = s.input_region().unwrap();
+            assert!(input.contains(Point::new(20, 40)));
+            assert!(input.contains(Point::new(7, 7)));
+            assert!(!input.contains(Point::new(0, 0)));
+            assert!(!s.body_shape().is_empty());
+            native::update_glass(t, &window, banner.height(), None, true);
+            let s = t.surface(surface).unwrap();
+            assert_eq!(s.background_blur_items().len(), 1);
+            assert!(!s.input_region().unwrap().contains(Point::new(7, 7)));
+            banner.set_shown(false);
+            native::apply_presentation(t, &mut window, &banner, "", None, true);
+            assert!(!window.shown());
+            assert!(window.window().is_none());
+        })
+        .unwrap();
+}

@@ -17,11 +17,11 @@ use std::{cell::RefCell, rc::Rc};
 /// remains stable until the pixel size changes, and a previously attached
 /// buffer stays alive as long as the surface/scene holds it.
 #[derive(Debug)]
-pub struct PanelBuffer<Texture> {
+pub struct PanelBuffer<Texture: ?Sized> {
     size: Size,
     texture: Option<Rc<Texture>>,
 }
-impl<Texture> PanelBuffer<Texture> {
+impl<Texture: ?Sized> PanelBuffer<Texture> {
     pub fn new(size: Size) -> Self {
         Self {
             size,

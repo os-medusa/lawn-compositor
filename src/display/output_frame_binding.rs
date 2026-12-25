@@ -209,6 +209,27 @@ impl OutputFrameBinding {
         renderer: &mut R,
         color: OutputRenderColor,
     ) -> io::Result<u64> {
+        self.prepare_renderer_with_content(
+            local_generation,
+            sample_ns,
+            scene,
+            renderer,
+            color,
+            |_, _| {},
+        )
+    }
+
+    /// Source Compositor::updateTextures: produce embedded content first;
+    /// any surface commits it generates are uploaded in this same frame.
+    pub fn prepare_renderer_with_content<R: Renderer + TextureUploader>(
+        &self,
+        local_generation: u64,
+        sample_ns: i64,
+        scene: &Scene,
+        renderer: &mut R,
+        color: OutputRenderColor,
+        produce: impl FnOnce(&mut SurfaceHierarchy, &mut R),
+    ) -> io::Result<u64> {
         self.prepare(local_generation, |token, model, tree| {
             let mut context = render_context(model, token);
             context.has_hdr_content = color.experimental_hdr_enabled
@@ -220,6 +241,7 @@ impl OutputFrameBinding {
             }
             renderer.set_output_context(context);
             renderer.state_mut().frame_time = sample_ns as f64 / 1_000_000.;
+            produce(tree, renderer);
             tree.update_surface_textures(renderer, None);
             tree.frame_submitted_for_output(model.logical_bounds(), token);
         })

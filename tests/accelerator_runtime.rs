@@ -138,6 +138,29 @@ fn subscriptions_keep_real_input_seat_filter_wm_and_auth_in_sync() {
     assert!(cfg.borrow().uses_positional_lookup());
     assert!(wm.show_desktop().is_active());
     assert!(rec.0.borrow().is_empty());
+    // The owner assembles the native non-login input chain. The actual overview
+    // consumes this otherwise unbound key; it must not reach the next handler.
+    use lawn_compositor::scene::overview_node::OverviewNode;
+    let node = scene
+        .root()
+        .add_child(OverviewNode::create(Some(Box::new(|| 0))))
+        .unwrap();
+    wm.overview().set_nodes(Some(node), None);
+    tree.mutate(|t| {
+        if wm.show_desktop().is_active() {
+            wm.show_desktop().toggle(t, false);
+        }
+        assert!(wm.overview().enter(t));
+        let n = seen.get();
+        input.on_key(t, 11, 30, true, KeyboardModifierLayout::Pc);
+        input.on_key(t, 12, 30, false, KeyboardModifierLayout::Pc);
+        assert_eq!(seen.get(), n);
+        wm.overview().exit_immediately(t);
+        input.on_key(t, 13, 30, true, KeyboardModifierLayout::Pc);
+        input.on_key(t, 14, 30, false, KeyboardModifierLayout::Pc);
+        assert_eq!(seen.get(), n + 2);
+    })
+    .unwrap();
     drop(runtime);
     assert!(Rc::ptr_eq(&input.event_sink().unwrap(), &next));
     let n = conventions.borrow().len();

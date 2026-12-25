@@ -25,6 +25,16 @@ pub const PRIVACY_PATH: &str = "/org/cutefish/Privacy";
 pub const PRIVACY_INTERFACE: &str = "org.cutefish.Privacy";
 pub const PRIVACY_STATE: &str = "/var/lib/cutefish-privacy/";
 pub const DND_SETTING: &str = "Notifications/DoNotDisturb";
+/// Shared contract for the existing NotificationSettings owner. The SessionServices
+/// adapter never opens a second settings writer; native owner supplies its state
+/// and delegates to these exact-key helpers when reading/writing its own file.
+pub fn read_do_not_disturb(settings: &lawn_toolkit::base::settings::Settings) -> bool {
+    settings.bool_value(DND_SETTING, false)
+}
+pub fn write_do_not_disturb(settings: &mut lawn_toolkit::base::settings::Settings, value: bool) {
+    settings.set_bool(DND_SETTING, value)
+}
+
 /// Mapping of the framework NetworkManager device states; the first native
 /// address of the highest-priority carrier-backed wired device wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -330,9 +340,11 @@ impl ControlCenterServices for SessionServices {
             .unwrap_or(s.network.wireless_enabled);
         s.camera_enabled = self.camera_enabled.get();
         s.microphone_enabled = self.microphone_enabled.get();
-        if let Some(source) = self.device_users_source.borrow().clone() {
-            s.device_users = source();
-        }
+        s.device_users = self
+            .device_users_source
+            .borrow()
+            .clone()
+            .map_or_else(Vec::new, |source| source());
         s
     }
     fn changed(&self) -> &Signal<()> {
@@ -351,7 +363,7 @@ impl ControlCenterServices for SessionServices {
             ServiceAction::SetMicrophoneEnabled(value) => {
                 self.call_privacy("setMicrophoneEnabled", *value)
             }
-            ServiceAction::SetBluetoothEnabled(_) if !self.clients.state().bluetooth.available => {}
+
             ServiceAction::SetBluetoothDeviceConnected { path, .. }
                 if !self
                     .clients

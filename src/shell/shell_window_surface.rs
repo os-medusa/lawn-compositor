@@ -18,10 +18,11 @@ use crate::{
     },
     input::pointer::Pointer,
     render::{
-        gl_texture::GlTexture,
         glass::{BackdropItem, GlassParams},
+        renderer::Renderer,
         texture::Texture,
     },
+    toolkit::panel_texture::{PanelFrameBackend, PanelTexture},
     wm::{
         shell_surface::{PopupGrabClient, Role, ShellSurface},
         types::{FocusPolicy, PanelBehavior, ScreenEdge, WindowRole},
@@ -52,7 +53,7 @@ use std::{
 // The source ShellWindow popup list is distinct from the native role chain:
 // hiding a host also clears the attached buffers and logical visibility.
 enum ShellBuffer {
-    Panel(Rc<ShellPanelBuffer<GlTexture>>),
+    Panel(Rc<ShellPanelBuffer>),
     Provided(Rc<dyn SurfaceBuffer>),
 }
 impl ShellBuffer {
@@ -175,7 +176,7 @@ impl ShellWindowState {
         }
         self.observe(window);
     }
-    fn new_panel(&self, pixels: Size) -> Rc<ShellPanelBuffer<GlTexture>> {
+    fn new_panel(&self, pixels: Size) -> Rc<ShellPanelBuffer> {
         let panel = ShellPanelBuffer::new(Rc::new(RefCell::new(PanelBuffer::new(pixels))));
         self.buffer.replace(Some(ShellBuffer::Panel(panel.clone())));
         panel
@@ -798,12 +799,39 @@ impl ShellWindowSurface {
             .replace(Some(ShellBuffer::Provided(buffer.clone())));
         self.state.attach_frame(t, &buffer, damage);
     }
+    /// Source ShellWindow::produceFrame: one toolkit frame is committed as
+    /// a native surface buffer, not a separate scene node or Wayland client.
+    /// The host still owns actual layout/rendering and the shared PanelBatch.
+    pub fn produce_panel_frame(
+        &self,
+        t: &mut SurfaceHierarchy,
+        renderer: &mut dyn Renderer,
+        panel: &mut PanelTexture,
+        backend: &mut impl PanelFrameBackend,
+        theme: &Theme,
+        frame_time_ns: u64,
+    ) -> bool {
+        if !self.shown() || self.state.size.get().is_empty() {
+            return false;
+        }
+        panel.set_frame_time(frame_time_ns);
+        self.toolkit_frame_starting(t, theme);
+        let Some(texture) = panel.shared_texture(renderer, backend, true) else {
+            return false;
+        };
+        if !self.shown() || self.state.size.get().is_empty() {
+            return false;
+        }
+        self.set_panel_texture(t, texture, panel.last_damage());
+        true
+    }
+
     /// Commit the texture supplied by the real PanelTexture producer.
     /// The original panel buffer identity is reused until device-pixel size changes.
     pub fn set_panel_texture(
         &self,
         t: &mut SurfaceHierarchy,
-        texture: Rc<GlTexture>,
+        texture: Rc<dyn Texture>,
         damage: &Region,
     ) {
         if !self.shown() || self.state.size.get().is_empty() {

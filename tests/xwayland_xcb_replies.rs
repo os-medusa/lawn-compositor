@@ -14,32 +14,9 @@ use std::{
 };
 use x11rb::{connection::Connection, protocol::xproto::*, x11_utils::Serialize};
 
-fn begin(peer: &mut UnixStream) {
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut req = [0u8; 12];
-    peer.read_exact(&mut req).unwrap();
-    assert_eq!(u16::from_ne_bytes([req[2], req[3]]), 11);
-    let name = u16::from_ne_bytes([req[6], req[7]]) as usize;
-    let data = u16::from_ne_bytes([req[8], req[9]]) as usize;
-    let skip = name.next_multiple_of(4) + data.next_multiple_of(4);
-    peer.read_exact(&mut vec![0; skip]).unwrap();
-    let mut setup = Setup {
-        status: 1,
-        protocol_major_version: 11,
-        resource_id_base: 0x20_0000,
-        resource_id_mask: 0x1f_ffff,
-        maximum_request_length: 65535,
-        min_keycode: 8,
-        max_keycode: 255,
-        roots: vec![Screen {
-            root: 1,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    setup.length = ((setup.serialize().len() - 8) / 4) as u16;
-    peer.write_all(&setup.serialize()).unwrap();
-}
+#[path = "support/xwm_wire.rs"]
+mod xwm_wire;
+use xwm_wire::{begin, begin_limit};
 fn focus_request(peer: &mut UnixStream, seq: &mut u16) -> u16 {
     loop {
         let mut h = [0u8; 4];
@@ -590,10 +567,14 @@ fn real_xowner_targets_incr_and_backpressure_deliver_into_wayland_selection_fd()
     manager.set_timestamp(222);
     manager.discover(123).unwrap().unwrap();
     let drive = || {
-        while let Some(event) = p.connection().poll_for_event().unwrap() {
-            manager.event(&event);
-        }
-        p.drain_replies();
+        p.drain(
+            |event| {
+                manager.event(event);
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
         ev.dispatch().unwrap();
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -847,10 +828,7 @@ fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions()
             Err(mpsc::TryRecvError::Disconnected) => panic!("X owner failed"),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        while let Some(e) = pump.connection().poll_for_event().unwrap() {
-            exports.event(&e).unwrap();
-        }
-        pump.drain_replies();
+        pump.drain(|e| exports.event(e).map(|_| ()), || {}).unwrap();
         ev.dispatch().unwrap();
         assert!(Instant::now() < deadline);
         thread::yield_now();
@@ -1142,6 +1120,15 @@ fn native_manager_save(case: SaveCase) {
     let ev = main_loop.event_loop().clone();
     let ctl = SelectionController::new();
     let bridge = SelectionBridge::new(pump.clone(), ev.clone(), 1, Kind::Clipboard, &ctl);
+    let routed = bridge.clone();
+    let _driver = lawn_compositor::xwayland::xwm_loop::XwmLoop::attach(
+        pump.clone(),
+        ev.clone(),
+        move |e| routed.event(e).map(|_| ()),
+        || {},
+        |err| panic!("unexpected private connection failure: {err}"),
+    )
+    .unwrap();
     bridge.start().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1150,10 +1137,6 @@ fn native_manager_save(case: SaveCase) {
             Err(mpsc::TryRecvError::Disconnected) => panic!("X manager fixture failed"),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        while let Some(e) = pump.connection().poll_for_event().unwrap() {
-            bridge.event(&e).unwrap();
-        }
-        pump.drain_replies();
         pump.connection().flush().unwrap();
         ev.dispatch().unwrap();
         assert!(Instant::now() < deadline, "manager save timeout");
@@ -1384,13 +1367,18 @@ fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
     let ev = EventLoop::new().unwrap();
     let ctl = SelectionController::new();
     let bridge = SelectionBridge::new(pump.clone(), ev.clone(), 1, Kind::Primary, &ctl);
+    let routed = bridge.clone();
+    let _driver = lawn_compositor::xwayland::xwm_loop::XwmLoop::attach(
+        pump.clone(),
+        ev.clone(),
+        move |e| routed.event(e).map(|_| ()),
+        || {},
+        |err| panic!("unexpected private connection failure: {err}"),
+    )
+    .unwrap();
     bridge.start().unwrap();
     let end = Instant::now() + Duration::from_secs(5);
     let drive = || {
-        while let Some(e) = pump.connection().poll_for_event().unwrap() {
-            bridge.event(&e).unwrap();
-        }
-        pump.drain_replies();
         ev.dispatch().unwrap();
         pump.connection().flush().unwrap();
         assert!(Instant::now() < end);
@@ -1422,4 +1410,917 @@ fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
     assert!(!new.supports(b"application/old"));
     close.send(()).unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn event_then_fifo_then_roots_then_queued_phase_uses_distinct_budgets_and_no_new_fd_edge() {
+    use lawn_compositor::xwayland::xwm_replies::EventDrain;
+    use std::cell::Cell;
+    use x11rb::protocol::Event;
+    fn property(n: u32, sequence: u16) -> Vec<u8> {
+        let mut b = PropertyNotifyEvent {
+            response_type: PROPERTY_NOTIFY_EVENT,
+            sequence,
+            window: 1,
+            atom: n,
+            time: 10,
+            state: Property::NEW_VALUE,
+        }
+        .serialize()
+        .to_vec();
+        b.resize(32, 0);
+        b
+    }
+    let (app, mut peer) = UnixStream::pair().unwrap();
+    let (release, gate) = mpsc::channel();
+    let (sent, ready) = mpsc::channel();
+    let (close, keep) = mpsc::channel();
+    let server = thread::spawn(move || {
+        begin(&mut peer);
+        let mut seq = 0;
+        focus_request(&mut peer, &mut seq);
+        let batch = (0..256)
+            .flat_map(|n| property(n, seq.wrapping_sub(1)))
+            .collect::<Vec<_>>();
+        peer.write_all(&batch).unwrap();
+        sent.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A reply is followed by a packet larger than libxcb’s single-read buffer.
+        // A later barrier reads through that packet without dispatching the events.
+        let mut batch = (256..512)
+            .flat_map(|n| property(n, seq))
+            .collect::<Vec<_>>();
+        let mut xge = vec![0; 40];
+        xge[0] = GE_GENERIC_EVENT;
+        xge[1] = 231;
+        xge[2..4].copy_from_slice(&seq.to_ne_bytes());
+        xge[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        xge[32..].copy_from_slice(b"XGE data");
+        batch.splice(0..0, xge);
+        batch.splice(0..0, reply(seq, 42));
+        peer.write_all(&batch).unwrap();
+        sent.send(()).unwrap();
+        let barrier = focus_request(&mut peer, &mut seq);
+        peer.write_all(&reply(barrier, 43)).unwrap();
+        keep.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let p = NativeConnection::connect(app).unwrap().into_pump();
+    let marks = Rc::new(RefCell::new(Vec::new()));
+    let record = marks.clone();
+    p.reply(
+        |c| c.get_input_focus(),
+        move |r| {
+            assert_eq!(r.unwrap().focus, 42);
+            record.borrow_mut().push("reply");
+        },
+    )
+    .unwrap();
+    p.connection().flush().unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let next = Cell::new(0);
+    let xge = Cell::new(false);
+    let events = |e: &Event| {
+        assert_eq!(
+            p.drain(|_| panic!("recursive event"), || panic!("recursive roots"))
+                .unwrap(),
+            EventDrain::default()
+        );
+        match e {
+            Event::PropertyNotify(e) => {
+                let n = next.get();
+                assert_eq!(e.atom, n);
+                if n == 0 {
+                    marks.borrow_mut().push("event");
+                }
+                next.set(n + 1);
+                if n == 255 {
+                    release.send(()).unwrap();
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            Event::Unknown(b) => {
+                assert_eq!(b.len(), 40);
+                assert_eq!(&b[32..], b"XGE data");
+                assert_eq!(next.get(), 256);
+                assert!(!xge.replace(true));
+                marks.borrow_mut().push("queued");
+            }
+            e => panic!("unhandled {e:?}"),
+        }
+        Ok(())
+    };
+    assert_eq!(
+        p.drain(events, || {
+            // Test-only foreign read forces the whole packet behind the reply
+            // into libxcb; this neither drains nor dispatches any events.
+            assert_eq!(
+                p.connection()
+                    .get_input_focus()
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .focus,
+                43
+            );
+            marks.borrow_mut().push("roots")
+        })
+        .unwrap(),
+        EventDrain {
+            events: 256,
+            replies: 1,
+            queued: 256,
+            reschedule: true
+        }
+    );
+    assert_eq!(*marks.borrow(), ["event", "reply", "roots", "queued"]);
+    assert_eq!(next.get(), 511);
+    // No further traffic: remaining buffered event still delivered on reschedule.
+    assert_eq!(
+        p.drain(events, || {}).unwrap(),
+        EventDrain {
+            events: 1,
+            replies: 0,
+            queued: 0,
+            reschedule: false
+        }
+    );
+    assert_eq!(next.get(), 512);
+    close.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn native_prepare_hook_delivers_already_buffered_events_and_hup_disables_watch() {
+    use lawn_compositor::xwayland::xwm_loop::XwmLoop;
+    use lawn_toolkit::base::event_loop::EventLoop;
+    use std::cell::Cell;
+    use x11rb::protocol::Event;
+    let (app, mut peer) = UnixStream::pair().unwrap();
+    let (close, keep) = mpsc::channel();
+    let server = thread::spawn(move || {
+        begin(&mut peer);
+        let seq = focus_request(&mut peer, &mut 0);
+        let mut wire = PropertyNotifyEvent {
+            response_type: PROPERTY_NOTIFY_EVENT,
+            sequence: seq,
+            window: 20,
+            atom: 21,
+            time: 22,
+            state: Property::DELETE,
+        }
+        .serialize()
+        .to_vec();
+        wire.resize(32, 0);
+        wire.extend(reply(seq, 55));
+        peer.write_all(&wire).unwrap();
+        keep.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let p = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
+    // A foreign bridge already performed a read. No readable bytes on the
+    // socket remain; the native event loop's *prepare* hook is necessary.
+    assert_eq!(
+        p.connection()
+            .get_input_focus()
+            .unwrap()
+            .reply()
+            .unwrap()
+            .focus,
+        55
+    );
+    let ev = EventLoop::new().unwrap();
+    let count = Rc::new(Cell::new(0));
+    let hits = count.clone();
+    let failures = Rc::new(Cell::new(0));
+    let errors = failures.clone();
+    let stack = XwmLoop::attach(
+        p,
+        ev.clone(),
+        move |e| {
+            assert!(matches!(e,Event::PropertyNotify(e) if e.atom==21));
+            hits.set(hits.get() + 1);
+            Ok(())
+        },
+        || {},
+        move |_| errors.set(errors.get() + 1),
+    )
+    .unwrap();
+    ev.dispatch().unwrap();
+    assert_eq!(count.get(), 1);
+    close.send(()).unwrap();
+    server.join().unwrap();
+    ev.dispatch().unwrap();
+    ev.dispatch().unwrap();
+    assert_eq!(failures.get(), 1, "no retry loop on terminal HUP");
+    drop(stack);
+    ev.dispatch().unwrap();
+    assert_eq!(count.get(), 1);
+}
+
+mod startup {
+    use super::*;
+    use lawn_compositor::xwayland::{
+        root_cursor::update_root_cursor,
+        xwm_start::{Capabilities, Startup},
+    };
+    use lawn_toolkit::base::event_loop::EventLoop;
+    use x11rb::protocol::{render, res, sync, xfixes};
+    pub(super) fn read(peer: &mut UnixStream) -> Option<Vec<u8>> {
+        let mut h = [0; 4];
+        if peer.read_exact(&mut h).is_err() {
+            return None;
+        }
+        let n = usize::from(u16::from_ne_bytes(h[2..4].try_into().unwrap())) * 4;
+        let mut b = vec![0; n];
+        b[..4].copy_from_slice(&h);
+        peer.read_exact(&mut b[4..]).unwrap();
+        Some(b)
+    }
+    pub(super) fn u16_at(v: &[u8], i: usize) -> u16 {
+        u16::from_ne_bytes(v[i..i + 2].try_into().unwrap())
+    }
+    pub(super) fn word(v: &[u8], i: usize) -> u32 {
+        u32::from_ne_bytes(v[i..i + 4].try_into().unwrap())
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Complete,
+        NoComposite,
+        OldXfixes,
+        OldRes,
+    }
+    fn peer(mut peer: UnixStream, mode: Mode) {
+        begin_limit(&mut peer, 32); // 128-byte request: a 24px cursor occupies one row per request.
+        let mut seq = 0u16;
+        let mut rows = 0;
+        let mut resources = vec![];
+        let mut order = vec![];
+        while let Some(r) = read(&mut peer) {
+            seq = seq.wrapping_add(1);
+            let data = match r[0] {
+                QUERY_EXTENSION_REQUEST => {
+                    let n = usize::from(u16_at(&r, 4));
+                    let (op, first_event) = match &r[8..8 + n] {
+                        b"Composite" if mode != Mode::NoComposite => (130, 0),
+                        b"RENDER" => (131, 0),
+                        b"SHAPE" => (132, 69),
+                        b"SYNC" => (133, 72),
+                        b"X-Resource" => (134, 0),
+                        b"XFIXES" => (135, 86),
+                        _ => (0, 0),
+                    };
+                    QueryExtensionReply {
+                        sequence: seq,
+                        length: 0,
+                        present: op != 0,
+                        major_opcode: op,
+                        first_event,
+                        first_error: 0,
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                131 if r[1] == render::QUERY_PICT_FORMATS_REQUEST => {
+                    let d = render::Directformat {
+                        red_shift: 16,
+                        red_mask: 255,
+                        green_shift: 8,
+                        green_mask: 255,
+                        blue_shift: 0,
+                        blue_mask: 255,
+                        alpha_shift: 24,
+                        alpha_mask: 255,
+                    };
+                    let valid = render::Pictforminfo {
+                        id: 12,
+                        type_: render::PictType::DIRECT,
+                        depth: 32,
+                        direct: d,
+                        colormap: 0,
+                    };
+                    let list = vec![
+                        render::Pictforminfo {
+                            id: 10,
+                            depth: 24,
+                            ..valid
+                        },
+                        render::Pictforminfo {
+                            id: 11,
+                            direct: render::Directformat { alpha_mask: 0, ..d },
+                            ..valid
+                        },
+                        valid,
+                        render::Pictforminfo { id: 13, ..valid },
+                    ];
+                    let mut reply = render::QueryPictFormatsReply {
+                        sequence: seq,
+                        length: 0,
+                        num_depths: 0,
+                        num_visuals: 0,
+                        formats: list,
+                        screens: vec![],
+                        subpixels: vec![],
+                    };
+                    reply.length = ((reply.serialize().len() - 32) / 4) as u32;
+                    reply.serialize()
+                }
+                133 => {
+                    assert_eq!(r[1], sync::INITIALIZE_REQUEST);
+                    assert_eq!(&r[4..6], &[3, 1]);
+                    sync::InitializeReply {
+                        sequence: seq,
+                        length: 0,
+                        major_version: 3,
+                        minor_version: 1,
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                134 => {
+                    assert_eq!(r[1], res::QUERY_VERSION_REQUEST);
+                    assert_eq!(&r[4..6], &[1, 2]);
+                    res::QueryVersionReply {
+                        sequence: seq,
+                        length: 0,
+                        server_major: 1,
+                        server_minor: if mode == Mode::OldRes { 1 } else { 2 },
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                135 => {
+                    assert_eq!(r[1], xfixes::QUERY_VERSION_REQUEST);
+                    assert_eq!((word(&r, 4), word(&r, 8)), (5, 0));
+                    xfixes::QueryVersionReply {
+                        sequence: seq,
+                        length: 0,
+                        major_version: if mode == Mode::OldXfixes { 1 } else { 5 },
+                        minor_version: 0,
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                CREATE_PIXMAP_REQUEST => {
+                    assert_eq!(r[1], 32);
+                    assert_eq!((word(&r, 8), u16_at(&r, 12), u16_at(&r, 14)), (1, 24, 24));
+                    resources.push(word(&r, 4));
+                    order.push("pixmap");
+                    continue;
+                }
+                CREATE_GC_REQUEST => {
+                    assert_eq!(word(&r, 8), resources[0]);
+                    resources.push(word(&r, 4));
+                    order.push("gc");
+                    continue;
+                }
+                PUT_IMAGE_REQUEST => {
+                    assert_eq!(r.len(), 120);
+                    assert_eq!(r[1], u8::from(ImageFormat::Z_PIXMAP));
+                    assert_eq!((word(&r, 4), word(&r, 8)), (resources[0], resources[1]));
+                    assert_eq!(
+                        (u16_at(&r, 12), u16_at(&r, 14), u16_at(&r, 18), r[21]),
+                        (24, 1, rows, 32)
+                    );
+                    rows += 1;
+                    continue;
+                }
+                131 if r[1] == render::CREATE_PICTURE_REQUEST => {
+                    assert_eq!(rows, 24);
+                    assert_eq!(word(&r, 8), resources[0]);
+                    assert_eq!(word(&r, 12), 12);
+                    resources.push(word(&r, 4));
+                    order.push("picture");
+                    continue;
+                }
+                131 if r[1] == render::CREATE_CURSOR_REQUEST => {
+                    assert_eq!(word(&r, 8), resources[2]);
+                    assert_eq!((u16_at(&r, 12), u16_at(&r, 14)), (1, 1));
+                    resources.push(word(&r, 4));
+                    order.push("cursor");
+                    continue;
+                }
+                CHANGE_WINDOW_ATTRIBUTES_REQUEST => {
+                    assert_eq!(
+                        (word(&r, 4), word(&r, 8), word(&r, 12)),
+                        (1, u32::from(CW::CURSOR), resources[3])
+                    );
+                    order.push("install");
+                    continue;
+                }
+                FREE_CURSOR_REQUEST => {
+                    assert_eq!(word(&r, 4), resources[3]);
+                    order.push("-cursor");
+                    continue;
+                }
+                131 if r[1] == render::FREE_PICTURE_REQUEST => {
+                    assert_eq!(word(&r, 4), resources[2]);
+                    order.push("-picture");
+                    continue;
+                }
+                FREE_GC_REQUEST => {
+                    assert_eq!(word(&r, 4), resources[1]);
+                    order.push("-gc");
+                    continue;
+                }
+                FREE_PIXMAP_REQUEST => {
+                    assert_eq!(word(&r, 4), resources[0]);
+                    order.push("-pixmap");
+                    continue;
+                }
+                GET_INPUT_FOCUS_REQUEST => reply(seq, 60),
+                _ => panic!("unexpected XWM start opcode {:?}", &r[..4]),
+            };
+            let mut data = data;
+            data.resize(data.len().max(32), 0);
+            peer.write_all(&data).unwrap();
+        }
+        if mode == Mode::Complete {
+            assert_eq!(
+                order,
+                [
+                    "pixmap", "gc", "picture", "cursor", "install", "-cursor", "-picture", "-gc",
+                    "-pixmap"
+                ]
+            );
+        }
+    }
+    fn run(mode: Mode) {
+        let (app, server) = UnixStream::pair().unwrap();
+        let thread = thread::spawn(move || peer(server, mode));
+        let ev = EventLoop::new().unwrap();
+        let result = Rc::new(RefCell::new(None));
+        let dst = result.clone();
+        let main = thread::current().id();
+        let token = Startup::start(app, &ev, move |r| {
+            assert_eq!(thread::current().id(), main);
+            *dst.borrow_mut() = Some(r)
+        })
+        .unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while result.borrow().is_none() {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < limit);
+            thread::yield_now();
+        }
+        let r = result.borrow_mut().take().unwrap();
+        drop(token);
+        if matches!(mode, Mode::Complete | Mode::OldRes) {
+            let connected = r.unwrap();
+            assert_eq!(
+                connected.capabilities,
+                Capabilities {
+                    root: 1,
+                    cursor_format: 12,
+                    shape_event: 69,
+                    sync_event: 72,
+                    client_pids: mode != Mode::OldRes,
+                    xfixes_event: 86
+                }
+            );
+            let p = connected.native.into_pump();
+            if mode == Mode::Complete {
+                lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![
+                    std::env::current_exe().unwrap(),
+                ]);
+                update_root_cursor(p.connection(), 1, 12, 24, 1., "test").unwrap();
+                lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![]);
+            }
+            assert_eq!(
+                p.connection()
+                    .get_input_focus()
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .focus,
+                60
+            );
+        } else {
+            assert!(r.is_err());
+        }
+        thread.join().unwrap();
+    }
+    #[test]
+    fn worker_checks_required_extensions_and_root_cursor_wire_upload() {
+        run(Mode::Complete);
+    }
+    #[test]
+    fn worker_rejects_absent_composite_or_old_xfixes_but_res_is_optional() {
+        run(Mode::NoComposite);
+        run(Mode::OldXfixes);
+        run(Mode::OldRes);
+    }
+    #[test]
+    fn dropping_partial_handshake_interrupts_worker_and_removes_callback() {
+        let (app, mut peer) = UnixStream::pair().unwrap();
+        let ev = EventLoop::new().unwrap();
+        let token = Startup::start(app, &ev, |_| panic!("cancelled startup callback")).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut handshake = [0; 12];
+        peer.read_exact(&mut handshake).unwrap();
+        drop(token);
+        let mut b = [0; 1];
+        assert_eq!(peer.read(&mut b).unwrap(), 0);
+        ev.dispatch().unwrap();
+    }
+}
+
+mod claim {
+    use super::{
+        startup::{read, u16_at, word},
+        *,
+    };
+    use lawn_compositor::xwayland::{
+        xwm_claim::ClaimedRoot, xwm_loop::XwmLoop, xwm_resources::Resources,
+    };
+    use lawn_toolkit::base::event_loop::EventLoop;
+    use std::{cell::Cell, collections::BTreeMap};
+    use x11rb::protocol::composite;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Ok,
+        DenyRedirect,
+        MissingOwner,
+    }
+    fn xsettings(b: &[u8], serial: u32) {
+        assert_eq!(b[0], u8::from(cfg!(target_endian = "big")));
+        assert_eq!((word(b, 4), word(b, 8)), (serial, 5));
+        let mut at = 12;
+        let mut ints = BTreeMap::new();
+        let mut strings = BTreeMap::new();
+        for _ in 0..5 {
+            let ty = b[at];
+            let len = u16_at(b, at + 2) as usize;
+            at += 4;
+            let key = &b[at..at + len];
+            at += len.next_multiple_of(4);
+            assert_eq!(word(b, at), serial);
+            at += 4;
+            let value = word(b, at);
+            at += 4;
+            if ty == 1 {
+                let n = value as usize;
+                strings.insert(key, &b[at..at + n]);
+                at += n.next_multiple_of(4);
+            } else {
+                assert_eq!(ty, 0);
+                ints.insert(key, value);
+            }
+        }
+        assert_eq!(at, b.len());
+        assert_eq!(
+            strings.get(b"Gtk/CursorThemeName".as_slice()),
+            Some(&b"fixture".as_slice())
+        );
+        let dpi = if serial == 1 { 120 } else { 240 };
+        let scale = if serial == 1 { 1 } else { 2 };
+        assert_eq!(ints[b"Gdk/WindowScalingFactor".as_slice()], scale);
+        assert_eq!(ints[b"Gdk/UnscaledDPI".as_slice()], dpi * 1024 / scale);
+        assert_eq!(ints[b"Xft/DPI".as_slice()], dpi * 1024);
+        assert_eq!(
+            ints[b"Gtk/CursorThemeSize".as_slice()],
+            if serial == 1 { 30 } else { 60 }
+        );
+    }
+    fn serve(mut peer: UnixStream, mode: Mode) {
+        begin(&mut peer);
+        let mut seq = 0u16;
+        let mut names = BTreeMap::<u32, String>::new();
+        let mut support = 0;
+        let mut claims = vec![];
+        let mut properties = vec![];
+        let mut root_props = 0;
+        let mut xrm = 0;
+        let mut redirects = 0;
+        let mut serial = 0;
+        while let Some(r) = read(&mut peer) {
+            seq = seq.wrapping_add(1);
+            let data = match r[0] {
+                QUERY_EXTENSION_REQUEST => {
+                    let n = u16_at(&r, 4) as usize;
+                    let ok = &r[8..8 + n] == b"Composite";
+                    QueryExtensionReply {
+                        sequence: seq,
+                        length: 0,
+                        present: ok,
+                        major_opcode: if ok { 130 } else { 0 },
+                        first_event: 0,
+                        first_error: 0,
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                INTERN_ATOM_REQUEST => {
+                    let n = u16_at(&r, 4) as usize;
+                    let k = 1000 + names.len() as u32;
+                    names.insert(k, String::from_utf8(r[8..8 + n].to_vec()).unwrap());
+                    InternAtomReply {
+                        sequence: seq,
+                        length: 0,
+                        atom: k,
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                GET_INPUT_FOCUS_REQUEST => reply(seq, 1),
+                CHANGE_WINDOW_ATTRIBUTES_REQUEST => {
+                    assert_eq!(word(&r, 4), 1);
+                    assert_eq!(word(&r, 8), u32::from(CW::EVENT_MASK));
+                    assert_eq!(
+                        word(&r, 12),
+                        u32::from(
+                            EventMask::SUBSTRUCTURE_REDIRECT
+                                | EventMask::SUBSTRUCTURE_NOTIFY
+                                | EventMask::STRUCTURE_NOTIFY
+                        )
+                    );
+                    continue;
+                }
+                130 => {
+                    assert_eq!(r[1], composite::REDIRECT_SUBWINDOWS_REQUEST);
+                    assert_eq!(word(&r, 4), 1);
+                    assert_eq!(r[8], u8::from(composite::Redirect::MANUAL));
+                    redirects += 1;
+                    if mode != Mode::DenyRedirect {
+                        continue;
+                    }
+                    let mut err = vec![0; 32];
+                    err[1] = 10;
+                    err[2..4].copy_from_slice(&seq.to_ne_bytes());
+                    err[8..10].copy_from_slice(&(r[1] as u16).to_ne_bytes());
+                    err[10] = 130;
+                    err
+                }
+                CREATE_WINDOW_REQUEST => {
+                    support = word(&r, 4);
+                    assert_eq!(word(&r, 8), 1);
+                    assert_eq!(u16_at(&r, 22), u16::from(WindowClass::INPUT_ONLY));
+                    continue;
+                }
+                CHANGE_PROPERTY_REQUEST => {
+                    let win = word(&r, 4);
+                    let atom = word(&r, 8);
+                    let ty = word(&r, 12);
+                    let n = word(&r, 20) as usize;
+                    if atom == u32::from(AtomEnum::RESOURCE_MANAGER) {
+                        assert_eq!((win, ty, r[16]), (1, u32::from(AtomEnum::STRING), 8));
+                        xrm += 1;
+                        let expected = if xrm == 1 {
+                            b"Xft.dpi:\t120\nXcursor.theme:\tfixture\nXcursor.size:\t30\n"
+                                .as_slice()
+                        } else {
+                            b"Foreign.key:\t\xff\nXft.dpi.extra: retained\nXft.dpi:\t240\nXcursor.theme:\tfixture\nXcursor.size:\t60\n".as_slice()
+                        };
+                        assert_eq!(&r[24..24 + n], expected);
+                        continue;
+                    }
+                    let name = names[&atom].as_str();
+                    properties.push((win, name.to_owned()));
+                    match name {
+                        "_NET_SUPPORTING_WM_CHECK" => {
+                            assert!(win == 1 || win == support);
+                            assert_eq!((ty, word(&r, 24)), (u32::from(AtomEnum::WINDOW), support))
+                        }
+                        "_NET_WM_NAME" => {
+                            assert_eq!(names[&ty], "UTF8_STRING");
+                            assert_eq!(&r[24..24 + n], b"Cutefish")
+                        }
+                        "_XSETTINGS_SETTINGS" => {
+                            assert_eq!((win, ty), (support, atom));
+                            serial += 1;
+                            xsettings(&r[24..24 + n], serial)
+                        }
+                        "_NET_SUPPORTED" => {
+                            assert_eq!(ty, u32::from(AtomEnum::ATOM));
+                            assert_eq!(n, 27);
+                            assert_eq!(names[&word(&r, 24)], "_NET_SUPPORTING_WM_CHECK");
+                            assert_eq!(names[&word(&r, 24 + (n - 1) * 4)], "_NET_WM_DESKTOP");
+                        }
+                        "_NET_DESKTOP_GEOMETRY"
+                        | "_NET_WORKAREA"
+                        | "_NET_NUMBER_OF_DESKTOPS"
+                        | "_NET_CURRENT_DESKTOP"
+                        | "_NET_CLIENT_LIST"
+                        | "_NET_CLIENT_LIST_STACKING"
+                        | "_NET_ACTIVE_WINDOW" => {
+                            assert_eq!(win, 1);
+                            let expect: &[u32] = match name {
+                                "_NET_DESKTOP_GEOMETRY" => &[1500, 1200],
+                                "_NET_WORKAREA" => &[15, 30, 1470, 1140],
+                                "_NET_NUMBER_OF_DESKTOPS" => &[1],
+                                "_NET_CURRENT_DESKTOP" => &[0],
+                                "_NET_CLIENT_LIST" => &[301, 302],
+                                "_NET_CLIENT_LIST_STACKING" => &[302, 301],
+                                _ => &[301],
+                            };
+                            let is_window = [
+                                "_NET_CLIENT_LIST",
+                                "_NET_CLIENT_LIST_STACKING",
+                                "_NET_ACTIVE_WINDOW",
+                            ]
+                            .contains(&name);
+                            assert_eq!(
+                                ty,
+                                u32::from(if is_window {
+                                    AtomEnum::WINDOW
+                                } else {
+                                    AtomEnum::CARDINAL
+                                })
+                            );
+                            assert_eq!(n, expect.len());
+                            assert_eq!(
+                                (0..n).map(|i| word(&r, 24 + i * 4)).collect::<Vec<_>>(),
+                                expect
+                            );
+                            root_props += 1;
+                        }
+                        _ => panic!("unexpected property {name}"),
+                    }
+                    continue;
+                }
+                SET_SELECTION_OWNER_REQUEST => {
+                    assert_eq!(word(&r, 4), support);
+                    assert_eq!(word(&r, 12), 0);
+                    let name = names[&word(&r, 8)].clone();
+                    if name == "WM_S0" {
+                        assert_eq!((serial, xrm), (1, 1));
+                    }
+                    claims.push(name);
+                    continue;
+                }
+                SEND_EVENT_REQUEST => {
+                    assert_eq!(word(&r, 4), 1);
+                    assert_eq!(word(&r, 8), u32::from(EventMask::STRUCTURE_NOTIFY));
+                    assert_eq!(r[12], CLIENT_MESSAGE_EVENT);
+                    assert_eq!(names[&word(&r, 20)], "MANAGER");
+                    assert_eq!(names[&word(&r, 28)], *claims.last().unwrap());
+                    assert_eq!(word(&r, 32), support);
+                    continue;
+                }
+                GET_SELECTION_OWNER_REQUEST => {
+                    let name = names[&word(&r, 4)].as_str();
+                    GetSelectionOwnerReply {
+                        sequence: seq,
+                        length: 0,
+                        owner: if mode == Mode::MissingOwner && name == "WM_S0" {
+                            400
+                        } else {
+                            support
+                        },
+                    }
+                    .serialize()
+                    .to_vec()
+                }
+                GET_PROPERTY_REQUEST => {
+                    assert_eq!(word(&r, 4), 1);
+                    assert_eq!(word(&r, 8), u32::from(AtomEnum::RESOURCE_MANAGER));
+                    assert_eq!(word(&r, 20), 65536);
+                    let bytes=b"Foreign.key:\t\xff\nXft.dpi:\t100\nXft.dpi.extra: retained\n\nXcursor.theme: old\nXcursor.size:\t17\n".to_vec();
+                    GetPropertyReply {
+                        format: 8,
+                        sequence: seq,
+                        length: bytes.len().div_ceil(4) as u32,
+                        type_: AtomEnum::STRING.into(),
+                        bytes_after: 0,
+                        value_len: bytes.len() as u32,
+                        value: bytes,
+                    }
+                    .serialize()
+                }
+                op => panic!("unexpected claim opcode {op}"),
+            };
+            let mut data = data;
+            data.resize(data.len().max(32).next_multiple_of(4), 0);
+            peer.write_all(&data).unwrap();
+        }
+        assert_eq!(redirects, 1);
+        assert_eq!(root_props, if mode == Mode::Ok { 7 } else { 0 });
+        assert_eq!(claims, ["_XSETTINGS_S0", "WM_S0", "_NET_WM_CM_S0"]);
+        assert_eq!(xrm, if mode == Mode::Ok { 2 } else { 1 });
+        assert!(
+            properties.contains(&(1, "_NET_SUPPORTING_WM_CHECK".into()))
+                && properties.contains(&(support, "_NET_SUPPORTING_WM_CHECK".into()))
+        );
+    }
+    fn run(mode: Mode) {
+        let (app, peer) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || serve(peer, mode));
+        let p = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
+        let ev = EventLoop::new().unwrap();
+        let claimed = Rc::new(Cell::new(None));
+        let done = claimed.clone();
+        let resources = Rc::new(RefCell::new(Resources::default()));
+        {
+            let mut s = resources.borrow_mut();
+            s.scale = 1.25;
+            s.cursor_theme = "fixture".into();
+        }
+        lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![
+            std::env::current_exe().unwrap(),
+        ]);
+        let driver = XwmLoop::attach(
+            p.clone(),
+            ev.clone(),
+            |_| Ok(()),
+            || {},
+            |e| panic!("bad connection: {e}"),
+        )
+        .unwrap();
+        let root =
+            ClaimedRoot::start(&p, 1, 0, resources.clone(), move |r| done.set(Some(r))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while claimed.get().is_none() {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(claimed.get(), Some(mode == Mode::Ok));
+        if mode == Mode::Ok {
+            resources.borrow_mut().scale = 2.5;
+            resources
+                .borrow()
+                .publish(
+                    &p,
+                    1,
+                    root.support(),
+                    Some(root.atom("_XSETTINGS_SETTINGS")),
+                    0,
+                    true,
+                )
+                .unwrap();
+            while p.pending() > 0 {
+                ev.dispatch().unwrap();
+                assert!(Instant::now() < deadline);
+            }
+        }
+        if mode == Mode::Ok {
+            use lawn_compositor::{
+                compositor::fence_watch::SurfaceDispatcher,
+                scene::scene::Scene,
+                wm::window_manager::{WindowInit, WindowManager},
+                xwayland::xwm_roots::RootProperties,
+            };
+            use lawn_toolkit::base::geometry::{Rect, Size};
+            let scene = Scene::default();
+            let surfaces = SurfaceDispatcher::with_surface_container(ev.clone(), scene.root());
+            let manager = WindowManager::new(surfaces.clone(), ev.clone(), None);
+            let a = surfaces
+                .mutate(|t| {
+                    manager.set_output_bounds(t, Rect::new(-1000, -100, 1000, 800));
+                    manager.set_work_area(t, Rect::new(-990, -80, 980, 760));
+                    let id = t.create_surface();
+                    manager
+                        .create_window(
+                            t,
+                            Some(id),
+                            WindowInit {
+                                requested_size: Size::new(50, 50),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                })
+                .unwrap();
+            let b = surfaces
+                .mutate(|t| {
+                    let id = t.create_surface();
+                    manager
+                        .create_window(
+                            t,
+                            Some(id),
+                            WindowInit {
+                                requested_size: Size::new(50, 50),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                })
+                .unwrap();
+            surfaces.mutate(|t| a.activate(t)).unwrap();
+            let props = RootProperties::default();
+            assert!(props.changed(&manager));
+            props
+                .write(
+                    p.connection(),
+                    &root,
+                    &manager,
+                    1.5,
+                    &[(302, 2, b), (301, 1, a)],
+                )
+                .unwrap();
+            p.connection().flush().unwrap();
+            assert!(!props.changed(&manager));
+            surfaces.mutate(|t| manager.shutdown(t)).unwrap();
+        }
+        drop((root, driver, p));
+        server.join().unwrap();
+        lawn_compositor::cursor::theme::set_theme_paths_for_testing(vec![]);
+    }
+    #[test]
+    fn root_claim_order_and_runtime_resource_merge_match_x11_protocol() {
+        run(Mode::Ok);
+    }
+    #[test]
+    fn failed_checked_redirect_or_other_owner_never_confirms_source_root_claim() {
+        run(Mode::DenyRedirect);
+        run(Mode::MissingOwner);
+    }
 }

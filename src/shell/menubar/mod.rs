@@ -6,3 +6,11 @@ pub mod application_menu;
 pub mod app_menus_model;
 
 pub mod menu_bar_backdrop;
+
+pub mod dbus_menu;
+
+pub mod app_menu_registrar;
+
+pub mod gtk_menu;
+
+pub mod menu_popup;

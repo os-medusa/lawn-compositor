@@ -242,3 +242,92 @@ fn panel_gpu_transport_switch_and_cpu_image_behind_require_whole_update() {
     panel.release_render_resources(&mut host);
     assert_eq!(host.release, 1);
 }
+
+#[test]
+fn panel_production_commits_native_shell_buffer_and_retains_damage() {
+    use lawn_compositor::{
+        compositor::fence_watch::SurfaceDispatcher,
+        core::main_loop::MainLoop,
+        input::seat::Seat,
+        scene::scene::Scene,
+        shell::shell_window_surface::ShellWindowSurface,
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    use lawn_toolkit::ui::theme::Theme;
+
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(2, 2));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let mut draw = Draw::new();
+    let mut host = Host::new();
+    let mut panel = PanelTexture::default();
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 2, 2));
+            let mut shell =
+                ShellWindowSurface::new(t, dispatcher.clone(), manager.clone(), 1, WindowRole::Osd)
+                    .unwrap();
+            shell.set_geometry(t, Rect::new(0, 0, 2, 2));
+            shell.show(t);
+            let id = shell.surface();
+            let first = t.surface(id).unwrap().buffer().unwrap();
+            assert!(first.shared_texture().is_none());
+            assert!(shell.produce_panel_frame(
+                t,
+                &mut draw.renderer,
+                &mut panel,
+                &mut host,
+                &Theme::light(),
+                50,
+            ));
+            let attached = t.surface(id).unwrap().buffer().unwrap();
+            assert!(Rc::ptr_eq(&first, &attached));
+            let texture = attached.shared_texture().unwrap();
+            assert!(t.update_surface_texture(id, &mut draw.renderer));
+            draw.draw(texture.as_ref());
+            assert_eq!(draw.pixel(1, 1), [255, 0, 0, 255]);
+            host.pixels(
+                [0, 0, 255, 255].repeat(4),
+                UiRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+            );
+            assert!(shell.produce_panel_frame(
+                t,
+                &mut draw.renderer,
+                &mut panel,
+                &mut host,
+                &Theme::light(),
+                75,
+            ));
+            let second = t.surface(id).unwrap().buffer().unwrap();
+            assert!(Rc::ptr_eq(&attached, &second));
+            assert!(Rc::ptr_eq(&texture, &second.shared_texture().unwrap()));
+            assert!(t.update_surface_texture(id, &mut draw.renderer));
+            draw.draw(texture.as_ref());
+            assert_eq!(draw.pixel(0, 0), [0, 0, 255, 255]);
+            assert_eq!(draw.pixel(1, 1), [255, 0, 0, 255]);
+            shell.hide(t);
+            assert!(!shell.produce_panel_frame(
+                t,
+                &mut draw.renderer,
+                &mut panel,
+                &mut host,
+                &Theme::light(),
+                100,
+            ));
+            assert!(t.surface(id).unwrap().buffer().is_none());
+            assert_eq!(host.cpu_calls, 2);
+        })
+        .unwrap();
+}

@@ -2,6 +2,7 @@
 pub mod fd_watch;
 pub mod launch;
 pub mod native_selection;
+pub mod root_cursor;
 pub mod runtime_directory;
 pub mod selection_bridge;
 pub mod selection_export;
@@ -14,4 +15,10 @@ pub mod window_icon;
 pub mod xwayland_keyboard_grab;
 pub mod xwayland_server;
 pub mod xwayland_shell;
+pub mod xwm_claim;
+pub mod xwm_geometry;
+pub mod xwm_loop;
 pub mod xwm_replies;
+pub mod xwm_resources;
+pub mod xwm_roots;
+pub mod xwm_start;
