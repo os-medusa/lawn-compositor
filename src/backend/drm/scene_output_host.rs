@@ -36,6 +36,9 @@ use std::{
 /// Source acquire-buffer target. Real production target is EGL on the
 /// existing GBM surface; an explicit target allows isolated renderer tests.
 pub trait CompositedTarget {
+    fn supports_hdr_output(&self, _renderer: &mut EglRenderer) -> bool {
+        false
+    }
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool;
     /// Successful native swap is reported independently of BO acquisition.
     fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>);
@@ -61,6 +64,9 @@ impl<D: AsFd + 'static> GbmCompositedTarget<D> {
     }
 }
 impl<D: AsFd + 'static> CompositedTarget for GbmCompositedTarget<D> {
+    fn supports_hdr_output(&self, renderer: &mut EglRenderer) -> bool {
+        renderer.supports_hdr_output(&self.target)
+    }
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
         renderer.begin_frame(self.target.clone())
     }

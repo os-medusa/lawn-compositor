@@ -1135,6 +1135,7 @@ fn native_controller_real_token_and_tokenless_ioctl_failure_do_not_replace_relea
     impl drm::control::Device for TestDevice {}
     let (socket, _peer) = UnixStream::pair().unwrap();
     let native = Rc::new(NativeDrmDevice::new_unshared(TestDevice(socket)));
+    assert!(native.export_crtc_framebuffer(CRTC).is_none());
     let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(native), commit_config());
     assert!(ctl.supports_color_transform());
     assert!(!ctl.set_color_transform(WARM)); // real CREATE_BLOB fails on the socket

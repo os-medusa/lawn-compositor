@@ -3106,3 +3106,14 @@ remain pending.
 
 Physical DMA-BUF/syncobj and full native output activation/global ownership,
 image capture and color management remain pending.
+
+## Stage 232 — Source CRTC framebuffer export and native modeset buffer preparation
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_device.cpp (exportCrtcFramebuffer) | src/backend/drm/crtc_framebuffer.rs; drm_device_api.rs; drm_framebuffer.rs | Actual drm-ffi GETCRTC/GETFB2 and Smithay drm-rs PRIME export; preserve modifier, pitch, offsets and raw FourCC, use existing Smithay DMA-BUF plane owner. Close each distinct ioctl-owned GEM handle exactly once, including shared GBM file, export failure and gaps. |
+| src/backend/drm/drm_output.cpp (fillModesetBuffer) | src/backend/drm/modeset_buffer.rs; scene_output_host.rs | Source independent full black target, conditionally export/import matching old scanout only when permitted by secure carry policy; copy carried frame into owned texture, retain import through frame end and swap, restore previous renderer context. Require actual target HDR support, source peak/reference white; TEST_ONLY, inherited/HDR and blanked SDR routes do not carry old scanout. |
+| Native rendering and ownership regression | src/backend/drm/crtc_framebuffer.rs; modeset_buffer.rs; tests/drm_framebuffer.rs | Controlled GEM handle export and cleanup, native ioctl failure, real Mesa EGL black/copy pixels and owned carry texture via controlled import, mismatch and actual 8-bit HDR refusal. |
+
+Physical CRTC export/import and the grouped configuration transaction/adoption
+of prepared modeset buffers remain pending.

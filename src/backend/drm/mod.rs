@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod amdgpu_boost;
 pub mod composited_buffer;
+pub mod crtc_framebuffer;
 pub mod drm_commit_coordinator;
 pub mod drm_configuration_planner;
 pub mod drm_cursor;
@@ -19,6 +20,7 @@ pub mod dumb_buffer;
 pub mod gbm_import;
 pub mod gbm_surface;
 pub mod gpu_boost_policy;
+pub mod modeset_buffer;
 pub mod native_backend_device;
 pub mod native_backend_startup;
 pub mod native_renderer_outputs;

@@ -203,6 +203,9 @@ impl DrmFramebufferImporter {
     pub(super) fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
         self.0.device.test_atomic(request)
     }
+    pub fn export_crtc_framebuffer(&self, crtc: u32) -> Option<DmaBufAttributes> {
+        self.0.device.export_crtc_framebuffer(crtc)
+    }
     pub fn import_failures(&self) -> u64 {
         self.0.import_failures.get()
     }

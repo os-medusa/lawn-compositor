@@ -165,6 +165,12 @@ pub trait DrmFramebufferDevice {
     fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
         None
     }
+    fn export_crtc_framebuffer(
+        &self,
+        _crtc: u32,
+    ) -> Option<crate::render::dmabuf::DmaBufAttributes> {
+        None
+    }
     fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32>;
     fn close_handle(&self, handle: u32) -> bool;
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32>;
@@ -319,6 +325,28 @@ impl<D: smithay::reexports::drm::control::Device> DrmCursorDevice for NativeDrmD
 impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for NativeDrmDevice<D> {
     fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
         self.shared_gbm.as_deref()
+    }
+    fn export_crtc_framebuffer(
+        &self,
+        crtc: u32,
+    ) -> Option<crate::render::dmabuf::DmaBufAttributes> {
+        let crtc = drm_ffi::mode::get_crtc(self.device.as_fd(), crtc).ok()?;
+        if crtc.fb_id == 0 {
+            return None;
+        }
+        let framebuffer = drm_ffi::mode::get_framebuffer2(self.device.as_fd(), crtc.fb_id).ok()?;
+        super::crtc_framebuffer::export_framebuffer2(
+            framebuffer,
+            |handle| {
+                self.device
+                    .buffer_to_prime_fd(from_u32(handle)?, drm_ffi::DRM_CLOEXEC)
+                    .ok()
+            },
+            |handle| {
+                // GETFB2 created these handles; close even for shared GBM.
+                let _ = drm_ffi::gem::close(self.device.as_fd(), handle);
+            },
+        )
     }
     fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
         if self.shared_gbm.is_some() {
