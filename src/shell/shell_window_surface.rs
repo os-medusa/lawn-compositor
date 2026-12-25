@@ -3,7 +3,11 @@
 // found in the LICENSE file.
 // Source ShellWindow's compositor role, metadata, surface and lifetime.
 // The existing frame path supplies the actual panel buffer; no fake view.
-use super::{shell_popup_geometry::place_popup, shell_window_frame::PanelBuffer};
+use super::{
+    shell_cursor::{ShellCursor, ShellWindowCursor},
+    shell_popup_geometry::place_popup,
+    shell_window_frame::PanelBuffer,
+};
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
@@ -11,6 +15,7 @@ use crate::{
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface::SurfaceBuffer,
     },
+    input::pointer::Pointer,
     render::{
         gl_texture::GlTexture,
         glass::{BackdropItem, GlassParams},
@@ -293,6 +298,7 @@ pub struct ShellWindowSurface {
     output_observer: Option<ManagerObserverId>,
     grab: bool,
     dialog: bool,
+    cursor: ShellWindowCursor,
 }
 impl ShellWindowSurface {
     pub fn new(
@@ -346,6 +352,7 @@ impl ShellWindowSurface {
             output_observer: Some(output_observer),
             grab: false,
             dialog: false,
+            cursor: ShellWindowCursor::default(),
         })
     }
     /// Source popup constructor: no toplevel metadata is applied to a popup.
@@ -437,6 +444,7 @@ impl ShellWindowSurface {
             output_observer: None,
             grab,
             dialog: false,
+            cursor: ShellWindowCursor::default(),
         })
     }
     pub fn embedded_window(&self) -> &Rc<RefCell<EmbeddedWindow>> {
@@ -660,6 +668,20 @@ impl ShellWindowSurface {
             self.role.grab(t, PopupGrabClient::Shell);
         }
     }
+    pub fn set_cursor(&mut self, t: &mut SurfaceHierarchy, cursor: Option<ShellCursor>) {
+        self.cursor.set(t, cursor);
+    }
+    pub fn cursor(&self) -> Option<&ShellCursor> {
+        self.cursor.cursor()
+    }
+    pub fn cursor_surface(&self) -> Option<SurfaceId> {
+        self.cursor.surface()
+    }
+    /// ShellInput applies a cursor only on its native focused shell pointer.
+    pub fn apply_cursor(&self, t: &mut SurfaceHierarchy, pointer: &Pointer) {
+        let view_shape = self.state.embedded.borrow().cursor_shape();
+        self.cursor.apply(t, pointer, self.surface, view_shape);
+    }
     pub fn set_background_blur(
         &self,
         t: &mut SurfaceHierarchy,
@@ -786,6 +808,7 @@ impl Drop for ShellWindowSurface {
         let token = self.zone_token;
         let role = self.role.clone();
         let state = self.state.clone();
+        let mut cursor = std::mem::take(&mut self.cursor);
         if let Some(parent) = self.state.parent.as_ref().and_then(Weak::upgrade) {
             parent
                 .children
@@ -794,6 +817,7 @@ impl Drop for ShellWindowSurface {
         }
         self.dispatcher.mutate_when_idle(move |t| {
             state.hide_children(t);
+            cursor.shutdown(t);
             manager.clear_exclusive_zone(t, token);
             manager.clear_shell_metadata(t, surface);
             role.shutdown(t);

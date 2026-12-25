@@ -2308,3 +2308,15 @@ output in this slice.
 This connects the source native commit and texture-replacement portion. Actual
 GPUI PanelTexture producer, frame-starting/producing guard during a native
 producer callback, WindowRenderer scheduling and PanelBatch are still separate.
+
+## Stage 167 — ShellWindow native cursor and source seat cursor mapping
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_window.cpp (setCursor, cursor and cursorSurface, ordered destruction) | src/shell/shell_cursor.rs; src/shell/shell_window_surface.rs | Owned native cursor Surface detached from normal scene, actual premultiplied BitmapBuffer, full buffer damage and source integer scale clamp. Reuses buffer for same image/scale even if hotspot changes, keeps image surface across shape-only changes, destroys before the shell role. |
+| src/shell/shell_input.cpp (seatCursor and applyCursor) | src/shell/shell_cursor.rs | Exhaustive original Toolkit→seat shape mapping including Blank/Hidden and Image/Default; applies actual Pointer image/hotspot or requested semantic cursor only when the shell surface owns native pointer focus. |
+| Native cursor regression | tests/shell_cursor.rs | Real native pointer focus/hotspot, detached/reparented cursor surface, buffer identity on hotspot change and replacement on scale, shape override, Toolkit fallback and teardown. |
+
+The native cursor path is connected to existing ShellWindow and Pointer.
+The full ShellInput pointer delegate, automatic cursor-change callback routing,
+keyboard/touch and actual Toolkit/GPUI event dispatch are still separate.
