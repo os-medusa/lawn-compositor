@@ -188,14 +188,14 @@ src/display/display_configuration_validator.cpp	ported	src/display/display_confi
 src/display/display_configuration_validator.h	ported	src/display/display_configuration_validator.rs — hardware/revision, modes, source scale/rotation/color/mirror and layout validation; typed enums reject invalid raw discriminants before creation, IPC boundary pending
 src/display/display_configurator.cpp	pending	-
 src/display/display_configurator.h	pending	-
-src/display/display_identity.cpp	pending	-
-src/display/display_identity.h	pending	-
+src/display/display_identity.cpp	ported	src/display/display_identity.rs — source stable IDs, duplicate EDID ambiguity, persistent port/virtual keys and remembered migration, existing Toolkit UUID
+src/display/display_identity.h	ported	src/display/display_identity.rs — source stable IDs, duplicate EDID ambiguity, persistent port/virtual keys and remembered migration, existing Toolkit UUID
 src/display/display_layout.cpp	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
 src/display/display_layout.h	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
 src/display/display_manager.cpp	pending	-
 src/display/display_manager.h	pending	-
-src/display/display_preferences.cpp	pending	-
-src/display/display_preferences.h	pending	-
+src/display/display_preferences.cpp	ported	src/display/display_preferences.rs — original schema2 sorted exact JSON, existing Toolkit serializer/atomic file, bounded read, legacy identity aliases and confirmed monitor color inheritance
+src/display/display_preferences.h	ported	src/display/display_preferences.rs — original schema2 sorted exact JSON, existing Toolkit serializer/atomic file, bounded read, legacy identity aliases and confirmed monitor color inheritance
 src/display/display_runtime.cpp	pending	-
 src/display/display_runtime.h	pending	-
 src/display/display_topology_coordinator.cpp	pending	-
@@ -212,8 +212,8 @@ src/display/mirror_transform.h	pending	-
 src/display/native_display_delegate.h	pending	-
 src/display/night_light.cpp	pending	-
 src/display/night_light.h	pending	-
-src/display/recommended_scale.cpp	pending	-
-src/display/recommended_scale.h	pending	-
+src/display/recommended_scale.cpp	ported	src/display/recommended_scale.rs — original internal/external DPI tables, native mode and invalid/virtual physical-size fallback
+src/display/recommended_scale.h	ported	src/display/recommended_scale.rs — original internal/external DPI tables, native mode and invalid/virtual physical-size fallback
 src/input/cursor_shape.h	implemented	src/input/cursor_shape.rs — source semantic cursor shape enum, hidden internal
 src/input/dbus_export.cpp	pending	-
 src/input/dbus_export.h	pending	-
@@ -921,8 +921,8 @@ tests/display_configuration_controller_test.cpp	pending	-
 tests/display_configuration_validator_test.cpp	ported	tests/display_configuration_validator.rs — mixed scale/rotation, stale/unknown/mode/disabled, raw enum rejection, different-mode mirror and property validation
 tests/display_layout_test.cpp	ported	tests/display_layout.rs — original negative coordinates/clamping, reroot, cycles/missing/overlap, single output and oversized safe rejection
 tests/display_manager_test.cpp	pending	-
-tests/display_preferences_test.cpp	pending	-
-tests/display_runtime_test.cpp	pending	-
+tests/display_preferences_test.cpp	ported	tests/display_preferences.rs — exact source JSON bytes, restore/fractional numbers/color inheritance, invalid color, legacy aliases and bounded schema failures
+tests/display_runtime_test.cpp	partial	tests/display_identity.rs — source DisplayIdentity duplicate/reorder/port migration/missing EDID/virtual behavior; runtime/physical configuration tests pending
 tests/display_transform_test.cpp	pending	-
 tests/display_types_test.cpp	ported	tests/display_types.rs — actual original mode timing identity, snapshot identity uniqueness, mode list membership and applied pixel/rotation/flags regression
 tests/displayctl_pty.py	pending	-
@@ -1027,7 +1027,7 @@ tests/process_test_util.h	pending	-
 tests/protocol_binding_test.cpp	pending	-
 tests/protocol_fuzzer.cpp	pending	-
 tests/protocol_interfaces.h	pending	-
-tests/recommended_scale_test.cpp	pending	-
+tests/recommended_scale_test.cpp	ported	tests/recommended_scale.rs — all source internal/external density, native mode and invalid size/virtual cases
 tests/remembered_apps_test.cpp	pending	-
 tests/render_internals_test.cpp	pending	-; tests/backdrop_filter.rs — real Toolkit timer, rotated backdrop, exact cached masks and native kept/mask/scratch retirement source cases
 tests/scanout_test.cpp	partial	tests/dmabuf_buffer.rs; tests/drm_framebuffer.rs — actual cached importer, PRIME/GEM layout and lifetime; recording DRM validation and commit/controller tests; native events through epoll fixtures, shared GBM ownership; renderer BO cache and dumb copy tested via recording BO/device; native hardware paths unverified; CTM/LUT tested

@@ -2532,3 +2532,16 @@ session remain incomplete.
 
 The configuration controller and hardware test/commit/rollback remain
 separate source modules. No live physical display changes have been made.
+
+## Stage 184 — Native display identity, recommended scale and preferences
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_identity.h/.cpp | src/display/display_identity.rs | Source stable session identity via existing Toolkit UUID, sorted ports, duplicate EDID ambiguity retained across unplug/restart, uniquely identified port migration, absent EDID and virtual identities. |
+| src/display/recommended_scale.h/.cpp | src/display/recommended_scale.rs | Original internal/external DPI thresholds, native rather than current mode, invalid/aspect-only physical sizes and virtual outputs stay at one. |
+| src/display/display_preferences.h/.cpp | src/display/display_preferences.rs | Source schema 2 display.json, merged topology profiles and per-monitor confirmed color, legacy device-path/session aliases, exact numeric fallback and timing mode matching. Reuses Toolkit JSON serializer with sorted keys, source format bytes and atomic file API; bounded regular-file read with nonblocking open and size check. |
+| tests/display_runtime_test.cpp (DisplayIdentity), tests/recommended_scale_test.cpp, tests/display_preferences_test.cpp | tests/display_identity.rs; tests/recommended_scale.rs; tests/display_preferences.rs | Original replug/ambiguity, DPI and display.json exact format/restore/confirmed color tests; extra legacy aliases, malformed/version/oversized rejection. |
+
+Tests use isolated synthetic files only. Actual hardware snapshot population,
+configuration manager, backend test/commit and persistence invocation are
+separate source runtime modules. No user's real display settings were edited.
