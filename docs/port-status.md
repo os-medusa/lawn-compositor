@@ -3140,3 +3140,15 @@ configuration and native hardware.
 
 Next phase: connect real native prepared GBM/EGL targets, grouped transaction
 execution and adoption to DisplayRuntime's configuration request.
+
+## Stage 235 — Source native grouped modeset execution and adoption
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (configure preparation/commit/adoption) | src/display/native_configuration.rs; src/backend/drm/drm_output_runtime.rs | Actual native mode request resolves bound heads, prevalidates source route/secure/HDR, reserves source mode blob, creates candidate GBM/EGL output target and black/carry buffer, verifies actual HDR 10-bit format/modifier, allocates metadata, prepares grouped requests. Lock all native runtime targets before KMS, then adopt exactly acknowledged routes before any notifications; failed TEST_ONLY preserves old owners and failed compensation invalidates native topology. |
+| Source native output mode/format and carried ownership | src/display/native_initial_outputs.rs; src/core/native_session_runtime.rs; src/core/native_wayland_globals.rs | Preserve per-device native fallback framebuffer format, source current mode and safe carried texture for later startup cover; source topology epoch and effective scanout metadata stay aligned with transaction. |
+| Grouped native orchestration regression | tests/drm_framebuffer.rs | Two source bound outputs on real shared software Mesa EGL with controlled native KMS: actual black candidate targets, grouped TEST_ONLY no enable/commit, grouped tokenless commit adopts both outputs, continued cursor/feedback/session behavior. |
+
+Production target allocation uses existing native GBM; physical hardware and
+higher-level DisplayRuntime configuration/controller and output global
+activation/reprobe remain pending.

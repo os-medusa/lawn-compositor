@@ -59,13 +59,14 @@ pub fn native_scanout_formats(
                     .unwrap_or(false)
         })
         .and_then(|head| {
-            head.config
+            let config = head.config.borrow();
+            config
                 .scanout
                 .planes
                 .iter()
-                .find(|plane| plane.id == head.config.primary_plane_id)
+                .find(|plane| plane.id == config.primary_plane_id)
+                .map(|plane| plane.formats.clone())
         })
-        .map(|plane| plane.formats.clone())
         .unwrap_or_default()
 }
 

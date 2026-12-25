@@ -18,7 +18,7 @@ use crate::render::{
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::PointF, signal::Signal};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, RefCell, RefMut},
     collections::VecDeque,
     io,
     rc::{Rc, Weak},
@@ -408,6 +408,26 @@ impl DrmOutputRuntime {
         host.set_reference_white(driver.requested_reference_white());
         Ok(())
     }
+    /// Freeze the driver and its current target across grouped native
+    /// commit/adoption. The seat/epoch validity predicate is external, so a
+    /// nested provider event cannot change the old owner between commit and
+    /// adoption. All potentially failing borrows happen before KMS.
+    pub(crate) fn lock_configuration(&self) -> io::Result<LockedConfiguration<'_>> {
+        let driver = self
+            .0
+            .driver
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let host = self
+            .0
+            .host
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if !driver.configuration_valid() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(LockedConfiguration { driver, host })
+    }
     pub fn publish_configuration_events(&self) {
         self.0.service();
     }
@@ -483,5 +503,33 @@ impl Drop for OutputConfigurationGuard {
             runtime.0.configuration_release_pending.set(true);
             runtime.0.service();
         }
+    }
+}
+
+pub(crate) struct LockedConfiguration<'a> {
+    driver: RefMut<'a, DrmOutputFrames>,
+    host: RefMut<'a, Box<dyn OutputDrawHost>>,
+}
+impl LockedConfiguration<'_> {
+    pub(crate) fn can_adopt(&self, enabled: bool, target_present: bool) -> bool {
+        !enabled || (target_present && self.host.can_replace_composited_target())
+    }
+    pub(crate) fn adopt(
+        &mut self,
+        prepared: PreparedDriverConfiguration,
+        target: Option<Box<dyn CompositedTarget>>,
+        successful: bool,
+        parked: bool,
+    ) {
+        let replace = prepared.enabled() && !parked;
+        debug_assert!(self.can_adopt(replace, target.is_some()));
+        self.driver
+            .adopt_configuration(prepared, successful, parked);
+        if replace {
+            self.host
+                .replace_composited_target(target.expect("native target prevalidated"));
+        }
+        self.host
+            .set_reference_white(self.driver.requested_reference_white());
     }
 }

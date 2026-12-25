@@ -1,0 +1,377 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Source DrmOutput::configure native orchestration. All targets and blob
+//! owners are prepared before the grouped atomic test; ownership changes
+//! only for acknowledged routes, before observations are dispatched.
+use super::{
+    display_types::DisplayId,
+    native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+};
+use crate::{
+    backend::drm::{
+        drm_commit_coordinator::DrmCommitStatus,
+        drm_output_configuration::{
+            ConfigurationChange, ConfigurationRoute, GroupedConfigurationResult,
+            execute_configuration, validate_configuration,
+        },
+        drm_output_frames::PreparedDriverConfiguration,
+        gbm_surface::{DrmGbmSurface, GbmSurfaceOptions},
+        modeset_buffer::{
+            HdrModesetColor, ModesetBufferOptions, copy_sdr_scanout, fill_modeset_buffer,
+        },
+        scene_output_host::{CompositedTarget, GbmCompositedTarget},
+    },
+    core::native_session_runtime::NativeBackendSession,
+    render::{egl_render_target::EglGbmTarget, texture::Texture},
+};
+use lawn_toolkit::base::geometry::Size;
+use smithay::reexports::drm::control::Mode;
+use std::{cell::RefCell, rc::Rc};
+
+#[derive(Clone)]
+pub struct NativeModeChange {
+    pub display: DisplayId,
+    pub mode: Mode,
+    pub enabled: bool,
+    pub blanked: bool,
+    pub hdr: bool,
+    pub reference_white: i32,
+}
+#[derive(Clone, Copy, Default)]
+pub struct NativeConfigurationOptions {
+    pub test_only: bool,
+    pub linear_buffers: bool,
+    pub keep_carried_frame: bool,
+    pub carry_over_while_secure: bool,
+}
+pub struct PreparedNativeMode {
+    // Source candidate composited storage must drop before its GBM target.
+    pub driver: Option<PreparedDriverConfiguration>,
+    pub target: Option<Box<dyn CompositedTarget>>,
+    pub carried: Option<Box<dyn Texture>>,
+    pub park: bool,
+}
+fn failed(status: DrmCommitStatus, detail: impl Into<String>) -> GroupedConfigurationResult {
+    GroupedConfigurationResult {
+        status,
+        detail: detail.into(),
+        failed_device: None,
+        batches: Vec::new(),
+    }
+}
+
+impl NativeBackendSession {
+    fn prepare_native_change(
+        &self,
+        head: &NativeBoundHead,
+        change: &NativeModeChange,
+        route: ConfigurationRoute,
+        park: bool,
+        options: NativeConfigurationOptions,
+    ) -> Result<PreparedNativeMode, DrmCommitStatus> {
+        use DrmCommitStatus::PreparationFailed;
+        let hdr = head.output.native_hdr.as_ref();
+        let peak = change
+            .hdr
+            .then(|| hdr.map(|h| h.peak_luminance as u16))
+            .flatten();
+        let runtime = &head.output.runtime;
+        let reservation = runtime
+            .inspect(|driver| {
+                driver.reserve_configuration(
+                    change.mode,
+                    change.enabled,
+                    change.blanked,
+                    change.reference_white,
+                    peak,
+                )
+            })
+            .ok()
+            .flatten()
+            .ok_or(PreparationFailed)?;
+        if !change.enabled {
+            let driver = runtime
+                .inspect(|driver| driver.complete_configuration(reservation, None))
+                .ok()
+                .flatten()
+                .ok_or(PreparationFailed)?;
+            return Ok(PreparedNativeMode {
+                driver: Some(driver),
+                target: None,
+                carried: None,
+                park,
+            });
+        }
+        let device = std::iter::once(&self.backend.primary)
+            .chain(self.backend.secondary.iter())
+            .find(|device| device.path.to_string_lossy() == head.device.path)
+            .ok_or(PreparationFailed)?;
+        let gbm = self.backend.primary.gbm.as_ref().ok_or(PreparationFailed)?;
+        let mut config = head.config.borrow().clone();
+        config.mode = change.mode;
+        let (w, h) = change.mode.size();
+        let size = Size::new(i32::from(w), i32::from(h));
+        config.scanout.mode_size = size;
+        let formats = if change.hdr {
+            hdr.ok_or(PreparationFailed)?.formats.clone()
+        } else {
+            vec![0]
+        };
+        let renderer = self.backend.renderer.clone();
+        let mut transfer_failed = false;
+        for format in formats {
+            let allocation = DrmGbmSurface::for_output(
+                gbm,
+                &config,
+                head.device.format,
+                format,
+                GbmSurfaceOptions {
+                    foreign_renderer: head.device.foreign_renderer,
+                    linear_buffers: options.linear_buffers,
+                },
+            );
+            let Ok(allocation) = allocation else {
+                continue;
+            };
+            let egl = renderer
+                .try_borrow()
+                .map_err(|_| PreparationFailed)?
+                .context()
+                .clone();
+            let Ok(target) = EglGbmTarget::create(&egl, Rc::new(allocation)) else {
+                continue;
+            };
+            let mut target = GbmCompositedTarget::new(
+                Rc::new(RefCell::new(target)),
+                device.importer.clone(),
+                config.primary_plane_id,
+            );
+            let old_hdr = runtime
+                .inspect(|driver| driver.hdr_active())
+                .map_err(|_| PreparationFailed)?;
+            let filled = fill_modeset_buffer(
+                &mut *renderer.try_borrow_mut().map_err(|_| PreparationFailed)?,
+                &mut target,
+                ModesetBufferOptions {
+                    output_id: &config.name,
+                    size,
+                    copy_scanout: !change.hdr
+                        && copy_sdr_scanout(
+                            options.test_only,
+                            change.blanked,
+                            old_hdr,
+                            route.inherited_hdr,
+                        ),
+                    secure_scanout: route.secure_scanout,
+                    carry_over_while_secure: options.carry_over_while_secure,
+                    keep_carried_frame: options.keep_carried_frame,
+                    hdr: peak.map(|peak| HdrModesetColor {
+                        peak_luminance: f32::from(peak),
+                        reference_white: change.reference_white as f32,
+                    }),
+                },
+                || {
+                    device
+                        .importer
+                        .export_crtc_framebuffer(config.scanout.crtc_id)
+                },
+            );
+            let Some(filled) = filled else {
+                transfer_failed |= target.transfer_unavailable();
+                continue;
+            };
+            if change.hdr
+                && (filled.buffer.primary.format != format
+                    || !config
+                        .scanout
+                        .planes
+                        .iter()
+                        .find(|plane| plane.id == config.primary_plane_id)
+                        .is_some_and(|plane| {
+                            plane.supports_format(format, filled.buffer.primary.modifier)
+                        }))
+            {
+                continue; // filled owner goes before target
+            }
+            let driver = runtime
+                .inspect(|driver| driver.complete_configuration(reservation, Some(filled.buffer)))
+                .ok()
+                .flatten()
+                .ok_or(PreparationFailed)?;
+            return Ok(PreparedNativeMode {
+                driver: Some(driver),
+                target: Some(Box::new(target)),
+                carried: filled.carried_frame,
+                park,
+            });
+        }
+        Err(if transfer_failed && !change.hdr {
+            DrmCommitStatus::TransferUnavailable
+        } else {
+            PreparationFailed
+        })
+    }
+
+    /// Interconnect the source native target allocator with the grouped
+    /// transaction and perform source invalidation after incomplete rollback.
+    pub fn configure_native_modes(
+        &self,
+        changes: &[NativeModeChange],
+        options: NativeConfigurationOptions,
+    ) -> GroupedConfigurationResult {
+        let epoch = self.runtime.topology_epoch();
+        let result = configure_output_targets(
+            &self.runtime.outputs,
+            changes,
+            options,
+            || self.backend.session.is_active() && self.runtime.topology_epoch() == epoch,
+            |head, change, route, park, options| {
+                self.prepare_native_change(head, change, route, park, options)
+            },
+        );
+        if result.status == DrmCommitStatus::RollbackFailed {
+            self.runtime.invalidate_outputs();
+        }
+        result
+    }
+}
+
+/// The source DrmOutput can inject a target/acquire factory for controlled
+/// tests. Native execution supplies the actual GBM/EGL target allocator.
+pub fn configure_output_targets(
+    outputs: &NativeInitialOutputs,
+    changes: &[NativeModeChange],
+    options: NativeConfigurationOptions,
+    valid: impl Fn() -> bool,
+    mut prepare: impl FnMut(
+        &NativeBoundHead,
+        &NativeModeChange,
+        ConfigurationRoute,
+        bool,
+        NativeConfigurationOptions,
+    ) -> Result<PreparedNativeMode, DrmCommitStatus>,
+) -> GroupedConfigurationResult {
+    use DrmCommitStatus::*;
+    let mut heads = Vec::with_capacity(changes.len());
+    let mut routes = Vec::with_capacity(changes.len());
+    for change in changes {
+        let Some(head) = outputs
+            .heads
+            .iter()
+            .find(|head| head.output.binding.model().display_id == change.display.value())
+        else {
+            return failed(InvalidRequest, "");
+        };
+        let Ok(route) = head
+            .output
+            .runtime
+            .inspect(|driver| driver.configuration_route())
+        else {
+            return failed(Invalidated, "native output busy");
+        };
+        routes.push(ConfigurationChange {
+            route,
+            enabled: change.enabled,
+            blanked: change.blanked,
+            hdr: change.hdr,
+            supports_hdr: head.output.native_hdr.as_ref().is_some_and(|h| h.supported),
+            reference_white: change.reference_white,
+        });
+        heads.push(head);
+    }
+    let parks = match validate_configuration(&routes) {
+        Ok(parks) => parks,
+        Err(error) => return failed(error.status, error.detail),
+    };
+    let mut guards = Vec::new();
+    for head in &heads {
+        match head.output.runtime.configuration_guard() {
+            Ok(guard) => guards.push(guard),
+            Err(_) => return failed(Invalidated, "native configuration guard unavailable"),
+        }
+    }
+    let mut prepared = Vec::new();
+    for ((head, change), (route, park)) in heads.iter().zip(changes).zip(routes.iter().zip(parks)) {
+        if !valid() {
+            return failed(Invalidated, "native topology or session changed");
+        }
+        match prepare(head, change, route.route, park, options) {
+            Ok(item) => prepared.push(item),
+            Err(status) => {
+                return failed(
+                    status,
+                    format!("could not prepare {}", change.display.value()),
+                );
+            }
+        }
+    }
+    let mut requests = Vec::new();
+    for (head, item) in heads.iter().zip(&prepared) {
+        let req = head.output.runtime.inspect(|driver| {
+            driver.prepared_configuration_requests(
+                head.device.path.clone(),
+                item.driver.as_ref().unwrap(),
+                item.park,
+            )
+        });
+        let Ok(req) = req else {
+            return failed(Invalidated, "native output busy");
+        };
+        requests.push(req);
+    }
+    // Lock every driver's current target before KMS. No post-commit borrow
+    // can fail and accidentally release a newly scanned framebuffer.
+    let mut locked = Vec::new();
+    for (head, item) in heads.iter().zip(&prepared) {
+        let Ok(lock) = head.output.runtime.lock_configuration() else {
+            return failed(Invalidated, "native output busy");
+        };
+        if !lock.can_adopt(
+            item.driver.as_ref().unwrap().enabled(),
+            item.target.is_some(),
+        ) {
+            return failed(PreparationFailed, "target replacement unavailable");
+        }
+        locked.push(lock);
+    }
+    let result = execute_configuration(requests, options.test_only, valid);
+    if !options.test_only && (result.succeeded() || result.status == RollbackFailed) {
+        for (((head, change), route), (item, lock)) in heads
+            .iter()
+            .zip(changes)
+            .zip(&routes)
+            .zip(prepared.iter_mut().zip(&mut locked))
+        {
+            let batch = result
+                .batches
+                .iter()
+                .find(|batch| batch.device == route.route.device)
+                .unwrap();
+            if !result.succeeded() && (!batch.committed || (batch.restored && !item.park)) {
+                continue;
+            }
+            let parked = !result.succeeded() && batch.restored && item.park;
+            lock.adopt(
+                item.driver.take().unwrap(),
+                item.target.take(),
+                result.succeeded(),
+                parked,
+            );
+            if change.enabled && !parked {
+                let mut config = head.config.borrow_mut();
+                config.mode = change.mode;
+                let (w, h) = change.mode.size();
+                config.scanout.mode_size = Size::new(i32::from(w), i32::from(h));
+                if item.carried.is_some() {
+                    head.carried_frame.replace(item.carried.take());
+                }
+            }
+        }
+    }
+    drop(locked);
+    for head in &heads {
+        head.output.runtime.publish_configuration_events();
+    }
+    drop(guards);
+    result
+}

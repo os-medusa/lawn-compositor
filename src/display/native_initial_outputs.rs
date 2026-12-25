@@ -30,7 +30,7 @@ use crate::{
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::base::geometry::{Point, Rect};
-use std::{io, rc::Rc};
+use std::{cell::RefCell, io, rc::Rc};
 
 /// Native source configuration plus the identity of its actual scanout
 /// device; the renderer may be shared across devices.
@@ -40,15 +40,17 @@ pub struct NativeOutputDevice {
     pub path: String,
     pub driver: String,
     pub foreign_renderer: bool,
+    pub format: u32,
 }
 impl NativeOutputDevice {
-    pub fn from_backend(device: &NativeBackendDevice, foreign_renderer: bool) -> Self {
+    pub fn from_backend(device: &NativeBackendDevice, foreign_renderer: bool, format: u32) -> Self {
         let path = device.path.to_string_lossy().into_owned();
         Self {
             key: super::native_discovery::device_key(&path),
             path,
             driver: device.driver.clone(),
             foreign_renderer,
+            format,
         }
     }
 }
@@ -70,7 +72,7 @@ impl NativeRendererOutputs {
         device: &NativeBackendDevice,
         foreign_renderer: bool,
     ) -> Vec<PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>> {
-        let info = NativeOutputDevice::from_backend(device, foreign_renderer);
+        let info = NativeOutputDevice::from_backend(device, foreign_renderer, self.format);
         self.outputs
             .into_iter()
             .map(|output| PreparedNativeHead {
@@ -81,7 +83,8 @@ impl NativeRendererOutputs {
     }
 }
 pub struct NativeBoundHead {
-    pub config: NativeOutputConfig,
+    pub config: RefCell<NativeOutputConfig>,
+    pub carried_frame: RefCell<Option<Box<dyn crate::render::texture::Texture>>>,
     pub device: NativeOutputDevice,
     pub output: SceneOutputBinding,
     /// Router holds only weak targets; this is the source output's sink.
@@ -243,7 +246,8 @@ pub fn bind_initial_native_outputs<T: CompositedTarget + 'static>(
         output.runtime.set_color_transform(color_transform);
         let cursor_sink: Rc<dyn CursorSink> = Rc::new(output.runtime.clone());
         bound.push(NativeBoundHead {
-            config,
+            config: RefCell::new(config),
+            carried_frame: RefCell::new(None),
             device: head.device,
             output,
             cursor_sink,

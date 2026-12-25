@@ -22,7 +22,7 @@ use crate::{
 };
 use lawn_toolkit::base::signal::{Signal, Subscription};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
@@ -40,6 +40,7 @@ pub struct NativeSessionContext {
 pub struct NativeSessionRuntime {
     pub outputs: Rc<NativeInitialOutputs>,
     pub outputs_invalidated: Signal<()>,
+    topology_epoch: Cell<u64>,
     context: NativeSessionContext,
     boost: Weak<AmdgpuBoost>,
     _secure_policy: Rc<SecureScanoutPolicy>,
@@ -70,6 +71,7 @@ impl NativeSessionRuntime {
         let this = Rc::new(Self {
             outputs,
             outputs_invalidated: Signal::default(),
+            topology_epoch: Cell::new(0),
             context,
             boost: boost.map_or_else(Weak::new, Rc::downgrade),
             _secure_policy: secure_policy,
@@ -137,13 +139,21 @@ impl NativeSessionRuntime {
         }
         this
     }
+    pub fn topology_epoch(&self) -> u64 {
+        self.topology_epoch.get()
+    }
+    pub fn invalidate_outputs(&self) {
+        self.topology_epoch
+            .set(self.topology_epoch.get().wrapping_add(1));
+        self.outputs_invalidated.emit(());
+    }
     fn seat_active_changed(&self, active: bool) {
         if let Some(boost) = self.boost.upgrade() {
             boost.set_active(active);
         }
         if active {
             // Source output reprobe/transaction listener handles re-enable.
-            self.outputs_invalidated.emit(());
+            self.invalidate_outputs();
         } else {
             for head in &self.outputs.heads {
                 head.output.runtime.disable();

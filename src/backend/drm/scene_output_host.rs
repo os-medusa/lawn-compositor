@@ -50,6 +50,9 @@ pub struct GbmCompositedTarget<D: AsFd + 'static> {
     transfer: CompositedTransferState,
 }
 impl<D: AsFd + 'static> GbmCompositedTarget<D> {
+    pub fn transfer_unavailable(&self) -> bool {
+        self.transfer.transfer_unavailable()
+    }
     pub fn new(
         target: Rc<RefCell<EglGbmTarget<D>>>,
         importer: DrmFramebufferImporter,

@@ -313,6 +313,7 @@ impl DrmOutputFrames {
             retiring: self.retiring,
             session_active: (self.session_active)(),
             inherited_hdr: self.clear_inherited_hdr,
+            secure_scanout: self.secure_scanout,
             uncertified_secure: self.secure_scanout
                 && self.enabled
                 && !self.blanked

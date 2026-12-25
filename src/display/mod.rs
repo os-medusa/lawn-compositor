@@ -14,6 +14,7 @@ pub mod display_types;
 pub mod edid;
 pub mod hdr_state;
 pub mod mirror_transform;
+pub mod native_configuration;
 pub mod native_discovery;
 pub mod native_display_delegate;
 pub mod native_initial_outputs;

@@ -4401,6 +4401,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             composited_buffer::CompositedBuffer,
             drm_cursor::DrmCursor,
             drm_output_discovery::NativeOutputConfig,
+            modeset_buffer::{ModesetBufferOptions, fill_modeset_buffer},
             output_hdr_capability::NativeHdrCapability,
             scene_output_host::{CompositedTarget, SceneDrawCallbacks},
             submitted_frame::CompositedFrameStorage,
@@ -4413,6 +4414,11 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         cursor::cursor::Cursor,
         display::{
             display_manager::DisplayManager,
+            display_types::DisplayId,
+            native_configuration::{
+                NativeConfigurationOptions, NativeModeChange, PreparedNativeMode,
+                configure_output_targets,
+            },
             native_initial_outputs::{
                 NativeInitialDependencies, NativeOutputDevice, PreparedNativeHead,
                 bind_initial_native_outputs,
@@ -4535,6 +4541,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                 path: format!("/dev/dri/card{index}"),
                 driver: "virtio_gpu".into(),
                 foreign_renderer: index == 1,
+                format: XRGB,
             },
         });
         devices.push(device);
@@ -4620,13 +4627,101 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         let invalidated = invalidated.clone();
         move |_| invalidated.set(invalidated.get() + 1)
     });
-    // Both controlled native outputs can now start with their one shared real
-    // renderer, without a second EGL context or making the targets collide.
-    for (head, device) in bound.heads.iter().zip(&devices) {
-        assert!(head.output.runtime.enable().unwrap());
-        assert_eq!(commits(device).len(), 1);
+    // Source grouped configuration creates real black modeset targets
+    // on the one shared renderer. TEST_ONLY must not publish/enable either
+    // head; actual grouped commit then adopts both tokenless scanouts.
+    let changes: Vec<_> = bound
+        .heads
+        .iter()
+        .map(|head| NativeModeChange {
+            display: DisplayId::new(head.output.binding.model().display_id),
+            mode: head.config.borrow().mode,
+            enabled: true,
+            blanked: false,
+            hdr: false,
+            reference_white: 203,
+        })
+        .collect();
+    for test_only in [true, false] {
+        let result = configure_output_targets(
+            &bound,
+            &changes,
+            NativeConfigurationOptions {
+                test_only,
+                ..Default::default()
+            },
+            || native_seat.active.get(),
+            |head, change, _, park, _| {
+                use lawn_compositor::backend::drm::drm_commit_coordinator::DrmCommitStatus::PreparationFailed;
+                let reservation = head
+                    .output
+                    .runtime
+                    .inspect(|driver| {
+                        driver.reserve_configuration(
+                            change.mode,
+                            change.enabled,
+                            change.blanked,
+                            change.reference_white,
+                            None,
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or(PreparationFailed)?;
+                let mut target = Target(Rc::new(RefCell::new(
+                    EglRenderTarget::create_pbuffer(&egl, SIZE).map_err(|_| PreparationFailed)?,
+                )));
+                let filled = fill_modeset_buffer(
+                    &mut renderer.borrow_mut(),
+                    &mut target,
+                    ModesetBufferOptions {
+                        output_id: &head.config.borrow().name,
+                        size: SIZE,
+                        copy_scanout: false,
+                        secure_scanout: false,
+                        carry_over_while_secure: false,
+                        keep_carried_frame: false,
+                        hdr: None,
+                    },
+                    || None,
+                )
+                .ok_or(PreparationFailed)?;
+                let driver = head
+                    .output
+                    .runtime
+                    .inspect(|driver| {
+                        driver.complete_configuration(reservation, Some(filled.buffer))
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or(PreparationFailed)?;
+                Ok(PreparedNativeMode {
+                    driver: Some(driver),
+                    target: Some(Box::new(target)),
+                    carried: None,
+                    park,
+                })
+            },
+        );
+        assert!(result.succeeded());
+        for (head, device) in bound.heads.iter().zip(&devices) {
+            assert_eq!(commits(device).len(), usize::from(!test_only));
+            assert_eq!(
+                head.output.runtime.inspect(|d| d.enabled()).unwrap(),
+                !test_only
+            );
+            if !test_only {
+                assert_eq!(
+                    head.output
+                        .runtime
+                        .inspect(|d| d.frames().scanout_frame())
+                        .unwrap(),
+                    Some(0)
+                );
+                assert_eq!(commits(device)[0].2, 0); // blocking tokenless group
+            }
+        }
     }
-
     assert!(native_scanout_formats(&manager, &bound).is_empty());
     let mut single = applied.clone();
     single.revision += 1;
@@ -4635,7 +4730,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(manager.install_applied(single.clone(), None));
     assert_eq!(
         native_scanout_formats(&manager, &bound),
-        bound.heads[0].config.scanout.planes[0].formats
+        bound.heads[0].config.borrow().scanout.planes[0].formats
     );
     bound.heads[0]
         .output

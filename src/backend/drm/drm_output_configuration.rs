@@ -22,6 +22,7 @@ pub struct ConfigurationRoute {
     pub retiring: bool,
     pub session_active: bool,
     pub inherited_hdr: bool,
+    pub secure_scanout: bool,
     /// Source previous pending/scanout frame is not certified for secure phase.
     pub uncertified_secure: bool,
 }
