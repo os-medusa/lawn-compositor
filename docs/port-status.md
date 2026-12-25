@@ -1760,3 +1760,14 @@ and desktop menu renderer remain separate.
 Fixtures use a real internal panel ShellSurface with source-style bar layout
 and actual shared-memory buffers; the production menu-bar host and native
 global registration are not yet ported.
+
+## Stage 120 — Source WindowManager input routing
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_manager.cpp/.h (event sink); src/wm/resize_handles.cpp | src/wm/window_manager_input.rs; window_manager.rs; window_manager_observer.rs | Source actual scene hit test, input-method/capture and popup-aware frame/resize zones, existing visual shape and server-resize rules, modality, popup chain/anchor/menu-bar outside-press handling, per-button consumed release tracking, source activation and ping, frame hover/press/touch capture and actual ToplevelEventHandler routing. Removed-window input identities are cleared. Source ShowDesktop moved-aside exit and InputManager physical event boundary are separate, not silently implemented as a substitute. |
+| tests/xdg_shell_protocol_test.cpp (input routing subset) | tests/xdg_shell_protocol.rs | Three native integration regressions: actual mapped popup outside press and paired release consumption, actual modal transient blocked hover/axis and all paired button releases even after modality is cleared, source server-resize shape handles and actual pointer/touch resize and release. |
+
+This is the original WindowManager event-sink policy on the existing real
+hierarchy. The original InputManager still needs to call it in the physical
+pointer/keyboard/touch routing path.

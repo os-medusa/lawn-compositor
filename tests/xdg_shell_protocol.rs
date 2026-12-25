@@ -3935,3 +3935,225 @@ fn native_status_item_explicit_highlight_and_bar_lifetime() {
     f.drain();
     hide_status_bar(&f, bar);
 }
+
+#[test]
+fn native_wm_popup_outside_press_consumes_paired_release() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let t = c.map(300, 200);
+        t.t.set_title("root".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let (s, x) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(100, 80);
+        p.set_anchor_rect(10, 20, 1, 1);
+        p.set_anchor(pos::Anchor::TopLeft);
+        p.set_gravity(pos::Gravity::BottomRight);
+        let pop = x.get_popup(Some(&t.x), &p, &c.q.handle(), ());
+        let id = pop.id().protocol_id();
+        pop.grab(&c.seat, c.press_serial());
+        c.sync();
+        c.ack_attach(&s, &x, 100, 80);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(c.state.events.contains(&Event::Done(id)));
+        pop.destroy();
+        x.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let root = f.only();
+    press_drag_origin(&f, &root);
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_button(t, 3_000_000, PointF::new(150., 150.), ev::BTN_LEFT, false)
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.has_popup_grabs());
+    f.dispatcher
+        .mutate(|t| {
+            assert!(f.manager.on_pointer_button(
+                t,
+                4_000_000,
+                PointF::new(700., 300.),
+                ev::BTN_RIGHT,
+                true
+            ));
+            assert!(!f.manager.has_popup_grabs());
+            assert!(f.manager.on_pointer_button(
+                t,
+                5_000_000,
+                PointF::new(150., 150.),
+                ev::BTN_RIGHT,
+                false
+            ));
+            assert!(!f.manager.on_pointer_button(
+                t,
+                6_000_000,
+                PointF::new(150., 150.),
+                ev::BTN_RIGHT,
+                false
+            ));
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_wm_modal_consumes_every_blocked_press_and_release_after_unset() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let parent = c.map(400, 300);
+        parent.t.set_title("parent".into());
+        let child = c.top();
+        child.t.set_title("modal".into());
+        child.t.set_parent(Some(&parent.t));
+        let dialog = c.dialogs.get_xdg_dialog(&child.t, &c.q.handle(), ());
+        dialog.set_modal();
+        child.surface.commit();
+        c.sync();
+        c.ack_attach(&child.surface, &child.x, 200, 100);
+        c.checkpoint(&tx, &permit);
+        dialog.unset_modal();
+        c.checkpoint(&tx, &permit);
+        dialog.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let parent = ws.iter().find(|w| w.title() == "parent").unwrap();
+    let child = ws.iter().find(|w| w.title() == "modal").unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            parent.set_bounds(t, Rect::new(100, 100, 400, 300));
+            child.set_bounds(t, Rect::new(200, 200, 200, 100));
+            let at = PointF::new(140., 140.);
+            assert!(f.manager.on_pointer_motion(t, 1_000_000, at));
+            assert!(
+                f.manager
+                    .on_pointer_axis(t, 2_000_000, at, PointF::new(0., 1.), false)
+            );
+            for button in [ev::BTN_LEFT, ev::BTN_RIGHT, ev::BTN_MIDDLE] {
+                assert!(f.manager.on_pointer_button(t, 3_000_000, at, button, true));
+            }
+        })
+        .unwrap();
+    assert!(child.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!child.is_modal());
+    f.dispatcher
+        .mutate(|t| {
+            for button in [ev::BTN_LEFT, ev::BTN_RIGHT, ev::BTN_MIDDLE] {
+                assert!(f.manager.on_pointer_button(
+                    t,
+                    4_000_000,
+                    PointF::new(140., 140.),
+                    button,
+                    false
+                ));
+            }
+            assert!(!f.manager.on_pointer_button(
+                t,
+                5_000_000,
+                PointF::new(140., 140.),
+                ev::BTN_LEFT,
+                false
+            ));
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_wm_server_resize_pointer_and_touch_use_actual_window_shape() {
+    use lawn_compositor::input::cursor_shape::CursorShape;
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _t = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    f.dispatcher
+        .mutate(|t| {
+            w.set_bounds(t, Rect::new(100, 100, 300, 200));
+            t.surface_mut(w.root_surface().unwrap())
+                .unwrap()
+                .set_server_resize(true);
+            let right = PointF::new(402., 200.);
+            assert_eq!(
+                f.manager.resize_handle_at(t, right, false).unwrap().1,
+                ResizeEdge::Right
+            );
+            assert!(f.manager.on_pointer_motion(t, 1_000_000, right));
+            assert!(
+                f.manager
+                    .on_pointer_button(t, 2_000_000, right, ev::BTN_LEFT, true)
+            );
+            assert_eq!(f.manager.event_handler().dragged_edge(), ResizeEdge::Right);
+            assert_eq!(f.seat.cursor_override(), Some(CursorShape::EwResize));
+            assert!(
+                f.manager
+                    .on_pointer_motion(t, 3_000_000, PointF::new(442., 200.))
+            );
+            assert!(f.manager.on_pointer_button(
+                t,
+                4_000_000,
+                PointF::new(442., 200.),
+                ev::BTN_LEFT,
+                false
+            ));
+            assert_eq!(w.bounds().size(), Size::new(340, 200));
+            let left = PointF::new(95., 200.);
+            assert_eq!(
+                f.manager.resize_handle_at(t, left, true).unwrap().1,
+                ResizeEdge::Left
+            );
+            assert!(f.manager.on_touch_down(t, 5_000_000, 9, left));
+            assert!(f.manager.event_handler().is_touch_drag());
+            assert!(
+                !f.manager
+                    .on_touch_motion(t, 6_000_000, 8, PointF::new(120., 200.))
+            );
+            assert!(
+                f.manager
+                    .on_touch_motion(t, 7_000_000, 9, PointF::new(115., 200.))
+            );
+            assert!(f.manager.on_touch_up(t, 8_000_000, 9));
+            assert_eq!(w.bounds(), Rect::new(120, 100, 320, 200));
+            assert!(!f.manager.event_handler().is_dragging());
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}

@@ -5,6 +5,8 @@
 // Original WindowManager ownership, single-output fallback, placement,
 // stacking and activation. Additional source display/shell/desk/input
 // controllers are wired as their original models are ported.
+#[path = "window_manager_input.rs"]
+mod input_routing;
 use super::{
     activation::{Activation, ActivationObserver},
     anchored_placement::place_at_anchor,
@@ -149,6 +151,9 @@ pub struct WindowManager {
     output_areas: RefCell<Vec<OutputArea>>,
     observers: RefCell<Vec<ManagerObserverEntry>>,
     next_observer: Cell<u64>,
+    frame_hover: RefCell<Weak<Window>>,
+    consumed_buttons: RefCell<HashSet<u32>>,
+    frame_touches: RefCell<HashMap<i32, Weak<Window>>>,
     keyboard_grab: RefCell<Weak<Window>>,
     popup_grabs: RefCell<Vec<Weak<ShellSurface>>>,
     popup_keyboard_root: RefCell<Weak<Window>>,
@@ -191,6 +196,9 @@ impl WindowManager {
             output_areas: RefCell::default(),
             observers: RefCell::default(),
             next_observer: Cell::new(0),
+            frame_hover: RefCell::default(),
+            consumed_buttons: RefCell::default(),
+            frame_touches: RefCell::default(),
             keyboard_grab: RefCell::default(),
             popup_grabs: RefCell::default(),
             popup_keyboard_root: RefCell::default(),
@@ -1024,6 +1032,7 @@ impl WindowManager {
         self.remember_placement(t, w);
         self.stacking.remove(w);
         self.event_handler().on_window_removing(t, w);
+        self.clear_window_input(w);
         self.hidden_docks.borrow_mut().remove(&w.id());
         TransientManager::window_destroying(t, w);
         if self
