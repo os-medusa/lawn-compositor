@@ -129,3 +129,27 @@ fn non_drm_fd_is_refused_without_context_or_peak() {
     let fd = std::fs::File::open("/dev/null").unwrap();
     assert!(AmdgpuBoost::create(main.event_loop(), fd.as_fd()).is_none());
 }
+
+#[test]
+fn source_session_sleep_observer_releases_peak_before_returning() {
+    use lawn_compositor::{
+        core::session_policies::GpuSleepPolicy,
+        session::{session_controller::SessionController, session_state::SessionState},
+    };
+    let f = Fixture::new();
+    let session = SessionController::new(None, None, SessionState::Active);
+    let observer = GpuSleepPolicy::new(&session);
+    observer.set_boost(Some(&f.boost));
+    f.boost.expect_animation();
+    f.wait(|| f.held.load(SeqCst));
+    session.set_sleeping(true);
+    assert!(!f.held.load(SeqCst));
+    f.boost.expect_animation();
+    f.run_for(Duration::from_millis(100));
+    assert!(!f.held.load(SeqCst));
+    session.set_sleeping(false);
+    f.boost.expect_animation();
+    f.wait(|| f.held.load(SeqCst));
+    session.set_sleeping(true);
+    assert!(!f.held.load(SeqCst));
+}

@@ -3335,3 +3335,55 @@ fn native_runtime_reentrant_secure_withdrawal_precedes_stale_page_flip() {
     assert!(f.runtime.last_presented_secure());
     assert!(f.runtime.take_error().is_none());
 }
+
+#[test]
+fn source_secure_scanout_session_observer_requires_new_unlock_presentation() {
+    use lawn_compositor::{
+        core::session_policies::{SecurePresentationRuntime, SecureScanoutPolicy},
+        session::{session_controller::SessionController, session_state::SessionState},
+    };
+    // The actual SDR output frame core is used here; the source full
+    // DisplayRuntime's HDR suspension will be the production adapter.
+    struct SdrOutput(DrmOutputRuntime);
+    impl SecurePresentationRuntime for SdrOutput {
+        fn set_secure_scanout(&self, secure: bool) {
+            self.0.set_secure_scanout(secure);
+        }
+        fn withdraw_secure_presentation(&self) {
+            self.0.withdraw_secure_presentation();
+        }
+    }
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    let session = SessionController::new(None, None, SessionState::Active);
+    let target: Rc<dyn SecurePresentationRuntime> = Rc::new(SdrOutput(f.runtime.clone()));
+    let policy = SecureScanoutPolicy::new(&session);
+    policy.set_runtime(Some(&target));
+    let weak = f.runtime.downgrade();
+    let owner = Rc::downgrade(&session);
+    let _presented = f.runtime.events().connect(move |event| {
+        if matches!(event, OutputFrameEvent::Presented { .. }) {
+            if let (Some(output), Some(session)) = (weak.upgrade(), owner.upgrade()) {
+                if output.last_presented_secure() {
+                    session.notify_output_presented("test-output");
+                }
+            }
+        }
+    });
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    assert!(session.request_lock());
+    f.drive_to_commit(2);
+    f.flip(2, 2);
+    assert_eq!(session.state(), SessionState::Locked);
+    // Queue a secure frame from the Locking/Locked phase.
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.drive_to_commit(3);
+    assert!(session.request_unlock());
+    assert_eq!(session.state(), SessionState::Unlocking);
+    f.flip(3, 3);
+    assert_eq!(session.state(), SessionState::Unlocking);
+    f.drive_to_commit(4);
+    f.flip(4, 4);
+    assert_eq!(session.state(), SessionState::Active);
+    assert!(!f.runtime.last_presented_secure());
+}

@@ -2941,3 +2941,14 @@ are separate work. Tests use controlled fake KMS, not physical output.
 | Native runtime regression | tests/drm_framebuffer.rs | Fake KMS with actual loop/page flip cookie; a render callback requests secure withdrawal while driver is borrowed, stale frame cannot certify presentation, subsequent new secure frame does, redundant same-value setting is a no-op. |
 
 No physical DRM, HDR transition, or full session-to-DRM host verification.
+
+## Stage 217 — Source secure scanout and GPU sleep session observers
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp/.h (SecureScanoutPolicy) | src/core/session_policies.rs | Source weak runtime binding preserves blocked status and distinguishes Locking/Unlocking as fresh secure presentation phases. Runtime interface is ready for the full DisplayRuntime adapter; source secure frame core is exercised through real native output loop. |
+| Source GpuSleepPolicy and DrmBackend::setSleeping | src/core/session_policies.rs | Source session sleep observer forwards to optional real AmdgpuBoost worker via weak ownership; release settles before returning from sleep notification. |
+| Source session observer regressions | tests/drm_framebuffer.rs; tests/amdgpu_boost.rs | Fake KMS native event loop proves an old secure lock flip cannot complete Unlocking, new secure frame does. Mock pstate worker verifies release before session sleep returns, no peak while sleeping, reactivation on wake. |
+
+Actual GPU pstate operations, full DRM DisplayRuntime HDR suspension and
+multi-output secure presentation aggregation remain unverified/pending.
