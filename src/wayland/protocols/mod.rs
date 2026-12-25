@@ -8,6 +8,7 @@ pub mod cutefish_shell;
 pub mod dbus_address;
 pub mod dmabuf_feedback_manager;
 pub mod ext_background_effect;
+pub mod foreign_toplevel_list;
 pub mod gtk_shell;
 pub mod idle_notify;
 pub mod linux_dmabuf;
@@ -65,6 +66,8 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    next_foreign_toplevel_list: u64,
+    foreign_toplevel_lists: HashMap<u64, Weak<foreign_toplevel_list::ForeignToplevelList>>,
     idle_globals: Option<Rc<idle_notify::IdleGlobals>>,
     idle_notifications: HashMap<ObjectId, Rc<idle_notify::Notification>>,
     idle_inhibitors: HashMap<ObjectId, Rc<zwp_idle_inhibit_manager::IdleInhibitor>>,
@@ -144,6 +147,8 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            next_foreign_toplevel_list: 0,
+            foreign_toplevel_lists: HashMap::new(),
             idle_globals: None,
             idle_notifications: HashMap::new(),
             idle_inhibitors: HashMap::new(),

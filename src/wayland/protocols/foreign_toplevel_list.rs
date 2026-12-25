@@ -1,0 +1,473 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+use super::ProtocolState;
+use crate::{
+    compositor::{
+        capture_source::{CaptureKind, CaptureSource},
+        sub_surface::{OutputViewsObserver, SurfaceHierarchy},
+    },
+    wayland::server::Server,
+    wm::{
+        types::{WindowRole, WindowStateType},
+        window::{Window, WindowObserverId},
+        window_manager::{ManagerObserverId, WindowManager},
+        window_manager_observer::WindowManagerObserver,
+        window_observer::WindowObserver,
+    },
+};
+use lawn_toolkit::base::geometry::Rect;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+    io,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
+    ext_foreign_toplevel_handle_v1 as handle, ext_foreign_toplevel_list_v1 as list,
+};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
+    backend::{ClientId, GlobalId, ObjectId},
+};
+pub type Authorize = Arc<dyn Fn(&Client) -> bool + Send + Sync>;
+pub type ShadowBounds = Rc<dyn Fn(&Window) -> Rect>;
+#[derive(Clone)]
+pub struct GlobalData {
+    id: u64,
+    authorize: Authorize,
+}
+struct ClientBinding {
+    resource: WlWeak<list::ExtForeignToplevelListV1>,
+    stopped: Cell<bool>,
+}
+struct Entry {
+    window: Weak<Window>,
+    identifier: String,
+    source: Rc<CaptureSource>,
+    shadowed: Rc<CaptureSource>,
+    listed: Cell<bool>,
+    observer: Cell<Option<WindowObserverId>>,
+    handles: RefCell<Vec<WlWeak<handle::ExtForeignToplevelHandleV1>>>,
+}
+pub struct ForeignToplevelList {
+    this: Weak<Self>,
+    id: u64,
+    server: Weak<Server<ProtocolState>>,
+    manager: Weak<WindowManager>,
+    global: RefCell<Option<GlobalId>>,
+    observer: Cell<Option<ManagerObserverId>>,
+    output_observer: RefCell<Option<Rc<OutputViewsObserver>>>,
+    shadow_bounds: RefCell<Option<ShadowBounds>>,
+    clients: RefCell<HashMap<ObjectId, Rc<ClientBinding>>>,
+    entries: RefCell<BTreeMap<u64, Rc<Entry>>>,
+    handles: RefCell<HashMap<ObjectId, Weak<Entry>>>,
+}
+impl ForeignToplevelList {
+    fn listable(t: &SurfaceHierarchy, w: &Window) -> bool {
+        !w.is_popup() && w.role() == WindowRole::Normal && !w.skip_taskbar(t)
+    }
+    fn entry_for(&self, t: &SurfaceHierarchy, w: &Rc<Window>) -> Rc<Entry> {
+        if let Some(e) = self.entries.borrow().get(&w.id()) {
+            return e.clone();
+        }
+        let make = || {
+            Rc::new(CaptureSource {
+                kind: CaptureKind::Window,
+                node: RefCell::new(w.node()),
+                ..Default::default()
+            })
+        };
+        let entry = Rc::new(Entry {
+            window: Rc::downgrade(w),
+            identifier: format!("cutefish-{}", w.id()),
+            source: make(),
+            shadowed: make(),
+            listed: Cell::new(false),
+            observer: Cell::new(None),
+            handles: RefCell::default(),
+        });
+        self.entries.borrow_mut().insert(w.id(), entry.clone());
+        self.update_geometry(t, &entry);
+        if let Some(this) = self.this.upgrade() {
+            let obs: Rc<dyn WindowObserver> = this;
+            entry.observer.set(Some(w.add_observer(&obs)));
+        }
+        entry
+    }
+    fn add(&self, t: &SurfaceHierarchy, w: &Rc<Window>) {
+        if !Self::listable(t, w) {
+            return;
+        }
+        let entry = self.entry_for(t, w);
+        if entry.listed.replace(true) {
+            return;
+        }
+        let clients: Vec<_> = self.clients.borrow().values().cloned().collect();
+        for c in clients {
+            self.announce(&c, &entry);
+        }
+    }
+    fn remove(&self, id: u64) {
+        let Some(entry) = self.entries.borrow_mut().remove(&id) else {
+            return;
+        };
+        if let (Some(w), Some(obs)) = (entry.window.upgrade(), entry.observer.take()) {
+            w.remove_observer(obs);
+        }
+        for s in [&entry.source, &entry.shadowed] {
+            s.node.borrow_mut().take();
+            s.active.set(false);
+            s.changed.emit(());
+        }
+        for r in entry.handles.borrow_mut().drain(..) {
+            if let Ok(r) = r.upgrade() {
+                self.handles.borrow_mut().remove(&r.id());
+                r.closed();
+            }
+        }
+    }
+    fn announce(&self, c: &ClientBinding, e: &Rc<Entry>) {
+        if c.stopped.get() {
+            return;
+        }
+        let (Ok(list), Some(w), Some(server)) = (
+            c.resource.upgrade(),
+            e.window.upgrade(),
+            self.server.upgrade(),
+        ) else {
+            return;
+        };
+        let Some(client) = list.client() else {
+            return;
+        };
+        if server.is_client_destroyed(&client.id()) {
+            return;
+        }
+        let Ok(r) = client
+            .create_resource::<handle::ExtForeignToplevelHandleV1, u64, ProtocolState>(
+                &server.handle(),
+                1,
+                self.id,
+            )
+        else {
+            return;
+        };
+        e.handles.borrow_mut().push(r.downgrade());
+        self.handles.borrow_mut().insert(r.id(), Rc::downgrade(e));
+        list.toplevel(&r);
+        r.identifier(e.identifier.clone());
+        r.title(w.title());
+        r.app_id(w.application_id());
+        r.done();
+    }
+    fn update_geometry(&self, t: &SurfaceHierarchy, e: &Entry) {
+        let Some(w) = e.window.upgrade() else {
+            return;
+        };
+        let bounds = w.bounds();
+        let mut best = -1i64;
+        let mut output_name = String::new();
+        let mut scale = 1.;
+        for view in t.output_views() {
+            let overlap = view.bounds.intersected(bounds);
+            let area = i64::from(overlap.width()) * i64::from(overlap.height());
+            if area > best {
+                best = area;
+                output_name = if view.wayland_name.is_empty() {
+                    view.id.clone()
+                } else {
+                    view.wayland_name.clone()
+                };
+                scale = view.scale.value();
+            }
+        }
+        let shadow = self.shadow_bounds.borrow().clone();
+        let shadow_bounds = shadow.as_ref().map_or(bounds, |f| f(&w));
+        for (s, b) in [(&e.source, bounds), (&e.shadowed, shadow_bounds)] {
+            let before = s.pixel_size();
+            s.bounds.set(b);
+            s.scale.set(scale);
+            *s.output_name.borrow_mut() = output_name.clone();
+            if s.pixel_size() != before {
+                s.changed.emit(());
+            }
+        }
+    }
+    pub fn update_all_geometry(&self, t: &SurfaceHierarchy) {
+        let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
+        for e in entries {
+            self.update_geometry(t, &e);
+        }
+    }
+    pub fn set_shadow_bounds(&self, t: &SurfaceHierarchy, bounds: Option<ShadowBounds>) {
+        *self.shadow_bounds.borrow_mut() = bounds;
+        self.update_all_geometry(t);
+    }
+    pub fn shadowed_source_for(
+        &self,
+        t: &SurfaceHierarchy,
+        w: &Rc<Window>,
+    ) -> Option<Rc<CaptureSource>> {
+        if self.global.borrow().is_none()
+            || !self.manager.upgrade().is_some_and(|m| m.has_window(w))
+        {
+            return None;
+        }
+        let e = self.entry_for(t, w);
+        self.update_geometry(t, &e);
+        Some(e.shadowed.clone())
+    }
+    pub fn source_for(&self, r: &handle::ExtForeignToplevelHandleV1) -> Option<Rc<CaptureSource>> {
+        self.handles
+            .borrow()
+            .get(&r.id())?
+            .upgrade()
+            .map(|e| e.source.clone())
+    }
+    pub fn bound_list_count(&self) -> usize {
+        self.clients.borrow().len()
+    }
+    pub fn shutdown(&self) {
+        let Some(global) = self.global.borrow_mut().take() else {
+            return;
+        };
+        self.output_observer.borrow_mut().take();
+        if let Some(server) = self.server.upgrade() {
+            server.handle().remove_global::<ProtocolState>(global);
+        }
+        if let (Some(m), Some(obs)) = (self.manager.upgrade(), self.observer.take()) {
+            m.remove_observer(obs);
+        }
+        let ids: Vec<_> = self.entries.borrow().keys().copied().collect();
+        for id in ids {
+            self.remove(id);
+        }
+        self.handles.borrow_mut().clear();
+        for (_, c) in self.clients.borrow_mut().drain() {
+            if !c.stopped.replace(true) {
+                if let Ok(r) = c.resource.upgrade() {
+                    r.finished();
+                }
+            }
+        }
+    }
+    fn entry(&self, w: &Window) -> Option<Rc<Entry>> {
+        self.entries.borrow().get(&w.id()).cloned()
+    }
+    fn send_metadata(&self, w: &Window, title: bool) {
+        let Some(e) = self.entry(w) else {
+            return;
+        };
+        let handles: Vec<_> = e
+            .handles
+            .borrow()
+            .iter()
+            .filter_map(|h| h.upgrade().ok())
+            .collect();
+        for r in handles {
+            if title {
+                r.title(w.title());
+            } else {
+                r.app_id(w.application_id());
+            }
+            r.done();
+        }
+    }
+    fn remove_handle(&self, r: &handle::ExtForeignToplevelHandleV1) {
+        let e = self
+            .handles
+            .borrow_mut()
+            .remove(&r.id())
+            .and_then(|e| e.upgrade());
+        if let Some(e) = e {
+            e.handles.borrow_mut().retain(|h| h.id() != r.id());
+        }
+    }
+}
+impl Drop for ForeignToplevelList {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+impl WindowManagerObserver for ForeignToplevelList {
+    fn on_window_added(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        if let Some(w) = self.manager.upgrade().and_then(|m| m.window_by_id(w.id())) {
+            self.add(t, &w);
+        }
+    }
+    fn on_window_removed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+        self.remove(w.id());
+    }
+}
+impl WindowObserver for ForeignToplevelList {
+    fn on_window_bounds_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: Rect) {
+        if let Some(e) = self.entry(w) {
+            self.update_geometry(t, &e);
+        }
+    }
+    fn on_window_state_type_changed(
+        &self,
+        t: &mut SurfaceHierarchy,
+        w: &Window,
+        _: WindowStateType,
+    ) {
+        if let Some(e) = self.entry(w) {
+            self.update_geometry(t, &e);
+        }
+    }
+    fn on_window_application_id_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+        self.send_metadata(w, false);
+    }
+    fn on_window_title_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+        self.send_metadata(w, true);
+    }
+}
+pub fn create_foreign_toplevel_list_global(
+    server: &Rc<Server<ProtocolState>>,
+    manager: &Rc<WindowManager>,
+    authorize: Authorize,
+) -> io::Result<(GlobalId, Rc<ForeignToplevelList>)> {
+    let binding = server.with_state_mut(|s| {
+        s.foreign_toplevel_lists
+            .retain(|_, weak| weak.strong_count() != 0);
+        s.next_foreign_toplevel_list = s
+            .next_foreign_toplevel_list
+            .checked_add(1)
+            .expect("foreign list identity");
+        let id = s.next_foreign_toplevel_list;
+        let binding = Rc::new_cyclic(|this| ForeignToplevelList {
+            this: this.clone(),
+            id,
+            server: Rc::downgrade(server),
+            manager: Rc::downgrade(manager),
+            global: RefCell::default(),
+            observer: Cell::default(),
+            output_observer: RefCell::default(),
+            shadow_bounds: RefCell::default(),
+            clients: RefCell::default(),
+            entries: RefCell::default(),
+            handles: RefCell::default(),
+        });
+        s.foreign_toplevel_lists.insert(id, Rc::downgrade(&binding));
+        binding
+    })?;
+    let global = server
+        .handle()
+        .create_global::<ProtocolState, list::ExtForeignToplevelListV1, _>(
+            1,
+            GlobalData {
+                id: binding.id,
+                authorize,
+            },
+        );
+    *binding.global.borrow_mut() = Some(global.clone());
+    let obs: Rc<dyn WindowManagerObserver> = binding.clone();
+    binding.observer.set(Some(manager.add_observer(&obs)));
+    let weak = Rc::downgrade(&binding);
+    let output_observer: Rc<OutputViewsObserver> = Rc::new(move |t| {
+        if let Some(b) = weak.upgrade().filter(|b| b.global.borrow().is_some()) {
+            b.update_all_geometry(t);
+        }
+    });
+    *binding.output_observer.borrow_mut() = Some(output_observer.clone());
+    manager.surface_dispatcher().mutate(|t| {
+        t.observe_output_views(&output_observer);
+        for w in manager.windows() {
+            binding.add(t, &w);
+        }
+    })?;
+    Ok((global, binding))
+}
+impl GlobalDispatch<list::ExtForeignToplevelListV1, GlobalData> for ProtocolState {
+    fn can_view(client: Client, data: &GlobalData) -> bool {
+        (data.authorize)(&client)
+    }
+    fn bind(
+        s: &mut Self,
+        display: &DisplayHandle,
+        client: &Client,
+        r: New<list::ExtForeignToplevelListV1>,
+        data: &GlobalData,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let r = init.init(r, data.id);
+        if !(data.authorize)(client) {
+            client.kill(
+                display,
+                wayland_backend::protocol::ProtocolError {
+                    code: 3,
+                    object_id: 1,
+                    object_interface: "wl_display".into(),
+                    message: "toplevel list access denied".into(),
+                },
+            );
+            return;
+        }
+        if let Some(b) = s
+            .foreign_toplevel_lists
+            .get(&data.id)
+            .and_then(Weak::upgrade)
+        {
+            let c = Rc::new(ClientBinding {
+                resource: r.downgrade(),
+                stopped: Cell::new(false),
+            });
+            b.clients.borrow_mut().insert(r.id(), c.clone());
+            let entries: Vec<_> = b
+                .entries
+                .borrow()
+                .values()
+                .filter(|e| e.listed.get())
+                .cloned()
+                .collect();
+            for e in entries {
+                b.announce(&c, &e);
+            }
+        }
+    }
+}
+impl Dispatch<list::ExtForeignToplevelListV1, u64> for ProtocolState {
+    fn request(
+        s: &mut Self,
+        _: &Client,
+        r: &list::ExtForeignToplevelListV1,
+        request: list::Request,
+        id: &u64,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        if let list::Request::Stop = request {
+            if let Some(b) = s.foreign_toplevel_lists.get(id).and_then(Weak::upgrade) {
+                if let Some(c) = b.clients.borrow().get(&r.id()) {
+                    if !c.stopped.replace(true) {
+                        r.finished();
+                    }
+                }
+            }
+        }
+    }
+    fn destroyed(s: &mut Self, _: ClientId, r: &list::ExtForeignToplevelListV1, id: &u64) {
+        if let Some(b) = s.foreign_toplevel_lists.get(id).and_then(Weak::upgrade) {
+            b.clients.borrow_mut().remove(&r.id());
+        }
+    }
+}
+impl Dispatch<handle::ExtForeignToplevelHandleV1, u64> for ProtocolState {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &handle::ExtForeignToplevelHandleV1,
+        _: handle::Request,
+        _: &u64,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+    fn destroyed(s: &mut Self, _: ClientId, r: &handle::ExtForeignToplevelHandleV1, id: &u64) {
+        if let Some(b) = s.foreign_toplevel_lists.get(id).and_then(Weak::upgrade) {
+            b.remove_handle(r);
+        }
+    }
+}

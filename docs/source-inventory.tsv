@@ -110,9 +110,9 @@ src/clipboard/stored_source.cpp	ported	src/clipboard/stored_source.rs — native
 src/clipboard/stored_source.h	ported	src/clipboard/stored_source.rs — native Toolkit epoll/timer writer, immutable payload, original 10s progress timeout
 src/compositor/buffer.cpp	partial	src/compositor/buffer.rs — release counters, fences and native ShmBuffer; DMA-BUF/texture pending
 src/compositor/buffer.h	partial	src/compositor/buffer.rs — release lifecycle and ShmBuffer; DMA-BUF storage and texture interfaces pending
-src/compositor/capture_source.h	pending	-
-src/compositor/compositor.cpp	partial	src/compositor/sub_surface.rs; src/compositor/texture_upload.rs — actual scene container/node identity, destruction and source surface texture update/defer; ContentProducer/output integration pending
-src/compositor/compositor.h	partial	src/compositor/content_producer.rs; src/compositor/sub_surface.rs — ContentProducer contract and Surface/Scene container association
+src/compositor/capture_source.h	implemented	src/compositor/capture_source.rs — native output/window capture-source descriptor, source rounding/rendered output and active/changed weak scene lifetime; image-copy transport pending
+src/compositor/compositor.cpp	partial	src/compositor/sub_surface.rs; src/compositor/texture_upload.rs — actual scene container/node identity, destruction and source surface texture update/defer; source outputViewsChanged before scale refresh; ContentProducer/output host integration pending
+src/compositor/compositor.h	partial	src/compositor/content_producer.rs; src/compositor/sub_surface.rs — ContentProducer contract and Surface/Scene container association; source outputViewsChanged observer
 src/compositor/dmabuf_buffer.cpp	partial	src/compositor/dmabuf_buffer.rs — single import, retained storage, native read-fence export; EGL and hardware verification pending
 src/compositor/dmabuf_buffer.h	partial	src/compositor/dmabuf_buffer.rs — imported texture lifetime, buffer metadata and sync; actual ScanoutBuffer/DRM integration pending
 src/compositor/menu_model.h	implemented	src/compositor/menu_model.rs — original shared menu types, GTK address, mnemonics, model lifetime contract and native Toolkit signals
@@ -689,8 +689,8 @@ src/wayland/protocols/dmabuf_scanout_policy.cpp	pending	-
 src/wayland/protocols/dmabuf_scanout_policy.h	pending	-
 src/wayland/protocols/ext_background_effect.cpp	ported	src/wayland/protocols/ext_background_effect.rs — actual native v1 capability, per-surface unique effect, existing Surface region pending commit, copied scaled/clipped region, destruction/recreation and native errors
 src/wayland/protocols/ext_background_effect.h	ported	src/wayland/protocols/ext_background_effect.rs — actual native v1 capability, per-surface unique effect, existing Surface region pending commit, copied scaled/clipped region, destruction/recreation and native errors
-src/wayland/protocols/foreign_toplevel_list.cpp	pending	-
-src/wayland/protocols/foreign_toplevel_list.h	pending	-
+src/wayland/protocols/foreign_toplevel_list.cpp	implemented	src/wayland/protocols/foreign_toplevel_list.rs — restricted native v1 list/handle resources, real WM listability/metadata/geometry/output observation, shadowed capture sources and lifetimes; production security/registration and image-copy pending
+src/wayland/protocols/foreign_toplevel_list.h	implemented	src/wayland/protocols/foreign_toplevel_list.rs — restricted native v1 list/handle resources, real WM listability/metadata/geometry/output observation, shadowed capture sources and lifetimes; production security/registration and image-copy pending
 src/wayland/protocols/gtk_shell.cpp	implemented	src/wayland/protocols/gtk_shell.rs — native v1 global/menu address and inert surface lifetime; production registration pending where applicable
 src/wayland/protocols/gtk_shell.h	implemented	src/wayland/protocols/gtk_shell.rs — native v1 global/menu address and inert surface lifetime; production registration pending where applicable
 src/wayland/protocols/idle_notify.cpp	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
@@ -951,7 +951,7 @@ tests/fake_logind.h	pending	-
 tests/fake_native_display_delegate.cpp	pending	-
 tests/fake_native_display_delegate.h	pending	-
 tests/fake_renderer.h	pending	-
-tests/foreign_toplevel_list_test.cpp	pending	-
+tests/foreign_toplevel_list_test.cpp	partial	tests/xdg_shell_protocol.rs — five native socketpair groups cover source listing/authorization, actual window/metadata/output/scale/geometry/shadow/lifetimes and lists/handles; image-copy rendering case pending
 tests/fractional_scale_pixel_test.cpp	pending	-
 tests/fractional_scale_protocol_test.cpp	partial	tests/wl_shm_protocol.rs; tests/output_metrics.rs — real preferred_scale initial/live views/unmapped/moved, manager/duplicate/child roles; core wl_output wired Stage 89; xdg-output cases wired Stage 90; other rendering/output integration pending
 tests/genie_test.cpp	implemented	tests/genie.rs — source geometry, envelope, reverse and actual native grid pixel test

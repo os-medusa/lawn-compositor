@@ -205,11 +205,19 @@ enum Event {
     StatusHighlight(u32, u32),
     StatusPlaced(u32, i32, i32, i32, i32),
     Idle(u32, bool),
+    ForeignListed(u32),
+    ForeignIdentifier(u32, String),
+    ForeignTitle(u32, String),
+    ForeignApp(u32, String),
+    ForeignDone(u32),
+    ForeignClosed(u32),
+    ForeignFinished,
 }
 #[derive(Default)]
 struct State {
     events: Vec<Event>,
     drag_offer: Option<wl_data_offer::WlDataOffer>,
+    foreign_handles: Vec<toplevel_handle::ExtForeignToplevelHandleV1>,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
@@ -4720,4 +4728,632 @@ fn native_idle_inhibition_follows_actual_window_visibility_and_disconnect() {
     f.drain();
     client.join().unwrap();
     assert!(!inhibition.inhibited());
+}
+
+// Foreign toplevel list regressions from tests/foreign_toplevel_list_test.cpp.
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license in LICENSE.
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1 as toplevel_handle,
+    ext_foreign_toplevel_list_v1 as toplevel_list,
+};
+impl Dispatch<toplevel_list::ExtForeignToplevelListV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &toplevel_list::ExtForeignToplevelListV1,
+        e: toplevel_list::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            toplevel_list::Event::Toplevel { toplevel } => {
+                s.events
+                    .push(Event::ForeignListed(toplevel.id().protocol_id()));
+                s.foreign_handles.push(toplevel);
+            }
+            toplevel_list::Event::Finished => s.events.push(Event::ForeignFinished),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(State,toplevel_list::ExtForeignToplevelListV1,[0=>(toplevel_handle::ExtForeignToplevelHandleV1,())]);
+}
+impl Dispatch<toplevel_handle::ExtForeignToplevelHandleV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &toplevel_handle::ExtForeignToplevelHandleV1,
+        e: toplevel_handle::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = r.id().protocol_id();
+        match e {
+            toplevel_handle::Event::Identifier { identifier } => {
+                s.events.push(Event::ForeignIdentifier(id, identifier))
+            }
+            toplevel_handle::Event::Title { title } => {
+                s.events.push(Event::ForeignTitle(id, title))
+            }
+            toplevel_handle::Event::AppId { app_id } => {
+                s.events.push(Event::ForeignApp(id, app_id))
+            }
+            toplevel_handle::Event::Done => s.events.push(Event::ForeignDone(id)),
+            toplevel_handle::Event::Closed => s.events.push(Event::ForeignClosed(id)),
+            _ => {}
+        }
+    }
+}
+#[test]
+fn native_foreign_toplevel_list_source_metadata_geometry_and_lifetime() {
+    use lawn_compositor::{
+        compositor::{output::OutputView, output_scale::OutputScale},
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_global,
+    };
+    use std::sync::Arc;
+    let f = Fixture::with_scene(true);
+    f.dispatcher
+        .mutate(|t| {
+            t.set_output_views(vec![OutputView {
+                id: "output-1".into(),
+                bounds: Rect::new(0, 0, 1280, 800),
+                scale: OutputScale::from_numerator(240).unwrap(),
+                wayland_name: "eDP-1".into(),
+            }]);
+        })
+        .unwrap();
+    let (_, registry) =
+        create_foreign_toplevel_list_global(&f.server, &f.manager, Arc::new(|_| true)).unwrap();
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (ids, handleids) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let w = c.map(300, 200);
+        w.t.set_title("Editor".into());
+        w.t.set_app_id("org.example.Editor".into());
+        w.surface.commit();
+        c.sync();
+        let list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert_eq!(c.state.foreign_handles.len(), 1);
+        let handle = c.state.foreign_handles[0].clone();
+        let id = handle.id().protocol_id();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignTitle(id, "Editor".into()))
+        );
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignApp(id, "org.example.Editor".into()))
+        );
+        assert!(c.state.events.contains(&Event::ForeignDone(id)));
+        let identifier = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::ForeignIdentifier(i, value) = e {
+                    (*i == id).then_some(value.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        ids.send((id, identifier)).unwrap();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignTitle(id, "Editor - file.txt".into()))
+        );
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignApp(id, "org.example.Editor.New".into()))
+        );
+        list.stop();
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::ForeignFinished));
+        w.t.destroy();
+        w.x.destroy();
+        w.surface.destroy();
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::ForeignClosed(id)));
+        handle.destroy();
+        list.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    let (id, identifier) = handleids.recv().unwrap();
+    let resource=native.object_from_protocol_id::<wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1>(&f.server.handle(),id).unwrap();
+    let source = registry.source_for(&resource).unwrap();
+    let w = f.only();
+    assert_eq!(identifier, format!("cutefish-{}", w.id()));
+    assert_eq!(source.rendered_on(), "eDP-1");
+    assert_eq!(
+        source.pixel_size(),
+        Size::new(w.bounds().width() * 2, w.bounds().height() * 2)
+    );
+    let shadowed = f.dispatcher.read(|t| {
+        let shadow = registry.shadowed_source_for(t, &w).unwrap();
+        registry.set_shadow_bounds(t, Some(Rc::new(|w| w.bounds().adjusted(-10, -20, 10, 30))));
+        shadow
+    });
+    assert!(!Rc::ptr_eq(&shadowed, &source));
+    assert_eq!(shadowed.bounds.get(), w.bounds().adjusted(-10, -20, 10, 30));
+    assert_eq!(shadowed.rendered_on(), "eDP-1");
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let counter = changes.clone();
+    let _scope = source
+        .changed
+        .connect(move |_| counter.set(counter.get() + 1));
+    f.dispatcher
+        .mutate(|t| {
+            w.set_title(t, "Editor - file.txt");
+            w.set_application_id(t, "org.example.Editor.New");
+            w.set_bounds(t, Rect::new(100, 50, 400, 200));
+        })
+        .unwrap();
+    assert_eq!(source.pixel_size(), Size::new(800, 400));
+    assert_eq!(changes.get(), 1);
+    f.dispatcher
+        .mutate(|t| w.set_bounds(t, Rect::new(120, 60, 400, 200)))
+        .unwrap();
+    assert_eq!(changes.get(), 1);
+    // Source first-largest-overlap tie, logical ID fallback, then exact
+    // outputViewsChanged subscription before native per-surface scale updates.
+    let left = OutputView {
+        id: "left-id".into(),
+        bounds: Rect::new(0, 0, 320, 800),
+        scale: OutputScale::from_numerator(180).unwrap(),
+        wayland_name: String::new(),
+    };
+    let right = OutputView {
+        id: "right-id".into(),
+        bounds: Rect::new(320, 0, 960, 800),
+        scale: OutputScale::from_numerator(240).unwrap(),
+        wayland_name: "right-wire".into(),
+    };
+    f.dispatcher
+        .mutate(|t| assert!(t.set_output_views(vec![left.clone(), right.clone()])))
+        .unwrap();
+    assert_eq!(source.rendered_on(), "left-id");
+    assert_eq!(source.pixel_size(), Size::new(600, 300));
+    assert_eq!(changes.get(), 2);
+    f.dispatcher
+        .mutate(|t| assert!(t.set_output_views(vec![right.clone(), left.clone()])))
+        .unwrap();
+    assert_eq!(source.rendered_on(), "right-wire");
+    assert_eq!(source.pixel_size(), Size::new(800, 400));
+    assert_eq!(changes.get(), 3);
+    f.dispatcher
+        .mutate(|t| assert!(!t.set_output_views(vec![right, left])))
+        .unwrap();
+    assert_eq!(changes.get(), 3);
+    f.dispatcher
+        .mutate(|t| assert!(t.set_output_views(Vec::new())))
+        .unwrap();
+    assert_eq!(source.rendered_on(), "");
+    assert_eq!(source.pixel_size(), Size::new(400, 200));
+    assert_eq!(changes.get(), 4);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!source.active.get());
+    assert!(source.node.borrow().is_none());
+    assert!(registry.source_for(&resource).is_none());
+    assert_eq!(changes.get(), 5);
+    assert!(!shadowed.active.get());
+    assert!(shadowed.node.borrow().is_none());
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+    assert_eq!(registry.bound_list_count(), 0);
+    registry.shutdown();
+}
+
+#[test]
+fn native_foreign_toplevel_list_registry_authorization_is_rechecked_at_bind() {
+    use lawn_compositor::wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_global;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let f = Fixture::with_scene(true);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let policy = allowed.clone();
+    let (_, reg) = create_foreign_toplevel_list_global(
+        &f.server,
+        &f.manager,
+        Arc::new(move |_| policy.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        c.checkpoint(&tx, &permit);
+        let _list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        assert!(c.q.roundtrip(&mut c.state).is_err());
+    });
+    f.recv(&rx);
+    allowed.store(false, Ordering::SeqCst);
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+    assert_eq!(reg.bound_list_count(), 0);
+    let peer = f.peer();
+    let client = thread::spawn(move || {
+        let c = Client::new(peer);
+        let result = c
+            .globals
+            .bind::<toplevel_list::ExtForeignToplevelListV1, _, _>(&c.q.handle(), 1..=1, ());
+        assert!(result.is_err());
+    });
+    f.drain();
+    client.join().unwrap();
+    reg.shutdown();
+}
+
+#[test]
+fn native_foreign_toplevel_list_filters_popup_skip_taskbar_shell_and_stops_only_list() {
+    use lawn_compositor::{
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_global,
+        wm::{
+            types::{WindowRole, WindowType},
+            window_manager::{ShellWindowMetadata, WindowInit},
+        },
+    };
+    use std::sync::Arc;
+    let f = Fixture::with_scene(true);
+    let (_, reg) =
+        create_foreign_toplevel_list_global(&f.server, &f.manager, Arc::new(|_| true)).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let l: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.foreign_handles.is_empty());
+        c.checkpoint(&tx, &permit);
+        // The four actual WindowManager windows include one application and three unlisted roles.
+        assert_eq!(c.state.foreign_handles.len(), 1);
+        let first = c.state.foreign_handles[0].id().protocol_id();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignTitle(first, "Application".into()))
+        );
+        l.stop();
+        let late: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.checkpoint(&tx, &permit);
+        assert_eq!(c.state.foreign_handles.len(), 2);
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| **e == Event::ForeignFinished)
+                .count(),
+            1
+        );
+        c.checkpoint(&tx, &permit);
+        // New window is visible only on the second list, not the stopped list.
+        assert_eq!(c.state.foreign_handles.len(), 3);
+        c.checkpoint(&tx, &permit);
+        for h in &c.state.foreign_handles {
+            assert!(
+                c.state
+                    .events
+                    .contains(&Event::ForeignClosed(h.id().protocol_id()))
+            );
+            h.destroy();
+        }
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| **e == Event::ForeignFinished)
+                .count(),
+            2
+        );
+        l.destroy();
+        late.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    assert_eq!(reg.bound_list_count(), 1);
+    let (app, popup, prompt, panel) = f
+        .dispatcher
+        .mutate(|t| {
+            let surface = t.create_surface();
+            let app = f
+                .manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        title: "Application".into(),
+                        requested_size: Size::new(300, 200),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let surface = t.create_surface();
+            let popup = f
+                .manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        kind: WindowType::Popup,
+                        transient_parent: Some(app.clone()),
+                        origin: Point::new(50, 60),
+                        requested_size: Size::new(100, 40),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let surface = t.create_surface();
+            t.set_skip_taskbar(surface, true);
+            let prompt = f
+                .manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        title: "Prompt".into(),
+                        transient_parent: Some(app.clone()),
+                        requested_size: Size::new(200, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let surface = t.create_surface();
+            f.manager.set_shell_metadata(
+                t,
+                surface,
+                ShellWindowMetadata {
+                    role: WindowRole::Panel,
+                    ..Default::default()
+                },
+            );
+            let panel = f
+                .manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        title: "Panel".into(),
+                        requested_size: Size::new(300, 40),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            (app, popup, prompt, panel)
+        })
+        .unwrap();
+    assert!(f.dispatcher.read(|t| prompt.skip_taskbar(t)));
+    let popup_shadow = f.dispatcher.read(|t| {
+        reg.set_shadow_bounds(t, Some(Rc::new(|w| w.bounds().adjusted(-8, -8, 8, 8))));
+        let a = reg.shadowed_source_for(t, &popup).unwrap();
+        assert!(Rc::ptr_eq(&a, &reg.shadowed_source_for(t, &popup).unwrap()));
+        assert_eq!(a.bounds.get(), Rect::new(42, 52, 116, 56));
+        a
+    });
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(reg.bound_list_count(), 2);
+    let second = f
+        .dispatcher
+        .mutate(|t| {
+            f.manager.destroy_window(t, &popup);
+            let surface = t.create_surface();
+            f.manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        title: "Second".into(),
+                        requested_size: Size::new(200, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        })
+        .unwrap();
+    assert!(!popup_shadow.active.get());
+    assert!(popup_shadow.node.borrow().is_none());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    reg.shutdown();
+    assert_eq!(reg.bound_list_count(), 0);
+    assert!(
+        f.dispatcher
+            .read(|t| reg.shadowed_source_for(t, &app).is_none())
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            for w in [&prompt, &panel, &second, &app] {
+                f.manager.destroy_window(t, w);
+            }
+        })
+        .unwrap();
+}
+#[test]
+fn native_foreign_toplevel_list_destroyed_bindings_do_not_receive_future_windows() {
+    use lawn_compositor::{
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_global,
+        wm::window_manager::WindowInit,
+    };
+    use std::sync::Arc;
+    let f = Fixture::with_scene(true);
+    let (_, reg) =
+        create_foreign_toplevel_list_global(&f.server, &f.manager, Arc::new(|_| true)).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let l: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.checkpoint(&tx, &permit);
+        for _ in 0..3 {
+            let extra: toplevel_list::ExtForeignToplevelListV1 =
+                c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+            c.checkpoint(&tx, &permit);
+            extra.destroy();
+            c.checkpoint(&tx, &permit);
+        }
+        l.destroy();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(c.state.foreign_handles.is_empty());
+    });
+    f.recv(&rx);
+    assert_eq!(reg.bound_list_count(), 1);
+    go.send(()).unwrap();
+    for _ in 0..3 {
+        f.recv(&rx);
+        assert_eq!(reg.bound_list_count(), 2);
+        go.send(()).unwrap();
+        f.recv(&rx);
+        assert_eq!(reg.bound_list_count(), 1);
+        go.send(()).unwrap();
+    }
+    f.recv(&rx);
+    assert_eq!(reg.bound_list_count(), 0);
+    let w = f
+        .dispatcher
+        .mutate(|t| {
+            let surface = t.create_surface();
+            f.manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        requested_size: Size::new(200, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+    reg.shutdown();
+    f.dispatcher
+        .mutate(|t| f.manager.destroy_window(t, &w))
+        .unwrap();
+}
+
+#[test]
+fn native_foreign_toplevel_list_initial_existing_window_and_handles_outlive_list_proxy() {
+    use lawn_compositor::{
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_global,
+        wm::window_manager::WindowInit,
+    };
+    use std::sync::Arc;
+    let f = Fixture::with_scene(true);
+    let w = f
+        .dispatcher
+        .mutate(|t| {
+            let surface = t.create_surface();
+            f.manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        title: "Existing".into(),
+                        requested_size: Size::new(200, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        })
+        .unwrap();
+    let (_, reg) =
+        create_foreign_toplevel_list_global(&f.server, &f.manager, Arc::new(|_| true)).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let l: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert_eq!(c.state.foreign_handles.len(), 1);
+        let handle = c.state.foreign_handles[0].clone();
+        let id = handle.id().protocol_id();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignTitle(id, "Existing".into()))
+        );
+        l.destroy();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignTitle(id, "Renamed".into()))
+        );
+        assert_eq!(c.state.foreign_handles.len(), 1);
+        handle.destroy();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(!c.state.events.contains(&Event::ForeignClosed(id)));
+    });
+    f.recv(&rx);
+    assert_eq!(reg.bound_list_count(), 0);
+    let other = f
+        .dispatcher
+        .mutate(|t| {
+            w.set_title(t, "Renamed");
+            let s = t.create_surface();
+            f.manager
+                .create_window(
+                    t,
+                    Some(s),
+                    WindowInit {
+                        title: "Not announced".into(),
+                        requested_size: Size::new(100, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| f.manager.destroy_window(t, &w))
+        .unwrap();
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+    reg.shutdown();
+    f.dispatcher
+        .mutate(|t| f.manager.destroy_window(t, &other))
+        .unwrap();
 }

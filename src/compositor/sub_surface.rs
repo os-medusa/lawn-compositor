@@ -23,7 +23,7 @@ use lawn_toolkit::base::{
 };
 use lawn_toolkit::ui::path::Path;
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SurfaceId(u64);
@@ -113,6 +113,10 @@ impl HierarchySurface {
     }
 }
 
+/// Native equivalent of Compositor::outputViewsChanged. Receivers get the
+/// current hierarchy synchronously without trying to borrow the dispatcher.
+pub type OutputViewsObserver = dyn Fn(&SurfaceHierarchy);
+
 /// Owns the compositor's surfaces and protocol-role identities. Only commits
 /// through this owner participate in root-wide held request ordering.
 #[derive(Default)]
@@ -124,6 +128,7 @@ pub struct SurfaceHierarchy {
     surfaces: BTreeMap<SurfaceId, HierarchySurface>,
     output_scale: OutputScale,
     output_views: Vec<OutputView>,
+    output_views_observers: Vec<Weak<OutputViewsObserver>>,
     have_output_views: bool,
     destroying: BTreeMap<SurfaceId, HierarchySurface>,
     roles: BTreeMap<SubSurfaceId, SubSurface>,
@@ -596,6 +601,18 @@ impl SurfaceHierarchy {
     pub fn output_scale(&self) -> OutputScale {
         self.output_scale
     }
+    pub fn observe_output_views(&mut self, observer: &Rc<OutputViewsObserver>) {
+        self.output_views_observers
+            .retain(|weak| weak.strong_count() != 0);
+        let weak = Rc::downgrade(observer);
+        if !self
+            .output_views_observers
+            .iter()
+            .any(|existing| existing.ptr_eq(&weak))
+        {
+            self.output_views_observers.push(weak);
+        }
+    }
     pub fn output_views(&self) -> &[OutputView] {
         &self.output_views
     }
@@ -618,6 +635,14 @@ impl SurfaceHierarchy {
             return false;
         }
         self.output_views = views;
+        // Source emits outputViewsChanged before per-surface scale updates.
+        self.output_views_observers
+            .retain(|weak| weak.strong_count() != 0);
+        for weak in self.output_views_observers.clone() {
+            if let Some(observer) = weak.upgrade() {
+                observer(self);
+            }
+        }
         self.refresh_output_scales();
         true
     }

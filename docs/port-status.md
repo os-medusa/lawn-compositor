@@ -1795,3 +1795,16 @@ device events and full secure/ShowDesktop policy remain separate.
 The production screen-saver D-Bus service, secure-session ignored-state
 wiring, general compositor frame sceneChanged emitter and registration
 remain part of the running compositor host.
+
+## Stage 123 — CaptureSource and restricted native foreign toplevel list
+
+| Source | Rust | Status |
+|---|---|---|
+| src/compositor/capture_source.h | src/compositor/capture_source.rs | Source output/window descriptor, native output pixel size versus logical window bounds times scale, source rounding, rendered output identity, active/changed lifetime, weak scene node identity. This is capture-source state, not yet the image-copy wire or capture scheduling. |
+| src/compositor/compositor.cpp/.h (outputViewsChanged) | src/compositor/sub_surface.rs | Original synchronous output-views changed notification before per-surface scale refresh, weak observer registration on actual hierarchy; no second scene/output manager. |
+| src/wayland/protocols/foreign_toplevel_list.cpp/.h | src/wayland/protocols/foreign_toplevel_list.rs | Real generated restricted ext-foreign-toplevel-list v1 global, explicit host-provided authorization at discovery and bind, actual WindowManager listability (normal non-popup non-skip-taskbar), late/existing windows, independent list/handle identity, source identifier/title/app-id/done/closed/finished semantics, actual WindowObserver metadata/geometry/state, largest-overlap output selection and first tie, shadowed source for any live window, pixel-size-only change and window/registry retirement. Source-specific capture security policy remains a host dependency; no default allow. |
+| tests/foreign_toplevel_list_test.cpp | tests/xdg_shell_protocol.rs | Five actual native socketpair groups cover source listability, identifier/metadata, initial and later bind/window creation, stop and independent handles, repeated binding destruction, source/window/registry retirement, shadowed and unlisted sources, output view changes/scale/ties and authorization. Actual rendering/copy of a window source remains part of image capture. |
+
+Native capture metadata and source lifetimes are integrated with the real
+WindowManager and SurfaceHierarchy. Production capture authorization,
+image-copy protocol/render scheduling and live output host remain separate.
