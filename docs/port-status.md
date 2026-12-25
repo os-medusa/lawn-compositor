@@ -2570,3 +2570,15 @@ change physical modes or power.
 The runtime publisher that updates actual compositor outputs, physical backend
 modesetting, and the configuration controller are subsequent source modules.
 No live hardware operation or authenticated lock is represented by these tests.
+
+## Stage 187 — DisplayConfigurationController preview and rollback
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_configuration_controller.h/.cpp | src/display/display_configuration_controller.rs | Source per-operation UUID token and result signal, busy/reentrant/generation guards, test and actual two-phase delegate/configurator, selected-mode publication, source topology-only recovery fallback, preview owner/deadline, confirmation, automatic timeout/disconnect rollback, immediate persistence, deferred failure completion after rollback, exact current request/mirror source and per-destination inherited color, deliberate empty-list global power unchanged. Existing Toolkit timer/UUID/preferences reused. |
+| tests/display_configuration_controller_test.cpp | tests/display_configuration_controller.rs | Source immediate/deferred native delegate, test/commit ordering, concurrent requests, confirmation during revert, stale invalidation, timeout/owner disconnect, foreign preview, immediate save/rollback, selected modes, mirror primary, both destinations' color persistence/inheritance and range validation. Additional deliberate global power regression. |
+
+These are the source transaction and preview policy over the existing
+DisplayManager and delegate interface. Real DRM callbacks, hotplug
+coordinator, display IPC authorization and docked-lid policy are subsequent
+source integrations; no real display powers or settings were changed.
