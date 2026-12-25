@@ -528,3 +528,47 @@ fn empty_output_and_invalid_scale_propose_no_planes() {
         assert!(propose_overlays(scene.root(), OUTPUT, 2, scale).is_empty());
     }
 }
+
+#[test]
+fn source_visible_shadow_blocks_overlay_behind_even_without_window_overlap() {
+    use lawn_compositor::{
+        decoration::{decoration_theme::Theme, raster::Corners, shadow_node::ShadowNode},
+        wm::shadow_types::ShadowElevation,
+    };
+    use lawn_toolkit::ui::path::Path;
+    let _lock = lock();
+    let scene = scene();
+    let behind = add_surface(scene.root(), r(0, 0, 400, 300), true);
+    let theme = Rc::new(Theme::default());
+    let shadow = ShadowNode::create(&theme);
+    ShadowNode::update(
+        &shadow,
+        r(0, 0, 200, 200),
+        ShadowElevation::Active,
+        Corners::all(),
+        theme.metrics().corner_radius,
+        Path::new(),
+    );
+    let window = r(430, 100, 200, 200);
+    shadow.set_geometry(shadow.geometry().translated(window.x(), window.y()));
+    let native = scene.root().add_child(shadow).unwrap();
+    assert!(
+        native
+            .with(|n| n.absolute_geometry())
+            .unwrap()
+            .intersects(behind.with(|n| n.absolute_geometry()).unwrap())
+    );
+    assert!(!window.intersects(behind.with(|n| n.absolute_geometry()).unwrap()));
+    assert!(propose(&scene).overlays.is_empty());
+    native.with(|n| {
+        ShadowNode::update(
+            n,
+            r(0, 0, 200, 200),
+            ShadowElevation::None,
+            Corners::all(),
+            theme.metrics().corner_radius,
+            Path::new(),
+        )
+    });
+    assert_eq!(propose(&scene).overlays.len(), 1);
+}

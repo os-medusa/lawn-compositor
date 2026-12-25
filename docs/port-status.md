@@ -1853,3 +1853,16 @@ is explicitly supplied at the controller action boundary rather than guessed.
 Production Applications D-Bus service, application quit transport and process
 identity/termination host callbacks remain separate and are not claimed
 tested against real processes or the desktop.
+
+## Stage 128 — Actual WM shadow policy and native decoration shadow provider
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_shadow.h; shadow_controller_delegate.h | src/wm/window_shadow.rs; shadow_controller_delegate.rs | Original provider/shadow/delegate contracts with explicit live hierarchy parameter; safe scene child detachment on source retirement even if a Rust observer kept a reference. |
+| src/wm/shadow_controller.cpp/.h; wm_shadow_controller_delegate.cpp/.h | src/wm/shadow_controller.rs; wm_shadow_controller_delegate.rs | Actual WindowManager initial/new/removed window and Window observers, source provider/delegate absence, visibility/role/state/body/popup/client decoration/input margin rules, source elevation/drag/activation, content and opacity update separation, frame stacking and live cleanup. |
+| src/decoration/shadow_node.cpp/.h | src/decoration/shadow_node.rs | Source Shadow and ShadowProvider now use the existing real ShadowNode under its actual window node, presented buffer bounds not target size, Theme metrics, dock glass corner clipping, original WindowVisualController outline/silhouette/rounded shape and surface origin, requested elevation vs actual node visibility, global shadow bounds, bottom stacking and scene detachment. Reuses the already ported native GLES shadow renderer. |
+| tests/shadow_controller_test.cpp | tests/shadow_controller.rs; tests/overlay_candidate.rs | Ten actual WM/ShellSurface/SHM/scene test groups and one synthetic-capability overlay test cover source decorated/frameless/body/popup/client margins, dock/OSD and corner clipping, role/activation/drag/fullscreen/minimize, lagging client content, drag restore, resize, late/null provider and retirement, overlay exclusion. Additional software Mesa real uploaded client pixels demonstrate actual WM shadow darkening, fade, move, hide and removal with unrelated window animations disabled for deterministic settled frames. |
+
+Production decoration frame/theme and ShadowController registration, real
+DRM overlay promotion and live desktop rendering remain host integration
+work; no physical GPU validation is claimed.

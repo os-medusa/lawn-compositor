@@ -172,8 +172,8 @@ src/decoration/raster.cpp	implemented	src/decoration/raster.rs — exact origina
 src/decoration/raster.h	implemented	src/decoration/raster.rs — Image and Corners
 src/decoration/shadow.cpp	implemented	src/decoration/shadow.rs — source geometry, silhouette straight runs and GPU mask, nine-slice and stretched-slice painting, source renderer cache; Toolkit arbitrary path raster parity caveat
 src/decoration/shadow.h	implemented	src/decoration/shadow.rs — ShadowLayer/Style/Geometry
-src/decoration/shadow_node.cpp	partial	src/decoration/shadow_node.rs — actual source ShadowNode geometry, visibility and native paint; WM WindowShadow provider pending
-src/decoration/shadow_node.h	partial	src/decoration/shadow_node.rs — source ShadowNode; WM WindowShadow/ShadowProvider pending
+src/decoration/shadow_node.cpp	implemented	src/decoration/shadow_node.rs — actual native source ShadowNode geometry, WM Shadow/ShadowProvider, presented content/glass clipping/silhouette/stack/lifetime; production host registration pending
+src/decoration/shadow_node.h	implemented	src/decoration/shadow_node.rs — source ShadowNode and real WindowShadow/ShadowProvider
 src/decoration/text.cpp	pending	-
 src/decoration/text.h	pending	-
 src/decoration/theme_preferences.cpp	pending	-
@@ -813,9 +813,9 @@ src/wm/quit_all.h	implemented	src/wm/quit_all.rs — source actual WM group/ask/
 src/wm/resize_cursor.h	implemented	src/wm/resize_cursor.rs — original edge to semantic cursor mapping
 src/wm/resize_handles.cpp	partial	src/wm/resize_handles.rs — original rounded shape/pixel resize edge and server geometry policy; Window eligibility, modality and actual visual controller binding pending
 src/wm/resize_handles.h	partial	src/wm/resize_handles.rs — original rounded shape/pixel resize edge and server geometry policy; Window eligibility, modality and actual visual controller binding pending
-src/wm/shadow_controller.cpp	pending	-
-src/wm/shadow_controller.h	pending	-
-src/wm/shadow_controller_delegate.h	pending	-
+src/wm/shadow_controller.cpp	implemented	src/wm/shadow_controller.rs — source actual WM/window observers, policy/provider/create/remove/geometry/state/opacity/stack; production registration pending
+src/wm/shadow_controller.h	implemented	src/wm/shadow_controller.rs — source real WindowShadow owner and observer lifecycle
+src/wm/shadow_controller_delegate.h	implemented	src/wm/shadow_controller_delegate.rs — source policy interface
 src/wm/shadow_types.cpp	implemented	src/wm/shadow_types.rs — original elevation labels
 src/wm/shadow_types.h	implemented	src/wm/shadow_types.rs
 src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize and native XDG adapter; named output manager and production host pending
@@ -852,7 +852,7 @@ src/wm/window_positioner.cpp	implemented	src/wm/window_positioner.rs — origina
 src/wm/window_positioner.h	implemented	src/wm/window_positioner.rs — original source same-app eligible reference, fixed-size transient placement and cascade/work-area geometry
 src/wm/window_resizer.cpp	implemented	src/wm/window_resizer.rs — source move and eight resize edges, restore threshold and geometry clamp
 src/wm/window_resizer.h	implemented	src/wm/window_resizer.rs — source move and eight resize edges, restore threshold and geometry clamp
-src/wm/window_shadow.h	pending	-
+src/wm/window_shadow.h	implemented	src/wm/window_shadow.rs — original provider/shadow interfaces, live hierarchy adapter and safe native detach
 src/wm/window_snap.cpp	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
 src/wm/window_snap.h	implemented	src/wm/window_snap.rs — original snap bounds, edge tolerances and valid snapped states
 src/wm/window_state.cpp	partial	src/wm/window_state.rs — original state/restore geometry and real scene animation; manager/timers/effect preferences integration pending
@@ -861,8 +861,8 @@ src/wm/window_visual_controller.cpp	partial	src/wm/window_visual_controller.rs �
 src/wm/window_visual_controller.h	partial	src/wm/window_visual_controller.rs — original visual policy and real scene observer update; manager/theme integration pending
 src/wm/wm_event.cpp	implemented	src/wm/wm_event.rs — typed source event variants and requested bounds payload
 src/wm/wm_event.h	implemented	src/wm/wm_event.rs — typed source event variants and requested bounds payload
-src/wm/wm_shadow_controller_delegate.cpp	pending	-
-src/wm/wm_shadow_controller_delegate.h	pending	-
+src/wm/wm_shadow_controller_delegate.cpp	implemented	src/wm/wm_shadow_controller_delegate.rs — exact source role/popup/body/client margin/state/elevation policy
+src/wm/wm_shadow_controller_delegate.h	implemented	src/wm/wm_shadow_controller_delegate.rs — source native shadow policy
 src/wm/work_area.cpp	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
 src/wm/work_area.h	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
 src/xwayland/dnd_bridge.cpp	pending	-
@@ -1038,7 +1038,7 @@ tests/seat_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — actual seat v3
 tests/selection_test.cpp	ported	tests/selection.rs — source ownership, reentrant cancel/destruction, opaque MIME and serial/focus/isolation; native pipe transfer and timeout
 tests/serial_tracker_test.cpp	ported	tests/serial_tracker.rs; src/wayland/serial_tracker.rs unit tests — event ring/wrap, key cache/shutdown, real resources activation/interaction owner/time/destruction
 tests/session_lock_test.cpp	pending	-
-tests/shadow_controller_test.cpp	pending	-
+tests/shadow_controller_test.cpp	ported	tests/shadow_controller.rs; tests/overlay_candidate.rs — ten actual WM/ShellSurface/SHM/scene groups and source overlay-exclusion case, real Mesa settled-frame pixel checks; no live desktop/physical overlay
 tests/shadow_pixel_test.cpp	partial	tests/drop_shadow.rs, tests/shadow_geometry.rs, tests/backdrop_filter.rs — native Gaussian, shadows, cache retirement, plain/glass, opaque backdrop, refraction, parent backdrop, contour/frost/joined aura and item material; WM tests pending
 tests/shadow_test.cpp	partial	tests/shadow_geometry.rs — margins, bounded slices, silhouette geometry, scaled lobes, native cache reuse/retirement; source Toolkit boolean union caveat
 tests/shell/CMakeLists.txt	pending	-

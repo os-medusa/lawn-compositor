@@ -6,8 +6,7 @@
 // Upstream: chromium/src/ui/compositor_extra/shadow.{h,cc}
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
-//! Original ShadowNode. The WM WindowShadow provider is integrated with the
-//! Window and WindowVisualController modules when those are ported.
+//! Original ShadowNode and actual WM WindowShadow provider.
 use super::{
     decoration_theme::Theme,
     raster::Corners,
@@ -204,5 +203,216 @@ impl NodeBehavior for ShadowNode {
             state.opacity,
             snap,
         );
+    }
+}
+
+// Source decoration::Shadow and ShadowProvider: each shadow is an actual
+// child of its owning Window node, not a second renderer.
+use crate::{
+    compositor::sub_surface::SurfaceHierarchy,
+    decoration::window_visual_style::WindowVisualStyle,
+    scene::{node::NodeRef, window_visual_node::WindowVisualMode},
+    wm::{
+        types::{InsetsExt, WindowRole},
+        window::Window,
+        window_shadow::{ShadowProvider as WmShadowProvider, WindowShadow},
+        window_visual_controller::WindowVisualController,
+    },
+};
+use lawn_toolkit::base::geometry::{RectF, round_to_int};
+use std::cell::Cell;
+pub struct Shadow {
+    window: Weak<Window>,
+    theme: Rc<Theme>,
+    node: RefCell<Option<NodeRef>>,
+    content_bounds: Cell<Rect>,
+    elevation: Cell<ShadowElevation>,
+}
+impl Shadow {
+    pub fn new(t: &SurfaceHierarchy, w: &Rc<Window>, theme: &Rc<Theme>) -> Rc<Self> {
+        let node = w.node().and_then(|parent| {
+            parent
+                .with(|p| p.add_child(ShadowNode::create(theme)).ok())
+                .flatten()
+        });
+        let shadow = Rc::new(Self {
+            window: w.reference(),
+            theme: theme.clone(),
+            node: RefCell::new(node),
+            content_bounds: Cell::new(w.bounds()),
+            elevation: Cell::new(ShadowElevation::None),
+        });
+        shadow.update_node(t);
+        shadow
+    }
+    pub fn node(&self) -> Option<NodeRef> {
+        self.node.borrow().clone().filter(NodeRef::is_alive)
+    }
+    fn update_node(&self, t: &SurfaceHierarchy) {
+        let (Some(reference), Some(w)) = (self.node(), self.window.upgrade()) else {
+            return;
+        };
+        reference.with(|node| {
+            let mut content = w.presented_bounds(t);
+            let elevation = self.elevation.get();
+            ShadowNode::set_surface_origin(node, w.frame_insets().top_left() + w.surface_origin());
+            if let Some(surface) = w
+                .root_surface()
+                .and_then(|id| t.surface(id))
+                .filter(|_| w.role() == WindowRole::Dock)
+            {
+                let glass = surface.background_blur_rect();
+                let mut corners = Corners::all();
+                if !glass.is_empty() {
+                    let left = glass.left() >= content.left();
+                    let right = glass.right() <= content.right();
+                    let top = glass.top() >= content.top();
+                    let bottom = glass.bottom() <= content.bottom();
+                    corners = Corners {
+                        top_left: left && top,
+                        top_right: right && top,
+                        bottom_left: left && bottom,
+                        bottom_right: right && bottom,
+                    };
+                    content = content.intersected(glass);
+                }
+                ShadowNode::update(
+                    node,
+                    content,
+                    elevation,
+                    corners,
+                    surface.background_blur_radius(),
+                    Path::new(),
+                );
+                return;
+            }
+            let visual = WindowVisualController::evaluate(&w, t, &self.theme.visual_style());
+            if !visual.outline_path.is_empty() {
+                let bounds = visual.outline_path.bounding_rect();
+                content =
+                    RectF::new(bounds.x, bounds.y, bounds.width, bounds.height).to_enclosing_rect();
+                ShadowNode::update(
+                    node,
+                    content,
+                    elevation,
+                    Corners::all(),
+                    0,
+                    visual
+                        .outline_path
+                        .translated(-f64::from(content.x()), -f64::from(content.y())),
+                );
+                return;
+            }
+            if !visual.outline_shape.bounds.is_empty() {
+                content = visual.outline_shape.bounds.to_enclosing_rect();
+                ShadowNode::update(
+                    node,
+                    content,
+                    elevation,
+                    Corners::all(),
+                    round_to_int(visual.outline_shape.radius),
+                    Path::new(),
+                );
+                return;
+            }
+            content = visual.shape.bounds.to_enclosing_rect();
+            let radius = if let Some(surface) = w
+                .root_surface()
+                .and_then(|id| t.surface(id))
+                .filter(|_| w.is_popup())
+            {
+                surface.background_blur_radius()
+            } else if visual.mode == WindowVisualMode::PreserveClient {
+                WindowVisualStyle::radius_for(content.size())
+            } else {
+                visual.shape.radius as i32
+            };
+            ShadowNode::update(
+                node,
+                content,
+                elevation,
+                Corners::all(),
+                radius,
+                Path::new(),
+            );
+        });
+    }
+}
+impl WindowShadow for Shadow {
+    fn set_elevation(&self, t: &SurfaceHierarchy, elevation: ShadowElevation) {
+        self.elevation.set(elevation);
+        self.update_node(t);
+    }
+    fn elevation(&self) -> ShadowElevation {
+        self.elevation.get()
+    }
+    fn set_opacity(&self, opacity: f32) {
+        if let Some(node) = self.node() {
+            node.with(|n| ShadowNode::set_opacity(n, opacity));
+        }
+    }
+    fn opacity(&self) -> f32 {
+        self.node()
+            .and_then(|n| {
+                n.with(|n| n.behavior::<ShadowNode>().map(|s| s.opacity()))
+                    .flatten()
+            })
+            .unwrap_or(1.)
+    }
+    fn set_content_bounds(&self, t: &SurfaceHierarchy, bounds: Rect) {
+        self.content_bounds.set(bounds);
+        self.update_node(t);
+    }
+    fn content_bounds(&self) -> Rect {
+        self.content_bounds.get()
+    }
+    fn shadow_bounds(&self) -> Rect {
+        self.node()
+            .and_then(|n| {
+                n.with(|n| {
+                    if n.is_visible() {
+                        let origin = self.content_bounds.get().top_left();
+                        n.geometry().translated(origin.x, origin.y)
+                    } else {
+                        Rect::default()
+                    }
+                })
+            })
+            .unwrap_or_default()
+    }
+    fn stack_at_bottom(&self) {
+        if let Some(n) = self.node() {
+            if let Some(parent) = n.with(NodeView::parent).flatten() {
+                parent.with(|p| p.lower(&n));
+            }
+        }
+    }
+    fn detach(&self) {
+        let node = self.node.borrow_mut().take();
+        if let Some(n) = node {
+            if let Some(parent) = n.with(NodeView::parent).flatten() {
+                parent.with(|p| p.remove_child(&n));
+            }
+        }
+    }
+}
+impl Drop for Shadow {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+pub struct ShadowProvider {
+    theme: Rc<Theme>,
+}
+impl ShadowProvider {
+    pub fn new(theme: &Rc<Theme>) -> Rc<Self> {
+        Rc::new(Self {
+            theme: theme.clone(),
+        })
+    }
+}
+impl WmShadowProvider for ShadowProvider {
+    fn create_shadow(&self, t: &SurfaceHierarchy, w: &Rc<Window>) -> Option<Rc<dyn WindowShadow>> {
+        Some(Shadow::new(t, w, &self.theme))
     }
 }
