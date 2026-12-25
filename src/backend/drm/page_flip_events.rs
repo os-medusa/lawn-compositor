@@ -116,6 +116,7 @@ struct Inner {
     _identity: ReaderIdentity,
     event_loop: Rc<EventLoop>,
     watch: Cell<Option<u64>>,
+    removed: Cell<bool>,
     completions: RefCell<BTreeMap<u64, Completion>>,
     last_error: RefCell<Option<io::Error>>,
 }
@@ -169,6 +170,7 @@ impl DrmPageFlipSource {
             _identity: identity,
             event_loop,
             watch: Cell::new(None),
+            removed: Cell::new(false),
             completions: RefCell::default(),
             last_error: RefCell::default(),
         });
@@ -217,6 +219,9 @@ impl DrmPageFlipSource {
         callback: impl FnOnce(PageFlipEvent) + 'static,
         commit: impl FnOnce(u64) -> bool,
     ) -> Option<u64> {
+        if self.0.removed.get() {
+            return None;
+        }
         let token = self.register(callback);
         if commit(token) {
             Some(token)
@@ -224,6 +229,16 @@ impl DrmPageFlipSource {
             self.retire(token);
             None
         }
+    }
+    /// A physically removed device no longer owns any native page flips.
+    /// Stop its sole reader before releasing output owners; token IDs are
+    /// never reused by the replacement card.
+    pub fn stop_removed_device(&self) {
+        self.0.removed.set(true);
+        if let Some(watch) = self.0.watch.take() {
+            self.0.event_loop.unwatch(watch);
+        }
+        self.0.completions.borrow_mut().clear();
     }
     pub fn pending(&self) -> usize {
         self.0.completions.borrow().len()

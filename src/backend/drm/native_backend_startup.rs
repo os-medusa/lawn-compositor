@@ -66,13 +66,82 @@ fn prepare_secondary<T>(
 pub struct NativeBackendStartup {
     pub heads: Vec<PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>>,
     pub renderer: Rc<RefCell<EglRenderer>>,
-    pub secondary: Vec<NativeBackendDevice>,
+    secondary: RefCell<Vec<Rc<NativeBackendDevice>>>,
+    event_loop: Rc<EventLoop>,
     pub primary: NativeBackendDevice,
     pub selected_format: u32,
     pub automatic: bool,
     pub session: Rc<dyn Session>,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct SecondaryPathPlan {
+    pub removed: Vec<PathBuf>,
+    pub added: Vec<PathBuf>,
+}
+/// Source existing order is retained; newly discovered primary paths are
+/// visited in lexical order. An explicit renderer never adds devices.
+pub fn plan_secondary_paths(
+    automatic: bool,
+    primary: &Path,
+    current: &[PathBuf],
+    discovered: &[PathBuf],
+) -> SecondaryPathPlan {
+    if !automatic {
+        return SecondaryPathPlan {
+            removed: vec![],
+            added: vec![],
+        };
+    }
+    let removed = current
+        .iter()
+        .filter(|path| !discovered.contains(path))
+        .cloned()
+        .collect();
+    let added = discovered
+        .iter()
+        .filter(|path| path.as_path() != primary && !current.contains(path))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    SecondaryPathPlan { removed, added }
+}
+pub struct NativeSecondaryRefresh {
+    pub retained: Vec<Rc<NativeBackendDevice>>,
+    pub removed: Vec<Rc<NativeBackendDevice>>,
+    pub added: Vec<PathBuf>,
+}
 impl NativeBackendStartup {
+    pub fn secondary_devices(&self) -> Vec<Rc<NativeBackendDevice>> {
+        self.secondary.borrow().clone()
+    }
+    pub fn event_loop(&self) -> &Rc<EventLoop> {
+        &self.event_loop
+    }
+    pub fn plan_secondary_refresh(&self) -> io::Result<NativeSecondaryRefresh> {
+        let current = self.secondary_devices();
+        let discovered = if self.automatic {
+            primary_node_paths()?
+        } else {
+            vec![]
+        };
+        let paths: Vec<_> = current.iter().map(|device| device.path.clone()).collect();
+        let plan = plan_secondary_paths(self.automatic, &self.primary.path, &paths, &discovered);
+        let (removed, retained) = current
+            .into_iter()
+            .partition(|device| plan.removed.contains(&device.path));
+        Ok(NativeSecondaryRefresh {
+            retained,
+            removed,
+            added: plan.added,
+        })
+    }
+    /// Publish the successfully prepared actual device list after all
+    /// old route lifetimes have been retired.
+    pub fn replace_secondary_devices(&self, devices: Vec<Rc<NativeBackendDevice>>) {
+        self.secondary.replace(devices);
+    }
+
     /// Source CompositorShell::initDrm opens the real native libseat session
     /// before the renderer device. No named test socket or alternate seat.
     pub fn open_libseat(
@@ -109,7 +178,8 @@ impl NativeBackendStartup {
         Ok(Self {
             heads,
             renderer,
-            secondary,
+            secondary: RefCell::new(secondary.into_iter().map(Rc::new).collect()),
+            event_loop: event_loop.clone(),
             primary,
             selected_format,
             automatic,
@@ -170,5 +240,36 @@ mod tests {
             |_| panic!("no devices enumerated"),
         );
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod secondary_refresh_tests {
+    use super::*;
+    #[test]
+    fn source_refresh_keeps_existing_order_removes_missing_and_appends_sorted_new() {
+        let primary = Path::new("/dev/dri/card0");
+        let paths = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| Path::new("/dev/dri").join(name))
+                .collect::<Vec<_>>()
+        };
+        let current = paths(&["card2", "card1"]);
+        let discovered = paths(&["card4", "card1", "card0", "card3", "card4"]);
+        assert_eq!(
+            plan_secondary_paths(true, primary, &current, &discovered),
+            SecondaryPathPlan {
+                removed: paths(&["card2"]),
+                added: paths(&["card3", "card4"])
+            }
+        );
+        assert_eq!(
+            plan_secondary_paths(false, primary, &current, &discovered),
+            SecondaryPathPlan {
+                removed: vec![],
+                added: vec![]
+            }
+        );
     }
 }

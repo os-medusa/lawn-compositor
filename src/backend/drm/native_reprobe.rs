@@ -8,6 +8,7 @@ use super::{
     drm_output_discovery::{NativeOutputConfig, PreviousOutput},
     drm_properties::DrmHdrProperties,
     native_backend_device::{NativeBackendDevice, SessionDrmFd},
+    native_backend_startup::NativeSecondaryRefresh,
     native_renderer_outputs::NativeRendererOutputs,
     scene_output_host::GbmCompositedTarget,
 };
@@ -19,6 +20,7 @@ use smithay::{backend::allocator::Fourcc, reexports::drm::control::Device as _};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    rc::Rc,
 };
 
 type PreparedHead = PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>;
@@ -59,7 +61,7 @@ pub fn plan_retirement(
 /// Preserve the previous native route and the saved SDR connector cap;
 /// probing while an HDR blob is still live must not read its temporary cap
 /// as the original value.
-fn previous_output(head: &NativeBoundHead) -> io::Result<PreviousOutput> {
+pub(super) fn previous_output(head: &NativeBoundHead) -> io::Result<PreviousOutput> {
     let config = head
         .config
         .try_borrow()
@@ -87,6 +89,7 @@ pub struct NativePreparedReprobe {
     pub connector_ids: BTreeMap<String, BTreeSet<u32>>,
     pub routes: BTreeSet<ReprobeRoute>,
     pub device_formats: BTreeMap<String, u32>,
+    pub secondary_devices: Vec<Rc<NativeBackendDevice>>,
 }
 impl NativePreparedReprobe {
     fn append_device(
@@ -155,22 +158,51 @@ impl NativePreparedReprobe {
         self.device_formats.insert(path, format);
         Ok(())
     }
-    /// Current devices only. Source refreshDevices first reconciles the
-    /// device list; this prepare phase neither modesets nor opens new cards.
-    pub fn prepare(session: &NativeBackendSession) -> io::Result<Self> {
+    /// Source refreshDevices reconciliation: retain current secondary
+    /// owners, append successfully initialized additions in source order.
+    /// Candidates use the single primary renderer, no KMS is touched.
+    pub fn prepare(
+        session: &NativeBackendSession,
+        refresh: &NativeSecondaryRefresh,
+    ) -> io::Result<Self> {
         let mut result = Self {
             epoch: session.runtime.topology_epoch(),
             heads: vec![],
             connector_ids: BTreeMap::new(),
             routes: BTreeSet::new(),
             device_formats: BTreeMap::new(),
+            secondary_devices: vec![],
         };
         let previous = &session.runtime.outputs;
-        // Retain primary-first publication order, while allocating all
-        // replacement targets before the caller retires existing routes.
         result.append_device(session, &session.backend.primary, false, previous)?;
-        for device in &session.backend.secondary {
+        for device in &refresh.retained {
             result.append_device(session, device, true, previous)?;
+            result.secondary_devices.push(device.clone());
+        }
+        for path in &refresh.added {
+            let created = NativeBackendDevice::open(
+                session.backend.session.clone(),
+                Some(path),
+                false,
+                session.backend.event_loop().clone(),
+            )
+            .map(Rc::new)
+            .and_then(|device| {
+                result.append_device(session, &device, true, previous)?;
+                Ok(device)
+            });
+            match created {
+                Ok(device) => result.secondary_devices.push(device),
+                Err(error) => crate::core::logging::cf_drm().log(
+                    crate::core::logging::LogLevel::Warning,
+                    |log| {
+                        log.append(&format!(
+                            "Could not initialize secondary DRM device {}: {error}",
+                            path.display()
+                        ));
+                    },
+                ),
+            }
         }
         if !session.backend.session.is_active() || session.runtime.topology_epoch() != result.epoch
         {
@@ -178,13 +210,15 @@ impl NativePreparedReprobe {
                 "native topology invalidated while preparing replacement",
             ));
         }
-        if previous
-            .heads()
-            .into_iter()
-            .any(|head| !result.connector_ids.contains_key(&head.device.path))
-        {
+        if previous.heads().iter().any(|head| {
+            !result.connector_ids.contains_key(&head.device.path)
+                && !refresh
+                    .removed
+                    .iter()
+                    .any(|device| device.path.to_string_lossy() == head.device.path)
+        }) {
             return Err(io::Error::other(
-                "native device list changed; device retirement is required",
+                "native device list changed during reprobe",
             ));
         }
         Ok(result)

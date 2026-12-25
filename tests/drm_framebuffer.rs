@@ -5637,3 +5637,25 @@ fn source_reprobe_kept_route_must_disable_when_a_client_buffer_is_scanned_out() 
     );
     assert!(!f.driver.frames().shows_client_buffer());
 }
+
+#[test]
+fn source_physical_device_removal_does_not_submit_another_kms_request() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    let old_token = commits(&f.device).last().unwrap().2;
+    let before = commits(&f.device).len();
+    f.driver.retire_removed_device();
+    assert_eq!(commits(&f.device).len(), before);
+    assert!(f.driver.frames().scanout_frame().is_none());
+    assert!(f.driver.frames().pending_frame().is_none());
+    assert!(!f.driver.enabled());
+    let events = f.driver.events.len();
+    f.send(old_token, 2);
+    assert_eq!(f.driver.events.len(), events);
+    assert!(!f.driver.enable(&mut f.host));
+    f.request();
+    assert!(f.driver.scheduler().deadline().is_none());
+}

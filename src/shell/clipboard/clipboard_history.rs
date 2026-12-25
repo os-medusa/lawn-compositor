@@ -261,6 +261,9 @@ impl ClipboardHistory {
         *h.endpoint.borrow_mut() = Some(LocalEndpoint::register(&h, ev));
         h
     }
+    pub(super) fn event_loop(&self) -> &Rc<EventLoop> {
+        &self.model.ev
+    }
     pub fn store(&self) -> &Rc<ClipboardStore> {
         &self.store
     }

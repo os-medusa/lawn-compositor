@@ -607,3 +607,30 @@ fn screen_input_policy_picker_and_clock_follow_controller_without_unlocking_disp
     assert_eq!(tick.next_tick, Some(Duration::from_millis(25)));
     assert_eq!(tick.date_pattern, "ddd MMM d");
 }
+
+#[test]
+fn picker_arrows_return_escape_and_tile_activation_follow_original_auth_ui() {
+    use super::auth_view::AuthScreen;
+    let (_, c) = Fake::pair(Mode::Login, false);
+    c.set_users(vec!["alice".into(), "bob".into(), "fixture".into()]);
+    let a = AuthScreen::new(c.clone());
+    a.set_picker_open(true);
+    assert!(a.picker_key(0xff51, 304.));
+    assert!(a.picker_key(0xff0d, 304.));
+    assert_eq!(c.user_name(), "bob");
+    assert!(!a.picker_open());
+    a.set_picker_open(true);
+    let expected = c.user_name();
+    a.picker_key(0xff51, 304.);
+    a.picker_key(0xff1b, 304.);
+    assert_eq!(c.user_name(), expected);
+    assert!(!a.activate_tile(0));
+    a.set_picker_open(true);
+    assert!(!a.activate_tile(99));
+    assert!(a.activate_tile(0));
+    assert_eq!(c.user_name(), "alice");
+    assert!(!a.picker_open());
+    c.authenticate("fixture".into());
+    a.set_picker_open(true);
+    assert!(!a.picker_open());
+}

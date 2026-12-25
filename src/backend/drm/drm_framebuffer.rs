@@ -180,6 +180,9 @@ impl DrmFramebufferImporter {
             import_failures: Cell::new(0),
         }))
     }
+    pub fn invalidate_removed_device(&self) {
+        self.0.device.invalidate();
+    }
     pub fn device_id(&self) -> ScanoutDeviceId {
         self.0.id
     }

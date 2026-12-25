@@ -381,4 +381,43 @@ impl NativeBackendSession {
             &mut *callbacks,
         )
     }
+    pub fn bind_alternative_heads(
+        &self,
+        heads: Vec<
+            crate::display::native_initial_outputs::PreparedNativeHead<
+                crate::backend::drm::scene_output_host::GbmCompositedTarget<
+                    crate::backend::drm::native_backend_device::SessionDrmFd,
+                >,
+            >,
+        >,
+        models: &[crate::compositor::output::Output],
+        experimental_hdr_enabled: bool,
+        color_transform: crate::render::color_transform::ColorTransform,
+    ) -> io::Result<Vec<Rc<crate::display::native_initial_outputs::NativeBoundHead>>> {
+        let mut callbacks = self
+            .callbacks
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if heads.len() != models.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        crate::display::native_initial_outputs::bind_prepared_heads(
+            heads,
+            models,
+            &self.output_context,
+            experimental_hdr_enabled,
+            self.runtime.session_blocked(),
+            color_transform,
+            &mut *callbacks,
+        )
+        .map(|heads| heads.into_iter().map(Rc::new).collect())
+    }
+    pub fn invalidate_route_recovery(&self) {
+        self.runtime.invalidate_outputs();
+        if let Some(hardware) = self.output_context.manager.hardware() {
+            self.output_context
+                .manager
+                .clear_applied(hardware.topology_generation);
+        }
+    }
 }

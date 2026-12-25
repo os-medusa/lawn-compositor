@@ -294,7 +294,7 @@ fn describe_heads<T: CompositedTarget + 'static>(
         .collect()
 }
 
-fn bind_prepared_heads<T: CompositedTarget + 'static>(
+pub(crate) fn bind_prepared_heads<T: CompositedTarget + 'static>(
     heads: Vec<PreparedNativeHead<T>>,
     models: &[Output],
     context: &SceneOutputContext,

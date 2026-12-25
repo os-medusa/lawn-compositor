@@ -20,12 +20,12 @@ src/accelerators/accelerator_commands.cpp	pending	-
 src/accelerators/accelerator_commands.h	pending	-
 src/accelerators/accelerator_configuration.cpp	partial	src/accelerators/configuration.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_configuration.h	partial	src/accelerators/configuration.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/accelerators/accelerator_controller.cpp	pending	-
-src/accelerators/accelerator_controller.h	pending	-
-src/accelerators/accelerator_delegate.cpp	pending	-
-src/accelerators/accelerator_delegate.h	pending	-
-src/accelerators/accelerator_filter.cpp	pending	-
-src/accelerators/accelerator_filter.h	pending	-
+src/accelerators/accelerator_controller.cpp	partial	src/accelerators/controller.rs — second source slice with isolated native/model tests, production shell owner pending
+src/accelerators/accelerator_controller.h	partial	src/accelerators/controller.rs — second source slice with isolated native/model tests, production shell owner pending
+src/accelerators/accelerator_delegate.cpp	partial	src/accelerators/delegate.rs — second source slice with isolated native/model tests, production shell owner pending
+src/accelerators/accelerator_delegate.h	partial	src/accelerators/delegate.rs — second source slice with isolated native/model tests, production shell owner pending
+src/accelerators/accelerator_filter.cpp	partial	src/accelerators/filter.rs — second source slice with isolated native/model tests, production shell owner pending
+src/accelerators/accelerator_filter.h	partial	src/accelerators/filter.rs — second source slice with isolated native/model tests, production shell owner pending
 src/accelerators/accelerator_history.cpp	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_history.h	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_launchpad_state_machine.cpp	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
@@ -33,8 +33,8 @@ src/accelerators/accelerator_launchpad_state_machine.h	partial	src/accelerators/
 src/accelerators/accelerator_manager.cpp	partial	src/accelerators/manager.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_manager.h	partial	src/accelerators/manager.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_map.h	partial	src/accelerators/manager.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/accelerators/accelerator_service.cpp	pending	-
-src/accelerators/accelerator_service.h	pending	-
+src/accelerators/accelerator_service.cpp	partial	src/accelerators/service.rs — second source slice with isolated native/model tests, production shell owner pending
+src/accelerators/accelerator_service.h	partial	src/accelerators/service.rs — second source slice with isolated native/model tests, production shell owner pending
 src/accelerators/accelerator_table.h	partial	src/accelerators/table.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/hot_corner_controller.cpp	partial	src/accelerators/hot_corner.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/hot_corner_controller.h	partial	src/accelerators/hot_corner.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
@@ -352,8 +352,8 @@ src/scene/node.cpp	ported	src/scene/node.rs; src/scene/node_behavior.rs — sour
 src/scene/node.h	ported	src/scene/node.rs; src/scene/node_behavior.rs — safe ownership, original virtual behavior via downcast-rs
 src/scene/overlay_candidate.cpp	partial	src/scene/overlay_candidate.rs — original flatten, occluded presentation, fullscreen and overlay plan incl blur capture and device rounding; actual WindowAnimation pending
 src/scene/overlay_candidate.h	ported	src/scene/overlay_candidate.rs — overlay plan with safe weak node and owned buffer/fence; actual native controller pending
-src/scene/overview_node.cpp	pending	-
-src/scene/overview_node.h	pending	-
+src/scene/overview_node.cpp	partial	src/scene/overview_node.rs, overview_desk_bar.rs — second source slice with isolated native/model tests, production shell owner pending
+src/scene/overview_node.h	partial	src/scene/overview_node.rs, overview_desk_bar.rs — second source slice with isolated native/model tests, production shell owner pending
 src/scene/scene.cpp	ported	src/scene/scene.rs — root, size, color managed, per-output damage, scoped backdrops, render and occluded presentation
 src/scene/scene.h	ported	src/scene/scene.rs — scene/output frame contract; concrete renderer separate
 src/scene/screen_transition_node.cpp	implemented	src/scene/screen_transition_node.rs — original per-output held and incoming texture lifecycle, 250ms rotation, render-to-texture, capture guard, native tested
@@ -396,8 +396,8 @@ src/shell/clipboard/clipboard_history.cpp	partial	src/shell/clipboard/clipboard_
 src/shell/clipboard/clipboard_history.h	partial	src/shell/clipboard/clipboard_history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/shell/clipboard/clipboard_monitor.cpp	partial	src/shell/clipboard/clipboard_monitor.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/shell/clipboard/clipboard_monitor.h	partial	src/shell/clipboard/clipboard_monitor.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/shell/clipboard/clipboard_picker.cpp	pending	-
-src/shell/clipboard/clipboard_picker.h	pending	-
+src/shell/clipboard/clipboard_picker.cpp	partial	src/shell/clipboard/clipboard_picker.rs, clipboard_picker_images.rs — second source slice with isolated native/model tests, production shell owner pending
+src/shell/clipboard/clipboard_picker.h	partial	src/shell/clipboard/clipboard_picker.rs, clipboard_picker_images.rs — second source slice with isolated native/model tests, production shell owner pending
 src/shell/clipboard/clipboard_picker_view.cpp	pending	-
 src/shell/clipboard/clipboard_picker_view.h	pending	-
 src/shell/clipboard/clipboard_store.cpp	partial	src/shell/clipboard/clipboard_store.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
@@ -798,8 +798,8 @@ src/wm/dock_preferences.cpp	pending	-
 src/wm/dock_preferences.h	pending	-
 src/wm/effect_preferences.cpp	pending	-
 src/wm/effect_preferences.h	pending	-
-src/wm/gestures/wm_gesture_handler.cpp	pending	-
-src/wm/gestures/wm_gesture_handler.h	pending	-
+src/wm/gestures/wm_gesture_handler.cpp	partial	src/wm/gestures/wm_gesture_handler.rs — second source slice with isolated native/model tests, production shell owner pending
+src/wm/gestures/wm_gesture_handler.h	partial	src/wm/gestures/wm_gesture_handler.rs — second source slice with isolated native/model tests, production shell owner pending
 src/wm/mru_window_tracker.cpp	partial	src/wm/mru_window_tracker.rs — actual ActivationObserver, original weak MRU/cycling/deleted-desk rules; source manager removal signal and desk integration pending
 src/wm/mru_window_tracker.h	partial	src/wm/mru_window_tracker.rs — actual ActivationObserver, original weak MRU/cycling/deleted-desk rules; source manager removal signal and desk integration pending
 src/wm/overview/overview_controller.cpp	pending	-
@@ -877,8 +877,8 @@ src/xwayland/surface_association.cpp	partial	src/xwayland/surface_association.rs
 src/xwayland/surface_association.h	partial	src/xwayland/surface_association.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/window_icon.cpp	partial	src/xwayland/window_icon.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/window_icon.h	partial	src/xwayland/window_icon.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/xwayland/xwayland_keyboard_grab.cpp	pending	-
-src/xwayland/xwayland_keyboard_grab.h	pending	-
+src/xwayland/xwayland_keyboard_grab.cpp	partial	src/xwayland/xwayland_keyboard_grab.rs — second source slice with isolated native/model tests, production shell owner pending
+src/xwayland/xwayland_keyboard_grab.h	partial	src/xwayland/xwayland_keyboard_grab.rs — second source slice with isolated native/model tests, production shell owner pending
 src/xwayland/xwayland_server.cpp	partial	src/xwayland/xwayland_server.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/xwayland_server.h	partial	src/xwayland/xwayland_server.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/xwayland_shell.cpp	partial	src/xwayland/xwayland_shell.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes

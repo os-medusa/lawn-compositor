@@ -262,7 +262,7 @@ impl OwnerState {
         *self.source.borrow_mut() = Some(source.clone());
         Some(source)
     }
-    fn current(&self, s: &Rc<ImportedSource>) -> bool {
+    pub(super) fn is_current(&self, s: &Rc<ImportedSource>) -> bool {
         self.source
             .borrow()
             .as_ref()
@@ -275,7 +275,7 @@ impl OwnerState {
         target: Atom,
         reply: &GetAtomNameReply,
     ) {
-        if self.current(s) {
+        if self.is_current(s) {
             s.atom_named(a, target, reply);
         }
     }
@@ -284,7 +284,7 @@ impl OwnerState {
         s: &Rc<ImportedSource>,
         controller: &SelectionController,
     ) -> bool {
-        self.current(s) && self.while_importing(|| controller.set_source(Some(s.source.clone())))
+        self.is_current(s) && self.while_importing(|| controller.set_source(Some(s.source.clone())))
     }
     /// cancel() performs finishSave/finish(active transfers) before inspecting
     /// the source, exactly as changed() does. Called after window registration.

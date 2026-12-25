@@ -44,6 +44,7 @@ wayland_client::delegate_noop!(Peer: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(Peer: ignore shell::XwaylandShellV1);
 wayland_client::delegate_noop!(Peer: ignore surface::XwaylandSurfaceV1);
 struct Fixture {
+    authorized: wayland_server::Client,
     _main: MainLoop,
     owner: Rc<XwaylandShell>,
     assoc: Rc<RefCell<SurfaceAssociation>>,
@@ -62,6 +63,7 @@ impl Fixture {
         let owner = XwaylandShell::new(&server, &client, assoc.clone()).unwrap();
         (
             Self {
+                authorized: client,
                 _main: main,
                 owner,
                 assoc,
@@ -207,4 +209,100 @@ fn invalid_serial_and_repeated_commit_have_different_protocol_errors() {
         assert_eq!(f.recv(&rx), (expected, "xwayland_surface_v1".into()));
         worker.join().unwrap();
     }
+}
+
+use wayland_client::protocol::wl_seat;
+use wayland_protocols::xwayland::keyboard_grab::zv1::client::{
+    zwp_xwayland_keyboard_grab_manager_v1 as km, zwp_xwayland_keyboard_grab_v1 as kg,
+};
+wayland_client::delegate_noop!(Peer:ignore wl_seat::WlSeat);
+wayland_client::delegate_noop!(Peer:ignore km::ZwpXwaylandKeyboardGrabManagerV1);
+wayland_client::delegate_noop!(Peer:ignore kg::ZwpXwaylandKeyboardGrabV1);
+
+#[test]
+fn keyboard_grab_uses_owner_seat_duplicate_is_inert_and_untrusted_cannot_bind() {
+    use lawn_compositor::{
+        input::seat::Seat, wayland::protocols::wl_seat::create_seat_global,
+        xwayland::xwayland_keyboard_grab::XwaylandKeyboardGrab,
+    };
+    let (f, authorized) = Fixture::new();
+    let owner_seat = Seat::new();
+    let wire_seat = Seat::new();
+    create_seat_global(&f.server, wire_seat.clone()).unwrap();
+    let _manager = XwaylandKeyboardGrab::new(&f.server, &f.authorized, &owner_seat).unwrap();
+    let (s, c) = UnixStream::pair().unwrap();
+    f.server.insert_client(s).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let outsider = thread::spawn(move || {
+        let c = Connection::from_socket(c).unwrap();
+        let (g, q) = registry_queue_init::<Peer>(&c).unwrap();
+        let r: Result<km::ZwpXwaylandKeyboardGrabManagerV1, _> = g.bind(&q.handle(), 1..=1, ());
+        tx.send(r.is_err()).unwrap();
+    });
+    assert!(f.recv(&rx));
+    outsider.join().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, step) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let c = Connection::from_socket(authorized).unwrap();
+        let (g, mut q) = registry_queue_init::<Peer>(&c).unwrap();
+        let h = q.handle();
+        let comp: wl_compositor::WlCompositor = g.bind(&h, 1..=4, ()).unwrap();
+        let seat: wl_seat::WlSeat = g.bind(&h, 1..=5, ()).unwrap();
+        let mgr: km::ZwpXwaylandKeyboardGrabManagerV1 = g.bind(&h, 1..=1, ()).unwrap();
+        let s = comp.create_surface(&h, ());
+        q.roundtrip(&mut Peer).unwrap();
+        tx.send(1).unwrap();
+        step.recv().unwrap();
+        let grab = mgr.grab_keyboard(&s, &seat, &h, ());
+        let duplicate = mgr.grab_keyboard(&s, &seat, &h, ());
+        q.roundtrip(&mut Peer).unwrap();
+        tx.send(2).unwrap();
+        step.recv().unwrap();
+        duplicate.destroy();
+        q.roundtrip(&mut Peer).unwrap();
+        tx.send(3).unwrap();
+        step.recv().unwrap();
+        grab.destroy();
+        q.roundtrip(&mut Peer).unwrap();
+        tx.send(4).unwrap();
+        step.recv().unwrap();
+        let live = mgr.grab_keyboard(&s, &seat, &h, ());
+        q.roundtrip(&mut Peer).unwrap();
+        tx.send(5).unwrap();
+        step.recv().unwrap();
+        s.destroy();
+        q.roundtrip(&mut Peer).unwrap();
+        live.destroy();
+        q.roundtrip(&mut Peer).unwrap();
+        tx.send(6).unwrap();
+    });
+    assert_eq!(f.recv(&rx), 1);
+    let id = f
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    f.surfaces
+        .mutate(|h| {
+            owner_seat.set_focused_surface(h, Some(id), false);
+            wire_seat.set_focused_surface(h, Some(id), false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 2);
+    assert!(owner_seat.shortcuts_inhibition().is_active());
+    assert!(!wire_seat.shortcuts_inhibition().is_active());
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 3);
+    assert!(owner_seat.shortcuts_inhibition().is_active());
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 4);
+    assert!(!owner_seat.shortcuts_inhibition().is_active());
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 5);
+    assert!(owner_seat.shortcuts_inhibition().is_active());
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 6);
+    assert!(!owner_seat.shortcuts_inhibition().is_active());
+    worker.join().unwrap();
 }

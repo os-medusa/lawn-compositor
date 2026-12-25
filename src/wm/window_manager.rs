@@ -128,6 +128,8 @@ pub struct WindowManager {
     this: Weak<Self>,
     dispatcher: SurfaceDispatcher,
     event_loop: Rc<EventLoop>,
+    paste_timer: OnceCell<Rc<lawn_toolkit::base::timer::Timer>>,
+    paste_deadline: Cell<Option<std::time::Instant>>,
     seat: Option<Rc<Seat>>,
     container: Option<NodeRef>,
     activation: OnceCell<Rc<Activation>>,
@@ -184,6 +186,8 @@ impl WindowManager {
             this: weak.clone(),
             dispatcher,
             event_loop,
+            paste_timer: OnceCell::new(),
+            paste_deadline: Cell::new(None),
             seat,
             container,
             activation: OnceCell::new(),
@@ -1758,3 +1762,5 @@ impl Drop for WindowManager {
         }
     }
 }
+
+mod paste;

@@ -431,8 +431,8 @@ impl ClipboardStore {
         if !self.loaded.get() {
             return;
         }
-        let index = Value::Array(self.entries.borrow().iter().map(entry_to_json).collect())
-            .serialize(false);
+        let index =
+            Value::Array(self.entries.borrow().iter().map(entry_to_json).collect()).serialize(true);
         let dir = self.dir.clone();
         file_thread().post(move || {
             write_private(&dir, &dir.join(INDEX_NAME), index.as_bytes());

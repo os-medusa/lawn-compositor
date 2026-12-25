@@ -767,3 +767,77 @@ fn native_data_control_invalid_other_seat_device_is_finished_and_inert() {
     assert!(f.seat.selection().source().is_none());
     assert!(other.primary_selection().source().is_none());
 }
+
+// Copy and restore actual MIME bytes over an anonymous peer connection; only
+// the fixture's own Seat, compositor and private temporary history are used.
+#[test]
+fn shell_clipboard_history_captures_and_restores_a_native_peer_selection() {
+    use lawn_compositor::shell::clipboard::{
+        clipboard_history::ClipboardHistory, clipboard_monitor::ENTRY_TYPE,
+        clipboard_store::DEFAULT_LIMIT,
+    };
+    use lawn_toolkit::base::file::TemporaryDirectory;
+    let f = Fixture::allow();
+    let dir = TemporaryDirectory::new().unwrap();
+    let history = ClipboardHistory::new(
+        f._main.event_loop(),
+        None,
+        f.seat.selection(),
+        dir.path().join("history"),
+        DEFAULT_LIMIT,
+    );
+    let peer = f.peer();
+    let (tx, go) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Peer::new(peer);
+        let m = c.ext();
+        let d = m.get_data_device(&c.seat, &c.q.handle(), ());
+        let src = m.create_data_source(&c.q.handle(), ());
+        src.offer("text/plain".into());
+        src.offer("image/png".into());
+        d.set_selection(Some(&src));
+        while go.try_recv().is_err() {
+            c.sync();
+        }
+        c.sync();
+        let offer = c.s.e_regular.clone().unwrap();
+        assert!(c.s.events.contains(&Event::Cancelled(true)));
+        let restored = c.read(|fd| offer.receive("text/plain".into(), fd));
+        assert_eq!(restored, b"ext\0data");
+        assert_eq!(c.read(|fd| offer.receive("TEXT".into(), fd)), restored);
+        assert_eq!(
+            c.read(|fd| offer.receive("application/x-cutefish-clipboard".into(), fd)),
+            b"1"
+        );
+        d.destroy();
+        src.destroy();
+        m.destroy();
+        c.sync();
+    });
+    let end = Instant::now() + Duration::from_secs(8);
+    while history.model().count() == 0 {
+        f.tick();
+        f._main.event_loop().dispatch().unwrap();
+        assert!(Instant::now() < end);
+    }
+    assert_eq!(history.model().detail(0).as_bytes(), b"ext\0data");
+    history.copy(0);
+    while !f
+        .seat
+        .selection()
+        .source()
+        .is_some_and(|s| s.supports(ENTRY_TYPE))
+    {
+        f.tick();
+        f._main.event_loop().dispatch().unwrap();
+        assert!(Instant::now() < end);
+    }
+    tx.send(()).unwrap();
+    while !client.is_finished() {
+        f.tick();
+        f._main.event_loop().dispatch().unwrap();
+        assert!(Instant::now() < end);
+    }
+    client.join().unwrap();
+    assert_eq!(history.model().count(), 1);
+}

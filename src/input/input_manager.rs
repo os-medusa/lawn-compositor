@@ -40,6 +40,10 @@ pub trait DisplayInput {
     fn normalized_to_global(&self, position: PointF) -> PointF;
     fn touchscreen_to_global(&self, position: PointF) -> Option<PointF>;
 }
+/// Source input::PhysicalKeySink observes evdev before the per-device Alt/Meta swap.
+pub trait PhysicalKeySink {
+    fn on_physical_key(&self, physical: u32, pressed: bool);
+}
 type VtSwitch = Rc<dyn Fn(i32)>;
 pub struct InputManager {
     this: Weak<Self>,
@@ -48,6 +52,7 @@ pub struct InputManager {
     event_loop: Rc<EventLoop>,
     observer: Cell<Option<SeatObserverId>>,
     display: RefCell<Option<Weak<dyn DisplayInput>>>,
+    physical_key_sink: RefCell<Option<Weak<dyn PhysicalKeySink>>>,
     event_sink: RefCell<Option<Weak<dyn EventSink>>>,
     gesture_filter: RefCell<Option<Weak<dyn GestureFilter>>>,
     gesture_claimed: Cell<bool>,
@@ -87,6 +92,7 @@ impl InputManager {
             event_loop,
             observer: Cell::new(None),
             display: RefCell::default(),
+            physical_key_sink: RefCell::default(),
             event_sink: RefCell::default(),
             gesture_filter: RefCell::default(),
             gesture_claimed: Cell::new(false),
@@ -134,6 +140,19 @@ impl InputManager {
     }
     fn display_manager(&self) -> Option<Rc<dyn DisplayInput>> {
         self.display.borrow().as_ref().and_then(Weak::upgrade)
+    }
+    pub fn set_physical_key_sink(&self, sink: Option<&Rc<dyn PhysicalKeySink>>) {
+        self.physical_key_sink.replace(sink.map(Rc::downgrade));
+    }
+    fn notify_physical_key(&self, code: u32, pressed: bool) {
+        let sink = self
+            .physical_key_sink
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(s) = sink {
+            s.on_physical_key(code, pressed);
+        }
     }
     pub fn set_event_sink(&self, sink: Option<&Rc<dyn EventSink>>) {
         self.event_sink.replace(sink.map(Rc::downgrade));
@@ -868,12 +887,18 @@ impl InputManager {
         if !self.seat.update_key_state(code, pressed) {
             return;
         }
+        if !pressed {
+            self.notify_physical_key(physical, false);
+        }
         if let Some(gate) = self.seat.session_gate().filter(|g| g.restricts_input()) {
             let secure = self.secure_keys.borrow().contains(&code);
             if (!suppressed || secure)
-                && !self
-                    .event_sink()
-                    .is_some_and(|sink| sink.secure_key_in_tree(t, timestamp, code, pressed))
+                && !self.event_sink().is_some_and(|sink| {
+                    if pressed {
+                        self.notify_physical_key(physical, true);
+                    }
+                    sink.secure_key_in_tree(t, timestamp, code, pressed)
+                })
             {
                 if let Some(sink) = gate.secure_input() {
                     sink.key_in_tree(t, timestamp, code, pressed);
@@ -902,10 +927,12 @@ impl InputManager {
             self.seat.drag().flush_pending(t);
             return;
         }
-        if self
-            .event_sink()
-            .is_some_and(|sink| sink.key_in_tree(t, timestamp, code, pressed))
-        {
+        if self.event_sink().is_some_and(|sink| {
+            if pressed {
+                self.notify_physical_key(physical, true);
+            }
+            sink.key_in_tree(t, timestamp, code, pressed)
+        }) {
             if pressed {
                 self.seat.suppress_key(code);
             } else if !suppressed {

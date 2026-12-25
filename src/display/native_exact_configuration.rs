@@ -102,6 +102,7 @@ pub struct NativeColorPowerPolicy {
     pub carry_over_while_secure: bool,
     pub keep_carried_frame: bool,
     pub linear_buffers: bool,
+    pub route_alternatives: BTreeMap<String, i32>,
 }
 pub struct NativeExactPlan {
     pub changes: Vec<NativeModeChange>,

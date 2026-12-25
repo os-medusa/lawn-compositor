@@ -331,6 +331,9 @@ impl DrmOutputRuntime {
             .try_borrow()
             .is_ok_and(|driver| driver.last_presented_secure())
     }
+    pub fn retire_removed_device(&self) -> io::Result<()> {
+        self.update(|driver| driver.retire_removed_device())
+    }
     pub fn retire_for_reprobe(&self, connector_exists: bool, keep_route: bool) -> io::Result<bool> {
         let mut driver = self
             .0

@@ -617,3 +617,197 @@ fn every_output_has_a_frame_before_motion() {
     f.finish();
     assert!(f.m.desks().animation().is_none());
 }
+use lawn_compositor::{
+    input::{
+        gesture_filter::GestureFilter, input_manager::InputManager,
+        pointer_gesture_delegate::GestureType,
+    },
+    wm::gestures::wm_gesture_handler::{MM_PER_UNACCELERATED_UNIT, WmGestureHandler},
+};
+use lawn_toolkit::base::geometry::PointF;
+struct Gestures {
+    f: Session,
+    input: Rc<InputManager>,
+    handler: Rc<WmGestureHandler>,
+    dragging: Rc<Cell<bool>>,
+}
+impl Gestures {
+    fn new(count: usize) -> Self {
+        let f = Session::new(&["out"]);
+        f.add(count);
+        let input = InputManager::new(
+            f.m.seat().unwrap(),
+            f.tree.clone(),
+            f._main.event_loop().clone(),
+        );
+        let dragging = Rc::new(Cell::new(false));
+        let drag = dragging.clone();
+        let handler = WmGestureHandler::new(
+            f.m.desks(),
+            f.tree.clone(),
+            Some(Rc::new(move || drag.get())),
+            None,
+        );
+        let g: Rc<dyn GestureFilter> = handler.clone();
+        input.set_gesture_filter(Some(&g));
+        Self {
+            f,
+            input,
+            handler,
+            dragging,
+        }
+    }
+    fn begin(&self) {
+        self.f
+            .tree
+            .mutate(|t| {
+                self.input.on_pointer_gesture_begin(
+                    t,
+                    self.f.now.get() * 1_000_000,
+                    GestureType::Swipe,
+                    3,
+                )
+            })
+            .unwrap();
+    }
+    fn end(&self) {
+        self.input
+            .on_pointer_gesture_end(self.f.now.get() * 1_000_000, GestureType::Swipe, false);
+    }
+    fn go(&self, ms: i64) {
+        self.f.now.set(self.f.now.get() + ms);
+    }
+    fn move_mm(&self, x: f64, y: f64) {
+        let p = PointF::new(x / MM_PER_UNACCELERATED_UNIT, y / MM_PER_UNACCELERATED_UNIT);
+        self.input.on_pointer_gesture_update(
+            self.f.now.get() * 1_000_000,
+            GestureType::Swipe,
+            p * 5.,
+            p,
+            1.,
+            0.,
+        );
+    }
+}
+#[test]
+fn original_three_fingers_follow_and_settle_on_nearest() {
+    let g = Gestures::new(2);
+    let d = g.f.m.desks();
+    assert!(
+        !g.handler.claim_gesture(0, GestureType::Swipe, 4)
+            && !g.handler.claim_gesture(0, GestureType::Pinch, 3)
+    );
+    g.begin();
+    g.move_mm(-1., 0.);
+    assert!(d.animation().is_none());
+    g.move_mm(-2., 0.);
+    assert_eq!(d.active_desk_index(), 1);
+    assert_eq!(d.desk_index(&d.chosen_desk()), 0);
+    g.f.paint("out");
+    for _ in 0..6 {
+        g.go(8);
+        g.move_mm(-80. / 6., 0.);
+    }
+    assert_eq!(d.active_desk_index(), 2);
+    assert_eq!(d.desk_index(&d.chosen_desk()), 0);
+    g.f.paint("out");
+    g.go(8);
+    g.move_mm(16., 0.);
+    for _ in 0..3 {
+        g.go(8);
+        g.move_mm(0.05, 0.);
+    }
+    g.go(200);
+    g.end();
+    assert_eq!(d.desk_index(&d.chosen_desk()), 1);
+    g.f.finish();
+    assert_eq!(d.active_desk_index(), 1);
+    assert!(d.animation().is_none());
+}
+#[test]
+fn short_flick_and_held_short_swipe_differ() {
+    let g = Gestures::new(1);
+    for flick in [false, true] {
+        g.begin();
+        for _ in 0..4 {
+            g.go(8);
+            g.move_mm(-4., 0.);
+            g.f.paint("out");
+        }
+        if !flick {
+            for _ in 0..3 {
+                g.go(8);
+                g.move_mm(-0.05, 0.);
+            }
+        }
+        g.go(if flick { 8 } else { 200 });
+        g.end();
+        g.f.finish();
+        assert_eq!(g.f.m.desks().active_desk_index(), i32::from(flick));
+        assert!(g.f.m.desks().animation().is_none());
+    }
+}
+#[test]
+fn one_event_flick_switches_desks() {
+    let g = Gestures::new(1);
+    g.begin();
+    g.go(8);
+    g.move_mm(-6., 0.);
+    g.f.paint("out");
+    g.go(9);
+    g.end();
+    g.f.finish();
+    assert_eq!(g.f.m.desks().active_desk_index(), 1);
+}
+#[test]
+fn three_fingers_warm_gpu_unless_dragging() {
+    let g = Gestures::new(1);
+    let warm = Rc::new(Cell::new(0));
+    let w = warm.clone();
+    g.handler
+        .set_warm_up(Some(Rc::new(move || w.set(w.get() + 1))));
+    g.begin();
+    assert_eq!(warm.get(), 1);
+    g.end();
+    assert!(!g.handler.claim_gesture(0, GestureType::Swipe, 4));
+    g.dragging.set(true);
+    g.begin();
+    for _ in 0..4 {
+        g.go(8);
+        g.move_mm(-6., 0.);
+    }
+    g.end();
+    assert_eq!(warm.get(), 1);
+    assert_eq!(g.f.m.desks().active_desk_index(), 0);
+    assert!(g.f.m.desks().animation().is_none());
+}
+#[test]
+fn drag_started_before_threshold_cancels_swipe() {
+    let g = Gestures::new(1);
+    g.begin();
+    g.go(8);
+    g.move_mm(-1., 0.);
+    g.dragging.set(true);
+    g.go(8);
+    g.move_mm(-60., 0.);
+    g.dragging.set(false);
+    g.move_mm(-60., 0.);
+    g.end();
+    assert_eq!(g.f.m.desks().active_desk_index(), 0);
+    assert!(g.f.m.desks().animation().is_none());
+}
+#[test]
+fn single_desk_ignores_swipe_and_vertical_claim_does_not_turn_horizontal() {
+    let g = Gestures::new(0);
+    g.begin();
+    g.move_mm(-90., 0.);
+    g.end();
+    assert!(g.f.m.desks().animation().is_none());
+    g.f.add(1);
+    g.begin();
+    g.move_mm(0.1, -5.);
+    g.move_mm(-20., 0.);
+    g.end();
+    assert!(g.f.m.desks().animation().is_none());
+    assert_eq!(g.f.m.desks().active_desk_index(), 0);
+}

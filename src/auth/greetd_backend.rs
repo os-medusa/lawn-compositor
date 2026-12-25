@@ -4,6 +4,7 @@
 //! Greetd IPC, with a socket factory supplied by the trusted host. No global
 //! socket discovery or physical-session owner. Call dispatch on FD readiness
 //! and at next_deadline(), on the controller's thread.
+pub mod event_loop;
 use super::{
     auth_backend::{AuthBackend, AuthPrompt, BackendEvent},
     login_sessions::LoginSession,
@@ -94,6 +95,8 @@ impl Drop for Frame {
 }
 pub struct GreetdBackend {
     default_user: String,
+    connection_generation: Cell<u64>,
+    response_timeout: Duration,
     connect: Box<dyn Fn() -> io::Result<UnixStream>>,
     socket: RefCell<Option<UnixStream>>,
     input: RefCell<Vec<u8>>,
@@ -114,6 +117,8 @@ impl GreetdBackend {
     ) -> Self {
         Self {
             default_user,
+            connection_generation: Default::default(),
+            response_timeout: Duration::from_secs(30),
             connect: Box::new(connect),
             socket: Default::default(),
             input: Default::default(),
@@ -152,7 +157,7 @@ impl GreetdBackend {
         self.flush();
         if self.socket.borrow().is_some() {
             self.deadline
-                .set(Some(Instant::now() + Duration::from_secs(30)));
+                .set(Some(Instant::now() + self.response_timeout));
         }
     }
     fn flush(&self) {
@@ -382,6 +387,8 @@ impl AuthBackend for GreetdBackend {
             match result {
                 Ok(s) => {
                     self.socket.replace(Some(s));
+                    self.connection_generation
+                        .set(self.connection_generation.get().wrapping_add(1));
                 }
                 Err(_) => {
                     self.connection_failed();

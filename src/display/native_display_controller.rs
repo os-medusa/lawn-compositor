@@ -156,6 +156,9 @@ impl NativeDisplayController {
                 let revision = manager.applied().map_or(0, |a| a.revision);
                 let epoch = backend.runtime.topology_epoch();
                 let linear = Cell::new(policy.linear_buffers);
+                let alternatives = RefCell::new(policy.route_alternatives.clone());
+                let experimental_hdr_enabled = policy.experimental_hdr_enabled;
+                let color_transform = policy.color_transform;
                 let result = configure_with_fallback(
                     &hardware,
                     revision,
@@ -177,14 +180,29 @@ impl NativeDisplayController {
                         let Ok(states) = native_output_states(&backend.runtime.outputs) else {
                             return false;
                         };
-                        if !can_try_linear_recovery(linear.get(), &states) {
+                        if can_try_linear_recovery(linear.get(), &states) {
+                            linear.set(true);
+                            return true;
+                        }
+                        if !linear.get()
+                            || states.is_empty()
+                            || states.iter().any(|output| output.enabled)
+                        {
                             return false;
                         }
-                        linear.set(true);
-                        true
+                        let changed = backend.try_next_route_alternative(
+                            &mut alternatives.borrow_mut(),
+                            experimental_hdr_enabled,
+                            color_transform,
+                        );
+                        if changed {
+                            linear.set(false);
+                        }
+                        changed
                     },
                 );
                 policy.linear_buffers = linear.get();
+                policy.route_alternatives = alternatives.into_inner();
                 result
             }
         });
@@ -288,8 +306,9 @@ impl NativeDisplayController {
                     let Some(backend) = backend.upgrade() else {
                         return false;
                     };
+                    let secondary = backend.backend.secondary_devices();
                     std::iter::once(&backend.backend.primary)
-                        .chain(backend.backend.secondary.iter())
+                        .chain(secondary.iter().map(Rc::as_ref))
                         .find(|device| device.path == path)
                         .is_some_and(|device| device.is_content_protection_property(id))
                 }
@@ -447,30 +466,9 @@ impl NativeDisplayController {
         }
         let mut policy = self.policy.try_borrow_mut().ok()?;
         policy.linear_buffers = false;
+        policy.route_alternatives.clear();
         self.publisher.withdraw_cursor();
-        let mut prepared = match NativePreparedReprobe::prepare(&self.backend) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                crate::core::logging::cf_drm().log(
-                    crate::core::logging::LogLevel::Warning,
-                    |log| {
-                        log.append(&format!("Native reprobe preparation failed: {error}"));
-                    },
-                );
-                return None;
-            }
-        };
-        let mut identity = self.identity.borrow().clone();
-        let (replacement, next_hardware) = self
-            .backend
-            .bind_reprobe_heads(
-                std::mem::take(&mut prepared.heads),
-                &mut identity,
-                &hardware,
-                policy.experimental_hdr_enabled,
-                policy.color_transform,
-            )
-            .ok()?;
+        let refresh = self.backend.backend.plan_secondary_refresh().ok()?;
         let old = self.backend.runtime.outputs.heads();
         let old_hdr = old
             .iter()
@@ -483,21 +481,94 @@ impl NativeDisplayController {
                     .map(|_| DisplayId::new(head.output.binding.model().display_id))
             })
             .collect::<Vec<_>>();
-        // Resolve every route before touching any old owner, and never hold
-        // a borrowed head list over native modesets or client callbacks.
-        let retirements = old
+        let removed_head = |head: &super::native_initial_outputs::NativeBoundHead| {
+            refresh
+                .removed
+                .iter()
+                .any(|device| device.path.to_string_lossy() == head.device.path)
+        };
+        let removed_any = old.iter().any(|head| removed_head(head));
+        // A physically disappeared card cannot execute KMS requests. Stop
+        // its reader first, then release its output owners. The source seat
+        // fd stays alive in Rust until the last borrowed owner drops.
+        for device in &refresh.removed {
+            device.importer.invalidate_removed_device();
+            device.page_flips.stop_removed_device();
+        }
+        for head in old.iter().filter(|head| removed_head(head)) {
+            if head.output.runtime.retire_removed_device().is_err() {
+                drop(policy);
+                self.manager.clear_applied(hardware.topology_generation);
+                return None;
+            }
+        }
+        let mut prepared = match NativePreparedReprobe::prepare(&self.backend, &refresh) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                crate::core::logging::cf_drm().log(
+                    crate::core::logging::LogLevel::Warning,
+                    |log| {
+                        log.append(&format!("Native reprobe preparation failed: {error}"));
+                    },
+                );
+                if removed_any {
+                    drop(policy);
+                    self.manager.clear_applied(hardware.topology_generation);
+                }
+                return None;
+            }
+        };
+        let mut identity = self.identity.borrow().clone();
+        let (replacement, next_hardware) = match self.backend.bind_reprobe_heads(
+            std::mem::take(&mut prepared.heads),
+            &mut identity,
+            &hardware,
+            policy.experimental_hdr_enabled,
+            policy.color_transform,
+        ) {
+            Ok(result) => result,
+            Err(_) => {
+                if removed_any {
+                    drop(policy);
+                    self.manager.clear_applied(hardware.topology_generation);
+                }
+                return None;
+            }
+        };
+        // Resolve all surviving routes before touching native old owners.
+        let retirements = match old
             .iter()
-            .map(|head| prepared.retirement_for(head))
+            .map(|head| {
+                if removed_head(head) {
+                    Ok(None)
+                } else {
+                    prepared.retirement_for(head).map(Some)
+                }
+            })
             .collect::<io::Result<Vec<_>>>()
-            .ok()?;
+        {
+            Ok(result) => result,
+            Err(_) => {
+                if removed_any {
+                    drop(policy);
+                    self.manager.clear_applied(hardware.topology_generation);
+                }
+                return None;
+            }
+        };
         let current = || {
             self.backend.backend.session.is_active()
                 && self.backend.runtime.topology_epoch() == prepared.epoch
         };
         if !current() {
+            if removed_any {
+                drop(policy);
+                self.manager.clear_applied(hardware.topology_generation);
+            }
             return None;
         }
         for (head, retire) in old.iter().zip(retirements) {
+            let Some(retire) = retire else { continue };
             if !current()
                 || !head
                     .output
@@ -518,6 +589,9 @@ impl NativeDisplayController {
             self.manager.clear_applied(hardware.topology_generation);
             return None;
         }
+        self.backend
+            .backend
+            .replace_secondary_devices(prepared.secondary_devices);
         self.backend.runtime.rebind_head_subscriptions();
         self.identity.replace(identity);
         reconcile_reprobed_policy(&mut policy, &next_hardware, &old_hdr);

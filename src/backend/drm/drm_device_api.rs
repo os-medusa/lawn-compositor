@@ -162,6 +162,8 @@ impl FramebufferParams {
 /// The original DRM device contract. Shared GBM exposes its importer,
 /// and never closes Mesa-owned GEM handles through PRIME.
 pub trait DrmFramebufferDevice {
+    /// Source device invalidation after confirmed physical removal.
+    fn invalidate(&self) {}
     fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
         None
     }
@@ -254,6 +256,7 @@ pub struct NativeDrmDevice<D: smithay::reexports::drm::control::Device> {
     device: D,
     shared_gbm: Option<Box<dyn SharedGbmDevice>>,
     cursor: CursorCapabilities,
+    valid: Cell<bool>,
 }
 impl<D: smithay::reexports::drm::control::Device> NativeDrmDevice<D> {
     pub fn new_unshared(device: D) -> Self {
@@ -262,6 +265,7 @@ impl<D: smithay::reexports::drm::control::Device> NativeDrmDevice<D> {
             device,
             shared_gbm: None,
             cursor,
+            valid: Cell::new(true),
         }
     }
 }
@@ -278,6 +282,7 @@ impl<D: smithay::reexports::drm::control::Device + Clone + 'static>
             device,
             shared_gbm,
             cursor,
+            valid: Cell::new(true),
         }
     }
 }
@@ -290,9 +295,15 @@ impl<D: smithay::reexports::drm::control::Device> DrmCursorDevice for NativeDrmD
         self.cursor.waits_for_flips
     }
     fn create_cursor_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        if !self.valid.get() {
+            return None;
+        }
         allocate_native_mapped(self.device.as_fd(), size)
     }
     fn set_cursor(&self, crtc_id: u32, handle: u32, size: Size, hotspot: Point) -> bool {
+        if !self.valid.get() {
+            return false;
+        }
         self.cursor.set_with_fallback(
             || {
                 drm_ffi::mode::set_cursor2(
@@ -319,17 +330,29 @@ impl<D: smithay::reexports::drm::control::Device> DrmCursorDevice for NativeDrmD
         )
     }
     fn move_cursor(&self, crtc_id: u32, position: Point) -> bool {
+        if !self.valid.get() {
+            return false;
+        }
         drm_ffi::mode::move_cursor(self.device.as_fd(), crtc_id, position.x, position.y).is_ok()
     }
 }
 impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for NativeDrmDevice<D> {
+    fn invalidate(&self) {
+        self.valid.set(false);
+    }
     fn shared_gbm(&self) -> Option<&dyn SharedGbmDevice> {
+        if !self.valid.get() {
+            return None;
+        }
         self.shared_gbm.as_deref()
     }
     fn export_crtc_framebuffer(
         &self,
         crtc: u32,
     ) -> Option<crate::render::dmabuf::DmaBufAttributes> {
+        if !self.valid.get() {
+            return None;
+        }
         let crtc = drm_ffi::mode::get_crtc(self.device.as_fd(), crtc).ok()?;
         if crtc.fb_id == 0 {
             return None;
@@ -349,18 +372,24 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
         )
     }
     fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
-        if self.shared_gbm.is_some() {
+        if !self.valid.get() || self.shared_gbm.is_some() {
             return None;
         }
         self.device.prime_fd_to_buffer(fd).ok().map(u32::from)
     }
     fn close_handle(&self, handle: u32) -> bool {
+        if !self.valid.get() {
+            return true;
+        }
         if self.shared_gbm.is_some() {
             return false;
         }
         from_u32(handle).is_some_and(|handle| self.device.close_buffer(handle).is_ok())
     }
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32> {
+        if !self.valid.get() {
+            return None;
+        }
         let (modifiers, flags) = params.modifier_arguments();
         let add = |modifiers: &[u64; 4], flags| {
             drm_ffi::mode::add_fb2(
@@ -382,6 +411,9 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
         add(&modifiers, flags).or_else(|| if flags != 0 { add(&[0; 4], 0) } else { None })
     }
     fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
+        if !self.valid.get() {
+            return false;
+        }
         use smithay::reexports::drm::control::AtomicCommitFlags as Flags;
         let flags = Flags::from_bits_retain(request.flags());
         request
@@ -389,22 +421,34 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
             .is_ok_and(|req| self.device.atomic_commit(flags, req).is_ok())
     }
     fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
+        if !self.valid.get() {
+            return None;
+        }
         native::commit_atomic(&self.device, request)
     }
     fn create_property_blob(&self, data: &mut [u8]) -> Option<u32> {
+        if !self.valid.get() {
+            return None;
+        }
         drm_ffi::mode::create_property_blob(self.device.as_fd(), data)
             .ok()
             .map(|blob| blob.blob_id)
             .filter(|id| *id != 0)
     }
     fn destroy_property_blob(&self, id: u32) {
+        if !self.valid.get() {
+            return;
+        }
         let _ = self.device.destroy_property_blob(u64::from(id));
     }
     fn create_dumb_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        if !self.valid.get() {
+            return None;
+        }
         allocate_native(self.device.as_fd(), size)
     }
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool {
-        if framebuffer_id == 0 {
+        if !self.valid.get() || framebuffer_id == 0 {
             return true;
         }
         // CLOSEFB leaves the last frame visible. drm-rs 0.14.1 only exposes

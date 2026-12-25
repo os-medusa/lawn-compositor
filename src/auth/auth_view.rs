@@ -3,7 +3,10 @@
 // found in the LICENSE file.
 //! Model for AuthScreen's widget enablement, reader hint, user picker and
 //! minute clock. A rendering owner still has to draw and route input.
+pub mod grid;
+pub mod password_field;
 use super::auth_controller::{AuthController, Event};
+use grid::{GridAction, UserGrid};
 use lawn_toolkit::base::{
     i18n::tr,
     locale::{CalendarDate, ClockTime},
@@ -16,6 +19,7 @@ use std::{
 };
 pub struct AuthScreen {
     controller: Rc<AuthController>,
+    grid: RefCell<UserGrid>,
     password_revealed: Cell<bool>,
     blocked: Cell<bool>,
     picker_open: Cell<bool>,
@@ -48,8 +52,12 @@ pub struct ClockTick {
 }
 impl AuthScreen {
     pub fn new(controller: Rc<AuthController>) -> Rc<Self> {
+        let mut grid = UserGrid::default();
+        grid.set_users(controller.user_logins().len());
+        grid.set_current_index(controller.user_index());
         let a = Rc::new(Self {
             controller,
+            grid: grid.into(),
             password_revealed: Default::default(),
             blocked: Default::default(),
             picker_open: Default::default(),
@@ -61,9 +69,19 @@ impl AuthScreen {
                 if let Some(a) = weak.upgrade() {
                     match event {
                         Event::PasswordAsked => a.reveal_password(),
-                        Event::UsersChanged | Event::StateChanged if !a.can_switch_user() => {
-                            a.set_picker_open(false);
+                        Event::UsersChanged => {
+                            a.grid
+                                .borrow_mut()
+                                .set_users(a.controller.user_logins().len());
+                            if !a.can_switch_user() {
+                                a.set_picker_open(false);
+                            }
                         }
+                        Event::UserChanged => a
+                            .grid
+                            .borrow_mut()
+                            .set_current_index(a.controller.user_index()),
+                        Event::StateChanged if !a.can_switch_user() => a.set_picker_open(false),
                         _ => {}
                     }
                 }
@@ -80,18 +98,76 @@ impl AuthScreen {
         self.controller.can_pick_user() && !self.controller.busy() && !self.controller.succeeded()
     }
     pub fn set_picker_open(&self, open: bool) {
-        if !open || self.can_switch_user() {
+        if self.picker_open.get() != open && (!open || self.can_switch_user()) {
             self.picker_open.set(open);
+            if open {
+                self.grid.borrow_mut().reset();
+            }
+        }
+    }
+    pub fn grid_size(
+        &self,
+        width: f64,
+        first_label_height: f64,
+    ) -> lawn_toolkit::base::geometry::SizeF {
+        self.grid.borrow().size_for(width, first_label_height)
+    }
+    pub fn grid_layout(
+        &self,
+        width: f64,
+        first_label_height: f64,
+    ) -> Vec<lawn_toolkit::base::geometry::RectF> {
+        self.grid.borrow().layout(width, first_label_height)
+    }
+    pub fn activate_tile(&self, index: usize) -> bool {
+        if !self.picker_open() || index >= self.controller.user_logins().len() {
+            return false;
+        }
+        self.controller.set_user_index(index);
+        self.set_picker_open(false);
+        true
+    }
+    pub fn picker_key(&self, keysym: u32, width: f64) -> bool {
+        if !self.picker_open() {
+            return false;
+        }
+        let action = self.grid.borrow_mut().key(keysym, width);
+        match action {
+            GridAction::Ignored => false,
+            GridAction::Handled => true,
+            GridAction::Cancel => {
+                self.set_picker_open(false);
+                true
+            }
+            GridAction::Activate(index) => {
+                if let Some(i) = index {
+                    self.controller.set_user_index(i);
+                }
+                self.set_picker_open(false);
+                true
+            }
         }
     }
     pub fn picker_open(&self) -> bool {
         self.picker_open.get()
+    }
+    /// Supplies only presentation flags; the editor owns text, not the screen.
+    pub fn field_policy(&self) -> password_field::FieldPolicy {
+        let prompt = self.controller.prompt();
+        let waiting = prompt.is_some();
+        password_field::FieldPolicy {
+            enabled: (!self.controller.busy() && !self.controller.succeeded()) || waiting,
+            interactive: self.controller.interactive(),
+            waiting,
+            secret: prompt.as_ref().is_none_or(|p| p.secret),
+        }
     }
     pub fn appearance(&self) -> AuthenticationLook {
         let c = &self.controller;
         let prompt = c.prompt();
         let prompt_text = prompt.as_ref().map(|p| p.text.clone()).unwrap_or_default();
         let enabled = !c.busy() && !c.succeeded();
+        let policy = self.field_policy();
         let present = prompt.is_some();
         let offered = c.fingerprint_offered();
         let locked = c.fingerprint_locked_out();
@@ -99,8 +175,8 @@ impl AuthScreen {
         AuthenticationLook {
             prompt_visible: present && !prompt_text.is_empty(),
             prompt_text,
-            password_enabled: enabled || present,
-            response_secret: prompt.as_ref().is_none_or(|p| p.secret),
+            password_enabled: policy.enabled,
+            response_secret: policy.secret,
             placeholder: tr(if !c.interactive() {
                 "Enter Password"
             } else if present {

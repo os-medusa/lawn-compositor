@@ -8,6 +8,7 @@ pub mod motion;
 pub mod node;
 pub mod node_behavior;
 pub mod overlay_candidate;
+pub mod overview_node;
 pub mod scene;
 pub mod screen_transition_node;
 pub mod slide_out_node;

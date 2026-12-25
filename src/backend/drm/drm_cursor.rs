@@ -224,6 +224,14 @@ impl DrmCursor {
         }
         true
     }
+    /// Device disappearance makes the old plane unreachable. Prevent a
+    /// late deferred cursor update or destructor from issuing native ioctls.
+    pub fn abandon_removed_device(&mut self) {
+        self.visible = false;
+        self.upload_deferred = false;
+        self.move_deferred = false;
+        self.flip_pending = false;
+    }
     pub fn hide(&mut self) {
         self.upload_deferred = false;
         self.move_deferred = false;

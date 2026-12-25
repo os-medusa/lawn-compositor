@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 //! Password side of pam_backend.cpp. A host must provide the trusted, fixed
 //! helper process, with secret input only via its private inherited stdin.
-//! No built-in verifier, NSS discovery, process launch, or fingerprint flow.
+//! No built-in verifier or fingerprint flow. The optional native_helper adapter uses the existing installed helper.
+pub mod native_helper;
 use super::{
     auth_backend::{AuthBackend, BackendEvent},
     secret::Secret,

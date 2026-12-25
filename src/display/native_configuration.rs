@@ -102,8 +102,9 @@ impl NativeBackendSession {
                 park,
             });
         }
+        let secondary = self.backend.secondary_devices();
         let device = std::iter::once(&self.backend.primary)
-            .chain(self.backend.secondary.iter())
+            .chain(secondary.iter().map(Rc::as_ref))
             .find(|device| device.path.to_string_lossy() == head.device.path)
             .ok_or(PreparationFailed)?;
         let gbm = self.backend.primary.gbm.as_ref().ok_or(PreparationFailed)?;

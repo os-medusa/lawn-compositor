@@ -550,7 +550,7 @@ impl DrmOutputFrames {
         self.cursor.clone()
     }
     pub fn set_cursor_image(&mut self, image: CursorImage<'_>) -> bool {
-        if self.blanked || !self.enabled || !(self.session_active)() {
+        if self.retiring || self.blanked || !self.enabled || !(self.session_active)() {
             return true;
         }
         if self.hdr_active() {
@@ -568,6 +568,9 @@ impl DrmOutputFrames {
         }
     }
     pub fn move_cursor(&mut self, position: PointF) {
+        if self.retiring {
+            return;
+        }
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().move_to(position.to_point());
         }
@@ -614,6 +617,9 @@ impl DrmOutputFrames {
             && !self.supports_color_transform()
     }
     pub fn set_color_transform(&mut self, transform: ColorTransform) {
+        if self.retiring {
+            return;
+        }
         let changed = transform != self.color_transform;
         let blended = self.blends_color_transform();
         self.color_transform = transform;
@@ -1051,6 +1057,21 @@ impl DrmOutputFrames {
         {
             return false;
         }
+        self.finish_reprobe_retirement();
+        true
+    }
+    /// Source retireDevice: the card is confirmed absent in the primary
+    /// resource enumeration. No KMS request is valid or necessary now.
+    pub fn retire_removed_device(&mut self) {
+        self.retiring = true;
+        self.timeout_deadline = None;
+        self.scheduler.suspend();
+        if let Some(cursor) = &self.cursor {
+            cursor.borrow_mut().abandon_removed_device();
+        }
+        self.finish_reprobe_retirement();
+    }
+    fn finish_reprobe_retirement(&mut self) {
         self.enabled = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
@@ -1068,7 +1089,6 @@ impl DrmOutputFrames {
         self.frames.abandon_presentation();
         self.full_repaint_query = None;
         self.event_ready = None;
-        true
     }
     pub fn disable(&mut self) {
         let session_active = (self.session_active)();

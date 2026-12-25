@@ -505,3 +505,64 @@ fn service_exports_exact_lowercase_toggle_and_releases_object() {
     assert!(reply.is_err());
     assert_eq!(toggles.get(), 1);
 }
+#[test]
+fn compact_index_and_key_match_original_bytes() {
+    let ev = EventLoop::new().unwrap();
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let dir = tmp.path().join("history");
+    let s = ClipboardStore::new(&ev, dir.clone(), 2);
+    until(&ev, || s.is_loaded());
+    assert!(s.add(&text("one"), Some(1760000000123)));
+    until(&ev, || s.entries().len() == 1);
+    wait_for_file_thread();
+    let key = key_for(&text("one"));
+    #[cfg(target_endian = "little")]
+    assert_eq!(
+        key,
+        "0f53c0d7edec5bce57f5d7c8b78216cd2b80ad8ee66acb86f898e3775f792b23"
+    );
+    assert_eq!(fs::read(dir.join("index.json")).unwrap(),format!(r#"[{{"key":"{key}","kind":0,"copied":1760000000123,"text":"one","files":[],"imageType":""}}]"#).as_bytes());
+}
+
+#[test]
+fn monitor_deadline_closes_stalled_reader_and_keeps_a_later_copy() {
+    #[derive(Default)]
+    struct Slow(RefCell<Option<OwnedFd>>);
+    impl DataSourceDelegate for Slow {
+        fn send(&self, _: &[u8], w: OwnedFd) {
+            self.0.replace(Some(w));
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let ev = main.event_loop();
+    let s = SelectionController::new();
+    let monitor = ClipboardMonitor::new(ev, &s);
+    let captured = Rc::new(RefCell::new(vec![]));
+    let captures = captured.clone();
+    let _sub = monitor
+        .copied
+        .connect(move |p| captures.borrow_mut().push(p));
+    let slow = Rc::new(Slow::default());
+    let src = DataSource::new(slow.clone());
+    src.offer(b"text/plain");
+    assert!(s.set_source(Some(src)));
+    let writer = slow.0.take().unwrap();
+    rustix::io::write(&writer, b"partial").unwrap();
+    use rustix::event::{PollFd, PollFlags, poll};
+    until(ev, || {
+        let mut watch = [PollFd::new(&writer, PollFlags::ERR)];
+        poll(
+            &mut watch,
+            Some(&rustix::time::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )
+        .unwrap();
+        watch[0].revents().contains(PollFlags::ERR)
+    });
+    assert!(captured.borrow().is_empty());
+    s.set_source(Some(source_with(&text("synthetic later copy"))));
+    until(ev, || !captured.borrow().is_empty());
+    assert_eq!(*captured.borrow()[0], text("synthetic later copy"));
+}

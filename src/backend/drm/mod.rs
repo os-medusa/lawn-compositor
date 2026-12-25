@@ -26,6 +26,7 @@ pub mod native_backend_device;
 pub mod native_backend_startup;
 pub mod native_renderer_outputs;
 pub mod native_reprobe;
+pub mod native_route_recovery;
 pub mod output_hdr_capability;
 pub mod page_flip_events;
 pub mod plane_assignment;

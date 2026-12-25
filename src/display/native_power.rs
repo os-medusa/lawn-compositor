@@ -172,6 +172,7 @@ pub fn reconcile_reprobed_policy(
     policy.suspended_color.clear();
     policy.wake_on_input.retain(|id| present.contains(id));
     policy.linear_buffers = false;
+    policy.route_alternatives.clear();
 }
 
 impl NativeColorPowerPolicy {

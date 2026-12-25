@@ -3311,3 +3311,20 @@ checking and 152 combined targeted tests, before a session peer-ordering
 regression delta (verified separately on its own checkout). Full suite is
 the publication gate. Source module owners and full graphical desktop
 remain incomplete; no hardware DRM/live XWayland/real auth claim.
+
+## Stages 257–259 — Native device refresh, alternate routes and second parallel wave
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_backend.cpp (refreshDevices, retireDevice, reprobe) | src/backend/drm/native_backend_startup.rs; native_reprobe.rs; native_display_controller.rs; drm_device_api.rs; page_flip_events.rs; drm_output_frames.rs | Reconcile automatic primary-node list, preserve retained device order, append successful new secondary devices sharing primary renderer. Confirmed removed devices invalidate importer/cursor, stop old event reader and clear old owners without KMS requests, stale applied state unpublished on failure. Typed discovery and fresh targets precede remaining route retire; controlled removal and source path-order tests pass. |
+| Source DrmBackend::tryNextConfigurationResources (alternate CRTC/plane routes) | src/backend/drm/native_route_recovery.rs; native_display_controller.rs | Actual recovery only when no heads enabled, first linear then source bounded alternate index 1–7; exact same ordered connector names required, old model/global identities kept, new targets use existing EGL and frame owner, invalidate on unsafe changes. Controlled source bounds/policy tests; physical route allocation remains unverified. |
+| Parallel accelerators slices 2–4 | src/accelerators; input/input_manager.rs | Physical XKB layout chord, source filter/controller and controlled dispatch, Alt+Tab/Meta/snap/WM, authenticated Shortcuts1 D-Bus recording/conflicts, no real external command. |
+| Auth slices 2–5 | src/auth | Source login/catalog/view grid and password field logic, native event-loop greetd adapter, fixed-path PAM-helper adapter verified using synthetic subprocess; actual PAM/fprintd/AccountsService and embedded UI pending. |
+| Desks slices 2–4 | src/wm/gestures; src/scene/overview_node.rs, overview_desk_bar.rs | Source gesture path, rendered overview geometry and desk preview capture budgets, real Mesa pixels, source controller/owner follow next. |
+| Clipboard slices 2–3 | src/shell/clipboard; src/wm/window_manager/paste.rs | Actual picker model, guarded native keyboard paste, Wayland socketpair roundtrip, Toolkit-decoded image previews, precise history format and cancellation. Embedded widget painting pending. |
+| XWayland slices 3–4 | src/xwayland; native Wayland protocol state | Source argv/env/auth and readiness channels, private keyboard grab, typed x11rb plus narrow native libxcb nonblocking FIFO reply boundary. Native isolated wire tests, no launched XWayland/complete XWM. |
+
+The verified second parallel wave passed 191 combined target cases together;
+the native change passed its focused source policy, physical-device-removed
+controlled KMS and hotplug tests. Full suite is the publication gate, without
+a physical GPU or live desktop claim.
