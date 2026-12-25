@@ -280,3 +280,78 @@ fn source_wallpaper_first_unreadable_uses_opaque_background_and_native_fallback(
     drop(wallpaper);
     assert!(!node.is_alive());
 }
+
+#[test]
+fn source_wallpaper_settings_fallback_and_live_property_precedence() {
+    let f = Fixture::new();
+    let settings = f.directory.join("services.conf");
+    fs::write(&settings,"[Appearance]\nBackgroundType=1\nWallpaper=file:///tmp/lawn%20wallpaper.png\nBackgroundColor=#123\n").unwrap();
+    let wallpaper = f
+        .dispatcher
+        .mutate(|t| {
+            Wallpaper::with_settings(
+                t,
+                f.main.event_loop(),
+                f.manager.clone(),
+                f.directory.join("cache"),
+                settings.clone(),
+            )
+        })
+        .unwrap();
+    wallpaper.appearance_unavailable();
+    f.until(|| wallpaper.is_ready() && wallpaper.is_judged());
+    assert_eq!(
+        wallpaper.background(),
+        Background {
+            kind: 1,
+            path: PathBuf::from("/tmp/lawn wallpaper.png"),
+            color: UiColor::rgb(0x112233)
+        }
+    );
+    fs::write(
+        &settings,
+        "[Appearance]\nBackgroundType=1\nBackgroundColor=#FFFFFF\n",
+    )
+    .unwrap();
+    wallpaper.appearance_unavailable();
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(wallpaper.background().color, UiColor::rgb(0x112233));
+    wallpaper.apply_appearance_properties(1, "file:///tmp/new%20picture.png", "#80112233");
+    assert_eq!(
+        wallpaper.background(),
+        Background {
+            kind: 1,
+            path: PathBuf::from("/tmp/new picture.png"),
+            color: UiColor::from_argb(0x80112233)
+        }
+    );
+    wallpaper.appearance_unavailable();
+    assert_eq!(wallpaper.background().color, UiColor::from_argb(0x80112233));
+    wallpaper.apply_appearance_properties(1, "/tmp/literal", "#-12");
+    assert_eq!(wallpaper.background().color, UiColor::rgb(0));
+    // If the settings worker has been launched, an explicit color still wins.
+    let second = f
+        .dispatcher
+        .mutate(|t| {
+            Wallpaper::with_settings(
+                t,
+                f.main.event_loop(),
+                f.manager.clone(),
+                f.directory.join("other-cache"),
+                settings.clone(),
+            )
+        })
+        .unwrap();
+    second.appearance_unavailable();
+    second.set_background(Background {
+        kind: 1,
+        color: UiColor::rgb(0x334455),
+        ..Default::default()
+    });
+    let end = Instant::now() + Duration::from_millis(40);
+    while Instant::now() < end {
+        f.main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(second.background().color, UiColor::rgb(0x334455));
+}

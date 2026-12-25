@@ -11,14 +11,21 @@ use super::{
     wallpaper_cache::{RequestHandle, WallpaperCache},
 };
 use crate::{
-    compositor::{output::Output, sub_surface::SurfaceHierarchy},
-    render::renderer::{Color, opaque_backdrop},
+    compositor::{
+        capture_source::{CaptureKind, CaptureSource},
+        output::Output,
+        sub_surface::SurfaceHierarchy,
+    },
+    core::preferences::preferences_file,
+    render::renderer::{Color, Renderer, opaque_backdrop},
     scene::{
-        node::{Node, NodeRef},
+        node::{Node, NodeRef, NodeView},
+        node_behavior::NodeBehavior,
         wallpaper_node::{Gradient, WallpaperNode},
         wallpaper_picture::WallpaperPicture,
     },
     wm::{
+        window::Window,
         window_manager::{ManagerObserverId, WindowManager},
         window_manager_observer::WindowManagerObserver,
     },
@@ -26,9 +33,11 @@ use crate::{
 use lawn_toolkit::{
     base::{
         event_loop::EventLoop,
-        geometry::{Rect, Size},
+        geometry::{PointF, Rect, Size},
+        settings::Settings,
         signal::Signal,
         thread_pool::{Job, ThreadPool},
+        url::to_local_file,
     },
     ui::geometry::Color as UiColor,
 };
@@ -54,6 +63,47 @@ impl Default for Background {
         }
     }
 }
+// Source Appearance properties and settings file use the same parse rules.
+fn parse_color(text: &str) -> Option<UiColor> {
+    let text = text.strip_prefix('#')?;
+    if text.contains(['+', '-']) {
+        return None;
+    }
+    let value = u64::from_str_radix(text, 16).ok()?;
+    match text.len() {
+        3 => Some(UiColor {
+            r: (((value >> 8) & 15) * 17) as u8,
+            g: (((value >> 4) & 15) * 17) as u8,
+            b: ((value & 15) * 17) as u8,
+            a: 255,
+        }),
+        6 => Some(UiColor::rgb(value as u32)),
+        8 => Some(UiColor::from_argb(value as u32)),
+        _ => None,
+    }
+}
+fn local_file(setting: &str) -> PathBuf {
+    to_local_file(setting).unwrap_or_else(|| PathBuf::from(setting))
+}
+fn background_properties(kind: i32, path: &str, color: &str) -> Background {
+    Background {
+        kind,
+        path: local_file(path),
+        color: parse_color(color).unwrap_or_else(|| UiColor::rgb(0)),
+    }
+}
+fn read_background(path: PathBuf) -> Background {
+    let settings = Settings::new(path);
+    background_properties(
+        settings.int_value("Appearance/BackgroundType", 0) as i32,
+        &settings.string_value(
+            "Appearance/Wallpaper",
+            "/usr/share/backgrounds/cutefishos/default.jpg",
+        ),
+        &settings.string_value("Appearance/BackgroundColor", "#2B8ADA"),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallpaperOutput {
     pub name: String,
@@ -105,10 +155,46 @@ impl SampleKey {
         }
     }
 }
+// Source CaptureNode renders only this output's wallpaper and named native desktop.
+struct DesktopCaptureNode {
+    wallpaper: NodeRef,
+    manager: Weak<WindowManager>,
+    desktop: Cell<u64>,
+}
+impl DesktopCaptureNode {
+    fn create(wallpaper: NodeRef, manager: &Rc<WindowManager>) -> Node {
+        Node::with_behavior(
+            "desktop-capture",
+            Rc::new(Self {
+                wallpaper,
+                manager: Rc::downgrade(manager),
+                desktop: Cell::new(0),
+            }),
+        )
+    }
+}
+impl NodeBehavior for DesktopCaptureNode {
+    fn render(&self, _: &NodeView, renderer: &mut dyn Renderer) {
+        self.wallpaper.with(|node| node.render(renderer));
+        if let Some(node) = self
+            .manager
+            .upgrade()
+            .and_then(|manager| manager.window_by_id(self.desktop.get()))
+            .and_then(|window| window.node())
+        {
+            node.with(|node| node.render(renderer));
+        }
+    }
+    fn accepts_input(&self, _: PointF) -> bool {
+        false
+    }
+}
 struct Screen {
     output: WallpaperOutput,
     node: NodeRef,
     _owned_node: Option<Node>,
+    capture_node: Node,
+    capture_source: Option<Rc<CaptureSource>>,
     bar_rows: i32,
     generation: u64,
     active: bool,
@@ -125,7 +211,11 @@ struct Screen {
     showing_color: bool,
 }
 impl Screen {
-    fn new(output: WallpaperOutput, container: Option<&NodeRef>) -> Self {
+    fn new(
+        output: WallpaperOutput,
+        container: Option<&NodeRef>,
+        manager: &Rc<WindowManager>,
+    ) -> Self {
         let mut owner = Some(WallpaperNode::create());
         let node = owner.as_ref().unwrap().reference();
         if let Some(container) = container {
@@ -136,10 +226,13 @@ impl Screen {
         }
         node.with(|node| WallpaperNode::set_color(node, Color::default()));
         let bar_rows = bar_rows_for(output.bounds.size(), output.pixel_size);
+        let capture_node = DesktopCaptureNode::create(node.clone(), manager);
         Self {
             output,
             node,
             _owned_node: owner,
+            capture_node,
+            capture_source: None,
             bar_rows,
             generation: 0,
             active: true,
@@ -164,13 +257,19 @@ impl Screen {
             parent.with(|parent| parent.remove_child(&self.node));
         }
     }
-    fn retire(&mut self) {
+    fn retire(&mut self) -> Option<Rc<CaptureSource>> {
         self.active = false;
         self.generation = self.generation.wrapping_add(1);
         self.request.take();
         self.restrip.take();
         self.sampling.cancel();
+        let capture = self.capture_source.take();
+        if let Some(source) = &capture {
+            source.node.replace(None);
+            source.active.set(false);
+        }
         self.detach();
+        capture
     }
     fn swap_pending(&self) -> bool {
         self.pending_path != self.shown_path || self.pending_size != self.shown_size
@@ -185,6 +284,8 @@ pub struct Wallpaper {
     // Actual source Shell::outputAreas fallback until the applied display owner is connected.
     explicit_outputs: Cell<bool>,
     cache: Rc<WallpaperCache>,
+    services_settings: PathBuf,
+    settings_job: RefCell<Job>,
     background: RefCell<Option<Background>>,
     screens: RefCell<Vec<Rc<RefCell<Screen>>>>,
     samples: RefCell<BTreeMap<SampleKey, Sample>>,
@@ -201,6 +302,20 @@ impl Wallpaper {
         manager: Rc<WindowManager>,
         cache_directory: PathBuf,
     ) -> Rc<Self> {
+        Self::with_settings(t, ev, manager, cache_directory, PathBuf::new())
+    }
+    pub fn with_settings(
+        t: &mut SurfaceHierarchy,
+        ev: &Rc<EventLoop>,
+        manager: Rc<WindowManager>,
+        cache_directory: PathBuf,
+        services_settings: PathBuf,
+    ) -> Rc<Self> {
+        let services_settings = if services_settings.as_os_str().is_empty() {
+            preferences_file("services")
+        } else {
+            services_settings
+        };
         let wallpaper = Rc::new_cyclic(|weak| Self {
             this: weak.clone(),
             ev: ev.clone(),
@@ -208,6 +323,8 @@ impl Wallpaper {
             observer: Cell::new(None),
             explicit_outputs: Cell::new(false),
             cache: WallpaperCache::new(ev, cache_directory),
+            services_settings,
+            settings_job: RefCell::default(),
             background: RefCell::default(),
             screens: RefCell::default(),
             samples: RefCell::default(),
@@ -278,6 +395,81 @@ impl Wallpaper {
         self.cache
             .load_picture(path, device_size, bar_rows_for(size, device_size), done)
     }
+    /// Source appearance unavailable: before any background, use its settings file.
+    /// A later service outage never replaces what is showing.
+    pub fn appearance_unavailable(&self) {
+        if self.background.borrow().is_some() || self.settings_job.borrow().is_pending() {
+            return;
+        }
+        let weak = self.this.clone();
+        let path = self.services_settings.clone();
+        let job = ThreadPool::global().run(
+            &self.ev,
+            move || read_background(path),
+            move |background| {
+                if let Some(wallpaper) = weak.upgrade() {
+                    if wallpaper.background.borrow().is_none() {
+                        wallpaper.set_background(background);
+                    }
+                }
+            },
+        );
+        drop(self.settings_job.replace(job));
+    }
+    /// Values accepted from the original Appearance client; bus transport is
+    /// supplied by the shell's existing client once connected.
+    pub fn apply_appearance_properties(&self, kind: i32, path: &str, color: &str) {
+        self.settings_job.borrow_mut().cancel();
+        self.set_background(background_properties(kind, path, color));
+    }
+    pub fn desktop_capture_source(
+        &self,
+        t: &SurfaceHierarchy,
+        desktop: Option<&Window>,
+        output: &str,
+    ) -> Option<Rc<CaptureSource>> {
+        let screen = self
+            .screens
+            .borrow()
+            .iter()
+            .find(|s| s.borrow().output.name == output)
+            .cloned()?;
+        let mut screen = screen.borrow_mut();
+        if let Some(node) = screen.capture_node.behavior::<DesktopCaptureNode>() {
+            node.desktop.set(desktop.map_or(0, Window::id));
+        }
+        let reference = screen.capture_node.reference();
+        let source = screen
+            .capture_source
+            .get_or_insert_with(|| {
+                Rc::new(CaptureSource {
+                    kind: CaptureKind::Window,
+                    node: RefCell::new(Some(reference)),
+                    ..Default::default()
+                })
+            })
+            .clone();
+        source.bounds.set(screen.output.bounds);
+        source.scale.set(screen.output.scale);
+        let name = t
+            .output_views()
+            .iter()
+            .find(|view| {
+                view.wayland_name == screen.output.name
+                    || view.id == screen.output.name
+                    || (screen.output.name.is_empty() && view.bounds == screen.output.bounds)
+            })
+            .map(|view| {
+                if view.wayland_name.is_empty() {
+                    view.id.clone()
+                } else {
+                    view.wayland_name.clone()
+                }
+            })
+            .unwrap_or_else(|| screen.output.name.clone());
+        source.output_name.replace(name);
+        Some(source)
+    }
     pub fn set_background(&self, background: Background) {
         if self.background.borrow().as_ref() == Some(&background) {
             return;
@@ -334,6 +526,7 @@ impl Wallpaper {
     }
     fn update_outputs(&self, t: &mut SurfaceHierarchy, outputs: Vec<WallpaperOutput>) {
         let mut changed = vec![];
+        let mut removed_captures = vec![];
         {
             let mut screens = self.screens.borrow_mut();
             screens.retain(|screen| {
@@ -341,7 +534,9 @@ impl Wallpaper {
                 if outputs.iter().any(|o| o.name == screen.output.name) {
                     true
                 } else {
-                    screen.retire();
+                    if let Some(capture) = screen.retire() {
+                        removed_captures.push(capture);
+                    }
                     false
                 }
             });
@@ -356,6 +551,7 @@ impl Wallpaper {
                     let screen = Rc::new(RefCell::new(Screen::new(
                         output.clone(),
                         container.as_ref(),
+                        &self.manager,
                     )));
                     screens.push(screen.clone());
                     screen
@@ -370,12 +566,16 @@ impl Wallpaper {
                     s.output = output;
                     s.bar_rows = rows;
                     s.node.with(|node| node.set_geometry(s.output.bounds));
+                    s.capture_node.set_geometry(s.output.bounds);
                     reload
                 };
                 if reload {
                     changed.push(screen);
                 }
             }
+        }
+        for capture in removed_captures {
+            capture.changed.emit(());
         }
         for screen in changed {
             self.reload(&screen);
@@ -672,7 +872,7 @@ impl Drop for Wallpaper {
             self.manager.remove_observer(observer);
         }
         for screen in self.screens.borrow().iter() {
-            screen.borrow_mut().retire();
+            let _ = screen.borrow_mut().retire();
         }
     }
 }

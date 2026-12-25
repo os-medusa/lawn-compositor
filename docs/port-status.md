@@ -2422,3 +2422,19 @@ The applied DisplayManager owner, desktop capture source/overview wiring,
 actual Appearance D-Bus service and source settings fallback are still separate.
 Native output snapshots use existing compositor Output rather than inventing
 a physical mode. No physical GPU or live shell session claimed.
+
+## Stage 176 — Native desktop capture and source appearance fallback
+
+| Source | Rust | Status |
+|---|---|
+| src/shell/wallpaper/wallpaper.cpp (parseColor, localFile, reloadAppearance/readServicesSettings) | src/shell/wallpaper/wallpaper.rs | Actual Toolkit Settings/URL and ThreadPool fallback before any background exists, source alpha-first hex and shorthand, service values cancel fallback; an outage or late fallback never replaces an already selected background. The real Appearance client transport is not duplicated. |
+| src/shell/wallpaper/wallpaper.cpp (CaptureNode, desktopCaptureSource and retirement) | src/shell/wallpaper/wallpaper.rs | Actual native scene node renders only the selected output's wallpaper and specified native desktop window. Existing CaptureSource identity, bounds/scale/rendered output matching against real compositor OutputViews, clears node/active on output removal and emits changed. |
+| Native regressions | tests/wallpaper.rs; tests/surface_texture.rs | Real isolated services.conf, local file URL, color formats and fallback precedence; native software Mesa capture of settled desktop Surface bitmap pixels over wallpaper, same capture identity with desktop removed, native output-name match and source retirement. |
+
+The immutable pinned C++ revision e6f5c43 also has Medusa managed dynamic
+wallpaper phases. This static appearance/capture slice is explicitly partial:
+the persistent registered cover must remain distinct from the selected local
+still; desktop and secure lock must share that still and existing cache.
+The shared Core parser/selector and local time/theme/file-watch/session seam
+are pending, not raw HEIC import or network location. Overview/display owner
+and actual D-Bus service transport remain separate.

@@ -923,3 +923,131 @@ fn source_wallpaper_decode_after_native_upload_keeps_shared_picture_identity() {
     assert_eq!(cache.memory(), (0, 0));
     assert_eq!(picture.bar_rows(), 3);
 }
+
+#[test]
+fn source_desktop_capture_combines_actual_wallpaper_and_native_surface_and_retires() {
+    use lawn_compositor::{
+        compositor::{
+            capture_source::CaptureKind, fence_watch::SurfaceDispatcher, output::OutputView,
+            output_scale::OutputScale, shell_buffer::ShellBitmapBuffer,
+        },
+        core::main_loop::MainLoop,
+        input::seat::Seat,
+        shell::{
+            shell_window_surface::ShellWindowSurface,
+            wallpaper::wallpaper::{Background, Wallpaper},
+        },
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    use lawn_toolkit::{base::uuid::Uuid, ui::geometry::Color as UiColor};
+    use std::fs;
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp =
+        Temp(std::env::temp_dir().join(format!("lawn-wallpaper-capture-{}", Uuid::generate())));
+    fs::create_dir(&temp.0).unwrap();
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(16, 16));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let (_context, _target, mut renderer) = native_renderer(Size::new(16, 16));
+    let (wallpaper, desktop, capture) = dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 16, 16));
+            t.set_output_views(vec![OutputView {
+                id: "logical-1".into(),
+                bounds: Rect::new(0, 0, 16, 16),
+                scale: OutputScale::default(),
+                wayland_name: "WL-1".into(),
+            }]);
+            let wallpaper =
+                Wallpaper::new(t, main.event_loop(), manager.clone(), temp.0.join("cache"));
+            wallpaper.set_background(Background {
+                kind: 1,
+                color: UiColor::rgb(0xff0000),
+                ..Default::default()
+            });
+            let mut desktop = ShellWindowSurface::new(
+                t,
+                dispatcher.clone(),
+                manager.clone(),
+                12,
+                WindowRole::Desktop,
+            )
+            .unwrap();
+            desktop.set_geometry(t, Rect::new(0, 0, 16, 16));
+            let mut image = Bitmap::new(16, 16, Format::Argb32Premultiplied);
+            image.fill(0);
+            for y in 4..8 {
+                for x in 4..8 {
+                    image.set_pixel(x, y, 0xff0000ff);
+                }
+            }
+            let buffer: Rc<dyn SurfaceBuffer> = ShellBitmapBuffer::new(image);
+            desktop.set_buffer(t, buffer, &Region::default());
+            desktop.show(t);
+            assert!(t.update_surface_texture(desktop.surface(), &mut renderer));
+            let window = desktop.window().unwrap();
+            // Capture a settled desktop, not a first-frame open animation.
+            window
+                .node()
+                .unwrap()
+                .with(lawn_compositor::scene::window_animation::WindowAnimation::finish);
+            let capture = wallpaper
+                .desktop_capture_source(t, Some(&window), "")
+                .unwrap();
+            assert_eq!(capture.kind, CaptureKind::Window);
+            assert_eq!(capture.pixel_size(), Size::new(16, 16));
+            assert_eq!(capture.rendered_on(), "WL-1");
+            let image = renderer.capture_frame(|r| {
+                capture
+                    .node
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .with(|node| node.render(r))
+                    .unwrap();
+            });
+            assert_eq!(image.pixel(2, 2), 0xffff0000);
+            assert_eq!(image.pixel(5, 5), 0xff0000ff);
+            let same = wallpaper.desktop_capture_source(t, None, "").unwrap();
+            assert!(Rc::ptr_eq(&capture, &same));
+            let image = renderer.capture_frame(|r| {
+                same.node
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .with(|node| node.render(r))
+                    .unwrap();
+            });
+            assert_eq!(image.pixel(5, 5), 0xffff0000);
+            (wallpaper, desktop, capture)
+        })
+        .unwrap();
+    let changed = Rc::new(Cell::new(false));
+    let _sub = capture.changed.connect({
+        let changed = changed.clone();
+        let weak = Rc::downgrade(&capture);
+        move |_| {
+            let capture = weak.upgrade().unwrap();
+            assert!(!capture.active.get() && capture.node.borrow().is_none());
+            changed.set(true);
+        }
+    });
+    dispatcher
+        .mutate(|t| manager.set_output_bounds(t, Rect::default()))
+        .unwrap();
+    assert!(changed.get() && !capture.active.get());
+    assert!(wallpaper.nodes().is_empty());
+    drop(desktop);
+}
