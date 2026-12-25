@@ -2689,3 +2689,16 @@ and bitmap APIs instead. No additional parser or raster engine is needed.
 The source scene Cursor, preferences observer and actual DRM sink integration
 remain pending; fallback raster geometry is source-equivalent, not claimed
 pixel-identical to the original Skia renderer.
+
+## Stage 196 — System cursor scene and capture
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/cursor/cursor.h/.cpp | src/cursor/cursor.rs | Source SeatObserver and parent-owned ImageNode behavior, logical client cursor layer/override/touch visibility, per-theme and nominal-density shape cache, existing Toolkit Timer animation and scene invalidation, held sink behavior, hardware/software switching through router, device size/hotspot fractional scale, source renderer texture cache, logical capture bounds and current frame painting. |
+| tests/cursor_test.cpp (CursorScene and theme cache cases); tests/hardware_cursor_test.cpp (sink and scaling cases) | tests/cursor_scene.rs | Original independent client layer, held plane, theme switch/cache, crossing hardware and refused destinations, stationary animation, fractional scale and sink fallback, unchanged theme/motion, refresh; real Mesa EGL/GLES compares captured hardware cursor with the software scene at the exact ARGB pixels. |
+
+The system cursor consumes the existing Seat/scene/renderer and routing
+interfaces without reimplementing their ownership or algorithms. Cursor
+preferences and physical DRM sink registration are subsequent modules.
+Additional lock-session cursor integration and live physical cursor plane
+behavior are not claimed verified.

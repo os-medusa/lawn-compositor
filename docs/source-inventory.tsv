@@ -150,8 +150,8 @@ src/core/preferences.h	ported	src/core/preferences.rs — source XDG directory a
 src/core/process_environment.cpp	ported	src/core/process_environment.rs — original child environment snapshot using OS strings
 src/core/process_environment.h	ported	src/core/process_environment.rs — original child environment snapshot using OS strings
 src/core/scoped_fd.h	pending	-
-src/cursor/cursor.cpp	pending	-
-src/cursor/cursor.h	pending	-
+src/cursor/cursor.cpp	ported	src/cursor/cursor.rs — original SeatObserver and scene node, per-theme/size shape cache, native Timer frame changes, source sink fallback/hold/refresh, fractional device scale and capture; runtime wiring pending
+src/cursor/cursor.h	ported	src/cursor/cursor.rs — original SeatObserver and scene node, per-theme/size shape cache, native Timer frame changes, source sink fallback/hold/refresh, fractional device scale and capture; runtime wiring pending
 src/cursor/output_cursor_router.cpp	ported	src/cursor/output_cursor_router.rs — source target selection, mirror mapping, desktop gaps, stationary refresh and active-target replacement; weak native sink ownership
 src/cursor/output_cursor_router.h	ported	src/cursor/output_cursor_router.rs — source target selection, mirror mapping, desktop gaps, stationary refresh and active-target replacement; weak native sink ownership
 src/cursor/preferences.cpp	pending	-
@@ -906,7 +906,7 @@ tests/color_management_protocol_test.cpp	partial	tests/render_damage.rs; tests/s
 tests/commit_readiness_test.cpp	partial	tests/fence_watch.rs; tests/linux_dmabuf_protocol.rs — actual held root/child fence queue and native explicit timeline eventfd/fallback/discard, release and eight exact errors with mock timelines; hardware syncobj not verified
 tests/computer_control_test.cpp	pending	-
 tests/core_test.cpp	ported	tests/compositor_options.rs; tests/input_method_settings.rs; tests/input_method_launcher.rs; tests/input_method_native.rs — source CLI/default/validation/FD, logging, preferences and actual child environment
-tests/cursor_test.cpp	partial	tests/cursor_theme.rs — source parsing, search, fallback, aliases/inheritance, standard shapes; scene/animation/theme switching integration remains pending
+tests/cursor_test.cpp	ported	tests/cursor_theme.rs; tests/cursor_scene.rs — all source theme and scene cases, real Seat/InputManager and animation timer, capture pixels
 tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial/full color comparisons and missing age; tests/surface_texture.rs adds 48 actual guarded SHM filtered texture comparisons; remaining effects pending
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
@@ -959,7 +959,7 @@ tests/gpu_boost_policy_test.cpp	ported	tests/gpu_boost_policy.rs — all eight s
 tests/greetd_backend_test.cpp	pending	-
 tests/gtest_toolkit_main.cpp	pending	-
 tests/gtk_shell_protocol_test.cpp	ported	tests/menu_protocol.rs — native registry/capability, exact properties, invalid names/paths and root lifetime; KDE appmenu fallback included
-tests/hardware_cursor_test.cpp	partial	tests/drm_cursor.rs — all source DrmCursor backend cases and safe bounds; higher-level cursor scene/sink/scaling/lock integration not yet ported
+tests/hardware_cursor_test.cpp	partial	tests/drm_cursor.rs; tests/cursor_scene.rs — source backend, sink/fallback, fractional scaling and reprogramming tests; distinct lock-session cursor surface integration pending
 tests/hdr-probe/README.md	pending	-
 tests/hdr-probe/probe.cpp	pending	-
 tests/hdr-probe/run.sh	pending	-
