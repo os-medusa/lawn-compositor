@@ -18,6 +18,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [dependencies]
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false, features = ["dbus"] }
 libc = "=0.2.192"
+libseat = { version = "=0.2.4", default-features = false }
 libloading = "=0.8.9"
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ioctl", "std"] }
 udev = "=0.9.3"

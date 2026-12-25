@@ -101,9 +101,9 @@ src/backend/input/libinput_backend.cpp	pending	-
 src/backend/input/libinput_backend.h	pending	-
 src/backend/input/touchpad_contacts.cpp	pending	-
 src/backend/input/touchpad_contacts.h	pending	-
-src/backend/session/libseat_session.cpp	pending	-
-src/backend/session/libseat_session.h	pending	-
-src/backend/session/session.h	pending	-
+src/backend/session/libseat_session.cpp	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
+src/backend/session/libseat_session.h	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
+src/backend/session/session.h	ported	src/backend/session/session.rs — original backend seat contract with opaque safe device token and scoped fd access
 src/clipboard/selection.cpp	ported	src/clipboard/selection.rs — owned fd, source lifecycle, serial authorization, generation/focus eligibility, isolated session preservation
 src/clipboard/selection.h	ported	src/clipboard/selection.rs — owned fd, source lifecycle, serial authorization, generation/focus eligibility, isolated session preservation
 src/clipboard/stored_source.cpp	ported	src/clipboard/stored_source.rs — native Toolkit epoll/timer writer, immutable payload, original 10s progress timeout
@@ -983,7 +983,7 @@ tests/kept_blur_pixel_test.cpp	partial	tests/backdrop_filter.rs — original kep
 tests/key_translator_test.cpp	ported	tests/key_translator.rs — 14 combined source cases incl actual XKB delivered state and duplicate/release
 tests/keyboard_modifier_layout_test.cpp	ported	tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv — all source cases and 325 gain / 150*64 profile oracle values
 tests/keyboard_settings_test.cpp	pending	-
-tests/libseat_session_test.cpp	pending	-
+tests/libseat_session_test.cpp	ported	tests/libseat_session.rs; libseat_session unit test — real native noop subprocess close tests and source pause-before-ack order
 tests/lock_wallpaper_test.cpp	partial	tests/surface_texture.rs; tests/wallpaper.rs — real Mesa shared texture, wallpaper retained while blocked, fractional output pixels; native SessionController lock/unlock barrier, native mirror first-destination pixel size and physical presentation acknowledgments; actual display runtime/compositor presentation pending
 tests/look_test.cpp	ported	tests/look.rs — all 15 original source test groups
 tests/loop_test_util.cpp	pending	-

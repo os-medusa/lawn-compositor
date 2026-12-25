@@ -2712,3 +2712,18 @@ behavior are not claimed verified.
 | source preference integration | src/cursor/preferences.rs tests | Native directory replacement and actual authenticated isolated D-Bus appearance signal delivery. No user's settings or real bus changed. |
 
 Physical sink and actual compositor startup remain unverified.
+
+## Stage 198 — Native libseat session and device ownership
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/session/session.h, libseat_session.h/.cpp | src/backend/session/session.rs; libseat_session.rs | Source initial enable wait and pending stop signals, native Toolkit fd watch, fatal lost-connection watch retirement, synchronous active-state listeners before disable acknowledgement, native libseat change-session and device close before OwnedFd retirement. Rust session-local opaque IDs own the library's native device token; no raw fd is constructed by callers for scoped requests. |
+| tests/libseat_session_test.cpp | tests/libseat_session.rs; libseat_session unit test | Actual libseat 0.9.1 noop subprocess using /dev/null and /dev/zero; original close-one/close-all descriptor behavior and source ordered pause/duplicate-event callback policy. |
+
+Smithay's 0.7.1 LibSeatSessionNotifier acknowledges disable before invoking
+PauseSession, unlike the original. The port uses its existing libseat 0.2
+crate directly, with the current Toolkit event loop, retaining the source
+notification-before-ack contract. The test environment links official
+Debian libseat runtime/development files extracted into the isolated workspace,
+not installed on or connected to the user's session. Actual logind/seatd,
+VT switching, real device acquisition and hardware pause/resume are not verified.
