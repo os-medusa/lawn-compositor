@@ -186,6 +186,13 @@ impl OutputFrames {
     }
     /// Resume uses a blocking modeset of the retained newest buffer, without
     /// acquiring client storage a second time.
+    /// Source tokenless blocking configuration replaces the scanout owner
+    /// without inventing a page-flip presentation record.
+    pub(crate) fn adopt_configured_scanout(&mut self, frame: Option<SubmittedFrame>) {
+        self.release_scanout_buffers();
+        self.last_presented_secure = frame.as_ref().is_some_and(|frame| frame.secure);
+        self.scanout = frame;
+    }
     pub fn resumed_modeset(&mut self, frame: u64) -> bool {
         let Some(retained) = self
             .pending

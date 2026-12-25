@@ -5020,3 +5020,224 @@ fn source_grouped_configuration_ordinary_rollback_and_invalidation_never_publish
     assert_eq!(commits(&first.device).len(), first_count);
     assert_eq!(commits(&second.device).len(), second_count);
 }
+
+#[test]
+fn source_grouped_configuration_adopts_all_output_owners_before_frame_discard_notifications() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer, scene_output_host::CompositedTarget,
+            submitted_frame::CompositedFrameStorage,
+        },
+        render::egl_renderer::EglRenderer,
+    };
+    type Log = Rc<RefCell<Vec<&'static str>>>;
+    struct Storage(Log, &'static str);
+    impl CompositedFrameStorage for Storage {}
+    impl Drop for Storage {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(self.1);
+        }
+    }
+    struct Target(Log, &'static str);
+    impl CompositedTarget for Target {
+        fn begin(&mut self, _: &mut EglRenderer) -> bool {
+            false
+        }
+        fn finish(&mut self, _: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            (false, None)
+        }
+    }
+    impl Drop for Target {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(self.1);
+        }
+    }
+    struct Host {
+        inner: DrawHost,
+        target: Box<dyn CompositedTarget>,
+        log: Log,
+    }
+    impl OutputDrawHost for Host {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            let mut result = self.inner.render_attempt(req, prepared, controller)?;
+            result.composited = Some(Box::new(Storage(self.log.clone(), "drop old buffer")));
+            Some(result)
+        }
+        fn can_replace_composited_target(&self) -> bool {
+            true
+        }
+        fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
+            self.log.borrow_mut().push("replace target");
+            self.target = target;
+        }
+    }
+    let logs = [
+        Rc::new(RefCell::new(Vec::new())),
+        Rc::new(RefCell::new(Vec::new())),
+    ];
+    let fixtures = logs.each_ref().map(|log| {
+        NativeRuntimeFixture::new(Host {
+            inner: DrawHost::default(),
+            target: Box::new(Target(log.clone(), "drop old target")),
+            log: log.clone(),
+        })
+    });
+    for f in &fixtures {
+        assert!(f.runtime.enable().unwrap());
+    }
+    let guards = fixtures
+        .each_ref()
+        .map(|f| f.runtime.configuration_guard().unwrap());
+    assert!(fixtures[0].runtime.configuration_guard().is_err());
+    let mut prepared = [None, None];
+    let mut targets: [Option<Box<dyn CompositedTarget>>; 2] = [None, None];
+    for index in 0..2 {
+        let f = &fixtures[index];
+        let mode = native_test_mode();
+        let reservation = f
+            .runtime
+            .inspect(|d| d.reserve_configuration(mode, true, false, 250 + index as i32 * 10, None))
+            .unwrap()
+            .unwrap();
+        prepared[index] = f
+            .runtime
+            .inspect(|d| {
+                d.complete_configuration(
+                    reservation,
+                    Some(CompositedBuffer {
+                        primary: composed(70 + index as u32),
+                        storage: Box::new(Storage(logs[index].clone(), "drop new buffer")),
+                    }),
+                )
+            })
+            .unwrap();
+        targets[index] = Some(Box::new(Target(logs[index].clone(), "drop new target")));
+    }
+    let requests = fixtures
+        .iter()
+        .zip(&prepared)
+        .enumerate()
+        .map(|(i, (f, p))| {
+            f.runtime
+                .inspect(|d| {
+                    d.prepared_configuration_requests(
+                        format!("card{i}"),
+                        p.as_ref().unwrap(),
+                        false,
+                    )
+                })
+                .unwrap()
+        })
+        .collect();
+    let result = execute_configuration(requests, false, || true);
+    assert!(result.succeeded());
+
+    let notifications = Rc::new(Cell::new(0));
+    let _subscriptions = fixtures.each_ref().map(|f| {
+        let runtimes = fixtures.each_ref().map(|f| f.runtime.clone());
+        let notifications = notifications.clone();
+        f.runtime.events().connect(move |event| {
+            if matches!(event, OutputFrameEvent::Discarded { frame: 1 }) {
+                for (i, runtime) in runtimes.iter().enumerate() {
+                    assert_eq!(
+                        runtime.inspect(|d| d.requested_reference_white()).unwrap(),
+                        250 + i as i32 * 10
+                    );
+                    assert_eq!(
+                        runtime.inspect(|d| d.frames().scanout_frame()).unwrap(),
+                        Some(0)
+                    );
+                }
+                notifications.set(notifications.get() + 1);
+            }
+        })
+    });
+    // No events are dispatched between adoption of the two native outputs.
+    for index in 0..2 {
+        fixtures[index]
+            .runtime
+            .adopt_configuration(&mut prepared[index], &mut targets[index], true, false)
+            .unwrap();
+        assert!(prepared[index].is_none() && targets[index].is_none());
+        assert_eq!(notifications.get(), 0);
+        assert_eq!(
+            *logs[index].borrow(),
+            ["drop old buffer", "replace target", "drop old target"]
+        );
+    }
+    for f in &fixtures {
+        f.runtime.publish_configuration_events();
+    }
+    assert_eq!(notifications.get(), 2);
+    drop(guards);
+    for f in &fixtures {
+        assert!(
+            !f.runtime
+                .inspect(|d| d.configuration_route().configuring)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn source_failed_test_only_retains_old_output_and_releases_candidate_mode_blob() {
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    assert!(f.runtime.enable().unwrap());
+    let guard = f.runtime.configuration_guard().unwrap();
+    let reservation = f
+        .runtime
+        .inspect(|d| d.reserve_configuration(native_test_mode(), true, false, 203, None))
+        .unwrap()
+        .unwrap();
+    struct BufferStorage(Rc<Cell<bool>>);
+    impl lawn_compositor::backend::drm::submitted_frame::CompositedFrameStorage for BufferStorage {}
+    impl Drop for BufferStorage {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let released = Rc::new(Cell::new(false));
+    let prepared = f
+        .runtime
+        .inspect(|d| {
+            d.complete_configuration(
+                reservation,
+                Some(
+                    lawn_compositor::backend::drm::composited_buffer::CompositedBuffer {
+                        primary: composed(70),
+                        storage: Box::new(BufferStorage(released.clone())),
+                    },
+                ),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let blob = prepared.mode_blob_id();
+    let request = f
+        .runtime
+        .inspect(|d| d.prepared_configuration_requests("card0".into(), &prepared, false))
+        .unwrap();
+    f.device.test_results.borrow_mut().push_back(false);
+    let result = execute_configuration(vec![request], true, || true);
+    assert_eq!(result.status, DrmCommitStatus::TestFailed);
+    assert!(!released.get());
+    assert_eq!(
+        f.runtime.inspect(|d| d.frames().scanout_frame()).unwrap(),
+        Some(1)
+    );
+    drop(prepared);
+    assert!(released.get());
+    assert!(f.device.events().contains(&Event::DestroyBlob(blob)));
+    drop(guard);
+    assert!(
+        !f.runtime
+            .inspect(|d| d.configuration_route().configuring)
+            .unwrap()
+    );
+    assert_eq!(commits(&f.device).len(), 1);
+}

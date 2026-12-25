@@ -6,10 +6,14 @@
 //! orchestration. Drawing itself is supplied by the original renderer host;
 //! this module owns no alternate scene or renderer.
 use super::{
+    composited_buffer::CompositedBuffer,
     drm_cursor::DrmCursor,
+    drm_framebuffer::PropertyBlob,
     drm_output_configuration::{ConfigurationRoute, PreparedOutputRequest},
+    drm_properties::make_hdr10_metadata,
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     scanout_controller::{PlaneContent, ScanoutController},
+    scene_output_host::CompositedTarget,
     submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
 };
 use crate::render::{
@@ -19,7 +23,7 @@ use crate::render::{
     presentation::{PresentationOutput, PresentationSubmission},
     sync_fence::SyncFence,
 };
-use lawn_toolkit::base::geometry::PointF;
+use lawn_toolkit::base::geometry::{PointF, Rect, Size};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
@@ -70,6 +74,11 @@ pub trait OutputDrawHost {
     ) -> Option<PreparedFrame>;
     fn presentation_submitted(&mut self, _submission: &PresentationSubmission) {}
     fn finish_attempt(&mut self) {}
+    fn can_replace_composited_target(&self) -> bool {
+        false
+    }
+    fn replace_composited_target(&mut self, _target: Box<dyn CompositedTarget>) {}
+    fn set_reference_white(&mut self, _reference_white: i32) {}
     /// The source retires an untinted swap buffer even when the later
     /// framebuffer acquire or native commit fails.
     fn take_composited_swap(&mut self) -> bool {
@@ -84,6 +93,42 @@ pub enum OutputFrameEvent {
     Presented { frame: u64, time_ms: u32 },
     CompositorFrameDrawn,
     HdrRenderFailed,
+}
+/// Source prepared configuration owns the exact native mode property blob
+/// independently from the previous scanout route. Dropping a failed test
+/// destroys only the candidate object.
+pub struct ConfigurationReservation {
+    mode: smithay::reexports::drm::control::Mode,
+    enabled: bool,
+    blanked: bool,
+    reference_white: i32,
+    hdr_peak: Option<u16>,
+    mode_blob: Option<PropertyBlob>,
+}
+pub struct PreparedDriverConfiguration {
+    reservation: ConfigurationReservation,
+    hdr_blob: Option<PropertyBlob>,
+    buffer: Option<CompositedBuffer>,
+}
+impl PreparedDriverConfiguration {
+    pub fn enabled(&self) -> bool {
+        self.reservation.enabled
+    }
+    pub fn mode(&self) -> smithay::reexports::drm::control::Mode {
+        self.reservation.mode
+    }
+    pub fn primary(&self) -> Option<&PlaneContent> {
+        self.buffer.as_ref().map(|buffer| &buffer.primary)
+    }
+    pub fn mode_blob_id(&self) -> u32 {
+        self.reservation
+            .mode_blob
+            .as_ref()
+            .map_or(0, PropertyBlob::id)
+    }
+    pub fn hdr_blob_id(&self) -> u32 {
+        self.hdr_blob.as_ref().map_or(0, PropertyBlob::id)
+    }
 }
 /// Source DrmOutput frame-state core. Native page-flip callbacks queue the
 /// exact record; the owning main loop calls dispatch_events outside an
@@ -104,7 +149,9 @@ pub struct DrmOutputFrames {
     session_active: Box<dyn Fn() -> bool>,
     mode_blob: u32,
     native_mode: Option<smithay::reexports::drm::control::Mode>,
-    owned_mode_blob: Option<super::drm_framebuffer::PropertyBlob>,
+    owned_mode_blob: Option<PropertyBlob>,
+    owned_hdr_blob: Option<PropertyBlob>,
+    reference_white: i32,
     refresh_hz: f64,
     monotonic: bool,
     flip_times_mark_refresh: bool,
@@ -165,6 +212,8 @@ impl DrmOutputFrames {
             mode_blob,
             native_mode: None,
             owned_mode_blob: None,
+            owned_hdr_blob: None,
+            reference_white: 203,
             refresh_hz,
             monotonic,
             flip_times_mark_refresh,
@@ -269,6 +318,168 @@ impl DrmOutputFrames {
                 && !self.blanked
                 && (!self.frames.last_presented_secure()
                     || !self.frames.retained_secure_configuration()),
+        }
+    }
+    pub fn begin_configuration(&mut self) -> bool {
+        if self.configuring || self.retiring || !(self.session_active)() {
+            return false;
+        }
+        self.configuring = true;
+        true
+    }
+    pub fn finish_configuration(&mut self) {
+        self.configuring = false;
+    }
+    pub fn configuration_valid(&self) -> bool {
+        self.configuring && !self.retiring && (self.session_active)()
+    }
+    pub fn requested_reference_white(&self) -> i32 {
+        self.reference_white
+    }
+    pub fn reserve_configuration(
+        &self,
+        mode: smithay::reexports::drm::control::Mode,
+        enabled: bool,
+        blanked: bool,
+        reference_white: i32,
+        hdr_peak: Option<u16>,
+    ) -> Option<ConfigurationReservation> {
+        if !self.configuration_valid()
+            || !(80..=400).contains(&reference_white)
+            || (hdr_peak.is_some() && (!enabled || blanked))
+        {
+            return None;
+        }
+        let mode_blob = if enabled {
+            let (w, h) = mode.size();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            Some(self.controller.create_mode_blob(mode)?)
+        } else {
+            None
+        };
+        Some(ConfigurationReservation {
+            mode,
+            enabled,
+            blanked: enabled && blanked,
+            reference_white,
+            hdr_peak,
+            mode_blob,
+        })
+    }
+    pub fn complete_configuration(
+        &self,
+        reservation: ConfigurationReservation,
+        mut buffer: Option<CompositedBuffer>,
+    ) -> Option<PreparedDriverConfiguration> {
+        if !self.configuration_valid() || reservation.enabled != buffer.is_some() {
+            return None;
+        }
+        if let Some(buffer) = buffer.as_mut() {
+            let (_, _, _, plane) = self.controller.configuration_identity();
+            let (w, h) = reservation.mode.size();
+            buffer.primary.plane_id = plane;
+            buffer.primary.display_rect = Rect::from(Size::new(i32::from(w), i32::from(h)));
+        }
+        let hdr_blob = if let Some(peak) = reservation.hdr_peak {
+            let (device, _, _, _) = self.controller.configuration_identity();
+            Some(device.create_property_blob(&mut make_hdr10_metadata(peak))?)
+        } else {
+            None
+        };
+        Some(PreparedDriverConfiguration {
+            reservation,
+            hdr_blob,
+            buffer,
+        })
+    }
+    pub fn prepared_configuration_requests(
+        &self,
+        device_key: String,
+        prepared: &PreparedDriverConfiguration,
+        park_on_compensation: bool,
+    ) -> PreparedOutputRequest {
+        self.configuration_requests(
+            device_key,
+            prepared.primary(),
+            prepared.mode_blob_id(),
+            prepared.hdr_blob_id(),
+            prepared.enabled(),
+            park_on_compensation,
+        )
+    }
+    /// Source adopts only an acknowledged native output (success or
+    /// uncompensated/parked route). Caller performs this for every affected
+    /// head before dispatching any queued frame-discarded notifications.
+    pub fn adopt_configuration(
+        &mut self,
+        mut item: PreparedDriverConfiguration,
+        successful_group: bool,
+        parked: bool,
+    ) {
+        debug_assert!(self.configuring);
+        self.timeout_deadline = None;
+        self.scheduler.suspend();
+        self.frames.discard_queued();
+        for frame in std::mem::take(&mut self.outstanding) {
+            self.events.push(OutputFrameEvent::Discarded { frame });
+        }
+        self.frames.release_scanout_buffers();
+        self.destroy_mode_blob();
+        let was_hdr = self.hdr_active();
+        self.owned_hdr_blob = None;
+        if parked {
+            item.reservation.enabled = false;
+            item.reservation.blanked = false;
+            item.reservation.reference_white = self.reference_white;
+            item.hdr_blob = None;
+            item.buffer = None;
+        }
+        self.reference_white = item.reservation.reference_white;
+        self.hdr_metadata = item.hdr_blob.as_ref().map(PropertyBlob::id);
+        self.owned_hdr_blob = item.hdr_blob.take();
+        self.clear_inherited_hdr = false;
+        self.hdr_failures = 0;
+        self.enabled = item.reservation.enabled;
+        self.blanked = item.reservation.blanked;
+        if !self.enabled || self.blanked || self.hdr_active() {
+            self.hide_cursor();
+        }
+        if !self.enabled {
+            self.controller.configuration_applied(None);
+            self.frames.adopt_configured_scanout(None);
+            return;
+        }
+        self.native_mode = Some(item.reservation.mode);
+        self.mode_blob = item.mode_blob_id();
+        self.owned_mode_blob = item.reservation.mode_blob.take();
+        let (w, h) = item.reservation.mode.size();
+        self.controller
+            .configuration_applied(Some(Size::new(i32::from(w), i32::from(h))));
+        if was_hdr && !self.hdr_active() {
+            self.controller.set_color_transform(self.color_transform);
+        }
+        let buffer = item
+            .buffer
+            .take()
+            .expect("enabled prepared output owns framebuffer");
+        let planes = vec![buffer.primary];
+        let secure = self.secure_scanout && !planes[0].is_direct_scanout();
+        self.frames
+            .adopt_configured_scanout(Some(SubmittedFrame::accepted(
+                0,
+                planes,
+                PresentationSubmission::default(),
+                Some(buffer.storage),
+                secure,
+            )));
+        self.refresh_hz = super::drm_selection::refresh_rate(item.reservation.mode);
+        self.scheduler.set_period(frame_period(self.pacing_rate()));
+        if successful_group && !self.blanked {
+            self.scheduler.resume();
+            self.force_frame = true;
+            self.schedule_frame(Reason::Scene, false);
         }
     }
     /// Source candidate and compensation requests for a prepared output.
@@ -824,6 +1035,7 @@ impl DrmOutputFrames {
         {
             self.frames.release_scanout_buffers();
             self.hdr_metadata = None;
+            self.owned_hdr_blob = None;
         }
         self.hide_cursor();
         self.enabled = false;

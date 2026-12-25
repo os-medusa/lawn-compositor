@@ -411,6 +411,14 @@ impl ScanoutController {
     pub fn set_hardware_cursor(&mut self, owned: bool) {
         self.hardware_cursor = owned;
     }
+    pub(crate) fn configuration_applied(&mut self, size: Option<Size>) {
+        self.active_planes.clear();
+        if let Some(size) = size {
+            self.config.mode_size = size;
+            self.active_planes.extend(self.primary_plane);
+            self.color_pending = false;
+        }
+    }
     pub fn active_planes(&self) -> &[u32] {
         &self.active_planes
     }

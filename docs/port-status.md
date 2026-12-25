@@ -3129,3 +3129,14 @@ of prepared modeset buffers remain pending.
 Next phases: reserve native configuration target and blobs, adopt all
 acknowledged outputs before notifications, connect actual DisplayRuntime
 configuration and native hardware.
+
+## Stage 234 — Source acknowledged configuration adoption and resource ownership
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (configure Prepared and adoption) | src/backend/drm/drm_output_frames.rs; submitted_frame.rs; scanout_controller.rs | Scoped source mode/HDR blob ownership and prepared compositor buffer, configuration guard, candidate primary geometry. On acknowledged grouped result replace old frame owners, mode/HDR blob and source scanout active planes, actual reference white/period and secure state, tokenless modeset scanout without fake presentation; compensated parked route remains disabled. Failed TEST_ONLY drops only candidate resources. |
+| Source target replacement and notification ordering | src/backend/drm/drm_output_runtime.rs; scene_output_host.rs | Replace source target only after releasing old scanout buffer; use existing renderer host and target trait, update reference white. Guard prevents nested configuration. Adopting emits no queued events until group has updated all output owners; error checks precede consuming new buffer/target. |
+| Native ownership regression | tests/drm_framebuffer.rs | Actual source grouped controlled KMS commit followed by both output adoptions, exact old buffer-before-target release and observer visibility of both new states, no invented flip token. Failed TEST_ONLY retains old scanout and destroys only candidate blob/storage. |
+
+Next phase: connect real native prepared GBM/EGL targets, grouped transaction
+execution and adoption to DisplayRuntime's configuration request.

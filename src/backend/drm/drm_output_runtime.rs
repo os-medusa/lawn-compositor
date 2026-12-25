@@ -5,7 +5,12 @@
 //! Original DrmOutput::armWakeup and timer/event ownership on the existing
 //! native Toolkit loop. Non-postponable wakeup deadlines, one-shot timeout,
 //! and externally visible frame signals after releasing the runtime borrow.
-use super::drm_output_frames::{DrmOutputFrames, OutputDrawHost, OutputFrameEvent};
+use super::{
+    drm_output_frames::{
+        DrmOutputFrames, OutputDrawHost, OutputFrameEvent, PreparedDriverConfiguration,
+    },
+    scene_output_host::CompositedTarget,
+};
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::{CursorImage, CursorSink},
@@ -38,6 +43,7 @@ struct Inner {
     timeout_due: Cell<bool>,
     disable_requested: Cell<bool>,
     compositor_change_pending: Cell<bool>,
+    configuration_release_pending: Cell<bool>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
     color_changes: RefCell<VecDeque<ColorTransform>>,
@@ -131,6 +137,9 @@ impl Inner {
             return;
         };
         loop {
+            if self.configuration_release_pending.replace(false) {
+                driver.finish_configuration();
+            }
             if self.disable_requested.replace(false) {
                 driver.disable();
             }
@@ -176,6 +185,7 @@ impl Inner {
                 && !self.timeout_due.get()
                 && !self.wakeup_due.get()
                 && !self.compositor_change_pending.get()
+                && !self.configuration_release_pending.get()
                 && self.pending_requests.borrow().is_empty()
                 && self.secure_changes.borrow().is_empty()
                 && self.color_changes.borrow().is_empty()
@@ -238,6 +248,7 @@ impl DrmOutputRuntime {
             timeout_due: Cell::new(false),
             disable_requested: Cell::new(false),
             compositor_change_pending: Cell::new(false),
+            configuration_release_pending: Cell::new(false),
             pending_requests: RefCell::default(),
             secure_changes: RefCell::default(),
             color_changes: RefCell::default(),
@@ -324,6 +335,82 @@ impl DrmOutputRuntime {
         self.0.disable_requested.set(true);
         self.0.service();
     }
+    pub fn configuration_guard(&self) -> io::Result<OutputConfigurationGuard> {
+        let mut driver = self
+            .0
+            .driver
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if !driver.begin_configuration() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "native output configuration unavailable",
+            ));
+        }
+        Ok(OutputConfigurationGuard {
+            runtime: self.downgrade(),
+        })
+    }
+    pub fn supports_configuration_target(&self) -> bool {
+        self.0
+            .host
+            .try_borrow()
+            .is_ok_and(|host| host.can_replace_composited_target())
+    }
+    /// Source commits are acknowledged before this ownership swap. No
+    /// output event is dispatched here; the group publishes after every
+    /// affected output has adopted its new resource owners.
+    pub fn adopt_configuration(
+        &self,
+        prepared: &mut Option<PreparedDriverConfiguration>,
+        target: &mut Option<Box<dyn CompositedTarget>>,
+        successful_group: bool,
+        parked: bool,
+    ) -> io::Result<()> {
+        let mut driver = self
+            .0
+            .driver
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let mut host = self
+            .0
+            .host
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if !driver.configuration_route().configuring {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output has no configuration guard",
+            ));
+        }
+        let replace = prepared
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .enabled()
+            && !parked;
+        if replace && (target.is_none() || !host.can_replace_composited_target()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prepared native target unavailable",
+            ));
+        }
+        // All possible failure checks precede consuming a target or its
+        // scanout storage. An acknowledged route cannot lose its new buffer
+        // merely because a caller must retry acquiring the runtime borrow.
+        driver.adopt_configuration(
+            prepared.take().expect("configuration prevalidated"),
+            successful_group,
+            parked,
+        );
+        if replace {
+            host.replace_composited_target(target.take().expect("target prevalidated"));
+        }
+        host.set_reference_white(driver.requested_reference_white());
+        Ok(())
+    }
+    pub fn publish_configuration_events(&self) {
+        self.0.service();
+    }
     pub fn update(&self, op: impl FnOnce(&mut DrmOutputFrames)) -> io::Result<()> {
         let mut driver = self
             .0
@@ -382,5 +469,19 @@ impl CursorSink for DrmOutputRuntime {
             .borrow_mut()
             .push_back(CursorChange::Move(position));
         self.0.service();
+    }
+}
+
+/// Source AutoReset m_configuring guard; release even on preparation or
+/// grouped TEST_ONLY failure without changing the old native scanout.
+pub struct OutputConfigurationGuard {
+    runtime: WeakDrmOutputRuntime,
+}
+impl Drop for OutputConfigurationGuard {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.0.configuration_release_pending.set(true);
+            runtime.0.service();
+        }
     }
 }

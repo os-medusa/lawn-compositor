@@ -98,9 +98,9 @@ pub struct SceneDrawSettings {
 /// the original setPrepareCallback/setRenderCallback sequence.
 pub type FrameBindingSlot = Rc<RefCell<Option<Rc<OutputFrameBinding>>>>;
 
-pub struct SceneOutputDrawHost<T: CompositedTarget> {
+pub struct SceneOutputDrawHost {
     renderer: Rc<RefCell<EglRenderer>>,
-    target: T,
+    target: Box<dyn CompositedTarget>,
     scene: Rc<Scene>,
     binding: FrameBindingSlot,
     settings: Rc<SceneDrawSettings>,
@@ -109,8 +109,8 @@ pub struct SceneOutputDrawHost<T: CompositedTarget> {
     promoted: Vec<NodeRef>,
     composited_swapped: bool,
 }
-impl<T: CompositedTarget> SceneOutputDrawHost<T> {
-    pub fn new(
+impl SceneOutputDrawHost {
+    pub fn new<T: CompositedTarget + 'static>(
         renderer: Rc<RefCell<EglRenderer>>,
         target: T,
         scene: Rc<Scene>,
@@ -120,7 +120,7 @@ impl<T: CompositedTarget> SceneOutputDrawHost<T> {
     ) -> Self {
         Self {
             renderer,
-            target,
+            target: Box::new(target),
             scene,
             binding,
             settings,
@@ -136,7 +136,7 @@ impl<T: CompositedTarget> SceneOutputDrawHost<T> {
         }
     }
 }
-impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
+impl OutputDrawHost for SceneOutputDrawHost {
     fn begin_frame(&mut self, sample_time: i64) -> bool {
         let Some(binding) = self.binding.borrow().clone() else {
             return false;
@@ -337,6 +337,18 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
             let _ = binding.presentation_submitted(submission);
         }
     }
+    fn can_replace_composited_target(&self) -> bool {
+        true
+    }
+    fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
+        self.target = target;
+        self.composited_overlays.clear();
+    }
+    fn set_reference_white(&mut self, reference_white: i32) {
+        let mut color = self.settings.color.get();
+        color.reference_white = reference_white as f32;
+        self.settings.color.set(color);
+    }
     fn take_composited_swap(&mut self) -> bool {
         std::mem::take(&mut self.composited_swapped)
     }
@@ -344,7 +356,7 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
         self.clear_promotions();
     }
 }
-impl<T: CompositedTarget> Drop for SceneOutputDrawHost<T> {
+impl Drop for SceneOutputDrawHost {
     fn drop(&mut self) {
         self.clear_promotions();
     }
