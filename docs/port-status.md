@@ -2594,3 +2594,16 @@ The actual hardware probe and physical replacement, scene/output globals,
 DRM mode test/commit, power and display-runtime publication hooks remain
 separate source modules. Test callbacks are synthetic; no physical hotplug,
 power action or live DRM presentation is claimed.
+
+## Stage 189 — EDID identity and HDR capabilities, Night Light
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/edid.h/.cpp | src/display/edid.rs | Exact source vendor/product/serial SHA-256 identity via existing Toolkit RustCrypto hash and Latin1 descriptor trim; base checksum, bounded complete CTA extension checksum/length, HDR10 requires paired PQ+Type1 and BT.2020 RGB, optional luminance and HLG/YCC sink capability distinction. |
+| src/display/night_light.h/.cpp | src/display/night_light.rs | Source 15Hz linear animation, clamped strength, retarget from current strength, immediate equal/zero duration and real Toolkit Timer. Reuses render ColorTransform; no new renderer. |
+| src/display/hdr_state.h | src/display/hdr_state.rs | Source distinction between requested and effective HDR status and framebuffer versus physical wire/link depth. |
+| tests/edid_test.cpp, tests/night_light_test.cpp | tests/edid.rs; tests/night_light.rs | All original nine EDID and six Night Light cases, plus split metadata rejection; synthetic byte vectors/clock and native timer ownership. |
+
+DRM discovery already reads the EDID blob using the native backend;
+actual runtime snapshot and HDR/night-light output programming is pending.
+No device color mode, tint or physical HDR state was changed by these tests.
