@@ -12,6 +12,7 @@ use crate::{
         drm_output_frames::DrmOutputFrames,
         drm_output_runtime::DrmOutputRuntime,
         gbm_surface::{DrmGbmSurface, GbmSurfaceOptions},
+        output_hdr_capability::NativeHdrCapability,
         page_flip_events::DrmPageFlipSource,
         scanout_controller::ScanoutController,
         scene_output_host::{
@@ -83,6 +84,8 @@ pub struct SceneOutputBinding {
     pub runtime: DrmOutputRuntime,
     pub binding: Rc<OutputFrameBinding>,
     pub settings: Rc<SceneDrawSettings>,
+    /// Native output transport capability, not requested/effective HDR.
+    pub native_hdr: Option<NativeHdrCapability>,
 }
 impl SceneOutputBinding {
     /// Install the source callbacks before the first modeset. The runtime is
@@ -161,6 +164,7 @@ impl SceneOutputBinding {
             runtime,
             binding,
             settings,
+            native_hdr: None,
         })
     }
 }
@@ -209,6 +213,17 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
     let target = Rc::new(RefCell::new(
         EglGbmTarget::create(&egl, gbm).map_err(io::Error::other)?,
     ));
+    let native_hdr = NativeHdrCapability::probe(
+        &config,
+        options.foreign_renderer,
+        &mut *context
+            .renderer
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?,
+    );
+    let mut color = settings.color.get();
+    color.peak_luminance = native_hdr.peak_luminance;
+    settings.color.set(color);
     let primary = config.primary_plane_id;
     let crtc = config.scanout.crtc_id;
     let controller = ScanoutController::new(importer.clone(), config.scanout);
@@ -227,7 +242,7 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
         move || session_active(),
     );
     driver.install_cursor(DrmCursor::create(cursor_device, crtc));
-    SceneOutputBinding::new(
+    let mut bound = SceneOutputBinding::new(
         driver,
         GbmCompositedTarget::new(target, importer, primary),
         context,
@@ -235,5 +250,7 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
         settings,
         callbacks,
         secure_scanout,
-    )
+    )?;
+    bound.native_hdr = Some(native_hdr);
+    Ok(bound)
 }

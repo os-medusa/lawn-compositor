@@ -356,6 +356,9 @@ impl ScanoutController {
             }
         }
     }
+    pub fn needs_sdr_reset(&self) -> bool {
+        DrmHdrProperties::needs_sdr_reset(&self.config.connector_properties)
+    }
     pub fn supports_color_transform(&self) -> bool {
         let props = &self.config.crtc_properties;
         !self.color_rejected

@@ -3039,3 +3039,14 @@ refresh and live hardware remain unverified.
 
 Physical cursor hardware and full native output router/shell installation
 remain pending.
+
+## Stage 226 — Source native HDR capability and inherited SDR reset
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (constructor, hdrFormats, supportsHdr) | src/backend/drm/output_hdr_capability.rs; src/display/native_scene_output.rs | Source EDID sink capability and rounded peak, native connector property gates, exact preferred 10-bit primary formats, actual EGL ten-bit target/managed-color checks; foreign or disabled outputs refuse. Bound native output exposes capability for DisplayRuntime without enabling HDR. |
+| Source inherited HDR reset on first SDR modeset | src/backend/drm/scanout_controller.rs; drm_output_frames.rs | Reuse original native connector-property reset policy; effective HDR remains false, first valid SDR modeset clears inherited signaling and later flips do not repeat it. |
+| Native regression | tests/drm_output_discovery.rs; tests/drm_framebuffer.rs | Real typed DRM snapshots and CTA EDID vectors, controlled EGL eligibility and managed-color checks, exact first-mode connector properties through controlled KMS and subsequent flip. |
+
+Physical HDR transport, device configuration transactions and actual Night
+Light/session owner remain pending.

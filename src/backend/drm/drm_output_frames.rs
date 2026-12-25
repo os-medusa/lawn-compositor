@@ -143,6 +143,7 @@ impl DrmOutputFrames {
         })
         .expect("positive mode period");
         scheduler.set_max_pending_frames(2);
+        let inherited_hdr_reset = controller.needs_sdr_reset().then_some(0);
         Self {
             controller,
             cursor: None,
@@ -176,7 +177,7 @@ impl DrmOutputFrames {
             secure_scanout: false,
             color_transform: ColorTransform::default(),
             untinted_repaints: 0,
-            hdr_metadata: None,
+            hdr_metadata: inherited_hdr_reset,
             hdr_failures: 0,
             flip_timeout: SECOND,
             timeout_deadline: None,

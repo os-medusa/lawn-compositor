@@ -4354,3 +4354,41 @@ fn source_effective_hdr_modeset_clears_cursor_plane_even_when_cursor_owned() {
     assert!(cursor.sets.borrow().is_empty());
     f.flip(1, 1);
 }
+
+#[test]
+fn source_inherited_hdr_signaling_is_cleared_on_first_sdr_modeset_without_claiming_hdr() {
+    use lawn_compositor::backend::drm::drm_properties::Property;
+    let mut config = commit_config();
+    config.connector_properties.insert_property(
+        "HDR_OUTPUT_METADATA",
+        Property {
+            id: 300,
+            value: 101,
+            flags: drm_ffi::DRM_MODE_PROP_BLOB,
+            ..Default::default()
+        },
+    );
+    config.connector_properties.insert_property(
+        "Colorspace",
+        Property {
+            id: 301,
+            value: 9,
+            flags: drm_ffi::DRM_MODE_PROP_ENUM,
+            enums: BTreeMap::from([("Default".into(), 2), ("BT2020_RGB".into(), 9)]),
+            ..Default::default()
+        },
+    );
+    let mut f = OutputFixture::with_config(true, true, None, config);
+    f.enable();
+    assert!(!f.host.color_requests[0].1);
+    let first = &commits(&f.device)[0].0;
+    assert_eq!(prop(first, CONNECTOR, 300), Some(0));
+    assert_eq!(prop(first, CONNECTOR, 301), Some(2));
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    let next = commits(&f.device);
+    assert_eq!(prop(&next[1].0, CONNECTOR, 300), None);
+    assert_eq!(prop(&next[1].0, CONNECTOR, 301), None);
+    f.flip(2, 2);
+}

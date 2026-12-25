@@ -489,3 +489,78 @@ fn source_drm_device_key_canonical_sysfs_or_native_path() {
     assert_eq!(device_key_in(&class, "/dev/dri/card5"), "/dev/dri/card5");
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn source_hdr_output_capability_uses_sink_properties_primary_formats_and_actual_egl_gate() {
+    use lawn_compositor::backend::drm::output_hdr_capability::NativeHdrCapability;
+    let mut s = snapshot();
+    let mut edid = vec![0u8; 128];
+    edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+    edid[126] = 1;
+    edid[127] = 0u8.wrapping_sub(edid[..127].iter().copied().fold(0u8, u8::wrapping_add));
+    let mut cta = vec![0u8; 128];
+    cta[..4].copy_from_slice(&[2, 3, 14, 0]);
+    cta[4..14].copy_from_slice(&[0xe3, 0x05, 0x80, 0, 0xe5, 0x06, 0x04, 0x01, 0xa0, 0x80]);
+    cta[127] = 0u8.wrapping_sub(cta[..127].iter().copied().fold(0u8, u8::wrapping_add));
+    edid.extend(cta);
+    s.connectors[0].edid = edid;
+    let props = &mut s.connectors[0].properties;
+    props.insert_property(
+        "HDR_OUTPUT_METADATA",
+        Property {
+            id: 70,
+            flags: drm_ffi::DRM_MODE_PROP_BLOB,
+            ..Default::default()
+        },
+    );
+    props.insert_property(
+        "Colorspace",
+        Property {
+            id: 71,
+            flags: drm_ffi::DRM_MODE_PROP_ENUM,
+            value: 0,
+            enums: BTreeMap::from([("Default".into(), 0), ("BT2020_RGB".into(), 9)]),
+            ..Default::default()
+        },
+    );
+    props.insert_property(
+        "max bpc",
+        Property {
+            id: 72,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE,
+            value: 8,
+            range: Some((8, 12)),
+            ..Default::default()
+        },
+    );
+    let xrgb = Fourcc::Xrgb2101010 as u32;
+    let argb = Fourcc::Argb2101010 as u32;
+    let xbgr = Fourcc::Xbgr2101010 as u32;
+    let abgr = Fourcc::Abgr2101010 as u32;
+    let primary = s.planes.iter_mut().find(|p| p.id == 2000).unwrap();
+    for format in [xrgb, argb, xbgr, abgr] {
+        primary.formats.insert(format, vec![0]);
+    }
+    let mut result = discover_outputs(&s, &[], XRGB, 0, true);
+    let config = &mut result.outputs[0];
+    let cap = NativeHdrCapability::probe_with(config, false, |f| f == xrgb || f == xbgr)
+        .with_managed_color(|| true);
+    assert_eq!(cap.formats, [xrgb, xbgr]);
+    assert!(cap.supported);
+    assert_eq!(cap.peak_luminance, 1600.);
+    assert!(
+        !NativeHdrCapability::probe_with(config, false, |_| true)
+            .with_managed_color(|| false)
+            .supported
+    );
+    assert!(
+        NativeHdrCapability::probe_with(config, true, |_| panic!("foreign renderer"))
+            .formats
+            .is_empty()
+    );
+    config.allow_hdr = false;
+    assert_eq!(
+        NativeHdrCapability::probe_with(config, false, |_| panic!("probing disabled")),
+        NativeHdrCapability::default()
+    );
+}
