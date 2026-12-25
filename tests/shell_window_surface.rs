@@ -227,3 +227,126 @@ fn source_shell_popup_role_grab_reposition_nested_hide_and_parent_teardown() {
         })
         .unwrap();
 }
+
+#[test]
+fn source_shell_embedded_window_geometry_scale_and_activation_observation() {
+    use lawn_compositor::compositor::output_scale::OutputScale;
+    use lawn_toolkit::ui::{
+        embedded_window::EmbeddedWindow,
+        geometry::{PointF, RectF, SizeF},
+        popup_placement::{PopupAnchor, PopupPlacement},
+    };
+    use std::cell::RefCell;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let (mut parent, mut popup, borrowed) = dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 800, 600));
+            manager.set_output_scale(t, OutputScale::from_numerator(180).unwrap());
+            let mut parent = ShellWindowSurface::new(
+                t,
+                dispatcher.clone(),
+                manager.clone(),
+                10,
+                WindowRole::Normal,
+            )
+            .unwrap();
+            parent.set_output(t, "unknown-output-falls-back-to-first".into());
+            parent.set_geometry(t, Rect::new(100, 100, 200, 100));
+            assert_eq!(
+                parent.embedded_window().borrow().size(),
+                SizeF {
+                    width: 200.,
+                    height: 100.
+                }
+            );
+            assert_eq!(parent.embedded_window().borrow().scale(), 1.5);
+            assert_eq!(parent.embedded_window().borrow().pixel_width(), 300);
+            assert_eq!(parent.embedded_window().borrow().pixel_height(), 150);
+            let buf: Rc<dyn SurfaceBuffer> =
+                ShellBitmapBuffer::new(Bitmap::new(300, 150, Format::Argb32Premultiplied));
+            parent.set_buffer(t, buf, &Region::default());
+            parent.show(t);
+            parent.activate(t);
+            assert!(parent.embedded_window().borrow().is_active());
+            manager.activation().activate(t, None);
+            assert!(!parent.embedded_window().borrow().is_active());
+            parent.activate(t);
+            assert!(parent.embedded_window().borrow().is_active());
+            let placement = PopupPlacement {
+                anchor_rect: RectF {
+                    x: 10.4,
+                    y: 20.4,
+                    width: 1.,
+                    height: 1.,
+                },
+                anchor: PopupAnchor::BottomRight,
+                gravity: PopupAnchor::BottomRight,
+                offset: PointF::default(),
+                slide: false,
+                flip_x: false,
+                flip_y: false,
+                resize: false,
+            };
+            let borrowed = Rc::new(RefCell::new(EmbeddedWindow::popup(20, 10, placement, true)));
+            borrowed.borrow_mut().set_size(SizeF {
+                width: 80.4,
+                height: 60.6,
+            });
+            let mut popup =
+                ShellWindowSurface::new_embedded_popup(t, &parent, 20, borrowed.clone()).unwrap();
+            assert!(Rc::ptr_eq(popup.embedded_window(), &borrowed));
+            assert_eq!(
+                borrowed.borrow().popup_geometry(),
+                RectF {
+                    x: 11.,
+                    y: 21.,
+                    width: 80.,
+                    height: 61.
+                }
+            );
+            assert_eq!(borrowed.borrow().scale(), 1.5);
+            assert_eq!(borrowed.borrow().pixel_width(), 120);
+            let buf: Rc<dyn SurfaceBuffer> =
+                ShellBitmapBuffer::new(Bitmap::new(120, 92, Format::Argb32Premultiplied));
+            popup.set_buffer(t, buf, &Region::default());
+            popup.show(t);
+            assert!(popup.window().is_some());
+            (parent, popup, borrowed)
+        })
+        .unwrap();
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_scale(t, OutputScale::from_numerator(240).unwrap());
+            assert_eq!(parent.embedded_window().borrow().scale(), 2.);
+            assert_eq!(borrowed.borrow().scale(), 2.);
+            assert_eq!(borrowed.borrow().pixel_width(), 160);
+            borrowed.borrow_mut().set_size(SizeF {
+                width: 50.6,
+                height: 39.4,
+            });
+            assert_eq!(popup.place_embedded(t), Some(Rect::new(11, 21, 51, 39)));
+            assert_eq!(
+                borrowed.borrow().size(),
+                SizeF {
+                    width: 51.,
+                    height: 39.
+                }
+            );
+            assert_eq!(borrowed.borrow().pixel_width(), 102);
+            parent.hide(t);
+            assert!(!parent.embedded_window().borrow().is_active());
+            assert!(!popup.shown());
+            parent.show(t);
+            parent.activate(t);
+            assert!(parent.embedded_window().borrow().is_active());
+        })
+        .unwrap();
+}

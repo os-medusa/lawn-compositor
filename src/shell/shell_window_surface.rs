@@ -14,8 +14,10 @@ use crate::{
     wm::{
         shell_surface::{PopupGrabClient, Role, ShellSurface},
         types::{FocusPolicy, PanelBehavior, ScreenEdge, WindowRole},
-        window::Window,
-        window_manager::{ShellWindowMetadata, WindowManager},
+        window::{Window, WindowObserverId},
+        window_manager::{ManagerObserverId, OutputArea, ShellWindowMetadata, WindowManager},
+        window_manager_observer::WindowManagerObserver,
+        window_observer::WindowObserver,
     },
 };
 use lawn_toolkit::{
@@ -23,7 +25,12 @@ use lawn_toolkit::{
         geometry::{Point, Rect, RectF, Size},
         region::Region,
     },
-    ui::{path::Path, popup_placement::PopupPlacement},
+    ui::{
+        embedded_window::EmbeddedWindow,
+        geometry::{RectF as UiRectF, SizeF},
+        path::Path,
+        popup_placement::PopupPlacement,
+    },
 };
 use std::{
     cell::{Cell, RefCell},
@@ -32,12 +39,94 @@ use std::{
 
 // The source ShellWindow popup list is distinct from the native role chain:
 // hiding a host also clears the attached buffers and logical visibility.
-struct Visibility {
+struct ShellWindowState {
     surface: SurfaceId,
     shown: Cell<bool>,
-    children: RefCell<Vec<Weak<Visibility>>>,
+    children: RefCell<Vec<Weak<ShellWindowState>>>,
+    embedded: Rc<RefCell<EmbeddedWindow>>,
+    parent: Option<Weak<ShellWindowState>>,
+    position: Cell<Point>,
+    output_name: RefCell<String>,
+    manager: Weak<WindowManager>,
+    observed: RefCell<Option<(Weak<Window>, WindowObserverId)>>,
 }
-impl Visibility {
+impl ShellWindowState {
+    fn new(
+        surface: SurfaceId,
+        embedded: Rc<RefCell<EmbeddedWindow>>,
+        manager: &Rc<WindowManager>,
+        parent: Option<&Rc<Self>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            surface,
+            shown: Cell::new(false),
+            children: RefCell::default(),
+            embedded,
+            parent: parent.map(Rc::downgrade),
+            position: Cell::new(Point::default()),
+            output_name: RefCell::default(),
+            manager: Rc::downgrade(manager),
+            observed: RefCell::default(),
+        })
+    }
+    fn update_scale(&self, outputs: &[OutputArea]) {
+        let output_name = self.output_name.borrow();
+        let output = if self.parent.is_none() && !output_name.is_empty() {
+            outputs.iter().find(|output| output.name == *output_name)
+        } else {
+            outputs
+                .iter()
+                .find(|output| output.bounds.contains(self.position.get()))
+        }
+        .or_else(|| outputs.first());
+        let scale = output.map(|output| output.scale).unwrap_or_else(|| {
+            self.parent
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|parent| parent.embedded.borrow().scale())
+                .unwrap_or(1.)
+        });
+        drop(output_name);
+        self.embedded.borrow_mut().set_scale(scale);
+        let children = self.children.borrow().clone();
+        for child in children.into_iter().filter_map(|child| child.upgrade()) {
+            child.update_scale(outputs);
+        }
+    }
+    fn refresh_scale(&self) {
+        if let Some(manager) = self.manager.upgrade() {
+            self.update_scale(&manager.output_areas());
+        }
+    }
+    fn detach_observed(&self) {
+        if let Some((weak, id)) = self.observed.borrow_mut().take() {
+            if let Some(window) = weak.upgrade() {
+                window.remove_observer(id);
+            }
+        }
+    }
+    fn clear_observed(&self) {
+        self.detach_observed();
+        self.embedded.borrow_mut().set_active(false);
+    }
+    fn observe(self: &Rc<Self>, window: Option<Rc<Window>>) {
+        let old = self
+            .observed
+            .borrow()
+            .as_ref()
+            .and_then(|(weak, _)| weak.upgrade());
+        if old.as_ref().map(|w| w.id()) == window.as_ref().map(|w| w.id()) {
+            return;
+        }
+        self.detach_observed();
+        let active = window.as_ref().is_some_and(|w| w.is_active());
+        if let Some(window) = window {
+            let observer: Rc<dyn WindowObserver> = self.clone();
+            let id = window.add_observer(&observer);
+            self.observed.replace(Some((Rc::downgrade(&window), id)));
+        }
+        self.embedded.borrow_mut().set_active(active);
+    }
     fn hide_children(&self, t: &mut SurfaceHierarchy) {
         let children = self.children.borrow().clone();
         for child in children.into_iter().filter_map(|child| child.upgrade()) {
@@ -56,6 +145,41 @@ impl Visibility {
     }
 }
 
+impl WindowObserver for ShellWindowState {
+    fn on_window_activation_changed(
+        &self,
+        _: &mut SurfaceHierarchy,
+        window: &Window,
+        active: bool,
+    ) {
+        if self
+            .observed
+            .borrow()
+            .as_ref()
+            .and_then(|(weak, _)| weak.upgrade())
+            .is_some_and(|w| w.id() == window.id())
+        {
+            self.embedded.borrow_mut().set_active(active);
+        }
+    }
+    fn on_window_destroying(&self, _: &mut SurfaceHierarchy, window: &Window) {
+        if self
+            .observed
+            .borrow()
+            .as_ref()
+            .and_then(|(weak, _)| weak.upgrade())
+            .is_some_and(|w| w.id() == window.id())
+        {
+            self.clear_observed();
+        }
+    }
+}
+impl WindowManagerObserver for ShellWindowState {
+    fn on_outputs_changed(&self, _: &mut SurfaceHierarchy) {
+        self.refresh_scale();
+    }
+}
+
 pub struct ShellWindowSurface {
     dispatcher: SurfaceDispatcher,
     manager: Rc<WindowManager>,
@@ -64,8 +188,8 @@ pub struct ShellWindowSurface {
     zone_token: u64,
     metadata: ShellWindowMetadata,
     size: Size,
-    visibility: Rc<Visibility>,
-    parent: Option<Weak<Visibility>>,
+    state: Rc<ShellWindowState>,
+    output_observer: Option<ManagerObserverId>,
     grab: bool,
     dialog: bool,
     under_parent: bool,
@@ -102,6 +226,15 @@ impl ShellWindowSurface {
             ..Default::default()
         };
         manager.set_shell_metadata(t, surface, metadata.clone());
+        let state = ShellWindowState::new(
+            surface,
+            Rc::new(RefCell::new(EmbeddedWindow::new(zone_token))),
+            &manager,
+            None,
+        );
+        let observer: Rc<dyn WindowManagerObserver> = state.clone();
+        let output_observer = manager.add_observer(&observer);
+        state.refresh_scale();
         Some(Self {
             dispatcher,
             manager,
@@ -110,12 +243,8 @@ impl ShellWindowSurface {
             zone_token,
             metadata,
             size: Size::default(),
-            visibility: Rc::new(Visibility {
-                surface,
-                shown: Cell::new(false),
-                children: RefCell::default(),
-            }),
-            parent: None,
+            state,
+            output_observer: Some(output_observer),
             grab: false,
             dialog: false,
             under_parent: false,
@@ -131,9 +260,38 @@ impl ShellWindowSurface {
         requested: Size,
         grab: bool,
     ) -> Option<Self> {
+        let parent_id = parent.state.embedded.borrow().id();
+        let mut embedded = EmbeddedWindow::popup(zone_token, parent_id, placement, grab);
+        embedded.set_size(SizeF {
+            width: f64::from(requested.width),
+            height: f64::from(requested.height),
+        });
+        Self::new_embedded_popup(t, parent, zone_token, Rc::new(RefCell::new(embedded)))
+    }
+    /// The embedded toolkit supplies popup state and owns the real popup view.
+    pub fn new_embedded_popup(
+        t: &mut SurfaceHierarchy,
+        parent: &Self,
+        zone_token: u64,
+        embedded: Rc<RefCell<EmbeddedWindow>>,
+    ) -> Option<Self> {
         if zone_token == 0 {
             return None;
         }
+        let (placement, requested, grab) = {
+            let w = embedded.borrow();
+            if w.popup_parent() != Some(parent.state.embedded.borrow().id()) {
+                return None;
+            }
+            (
+                w.popup_placement(),
+                Size::new(
+                    (w.size().width.round() as i32).max(1),
+                    (w.size().height.round() as i32).max(1),
+                ),
+                w.is_grabbing_popup(),
+            )
+        };
         let dispatcher = parent.dispatcher.clone();
         let manager = parent.manager.clone();
         let surface = t.create_surface();
@@ -152,18 +310,24 @@ impl ShellWindowSurface {
             t.destroy_surface(surface);
             return None;
         }
-        let visibility = Rc::new(Visibility {
-            surface,
-            shown: Cell::new(false),
-            children: RefCell::default(),
-        });
+        let state = ShellWindowState::new(surface, embedded, &manager, Some(&parent.state));
         parent
-            .visibility
+            .state
             .children
             .borrow_mut()
-            .push(Rc::downgrade(&visibility));
-        let mut metadata = ShellWindowMetadata::default();
-        metadata.position = parent.role.absolute_origin() + bounds.top_left();
+            .push(Rc::downgrade(&state));
+        let metadata = ShellWindowMetadata {
+            position: parent.role.absolute_origin() + bounds.top_left(),
+            ..Default::default()
+        };
+        state.position.set(metadata.position);
+        state.refresh_scale();
+        state.embedded.borrow_mut().set_popup_geometry(UiRectF {
+            x: f64::from(bounds.x()),
+            y: f64::from(bounds.y()),
+            width: f64::from(bounds.width()),
+            height: f64::from(bounds.height()),
+        });
         Some(Self {
             dispatcher,
             manager,
@@ -172,13 +336,29 @@ impl ShellWindowSurface {
             zone_token,
             metadata,
             size: bounds.size(),
-            visibility,
-            parent: Some(Rc::downgrade(&parent.visibility)),
+            state,
+            output_observer: None,
             grab,
             dialog: false,
             under_parent: false,
             buffer: None,
         })
+    }
+    pub fn embedded_window(&self) -> &Rc<RefCell<EmbeddedWindow>> {
+        &self.state.embedded
+    }
+    pub fn place_embedded(&mut self, t: &mut SurfaceHierarchy) -> Option<Rect> {
+        let (placement, requested) = {
+            let w = self.state.embedded.borrow();
+            (
+                w.popup_placement(),
+                Size::new(
+                    (w.size().width.round() as i32).max(1),
+                    (w.size().height.round() as i32).max(1),
+                ),
+            )
+        };
+        self.place(t, placement, requested)
     }
     pub fn is_popup(&self) -> bool {
         self.role.role() == Role::Popup
@@ -194,7 +374,7 @@ impl ShellWindowSurface {
         requested: Size,
     ) -> Option<Rect> {
         let parent = self.role.popup_parent().filter(|_| self.is_popup())?;
-        self.parent.as_ref()?.upgrade()?;
+        self.state.parent.as_ref()?.upgrade()?;
         let bounds = place_popup(
             placement,
             Size::new(requested.width.max(1), requested.height.max(1)),
@@ -203,6 +383,17 @@ impl ShellWindowSurface {
         );
         self.role.reposition(t, bounds);
         self.metadata.position = parent.absolute_origin() + bounds.top_left();
+        self.state.position.set(self.metadata.position);
+        self.state.refresh_scale();
+        self.state
+            .embedded
+            .borrow_mut()
+            .set_popup_geometry(UiRectF {
+                x: f64::from(bounds.x()),
+                y: f64::from(bounds.y()),
+                width: f64::from(bounds.width()),
+                height: f64::from(bounds.height()),
+            });
         if self.size != bounds.size() {
             self.size = bounds.size();
             if self.shown() {
@@ -246,7 +437,7 @@ impl ShellWindowSurface {
         )
     }
     pub fn shown(&self) -> bool {
-        self.visibility.shown.get()
+        self.state.shown.get()
     }
     fn apply_metadata(&self, t: &mut SurfaceHierarchy) {
         if !self.is_popup() {
@@ -263,8 +454,10 @@ impl ShellWindowSurface {
         self.apply_metadata(t);
     }
     pub fn set_output(&mut self, t: &mut SurfaceHierarchy, name: String) {
+        self.state.output_name.replace(name.clone());
         self.metadata.output_name = name;
         self.apply_metadata(t);
+        self.state.refresh_scale();
     }
     pub fn set_parent_window(&mut self, t: &mut SurfaceHierarchy, id: u64) {
         self.metadata.parent_window = id;
@@ -285,12 +478,18 @@ impl ShellWindowSurface {
         self.metadata.position = position;
         self.metadata.has_position = true;
         self.apply_metadata(t);
+        self.state.position.set(position);
+        self.state.refresh_scale();
     }
     pub fn set_size(&mut self, t: &mut SurfaceHierarchy, size: Size) {
         if self.size == size || self.is_popup() {
             return;
         }
         self.size = size;
+        self.state.embedded.borrow_mut().set_size(SizeF {
+            width: f64::from(size.width),
+            height: f64::from(size.height),
+        });
         if self.dialog {
             self.update_size_limits();
         }
@@ -437,18 +636,22 @@ impl ShellWindowSurface {
     pub fn show(&mut self, t: &mut SurfaceHierarchy) {
         if self.shown()
             || self.size.is_empty()
-            || self.parent.as_ref().is_some_and(|p| p.upgrade().is_none())
+            || self
+                .state
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.upgrade().is_none())
         {
             return;
         }
-        self.visibility.shown.set(true);
+        self.state.shown.set(true);
         if self.grab {
             self.role.grab(t, PopupGrabClient::Shell);
         }
         self.commit(t);
     }
     pub fn hide(&mut self, t: &mut SurfaceHierarchy) {
-        self.visibility.hide(t);
+        self.state.hide(t);
         self.observe_window(t);
     }
     fn commit(&self, t: &mut SurfaceHierarchy) {
@@ -468,26 +671,32 @@ impl ShellWindowSurface {
         self.observe_window(t);
     }
     fn observe_window(&self, t: &mut SurfaceHierarchy) {
-        if let Some(w) = self.window() {
+        let window = self.window();
+        if let Some(w) = &window {
             w.set_under_panel(t, self.under_parent);
         }
+        self.state.observe(window);
     }
 }
 impl Drop for ShellWindowSurface {
     fn drop(&mut self) {
         let manager = self.manager.clone();
+        if let Some(observer) = self.output_observer.take() {
+            manager.remove_observer(observer);
+        }
+        self.state.detach_observed();
         let surface = self.surface;
         let token = self.zone_token;
         let role = self.role.clone();
-        let visibility = self.visibility.clone();
-        if let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade) {
+        let state = self.state.clone();
+        if let Some(parent) = self.state.parent.as_ref().and_then(Weak::upgrade) {
             parent
                 .children
                 .borrow_mut()
-                .retain(|child| !child.ptr_eq(&Rc::downgrade(&visibility)));
+                .retain(|child| !child.ptr_eq(&Rc::downgrade(&state)));
         }
         self.dispatcher.mutate_when_idle(move |t| {
-            visibility.hide_children(t);
+            state.hide_children(t);
             manager.clear_exclusive_zone(t, token);
             manager.clear_shell_metadata(t, surface);
             role.shutdown(t);

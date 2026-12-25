@@ -2282,3 +2282,17 @@ scale, popup role lifecycle, input and window observation are still separate.
 Native close callbacks are exposed as before; actual toolkit popup dismissal
 callback routing and EmbeddedWindow geometry, output scale, real producer and
 render scheduling are not yet connected.
+
+## Stage 165 — Toolkit EmbeddedWindow state and native scale/activation
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_window.cpp (owned toplevel toolkit window, borrowed popup window, setSize, place/setPopupBounds) | src/shell/shell_window_surface.rs | Owns the real pinned Lawn Toolkit EmbeddedWindow state. Accepts an existing popup EmbeddedWindow with its original placement, grabbing flag and rounded size, writes parent-relative popup geometry back to that same instance. |
+| src/shell/shell_window.cpp (updateScale, observeWindow, onWindowActivationChanged/onWindowDestroying) | src/shell/shell_window_surface.rs | Real manager output observer selects named output or containing output, first-output fallback and parent/default scale; propagates to popup descendants using actual EmbeddedWindow scale and backing pixel dimensions. Actual native Window observer tracks activation and destruction with weak lifetime and observer removal. |
+| Native EmbeddedWindow state regression | tests/shell_window_surface.rs | Exact same borrowed popup instance, fractional geometry rounding, logical dimensions and real Toolkit DPR changes 1.5→2, output-name fallback, native activation/deactivation, hide and remap. |
+
+The pinned Toolkit EmbeddedWindow is host state, not a native GPUI producer;
+it does not yet expose source setScreenSize. Actual host layout/draw/input,
+toolkit dismissal callbacks, native frame scheduling and empty PanelBuffer
+resize commits remain to be connected; native WindowManager remains single
+output in this slice.
