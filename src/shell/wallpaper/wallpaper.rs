@@ -25,6 +25,10 @@ use crate::{
         wallpaper_node::{Gradient, WallpaperNode},
         wallpaper_picture::WallpaperPicture,
     },
+    session::{
+        session_controller::{SessionController, SessionObserverId},
+        session_state::{SessionObserver, SessionState},
+    },
     wm::{
         window::Window,
         window_manager::{ManagerObserverId, WindowManager},
@@ -321,6 +325,7 @@ pub struct Wallpaper {
     managed_root: PathBuf,
     location_settings: PathBuf,
     phases: RefCell<Option<Phases>>,
+    session: RefCell<Option<(Weak<SessionController>, SessionObserverId)>>,
     sleeping: Cell<bool>,
     dark: Cell<bool>,
     screens: RefCell<Vec<Rc<RefCell<Screen>>>>,
@@ -394,6 +399,7 @@ impl Wallpaper {
                 location_settings
             },
             phases: RefCell::default(),
+            session: RefCell::default(),
             sleeping: Cell::new(false),
             dark: Cell::new(false),
             screens: RefCell::default(),
@@ -669,6 +675,50 @@ impl Wallpaper {
         next.path = phase;
         self.apply_phase(next, force);
     }
+    /// Source followSession: register the exact shared desktop loader and
+    /// observe sleep/resume without changing the selected cover.
+    pub fn follow_session(&self, session: Option<&Rc<SessionController>>) {
+        let previous = self
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|(weak, _)| weak.upgrade());
+        if previous
+            .as_ref()
+            .zip(session)
+            .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+        {
+            return;
+        }
+        if let Some((weak, id)) = self.session.borrow_mut().take()
+            && let Some(old) = weak.upgrade()
+        {
+            old.remove_observer(id);
+            if let Some(secure) = old.secure_container() {
+                secure.set_picture_loader(None);
+            }
+        }
+        let Some(session) = session else {
+            return;
+        };
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        if let Some(secure) = session.secure_container() {
+            let weak = self.this.clone();
+            secure.set_picture_loader(Some(Rc::new(move |path, size, device_size, done| {
+                weak.upgrade()
+                    .and_then(|wallpaper| wallpaper.load_picture(path, size, device_size, done))
+            })));
+            if self.phases.borrow().is_some() {
+                secure.refresh_shared_picture(&self.selection().path);
+            }
+        }
+        self.set_sleeping(session.is_sleeping());
+        let observer: Rc<dyn SessionObserver> = this;
+        let id = session.add_observer(&observer);
+        self.session.replace(Some((Rc::downgrade(session), id)));
+    }
     pub fn set_sleeping(&self, sleeping: bool) {
         self.sleeping.set(sleeping);
         if sleeping {
@@ -693,7 +743,16 @@ impl Wallpaper {
             self.reload(&screen);
         }
         if self.phases.borrow().is_some() {
-            self.shared_picture_changed.emit(self.selection().path);
+            let selected = self.selection().path;
+            let session = self
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|(weak, _)| weak.upgrade());
+            if let Some(secure) = session.and_then(|session| session.secure_container()) {
+                secure.refresh_shared_picture(&selected);
+            }
+            self.shared_picture_changed.emit(selected);
         }
         self.background_changed.emit(());
     }
@@ -1093,8 +1152,15 @@ impl WindowManagerObserver for Wallpaper {
         self.update_fallback_outputs(t);
     }
 }
+impl SessionObserver for Wallpaper {
+    fn on_session_state_changed(&self, _: SessionState) {}
+    fn on_session_sleeping_changed(&self, sleeping: bool) {
+        self.set_sleeping(sleeping);
+    }
+}
 impl Drop for Wallpaper {
     fn drop(&mut self) {
+        self.follow_session(None);
         if let Some(observer) = self.observer.take() {
             self.manager.remove_observer(observer);
         }

@@ -555,7 +555,11 @@ fn source_managed_local_location_watch_and_resume() {
 
 #[test]
 fn source_secure_shield_shared_desktop_still_updates_without_rebuilding_auth() {
-    use lawn_compositor::session::secure_container::{SecureContainer, SecureOutput};
+    use lawn_compositor::session::{
+        secure_container::{SecureContainer, SecureOutput},
+        session_controller::SessionController,
+        session_state::SessionState,
+    };
     use lawn_toolkit::ui::theme::Theme;
     let f = Fixture::new();
     let cover = bundle(&f, 'e', "a\tlight\t0\na\tdark\t1\n", false);
@@ -579,26 +583,19 @@ fn source_secure_shield_shared_desktop_still_updates_without_rebuilding_auth() {
         .add_child(lawn_compositor::scene::node::Node::new("secure"))
         .unwrap();
     let secure = SecureContainer::with_settings(root.clone(), f.main.event_loop(), settings);
-    let weak = Rc::downgrade(&wallpaper);
-    secure.set_picture_loader(Some(Rc::new(move |path, size, device, callback| {
-        weak.upgrade()
-            .and_then(|wallpaper| wallpaper.load_picture(path, size, device, callback))
-    })));
-    let weak = Rc::downgrade(&secure);
-    let _sub = wallpaper.shared_picture_changed.connect(move |path| {
-        if let Some(secure) = weak.upgrade() {
-            secure.refresh_shared_picture(&path);
-        }
-    });
-    secure.set_outputs(vec![SecureOutput {
+    let session = SessionController::new(Some(secure.clone()), None, SessionState::Active);
+    wallpaper.follow_session(Some(&session));
+    session.set_outputs(vec![SecureOutput {
         name: "panel".into(),
         bounds: Rect::new(0, 0, 144, 96),
         scale: 1.,
         primary: true,
         pixel_size: Size::new(144, 96),
     }]);
-    secure.set_blocked(true);
-    secure.set_covered(true, false);
+    assert!(session.request_lock());
+    secure.finish_transition();
+    session.notify_output_presented("panel");
+    assert_eq!(session.state(), SessionState::Locked);
     let auth = secure.auth_container();
     let auth_child = auth
         .with(|node| {
@@ -621,8 +618,15 @@ fn source_secure_shield_shared_desktop_still_updates_without_rebuilding_auth() {
     };
     f.until(|| shares(0));
     assert!(secure.wallpaper_image("panel").is_null());
+    session.set_sleeping(true);
     wallpaper.set_theme(&Theme::dark());
+    assert_eq!(
+        wallpaper.background().path,
+        cover.with_file_name("still-0000.jpg")
+    );
+    session.set_sleeping(false);
     f.until(|| shares(2));
+    assert_eq!(session.state(), SessionState::Locked);
     assert_eq!(secure.picture(), cover);
     assert_eq!(
         shield.with(|n| n.children()[0].clone()).unwrap(),
@@ -637,8 +641,13 @@ fn source_secure_shield_shared_desktop_still_updates_without_rebuilding_auth() {
         shield.with(|n| n.children()[0].clone()).unwrap(),
         first_node
     );
-    secure.set_blocked(false);
+    assert!(session.request_unlock());
+    secure.finish_transition();
+    session.notify_output_presented("panel");
+    assert_eq!(session.state(), SessionState::Active);
     assert!(!root.with(|n| n.is_visible()).unwrap());
+    wallpaper.follow_session(None);
+    assert!(secure.picture_loader().is_none());
 }
 
 #[test]

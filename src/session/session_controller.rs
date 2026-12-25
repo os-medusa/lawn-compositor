@@ -1,0 +1,257 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+// Original session transition and output presentation barrier. This state
+// owner is not an authenticator: only the authorized session UI may request
+// an unlock, and the compositor must feed actual settled presentation events.
+use super::{
+    secure_container::{SecureContainer, SecureOutput},
+    session_state::{SessionObserver, SessionState},
+};
+use crate::{
+    compositor::sub_surface::SurfaceId,
+    input::{event_sink::EventSink, session_gate::SessionGate},
+    scene::node::NodeRef,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::{Rc, Weak},
+};
+pub trait SessionDelegate {
+    fn on_session_blocked(&self) {}
+    fn on_session_unblocked(&self) {}
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionObserverId(u64);
+struct Observer {
+    id: SessionObserverId,
+    observer: Weak<dyn SessionObserver>,
+}
+pub struct SessionController {
+    secure: Option<Rc<SecureContainer>>,
+    delegate: Option<Rc<dyn SessionDelegate>>,
+    auth_input: RefCell<Option<Weak<dyn EventSink>>>,
+    observers: RefCell<Vec<Observer>>,
+    next_observer: Cell<u64>,
+    presented: RefCell<BTreeSet<String>>,
+    state: Cell<SessionState>,
+    unlocking_from: Cell<SessionState>,
+    sleeping: Cell<bool>,
+}
+impl SessionController {
+    pub fn new(
+        secure: Option<Rc<SecureContainer>>,
+        delegate: Option<Rc<dyn SessionDelegate>>,
+        initial: SessionState,
+    ) -> Rc<Self> {
+        let controller = Rc::new(Self {
+            secure,
+            delegate,
+            auth_input: RefCell::default(),
+            observers: RefCell::default(),
+            next_observer: Cell::new(1),
+            presented: RefCell::default(),
+            state: Cell::new(initial),
+            unlocking_from: Cell::new(SessionState::Locked),
+            sleeping: Cell::new(false),
+        });
+        if let Some(secure) = &controller.secure {
+            secure.set_blocked(initial.is_blocked());
+            secure.set_covered(initial.is_blocked(), false);
+        }
+        if initial.is_blocked()
+            && let Some(delegate) = &controller.delegate
+        {
+            delegate.on_session_blocked();
+        }
+        controller
+    }
+    pub fn state(&self) -> SessionState {
+        self.state.get()
+    }
+    pub fn is_blocked(&self) -> bool {
+        self.state().is_blocked()
+    }
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping.get()
+    }
+    pub fn secure_container(&self) -> Option<Rc<SecureContainer>> {
+        self.secure.clone()
+    }
+    fn observers(&self) -> Vec<Rc<dyn SessionObserver>> {
+        let mut observers = self.observers.borrow_mut();
+        observers.retain(|entry| entry.observer.strong_count() > 0);
+        observers
+            .iter()
+            .filter_map(|entry| entry.observer.upgrade())
+            .collect()
+    }
+    fn set_state(&self, state: SessionState) {
+        let previous = self.state.replace(state);
+        if previous == state {
+            return;
+        }
+        self.presented.borrow_mut().clear();
+        let blocked = state.is_blocked();
+        if let Some(secure) = &self.secure {
+            secure.set_blocked(blocked);
+            match state {
+                SessionState::Locking | SessionState::Unlocking => {
+                    secure.set_covered(state == SessionState::Locking, true)
+                }
+                SessionState::Login => secure.set_covered(true, false),
+                _ => {}
+            }
+        }
+        if blocked != previous.is_blocked()
+            && let Some(delegate) = &self.delegate
+        {
+            if blocked {
+                delegate.on_session_blocked();
+            } else {
+                delegate.on_session_unblocked();
+            }
+        }
+        for observer in self.observers() {
+            observer.on_session_state_changed(state);
+        }
+    }
+    pub fn set_sleeping(&self, sleeping: bool) {
+        if self.sleeping.replace(sleeping) != sleeping {
+            for observer in self.observers() {
+                observer.on_session_sleeping_changed(sleeping);
+            }
+        }
+    }
+    pub fn request_lock(&self) -> bool {
+        if self.state() == SessionState::Unlocking
+            && self.unlocking_from.get() == SessionState::Locked
+        {
+            self.set_state(SessionState::Locking);
+            if let Some(secure) = &self.secure {
+                secure.set_covered(true, false);
+            }
+            return true;
+        }
+        if self.is_blocked() {
+            return false;
+        }
+        self.set_state(SessionState::Locking);
+        true
+    }
+    pub fn set_outputs(&self, outputs: Vec<SecureOutput>) {
+        if let Some(secure) = &self.secure {
+            let old = secure.outputs();
+            if old != outputs {
+                {
+                    let mut presented = self.presented.borrow_mut();
+                    for old in old.iter().filter(|old| !outputs.contains(old)) {
+                        presented.remove(&old.name);
+                    }
+                }
+                secure.set_outputs(outputs);
+                for observer in self.observers() {
+                    observer.on_session_outputs_changed();
+                }
+            }
+        }
+        self.finish_transition();
+    }
+    fn every_output_presented(&self) -> bool {
+        let Some(secure) = &self.secure else {
+            return true;
+        };
+        let outputs = secure.outputs();
+        !outputs.is_empty()
+            && outputs
+                .iter()
+                .all(|o| self.presented.borrow().contains(&o.name))
+    }
+    fn finish_transition(&self) {
+        if !self.every_output_presented() {
+            return;
+        }
+        match self.state() {
+            SessionState::Locking => self.set_state(SessionState::Locked),
+            SessionState::Unlocking => self.set_state(SessionState::Active),
+            _ => {}
+        }
+    }
+    pub fn notify_output_presented(&self, output: &str) {
+        if !matches!(
+            self.state(),
+            SessionState::Locking | SessionState::Unlocking
+        ) {
+            return;
+        }
+        self.presented.borrow_mut().insert(output.to_string());
+        self.finish_transition();
+    }
+    pub fn notify_frame_presented(&self) {
+        if !matches!(
+            self.state(),
+            SessionState::Locking | SessionState::Unlocking
+        ) {
+            return;
+        }
+        if let Some(secure) = &self.secure {
+            self.presented
+                .borrow_mut()
+                .extend(secure.outputs().into_iter().map(|o| o.name));
+        }
+        self.finish_transition();
+    }
+    pub fn request_unlock(&self) -> bool {
+        if !matches!(self.state(), SessionState::Locked | SessionState::Login) {
+            return false;
+        }
+        self.unlocking_from.set(self.state());
+        self.set_state(SessionState::Unlocking);
+        true
+    }
+    pub fn add_observer(&self, observer: &Rc<dyn SessionObserver>) -> SessionObserverId {
+        let weak = Rc::downgrade(observer);
+        let id = {
+            let mut observers = self.observers.borrow_mut();
+            if let Some(existing) = observers.iter().find(|o| Weak::ptr_eq(&o.observer, &weak)) {
+                return existing.id;
+            }
+            let id = SessionObserverId(self.next_observer.get());
+            self.next_observer.set(id.0.wrapping_add(1));
+            observers.push(Observer { id, observer: weak });
+            id
+        };
+        observer.on_session_state_changed(self.state());
+        id
+    }
+    pub fn remove_observer(&self, id: SessionObserverId) {
+        self.observers.borrow_mut().retain(|o| o.id != id);
+    }
+    pub fn allows_capture(&self) -> bool {
+        !self.is_blocked()
+    }
+    pub fn allows_direct_scanout(&self) -> bool {
+        !self.is_blocked()
+    }
+    pub fn set_auth_input(&self, input: Option<&Rc<dyn EventSink>>) {
+        self.auth_input.replace(input.map(Rc::downgrade));
+    }
+}
+impl SessionGate for SessionController {
+    fn restricts_input(&self) -> bool {
+        self.is_blocked()
+    }
+    fn input_root(&self) -> Option<NodeRef> {
+        None
+    }
+    fn secure_input(&self) -> Option<Rc<dyn EventSink>> {
+        self.auth_input.borrow().as_ref().and_then(Weak::upgrade)
+    }
+    fn allows_focus(&self, _: Option<SurfaceId>) -> bool {
+        !self.is_blocked()
+    }
+    fn allows_activation(&self) -> bool {
+        !self.is_blocked()
+    }
+}

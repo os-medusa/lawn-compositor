@@ -2479,3 +2479,18 @@ SessionController and its observer/delegate, input and clipboard teardown,
 presentation barrier, capture/direct-scanout gating and compositor startup
 must be connected before the lock screen is usable. The mirrored display
 configuration coordinator is also pending.
+
+## Stage 180 — SessionController and actual shared wallpaper followSession
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/session/session_state.h, session_controller.cpp/.h | src/session/session_state.rs, session_controller.rs | Source Active/Login/Locking/Locked/Unlocking, block/unblock delegate and observer ordering, sleeping notification, relock during locked unlock vs login unlock, source all-output presentation barrier (removed/reused outputs and no-output layouts), capture/direct-scanout/focus and activation policy, secure event sink with no desktop fallback. |
+| src/shell/wallpaper/wallpaper.cpp (followSession, onSessionSleepingChanged, applyPhase) | src/shell/wallpaper/wallpaper.rs | Native weak session observation, actual secure shared picture loader on attach, deregistration and loader removal on detach/drop, sleep/resume updates and selected-cover refresh of the shield without replacing auth nodes. |
+| tests/session_lock_test.cpp and tests/shell/medusa_heic_wallpaper_test.cpp | tests/session.rs; tests/wallpaper.rs | Port of lock/unlock/relock state transitions, initial login and observer notifications, changed/removed/empty/replaced output barriers, same shared picture under actual native Locked state and resumed phase selection. |
+
+The test presentation calls represent the source notification boundary, not
+actual hardware scanout. SessionTeardown (clipboard isolation, existing
+desktop focus/grab/drag/key/cursor capture), trusted authentication, compositor
+startup and the actual presented-frame scheduling/capture/direct-scanout
+integration remain pending. No lock screen is exposed as a complete feature.
+The applied display configuration/mirror coordinator is not yet ported.
