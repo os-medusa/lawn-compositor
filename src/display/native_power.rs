@@ -154,6 +154,7 @@ impl NativeColorPowerPolicy {
         manager: &DisplayManager,
         displays: &[DisplayId],
         state: PowerState,
+        color_changed: Option<&dyn Fn()>,
     ) -> ConfigurationResult {
         use DisplayErrorCode::*;
         let Some(applied) = manager.applied() else {
@@ -250,11 +251,16 @@ impl NativeColorPowerPolicy {
         }
         self.power_states = plan.next;
         self.wake_on_input = plan.wake_on_input;
+        if !plan.changed_active.is_empty() {
+            if let Some(changed) = color_changed {
+                changed();
+            }
+        }
         if state == PowerState::On {
             self.restore_suspended_color(&NativeHdrBackendRef {
                 backend,
                 manager,
-                color_changed: std::option::Option::None,
+                color_changed,
             });
         }
         if !plan.changed_active.is_empty() {

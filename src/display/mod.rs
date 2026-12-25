@@ -25,6 +25,7 @@ pub mod native_initial_outputs;
 pub mod native_output_publisher;
 pub mod native_power;
 pub mod native_scene_output;
+pub mod native_wake_retry;
 pub mod night_light;
 pub mod output_frame_binding;
 pub mod recommended_scale;

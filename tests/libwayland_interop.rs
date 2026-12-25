@@ -47,6 +47,7 @@ fn source_wayland_headless_startup_accepts_independent_libwayland_registry() {
         options: &options,
         event_loop: main.event_loop(),
         input_method_settings: settings,
+        secure_settings: &dir.join("services.conf"),
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),
         instance: "independent-wayland-instance",

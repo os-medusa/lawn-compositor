@@ -6,6 +6,7 @@
 use super::{
     compositor_options::CompositorOptions,
     compositor_shell::{HeadlessDependencies, HeadlessInitialization, init_headless},
+    shell_layers::ShellLayers,
     wayland_initialization::{WaylandDependencies, WaylandInitialization},
 };
 use crate::{
@@ -18,14 +19,17 @@ use crate::{
         input_method_settings::InputMethodSettings,
         seat::Seat,
     },
-    scene::{node::Node, scene::Scene},
-    session::{session_controller::SessionController, session_state::SessionState},
+    scene::scene::Scene,
+    session::{
+        secure_container::SecureContainer, session_controller::SessionController,
+        session_state::SessionState, session_teardown::SessionTeardown,
+    },
     wm::{
         window_manager::{ManagerObserverId, WindowManager},
         window_manager_observer::WindowManagerObserver,
     },
 };
-use lawn_toolkit::base::event_loop::EventLoop;
+use lawn_toolkit::base::{event_loop::EventLoop, signal::Subscription};
 use std::{
     io,
     path::Path,
@@ -38,6 +42,7 @@ pub struct HeadlessShellDependencies<'a> {
     pub options: &'a CompositorOptions,
     pub event_loop: &'a Rc<EventLoop>,
     pub input_method_settings: Rc<InputMethodSettings>,
+    pub secure_settings: &'a Path,
     pub dependency_bindir: &'a Path,
     pub portal_backend: &'a Path,
     pub instance: &'a str,
@@ -62,6 +67,8 @@ pub struct HeadlessShell {
     pub compositor: SurfaceDispatcher,
     pub cursor: Rc<Cursor>,
     pub scene: Rc<Scene>,
+    pub layers: ShellLayers,
+    _secure_outputs: Subscription,
     pointer_observer_id: ManagerObserverId,
     _pointer_observer: Rc<dyn WindowManagerObserver>,
 }
@@ -78,16 +85,60 @@ impl HeadlessShell {
             ));
         }
         let scene = Rc::new(Scene::default());
-        let compositor =
-            SurfaceDispatcher::with_surface_container(d.event_loop.clone(), scene.root());
+        let layers = ShellLayers::new(&scene)?;
+        let compositor = layers
+            .surfaces
+            .with(|node| SurfaceDispatcher::with_surface_container(d.event_loop.clone(), node))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        layers
+            .input_method
+            .with(|node| compositor.mutate(|tree| tree.set_input_method_container(Some(node))))
+            .ok_or(io::ErrorKind::NotConnected)??;
         let seat = Seat::new();
+        seat.set_drag_icon_container(Some(layers.drag_icons.clone()));
+        seat.set_cursor_container(Some(layers.client_cursors.clone()));
         let windows =
             WindowManager::new(compositor.clone(), d.event_loop.clone(), Some(seat.clone()));
         let input = InputManager::new(seat.clone(), compositor.clone(), d.event_loop.clone());
         let display = Rc::new(DisplayManager::default());
         let display_input: Rc<dyn DisplayInput> = display.clone();
         input.set_display_manager(Some(&display_input));
-        let session = SessionController::new(None, None, SessionState::Active);
+        let cursor = layers
+            .cursor
+            .with(|node| Cursor::new(&seat, node, d.event_loop, 24))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let secure = SecureContainer::with_settings(
+            layers.secure.clone(),
+            d.event_loop,
+            d.secure_settings.to_owned(),
+        );
+        let teardown = SessionTeardown::new(compositor.clone(), &seat, &windows, Some(&input));
+        teardown.set_cursor_reset(Some(Rc::new({
+            let cursor = Rc::downgrade(&cursor);
+            move || {
+                if let Some(cursor) = cursor.upgrade() {
+                    cursor.refresh();
+                }
+            }
+        })));
+        let session = SessionController::new(Some(secure), Some(teardown), SessionState::Active);
+        let secure_outputs = display.displays_changed.connect({
+            let session = Rc::downgrade(&session);
+            let display = Rc::downgrade(&display);
+            let compositor = compositor.clone();
+            move |_| {
+                if let (Some(session), Some(display)) = (session.upgrade(), display.upgrade()) {
+                    let applied = display.applied();
+                    compositor.mutate_when_idle(move |tree| {
+                        if let Some(applied) = applied {
+                            session.set_display_configuration_in_tree(tree, &applied);
+                        } else {
+                            session.set_outputs_in_tree(tree, vec![]);
+                        }
+                    });
+                }
+            }
+        });
         seat.set_session_gate(Some(session.clone()));
         windows.set_session_gate(Some(session.clone()));
         let sink: Rc<dyn EventSink> = windows.clone();
@@ -95,11 +146,6 @@ impl HeadlessShell {
         let observer: Rc<dyn WindowManagerObserver> =
             Rc::new(PointerTargets(Rc::downgrade(&input)));
         let observer_id = windows.add_observer(&observer);
-        let popup = scene
-            .root()
-            .add_child(Node::new("input-method-popup"))
-            .map_err(|_| io::Error::other("could not create input-method popup layer"))?;
-        let cursor = Cursor::new(&seat, scene.root(), d.event_loop, 24);
         let wayland = WaylandInitialization::new(WaylandDependencies {
             options: d.options,
             event_loop: d.event_loop,
@@ -108,7 +154,7 @@ impl HeadlessShell {
             input: &input,
             window_manager: &windows,
             display_manager: &display,
-            input_method_popup_layer: popup,
+            input_method_popup_layer: layers.input_method.clone(),
             input_method_settings: d.input_method_settings,
             dependency_bindir: d.dependency_bindir,
             portal_backend: d.portal_backend,
@@ -142,6 +188,8 @@ impl HeadlessShell {
             compositor,
             cursor,
             scene,
+            layers,
+            _secure_outputs: secure_outputs,
             pointer_observer_id: observer_id,
             _pointer_observer: observer,
         })

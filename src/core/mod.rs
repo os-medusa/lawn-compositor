@@ -6,6 +6,7 @@ pub mod native_session_runtime;
 pub mod native_wayland_globals;
 pub mod preferences;
 pub mod process_environment;
+pub mod shell_layers;
 
 pub mod compositor_options;
 pub mod compositor_shell;

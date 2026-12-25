@@ -3236,3 +3236,14 @@ socketpairs. The full DRM root, session services, login, trusted control
 listener and embedded shell remain pending. Locked dependency metadata
 requires at least Rust 1.89; Rust 1.101 was verified, exact MSRV remains
 unmeasured. No physical GPU tests.
+
+## Stages 245–247 — Native wake, display service and source shell layers
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (wakeDisplays, resetWakeRetry, input userActivity) | src/display/native_wake_retry.rs; native_display_controller.rs | Actual input activity triggers native power callback for global idle targets; source four retries 100/200/400/800 ms, two-second cooldown, explicit off cancellation. Event-loop deferral avoids reentering borrowed Rust scene. |
+| Source CompositorShell::initDisplay / DisplayRuntime outputColorChanged | src/display/native_display_controller.rs; native_power.rs | Actual DisplayConfigService with native session active gate, source HDR state/write and Night Light handlers, generic output-color notifications and refresh of native DMA-BUF scanout feedback. The host supplies its session bus after initialization; existing authenticated peer D-Bus tests pass, actual native bus service not yet launched. |
+| Source CompositorShell constructor, session teardown and secure outputs | src/core/shell_layers.rs; headless_shell.rs | Source ordered surfaces/input method/switcher/transition/secure/startup cover/cursor hierarchy and separate drag/client cursors. Actual secure shield, SessionTeardown and display-output observer; same live XDG/SHM/frame client test now verifies source layer order, two secure output IDs and lock clipboard isolation. |
+
+Native route alternatives and hotplug replacement, real authentication UI,
+full embedded shell, physical GPU and named runtime socket remain pending.

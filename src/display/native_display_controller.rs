@@ -11,23 +11,31 @@ use super::{
     display_preferences::DisplayPreferences,
     display_topology_coordinator::source_topology_candidate,
     display_types::{ConfigurationResult, DisplayError, DisplayErrorCode},
+    hdr_state::{HdrOutputState, HdrRequestResult},
     native_exact_configuration::NativeColorPowerPolicy,
     native_fallback_configuration::configure_with_fallback,
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
+    native_wake_retry::NativeWakeRetry,
     night_light::NightLight,
 };
 use crate::{
     core::{
         native_session_runtime::NativeBackendSession, native_wayland_globals::NativeWaylandGlobals,
     },
+    input::input_manager::DisplayInput,
+    ipc::display_config_service::DisplayConfigService,
     render::color_transform::ColorTransform,
     session::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
     },
 };
-use lawn_toolkit::base::{event_loop::EventLoop, signal::Subscription};
+use lawn_toolkit::base::{
+    dbus::Connection,
+    event_loop::EventLoop,
+    signal::{Signal, Subscription},
+};
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -52,6 +60,9 @@ pub struct NativeDisplayController {
     pub delegate: Rc<CallbackNativeDisplayDelegate>,
     pub night_light: Rc<NightLight>,
     pub globals: NativeWaylandGlobals,
+    pub service: Rc<DisplayConfigService>,
+    color_changed: Rc<Signal<()>>,
+    _color_notification: Subscription,
     manager: Rc<DisplayManager>,
     session: Rc<SessionController>,
     event_loop: Rc<EventLoop>,
@@ -59,6 +70,8 @@ pub struct NativeDisplayController {
     observer: RefCell<Option<Rc<dyn SessionObserver>>>,
     observer_id: Cell<Option<SessionObserverId>>,
     _invalidated: Subscription,
+    _wake: Rc<NativeWakeRetry>,
+    _activity: Subscription,
 }
 struct ColorSessionObserver(Weak<NativeDisplayController>);
 impl SessionObserver for ColorSessionObserver {
@@ -77,6 +90,13 @@ impl NativeDisplayController {
         login: bool,
     ) -> io::Result<Rc<Self>> {
         let manager = publisher_context.manager.clone();
+        let input = publisher_context.input.clone();
+        if !Rc::ptr_eq(&publisher_context.outputs, &backend.runtime.outputs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Native publisher must own the backend's actual outputs",
+            ));
+        }
         let event_loop = publisher_context.event_loop.clone();
         let snapshot = manager.hardware().ok_or(io::ErrorKind::NotFound)?;
         let globals = NativeWaylandGlobals::from_backend(
@@ -95,6 +115,7 @@ impl NativeDisplayController {
         }));
         publisher_context.policy = policy.clone();
         let publisher = NativeOutputPublisher::new(publisher_context);
+        let color_changed: Rc<Signal<()>> = Rc::new(Signal::default());
         let configure: ConfigureHandler = Rc::new({
             let backend = Rc::downgrade(&backend);
             let policy = Rc::downgrade(&policy);
@@ -135,11 +156,12 @@ impl NativeDisplayController {
                 )
             }
         });
-        let power: PowerHandler = Rc::new({
+        let power_impl: PowerHandler = Rc::new({
             let backend = Rc::downgrade(&backend);
             let policy = Rc::downgrade(&policy);
             let manager = manager.clone();
             let publisher = Rc::downgrade(&publisher);
+            let color_changed = color_changed.clone();
             move |displays, state| {
                 let (Some(backend), Some(policy)) = (backend.upgrade(), policy.upgrade()) else {
                     return busy();
@@ -147,16 +169,55 @@ impl NativeDisplayController {
                 let Ok(mut policy) = policy.try_borrow_mut() else {
                     return busy();
                 };
-                let result = policy.set_power(&backend, &manager, displays, state);
+                let notifications = Cell::new(0usize);
+                let changed = || notifications.set(notifications.get() + 1);
+                let result = policy.set_power(&backend, &manager, displays, state, Some(&changed));
                 drop(policy);
                 if result.succeeded {
                     if let Some(publisher) = publisher.upgrade() {
                         publisher.request_power_color_refresh();
                     }
                 }
+                for _ in 0..notifications.get() {
+                    color_changed.emit(());
+                }
                 result
             }
         });
+        let wake = NativeWakeRetry::new(
+            &event_loop,
+            Rc::new({
+                let policy = Rc::downgrade(&policy);
+                move || {
+                    let policy = policy.upgrade()?;
+                    let policy = policy.try_borrow().ok()?;
+                    Some(policy.wake_on_input.iter().cloned().collect())
+                }
+            }),
+            power_impl.clone(),
+        );
+        let power: PowerHandler = Rc::new({
+            let wake = Rc::downgrade(&wake);
+            move |displays, state| {
+                let result = power_impl(displays, state);
+                if result.succeeded {
+                    if let Some(wake) = wake.upgrade() {
+                        wake.reset_if_empty();
+                    }
+                }
+                result
+            }
+        });
+        let activity = input.user_activity.connect({
+            let wake = Rc::downgrade(&wake);
+            move |_| {
+                if let Some(wake) = wake.upgrade() {
+                    wake.activity();
+                }
+            }
+        });
+        let display_input: Rc<dyn DisplayInput> = manager.clone();
+        input.set_display_manager(Some(&display_input));
         let delegate =
             CallbackNativeDisplayDelegate::new(&event_loop, snapshot, Some(configure), Some(power));
         let controller = DisplayConfigurationController::new(
@@ -174,6 +235,60 @@ impl NativeDisplayController {
             }
         });
         let this = Rc::new_cyclic(|weak: &Weak<Self>| {
+            let service = DisplayConfigService::new(
+                &event_loop,
+                manager.clone(),
+                controller.clone(),
+                Rc::new({
+                    let backend = Rc::downgrade(&backend);
+                    move || {
+                        backend
+                            .upgrade()
+                            .is_some_and(|backend| backend.backend.session.is_active())
+                    }
+                }),
+            );
+            let color_notification = color_changed.connect({
+                let service = Rc::downgrade(&service);
+                let feedback = globals
+                    .dmabuf
+                    .as_ref()
+                    .map(|dmabuf| Rc::downgrade(dmabuf.manager()));
+                move |_| {
+                    if let Some(service) = service.upgrade() {
+                        service.notify_output_color_changed(String::new());
+                    }
+                    if let Some(manager) = feedback.as_ref().and_then(Weak::upgrade) {
+                        manager.refresh_scanout_tranches();
+                    }
+                }
+            });
+            service.set_hdr_handlers(
+                Some(Rc::new({
+                    let weak = weak.clone();
+                    move |id| {
+                        weak.upgrade()
+                            .map_or_else(HdrOutputState::default, |owner| owner.hdr_state(id))
+                    }
+                })),
+                Some(Rc::new({
+                    let weak = weak.clone();
+                    move |id, enabled| {
+                        weak.upgrade()
+                            .map_or_else(HdrRequestResult::default, |owner| {
+                                owner.set_hdr_enabled(id, enabled)
+                            })
+                    }
+                })),
+            );
+            service.set_night_light_handler(Some(Rc::new({
+                let weak = weak.clone();
+                move |strength, duration| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.night_light.animate_to(strength, i64::from(duration));
+                    }
+                }
+            })));
             let weak = weak.clone();
             let night_light = NightLight::new(
                 &event_loop,
@@ -191,6 +306,9 @@ impl NativeDisplayController {
                 delegate,
                 night_light,
                 globals,
+                service,
+                color_changed,
+                _color_notification: color_notification,
                 manager,
                 session,
                 event_loop,
@@ -198,6 +316,8 @@ impl NativeDisplayController {
                 observer: RefCell::new(None),
                 observer_id: Cell::new(None),
                 _invalidated: invalidated,
+                _wake: wake,
+                _activity: activity,
             }
         });
         let observer: Rc<dyn SessionObserver> = Rc::new(ColorSessionObserver(Rc::downgrade(&this)));
@@ -223,11 +343,70 @@ impl NativeDisplayController {
         );
         Some(self.controller.apply(&request, "topology", -1))
     }
+    /// Register the already-built service on the host's authorized session
+    /// bus, after native display initialization as in CompositorShell::initDisplay.
+    pub fn register_service(&self, connection: Connection, service_name: &str) -> bool {
+        self.service.register_service(connection, service_name)
+    }
+    pub fn hdr_state(&self, id: &super::display_types::DisplayId) -> HdrOutputState {
+        self.policy.try_borrow().map_or_else(
+            |_| HdrOutputState {
+                detail: "Native display policy is busy".into(),
+                ..Default::default()
+            },
+            |policy| {
+                policy.hdr_state(
+                    &NativeHdrBackendRef {
+                        backend: &self.backend,
+                        manager: &self.manager,
+                        color_changed: None,
+                    },
+                    id,
+                )
+            },
+        )
+    }
+    pub fn set_hdr_enabled(
+        &self,
+        id: &super::display_types::DisplayId,
+        enabled: bool,
+    ) -> HdrRequestResult {
+        let Ok(mut policy) = self.policy.try_borrow_mut() else {
+            return HdrRequestResult {
+                accepted: false,
+                state: HdrOutputState {
+                    detail: "Native display policy is busy".into(),
+                    ..Default::default()
+                },
+            };
+        };
+        let changed = Cell::new(false);
+        let notify = || changed.set(true);
+        let result = policy.set_hdr_enabled(
+            &NativeHdrBackendRef {
+                backend: &self.backend,
+                manager: &self.manager,
+                color_changed: Some(&notify),
+            },
+            id,
+            enabled,
+        );
+        drop(policy);
+        if changed.get() {
+            self.publisher.request_power_color_refresh();
+            self.color_changed.emit(());
+        }
+        result
+    }
     fn refresh_color_later(&self) {
         let publisher = Rc::downgrade(&self.publisher);
+        let changed = Rc::downgrade(&self.color_changed);
         self.event_loop.post(move |_| {
             if let Some(publisher) = publisher.upgrade() {
                 publisher.request_power_color_refresh();
+            }
+            if let Some(changed) = changed.upgrade() {
+                changed.emit(());
             }
         });
     }

@@ -6206,6 +6206,7 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
             Some(dir.join("compositor.conf")),
             vec![dir.clone()],
         )),
+        secure_settings: &dir.join("services.conf"),
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),
         instance: "headless-shell-shm-frame",
@@ -6214,6 +6215,25 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
     .unwrap();
     assert_eq!(shell.headless.output_globals.len(), 2);
     assert_eq!(shell.scene.size(), Size::new(3840, 1080));
+    let root_children = shell.scene.root().children();
+    assert_eq!(
+        root_children,
+        [
+            shell.layers.surfaces.clone(),
+            shell.layers.input_method.clone(),
+            shell.layers.switcher.clone(),
+            shell.layers.screen_transition.clone(),
+            shell.layers.secure.clone(),
+            shell.layers.startup_cover.clone(),
+            shell.layers.cursor.clone()
+        ]
+    );
+    let secure = shell.session.secure_container().unwrap();
+    assert_eq!(secure.outputs().len(), 2);
+    assert_eq!(
+        shell.layers.secure.with(|node| node.is_visible()),
+        Some(false)
+    );
     assert!(shell.input.event_sink().is_some());
     let server = &shell.wayland.server;
     server.start_on(main.event_loop()).unwrap();
@@ -6269,6 +6289,18 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
         shell
             .compositor
             .read(|tree| tree.is_shown_on_any_output(windows[0].root_surface().unwrap()))
+    );
+    assert!(
+        shell
+            .compositor
+            .mutate(|tree| shell.session.request_lock_in_tree(tree))
+            .unwrap()
+    );
+    assert!(shell.seat.selection().is_isolated());
+    assert!(shell.seat.primary_selection().is_isolated());
+    assert_eq!(
+        shell.layers.secure.with(|node| node.is_visible()),
+        Some(true)
     );
     permit.send(()).unwrap();
     while !client.is_finished() {
