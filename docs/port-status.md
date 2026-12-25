@@ -2101,3 +2101,13 @@ separate; the port does not claim a live desktop.
 
 Live icon artwork, input/scene updates, tooltip and animation handoff are
 separate. The tests do not assert a live dock render.
+
+## Stage 148 — Source Dock input band, glass and exclusive zone
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window.cpp/.h (inputBand, primaryGeometry, updateGlass, updateStrut) | src/shell/dock/dock_surface_geometry.rs | Original rounded input band plus physical edge gap with tracking-only reach, primary geometry translation, docked-only glass extension past screen edge, radius clamp and actual Surface pending material API. Original visibility and thickness policy applied through actual WindowManager exclusive-zone API. |
+| tests/shell/shell_components_test.cpp (input, material, strut subsets) | tests/dock_surface_geometry.rs | Source idle/active input bounds and corner hit tests, actual Surface input and glass commit, all three docked glass edge extensions, actual manager work-area changes and hide/yield behavior. |
+
+The concrete ShellWindow host controls commits, input delivery and the
+exclusive-zone token lifetime; the tested APIs do not require a live desktop.

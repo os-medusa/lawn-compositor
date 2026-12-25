@@ -11,3 +11,5 @@ pub mod dock_window_layout;
 pub mod dock_layout_state;
 
 pub mod dock_icon_layout;
+
+pub mod dock_surface_geometry;
