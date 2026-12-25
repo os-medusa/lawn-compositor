@@ -2205,3 +2205,14 @@ native DockHost and live theme notification are separate.
 
 Optional windowless RunningApplications, actual runtime/file-manager D-Bus
 transport and live views remain separate.
+
+## Stage 158 — Source minimized-window model and Dock aggregate
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/minimized_windows.cpp/.h | src/shell/dock/minimized_windows.rs | Original task/model/setting subscriptions, landed and flown-in flags, hidden minimized retention, 600ms fallback through real Toolkit Timer, thumbnail/title/aspect, rows and restore callback order, area toggle and move/close/activation. |
+| src/shell/dock/dock.cpp/.h (original no-bus construction) | src/shell/dock/dock.rs | Actual DockSettings, DockModel, MinimizedWindows and TrashMonitor share the source task manager/settings file and original primary geometry signal. Preserves no-bus registration failure and file thread barrier without fabricating an exported service. |
+| tests/shell/dock_test.cpp (minimized model/aggregate subsets) | tests/dock_model.rs | Real window manager minimize and snapshot signal, landing fallback, restore callback, area off/on and hidden retention; actual aggregate shares settings and models with temporary trash/mount sources. |
+
+The native DockWindow view, RunningApplications and D-Bus service export
+remain separate. No live desktop animation or real trash is asserted.

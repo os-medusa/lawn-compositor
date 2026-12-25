@@ -453,8 +453,8 @@ src/shell/controlcenter/status_panels.cpp	pending	-
 src/shell/controlcenter/tiles.cpp	pending	-
 src/shell/controlcenter/tiles.h	pending	-
 src/shell/dock/CMakeLists.txt	pending	-
-src/shell/dock/dock.cpp	pending	-
-src/shell/dock/dock.h	pending	-
+src/shell/dock/dock.cpp	partial	src/shell/dock/dock.rs — actual source aggregate without session bus; service export/RunningApplications pending
+src/shell/dock/dock.h	partial	src/shell/dock/dock.rs — actual source aggregate without session bus; service export/RunningApplications pending
 src/shell/dock/dock_icon.cpp	partial	src/shell/dock/dock_icon_layout.rs — source magnified icon rectangle and edge anchor; paint, icon assets and live view pending
 src/shell/dock/dock_icon.h	partial	src/shell/dock/dock_icon_layout.rs — geometry contract only; live view pending
 src/shell/dock/dock_magnification.cpp	ported	src/shell/dock/dock_magnification.rs — exact source continuous displacement and tracking/held/spring state
@@ -472,8 +472,8 @@ src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs + dock_wi
 src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs — material, radius, window geometry, input band, blur edge extension and exclusive-zone policy; concrete window and interaction pending
 src/shell/dock/dock_window_interaction.cpp	pending	-
 src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs + dock_minimize_geometry.rs — fitting, animated centered panel, magnified slots/dividers and native minimize target geometry; actual view/model lifecycle pending
-src/shell/dock/minimized_windows.cpp	pending	-
-src/shell/dock/minimized_windows.h	pending	-
+src/shell/dock/minimized_windows.cpp	ported	src/shell/dock/minimized_windows.rs — original task/setting model, landing timer, hidden minimized and restore callbacks
+src/shell/dock/minimized_windows.h	ported	src/shell/dock/minimized_windows.rs — original task/setting model, landing timer, hidden minimized and restore callbacks
 src/shell/dock/trash_monitor.cpp	partial	src/shell/dock/trash_scan.rs + trash_monitor.rs — local trash scan and native async worker/watcher/retry; D-Bus actions pending
 src/shell/dock/trash_monitor.h	partial	src/shell/dock/trash_scan.rs + trash_monitor.rs — local trash scan and native async worker/watcher/retry; D-Bus actions pending
 src/shell/glass_presence.cpp	ported	src/shell/glass_presence.rs — original spring/material/opacity/transform channels and actual Toolkit Animation/FrameClients animator

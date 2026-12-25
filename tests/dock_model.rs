@@ -348,3 +348,126 @@ fn source_launchpad_launch_notification_and_mime_policy() {
         })
         .unwrap();
 }
+#[test]
+fn source_minimized_area_real_task_events_fallback_and_restore() {
+    use lawn_compositor::shell::dock::{
+        dock_settings::DockSettings, minimized_windows::MinimizedWindows,
+    };
+    use lawn_toolkit::ui::bitmap::{Bitmap, Format};
+    use std::cell::RefCell;
+    let f = Fixture::new();
+    let dock = f.start(Some("editor"));
+    let settings = DockSettings::new(f.path.join("shell.conf")).unwrap();
+    f.until(|| settings.is_ready());
+    let windows = f
+        .dispatcher
+        .mutate(|t| WmTaskWindows::new(t, f.manager.clone()))
+        .unwrap();
+    let minimized = MinimizedWindows::new(f.main.event_loop(), windows, dock, settings.clone());
+    let w = f
+        .dispatcher
+        .mutate(|t| {
+            let w = f.open(t, "editor", "Notes");
+            w.set_bounds(t, Rect::new(0, 0, 400, 200));
+            w.minimize(t);
+            w
+        })
+        .unwrap();
+    assert_eq!(minimized.count(), 1);
+    assert_eq!(minimized.title(0), "Notes");
+    assert_eq!(minimized.icon_name(0), "editor-icon");
+    assert_eq!(minimized.aspect(0), 2.);
+    f.dispatcher
+        .mutate(|t| w.set_minimized_snapshot(t, Bitmap::new(40, 20, Format::Argb32Premultiplied)))
+        .unwrap();
+    assert!(minimized.thumbnail(0).is_some());
+    f.until(|| minimized.entries()[0].landed);
+    let restored = Rc::new(RefCell::new(vec![]));
+    minimized.set_on_restore({
+        let restored = restored.clone();
+        move |id| restored.borrow_mut().push(id)
+    });
+    f.dispatcher
+        .mutate(|t| minimized.restore(t, w.id()))
+        .unwrap();
+    assert_eq!(*restored.borrow(), [w.id()]);
+    assert_eq!(minimized.count(), 0);
+    f.dispatcher.mutate(|t| w.minimize(t)).unwrap();
+    assert_eq!(minimized.count(), 1);
+    f.until(|| minimized.entries()[0].landed);
+    settings.set_minimized_area(false);
+    assert_eq!(minimized.count(), 0);
+    settings.set_minimized_area(true);
+    assert_eq!(minimized.count(), 1);
+    assert!(minimized.entries()[0].landed);
+    assert!(!minimized.entries()[0].flown_in);
+    f.dispatcher.mutate(|t| w.set_hidden(t, true)).unwrap();
+    assert_eq!(minimized.count(), 0);
+    f.dispatcher.mutate(|t| w.set_hidden(t, false)).unwrap();
+    assert!(minimized.entries()[0].landed);
+}
+
+#[test]
+fn source_dock_aggregate_shares_settings_and_models_in_no_bus_mode() {
+    use lawn_compositor::shell::dock::{dock::Dock, trash_monitor::TrashMonitor};
+    use std::cell::Cell;
+    let f = Fixture::new();
+    let pins = f.path.join("shell.conf");
+    fs::write(&pins, "[Dock]\nPinned=files\nIconSize=72\n").unwrap();
+    let registry = ApplicationRegistry::create(
+        f.main.event_loop(),
+        vec![f.path.join("applications")],
+        vec![f.path.join("bundles")],
+    );
+    let apps = RegistryApplications::with_registry(f.main.event_loop(), registry, vec![]);
+    let windows = f
+        .dispatcher
+        .mutate(|t| WmTaskWindows::new(t, f.manager.clone()))
+        .unwrap();
+    let tasks = TaskManager::new(
+        windows,
+        apps,
+        Some(Rc::new(|_| ProcessCommand::default())),
+        Some(Rc::new(|_| 0)),
+    );
+    let launcher = Rc::new(ApplicationLauncher::new(f.main.event_loop(), None));
+    let mount = f.path.join("mountinfo");
+    fs::write(&mount, "").unwrap();
+    let trash = TrashMonitor::new(f.main.event_loop(), mount, f.path.join("Trash"));
+    let dock = Dock::new(
+        f.main.event_loop(),
+        tasks,
+        launcher,
+        pins,
+        Theme::light(),
+        Some(trash),
+    )
+    .unwrap();
+    f.until(|| dock.applications().is_loaded() && dock.settings().is_ready());
+    assert_eq!(dock.settings().icon_size(), 72);
+    assert_eq!(ids(dock.applications()), [LAUNCHPAD_ID, "files"]);
+    assert!(dock.trash().is_empty());
+    assert!(!dock.register_service());
+    let w = f
+        .dispatcher
+        .mutate(|t| {
+            let w = f.open(t, "editor", "Notes");
+            w.minimize(t);
+            w
+        })
+        .unwrap();
+    assert!(dock.minimized_windows().contains(w.id()));
+    dock.settings().set_minimized_area(false);
+    assert_eq!(dock.minimized_windows().count(), 0);
+    let changes = Rc::new(Cell::new(0));
+    let _c = dock.primary_geometry_changed.connect({
+        let c = changes.clone();
+        move |_| c.set(c.get() + 1)
+    });
+    assert_eq!(dock.primary_geometry(), Rect::default());
+    dock.set_primary_geometry(Some(Rc::new(|| Rect::new(40, 50, 60, 70))));
+    dock.notify_primary_geometry_changed();
+    assert_eq!(changes.get(), 1);
+    assert_eq!(dock.primary_geometry(), Rect::new(40, 50, 60, 70));
+    drop(dock);
+}
