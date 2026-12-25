@@ -12,6 +12,7 @@ pub mod dmabuf_feedback_manager;
 pub mod dmabuf_scanout_policy;
 pub mod ext_background_effect;
 pub mod foreign_toplevel_list;
+pub mod global_menu;
 pub mod gtk_shell;
 pub mod idle_notify;
 pub mod image_capture;
@@ -19,7 +20,9 @@ pub mod layer_shell;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
 pub mod main_menu;
+pub mod panel_appearance;
 pub mod primary_selection;
+pub mod status_host;
 pub mod status_item;
 pub mod surface_blur;
 mod wayland_keyboard_delegate;
@@ -89,9 +92,11 @@ pub struct ProtocolState {
     pub(crate) capture_registry: image_capture::CaptureRegistry,
     next_foreign_toplevel_list: u64,
     foreign_toplevel_lists: HashMap<u64, Weak<foreign_toplevel_list::ForeignToplevelList>>,
+    panel_appearance: Weak<panel_appearance::PanelAppearanceRuntime>,
     idle_globals: Option<Rc<idle_notify::IdleGlobals>>,
     idle_notifications: HashMap<ObjectId, Rc<idle_notify::Notification>>,
     idle_inhibitors: HashMap<ObjectId, Rc<zwp_idle_inhibit_manager::IdleInhibitor>>,
+    global_menu: Weak<global_menu::GlobalMenuRuntime>,
     gtk_menu_surfaces: HashMap<ObjectId, gtk_shell::GtkSurface>,
     application_menu_surfaces: HashMap<ObjectId, application_menu::MenuSurface>,
     next_placement_global: u64,
@@ -108,6 +113,8 @@ pub struct ProtocolState {
     next_status_item_global: u64,
     status_item_globals: HashMap<u64, Weak<crate::wm::status_items::StatusItems>>,
     status_item_bindings: HashMap<ObjectId, Rc<crate::wm::status_items::StatusItem>>,
+    pub(crate) status_host_global: Option<Rc<status_host::StatusHostRegistry>>,
+    status_host_bindings: HashMap<ObjectId, Rc<status_host::StatusHost>>,
     next_toplevel_drag_global: u64,
     toplevel_drag_globals: HashMap<u64, Weak<crate::wm::window_manager::WindowManager>>,
     toplevel_drags: HashMap<ObjectId, Rc<crate::wm::toplevel_drag::ToplevelDrag>>,
@@ -207,9 +214,11 @@ impl ProtocolState {
             capture_registry: Default::default(),
             next_foreign_toplevel_list: 0,
             foreign_toplevel_lists: HashMap::new(),
+            panel_appearance: Weak::new(),
             idle_globals: None,
             idle_notifications: HashMap::new(),
             idle_inhibitors: HashMap::new(),
+            global_menu: Weak::new(),
             gtk_menu_surfaces: HashMap::new(),
             application_menu_surfaces: HashMap::new(),
             next_placement_global: 0,
@@ -226,6 +235,8 @@ impl ProtocolState {
             next_status_item_global: 0,
             status_item_globals: HashMap::new(),
             status_item_bindings: HashMap::new(),
+            status_host_global: None,
+            status_host_bindings: HashMap::new(),
             next_toplevel_drag_global: 0,
             toplevel_drag_globals: HashMap::new(),
             toplevel_drags: HashMap::new(),

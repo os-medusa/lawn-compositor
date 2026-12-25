@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Actual non-rendering session owners shared by the compositor. The
-//! optional external shell remains a normal Wayland client; renderer/UI
-//! services are not claimed or registered without their real presenter.
+//! optional external shell uses narrowly supervised private connections;
+//! renderer/UI services are not claimed without their real presenter.
 use super::{
     external_shell::ExternalShell,
     logging::{LogLevel, cf_wayland},
@@ -24,7 +24,7 @@ use crate::{
         common::app_launcher::ApplicationLauncher,
         menubar::mpris::{MprisManager, MprisPlayer},
     },
-    wayland::protocols::xdg_activation::XdgActivation,
+    wayland::protocols::{global_menu::GlobalMenuRuntime, xdg_activation::XdgActivation},
     wm::{quit_all::QuitAll, window_manager::WindowManager},
 };
 use lawn_toolkit::base::{dbus::Connection, event_loop::EventLoop};
@@ -158,6 +158,7 @@ pub struct SessionServicesRuntime {
     launch: Rc<LaunchContext>,
     launcher: Rc<ApplicationLauncher>,
     external: Rc<ExternalShell>,
+    global_menu: RefCell<Option<Rc<GlobalMenuRuntime>>>,
     mpris: RefCell<Option<Rc<MprisManager>>>,
     applications: RefCell<Option<Rc<ApplicationsService>>>,
     debug: RefCell<Option<Rc<WindowDebugService>>>,
@@ -202,6 +203,7 @@ impl SessionServicesRuntime {
             launch,
             launcher,
             external: Rc::new(ExternalShell::default()),
+            global_menu: Default::default(),
             mpris: Default::default(),
             applications: Default::default(),
             debug: Default::default(),
@@ -330,6 +332,24 @@ impl SessionServicesRuntime {
             }
         }
         if self.native && !self.login {
+            self.external.set_supervised_connections(
+                wayland.restricted.privileged.supervised_shell_connections(),
+            );
+            match GlobalMenuRuntime::register(
+                &wayland.server,
+                &self.ev,
+                windows,
+                session,
+                wayland.restricted.privileged.gate(),
+                self.bus.clone(),
+            ) {
+                Ok(runtime) => {
+                    self.global_menu.replace(Some(runtime));
+                }
+                Err(error) => warn(&format!(
+                    "External Panel global-menu bridge unavailable: {error}"
+                )),
+            }
             // The native Wayland and ScreenSaver protocol owners share
             // exactly one counter. Existing IdleInhibitionPolicy ignores
             // it while locked; every cookie releases on shutdown.
@@ -391,8 +411,9 @@ impl SessionServicesRuntime {
         self.launch.socket.replace(Some(socket.clone()));
         self.launch.x11.replace(x11);
         if self.native && !self.login {
-            // Optional public Wayland shell clients never receive privileged
-            // sockets or parent X11 credentials; absent packages are normal.
+            // The supervisor gives only verified installed components their
+            // own narrow private Wayland endpoints, never parent X11 state.
+            // Absent packages and user-owned ordinary clients remain normal.
             self.external.plan_start(
                 &self.ev,
                 &self.bindir,
@@ -413,6 +434,9 @@ impl SessionServicesRuntime {
         self.launch.x11.take();
         self.launch.activation.take();
         self.launcher.shutdown();
+        if let Some(menu) = self.global_menu.take() {
+            menu.shutdown();
+        }
         self.external.stop();
         self.mpris.take();
         self.debug.take();

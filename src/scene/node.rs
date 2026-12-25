@@ -584,7 +584,20 @@ impl NodeView {
         }
         let children = self.children();
         let split = self.children_below_parent().min(children.len());
-        let first = Self::first_unoccluded_child(&children, renderer);
+        // A protected opaque sibling is not part of this capture. Its
+        // normal display occlusion must not erase the allowed scene below.
+        let first = children
+            .iter()
+            .rposition(|child| {
+                child
+                    .with(|node| {
+                        node.is_visible()
+                            && !node.is_excluded_from_capture()
+                            && node.occludes_output(renderer)
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(0);
         let behavior = self.virtual_behavior();
         if first <= split {
             behavior.paint_backdrop(self, renderer, self.absolute_geometry());

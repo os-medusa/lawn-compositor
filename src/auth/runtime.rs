@@ -497,7 +497,7 @@ impl AuthRuntime {
             _subscription: subscription,
         }));
         self.rebuild_panels();
-        controller.set_sleeping(self.session.is_sleeping());
+        controller.set_sleeping(self.session.is_sleeping() || !self.session.seat_active());
         // Do not offer credentials until a physical lock is acknowledged.
         if self.mode == Mode::Login || self.session.state() == SessionState::Locked {
             controller.start();
@@ -557,6 +557,7 @@ impl AuthRuntime {
             if this.stopped.get()
                 || this.generation.get() != generation
                 || this.session.is_sleeping()
+                || !this.session.seat_active()
                 || !this.controller().is_some_and(|c| c.succeeded())
             {
                 return;
@@ -778,7 +779,28 @@ impl SessionObserver for AuthRuntime {
     fn on_session_sleeping_changed(&self, sleeping: bool) {
         self.clear_editor();
         if let Some(c) = self.controller() {
-            c.set_sleeping(sleeping);
+            c.set_sleeping(sleeping || !self.session.seat_active());
+        }
+        self.dirty();
+    }
+    fn on_session_seat_active_changed(&self, active: bool) {
+        if self.stopped.get() {
+            return;
+        }
+        self.clear_editor();
+        if !active
+            && self.mode == Mode::Lock
+            && matches!(
+                self.session.state(),
+                SessionState::Locking | SessionState::Locked
+            )
+        {
+            // A pending or posted verifier success belongs to the old VT
+            // epoch. Replace the lock cycle so it cannot unlock when the
+            // seat later returns, nor leave a completed verifier wedged.
+            self.begin_cycle();
+        } else if let Some(c) = self.controller() {
+            c.set_sleeping(!active || self.session.is_sleeping());
         }
         self.dirty();
     }
@@ -1327,6 +1349,33 @@ mod tests {
         assert!(!f.session.lock_available());
         assert!(!f.session.request_unlock());
         assert!(f.session.is_blocked());
+    }
+    #[test]
+    fn native_seat_loss_replaces_lock_verifier_and_requires_fresh_visible_proof() {
+        let f = Fixture::new(Mode::Lock);
+        assert!(f.session.request_lock());
+        f.acknowledge_shield();
+        f.session.set_auth_ui_presented(true);
+        f.enter();
+        let previous = f.backends.borrow()[0].clone();
+        assert!(previous.correct.get());
+
+        f.session.set_seat_active(false);
+        assert!(!f.session.auth_ui_presented());
+        assert_eq!(f.owner.editor.borrow().len, 0);
+        previous.events.emit(BackendEvent::Succeeded);
+        assert_eq!(f.session.state(), SessionState::Locked);
+        f.session.set_seat_active(true);
+        f.enter();
+        let fresh = f.backends.borrow()[1].clone();
+        assert_eq!(fresh.attempted.get(), 0);
+        previous.events.emit(BackendEvent::Succeeded);
+        assert_eq!(f.session.state(), SessionState::Locked);
+        f.session.set_auth_ui_presented(true);
+        f.enter();
+        assert!(fresh.correct.get());
+        fresh.events.emit(BackendEvent::Succeeded);
+        assert_eq!(f.session.state(), SessionState::Unlocking);
     }
     #[test]
     fn greeter_uses_interactive_prompt_and_exits_instead_of_unlocking_desktop() {

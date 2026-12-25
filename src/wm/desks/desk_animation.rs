@@ -22,11 +22,13 @@ use std::{
     time::Duration,
 };
 pub type Screenshotter = Rc<dyn Fn(&mut dyn FnMut(&mut dyn Renderer)) -> DeskFrames>;
+pub(crate) type TreeScreenshotter =
+    Rc<dyn Fn(&mut Tree, &mut dyn FnMut(&mut dyn Renderer)) -> DeskFrames>;
 #[derive(Default)]
 pub(super) struct AnimationState {
     node: RefCell<Option<NodeRef>>,
     move_node: RefCell<Option<NodeRef>>,
-    capture: RefCell<Option<Screenshotter>>,
+    capture: RefCell<Option<TreeScreenshotter>>,
     active: RefCell<Option<Rc<DeskAnimation>>>,
 }
 #[derive(Clone, Copy)]
@@ -110,7 +112,7 @@ impl DeskAnimation {
                 let count = c.desks().len() as i32;
                 match operation {
                     Operation::Activate { start, source, .. } => {
-                        let frames = c.screenshots(&mut |r| s.paint_covered_content(n, r));
+                        let frames = c.screenshots(t, &mut |r| s.paint_covered_content(n, r));
                         if frames.is_empty() {
                             return false;
                         }
@@ -127,7 +129,7 @@ impl DeskAnimation {
                         let Some(removed) = c.desk_at(index) else {
                             return false;
                         };
-                        let still = c.window_screenshots(|w| {
+                        let still = c.window_screenshots(t, |w| {
                             c.desk_of(w).is_some_and(|d| d.id() == removed.id())
                         });
                         if still.is_empty() {
@@ -316,14 +318,23 @@ impl DesksController {
     pub fn set_window_move_node(&self, n: Option<NodeRef>) {
         self.anim.move_node.replace(n);
     }
+    /// Preserve the original injected test/host callback. Native capture
+    /// gets the existing tree explicitly so direct-scanout uploads may be
+    /// prepared without borrowing the hierarchy a second time.
     pub fn set_screenshotter(&self, s: Option<Screenshotter>) {
+        self.set_tree_screenshotter(s.map(|capture| {
+            Rc::new(move |_: &mut Tree, paint: &mut dyn FnMut(&mut dyn Renderer)| capture(paint))
+                as TreeScreenshotter
+        }));
+    }
+    pub(crate) fn set_tree_screenshotter(&self, s: Option<TreeScreenshotter>) {
         self.anim.capture.replace(s);
     }
-    fn screenshots(&self, paint: &mut dyn FnMut(&mut dyn Renderer)) -> DeskFrames {
+    fn screenshots(&self, tree: &mut Tree, paint: &mut dyn FnMut(&mut dyn Renderer)) -> DeskFrames {
         let cap = self.anim.capture.borrow().clone();
-        cap.map(|c| c(paint)).unwrap_or_default()
+        cap.map(|c| c(tree, paint)).unwrap_or_default()
     }
-    fn window_screenshots(&self, filter: impl Fn(&Window) -> bool) -> DeskFrames {
+    fn window_screenshots(&self, tree: &mut Tree, filter: impl Fn(&Window) -> bool) -> DeskFrames {
         let Some(m) = self.manager.upgrade() else {
             return Default::default();
         };
@@ -332,7 +343,7 @@ impl DesksController {
             .into_iter()
             .filter(|w| w.is_visible() && filter(w))
             .collect::<Vec<_>>();
-        self.screenshots(&mut |r| {
+        self.screenshots(tree, &mut |r| {
             r.clear(Color {
                 r: 0.,
                 g: 0.,
@@ -420,6 +431,17 @@ impl DesksController {
         }
     }
     pub fn perform_hit_the_wall_animation(&self, left: bool) {
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        let weak = self.this.clone();
+        manager.surface_dispatcher().mutate_when_idle(move |tree| {
+            if let Some(this) = weak.upgrade() {
+                this.perform_hit_the_wall_animation_in_tree(tree, left);
+            }
+        });
+    }
+    pub(crate) fn perform_hit_the_wall_animation_in_tree(&self, tree: &mut Tree, left: bool) {
         let (Some(m), Some(node)) = (self.manager.upgrade(), self.anim.node.borrow().clone())
         else {
             return;
@@ -428,7 +450,7 @@ impl DesksController {
             let Some(s) = n.behavior::<DeskSwitchNode>().filter(|s| !s.is_active()) else {
                 return;
             };
-            let frames = self.screenshots(&mut |r| s.paint_covered_content(n, r));
+            let frames = self.screenshots(tree, &mut |r| s.paint_covered_content(n, r));
             if frames.is_empty() {
                 return;
             }
@@ -456,7 +478,7 @@ impl DesksController {
             s.hit_the_wall(n, left, frames, m.output_for_new_window().width());
         });
     }
-    pub(super) fn perform_window_move(&self, w: &Window, left: bool) {
+    pub(super) fn perform_window_move(&self, tree: &mut Tree, w: &Window, left: bool) {
         let (Some(m), Some(overlay), Some(root)) = (
             self.manager.upgrade(),
             self.anim.move_node.borrow().clone(),
@@ -467,8 +489,9 @@ impl DesksController {
         if root.node().is_none() || !root.is_visible() {
             return;
         }
-        let frames = self
-            .window_screenshots(|w| self.transient_root(w).is_some_and(|p| p.id() == root.id()));
+        let frames = self.window_screenshots(tree, |w| {
+            self.transient_root(w).is_some_and(|p| p.id() == root.id())
+        });
         overlay.with(|n| {
             n.set_geometry(m.output_bounds());
             SlideOutNode::slide_out(n, frames, root.bounds(), m.output_bounds_for(&root), left);

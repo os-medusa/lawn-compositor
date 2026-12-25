@@ -181,3 +181,122 @@ fn invalid_status_buffer_and_out_of_bar_slot_are_not_placed() {
     assert_eq!(serial.get(), 130); // coalesced configure after one ack
     assert!(!item.acknowledge_configure(2));
 }
+
+#[test]
+fn external_layer_slot_is_applied_without_bar_commit_and_confined_to_leaf() {
+    use lawn_compositor::wm::{
+        shell_surface::ShellSurface,
+        types::{FocusPolicy, WindowRole},
+        window_manager::{ShellWindowMetadata, WindowInit},
+    };
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let d = SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let wm = WindowManager::new(d.clone(), main.event_loop().clone(), Some(Seat::new()));
+    let items = wm.status_items();
+    let file = File::from(
+        rustix::fs::memfd_create("external-status", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(1 << 20).unwrap();
+    let pool = ShmPool::create(file.into(), 1 << 20).unwrap();
+    let buffer = |w, h| -> Rc<dyn SurfaceBuffer> {
+        Rc::new(
+            pool.create_buffer(Size::new(w, h), 0, w * 4, PixelFormat::Bgrx8888)
+                .unwrap(),
+        )
+    };
+    let (host, root, item, item_root) = d
+        .mutate(|t| {
+            wm.set_output_bounds(t, Rect::new(0, 0, 800, 600));
+            let root = t.create_surface();
+            let host = ShellSurface::new(t, d.clone(), &wm, root).unwrap();
+            assert!(host.set_layer_host(t));
+            t.surface_mut(root)
+                .unwrap()
+                .attach(Some(&buffer(800, 32)), Point::default());
+            t.commit(root);
+            wm.set_shell_metadata(
+                t,
+                root,
+                ShellWindowMetadata {
+                    role: WindowRole::Layer,
+                    focus_policy: FocusPolicy::NoFocus,
+                    position: Point::default(),
+                    has_position: true,
+                    ..Default::default()
+                },
+            );
+            let window = wm
+                .create_window(
+                    t,
+                    Some(root),
+                    WindowInit {
+                        requested_size: Size::new(800, 32),
+                        output: Rect::new(0, 0, 800, 600),
+                        focus_policy: FocusPolicy::NoFocus,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            window.set_bounds(t, Rect::new(0, 0, 800, 32));
+            assert!(host.attach_layer_window(t, &window));
+            assert!(!items.bind_external_bar(t, &host, Rect::new(760, 0, 100, 32)));
+            assert!(items.bind_external_bar(t, &host, Rect::new(600, 0, 100, 32)));
+            let item_root = t.create_surface();
+            let item = StatusItem::new(
+                t,
+                items,
+                item_root,
+                "app".into(),
+                StatusItemClient {
+                    configure: Some(Rc::new(|h, w| {
+                        assert_eq!((h, w), (32, 100));
+                        1
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(item.acknowledge_configure(1));
+            t.surface_mut(item_root)
+                .unwrap()
+                .attach(Some(&buffer(40, 32)), Point::default());
+            t.commit(item_root);
+            (host, root, item, item_root)
+        })
+        .unwrap();
+    d.mutate(|t| {
+        assert!(item.is_placed());
+        assert!(t.is_mapped(item_root));
+        assert_eq!(t.parent_surface(item_root), Some(root));
+        assert_eq!(t.position(item_root), Some(Point::new(660, 0)));
+        assert_eq!(item.screen_rect(), Rect::new(660, 0, 40, 32));
+        let child = t.create_surface();
+        assert!(t.create_subsurface(child, item_root).is_none());
+        assert!(
+            t.hit_test_region(item_root)
+                .unwrap()
+                .contains(Point::new(39, 31))
+        );
+        assert!(
+            !t.hit_test_region(item_root)
+                .unwrap()
+                .contains(Point::new(40, 31))
+        );
+        // No unrelated surface can detach or steer the bound host.
+        assert!(!items.detach_external_bar(t, child));
+        // Invalid resize must immediately withdraw the compositor slot.
+        t.surface_mut(item_root)
+            .unwrap()
+            .attach(Some(&buffer(120, 32)), Point::default());
+        t.commit(item_root);
+        assert!(!item.is_placed());
+        assert!(!t.is_mapped(item_root));
+        assert!(items.detach_external_bar(t, root));
+        item.shutdown(t);
+        assert!(t.create_subsurface(item_root, root).is_none());
+        assert!(!t.reserve_xdg_surface(item_root));
+        host.shutdown(t);
+    })
+    .unwrap();
+}

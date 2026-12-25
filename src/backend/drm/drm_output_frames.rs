@@ -103,6 +103,14 @@ pub trait OutputDrawHost {
     fn take_renderer_begin(&mut self) -> bool {
         false
     }
+    /// Internal compositor-owned desk/rotation snapshot. This does not open
+    /// a KMS frame, submit callbacks or publish presentation feedback.
+    fn capture_transition(
+        &mut self,
+        _paint: &mut dyn FnMut(&mut crate::render::egl_renderer::EglRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        None
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFrameEvent {

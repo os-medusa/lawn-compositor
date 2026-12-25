@@ -11,6 +11,13 @@ Build a pinned checkout using the locked Cargo graph (Rust 1.101.0 used in CI).
 The package must be built with its resource, localization and authentication
 paths set at compile time, including the Toolkit's (already existing)
 `LAWN_LOCALE_DIR` support:
+A configured native package also opens the required original dock/OSD icons
+from its actual compile-time resource directory after obtaining the native
+backend and before session readiness. Missing, empty or non-file resources
+fail startup. Unconfigured developer and headless protocol-test paths do not
+pretend to require a system-wide installation. The package verifier continues
+to check the actual fixed binary paths and all staged asset hashes.
+
 
 ```sh
 source packaging/build-env.sh

@@ -6416,6 +6416,16 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
         begins: Rc<Cell<usize>>,
     }
     impl CompositedTarget for CountingTarget {
+        fn capture_transition(
+            &mut self,
+            renderer: &mut EglRenderer,
+            context: lawn_compositor::render::output_render_context::OutputRenderContext,
+            paint: &mut dyn FnMut(&mut EglRenderer),
+        ) -> Option<Box<dyn lawn_compositor::render::texture::Texture>> {
+            renderer
+                .capture_transition_texture(self.target.clone(), context, paint)
+                .map(|texture| texture as Box<dyn lawn_compositor::render::texture::Texture>)
+        }
         fn begin(&mut self, r: &mut EglRenderer) -> bool {
             self.begins.set(self.begins.get() + 1);
             r.begin_frame(self.target.clone())
@@ -6496,6 +6506,30 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     f.flip(1, 1);
     assert_eq!(begins.get(), 1);
     assert_eq!(f.runtime.inspect(|d| d.statistics().renders).unwrap(), 1);
+    // Internal desk snapshot uses this established native host's actual
+    // EGL target only as a geometry anchor. No swap, token or callback.
+    let before = f.runtime.inspect(|d| d.statistics()).unwrap();
+    let texture = f
+        .runtime
+        .capture_transition(&mut |r| {
+            use lawn_compositor::render::renderer::Renderer;
+            assert!(r.state().capturing);
+            r.clear(lawn_compositor::render::renderer::Color {
+                r: 0.,
+                g: 1.,
+                b: 0.,
+                a: 1.,
+            });
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(texture.size(), SIZE);
+    let after = f.runtime.inspect(|d| d.statistics()).unwrap();
+    assert_eq!(after.renders, before.renders);
+    assert_eq!(after.kms_commits, before.kms_commits);
+    assert_eq!(after.unique_completions, before.unique_completions);
+    assert_eq!(begins.get(), 1);
+    drop(texture);
     // The client buffer is committed before any EGL upload. Direct scanout
     // must use the committed plane, not consume a composited EGL swap first.
     let client = buffer(XRGB, 0, 1);

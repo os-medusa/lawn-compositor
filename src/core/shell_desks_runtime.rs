@@ -34,11 +34,11 @@ impl ShellDesksRuntime {
     /// The source effects draw windows separately from their normal scene
     /// position. While any is active, texture/frame/on-screen queries must
     /// not discard an otherwise occluded normal surface.
-    pub fn visibility_predicate(&self) -> Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool> {
+    pub fn effects_visible_predicate(&self) -> Rc<dyn Fn() -> bool> {
         let overview = self.overview.clone();
         let switch = self.switch.clone();
         let move_window = self.move_window.clone();
-        Rc::new(move |_, _| {
+        Rc::new(move || {
             overview
                 .with(|n| n.behavior::<OverviewNode>().is_some_and(|n| n.is_active()))
                 .unwrap_or(false)
@@ -52,6 +52,10 @@ impl ShellDesksRuntime {
                     .with(|n| n.behavior::<SlideOutNode>().is_some_and(|n| n.is_active()))
                     .unwrap_or(false)
         })
+    }
+    pub fn visibility_predicate(&self) -> Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool> {
+        let active = self.effects_visible_predicate();
+        Rc::new(move |_, _| active())
     }
     pub fn attach(
         manager: &Rc<WindowManager>,

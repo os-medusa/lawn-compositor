@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Optional external Lawn shell clients. Ordinary native layer-shell clients
-//! are not made privileged by executable path, a namespace or a PID label.
-//! Supervise only children we actually started; never scan/kill other clients.
-use crate::core::logging::{LogLevel, cf_wayland};
-use lawn_toolkit::base::{event_loop::EventLoop, process::Process, timer::Timer};
+//! Optional external Lawn shell clients. Only an explicitly supervised,
+//! verified installed component receives its own narrow private socket.
+//! Ordinary clients never acquire authority by name, executable path or PID.
+use crate::{
+    core::logging::{LogLevel, cf_wayland},
+    wayland::{
+        privileged_client::{ShellComponent, SupervisedShellConnections, SupervisedShellLease},
+        protocols::ProtocolState,
+    },
+};
+use lawn_toolkit::base::{
+    event_loop::EventLoop,
+    process::{INHERITED_FD, Process},
+    timer::Timer,
+};
 use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
+    io,
+    os::{fd::AsFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -15,7 +27,10 @@ use std::{
 const MAX_FAILURES: u32 = 4;
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const STOP_WAIT: Duration = Duration::from_millis(500);
-const COMPONENTS: [(&str, &str); 2] = [("lawn-dock", "--dock"), ("lawn-panel", "--panel")];
+const COMPONENTS: [(&str, &str, ShellComponent); 2] = [
+    ("lawn-dock", "--dock", ShellComponent::Dock),
+    ("lawn-panel", "--panel", ShellComponent::Panel),
+];
 
 fn warn(message: &str) {
     cf_wayland().log(LogLevel::Warning, |log| {
@@ -36,6 +51,61 @@ fn installed(bindir: &Path, name: &str) -> Option<PathBuf> {
     path.canonicalize().ok()
 }
 
+/// Privileged Wayland identity requires a system-owned, non-writable
+/// installed executable and its directory chain. A developer's user-owned
+/// bindir still works as an ordinary shell client but gets no capability.
+fn trusted_binary(path: &Path, name: &str) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some_and(|basename| basename == name)
+        && std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o6022 == 0)
+        && path.parent().is_some_and(|parent| {
+            parent.ancestors().all(|ancestor| {
+                std::fs::metadata(ancestor)
+                    .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+            })
+        })
+}
+fn trusted_bindir(bindir: &Path) -> bool {
+    bindir.canonicalize().is_ok_and(|dir| {
+        dir.ancestors().all(|ancestor| {
+            std::fs::metadata(ancestor)
+                .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+        })
+    })
+}
+
+/// Preserve the session endpoints, locale and normal user configuration,
+/// not ambient loader/plugin injection or arbitrary inherited FD/token claims.
+fn supervised_environment(mut environment: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    environment.retain(|(key, _)| {
+        matches!(
+            key.to_str(),
+            Some(
+                "HOME"
+                    | "USER"
+                    | "LOGNAME"
+                    | "LANG"
+                    | "LANGUAGE"
+                    | "TZ"
+                    | "XDG_RUNTIME_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CURRENT_DESKTOP"
+                    | "XDG_SESSION_DESKTOP"
+                    | "XDG_SESSION_TYPE"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "WAYLAND_DISPLAY"
+            )
+        ) || key.to_str().is_some_and(|key| key.starts_with("LC_"))
+    });
+    environment.push(("PATH".into(), "/usr/bin:/bin".into()));
+    environment.push(("WAYLAND_SOCKET".into(), INHERITED_FD.to_string().into()));
+    environment
+}
+
 fn retry_delay(attempt: u32) -> Option<Duration> {
     (1..=MAX_FAILURES)
         .contains(&attempt)
@@ -46,6 +116,9 @@ struct Component {
     name: &'static str,
     executable: PathBuf,
     argument: &'static str,
+    role: ShellComponent,
+    connections: Option<SupervisedShellConnections<ProtocolState>>,
+    authority: RefCell<Option<SupervisedShellLease<ProtocolState>>>,
     process: Rc<Process>,
     timer: Rc<Timer>,
     started_at: Cell<Option<Instant>>,
@@ -58,16 +131,25 @@ impl Component {
         name: &'static str,
         executable: PathBuf,
         argument: &'static str,
+        role: ShellComponent,
         environment: Vec<(OsString, OsString)>,
+        connections: Option<SupervisedShellConnections<ProtocolState>>,
     ) -> Rc<Self> {
         let process = Process::new(ev);
         process.set_output_forwarded(true);
         process.set_oom_protection_dropped(true);
-        process.set_environment(environment);
+        process.set_environment(if connections.is_some() {
+            supervised_environment(environment)
+        } else {
+            environment
+        });
         let this = Rc::new(Self {
             name,
             executable,
             argument,
+            role,
+            connections,
+            authority: RefCell::default(),
             process,
             timer: Timer::new(ev),
             started_at: None.into(),
@@ -94,12 +176,44 @@ impl Component {
             return;
         }
         self.started_at.set(Some(Instant::now()));
-        if let Err(error) = self.process.start(&self.executable, &[self.argument]) {
+        if let Err(error) = self.start_child() {
             warn(&format!("Cannot start {}: {error}", self.name));
-            self.ended(-1, false);
+            if self.process.is_running() {
+                // A successful spawn without a resolvable live pidfd is not
+                // authorized; kill the direct child and let its reap retry.
+                let _ = self.process.kill();
+            } else {
+                self.ended(-1, false);
+            }
         }
     }
+    fn start_child(&self) -> io::Result<()> {
+        let Some(connections) = self.connections.as_ref() else {
+            return self.process.start(&self.executable, &[self.argument]);
+        };
+        if !trusted_binary(&self.executable, self.name) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shell install changed",
+            ));
+        }
+        let (peer, lease) = connections.create(self.role)?;
+        let started = self
+            .process
+            .set_inherited_fd(Some(peer.as_fd()))
+            .and_then(|_| self.process.start(&self.executable, &[self.argument]));
+        // The Toolkit owns a CLOEXEC duplicate. Closing both parent copies
+        // is essential: only the actual supervised child's peer may survive.
+        let _ = self.process.set_inherited_fd(None);
+        drop(peer);
+        started?;
+        let pid = self.process.pid().ok_or(io::ErrorKind::NotConnected)?;
+        lease.activate(pid)?;
+        self.authority.replace(Some(lease));
+        Ok(())
+    }
     fn ended(&self, code: i32, signal: bool) {
+        self.authority.take();
         let uptime = self.started_at.take();
         if self.stopped.get() {
             return;
@@ -130,6 +244,7 @@ impl Component {
             return;
         }
         self.timer.stop();
+        self.authority.take(); // revoke before signaling the child
         self.process.on_finished(|_, _, _| {});
         if self.process.is_running() {
             self.process.terminate();
@@ -148,11 +263,20 @@ impl Component {
 /// compositor readiness byte does not depend on optional GPUI clients.
 #[derive(Default)]
 pub struct ExternalShell {
+    connections: RefCell<Option<SupervisedShellConnections<ProtocolState>>>,
     components: RefCell<Vec<Rc<Component>>>,
     planned: Cell<bool>,
     stopped: Cell<bool>,
 }
 impl ExternalShell {
+    pub(crate) fn set_supervised_connections(
+        &self,
+        connections: SupervisedShellConnections<ProtocolState>,
+    ) {
+        if !self.planned.get() && !self.stopped.get() {
+            self.connections.replace(Some(connections));
+        }
+    }
     pub fn plan_start(
         self: &Rc<Self>,
         ev: &Rc<EventLoop>,
@@ -162,14 +286,27 @@ impl ExternalShell {
         if self.stopped.get() || self.planned.replace(true) {
             return;
         }
-        for (name, argument) in COMPONENTS {
+        for (name, argument, role) in COMPONENTS {
             if let Some(executable) = installed(bindir, name) {
+                let connections = self
+                    .connections
+                    .borrow()
+                    .as_ref()
+                    .filter(|_| trusted_bindir(bindir) && trusted_binary(&executable, name))
+                    .cloned();
+                if connections.is_none() && self.connections.borrow().is_some() {
+                    warn(&format!(
+                        "{name} is not a trusted system installation; ordinary Wayland only"
+                    ));
+                }
                 self.components.borrow_mut().push(Component::new(
                     ev,
                     name,
                     executable,
                     argument,
+                    role,
                     environment.clone(),
+                    connections,
                 ));
             }
         }
@@ -186,6 +323,7 @@ impl ExternalShell {
         if self.stopped.replace(true) {
             return;
         }
+        self.connections.take();
         let components = self.components.take();
         // Revoke restarts and signal every direct child before bounded waits.
         for component in &components {
@@ -224,9 +362,45 @@ mod tests {
         fs::set_permissions(root.0.join("lawn-panel"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(installed(&root.0, "lawn-panel").is_none());
         assert!(installed(Path::new("."), "lawn-panel").is_none());
+        assert!(!trusted_bindir(&root.0));
+        assert!(!trusted_binary(&root.0.join("lawn-panel"), "lawn-panel"));
         assert_eq!(retry_delay(1), Some(Duration::from_secs(1)));
         assert_eq!(retry_delay(MAX_FAILURES), Some(Duration::from_secs(8)));
         assert_eq!(retry_delay(MAX_FAILURES + 1), None);
+    }
+    #[test]
+    fn supervised_environment_drops_ambient_loader_and_socket_authority() {
+        let vars = [
+            ("PATH", "/tmp"),
+            ("LD_PRELOAD", "/tmp/inject.so"),
+            ("VK_LAYER_PATH", "/tmp"),
+            ("WAYLAND_SOCKET", "92"),
+            ("DISPLAY", ":99"),
+            ("XDG_ACTIVATION_TOKEN", "old"),
+            ("WAYLAND_DISPLAY", "lawn-fixture"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:fixture"),
+            ("HOME", "/home/fixture"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        let env: std::collections::BTreeMap<_, _> =
+            supervised_environment(vars).into_iter().collect();
+        assert_eq!(env.get(&OsString::from("PATH")).unwrap(), "/usr/bin:/bin");
+        assert_eq!(env.get(&OsString::from("WAYLAND_SOCKET")).unwrap(), "3");
+        assert_eq!(
+            env.get(&OsString::from("WAYLAND_DISPLAY")).unwrap(),
+            "lawn-fixture"
+        );
+        for forbidden in [
+            "LD_PRELOAD",
+            "VK_LAYER_PATH",
+            "DISPLAY",
+            "XDG_ACTIVATION_TOKEN",
+        ] {
+            assert!(!env.contains_key(&OsString::from(forbidden)));
+        }
+        assert_eq!(env.get(&OsString::from("HOME")).unwrap(), "/home/fixture");
     }
     #[test]
     fn owned_child_gets_exact_environment_and_argument_then_stops_without_restart() {

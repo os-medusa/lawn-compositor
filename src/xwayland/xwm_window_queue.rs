@@ -51,12 +51,22 @@ impl X11Windows {
                     let Some(w) = o.current(id, gen_id) else {
                         return;
                     };
-                    let (old, counter, leader) = {
+                    let (old, counter, leader, close_changed) = {
                         let mut m = w.meta.borrow_mut();
                         let old = m.sync_counter;
+                        let close_before = m.delete_window;
                         m.read(&c, a, &r, w.window.borrow().is_some());
-                        (old, m.sync_counter, m.leader)
+                        (
+                            old,
+                            m.sync_counter,
+                            m.leader,
+                            close_before != m.delete_window,
+                        )
                     };
+                    if close_changed && let Some(win) = w.window.borrow().clone() {
+                        o.tree
+                            .mutate_when_idle(move |t| win.notify_graceful_close_changed(t));
+                    }
                     if old != counter {
                         o.reset_counter(&w);
                     }

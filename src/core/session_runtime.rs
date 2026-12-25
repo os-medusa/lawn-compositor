@@ -82,6 +82,9 @@ pub struct SessionRuntime {
     pub teardown: Rc<SessionTeardown>,
     pub wallpaper: Option<Rc<super::wallpaper_runtime::WallpaperRuntime>>,
     pub services: Rc<super::session_services_runtime::SessionServicesRuntime>,
+    status_host: Option<wayland_server::backend::GlobalId>,
+    panel_appearance:
+        Option<Rc<crate::wayland::protocols::panel_appearance::PanelAppearanceRuntime>>,
     auth: RefCell<Option<Rc<crate::auth::runtime::AuthRuntime>>>,
     power_button: RefCell<Option<Rc<crate::session::power_button::PowerButton>>>,
     options: CompositorOptions,
@@ -209,6 +212,7 @@ impl SessionRuntime {
                     appearance_bus,
                     cache_directory: Default::default(),
                     services_settings: d.secure_settings.to_owned(),
+                    shell_settings: d.shell_settings.to_owned(),
                     managed_root: Default::default(),
                     location_settings: Default::default(),
                 },
@@ -294,6 +298,35 @@ impl SessionRuntime {
         })?;
         interaction.set_security(Some(wayland.security.clone()));
         wayland.core.xdg_activation.observe_session(&session);
+        let panel_appearance =
+            if !d.options.login {
+                wallpaper.as_ref().map(|wallpaper| {
+                crate::wayland::protocols::panel_appearance::PanelAppearanceRuntime::register(
+                    &wayland.server, wallpaper, &session, wayland.restricted.privileged.gate(),
+                )
+            }).transpose()?
+            } else {
+                None
+            };
+        let status_host = if !d.options.login && !d.options.no_drm {
+            let global = crate::wayland::protocols::status_host::create_status_host_global(
+                &wayland.server,
+                windows.status_items(),
+                &session,
+                wayland.restricted.privileged.gate(),
+            )?;
+            if let Some(wallpaper) = &wallpaper {
+                if let Some(registry) = wayland
+                    .server
+                    .with_state(|s| s.status_host_global.clone())?
+                {
+                    registry.follow_appearance(wallpaper);
+                }
+            }
+            Some(global)
+        } else {
+            None
+        };
         services.bind(
             &wayland,
             &windows,
@@ -319,6 +352,8 @@ impl SessionRuntime {
             teardown,
             wallpaper,
             services,
+            panel_appearance,
+            status_host,
             auth: RefCell::new(None),
             power_button: RefCell::new(None),
             options: d.options.clone(),
@@ -428,6 +463,22 @@ impl SessionRuntime {
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         if self.stopped.replace(true) {
             return Ok(());
+        }
+        if let Some(global) = &self.status_host {
+            if let Ok(Some(registry)) = self
+                .wayland
+                .server
+                .with_state(|s| s.status_host_global.clone())
+            {
+                registry.shutdown();
+            }
+            self.wayland
+                .server
+                .handle()
+                .remove_global::<crate::wayland::protocols::ProtocolState>(global.clone());
+        }
+        if let Some(panel) = &self.panel_appearance {
+            panel.shutdown();
         }
         self.services.stop();
         if let Some(xwayland) = self.xwayland.take() {

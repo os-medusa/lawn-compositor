@@ -1,0 +1,124 @@
+# Native Lawn shell consumer contract (v1)
+
+The compositor owns window identity, applied geometry, focus, work areas,
+status-item surfaces, session security and rendering. Lawn Dock and Lawn Panel
+are separate optional Wayland clients. Existing Cutefish application-facing
+protocol names are unchanged; ordinary clients can use layer-shell v1, but do
+not gain consumer privileges from a namespace, app ID, UID, or process name.
+
+## Supervised connections
+
+The native session supervisor accepts installed, root-controlled binaries at
+fixed paths. Each component receives a separate inherited WAYLAND_SOCKET,
+with a narrow Dock or Panel capability on that exact server-owned connection.
+Its direct process lifetime is monitored via pidfd. No general shell,
+clipboard, screen-capture, input-injection, or desktop-placement authority is
+granted. Restart or shutdown retires the old connection and its capabilities.
+This is an in-session boundary, not protection against a compromised trusted
+shell process intentionally delegating its own live descriptor or same-UID
+debugging permitted by the host.
+
+Admission is closed on lock/login/unlock transitions, sleep and inactive
+native seat. Session/seat/sleep changes invalidate action generations and
+dispose of retired handles or host associations; fresh state must be obtained
+after the seat and session are active.
+
+## Dock
+
+- `ext_foreign_toplevel_list_v1` gives the supervised Dock its existing
+  eligible normal toplevel identities. Protected windows/transient families
+  are not actionable, and the Dock has no capture source grant.
+- `lawn_toplevel_task_manager_v1` is an optional companion:
+  [lawn-toplevel-task-v1.xml](../protocols/lawn-toplevel-task-v1.xml).
+  Bind when present; create a task from an existing same-connection handle,
+  track state/done and result/closed. Do not infer identity from the app ID.
+- Activate, minimize, restore and close use a recent one-use actual input
+  serial delivered to the Dock's own mapped layer surface. WM focus,
+  modality and workspace rules remain authoritative. Close requests graceful
+  application closure, not a process kill.
+- When availability goes to zero, discard the old task/list handles; create a
+  new list and tasks after availability returns. No client-side polling is
+  necessary.
+
+## Panel global menu
+
+[cutefish-global-menu-v1.xml](../protocols/cutefish-global-menu-v1.xml)
+is a consumer of the existing focused ApplicationMenu/MenuModel, with atomic
+begin/item/done revisions and semantic open/close/activate requests.
+Native Cutefish, GTK and D-Bus application menu producers retain ownership;
+no arbitrary D-Bus endpoints or synthesized keystrokes are exported.
+Hidden, disabled, stale, unfocused and unreachable actions are rejected.
+Leaf activation requires a fresh one-use actual press serial delivered to the
+Panel's own layer or same-connection popup ancestry after the current
+snapshot. Submenu preparation can still follow hover; it cannot invoke a
+leaf. Keyboard activation is not advertised in this initial consumer.
+A bounded or absent menu is explicit, not invented. On focus, lock or seat
+loss the old selection is cleared and open menus are balanced.
+
+## Status items
+
+[lawn-status-host-v1.xml](../protocols/lawn-status-host-v1.xml) binds a
+single host to its own currently mapped top-layer resource. The Panel commits
+a bounded layer-local slot area; items are packed in producer order and the
+compositor emits full revisioned snapshots of opaque IDs, widths, placed
+geometry and highlight. No foreign surface or image is transferred to the
+Panel. Compositor-owned placement applies without requiring the external
+bar to issue a dummy wl_surface.commit. Existing status-item producers
+retain their configure, ack, appearance, input and separate popup lifecycle.
+Retirement withdraws anchored popups and grabs immediately.
+
+V1 intentionally accepts single leaf status-item roots only. Arbitrary child
+subtrees and backdrop/glass effects in a status root are rejected rather than
+allowing pixels or input to escape its negotiated area. A separate valid
+popup is supported. One external host is available per compositor session.
+
+## Panel appearance and keyboard
+
+[cutefish-panel-appearance-v1.xml](../protocols/cutefish-panel-appearance-v1.xml)
+is a complete revisioned per-output snapshot for the supervised Panel. It
+reports straight ARGB fill/gradient, foreground polarity, maximized/fullscreen,
+blur permission and actual wallpaper-judgement availability. The gradient
+fades from its top color to transparent at the bottom. Existing shared
+MenuBar settings are read via the legacy shell.conf; shared source look
+calculation is used by old and external presentation paths.
+
+Maximized is output-local: the policy is fully opaque #000000, light contents,
+no gradient or blur. Fullscreen is separately flagged. A solid wallpaper is
+known for all its outputs; the source image judgement currently samples the
+primary output only. Unavailable secondary image judgement is explicit and
+uses the theme fallback. The external Panel must implement the transparent
+client presentation and honor the snapshot; this protocol does not export
+wallpaper pixels, pretend an opaque client has changed appearance, or bypass
+normal surface effects.
+
+Use the existing keyboard settings service layout/layouts properties and
+layoutChanged/layoutsChanged signals with setLayout, not a duplicate layout
+manager. The Panel's own Framework clients continue to own system-service,
+clock and ordinary tray presentation.
+
+## Independent acceptance
+
+These XMLs and compositor owners are the compositor-side interface. The
+existing external Dock/Panel clients still need to bind and render them in
+their own repositories; they are not changed by this compositor commit.
+Socketpair, controlled WM and software-Mesa tests cover owners and protocol
+behavior. Native virtual DRM startup is validated separately, and physical
+DRM/VRR/HDR, PAM/greetd and live external presentation remain release
+qualification, not assertions based on fixtures. No broad trusted shell
+control socket or default capture grant was added.
+
+Native desk switching now uses the existing tree-aware compositor snapshot
+owner only for complete, lit, configured output routes with current seat
+and privacy epoch. It does not submit a separate KMS commit or fabricate
+presentation feedback. Missing/unsafe sources use the existing synchronous
+workspace transition. Retained desk and slide animation images are excluded
+from external capture; live allowed content is used instead. Native seat
+loss invalidates pending/in-flight capture work, without adding any new
+capture permission. Window capture uses actual decoration shadow bounds only
+when requested.
+
+A successful same-repository main validation run can automatically launch the
+virtual DRM qualification using its exact staged-package SHA. Stale automatic
+runs are skipped if main has since advanced; explicit manual qualification of
+an older successful run remains available. The VM workflow has read-only
+contents/actions permissions and does not run a guest for fork/PR artifacts.

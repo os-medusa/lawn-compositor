@@ -74,6 +74,55 @@ fn canonical_tone(v: &str) -> Option<&str> {
         _ => None,
     }
 }
+/// The source's shared MenuBar backdrop settings, independent of tray,
+/// battery, app-menu registration or any particular presentation host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundPreferences {
+    pub shown: bool,
+    pub gradient: bool,
+    pub tone: BackgroundTone,
+    pub opacity: i32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundTone {
+    System,
+    Dark,
+    Light,
+}
+impl BackgroundTone {
+    fn from_setting(v: &str) -> Self {
+        match canonical_tone(v) {
+            Some("dark") => Self::Dark,
+            Some("light") => Self::Light,
+            _ => Self::System,
+        }
+    }
+}
+impl Default for BackgroundPreferences {
+    fn default() -> Self {
+        Self {
+            shown: false,
+            gradient: false,
+            tone: BackgroundTone::System,
+            opacity: DEFAULT_BACKGROUND_OPACITY,
+        }
+    }
+}
+impl BackgroundPreferences {
+    pub fn read(settings: &mut Settings) -> Self {
+        Self {
+            shown: settings.bool_value(BACKGROUND, false),
+            gradient: settings.bool_value(GRADIENT, false),
+            tone: BackgroundTone::from_setting(&settings.string_value(TONE, "system")),
+            opacity: settings
+                .int_value(OPACITY, i64::from(DEFAULT_BACKGROUND_OPACITY))
+                .clamp(
+                    i64::from(MIN_BACKGROUND_OPACITY),
+                    i64::from(MAX_BACKGROUND_OPACITY),
+                ) as i32,
+        }
+    }
+}
 struct Loaded {
     shown: [bool; 4],
     background: bool,
@@ -92,17 +141,13 @@ impl Loaded {
             s.set_value(TONE, &tone);
             let _ = s.sync();
         }
+        let background = BackgroundPreferences::read(&mut s);
         Self {
             shown: std::array::from_fn(|i| s.bool_value(KEYS[i], DEFAULT[i])),
-            background: s.bool_value(BACKGROUND, false),
-            gradient: s.bool_value(GRADIENT, false),
+            background: background.shown,
+            gradient: background.gradient,
             tone,
-            opacity: s
-                .int_value(OPACITY, i64::from(DEFAULT_BACKGROUND_OPACITY))
-                .clamp(
-                    i64::from(MIN_BACKGROUND_OPACITY),
-                    i64::from(MAX_BACKGROUND_OPACITY),
-                ) as i32,
+            opacity: background.opacity,
             date: s.bool_value(DATE, true),
             seconds: s.bool_value(SECONDS, false),
         }
@@ -402,6 +447,14 @@ impl MenuBar {
         self.controls.set(shown);
         write_settings(self.path.clone(), move |s| s.set_bool(KEYS[i], v));
         self.controls_changed.emit(());
+    }
+    pub fn background_preferences(&self) -> BackgroundPreferences {
+        BackgroundPreferences {
+            shown: self.is_background_shown(),
+            gradient: self.background_gradient(),
+            tone: BackgroundTone::from_setting(&self.background_tone()),
+            opacity: self.background_opacity(),
+        }
     }
     pub fn is_background_shown(&self) -> bool {
         self.background.get()

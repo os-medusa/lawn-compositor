@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_status_host_v1">
+  <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <interface name="lawn_status_host_manager_v1" version="1">
+    <description summary="trusted compositor-owned status item slot host">
+      Visible only to the supervised Panel connection. Not an application
+      producer API; cutefish_status_item_manager_v1 remains unchanged.
+      The compositor owns item surfaces, pointer/touch routing and popups.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="get_host">
+      <description summary="associate an exact mapped top-layer surface">
+        A single host may exist. The object must belong to the requesting
+        connection and be currently mapped. Denial yields a revoked host.
+      </description>
+      <arg name="id" type="new_id" interface="lawn_status_host_v1"/>
+      <arg name="layer" type="object" interface="zwlr_layer_surface_v1"/>
+    </request>
+  </interface>
+  <interface name="lawn_status_host_v1" version="1">
+    <description summary="single status bar slot area">
+      The panel negotiates one local area. The compositor packs leaves
+      within it in producer order. Non-leaf status subtrees are not placed
+      in v1. IDs are opaque and not reused during this host lifetime.
+      Snapshots contain all registered live items but never surface handles.
+      A revoked host is inert; create another after reauthorization.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="set_area">
+      <description summary="negotiate an area within the current layer buffer">
+        Invalid bounds or retired association revoke the host. A successful
+        update generates a full snapshot if observable state changed. The
+        panel should draw highlight plates only for placed items.
+      </description>
+      <arg name="x" type="int"/><arg name="y" type="int"/>
+      <arg name="width" type="int"/><arg name="height" type="int"/>
+    </request>
+    <event name="begin"><arg name="revision" type="uint"/></event>
+    <event name="item">
+      <description summary="one item in the current replacement snapshot">
+        Geometry is in layer-local logical coordinates and zero for an
+        unplaced item. Desired width may differ from allocated width.
+      </description>
+      <arg name="id" type="uint"/><arg name="desired_width" type="int"/>
+      <arg name="x" type="int"/><arg name="y" type="int"/>
+      <arg name="width" type="int"/><arg name="height" type="int"/>
+      <arg name="highlighted" type="uint"/>
+    </event>
+    <event name="done"><arg name="revision" type="uint"/></event>
+    <event name="revoked">
+      <description summary="discard all metadata and stop using this host"/>
+    </event>
+  </interface>
+</protocol>

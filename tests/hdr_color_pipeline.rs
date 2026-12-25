@@ -585,3 +585,71 @@ fn managed_transition_snapshot_unrotates_letterbox_and_restores_frame_anchor() {
     near(((pixel >> 8) & 255) as f64, 255., 1.);
     near((pixel & 255) as f64, 0., 1.);
 }
+
+#[test]
+fn sdr_transition_and_capture_ignore_excluded_opaque_effect_without_requiring_managed_color() {
+    use lawn_compositor::scene::{
+        node::{Content, Node, NodeView},
+        node_behavior::{ColorNode, NodeBehavior},
+        scene::Scene,
+    };
+    struct Excluded;
+    impl NodeBehavior for Excluded {
+        fn content(&self) -> Content {
+            Content::Opaque
+        }
+        fn occludes_output(&self, _: &NodeView, _: &dyn Renderer) -> bool {
+            true
+        }
+        fn paint(&self, _: &NodeView, renderer: &mut dyn Renderer, rect: Rect) {
+            renderer.fill_rect(
+                rect,
+                Color {
+                    r: 0.,
+                    g: 0.,
+                    b: 1.,
+                    a: 1.,
+                },
+            );
+        }
+    }
+    let (context, mut renderer) = renderer();
+    let size = Size::new(8, 8);
+    let source = target(&context, size);
+    let output = OutputRenderContext {
+        output_id: "desk".into(),
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        ..Default::default()
+    };
+    let scene = Scene::default();
+    scene.set_size(size);
+    let allowed = ColorNode::create(
+        Color {
+            r: 1.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        },
+        "allowed",
+    );
+    allowed.set_geometry(Rect::from(size));
+    scene.root().add_child(allowed).ok().unwrap();
+    let excluded = Node::with_behavior("excluded desk effect", Rc::new(Excluded));
+    excluded.set_geometry(Rect::from(size));
+    excluded.set_excluded_from_capture(true);
+    scene.root().add_child(excluded).ok().unwrap();
+    let snapshot = renderer
+        .capture_transition_texture(source, output.clone(), |r| {
+            assert!(r.state().capturing);
+            assert!(!r.state().color_managed());
+            scene.root().render_for_capture(r);
+        })
+        .unwrap();
+    assert!(!renderer.in_frame());
+    renderer.set_output_context(output);
+    assert!(renderer.begin_frame(target(&context, size)));
+    let image = renderer.capture_frame(|r| r.draw_texture(snapshot.as_ref(), Rect::from(size), 1.));
+    assert_eq!(image.pixel(4, 4), 0xffff0000);
+    renderer.cancel_frame();
+}

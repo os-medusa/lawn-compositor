@@ -39,6 +39,7 @@ struct Observer {
     states: RefCell<Vec<SessionState>>,
     outputs: Cell<u32>,
     sleep: RefCell<Vec<bool>>,
+    seat: RefCell<Vec<bool>>,
 }
 impl SessionObserver for Observer {
     fn on_session_state_changed(&self, state: SessionState) {
@@ -49,6 +50,9 @@ impl SessionObserver for Observer {
     }
     fn on_session_sleeping_changed(&self, sleeping: bool) {
         self.sleep.borrow_mut().push(sleeping);
+    }
+    fn on_session_seat_active_changed(&self, active: bool) {
+        self.seat.borrow_mut().push(active);
     }
 }
 struct Fixture {
@@ -139,6 +143,56 @@ fn source_session_lock_unlock_only_complete_on_presented_frames_and_relock() {
     );
     assert_eq!(f.delegate.unblocked.get(), 1);
     assert!(!f.secure.node().with(|n| n.is_visible()).unwrap());
+}
+#[test]
+fn supervised_shell_admission_tracks_independent_sleep_and_native_seat_epochs() {
+    let f = Fixture::new(SessionState::Active);
+    let s = &f.session;
+    let observer = Rc::new(Observer::default());
+    let erased: Rc<dyn SessionObserver> = observer.clone();
+    s.add_observer(&erased);
+    assert!(s.seat_active() && s.allows_supervised_shell());
+
+    let active = s.transition_epoch();
+    s.set_sleeping(true);
+    assert_eq!(s.transition_epoch(), active + 1);
+    assert!(!s.allows_supervised_shell());
+    s.set_sleeping(true);
+    assert_eq!(s.transition_epoch(), active + 1);
+    s.set_seat_active(false);
+    assert_eq!(s.transition_epoch(), active + 2);
+    assert!(!s.seat_active());
+    s.set_seat_active(false);
+    assert_eq!(s.transition_epoch(), active + 2);
+    s.set_sleeping(false);
+    assert_eq!(s.transition_epoch(), active + 3);
+    assert!(!s.is_sleeping() && !s.allows_supervised_shell());
+    s.set_seat_active(true);
+    assert_eq!(s.transition_epoch(), active + 4);
+    assert!(s.allows_supervised_shell());
+    assert_eq!(*observer.sleep.borrow(), vec![true, false]);
+    assert_eq!(*observer.seat.borrow(), vec![false, true]);
+    assert_eq!(*observer.states.borrow(), vec![SessionState::Active]);
+
+    s.set_outputs(vec![output("a", 0)]);
+    assert!(s.request_lock());
+    s.set_seat_active(false);
+    s.notify_frame_presented(); // inactive route cannot settle the transition
+    assert_eq!(s.state(), SessionState::Locking);
+    s.set_seat_active(true);
+    s.notify_frame_presented();
+    assert_eq!(s.state(), SessionState::Locked);
+    assert!(!s.allows_supervised_shell());
+    s.set_auth_ui_presented(true);
+    assert!(s.auth_ui_presented());
+    s.set_seat_active(false);
+    assert!(!s.auth_ui_presented());
+    s.set_auth_ui_presented(true); // no lit credential UI while inactive
+    assert!(!s.auth_ui_presented());
+    assert!(!s.request_unlock());
+    s.set_seat_active(true);
+    assert!(!s.auth_ui_presented());
+    assert!(!s.allows_supervised_shell());
 }
 #[test]
 fn source_session_output_changes_remove_only_stale_presentation_and_never_pass_empty_layout() {

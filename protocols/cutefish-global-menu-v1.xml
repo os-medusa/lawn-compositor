@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="cutefish_global_menu_v1">
+  <copyright>Copyright 2026 Lawn contributors. SPDX-License-Identifier: BSD-3-Clause.</copyright>
+  <interface name="cutefish_global_menu_v1" version="1">
+    <description summary="trusted external Panel's focused native application menu">
+      Consumer-only companion to cutefish_main_menu_manager_v1 and existing
+      GTK/D-Bus application menu import. Available only on the compositor's
+      supervised Panel connection. This does not grant capture, clipboard,
+      window placement, arbitrary D-Bus actions, or application enumeration.
+      The application remains the owner of its menu and all menu actions.
+
+      The compositor replaces the complete snapshot atomically using begin,
+      zero or more item events, and done. Discard the prior snapshot on done.
+      A serial identifies one snapshot; only its reachable items are valid
+      action targets. Ignore stale activation_requested events. The root is
+      implicit id 0. Parent ids and per-parent positions encode hierarchy.
+      Empty title/menu means no focused menu, including secure/sleep states.
+      If limited is nonzero, the menu exceeded server bounds; no items or
+      actions are provided for that snapshot. Unloaded submenu children may
+      appear in a later snapshot after open. The panel draws its own popup.
+      Closing, focus change, disconnect or lock balances opened submenus.
+      Opening may be driven by hover, app request or pointer interaction and
+      only prepares/displays a submenu. Leaf activation additionally requires
+      a one-use pointer-button press or touch-down serial delivered to this
+      Panel's visible layer surface or its associated popup after this
+      snapshot revision. Keyboard activation is not supported in version 1.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="open">
+      <description summary="prepare and open a visible enabled submenu"/>
+      <arg name="revision" type="uint"/>
+      <arg name="id" type="int"/>
+    </request>
+    <request name="close">
+      <description summary="close an opened submenu and its descendants"/>
+      <arg name="revision" type="uint"/>
+      <arg name="id" type="int"/>
+    </request>
+    <request name="activate">
+      <description summary="invoke a current visible enabled leaf with actual Panel input"/>
+      <arg name="revision" type="uint"/>
+      <arg name="id" type="int"/>
+      <arg name="serial" type="uint" summary="fresh pointer press or touch down"/>
+    </request>
+    <enum name="item_flags" bitfield="true">
+      <entry name="enabled" value="1"/>
+      <entry name="visible" value="2"/>
+      <entry name="separator" value="4"/>
+      <entry name="submenu" value="8"/>
+      <entry name="children_loaded" value="16"/>
+    </enum>
+    <enum name="role">
+      <entry name="none" value="0"/>
+      <entry name="application" value="1"/>
+      <entry name="windows" value="2"/>
+      <entry name="help" value="3"/>
+      <entry name="services" value="4"/>
+    </enum>
+    <enum name="toggle">
+      <entry name="none" value="0"/>
+      <entry name="checkmark" value="1"/>
+      <entry name="radio" value="2"/>
+    </enum>
+    <event name="begin">
+      <arg name="revision" type="uint"/>
+      <arg name="title" type="string"/>
+      <arg name="has_menu" type="uint"/>
+      <arg name="limited" type="uint"/>
+    </event>
+    <event name="item">
+      <description summary="one item (raw mnemonic label and display-only shortcut text)"/>
+      <arg name="id" type="int"/>
+      <arg name="parent" type="int"/>
+      <arg name="position" type="uint"/>
+      <arg name="label" type="string"/>
+      <arg name="icon_name" type="string"/>
+      <arg name="shortcut" type="string"/>
+      <arg name="flags" type="uint"/>
+      <arg name="role" type="uint"/>
+      <arg name="toggle" type="uint"/>
+      <arg name="toggle_state" type="int"/>
+    </event>
+    <event name="done"><arg name="revision" type="uint"/></event>
+    <event name="activation_requested">
+      <description summary="application requests display of a top-level menu"/>
+      <arg name="revision" type="uint"/>
+      <arg name="id" type="int"/>
+    </event>
+  </interface>
+</protocol>

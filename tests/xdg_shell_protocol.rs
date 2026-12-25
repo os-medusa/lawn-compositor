@@ -212,6 +212,11 @@ enum Event {
     ForeignDone(u32),
     ForeignClosed(u32),
     ForeignFinished,
+    TaskAvailable(u32),
+    TaskLayerConfig(u32, u32, u32),
+    TaskState(u32, u32, u32),
+    TaskResult(u32, u32),
+    TaskClosed(u32),
     MenuWillOpen(u32, u32),
     MenuClosed(u32),
     MenuActivated(u32, u32),
@@ -3762,6 +3767,7 @@ fn native_status_item_popup_uses_anchor_serial_focus_highlight_and_destroy() {
     go.send(()).unwrap();
     f.recv(&rx);
     assert!(items.items().is_empty());
+    assert!(f.manager.popup_grabs().is_empty());
     go.send(()).unwrap();
     f.recv(&rx);
     client.join().unwrap();
@@ -6539,4 +6545,358 @@ fn native_activation_revokes_pending_and_unspent_shell_tokens_across_session_sle
     tokens.send(String::new()).unwrap();
     client.join().unwrap();
     f.drain();
+}
+
+mod task_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    use wayland_protocols::ext::foreign_toplevel_list::v1::client::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/lawn-toplevel-task-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/lawn-toplevel-task-v1.xml");
+}
+mod task_layer_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    use wayland_protocols::xdg::shell::client::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        use wayland_protocols::xdg::shell::client::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/wlr-layer-shell-unstable-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/wlr-layer-shell-unstable-v1.xml");
+}
+use task_layer_wire::{
+    zwlr_layer_shell_v1 as task_layer_shell, zwlr_layer_surface_v1 as task_layer,
+};
+use task_wire::{lawn_toplevel_task_manager_v1 as task_manager, lawn_toplevel_task_v1 as task};
+no_events!(task_layer_shell, ZwlrLayerShellV1);
+impl Dispatch<task_layer::ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &task_layer::ZwlrLayerSurfaceV1,
+        e: task_layer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let task_layer::Event::Configure {
+            serial,
+            width,
+            height,
+        } = e
+        {
+            s.events.push(Event::TaskLayerConfig(serial, width, height));
+        }
+    }
+}
+impl Dispatch<task_manager::LawnToplevelTaskManagerV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &task_manager::LawnToplevelTaskManagerV1,
+        e: task_manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let task_manager::Event::Available { available } = e;
+        s.events.push(Event::TaskAvailable(available));
+    }
+}
+impl Dispatch<task::LawnToplevelTaskV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &task::LawnToplevelTaskV1,
+        e: task::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = r.id().protocol_id();
+        match e {
+            task::Event::State {
+                flags: wayland_client::WEnum::Value(flags),
+                desk,
+                ..
+            } => s.events.push(Event::TaskState(id, flags.bits(), desk)),
+            task::Event::Result {
+                cookie,
+                result: wayland_client::WEnum::Value(result),
+            } => s.events.push(Event::TaskResult(cookie, result as u32)),
+            task::Event::Closed => s.events.push(Event::TaskClosed(id)),
+            _ => {}
+        }
+    }
+}
+#[test]
+fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
+    use lawn_compositor::{
+        compositor::output::Output,
+        session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::{
+            foreign_toplevel_list::create_foreign_toplevel_list_with_tasks,
+            layer_shell::create_layer_shell_global,
+        },
+        wm::types::WindowRole,
+    };
+    use std::sync::{Arc, Mutex};
+    let f = Fixture::with_scene(true);
+    create_layer_shell_global(&f.server, &f.manager).unwrap();
+    let outputs = f.server.with_state(|s| s.outputs.clone()).unwrap();
+    let _output = outputs.create(
+        &f.server.handle(),
+        Output {
+            pixel_size: Size::new(1280, 800),
+            logical_extent: Size::new(1280, 800),
+            refresh_milli_hz: 60000,
+            ..Default::default()
+        },
+        f.main.event_loop(),
+    );
+    let granted = Arc::new(Mutex::new(None));
+    let authority = granted.clone();
+    let (_, reg) = create_foreign_toplevel_list_with_tasks(
+        &f.server,
+        &f.manager,
+        Arc::new(|_| false),
+        Some(Arc::new(move |c| {
+            authority.lock().unwrap().as_ref() == Some(&c.id())
+        })),
+    )
+    .unwrap();
+    let session = SessionController::new(None, None, SessionState::Active);
+    session.set_seat_active(true);
+    reg.observe_session(session.clone());
+
+    // Same process, same UID, ordinary freshly inserted connection: no task
+    // authority and no foreign inventory merely because a Dock exists.
+    let (app_tx, app_rx) = mpsc::channel();
+    let (app_go, app_wait) = mpsc::channel();
+    let app_peer = f.peer();
+    let app = thread::spawn(move || {
+        let mut c = Client::new(app_peer);
+        assert!(
+            c.globals
+                .bind::<task_manager::LawnToplevelTaskManagerV1, _, _>(&c.q.handle(), 1..=1, ())
+                .is_err()
+        );
+        assert!(
+            c.globals
+                .bind::<toplevel_list::ExtForeignToplevelListV1, _, _>(&c.q.handle(), 1..=1, ())
+                .is_err()
+        );
+        let _a = c.map(300, 200);
+        let _b = c.map(200, 150);
+        c.checkpoint(&app_tx, &app_wait);
+    });
+    f.recv(&app_rx);
+    let initial = f.manager.windows();
+    let target = initial[0].clone();
+    f.dispatcher
+        .mutate(|t| initial[1].set_protected_from_control_in_tree(t, true))
+        .unwrap();
+
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    *granted.lock().unwrap() = Some(native.id());
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _pointer = c.seat.get_pointer(&c.q.handle(), ());
+        let layer_shell: task_layer_shell::ZwlrLayerShellV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let output: wl_output::WlOutput = c.globals.bind(&c.q.handle(), 4..=4, ()).unwrap();
+        let surface = c.co.create_surface(&c.q.handle(), ());
+        let layer = layer_shell.get_layer_surface(
+            &surface,
+            Some(&output),
+            task_layer_shell::Layer::Top,
+            "arbitrary-test-namespace".into(),
+            &c.q.handle(),
+            (),
+        );
+        layer.set_size(0, 32);
+        layer.set_anchor(
+            task_layer::Anchor::Top | task_layer::Anchor::Left | task_layer::Anchor::Right,
+        );
+        surface.commit();
+        c.sync();
+        let (serial, width, height) = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::TaskLayerConfig(serial, width, height) => Some((*serial, *width, *height)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((width, height), (1280, 32));
+        layer.ack_configure(serial);
+        let pixels = c.buffer(width as i32, height as i32);
+        surface.attach(Some(&pixels), 0, 0);
+        surface.commit();
+        let manager: task_manager::LawnToplevelTaskManagerV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskAvailable(1)));
+        assert_eq!(c.state.foreign_handles.len(), 1);
+        let handle = c.state.foreign_handles[0].clone();
+        let task = manager.get_task(&handle, &c.q.handle(), ());
+        let tid = task.id().protocol_id();
+        task.close(123456, 1);
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .iter()
+                .any(|e| matches!(e,Event::TaskState(id,_,_) if *id==tid))
+        );
+        assert!(c.state.events.contains(&Event::TaskResult(1, 1)));
+        tx.send(handle.id().protocol_id()).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        let serial = c.press_serial();
+        task.minimize(serial, 2);
+        task.restore(serial, 3); // serial is one-use
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskResult(2, 0)));
+        assert!(c.state.events.contains(&Event::TaskResult(3, 1)));
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        let next = c.press_serial();
+        assert_ne!(serial, next);
+        task.activate(next, 4); // restores a minimized target before activating
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskResult(4, 0)));
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskAvailable(0)));
+        assert!(c.state.events.contains(&Event::TaskClosed(tid)));
+        assert!(c.state.events.contains(&Event::ForeignFinished));
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignClosed(handle.id().protocol_id()))
+        );
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        let fresh_list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert_eq!(c.state.foreign_handles.len(), 2);
+        let fresh = c.state.foreign_handles[1].clone();
+        let fresh_task = manager.get_task(&fresh, &c.q.handle(), ());
+        fresh_task.minimize(next, 5); // previous secure epoch invalid
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskResult(5, 1)));
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::TaskClosed(fresh_task.id().protocol_id()))
+        );
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignClosed(fresh.id().protocol_id()))
+        );
+        fresh_task.destroy();
+        fresh.destroy();
+        fresh_list.destroy();
+        task.destroy();
+        handle.destroy();
+        list.destroy();
+        manager.destroy();
+        c.sync();
+        tx.send(0).unwrap();
+    });
+    let handle_id = f.recv(&rx);
+    let resource=native.object_from_protocol_id::<wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1>(&f.server.handle(),handle_id).unwrap();
+    assert!(
+        reg.source_for(&resource).is_none(),
+        "task-only handle must never authorize capture"
+    );
+    assert!(
+        f.manager
+            .windows()
+            .iter()
+            .any(|w| w.role() == WindowRole::Layer)
+    );
+    let click = |time| {
+        f.dispatcher
+            .mutate(|t| {
+                f.seat
+                    .on_pointer_motion(t, time, PointF::new(20., 10.), None);
+                f.seat
+                    .on_pointer_button(t, time + 1000, PointF::new(20., 10.), ev::BTN_LEFT, true);
+                f.seat.on_pointer_button(
+                    t,
+                    time + 2000,
+                    PointF::new(20., 10.),
+                    ev::BTN_LEFT,
+                    false,
+                );
+            })
+            .unwrap()
+    };
+    click(100000);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(target.state_type(), WindowStateType::Minimized);
+    click(200000);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_ne!(target.state_type(), WindowStateType::Minimized);
+    session.set_sleeping(true);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    session.set_sleeping(false);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| target.set_protected_from_control_in_tree(t, true))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.drain();
+    app.join().unwrap();
+    client.join().unwrap();
+    reg.shutdown();
 }

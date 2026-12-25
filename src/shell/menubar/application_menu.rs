@@ -67,6 +67,10 @@ pub struct ApplicationMenu {
     registrar_subs: RefCell<Vec<Subscription>>,
     pending_key: RefCell<String>,
     pending_title: RefCell<String>,
+    pending_window: Cell<u64>,
+    selected_window: Cell<u64>,
+    selection_valid: Cell<bool>,
+    pub(crate) selection_changed: Signal<()>,
     pending_timer: Rc<Timer>,
     pub activation_requested: Signal<i32>,
     this: Weak<Self>,
@@ -93,6 +97,10 @@ impl ApplicationMenu {
             registrar_subs: Default::default(),
             pending_key: Default::default(),
             pending_title: Default::default(),
+            pending_window: Cell::new(0),
+            selected_window: Cell::new(0),
+            selection_valid: Cell::new(false),
+            selection_changed: Default::default(),
             pending_timer: Timer::new(ev),
             activation_requested: Default::default(),
             tasks,
@@ -113,7 +121,12 @@ impl ApplicationMenu {
             if let Some(c) = weak.upgrade() {
                 if !c.pending_key.borrow().is_empty() {
                     let title = c.pending_title.borrow().clone();
-                    c.commit(title, None);
+                    let window = c.pending_window.get();
+                    if c.pending_matches(window) {
+                        c.commit(title, None, window);
+                    } else {
+                        c.schedule_update();
+                    }
                 }
             }
         });
@@ -190,6 +203,13 @@ impl ApplicationMenu {
     pub fn menu(&self) -> Option<Rc<dyn MenuModel>> {
         self.menu.borrow().clone()
     }
+    /// The external shell must not use the previous model while source
+    /// selection is scheduled or an imported menu is still loading.
+    pub(crate) fn settled_window(&self) -> Option<u64> {
+        self.selection_valid
+            .get()
+            .then_some(self.selected_window.get())
+    }
     pub fn set_desktop(&self, desktop: bool) {
         if self.desktop.replace(desktop) != desktop {
             self.schedule_update();
@@ -201,6 +221,9 @@ impl ApplicationMenu {
         }
     }
     fn schedule_update(&self) {
+        if self.selection_valid.replace(false) {
+            self.selection_changed.emit(());
+        }
         if !self.update_timer.is_active() {
             let _ = self.update_timer.start_with(Duration::ZERO);
         }
@@ -438,9 +461,10 @@ impl ApplicationMenu {
     fn update(&self) {
         let previous = self.pending_key.take();
         self.pending_timer.stop();
+        let window = self.windows().active_window();
         let title = self.application_title();
         if self.desktop.get() || title.is_empty() {
-            self.commit(title, None);
+            self.commit(title, None, window);
             return;
         }
         if let Some(m) = self
@@ -448,37 +472,57 @@ impl ApplicationMenu {
             .window(self.windows().active_window())
             .and_then(|w| w.main_menu)
         {
-            self.commit(title, Some(m));
+            self.commit(title, Some(m), window);
             return;
         }
         let Some((key, menu, ready)) =
             self.import_for(self.address_of(self.windows().active_window()))
         else {
-            self.commit(title, None);
+            self.commit(title, None, window);
             return;
         };
         if ready {
-            self.commit(title, Some(menu));
+            self.commit(title, Some(menu), window);
             return;
         }
         self.pending_title.replace(title.clone());
+        self.pending_window.set(window);
         self.pending_key.replace(key.clone());
-        if key != previous {
-            let _ = self.pending_timer.start_with(PENDING_TIMEOUT);
-        } else if *self.title.borrow() != title {
-            self.commit(title, None);
+        let _ = self.pending_timer.start_with(PENDING_TIMEOUT);
+        if key == previous && *self.title.borrow() != title {
+            // Keep selection invalid while this import is still pending.
+            self.commit(title, None, window);
+            self.selection_valid.set(false);
+            self.selection_changed.emit(());
         }
     }
+    fn pending_matches(&self, window: u64) -> bool {
+        window == self.windows().active_window()
+            && !self.desktop.get()
+            && self
+                .windows()
+                .window(window)
+                .is_some_and(|w| w.main_menu.is_none())
+            && self.address_of(window).key() == *self.pending_key.borrow()
+    }
     fn commit_pending(&self) {
+        let window = self.pending_window.get();
+        if !self.pending_matches(window) {
+            self.schedule_update();
+            return;
+        }
         let key = self.pending_key.take();
         self.pending_timer.stop();
         let m = self.imports.borrow().get(&key).map(|i| i.menu.clone());
         if let Some(menu) = m {
             let title = self.pending_title.borrow().clone();
-            self.commit(title, Some(menu));
+            self.commit(title, Some(menu), window);
         }
     }
-    fn commit(&self, title: String, menu: Option<Rc<dyn MenuModel>>) {
+    fn commit(&self, title: String, menu: Option<Rc<dyn MenuModel>>, window: u64) {
+        let selection_changed =
+            self.selected_window.replace(window) != window || !self.selection_valid.get();
+        self.selection_valid.set(true);
         let shown = !title.is_empty();
         let same = match (&*self.menu.borrow(), &menu) {
             (None, None) => true,
@@ -490,6 +534,9 @@ impl ApplicationMenu {
                 self.title.replace(title);
                 self.title_changed.emit(());
             }
+            if selection_changed {
+                self.selection_changed.emit(());
+            }
             return;
         }
         self.title.replace(title);
@@ -498,6 +545,9 @@ impl ApplicationMenu {
         // finish closing views. Keep the previous Rc through the signal.
         let previous = self.menu.replace(menu);
         self.switched.emit(());
+        if selection_changed {
+            self.selection_changed.emit(());
+        }
         drop(previous);
     }
     fn active_task(&self) -> Option<u64> {

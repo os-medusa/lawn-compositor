@@ -6,15 +6,19 @@
 // teardown. Explicit opt-in owner; register_core_globals/default startup
 // deliberately do not call this until the complete native shell can use it.
 use crate::{
-    backend::drm::scene_output_host::SceneDrawCallbacks,
+    backend::{
+        drm::scene_output_host::SceneDrawCallbacks, session::session::Session as NativeSeat,
+    },
     compositor::{
         fence_watch::SurfaceDispatcher,
         sub_surface::{SurfaceHierarchy, SurfaceId},
         visibility::VisibilityUse,
     },
-    core::shell_layers::ShellLayers,
+    core::{shell_desks_runtime::ShellDesksRuntime, shell_layers::ShellLayers},
     cursor::cursor::Cursor,
-    display::output_frame_binding::OutputFrameBinding,
+    display::{
+        native_initial_outputs::NativeInitialOutputs, output_frame_binding::OutputFrameBinding,
+    },
     input::{
         seat::Seat,
         seat_observer::{SeatObserver, SeatObserverId},
@@ -23,13 +27,15 @@ use crate::{
     scene::{
         node::{Content, NodeRef, NodeView},
         scene::Scene,
+        surface_node::SurfaceNode,
     },
     session::{session_controller::SessionController, session_teardown::SessionTeardown},
     wayland::{
+        privileged_client::ShellComponent,
         protocols::{
             ProtocolState,
             foreign_toplevel_list::{
-                ForeignToplevelList, ShadowBounds, create_foreign_toplevel_list_global,
+                ForeignToplevelList, ShadowBounds, create_foreign_toplevel_list_with_tasks,
             },
             image_capture::{Composited, ImageCaptureManager, Painters},
         },
@@ -37,13 +43,17 @@ use crate::{
         security_delegate::ClientAuthorizer,
         server::Server,
     },
-    wm::window_manager::WindowManager,
+    wm::{
+        desks::desk_animation::TreeScreenshotter, shadow_controller::ShadowController,
+        window_manager::WindowManager,
+    },
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect, signal::Subscription};
 use std::{
     cell::{Cell, RefCell},
     io,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 type Visibility = Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>;
 type SignalCallback = Rc<dyn Fn()>;
@@ -103,6 +113,8 @@ pub struct CaptureRuntime {
     seat_observer: Cell<Option<SeatObserverId>>,
     cursor: Option<Rc<Cursor>>,
     cursor_signal: RefCell<Option<Subscription>>,
+    native_seat_signal: RefCell<Option<Subscription>>,
+    native_seat_active: Rc<Cell<bool>>,
     visibility_previous: Option<Visibility>,
     visibility_hook: RefCell<Option<Visibility>>,
     cursor_previous: Option<SignalCallback>,
@@ -159,6 +171,33 @@ fn include_cursor_bounds(node: &NodeView, bounds: &mut Rect) {
         child.with(|n| include_cursor_bounds(n, bounds));
     }
 }
+fn snapshot_samples_ready(tree: &SurfaceHierarchy, viewport: Rect) -> bool {
+    tree.surface_ids().into_iter().all(|id| {
+        !tree.is_mapped(id)
+            || tree.surface_node(id).is_none_or(|node| {
+                node.with(|n| {
+                    !n.is_effectively_visible()
+                        || !n.absolute_geometry().intersects(viewport)
+                        || n.behavior::<SurfaceNode>()
+                            .is_some_and(|surface| surface.texture().is_some())
+                })
+                .unwrap_or(false)
+            })
+    })
+}
+/// Use the actual decoration scene owner rather than a guessed shadow
+/// margin. Preserve the window body for maximized/no-shadow windows and
+/// when the decoration owner has already retired.
+pub fn native_shadow_bounds(shadows: &Rc<ShadowController>) -> ShadowBounds {
+    let shadows = Rc::downgrade(shadows);
+    Rc::new(move |window| {
+        let body = window.bounds();
+        shadows
+            .upgrade()
+            .and_then(|shadows| shadows.shadow_for_window(window))
+            .map_or(body, |shadow| body.united(shadow.shadow_bounds()))
+    })
+}
 impl CaptureRuntime {
     pub fn register(deps: CaptureDependencies<'_>) -> io::Result<Rc<Self>> {
         let d = deps;
@@ -210,6 +249,8 @@ impl CaptureRuntime {
             .capture_authorizers(d.server, d.control_grants)?;
         let repaint: Rc<RefCell<Option<SignalCallback>>> = Rc::new(RefCell::new(None));
         let session = d.session.clone();
+        let native_seat_active = Rc::new(Cell::new(true));
+        let active = native_seat_active.clone();
         let signal = repaint.clone();
         let compositor = d.compositor.clone();
         let manager = ImageCaptureManager::new(
@@ -217,7 +258,7 @@ impl CaptureRuntime {
             d.event_loop,
             authorize.clone(),
             Some(visible),
-            Rc::new(move || session.allows_capture()),
+            Rc::new(move || session.allows_capture() && active.get()),
             Rc::new(move || {
                 compositor.mutate_when_idle(|t| t.schedule_repaint(false));
                 if let Some(repaint) = signal.borrow().clone() {
@@ -226,7 +267,11 @@ impl CaptureRuntime {
             }),
         )?;
         manager.observe_session(d.session.clone());
-        let (_, toplevel) = create_foreign_toplevel_list_global(d.server, &d.windows, authorize)?;
+        let gate = d.restricted.privileged.gate();
+        let dock: ClientAuthorizer =
+            Arc::new(move |c| gate.is_supervised_shell(c, ShellComponent::Dock));
+        let (_, toplevel) =
+            create_foreign_toplevel_list_with_tasks(d.server, &d.windows, authorize, Some(dock))?;
         toplevel.observe_session(d.session.clone());
         let weak = Rc::downgrade(&toplevel);
         manager.set_toplevel_source_resolver(Some(Rc::new(move |r| {
@@ -254,6 +299,8 @@ impl CaptureRuntime {
             seat_observer: Cell::new(None),
             cursor: d.cursor,
             cursor_signal: Default::default(),
+            native_seat_signal: Default::default(),
+            native_seat_active,
             visibility_previous,
             visibility_hook: Default::default(),
             cursor_previous,
@@ -325,6 +372,126 @@ impl CaptureRuntime {
         }
         this.on_cursor_change();
         Ok(this)
+    }
+    /// Native seat loss is separate from the authentication state. The
+    /// existing manager gate is read at draw, delivery and posted-image
+    /// completion. Withdraw the epoch on both edges: a capture requested
+    /// while the seat was inactive must not resume on its own after VT return.
+    pub fn observe_native_seat(&self, seat: &Rc<dyn NativeSeat>) {
+        self.native_seat_signal.take();
+        let active = self.native_seat_active.clone();
+        active.set(seat.is_active());
+        self.manager.fail_pending();
+        let manager = Rc::downgrade(&self.manager);
+        self.native_seat_signal
+            .replace(Some(seat.active_changed().connect(move |enabled| {
+                if active.replace(enabled) != enabled
+                    && let Some(manager) = manager.upgrade()
+                {
+                    manager.fail_pending();
+                }
+            })));
+    }
+
+    fn transition_inputs_safe(&self, retained_layers: &[NodeRef; 2]) -> bool {
+        if self.scene.root().is_excluded_from_capture() {
+            return false;
+        }
+        self.layers
+            .surface
+            .with(|surface| {
+                !surface.is_excluded_from_capture()
+                    && surface.children().iter().all(|child| {
+                        // The two owned desk effect layers themselves are excluded
+                        // from external capture. Their sources are still gated.
+                        retained_layers.contains(child)
+                            || child.with(|n| !contains_excluded(n)).unwrap_or(false)
+                    })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Internal snapshots supply only compositor-owned textures to the
+    /// existing desk animation. No external capture source/grant is created.
+    /// Every lit head must succeed within the same seat/privacy generation;
+    /// otherwise the original synchronous desk transition remains in charge.
+    pub(crate) fn desk_screenshotter(
+        &self,
+        outputs: &Rc<NativeInitialOutputs>,
+        effects: &ShellDesksRuntime,
+    ) -> io::Result<TreeScreenshotter> {
+        let retained_layers = [effects.switch.clone(), effects.move_window.clone()];
+        if retained_layers
+            .iter()
+            .any(|node| node.with(NodeView::parent).flatten() != Some(self.layers.surface.clone()))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // An old desk texture cannot be a trustworthy external capture of
+        // the current source policy, even if it is still displayed during
+        // an animation. Capture the live allowed workspace instead.
+        for node in &retained_layers {
+            node.with(|n| n.set_excluded_from_capture(true));
+        }
+        let owner = self.this.clone();
+        let outputs = Rc::downgrade(outputs);
+        Ok(Rc::new(move |tree, paint| {
+            let (Some(owner), Some(outputs)) = (owner.upgrade(), outputs.upgrade()) else {
+                return Default::default();
+            };
+            let epoch = owner.manager.capture_epoch();
+            let safe = || {
+                owner.allowed()
+                    && owner.manager.capture_epoch() == epoch
+                    && owner.transition_inputs_safe(&retained_layers)
+            };
+            if !safe() {
+                return Default::default();
+            }
+            let heads = outputs.heads();
+            let mut frames = crate::scene::animation_types::DeskFrames::new();
+            for head in &heads {
+                if !safe() {
+                    return Default::default();
+                }
+                let name = head.output.binding.model().name;
+                let result = head.output.runtime.capture_transition(&mut |renderer| {
+                    let viewport = renderer.state().output_context().logical_viewport;
+                    // The input/WM operation already owns this hierarchy.
+                    // Prepare the applied buffer generation, including a
+                    // previously direct-scanned surface with no EGL cache.
+                    tree.update_surface_textures(renderer, None);
+                    if !safe() || !snapshot_samples_ready(tree, viewport) {
+                        renderer.fail_frame();
+                        return;
+                    }
+                    paint(renderer);
+                    if !safe() {
+                        renderer.fail_frame();
+                    }
+                });
+                match result {
+                    Ok(Some(texture)) => {
+                        if frames.insert(name, Some(texture)).is_some() {
+                            return Default::default();
+                        }
+                    }
+                    Ok(None) => {} // disabled or blanked native head
+                    Err(_) => return Default::default(),
+                }
+            }
+            let current = outputs.heads();
+            if !safe()
+                || current.len() != heads.len()
+                || !heads
+                    .iter()
+                    .zip(current)
+                    .all(|(old, now)| Rc::ptr_eq(old, &now))
+            {
+                return Default::default();
+            }
+            frames
+        }))
     }
     pub fn matches(
         &self,
@@ -561,6 +728,8 @@ impl CaptureRuntime {
         self.frame_bindings.borrow_mut().clear();
         self.outputs_repaint.take();
         self.cursor_signal.take();
+        self.native_seat_signal.take();
+        self.native_seat_active.set(false);
         if let Some(id) = self.seat_observer.take() {
             self.seat.remove_observer(id);
         }

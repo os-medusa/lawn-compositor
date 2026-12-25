@@ -251,6 +251,22 @@ impl SerialTracker {
     ) -> Option<Interaction> {
         self.interaction_at(serial, client, for_popup, Instant::now())
     }
+    /// A fresh task action must originate in this uninterrupted admitted
+    /// session, not simply be a recent serial from before lock or sleep.
+    pub fn task_interaction_since(
+        &self,
+        serial: u32,
+        client: &Client,
+        since: Instant,
+    ) -> Option<Interaction> {
+        let result = self.interaction_at(serial, client, true, Instant::now())?;
+        let entries = self.interactions.borrow();
+        let entry = &entries[serial as usize % MAX_INTERACTIONS];
+        entry
+            .time
+            .is_some_and(|time| time >= since)
+            .then_some(result)
+    }
     fn interaction_at(
         &self,
         serial: u32,

@@ -20,12 +20,8 @@ use crate::{
     compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy},
     render::{glass::GlassParams, renderer::opaque_backdrop},
     shell::{
-        common::task_manager::TaskManager,
-        shell_window_surface::ShellWindowSurface,
-        wallpaper::{
-            bar_backdrop::{prefers_white, relative_luminance},
-            wallpaper::Wallpaper,
-        },
+        common::task_manager::TaskManager, shell_window_surface::ShellWindowSurface,
+        wallpaper::wallpaper::Wallpaper,
     },
     wm::{
         types::{FocusPolicy, ScreenEdge, WindowRole, WindowStateType},
@@ -55,42 +51,7 @@ use std::{
     rc::{Rc, Weak},
 };
 pub const HEIGHT: i32 = 32;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Look {
-    pub fill: Color,
-    pub gradient: Option<Color>,
-    pub light_contents: bool,
-    pub maximized: bool,
-}
-impl Default for Look {
-    fn default() -> Self {
-        Self {
-            fill: Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
-            gradient: None,
-            light_contents: false,
-            maximized: false,
-        }
-    }
-}
-fn gradient_prefers_white(top: Color, wallpaper: Color) -> bool {
-    let alpha = top.a as f64 / 255.;
-    let lum = |a: f64, f: f64| {
-        let blend = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * a) * f;
-        relative_luminance(
-            blend(wallpaper.r, top.r),
-            blend(wallpaper.g, top.g),
-            blend(wallpaper.b, top.b),
-        )
-    };
-    let dark_trans = (255. - 217.) / 255.;
-    let contrast = |a: f64| (lum(a, 1.) + 0.05) / (lum(a, dark_trans) + 0.05);
-    1.05 / (lum(alpha, 1.).max(lum(0., 1.)) + 0.05) >= contrast(alpha).min(contrast(0.))
-}
+pub use super::panel_appearance::Look;
 pub struct MenuBarRuntime {
     this: Weak<Self>,
     ev: Rc<EventLoop>,
@@ -497,48 +458,13 @@ impl MenuBarRuntime {
         let dark = self.theme.borrow().dark_mode;
         let opaque = opaque_backdrop().is_some();
         let maxed = self.maxed();
-        let mut look = Look {
-            light_contents: if self.backdrop.is_valid() {
-                self.backdrop.use_light_foreground()
-            } else {
-                dark
-            },
-            maximized: maxed,
-            ..Default::default()
-        };
-        if maxed {
-            look.fill = Color::rgb(0);
-            look.light_contents = true;
-        } else if opaque {
-            look.fill = Color::rgb(if dark { 0x202020 } else { 0xdadada });
-            look.light_contents = dark;
-        } else if self.menu.is_background_shown() {
-            let mean = if self.backdrop.is_valid() {
-                self.backdrop.mean_color()
-            } else {
-                Color::rgb(if dark { 0x1e1e1e } else { 0xf6f6f6 })
-            };
-            let tone = self.menu.background_tone();
-            let tint = Color::rgb(if tone == "dark" || (tone == "system" && dark) {
-                0x1e1e1e
-            } else {
-                0xf6f6f6
-            });
-            let alpha = self.menu.background_opacity() as f64 / 100.;
-            let fill = tint.with_alpha(alpha);
-            if self.menu.background_gradient() {
-                look.gradient = Some(fill);
-                look.light_contents = gradient_prefers_white(fill, mean);
-            } else {
-                look.fill = fill;
-                let blend = |a: u8, b: u8| a as f64 + (b as f64 - a as f64) * alpha;
-                look.light_contents = prefers_white(relative_luminance(
-                    blend(mean.r, tint.r),
-                    blend(mean.g, tint.g),
-                    blend(mean.b, tint.b),
-                ));
-            }
-        }
+        let look = super::panel_appearance::look_for(
+            self.menu.background_preferences(),
+            dark,
+            opaque,
+            maxed,
+            self.backdrop.is_valid().then(|| self.backdrop.style()),
+        );
         if let Some(w) = self.wallpaper.borrow().upgrade() {
             w.set_gradient_suppressed(maxed || self.menu.is_background_shown());
         }

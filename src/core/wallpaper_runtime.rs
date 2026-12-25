@@ -9,11 +9,18 @@ use crate::{
     },
     decoration::decoration_theme::{Theme, ThemeObserver},
     display::display_manager::DisplayManager,
+    render::renderer::opaque_backdrop,
     session::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
     },
-    shell::wallpaper::wallpaper::Wallpaper,
+    shell::{
+        menubar::{menu_bar::BackgroundPreferences, panel_appearance::PanelAppearance},
+        wallpaper::{
+            bar_backdrop::{sample_color, style_for_sample},
+            wallpaper::Wallpaper,
+        },
+    },
     wm::{
         types::{WindowRole, WindowStateType},
         window::{Window, WindowObserverId},
@@ -23,7 +30,12 @@ use crate::{
     },
 };
 use lawn_toolkit::base::{
-    dbus::Connection, event_loop::EventLoop, geometry::Rect, signal::Subscription,
+    dbus::Connection,
+    event_loop::EventLoop,
+    file_watcher::FileWatch,
+    geometry::Rect,
+    settings::Settings,
+    signal::{Signal, Subscription},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -44,6 +56,7 @@ pub struct WallpaperDependencies<'a> {
     /// Empty paths use the existing source defaults.
     pub cache_directory: PathBuf,
     pub services_settings: PathBuf,
+    pub shell_settings: PathBuf,
     pub managed_root: PathBuf,
     pub location_settings: PathBuf,
 }
@@ -57,6 +70,12 @@ pub struct WallpaperRuntime {
     session: Weak<SessionController>,
     theme: Weak<Theme>,
     display_subscription: RefCell<Option<Subscription>>,
+    appearance_subscriptions: RefCell<Vec<Subscription>>,
+    panel_settings: RefCell<Settings>,
+    panel_watch: RefCell<Option<FileWatch>>,
+    panel_state: RefCell<BTreeMap<String, PanelAppearance>>,
+    panel_revision: Cell<u64>,
+    pub panel_appearance_changed: Signal<()>,
     manager_observer: Cell<Option<ManagerObserverId>>,
     session_observer: Cell<Option<SessionObserverId>>,
     window_observers: RefCell<BTreeMap<u64, (Weak<Window>, WindowObserverId)>>,
@@ -92,6 +111,12 @@ impl WallpaperRuntime {
             session: Rc::downgrade(&d.session),
             theme: Rc::downgrade(&d.theme),
             display_subscription: RefCell::new(None),
+            appearance_subscriptions: RefCell::default(),
+            panel_settings: RefCell::new(Settings::new(d.shell_settings.clone())),
+            panel_watch: RefCell::default(),
+            panel_state: RefCell::default(),
+            panel_revision: Cell::default(),
+            panel_appearance_changed: Signal::default(),
             manager_observer: Cell::new(None),
             session_observer: Cell::new(None),
             window_observers: RefCell::default(),
@@ -99,6 +124,30 @@ impl WallpaperRuntime {
             refreshing: Cell::new(false),
             stopped: Cell::new(false),
         });
+        let weak = Rc::downgrade(&this);
+        this.panel_watch.replace(
+            FileWatch::file(d.event_loop, &d.shell_settings, move || {
+                if let Some(this) = weak.upgrade() {
+                    this.panel_settings.borrow_mut().reload();
+                    this.refresh_panel_appearance();
+                }
+            })
+            .ok(),
+        );
+        let weak = Rc::downgrade(&this);
+        let judgement = this.wallpaper.judgement_changed.connect(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_panel_appearance();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        let background = this.wallpaper.background_changed.connect(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_panel_appearance();
+            }
+        });
+        this.appearance_subscriptions
+            .replace(vec![judgement, background]);
         let wm: Rc<dyn WindowManagerObserver> = this.clone();
         this.manager_observer.set(Some(d.windows.add_observer(&wm)));
         for w in d.windows.windows() {
@@ -165,7 +214,7 @@ impl WallpaperRuntime {
             && self
                 .session
                 .upgrade()
-                .is_some_and(|s| s.allows_capture() && !s.is_sleeping())
+                .is_some_and(|s| s.allows_capture() && !s.is_sleeping() && s.seat_active())
     }
     /// Internal screenshot/desktop-preview source ONLY. Never exports the
     /// desktop via foreign-toplevel-list or grants clipboard/capture access
@@ -209,6 +258,86 @@ impl WallpaperRuntime {
             .insert(output_name.to_owned());
         Some(source)
     }
+    /// Read-only compositor-owned per-output state. Absence means the output
+    /// or the active session is unavailable, not a guessed wallpaper sample.
+    pub fn panel_appearance(&self, output: &str) -> Option<(u64, PanelAppearance)> {
+        self.panel_state
+            .borrow()
+            .get(output)
+            .copied()
+            .map(|state| (self.panel_revision.get(), state))
+    }
+    pub fn panel_appearance_snapshot(&self) -> (u64, BTreeMap<String, PanelAppearance>) {
+        (self.panel_revision.get(), self.panel_state.borrow().clone())
+    }
+    fn publish_panel_appearance(&self, states: BTreeMap<String, PanelAppearance>) {
+        if *self.panel_state.borrow() == states {
+            return;
+        }
+        self.panel_state.replace(states);
+        self.panel_revision.set(
+            self.panel_revision
+                .get()
+                .checked_add(1)
+                .expect("panel appearance revision exhausted"),
+        );
+        self.panel_appearance_changed.emit(());
+    }
+    fn refresh_panel_appearance(&self) {
+        if self.stopped.get()
+            || !self
+                .session
+                .upgrade()
+                .is_some_and(|s| s.allows_supervised_shell())
+        {
+            self.publish_panel_appearance(BTreeMap::new());
+            return;
+        }
+        let Some(manager) = self.windows.upgrade() else {
+            return;
+        };
+        let Some(theme) = self.theme.upgrade() else {
+            return;
+        };
+        let prefs = BackgroundPreferences::read(&mut self.panel_settings.borrow_mut());
+        self.wallpaper.set_gradient_suppressed(prefs.shown);
+        let opaque = opaque_backdrop().is_some() || theme.reduce_transparency();
+        let mut states = BTreeMap::new();
+        for area in manager.output_areas() {
+            let maxed = manager.has_maximized_window(area.bounds);
+            let fullscreen = manager.windows().iter().any(|w| {
+                w.role() == WindowRole::Normal
+                    && !w.is_popup()
+                    && w.is_visible()
+                    && w.state().is_fullscreen()
+                    && manager.output_bounds_for_window(Some(w)) == area.bounds
+            });
+            let backdrop = if (area.primary || self.wallpaper.background().kind != 0)
+                && self.wallpaper.is_judged()
+                && self.wallpaper.node(&area.name).is_some()
+            {
+                Some(if area.primary {
+                    self.wallpaper.style()
+                } else {
+                    style_for_sample(sample_color(self.wallpaper.background().color))
+                })
+            } else {
+                None
+            };
+            states.insert(
+                area.name,
+                PanelAppearance::new(
+                    prefs,
+                    theme.dark_mode(),
+                    opaque,
+                    maxed,
+                    fullscreen,
+                    backdrop,
+                ),
+            );
+        }
+        self.publish_panel_appearance(states);
+    }
     fn refresh(&self, tree: &mut SurfaceHierarchy) {
         if self.stopped.get() || self.refreshing.replace(true) {
             return;
@@ -223,6 +352,7 @@ impl WallpaperRuntime {
             .find(|o| o.primary)
             .is_some_and(|o| manager.has_maximized_window(o.bounds));
         self.wallpaper.set_maximized_gradient_suppressed(maxed);
+        self.refresh_panel_appearance();
         if !self.capture_allowed() {
             self.retire_sources();
             return;
@@ -245,6 +375,9 @@ impl WallpaperRuntime {
             return;
         }
         self.display_subscription.borrow_mut().take();
+        self.appearance_subscriptions.borrow_mut().clear();
+        self.panel_watch.borrow_mut().take();
+        self.publish_panel_appearance(BTreeMap::new());
         if let Some((manager, id)) = self.windows.upgrade().zip(self.manager_observer.take()) {
             manager.remove_observer(id);
         }
@@ -269,6 +402,7 @@ impl ThemeObserver for WallpaperRuntime {
         if !self.stopped.get() {
             if let Some(theme) = self.theme.upgrade() {
                 self.wallpaper.set_dark_mode(theme.dark_mode());
+                self.refresh_panel_appearance();
             }
         }
     }
@@ -278,11 +412,19 @@ impl SessionObserver for WallpaperRuntime {
         if state.is_blocked() {
             self.retire_sources();
         }
+        self.refresh_panel_appearance();
+    }
+    fn on_session_seat_active_changed(&self, active: bool) {
+        if !active {
+            self.retire_sources();
+        }
+        self.refresh_panel_appearance();
     }
     fn on_session_sleeping_changed(&self, sleeping: bool) {
         if sleeping {
             self.retire_sources();
         }
+        self.refresh_panel_appearance();
     }
 }
 impl WindowManagerObserver for WallpaperRuntime {

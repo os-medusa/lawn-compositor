@@ -992,7 +992,7 @@ impl WindowManager {
             w.set_resizable(resizable);
             w.set_decorated(t, decorated);
             w.set_panel_behavior(t, PanelBehavior::default());
-            w.set_protected_from_control(false);
+            w.set_protected_from_control_in_tree(t, false);
             w.set_edge_reach(0);
         }
     }
@@ -1009,6 +1009,10 @@ impl WindowManager {
         w: &Window,
         metadata: &ShellWindowMetadata,
     ) {
+        // Never briefly announce a newly protected normal role to task observers.
+        if metadata.protected_from_control {
+            w.set_protected_from_control_in_tree(t, true);
+        }
         w.set_role(t, metadata.role);
         w.set_focus_policy(metadata.focus_policy);
         if metadata.focus_policy == FocusPolicy::NoFocus {
@@ -1018,7 +1022,7 @@ impl WindowManager {
             }
         }
         w.set_panel_behavior(t, metadata.panel_behavior);
-        w.set_protected_from_control(metadata.protected_from_control);
+        w.set_protected_from_control_in_tree(t, metadata.protected_from_control);
         w.set_edge_reach(metadata.edge_reach);
         if metadata.role == WindowRole::Sheet {
             self.attach_sheet(t, w, metadata.parent_window);

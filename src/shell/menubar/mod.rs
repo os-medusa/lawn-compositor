@@ -39,6 +39,7 @@ pub mod bar_item;
 pub mod status_items_view;
 
 pub mod menu_bar_runtime;
+pub mod panel_appearance;
 
 pub mod device_usage;
 pub mod pipewire_reconnect;

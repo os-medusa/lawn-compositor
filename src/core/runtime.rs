@@ -4,7 +4,7 @@
 //! active-session scene, seat, WM and Wayland server. Native failure never
 //! silently becomes a successful virtual desktop.
 use super::{
-    capture_runtime::{CaptureDependencies, CaptureRuntime},
+    capture_runtime::{CaptureDependencies, CaptureRuntime, native_shadow_bounds},
     headless_shell::HeadlessShell,
     idle_inhibition_policy::IdleInhibitionPolicy,
     logging::{LogLevel, cf_drm},
@@ -119,6 +119,10 @@ impl NativeShell {
             hdr_requested,
             d.event_loop,
         )?;
+        // A native package must actually resolve its installed source artwork.
+        // This happens after real seat/device acquisition, but before initial
+        // layout, named listener or readiness are published.
+        crate::shell::shell_data::validate_packaged_native_assets()?;
         // Reuse the actual protocol capture owner and callback factory. No
         // privileged control grant is fabricated for the unported shell channel.
         let capture = CaptureRuntime::register(CaptureDependencies {
@@ -134,9 +138,10 @@ impl NativeShell {
             windows: common.windows.clone(),
             cursor: Some(common.cursor.clone()),
             control_grants: None,
-            shadow_bounds: None,
-            effects_visible: None,
+            shadow_bounds: Some(native_shadow_bounds(&common.decoration.shadows)),
+            effects_visible: Some(common.desk_overlays.effects_visible_predicate()),
         })?;
+        capture.observe_native_seat(&backend.session);
         let scene_sync = SceneSync::new(
             common.compositor.clone(),
             &common.wayland.server,
@@ -167,6 +172,9 @@ impl NativeShell {
             &capture,
             |_| SceneDrawCallbacks::default(),
         )?);
+        common.windows.desks().set_tree_screenshotter(Some(
+            capture.desk_screenshotter(&backend.runtime.outputs, &common.desk_overlays)?,
+        ));
         common.attach_native_auth(backend.runtime.has_native_input())?;
         common
             .services

@@ -231,7 +231,7 @@ impl DesksController {
         } {
             self.activate_desk(t, &d, source);
         } else {
-            self.perform_hit_the_wall_animation(left);
+            self.perform_hit_the_wall_animation_in_tree(t, left);
         }
         true
     }
@@ -389,7 +389,7 @@ impl DesksController {
             return;
         }
         if self.belongs_to_active_desk(w) {
-            self.perform_window_move(w, i < self.active_desk_index());
+            self.perform_window_move(t, w, i < self.active_desk_index());
         }
         if let Some(source) = self.desk_of(w) {
             self.move_from(t, w, &source, &target);

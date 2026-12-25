@@ -1,19 +1,45 @@
 name: Lawn virtual DRM session qualification
+run-name: Lawn VM from validation ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}
 
 on:
+  workflow_run:
+    workflows: ["Compositor validation"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       validation_run_id:
         description: Successful main compositor validation run containing the staged package
         type: string
         required: true
+      force_rerun:
+        description: Repeat an already successful qualification of this validation run
+        type: boolean
+        required: false
+        default: false
 
+# Scope the execution token to reading source and the internal package artifact.
 permissions:
   contents: read
   actions: read
 
+# A single validation run cannot run two QEMU guests concurrently.
+concurrency:
+  group: lawn-native-vm-${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}
+  cancel-in-progress: false
+
 jobs:
   virtual-session:
+    # A workflow_run receives a different token context than a PR. Reject
+    # fork/PR artifacts and unsuccessful/non-main runs before any checkout.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.event == 'push' ||
+      github.event.workflow_run.event == 'workflow_dispatch'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -21,7 +47,9 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.validation_run_id }}
+          RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}
+          EVENT_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+          FORCE_RERUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rerun || false }}
         shell: bash
         run: |
           set -euo pipefail
@@ -32,34 +60,75 @@ jobs:
           [[ $(jq -r '.status' <<<"$run") == completed ]]
           [[ $(jq -r '.conclusion' <<<"$run") == success ]]
           [[ $(jq -r '.path' <<<"$run") == '.github/workflows/validate.yml' ]]
+          event=$(jq -r '.event' <<<"$run")
+          [[ "$event" == push || "$event" == workflow_dispatch ]]
           sha=$(jq -r '.head_sha' <<<"$run")
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          [[ -z "$EVENT_SHA" || "$EVENT_SHA" == "$sha" ]]
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
+          # An older successful main run may finish after a new source commit
+          # has already been published. Only automatic qualification skips it;
+          # an explicit manual run ID remains valid for historical checks.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            [[ "$EVENT_SHA" == "$sha" ]]
+            main_ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main")
+            [[ $(jq -r '.object.type' <<<"$main_ref") == commit ]]
+            current_main=$(jq -r '.object.sha' <<<"$main_ref")
+            [[ "$current_main" =~ ^[0-9a-f]{40}$ ]]
+            if [[ "$current_main" != "$sha" ]]; then
+              echo "Skipping stale automatic VM qualification: $sha is no longer main ($current_main)"
+              echo "execute=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # Concurrency serializes duplicate events. Also avoid re-running a
+          # completed successful guest for this same validation unless the
+          # maintainer explicitly selected force_rerun. Require its evidence
+          # artifact, not merely a skipped workflow reported as successful.
+          if [[ "$FORCE_RERUN" != true ]]; then
+            title="Lawn VM from validation $RUN_ID"
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/native-vm.yml/runs?status=success&per_page=100")
+            while IFS= read -r previous; do
+              [[ "$previous" =~ ^[0-9]+$ ]] || continue
+              artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts?per_page=100")
+              if jq -e --arg name "native-vm-evidence-$sha" '.artifacts | any(.name == $name and .expired == false and .size_in_bytes > 0)' <<<"$artifacts" >/dev/null; then
+                echo "Existing successful VM evidence for this validation: $previous"
+                echo "execute=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done < <(jq -r --arg title "$title" --arg current "$GITHUB_RUN_ID" '.workflow_runs[] | select(.display_title == $title and (.id|tostring) != $current) | .id' <<<"$runs")
+          fi
+          echo "execute=true" >> "$GITHUB_OUTPUT"
       - name: Checkout exact validated compositor
+        if: steps.source.outputs.execute == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
       - name: Download the internal stage from this repository
+        if: steps.source.outputs.execute == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.validation_run_id }}
+          RUN_ID: ${{ steps.source.outputs.run_id }}
           SHA: ${{ steps.source.outputs.sha }}
         run: |
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "lawn-session-stage-$SHA" --dir vm-input
           (cd vm-input && sha256sum -c SHA256SUMS)
       - name: Install disposable runner's VM tools
+        if: steps.source.outputs.execute == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             qemu-system-x86 qemu-utils genisoimage python3-yaml
       - name: Boot a clean Debian guest with software virtual GPU
+        if: steps.source.outputs.execute == 'true'
         env:
           LAWN_VALIDATION_COMMIT: ${{ steps.source.outputs.sha }}
         run: bash ci/native-vm.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/vm-evidence"
       - name: Retain VM evidence, not VM disk or user data
-        if: always()
+        if: always() && steps.source.outputs.execute == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-vm-evidence-${{ steps.source.outputs.sha }}

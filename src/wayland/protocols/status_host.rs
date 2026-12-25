@@ -1,0 +1,954 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Trusted external Panel consumer. Producer protocol and surface ownership
+//! remain untouched. No app-id, namespace or caller-provided surface IDs.
+use super::{ProtocolState, layer_shell::LayerSurface};
+use crate::{
+    compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceId},
+    session::{
+        session_controller::{SessionController, SessionObserverId},
+        session_state::{SessionObserver, SessionState},
+    },
+    wayland::{
+        privileged_client::{PrivilegeGate, ShellComponent},
+        server::Server,
+    },
+    wm::status_items::StatusItems,
+};
+use lawn_toolkit::base::{geometry::Rect, signal::Subscription};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    io,
+    rc::{Rc, Weak},
+};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
+    backend::{ClientId, GlobalId},
+};
+pub mod protocol {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use super::super::layer_shell::protocol::*;
+    use wayland_server;
+    use wayland_server::protocol::*;
+    pub mod __interfaces {
+        use super::super::super::layer_shell::protocol::__interfaces::*;
+        use wayland_server::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/lawn-status-host-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_server_code!("protocols/lawn-status-host-v1.xml");
+}
+use protocol::{lawn_status_host_manager_v1 as manager, lawn_status_host_v1 as host};
+#[derive(Clone)]
+pub struct GlobalData(PrivilegeGate);
+pub struct StatusHostRegistry {
+    gate: PrivilegeGate,
+    items: Rc<StatusItems>,
+    dispatcher: SurfaceDispatcher,
+    session: Rc<SessionController>,
+    server: Weak<Server<ProtocolState>>,
+    active: RefCell<Weak<StatusHost>>,
+    observer: Cell<Option<SessionObserverId>>,
+    appearance: RefCell<Weak<crate::core::wallpaper_runtime::WallpaperRuntime>>,
+    appearance_subscription: RefCell<Option<Subscription>>,
+    stopped: Cell<bool>,
+}
+impl StatusHostRegistry {
+    fn allowed(&self, client: &Client, epoch: Option<u64>) -> bool {
+        !self.stopped.get()
+            && self.session.allows_supervised_shell()
+            && epoch.is_none_or(|v| v == self.session.transition_epoch())
+            && self.gate.is_supervised_shell(client, ShellComponent::Panel)
+    }
+    pub fn follow_appearance(
+        self: &Rc<Self>,
+        owner: &Rc<crate::core::wallpaper_runtime::WallpaperRuntime>,
+    ) {
+        self.appearance.replace(Rc::downgrade(owner));
+        let weak = Rc::downgrade(self);
+        self.appearance_subscription
+            .replace(Some(owner.panel_appearance_changed.connect(move |_| {
+                if let Some(registry) = weak.upgrade() {
+                    registry.sync_appearance();
+                }
+            })));
+        self.sync_appearance();
+    }
+    fn sync_appearance(&self) {
+        let Some(host) = self.active.borrow().upgrade().filter(|host| host.allowed()) else {
+            return;
+        };
+        let Some(name) = host.layer.upgrade().and_then(|l| l.status_host_output()) else {
+            return;
+        };
+        if let Some((_, appearance)) = self
+            .appearance
+            .borrow()
+            .upgrade()
+            .and_then(|owner| owner.panel_appearance(&name))
+        {
+            self.items.set_appearance(
+                appearance.look.light_contents,
+                crate::shell::menubar::bar_item::text_color(appearance.look.light_contents).argb(),
+            );
+        }
+    }
+    pub fn shutdown(&self) {
+        if self.stopped.replace(true) {
+            return;
+        }
+        self.appearance_subscription.borrow_mut().take();
+        let active = self.active.borrow().upgrade();
+        if let Some(active) = active {
+            active.revoke();
+        }
+        if let Some(id) = self.observer.take() {
+            self.session.remove_observer(id);
+        }
+    }
+    fn check_epoch(&self) {
+        let active = self.active.borrow().upgrade();
+        if let Some(active) = active {
+            if !active.allowed() {
+                active.revoke();
+            }
+        }
+    }
+}
+impl SessionObserver for StatusHostRegistry {
+    fn on_session_state_changed(&self, _: SessionState) {
+        self.check_epoch();
+    }
+    fn on_session_sleeping_changed(&self, _: bool) {
+        self.check_epoch();
+    }
+    fn on_session_seat_active_changed(&self, _: bool) {
+        self.check_epoch();
+    }
+    fn on_session_outputs_changed(&self) {
+        self.check_epoch();
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    id: u32,
+    desired_width: i32,
+    rect: Rect,
+    highlighted: bool,
+}
+pub struct StatusHost {
+    this: Weak<Self>,
+    registry: Weak<StatusHostRegistry>,
+    layer: Weak<LayerSurface>,
+    resource: WlWeak<host::LawnStatusHostV1>,
+    root: SurfaceId,
+    epoch: u64,
+    retired: Cell<bool>,
+    has_area: Cell<bool>,
+    ids: RefCell<BTreeMap<SurfaceId, u32>>,
+    next_id: Cell<u32>,
+    revision: Cell<u32>,
+    last: RefCell<Option<Vec<Row>>>,
+    subscriptions: RefCell<Vec<Subscription>>,
+}
+impl StatusHost {
+    fn new(
+        registry: &Rc<StatusHostRegistry>,
+        layer: &Rc<LayerSurface>,
+        root: SurfaceId,
+        resource: &host::LawnStatusHostV1,
+    ) -> Rc<Self> {
+        let this = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
+            registry: Rc::downgrade(registry),
+            layer: Rc::downgrade(layer),
+            resource: resource.downgrade(),
+            root,
+            epoch: registry.session.transition_epoch(),
+            retired: Cell::new(false),
+            has_area: Cell::new(false),
+            ids: Default::default(),
+            next_id: Cell::new(0),
+            revision: Cell::new(0),
+            last: Default::default(),
+            subscriptions: Default::default(),
+        });
+        let weak = Rc::downgrade(&this);
+        this.subscriptions
+            .borrow_mut()
+            .push(registry.items.external_layout_changed.connect(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.snapshot();
+                }
+            }));
+        let weak = Rc::downgrade(&this);
+        this.subscriptions
+            .borrow_mut()
+            .push(layer.status_host_invalidated.connect(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.revoke();
+                }
+            }));
+        this
+    }
+    fn allowed(&self) -> bool {
+        !self.retired.get()
+            && self
+                .layer
+                .upgrade()
+                .and_then(|layer| layer.status_host_shell())
+                .is_some_and(|shell| shell.root_surface() == Some(self.root))
+            && self
+                .registry
+                .upgrade()
+                .zip(self.resource.upgrade().ok().and_then(|r| r.client()))
+                .is_some_and(|(registry, client)| registry.allowed(&client, Some(self.epoch)))
+    }
+    fn flush(&self, resource: &host::LawnStatusHostV1) {
+        if let Some((server, client)) = self
+            .registry
+            .upgrade()
+            .and_then(|registry| registry.server.upgrade())
+            .zip(resource.client())
+        {
+            let _ = server.flush_client(&client.id());
+        }
+    }
+    fn snapshot(&self) {
+        if !self.allowed() {
+            self.revoke();
+            return;
+        }
+        if !self.has_area.get() {
+            return;
+        }
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        if registry.items.external_bar_surface() != Some(self.root) {
+            self.revoke();
+            return;
+        }
+        let Ok(resource) = self.resource.upgrade() else {
+            self.revoke();
+            return;
+        };
+        let items = registry.items.items();
+        // Assign only host-local IDs; never reuse one after item destruction.
+        let mut rows = Vec::with_capacity(items.len());
+        let mut ids = self.ids.borrow_mut();
+        ids.retain(|id, _| items.iter().any(|item| item.surface() == Some(*id)));
+        for item in items {
+            let Some(surface) = item.surface() else {
+                continue;
+            };
+            let id = if let Some(id) = ids.get(&surface) {
+                *id
+            } else {
+                let Some(id) = self.next_id.get().checked_add(1) else {
+                    drop(ids);
+                    self.revoke();
+                    return;
+                };
+                self.next_id.set(id);
+                ids.insert(surface, id);
+                id
+            };
+            let rect = if item.is_placed() && item.is_shown() {
+                let p = item.position();
+                Rect::new(p.x, p.y, item.width(), registry.items.height())
+            } else {
+                Rect::default()
+            };
+            rows.push(Row {
+                id,
+                desired_width: item.width(),
+                rect,
+                highlighted: item.is_highlighted(),
+            });
+        }
+        drop(ids);
+        if self.last.borrow().as_ref() == Some(&rows) {
+            return;
+        }
+        let Some(revision) = self.revision.get().checked_add(1) else {
+            self.revoke();
+            return;
+        };
+        self.revision.set(revision);
+        resource.begin(revision);
+        for row in &rows {
+            let r = row.rect;
+            resource.item(
+                row.id,
+                row.desired_width,
+                r.x(),
+                r.y(),
+                r.width(),
+                r.height(),
+                u32::from(row.highlighted),
+            );
+        }
+        resource.done(revision);
+        self.last.replace(Some(rows));
+        self.flush(&resource);
+    }
+    fn revoke(&self) {
+        if self.retired.replace(true) {
+            return;
+        }
+        self.last.replace(None);
+        self.ids.borrow_mut().clear();
+        self.subscriptions.borrow_mut().clear();
+        if let Ok(resource) = self.resource.upgrade() {
+            resource.revoked();
+            self.flush(&resource);
+        }
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let weak = Rc::downgrade(&registry);
+        let owner = self.this.clone();
+        let root = self.root;
+        // Retain exclusive ownership through deferred teardown. A stale
+        // destroy cannot clear a new lease for the same live layer surface.
+        registry.dispatcher.mutate_when_idle(move |t| {
+            if let Some(registry) = weak.upgrade() {
+                if registry.active.borrow().ptr_eq(&owner) {
+                    registry.items.detach_external_bar(t, root);
+                    registry.active.replace(Weak::new());
+                }
+            }
+        });
+    }
+}
+pub fn create_status_host_global(
+    server: &Rc<Server<ProtocolState>>,
+    items: &Rc<StatusItems>,
+    session: &Rc<SessionController>,
+    gate: PrivilegeGate,
+) -> io::Result<GlobalId> {
+    let dispatcher = items
+        .manager()
+        .ok_or(io::ErrorKind::NotConnected)?
+        .surface_dispatcher();
+    let registry = Rc::new(StatusHostRegistry {
+        gate: gate.clone(),
+        items: items.clone(),
+        dispatcher,
+        session: session.clone(),
+        server: Rc::downgrade(server),
+        active: Default::default(),
+        observer: Cell::new(None),
+        appearance: RefCell::default(),
+        appearance_subscription: RefCell::default(),
+        stopped: Cell::new(false),
+    });
+    server.with_state_mut(|state| {
+        if state.status_host_global.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        state.status_host_global = Some(registry.clone());
+        Ok::<_, io::Error>(())
+    })??;
+    let observer: Rc<dyn SessionObserver> = registry.clone();
+    registry.observer.set(Some(session.add_observer(&observer)));
+    Ok(server
+        .handle()
+        .create_global::<ProtocolState, manager::LawnStatusHostManagerV1, _>(1, GlobalData(gate)))
+}
+impl GlobalDispatch<manager::LawnStatusHostManagerV1, GlobalData> for ProtocolState {
+    fn can_view(client: Client, data: &GlobalData) -> bool {
+        data.0.is_supervised_shell(&client, ShellComponent::Panel)
+    }
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        new: New<manager::LawnStatusHostManagerV1>,
+        data: &GlobalData,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        init.init(new, data.clone());
+    }
+}
+impl Dispatch<manager::LawnStatusHostManagerV1, GlobalData> for ProtocolState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _: &manager::LawnStatusHostManagerV1,
+        request: manager::Request,
+        _: &GlobalData,
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        if let manager::Request::GetHost { id, layer } = request {
+            let resource = init.init(id, ());
+            let Some(registry) = state
+                .status_host_global
+                .clone()
+                .filter(|r| r.allowed(client, None) && r.active.borrow().ptr_eq(&Weak::new()))
+            else {
+                resource.revoked();
+                return;
+            };
+            let Some(binding) = state
+                .layer_surfaces
+                .get(&layer.id())
+                .filter(|_| layer.client().is_some_and(|c| c.id() == client.id()))
+            else {
+                resource.revoked();
+                return;
+            };
+            let Some(root) = binding
+                .status_host_shell()
+                .and_then(|shell| shell.root_surface())
+            else {
+                resource.revoked();
+                return;
+            };
+            let binding = StatusHost::new(&registry, binding, root, &resource);
+            registry.active.replace(Rc::downgrade(&binding));
+            registry.sync_appearance();
+            state.status_host_bindings.insert(resource.id(), binding);
+        }
+    }
+}
+impl Dispatch<host::LawnStatusHostV1, ()> for ProtocolState {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        resource: &host::LawnStatusHostV1,
+        request: host::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let Some(binding) = state.status_host_bindings.get(&resource.id()).cloned() else {
+            return;
+        };
+        if let host::Request::SetArea {
+            x,
+            y,
+            width,
+            height,
+        } = request
+        {
+            if !binding.allowed() {
+                binding.revoke();
+                return;
+            }
+            let Some((registry, shell)) = binding
+                .registry
+                .upgrade()
+                .zip(binding.layer.upgrade().and_then(|l| l.status_host_shell()))
+            else {
+                binding.revoke();
+                return;
+            };
+            if width <= 0
+                || height <= 0
+                || x < 0
+                || y < 0
+                || x.checked_add(width).is_none()
+                || y.checked_add(height).is_none()
+            {
+                binding.revoke();
+                return;
+            }
+            // The layout signal may fire synchronously during bind; set the
+            // intent first, then require successful exact host association.
+            binding.has_area.set(true);
+            if state.mutate_surfaces(|t| {
+                registry
+                    .items
+                    .bind_external_bar(t, &shell, Rect::new(x, y, width, height))
+            }) != Some(true)
+            {
+                binding.revoke();
+                return;
+            }
+            registry.sync_appearance();
+            binding.snapshot();
+        }
+    }
+    fn destroyed(state: &mut Self, _: ClientId, resource: &host::LawnStatusHostV1, _: &()) {
+        if let Some(binding) = state.status_host_bindings.remove(&resource.id()) {
+            binding.revoke();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        core::main_loop::MainLoop,
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::{
+            protocols::{
+                ProtocolState,
+                layer_shell::create_layer_shell_global,
+                wl_compositor::create_compositor_global,
+                wl_output::{OutputId, OutputRegistry},
+                wl_shm::create_shm_global,
+                xdg_shell::create_xdg_shell_global,
+            },
+            server::Server,
+        },
+        wm::window_manager::WindowManager,
+    };
+    use lawn_toolkit::base::geometry::{Rect, Size};
+    use std::{
+        fs::File,
+        os::fd::AsFd,
+        os::unix::net::UnixStream,
+        rc::Rc,
+        sync::mpsc::{self, Receiver},
+        thread,
+        time::{Duration, Instant},
+    };
+    use wayland_client::{
+        Connection, Dispatch, Proxy, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{
+            wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+        },
+    };
+    mod wire {
+        #![allow(
+            dead_code,
+            non_camel_case_types,
+            unused_unsafe,
+            unused_variables,
+            non_upper_case_globals,
+            non_snake_case,
+            unused_imports,
+            missing_docs,
+            clippy::all
+        )]
+        use wayland_client;
+        use wayland_client::protocol::*;
+        use wayland_protocols::xdg::shell::client::*;
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            use wayland_protocols::xdg::shell::client::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocols/wlr-layer-shell-unstable-v1.xml");
+        }
+        use self::__interfaces::*;
+        wayland_scanner::generate_client_code!("protocols/wlr-layer-shell-unstable-v1.xml");
+    }
+    use wayland_protocols::xdg::shell::client::{
+        xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base,
+    };
+    use wire::{zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer};
+    #[derive(Default)]
+    struct State {
+        configs: Vec<(u32, u32, u32, u32)>,
+        closed: Vec<u32>,
+        xdg_serials: Vec<u32>,
+        popup_bounds: Vec<(i32, i32, i32, i32)>,
+        status_items: Vec<(u32, i32, i32, i32, i32, i32, u32)>,
+        status_done: Vec<u32>,
+        revoked: u32,
+    }
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    macro_rules! no_events {
+        ($m:ident,$t:ident) => {
+            impl Dispatch<$m::$t, ()> for State {
+                fn event(
+                    _: &mut Self,
+                    _: &$m::$t,
+                    _: $m::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        };
+    }
+    no_events!(wl_compositor, WlCompositor);
+    no_events!(wl_surface, WlSurface);
+    no_events!(wl_output, WlOutput);
+    no_events!(wl_shm, WlShm);
+    no_events!(wl_shm_pool, WlShmPool);
+    no_events!(wl_buffer, WlBuffer);
+    no_events!(shell, ZwlrLayerShellV1);
+    no_events!(xdg_positioner, XdgPositioner);
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
+        fn event(
+            _: &mut Self,
+            r: &xdg_wm_base::XdgWmBase,
+            e: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = e {
+                r.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for State {
+        fn event(
+            s: &mut Self,
+            _: &xdg_surface::XdgSurface,
+            e: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = e {
+                s.xdg_serials.push(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_popup::XdgPopup, ()> for State {
+        fn event(
+            s: &mut Self,
+            _: &xdg_popup::XdgPopup,
+            e: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } = e
+            {
+                s.popup_bounds.push((x, y, width, height));
+            }
+        }
+    }
+    impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            resource: &layer::ZwlrLayerSurfaceV1,
+            event: layer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                layer::Event::Configure {
+                    serial,
+                    width,
+                    height,
+                } => state
+                    .configs
+                    .push((resource.id().protocol_id(), serial, width, height)),
+                layer::Event::Closed => state.closed.push(resource.id().protocol_id()),
+            }
+        }
+    }
+    struct Fixture {
+        _main: MainLoop,
+        _scene: Scene,
+        dispatcher: SurfaceDispatcher,
+        manager: Rc<WindowManager>,
+        server: Rc<Server<ProtocolState>>,
+        outputs: OutputRegistry,
+        output: OutputId,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let main = MainLoop::new().unwrap();
+            let scene = Scene::default();
+            let dispatcher =
+                SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+            let manager = WindowManager::new(
+                dispatcher.clone(),
+                main.event_loop().clone(),
+                Some(Seat::new()),
+            );
+            dispatcher
+                .mutate(|t| manager.set_output_bounds(t, Rect::new(0, 0, 1000, 800)))
+                .unwrap();
+            let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+            create_compositor_global(&server.handle());
+            create_shm_global(&server.handle());
+            create_layer_shell_global(&server, &manager).unwrap();
+            create_xdg_shell_global(&server, &manager, Duration::from_millis(5000)).unwrap();
+            let outputs = server.with_state(|state| state.outputs.clone()).unwrap();
+            let metrics = Output {
+                pixel_size: Size::new(1000, 800),
+                logical_extent: Size::new(1000, 800),
+                refresh_milli_hz: 60000,
+                ..Default::default()
+            };
+            let output = outputs.create(&server.handle(), metrics, main.event_loop());
+            Self {
+                _main: main,
+                _scene: scene,
+                dispatcher,
+                manager,
+                server,
+                outputs,
+                output,
+            }
+        }
+        fn peer(&self) -> UnixStream {
+            let (s, c) = UnixStream::pair().unwrap();
+            self.server.insert_client(s).unwrap();
+            c
+        }
+        fn recv<T>(&self, rx: &Receiver<T>) -> T {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match rx.try_recv() {
+                    Ok(v) => return v,
+                    Err(mpsc::TryRecvError::Disconnected) => panic!("layer-shell peer failed"),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                assert!(Instant::now() < until, "layer-shell peer deadline");
+                self.server.dispatch(Duration::ZERO).unwrap();
+                self.server.flush().unwrap();
+                thread::yield_now();
+            }
+        }
+    }
+    fn buffer(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, w: i32, h: i32) -> wl_buffer::WlBuffer {
+        let f = File::from(
+            rustix::fs::memfd_create("layer-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        let len = w * h * 4;
+        f.set_len(len as u64).unwrap();
+        let pool = shm.create_pool(f.as_fd(), len, qh, ());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, ());
+        pool.destroy();
+        buffer
+    }
+    fn init_panel(role: &layer::ZwlrLayerSurfaceV1, surface: &wl_surface::WlSurface) {
+        role.set_size(0, 32);
+        role.set_anchor(layer::Anchor::Top | layer::Anchor::Left | layer::Anchor::Right);
+        role.set_exclusive_zone(32);
+        role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        surface.commit();
+    }
+
+    mod status_wire {
+        #![allow(
+            dead_code,
+            non_camel_case_types,
+            unused_unsafe,
+            unused_variables,
+            non_upper_case_globals,
+            non_snake_case,
+            unused_imports,
+            missing_docs,
+            clippy::all
+        )]
+        use super::wire::*;
+        use wayland_client;
+        use wayland_client::protocol::*;
+        pub mod __interfaces {
+            use super::super::wire::__interfaces::*;
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocols/lawn-status-host-v1.xml");
+        }
+        use self::__interfaces::*;
+        wayland_scanner::generate_client_code!("protocols/lawn-status-host-v1.xml");
+    }
+    use status_wire::{lawn_status_host_manager_v1 as sm, lawn_status_host_v1 as sh};
+    no_events!(sm, LawnStatusHostManagerV1);
+    impl Dispatch<sh::LawnStatusHostV1, ()> for State {
+        fn event(
+            s: &mut Self,
+            _: &sh::LawnStatusHostV1,
+            e: sh::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match e {
+                sh::Event::Begin { .. } => s.status_items.clear(),
+                sh::Event::Item {
+                    id,
+                    desired_width,
+                    x,
+                    y,
+                    width,
+                    height,
+                    highlighted,
+                } => s
+                    .status_items
+                    .push((id, desired_width, x, y, width, height, highlighted)),
+                sh::Event::Done { revision } => s.status_done.push(revision),
+                sh::Event::Revoked => {
+                    s.revoked += 1;
+                    s.status_items.clear();
+                }
+            }
+        }
+    }
+    #[test]
+    fn supervised_status_host_confines_slots_and_revokes_on_seat_loss() {
+        use crate::{
+            compositor::{shm_pool::ShmPool, surface::SurfaceBuffer},
+            render::texture::PixelFormat,
+            wayland::privileged_client::PrivilegedClients,
+            wm::status_items::{StatusItem, StatusItemClient},
+        };
+        use lawn_toolkit::base::geometry::Point;
+        let f = Fixture::new();
+        let session = SessionController::new(None, None, SessionState::Active);
+        let privileges = PrivilegedClients::new(&f.server);
+        create_status_host_global(
+            &f.server,
+            f.manager.status_items(),
+            &session,
+            privileges.gate(),
+        )
+        .unwrap();
+        let (done, wait) = mpsc::channel();
+        let peer = f.peer();
+        let ordinary = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, q) = registry_queue_init::<State>(&conn).unwrap();
+            assert!(
+                globals
+                    .bind::<sm::LawnStatusHostManagerV1, _, _>(&q.handle(), 1..=1, ())
+                    .is_err()
+            );
+            done.send(()).unwrap();
+        });
+        f.recv(&wait);
+        ordinary.join().unwrap();
+        let (peer, lease) = privileges
+            .supervised_shell_connections()
+            .create(ShellComponent::Panel)
+            .unwrap();
+        lease.activate(std::process::id()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (go, run) = mpsc::channel();
+        let panel = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let qh = q.handle();
+            let mut state = State::default();
+            let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+            let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+            let output: wl_output::WlOutput = globals.bind(&qh, 4..=4, ()).unwrap();
+            let manager: sm::LawnStatusHostManagerV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+            let bar = co.create_surface(&qh, ());
+            let layer = ls.get_layer_surface(
+                &bar,
+                Some(&output),
+                shell::Layer::Top,
+                "anything".into(),
+                &qh,
+                (),
+            );
+            init_panel(&layer, &bar);
+            q.roundtrip(&mut state).unwrap();
+            let denied = manager.get_host(&layer, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 1);
+            denied.destroy();
+            let config = state.configs.pop().unwrap();
+            layer.ack_configure(config.1);
+            let image = buffer(&shm, &qh, 1000, 32);
+            bar.attach(Some(&image), 0, 0);
+            bar.commit();
+            q.roundtrip(&mut state).unwrap();
+            let host = manager.get_host(&layer, &qh, ());
+            host.set_area(800, 0, 100, 32);
+            q.roundtrip(&mut state).unwrap();
+            assert!(!state.status_done.is_empty());
+            assert_eq!(state.revoked, 1);
+            tx.send(1).unwrap();
+            run.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.status_items.len(), 1);
+            let row = state.status_items[0];
+            assert_eq!((row.1, row.2, row.3, row.4, row.5), (40, 860, 0, 40, 32));
+            tx.send(2).unwrap();
+            run.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 2);
+            assert!(state.status_items.is_empty());
+            // A previously authorized resource cannot revive after seat loss.
+            host.set_area(800, 0, 100, 32);
+            q.roundtrip(&mut state).unwrap();
+            assert!(state.status_items.is_empty());
+            host.destroy();
+            layer.destroy();
+            bar.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(3).unwrap();
+        });
+        assert_eq!(f.recv(&rx), 1);
+        let file = File::from(
+            rustix::fs::memfd_create("status-host-wire", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        file.set_len(40 * 32 * 4).unwrap();
+        let pool = ShmPool::create(file.into(), 40 * 32 * 4).unwrap();
+        let status = f
+            .dispatcher
+            .mutate(|t| {
+                let root = t.create_surface();
+                let item = StatusItem::new(
+                    t,
+                    f.manager.status_items(),
+                    root,
+                    "fixture".into(),
+                    StatusItemClient {
+                        configure: Some(Rc::new(|h, w| {
+                            assert_eq!((h, w), (32, 100));
+                            1
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(item.acknowledge_configure(1));
+                let image: Rc<dyn SurfaceBuffer> = Rc::new(
+                    pool.create_buffer(Size::new(40, 32), 0, 160, PixelFormat::Bgrx8888)
+                        .unwrap(),
+                );
+                t.surface_mut(root)
+                    .unwrap()
+                    .attach(Some(&image), Point::default());
+                t.commit(root);
+                item
+            })
+            .unwrap();
+        assert!(status.is_placed());
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 2);
+        session.set_seat_active(false);
+        assert!(!status.is_placed());
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 3);
+        panel.join().unwrap();
+        drop(lease);
+        f.dispatcher.mutate(|t| status.shutdown(t)).unwrap();
+    }
+}

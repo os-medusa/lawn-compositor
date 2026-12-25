@@ -52,6 +52,7 @@ pub struct SessionController {
     state: Cell<SessionState>,
     unlocking_from: Cell<SessionState>,
     sleeping: Cell<bool>,
+    seat_active: Cell<bool>,
 }
 impl SessionController {
     pub fn new(
@@ -73,6 +74,9 @@ impl SessionController {
             state: Cell::new(initial),
             unlocking_from: Cell::new(SessionState::Locked),
             sleeping: Cell::new(false),
+            // Isolated model/headless owners have no native seat; the
+            // real native owner overwrites this from its actual Session.
+            seat_active: Cell::new(true),
         });
         if let Some(secure) = &controller.secure {
             secure.set_blocked(initial.is_blocked());
@@ -100,7 +104,8 @@ impl SessionController {
     pub fn set_auth_ui_presented(&self, presented: bool) {
         let presented = presented
             && matches!(self.state(), SessionState::Login | SessionState::Locked)
-            && !self.is_sleeping();
+            && !self.is_sleeping()
+            && self.seat_active();
         if self.auth_ui_presented.replace(presented) != presented {
             for observer in self.observers() {
                 observer.on_auth_ui_presentation_changed(presented);
@@ -111,6 +116,7 @@ impl SessionController {
         self.auth_ui_presented.get()
             && matches!(self.state(), SessionState::Login | SessionState::Locked)
             && !self.is_sleeping()
+            && self.seat_active()
     }
     /// Prompt, identity, or selected session changed. Discard any previously
     /// queued proof even if the gate was already closed.
@@ -156,6 +162,25 @@ impl SessionController {
     }
     pub fn is_sleeping(&self) -> bool {
         self.sleeping.get()
+    }
+    pub fn seat_active(&self) -> bool {
+        self.seat_active.get()
+    }
+    /// Narrow external Dock/Panel protocol admission. A supervised process
+    /// may retain its connection for empty/revoked snapshots, but no
+    /// application metadata or controls may cross sleep, VT or lock edges.
+    pub fn allows_supervised_shell(&self) -> bool {
+        self.state() == SessionState::Active && !self.is_sleeping() && self.seat_active()
+    }
+    /// VT/seat ownership is independent of system suspend. Withdraw old
+    /// presentation and protocol generations on either actual edge.
+    pub fn set_seat_active(&self, active: bool) {
+        if self.seat_active.replace(active) != active {
+            self.withdraw_route_presentations();
+            for observer in self.observers() {
+                observer.on_session_seat_active_changed(active);
+            }
+        }
     }
     pub fn secure_container(&self) -> Option<Rc<SecureContainer>> {
         self.secure.clone()
@@ -203,7 +228,13 @@ impl SessionController {
     }
     pub fn set_sleeping(&self, sleeping: bool) {
         if self.sleeping.replace(sleeping) != sleeping {
-            self.invalidate_auth_ui();
+            // Even an unlocked session can cross suspend without changing
+            // SessionState. Always invalidate deferred operations' epoch.
+            self.advance_transition_epoch();
+            self.clear_auth_ui_proof(matches!(
+                self.state(),
+                SessionState::Login | SessionState::Locked
+            ));
             for observer in self.observers() {
                 observer.on_session_sleeping_changed(sleeping);
             }
@@ -308,7 +339,7 @@ impl SessionController {
                 .all(|o| self.presented.borrow().contains(&o.name))
     }
     fn finish_transition(&self, tree: Option<&mut SurfaceHierarchy>) {
-        if !self.every_output_presented() {
+        if !self.seat_active() || !self.every_output_presented() {
             return;
         }
         match self.state() {
@@ -421,6 +452,7 @@ impl SessionController {
     }
     fn request_unlock_with(&self, tree: Option<&mut SurfaceHierarchy>) -> bool {
         if !self.lock_available()
+            || !self.seat_active()
             || !matches!(self.state(), SessionState::Locked | SessionState::Login)
         {
             return false;

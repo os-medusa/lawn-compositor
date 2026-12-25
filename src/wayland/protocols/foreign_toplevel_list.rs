@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use super::ProtocolState;
+#[path = "toplevel_task.rs"]
+mod tasks;
 use crate::{
     compositor::{
         capture_source::{CaptureKind, CaptureSource},
@@ -24,6 +26,8 @@ use std::{
     rc::{Rc, Weak},
     sync::Arc,
 };
+use tasks::TaskRuntime;
+pub use tasks::task_protocol;
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1 as handle, ext_foreign_toplevel_list_v1 as list,
 };
@@ -48,12 +52,14 @@ struct Entry {
     source: Rc<CaptureSource>,
     shadowed: Rc<CaptureSource>,
     listed: Cell<bool>,
+    dock_listed: Cell<bool>,
     observer: Cell<Option<WindowObserverId>>,
     handles: RefCell<Vec<WlWeak<handle::ExtForeignToplevelHandleV1>>>,
 }
 pub struct ForeignToplevelList {
     this: Weak<Self>,
     authorize: Authorize,
+    tasks: TaskRuntime,
     session: RefCell<
         Option<(
             Rc<crate::session::session_controller::SessionController>,
@@ -72,7 +78,7 @@ pub struct ForeignToplevelList {
     handles: RefCell<HashMap<ObjectId, Weak<Entry>>>,
 }
 impl ForeignToplevelList {
-    fn authorized(&self, c: &Client) -> bool {
+    fn capture_authorized(&self, c: &Client) -> bool {
         (self.authorize)(c)
             && self
                 .session
@@ -80,9 +86,32 @@ impl ForeignToplevelList {
                 .as_ref()
                 .is_none_or(|(s, _)| s.allows_capture())
     }
+    fn authorized(&self, c: &Client) -> bool {
+        self.capture_authorized(c) || self.dock_authorized(c)
+    }
+    fn dock_authorized(&self, c: &Client) -> bool {
+        self.tasks.granted(c)
+            && self
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|(s, _)| s.allows_supervised_shell())
+    }
+    fn allowed_entry(&self, c: &Client, e: &Entry) -> bool {
+        if self.tasks.granted(c) {
+            self.dock_authorized(c)
+                && e.dock_listed.get()
+                && e.window
+                    .upgrade()
+                    .is_some_and(|w| !tasks::protected_family(&w))
+        } else {
+            self.capture_authorized(c) && e.listed.get()
+        }
+    }
     /// Stop existing subscriptions as soon as the owner learns a grant is
     /// revoked, rather than relying on a client to destroy its resources.
     pub fn refresh_authorization(&self) {
+        self.tasks.refresh(self);
         self.revoke_matching(|client| !self.authorized(client));
     }
     fn revoke_matching(&self, revoked: impl Fn(&Client) -> bool) {
@@ -102,6 +131,7 @@ impl ForeignToplevelList {
                 if let Ok(resource) = weak.upgrade() {
                     if resource.client().is_some_and(|client| revoked(&client)) {
                         self.handles.borrow_mut().remove(&resource.id());
+                        self.tasks.close_handle(&resource.id());
                         resource.closed();
                         return false;
                     }
@@ -120,6 +150,7 @@ impl ForeignToplevelList {
         let observer: Rc<dyn crate::session::session_state::SessionObserver> = self.clone();
         let id = session.add_observer(&observer);
         self.session.replace(Some((session, id)));
+        self.tasks.session_transition(self);
         self.refresh_authorization();
     }
     fn listable(t: &SurfaceHierarchy, w: &Window) -> bool {
@@ -142,6 +173,7 @@ impl ForeignToplevelList {
             source: make(),
             shadowed: make(),
             listed: Cell::new(false),
+            dock_listed: Cell::new(false),
             observer: Cell::new(None),
             handles: RefCell::default(),
         });
@@ -154,16 +186,82 @@ impl ForeignToplevelList {
         entry
     }
     fn add(&self, t: &SurfaceHierarchy, w: &Rc<Window>) {
-        if !Self::listable(t, w) {
+        let listed = Self::listable(t, w);
+        if !listed && !self.tasks.enabled() {
             return;
         }
         let entry = self.entry_for(t, w);
-        if entry.listed.replace(true) {
-            return;
-        }
+        let capture_added = listed && !entry.listed.replace(listed);
+        let dock_added =
+            self.tasks.enabled() && tasks::task_listable(t, w) && !entry.dock_listed.replace(true);
         let clients: Vec<_> = self.clients.borrow().values().cloned().collect();
         for c in clients {
-            self.announce(&c, &entry);
+            if c.resource
+                .upgrade()
+                .ok()
+                .and_then(|r| r.client())
+                .is_some_and(|client| {
+                    if self.tasks.granted(&client) {
+                        dock_added
+                    } else {
+                        capture_added
+                    }
+                })
+            {
+                self.announce(&c, &entry);
+            }
+        }
+    }
+    fn reconcile_all_dock(&self, t: &SurfaceHierarchy) {
+        if self.tasks.enabled() {
+            let windows: Vec<_> = self
+                .entries
+                .borrow()
+                .values()
+                .filter_map(|e| e.window.upgrade())
+                .collect();
+            for w in windows {
+                self.reconcile_dock(t, &w);
+            }
+        }
+    }
+    fn reconcile_dock(&self, t: &SurfaceHierarchy, w: &Window) {
+        if !self.tasks.enabled() {
+            return;
+        }
+        let Some(e) = self.entry(w) else {
+            return;
+        };
+        let eligible = tasks::task_listable(t, w);
+        if eligible == e.dock_listed.replace(eligible) {
+            return;
+        }
+        if eligible {
+            let clients: Vec<_> = self.clients.borrow().values().cloned().collect();
+            for c in clients {
+                if c.resource
+                    .upgrade()
+                    .ok()
+                    .and_then(|r| r.client())
+                    .is_some_and(|client| self.tasks.granted(&client))
+                {
+                    self.announce(&c, &e);
+                }
+            }
+        } else {
+            e.handles.borrow_mut().retain(|weak| {
+                let Ok(r) = weak.upgrade() else {
+                    return false;
+                };
+                if r.client().is_some_and(|c| self.tasks.granted(&c)) {
+                    self.handles.borrow_mut().remove(&r.id());
+                    self.tasks.close_handle(&r.id());
+                    r.closed();
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
     fn remove(&self, id: u64) {
@@ -181,6 +279,7 @@ impl ForeignToplevelList {
         for r in entry.handles.borrow_mut().drain(..) {
             if let Ok(r) = r.upgrade() {
                 self.handles.borrow_mut().remove(&r.id());
+                self.tasks.close_handle(&r.id());
                 r.closed();
             }
         }
@@ -203,7 +302,7 @@ impl ForeignToplevelList {
             self.refresh_authorization();
             return;
         }
-        if server.is_client_destroyed(&client.id()) {
+        if !self.allowed_entry(&client, e) || server.is_client_destroyed(&client.id()) {
             return;
         }
         let Ok(r) = client
@@ -256,10 +355,20 @@ impl ForeignToplevelList {
             }
         }
     }
+    fn refresh_shadow_geometry(&self, t: &SurfaceHierarchy, w: &Window) {
+        // Most external window-capture sessions exclude drop shadows. Only
+        // the actual shadow owner opt-in needs these additional geometry
+        // updates after its earlier WindowObserver has changed the node.
+        let shadowed = self.shadow_bounds.borrow().is_some();
+        if shadowed && let Some(entry) = self.entry(w) {
+            self.update_geometry(t, &entry);
+        }
+    }
     pub fn update_all_geometry(&self, t: &SurfaceHierarchy) {
         let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
         for e in entries {
             self.update_geometry(t, &e);
+            self.tasks.send_entry(self, &e);
         }
     }
     pub fn set_shadow_bounds(&self, t: &SurfaceHierarchy, bounds: Option<ShadowBounds>) {
@@ -282,7 +391,10 @@ impl ForeignToplevelList {
     }
     pub fn source_for(&self, r: &handle::ExtForeignToplevelHandleV1) -> Option<Rc<CaptureSource>> {
         self.refresh_authorization();
-        if !r.client().is_some_and(|client| self.authorized(&client)) {
+        if !r
+            .client()
+            .is_some_and(|client| self.capture_authorized(&client))
+        {
             return None;
         }
         self.handles
@@ -301,6 +413,7 @@ impl ForeignToplevelList {
         let Some(global) = self.global.borrow_mut().take() else {
             return;
         };
+        self.tasks.shutdown(self);
         self.output_observer.borrow_mut().take();
         if let Some(server) = self.server.upgrade() {
             server.handle().remove_global::<ProtocolState>(global);
@@ -336,7 +449,10 @@ impl ForeignToplevelList {
             .filter_map(|h| h.upgrade().ok())
             .collect();
         for r in handles {
-            if !r.client().is_some_and(|client| self.authorized(&client)) {
+            if !r
+                .client()
+                .is_some_and(|client| self.allowed_entry(&client, &e))
+            {
                 continue;
             }
             if title {
@@ -348,6 +464,7 @@ impl ForeignToplevelList {
         }
     }
     fn remove_handle(&self, r: &handle::ExtForeignToplevelHandleV1) {
+        self.tasks.close_handle(&r.id());
         let e = self
             .handles
             .borrow_mut()
@@ -360,9 +477,20 @@ impl ForeignToplevelList {
 }
 impl crate::session::session_state::SessionObserver for ForeignToplevelList {
     fn on_session_state_changed(&self, state: crate::session::session_state::SessionState) {
+        self.tasks.session_transition(self);
         if state.is_blocked() {
             self.revoke_matching(|_| true);
+        } else {
+            self.refresh_authorization();
         }
+    }
+    fn on_session_seat_active_changed(&self, _: bool) {
+        self.tasks.session_transition(self);
+        self.refresh_authorization();
+    }
+    fn on_session_sleeping_changed(&self, _: bool) {
+        self.tasks.session_transition(self);
+        self.refresh_authorization();
     }
 }
 impl Drop for ForeignToplevelList {
@@ -384,6 +512,7 @@ impl WindowObserver for ForeignToplevelList {
     fn on_window_bounds_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: Rect) {
         if let Some(e) = self.entry(w) {
             self.update_geometry(t, &e);
+            self.tasks.send_entry(self, &e);
         }
     }
     fn on_window_state_type_changed(
@@ -394,12 +523,55 @@ impl WindowObserver for ForeignToplevelList {
     ) {
         if let Some(e) = self.entry(w) {
             self.update_geometry(t, &e);
+            self.tasks.send_entry(self, &e);
         }
     }
-    fn on_window_application_id_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+    fn on_window_task_eligibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.reconcile_all_dock(t);
+        self.tasks.send_window(self, w);
+    }
+    fn on_window_transient_parent_changed(
+        &self,
+        t: &mut SurfaceHierarchy,
+        _: &Window,
+        _: Option<&Window>,
+    ) {
+        self.reconcile_all_dock(t);
+    }
+    fn on_window_activation_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
+        self.refresh_shadow_geometry(t, w);
+        self.tasks.send_window(self, w);
+    }
+    fn on_window_hidden_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+        self.tasks.send_window(self, w);
+    }
+    fn on_window_desk_hidden_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+        self.tasks.send_window(self, w);
+    }
+    fn on_window_responsive_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+        self.tasks.send_window(self, w);
+    }
+    fn on_window_visibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
+        self.refresh_shadow_geometry(t, w);
+    }
+    fn on_window_content_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.refresh_shadow_geometry(t, w);
+    }
+    fn on_window_drag_state_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
+        self.refresh_shadow_geometry(t, w);
+    }
+    fn on_window_client_decoration_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.refresh_shadow_geometry(t, w);
+    }
+    fn on_window_frame_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.refresh_shadow_geometry(t, w);
+    }
+    fn on_window_application_id_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.reconcile_dock(t, w);
         self.send_metadata(w, false);
     }
-    fn on_window_title_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+    fn on_window_title_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.reconcile_dock(t, w);
         self.send_metadata(w, true);
     }
 }
@@ -407,6 +579,15 @@ pub fn create_foreign_toplevel_list_global(
     server: &Rc<Server<ProtocolState>>,
     manager: &Rc<WindowManager>,
     authorize: Authorize,
+) -> io::Result<(GlobalId, Rc<ForeignToplevelList>)> {
+    create_foreign_toplevel_list_with_tasks(server, manager, authorize, None)
+}
+/// A task-only grant is distinct from capture authorization.
+pub fn create_foreign_toplevel_list_with_tasks(
+    server: &Rc<Server<ProtocolState>>,
+    manager: &Rc<WindowManager>,
+    authorize: Authorize,
+    dock: Option<Authorize>,
 ) -> io::Result<(GlobalId, Rc<ForeignToplevelList>)> {
     let binding = server.with_state_mut(|s| {
         s.foreign_toplevel_lists
@@ -419,6 +600,7 @@ pub fn create_foreign_toplevel_list_global(
         let binding = Rc::new_cyclic(|this| ForeignToplevelList {
             this: this.clone(),
             authorize: authorize.clone(),
+            tasks: TaskRuntime::new(dock.clone()),
             session: RefCell::default(),
             id,
             server: Rc::downgrade(server),
@@ -434,6 +616,10 @@ pub fn create_foreign_toplevel_list_global(
         s.foreign_toplevel_lists.insert(id, Rc::downgrade(&binding));
         binding
     })?;
+    let capture = authorize;
+    let extra = dock.clone();
+    let authorize: Authorize =
+        Arc::new(move |c| capture(c) || extra.as_ref().is_some_and(|a| a(c)));
     let global = server
         .handle()
         .create_global::<ProtocolState, list::ExtForeignToplevelListV1, _>(
@@ -444,6 +630,7 @@ pub fn create_foreign_toplevel_list_global(
             },
         );
     *binding.global.borrow_mut() = Some(global.clone());
+    binding.tasks.register(server, manager, &binding, dock);
     let obs: Rc<dyn WindowManagerObserver> = binding.clone();
     binding.observer.set(Some(manager.add_observer(&obs)));
     let weak = Rc::downgrade(&binding);
@@ -504,7 +691,7 @@ impl GlobalDispatch<list::ExtForeignToplevelListV1, GlobalData> for ProtocolStat
                 .entries
                 .borrow()
                 .values()
-                .filter(|e| e.listed.get())
+                .filter(|e| e.listed.get() || e.dock_listed.get())
                 .cloned()
                 .collect();
             for e in entries {

@@ -976,7 +976,11 @@ impl EglRenderer {
         }
         let context = self.context.clone();
         let _current = context.scoped_current().ok()?;
-        if !self.recover_gpu_reads() || !self.initialize_managed_color() {
+        let managed = requires_color_management(&output);
+        if !self.recover_gpu_reads()
+            || !self.ensure_programs()
+            || (managed && !self.initialize_managed_color())
+        {
             return None;
         }
         let mut size = if output.native_content_rect.is_empty() {
@@ -991,7 +995,7 @@ impl EglRenderer {
         output.native_content_rect = Rect::from(size);
         output.transform = 0;
         output.color_mode = OutputColorMode::Sdr;
-        output.has_hdr_content = true;
+        output.has_hdr_content = managed;
         // The output is a geometry anchor, never bound as a new frame.
         let previous_failed = self.frame_failed;
         self.current = Some(target);
@@ -1020,6 +1024,10 @@ impl EglRenderer {
         let _state = ScopedGlState::new(context.clone())?;
         let mut guard = RendererStateGuard::new(anchor.renderer, true);
         let renderer = guard.renderer();
+        // Do not inherit a previously rendered head's color state. Pure
+        // SDR snapshots keep ordinary blur/alpha and work without FP16;
+        // HDR or tagged content still goes through the managed SDR resolve.
+        renderer.state.set_output_context(output.clone());
         let result = capture_texture(renderer, &context, &output, size, paint);
         renderer.seal_gpu_reads();
         if renderer.frame_failed { None } else { result }

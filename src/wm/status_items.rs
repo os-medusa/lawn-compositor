@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use super::{
-    shell_surface::ShellSurface,
+    shell_surface::{Role, ShellSurface},
+    window::Window,
     window_manager::{ManagerObserverId, WindowManager},
     window_manager_observer::WindowManagerObserver,
 };
@@ -12,7 +13,7 @@ use crate::compositor::{
     surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
 };
 use lawn_toolkit::base::{
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Size},
     signal::Signal,
 };
 use std::{
@@ -25,6 +26,14 @@ const MAX_REMEMBERED_PLACES: usize = 4096;
 const MAX_ITEMS: usize = 1024;
 const MAX_ITEMS_PER_OWNER: usize = 64;
 pub const MAX_IDENTIFIER_BYTES: usize = 256;
+// Untrusted rectangles must not overflow geometry helpers before containment.
+fn bounded_area(area: Rect, size: Size) -> bool {
+    !area.is_empty()
+        && area.x() >= 0
+        && area.y() >= 0
+        && i64::from(area.x()) + i64::from(area.width()) <= i64::from(size.width)
+        && i64::from(area.y()) + i64::from(area.height()) <= i64::from(size.height)
+}
 
 #[derive(Default)]
 pub struct StatusItemClient {
@@ -93,7 +102,9 @@ impl StatusItem {
             sent_rect: Cell::new(None),
             retired: Cell::new(false),
         });
-        t.set_has_other_role(surface, true);
+        if !t.claim_status_role(surface) {
+            return None;
+        }
         let observer: Rc<dyn SurfaceObserver> = this.clone();
         this.observer
             .set(t.add_surface_observer(surface, &observer));
@@ -272,8 +283,12 @@ impl StatusItem {
             self.content_height.get(),
         );
         let bar_size = t.surface(bar).map(|s| s.content_size()).unwrap_or_default();
-        let bar_bounds = Rect::new(0, 0, bar_size.width, bar_size.height);
-        if !bar_bounds.contains_rect(slot) {
+        if !bounded_area(slot, bar_size)
+            || self
+                .registry()
+                .and_then(|items| items.external_area.get())
+                .is_some_and(|area| !area.contains_rect(slot))
+        {
             self.unplace(t);
             return;
         }
@@ -284,17 +299,33 @@ impl StatusItem {
             }
         }
         if self.subsurface.get().is_none() {
-            t.set_has_other_role(surface, false);
-            let Some(role) = t.create_subsurface(surface, bar) else {
-                t.set_has_other_role(surface, true);
+            let managed = self
+                .registry()
+                .is_some_and(|items| items.external_area.get().is_some());
+            let Some(role) = t.create_status_subsurface(surface, bar, managed) else {
                 return;
             };
-            t.set_commit_behavior(role, true);
+            if !managed {
+                t.set_commit_behavior(role, true);
+            }
             self.subsurface.set(Some(role));
             self.position.set(Point::default());
         }
-        if self.position.replace(position) != position {
-            t.set_position(self.subsurface.get().unwrap(), position);
+        let old = self.position.replace(position);
+        let role = self.subsurface.get().unwrap();
+        if self
+            .registry()
+            .is_some_and(|items| items.external_area.get().is_some())
+        {
+            if old != position {
+                self.dismiss_popups(t, self.popup_parent());
+            }
+            if !t.apply_status_slot(role, position) {
+                self.unplace(t);
+                return;
+            }
+        } else if old != position {
+            t.set_position(role, position);
         }
         self.send_placed();
     }
@@ -302,7 +333,7 @@ impl StatusItem {
         let Some(role) = self.subsurface.get() else {
             return;
         };
-        self.dismiss_popups(self.popup_parent());
+        self.dismiss_popups(t, self.popup_parent());
         // The callback can have destroyed the item; only the live role is removed.
         if self.subsurface.get() == Some(role) {
             self.subsurface.set(None);
@@ -310,26 +341,22 @@ impl StatusItem {
         } else {
             return;
         }
-        if let Some(surface) = self.surface() {
-            t.set_has_other_role(surface, true);
-        }
         self.send_placed();
     }
-    fn dismiss_popups(&self, parent: Option<Rc<ShellSurface>>) {
+    fn dismiss_popups(&self, t: &mut SurfaceHierarchy, parent: Option<Rc<ShellSurface>>) {
         if let Some((parent, surface)) = parent.zip(self.surface()) {
-            dismiss_anchored_popups(&parent, surface);
+            dismiss_anchored_popups(t, &parent, surface);
         }
     }
     fn release_surface(&self, t: &mut SurfaceHierarchy, parent: Option<Rc<ShellSurface>>) {
         let Some(surface) = self.surface() else {
             return;
         };
-        self.dismiss_popups(parent);
+        self.dismiss_popups(t, parent);
         if let Some(role) = self.subsurface.take() {
             t.destroy_subsurface(role);
         }
         // Source status role is permanent, even after destroying the item.
-        t.set_has_other_role(surface, true);
         if let Some(id) = self.observer.take() {
             t.remove_surface_observer(surface, id);
         }
@@ -350,7 +377,7 @@ impl StatusItem {
         self.items.replace(Weak::new());
     }
 }
-fn dismiss_anchored_popups(parent: &ShellSurface, surface: SurfaceId) {
+fn dismiss_anchored_popups(t: &mut SurfaceHierarchy, parent: &ShellSurface, surface: SurfaceId) {
     let popups: Vec<_> = parent
         .child_popups()
         .into_iter()
@@ -361,7 +388,7 @@ fn dismiss_anchored_popups(parent: &ShellSurface, surface: SurfaceId) {
     }
     for p in popups {
         if parent.child_popups().iter().any(|x| Rc::ptr_eq(x, &p)) {
-            p.close();
+            p.dismiss_popup(t);
         }
     }
 }
@@ -370,7 +397,7 @@ impl SurfaceObserver for StatusItem {
         if self.surface() != Some(surface) {
             return;
         }
-        self.dismiss_popups(self.popup_parent());
+        self.dismiss_popups(t, self.popup_parent());
         if let Some(role) = self.subsurface.take() {
             t.destroy_subsurface(role);
         }
@@ -414,7 +441,13 @@ impl SurfaceObserver for StatusItem {
         let height = if size.is_empty() { 0 } else { size.height };
         let width_changed = self.width.replace(width) != width;
         let height_changed = self.content_height.replace(height) != height;
-        if !self.is_shown() && self.is_placed() {
+        if self.is_placed()
+            && (!self.is_shown()
+                || (width_changed || height_changed)
+                    && self
+                        .registry()
+                        .is_some_and(|items| items.external_area.get().is_some()))
+        {
             self.unplace(t);
         }
         if width_changed || height_changed {
@@ -445,12 +478,11 @@ impl Drop for StatusItem {
         self.dispatcher.mutate_when_idle(move |t| {
             if let Some(surface) = surface {
                 if let Some(parent) = items.upgrade().and_then(|r| r.bar_shell_surface()) {
-                    dismiss_anchored_popups(&parent, surface);
+                    dismiss_anchored_popups(t, &parent, surface);
                 }
                 if let Some(role) = role {
                     t.destroy_subsurface(role);
                 }
-                t.set_has_other_role(surface, true);
                 if let Some(id) = observer {
                     t.remove_surface_observer(surface, id);
                 }
@@ -472,6 +504,8 @@ pub struct StatusItems {
     bar_surface: Cell<Option<SurfaceId>>,
     bar_shell: RefCell<Weak<ShellSurface>>,
     bar_origin: Cell<Point>,
+    external_area: Cell<Option<Rect>>,
+    external_layout_pending: Cell<bool>,
     height: Cell<i32>,
     max_width: Cell<i32>,
     dark: Cell<bool>,
@@ -479,6 +513,7 @@ pub struct StatusItems {
     retired: Cell<bool>,
     pub changed: Signal<()>,
     pub committed: Signal<()>,
+    pub external_layout_changed: Signal<()>,
 }
 impl StatusItems {
     pub fn new(manager: &Rc<WindowManager>) -> Rc<Self> {
@@ -493,6 +528,8 @@ impl StatusItems {
             bar_surface: Cell::new(None),
             bar_shell: RefCell::default(),
             bar_origin: Cell::default(),
+            external_area: Cell::new(None),
+            external_layout_pending: Cell::new(false),
             height: Cell::new(0),
             max_width: Cell::new(0),
             dark: Cell::new(false),
@@ -500,6 +537,7 @@ impl StatusItems {
             retired: Cell::new(false),
             changed: Signal::default(),
             committed: Signal::default(),
+            external_layout_changed: Signal::default(),
         });
         let observer: Rc<dyn WindowManagerObserver> = this.clone();
         this.manager_observer
@@ -571,6 +609,15 @@ impl StatusItems {
     }
     pub fn item_changed(&self) {
         self.changed.emit(());
+        if self.external_area.get().is_some() && !self.external_layout_pending.replace(true) {
+            let weak = self.this.clone();
+            self.dispatcher.mutate_when_idle(move |t| {
+                if let Some(items) = weak.upgrade() {
+                    items.external_layout_pending.set(false);
+                    items.layout_external_bar(t);
+                }
+            });
+        }
     }
     pub fn content_committed(&self) {
         self.committed.emit(());
@@ -594,6 +641,7 @@ impl StatusItems {
         for item in self.items() {
             item.unplace(t);
         }
+        let was_external = self.external_area.take().is_some();
         if let Some((old, observer)) = self.bar_surface().zip(self.bar_observer.take()) {
             t.remove_surface_observer(old, observer);
         }
@@ -613,6 +661,90 @@ impl StatusItems {
             }
         }
         self.item_changed();
+        if was_external {
+            self.external_layout_changed.emit(());
+        }
+    }
+    pub fn external_bar_surface(&self) -> Option<SurfaceId> {
+        self.external_area.get().and(self.bar_surface())
+    }
+    /// Internal, trusted shell-consumer boundary. The caller must first
+    /// authenticate the panel's exact live resource/session; no namespace
+    /// or app-id is trusted here. This does not add a public wire global.
+    /// Layout is compositor-owned: a nonempty local area of an already
+    /// mapped LayerHost, with simple status leaves packed from the right.
+    pub fn bind_external_bar(
+        &self,
+        t: &mut SurfaceHierarchy,
+        shell: &Rc<ShellSurface>,
+        area: Rect,
+    ) -> bool {
+        let Some((root, window)) = shell.root_surface().zip(shell.window()) else {
+            return false;
+        };
+        if self.retired.get()
+            || shell.role() != Role::LayerHost
+            || self.bar_surface().is_some_and(|old| old != root)
+            || self.bar_surface().is_some() && self.external_area.get().is_none()
+            || !t.is_mapped(root)
+            || t.is_hidden(root)
+            || area.is_empty()
+            || !t
+                .surface(root)
+                .is_some_and(|s| bounded_area(area, s.content_size()))
+        {
+            return false;
+        }
+        self.set_bar_origin(window.bounds().top_left());
+        self.set_limits(area.height(), area.width());
+        self.set_bar(t, Some(root), Some(shell));
+        self.external_area.set(Some(area));
+        self.layout_external_bar(t);
+        true
+    }
+    /// Reject stale detach by surface identity. Window/resource retirement
+    /// also clears the registry below, independent of panel cooperation.
+    pub fn detach_external_bar(&self, t: &mut SurfaceHierarchy, root: SurfaceId) -> bool {
+        if self.bar_surface() != Some(root) || self.external_area.get().is_none() {
+            return false;
+        }
+        self.set_bar(t, None, None);
+        true
+    }
+    fn layout_external_bar(&self, t: &mut SurfaceHierarchy) {
+        let Some((area, root)) = self.external_area.get().zip(self.bar_surface()) else {
+            return;
+        };
+        let Some(window) = self.bar_shell_surface().and_then(|shell| shell.window()) else {
+            self.detach_external_bar(t, root);
+            return;
+        };
+        if !t.is_mapped(root)
+            || t.is_hidden(root)
+            || !t
+                .surface(root)
+                .is_some_and(|s| bounded_area(area, s.content_size()))
+        {
+            self.detach_external_bar(t, root);
+            return;
+        }
+        self.set_bar_origin(window.bounds().top_left());
+        let mut x = area.right();
+        // Existing newest-leftmost source order, stable right-side packing.
+        // No overlapping slots and no placement beyond the negotiated area.
+        for item in self.items().into_iter().rev() {
+            let width = item.width();
+            if item.is_shown()
+                && width > 0
+                && i64::from(x) - i64::from(width) >= i64::from(area.x())
+            {
+                x -= width;
+                item.place(t, Point::new(x, area.y()));
+            } else {
+                item.unplace(t);
+            }
+        }
+        self.external_layout_changed.emit(());
     }
     pub fn bar_origin(&self) -> Point {
         self.bar_origin.get()
@@ -675,6 +807,19 @@ impl StatusItems {
     }
 }
 impl WindowManagerObserver for StatusItems {
+    fn on_window_moved(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        if w.root_surface() == self.bar_surface() {
+            self.layout_external_bar(t);
+        }
+    }
+    fn on_window_removed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        if let Some(root) = w.root_surface() {
+            self.detach_external_bar(t, root);
+        }
+    }
+    fn on_outputs_changed(&self, t: &mut SurfaceHierarchy) {
+        self.layout_external_bar(t);
+    }
     fn on_popup_grabs_changed(&self, _: &mut SurfaceHierarchy) {
         for item in self.items() {
             item.update_highlight();
@@ -682,6 +827,11 @@ impl WindowManagerObserver for StatusItems {
     }
 }
 impl SurfaceObserver for StatusItems {
+    fn on_surface_commit(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if self.bar_surface() == Some(surface) {
+            self.layout_external_bar(t);
+        }
+    }
     fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
         if self.bar_surface() == Some(surface) {
             self.set_bar(t, None, None);

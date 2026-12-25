@@ -57,6 +57,7 @@ struct SubSurface {
     surface: Option<SurfaceId>,
     parent: Option<SurfaceId>,
     synchronized: bool,
+    managed_status: bool,
 }
 
 enum Request {
@@ -97,11 +98,14 @@ struct HierarchySurface {
     had_subsurface_role: bool,
     xdg_role: Option<XdgRoleKind>,
     had_layer_role: bool,
+    had_status_role: bool,
+    status_leaf_required: bool,
     layer_role_active: bool,
     auxiliary_role: Option<AuxiliaryRoleKind>,
     auxiliary_users: usize,
     xdg_surface_reserved: bool,
     has_other_role: bool,
+    managed_status_slots: BTreeMap<SurfaceId, Point>,
     pending_layout: Vec<SubSurfaceEntry>,
     cached_layout: Vec<SubSurfaceEntry>,
     layout: Vec<SubSurfaceEntry>,
@@ -128,11 +132,14 @@ impl HierarchySurface {
             had_subsurface_role: false,
             xdg_role: None,
             had_layer_role: false,
+            had_status_role: false,
+            status_leaf_required: false,
             layer_role_active: false,
             auxiliary_role: None,
             auxiliary_users: 0,
             xdg_surface_reserved: false,
             has_other_role: false,
+            managed_status_slots: BTreeMap::new(),
             pending_layout: layout.clone(),
             cached_layout: layout.clone(),
             layout,
@@ -313,13 +320,19 @@ impl SurfaceHierarchy {
                     state.surface.content_size(),
                 ));
                 SurfaceNode::set_opaque(node, state.surface.is_fully_opaque());
-                SurfaceNode::set_background_blur(node, state.surface.scene_background_blur());
-                SurfaceNode::set_subsurface_blur(node, state.surface.scene_subsurface_blur());
-                SurfaceNode::set_content_glass(
-                    node,
-                    state.surface.content_glass_items(),
-                    *state.surface.content_glass(),
-                );
+                if state.status_leaf_required {
+                    SurfaceNode::set_background_blur(node, Default::default());
+                    SurfaceNode::set_subsurface_blur(node, Default::default());
+                    SurfaceNode::set_content_glass(node, &[], Default::default());
+                } else {
+                    SurfaceNode::set_background_blur(node, state.surface.scene_background_blur());
+                    SurfaceNode::set_subsurface_blur(node, state.surface.scene_subsurface_blur());
+                    SurfaceNode::set_content_glass(
+                        node,
+                        state.surface.content_glass_items(),
+                        *state.surface.content_glass(),
+                    );
+                }
             });
         }
     }
@@ -733,6 +746,7 @@ impl SurfaceHierarchy {
                 || s.had_subsurface_role
                 || s.xdg_role.is_some()
                 || s.had_layer_role
+                || s.had_status_role
                 || s.auxiliary_role.is_some()
                 || s.xdg_surface_reserved
         })
@@ -758,6 +772,7 @@ impl SurfaceHierarchy {
             return false;
         };
         if s.had_subsurface_role
+            || s.had_status_role
             || s.had_layer_role
             || s.auxiliary_role.is_some()
             || s.has_other_role
@@ -775,6 +790,7 @@ impl SurfaceHierarchy {
             return false;
         };
         if s.had_subsurface_role
+            || s.had_status_role
             || s.xdg_role.is_some()
             || s.xdg_surface_reserved
             || s.auxiliary_role.is_some()
@@ -843,18 +859,71 @@ impl SurfaceHierarchy {
             s.has_other_role = value;
         }
     }
+    /// A status role cannot later be re-used as a client-created subsurface.
+    pub fn claim_status_role(&mut self, id: SurfaceId) -> bool {
+        if self.has_role(id) {
+            return false;
+        }
+        let Some(surface) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        surface.had_status_role = true;
+        self.detach_scene_node(id);
+        self.update_mapping(id);
+        true
+    }
+
     pub fn create_subsurface(
         &mut self,
         child: SurfaceId,
         parent: SurfaceId,
     ) -> Option<SubSurfaceId> {
+        self.create_subsurface_inner(child, parent, false, false)
+    }
+
+    /// Only the compositor owns this internal cross-client association. A
+    /// simple external slot is a bounded leaf; arbitrary subtrees remain
+    /// unsupported there until scene-wide clipping is available.
+    pub(crate) fn create_status_subsurface(
+        &mut self,
+        child: SurfaceId,
+        parent: SurfaceId,
+        managed: bool,
+    ) -> Option<SubSurfaceId> {
+        if !self.surfaces.get(&child).is_some_and(|s| s.had_status_role) {
+            return None;
+        }
+        if managed {
+            let state = self.surfaces.get_mut(&child)?;
+            if state.pending_layout.len() != 1
+                || state.layout.len() != 1
+                || state.cached_layout.len() != 1
+            {
+                return None;
+            }
+            state.status_leaf_required = true;
+        }
+        self.create_subsurface_inner(child, parent, true, managed)
+    }
+
+    fn create_subsurface_inner(
+        &mut self,
+        child: SurfaceId,
+        parent: SurfaceId,
+        status: bool,
+        managed: bool,
+    ) -> Option<SubSurfaceId> {
         if !self.surfaces.contains_key(&child)
-            || !self.surfaces.contains_key(&parent)
+            || !self
+                .surfaces
+                .get(&parent)
+                .is_some_and(|s| !s.status_leaf_required)
             || self.surfaces.get(&child).is_some_and(|s| {
                 s.role.is_some()
                     || s.has_other_role
                     || s.xdg_role.is_some()
                     || s.had_layer_role
+                    || (s.had_status_role && !status)
                     || s.auxiliary_role.is_some()
                     || s.xdg_surface_reserved
             })
@@ -875,12 +944,15 @@ impl SurfaceHierarchy {
             SubSurface {
                 surface: Some(child),
                 parent: Some(parent),
-                synchronized: true,
+                synchronized: !managed,
+                managed_status: managed,
             },
         );
         let s = self.surfaces.get_mut(&child).expect("live child");
         s.role = Some(id);
-        s.had_subsurface_role = true;
+        if !status {
+            s.had_subsurface_role = true;
+        }
         s.position = Point::default();
         let entry = SubSurfaceEntry {
             surface: child,
@@ -896,6 +968,7 @@ impl SurfaceHierarchy {
 
     fn remove_child(&mut self, parent: SurfaceId, child: SurfaceId) {
         if let Some(p) = self.surfaces.get_mut(&parent) {
+            p.managed_status_slots.remove(&child);
             p.pending_layout.retain(|e| e.surface != child);
             p.cached_layout.retain(|e| e.surface != child);
             p.layout.retain(|e| e.surface != child);
@@ -1010,6 +1083,45 @@ impl SurfaceHierarchy {
             }
         }
     }
+    /// Apply compositor slot placement independently of client wl_surface.commit.
+    /// All three layouts agree, and held parent snapshots preserve this slot.
+    pub(crate) fn apply_status_slot(&mut self, role: SubSurfaceId, position: Point) -> bool {
+        let Some((parent, child)) = self
+            .roles
+            .get(&role)
+            .filter(|r| r.managed_status)
+            .and_then(|r| r.parent.zip(r.surface))
+        else {
+            return false;
+        };
+        let entry = SubSurfaceEntry {
+            surface: child,
+            position,
+        };
+        let Some(p) = self.surfaces.get_mut(&parent) else {
+            return false;
+        };
+        if p.managed_status_slots.insert(child, position) == Some(position) {
+            return true;
+        }
+        let attach = !p.layout.iter().any(|e| e.surface == child);
+        for layout in [&mut p.pending_layout, &mut p.cached_layout, &mut p.layout] {
+            if let Some(existing) = layout.iter_mut().find(|e| e.surface == child) {
+                *existing = entry;
+            } else {
+                layout.push(entry);
+            }
+        }
+        if attach {
+            self.attach_scene_subsurface(child, parent);
+        }
+        self.update_subsurface_stacking(parent);
+        self.update_scene_geometry(child);
+        self.update_hit_regions(self.root_surface(parent));
+        self.update_mapping(child);
+        self.schedule_repaint(false);
+        true
+    }
     pub fn position(&self, id: SurfaceId) -> Option<Point> {
         self.surfaces.get(&id).map(|s| s.position)
     }
@@ -1072,7 +1184,7 @@ impl SurfaceHierarchy {
         if !s.surface.has_contents() {
             return false;
         }
-        !s.had_subsurface_role
+        !(s.had_subsurface_role || s.had_status_role)
             || self.parent_surface(id).is_some_and(|p| {
                 self.surfaces
                     .get(&p)
@@ -1372,6 +1484,16 @@ impl SurfaceHierarchy {
                     // Preserve positions from the snapshot, not later requests.
                     let live = &s.pending_layout;
                     layout.retain(|entry| live.iter().any(|e| e.surface == entry.surface));
+                    // A parent snapshot cannot rewind or remove compositor-owned
+                    // slot placements that happened after its commit request.
+                    if !s.managed_status_slots.is_empty() {
+                        layout.retain(|e| !s.managed_status_slots.contains_key(&e.surface));
+                        layout.extend(
+                            s.managed_status_slots
+                                .iter()
+                                .map(|(&surface, &position)| SubSurfaceEntry { surface, position }),
+                        );
+                    }
                     // Newly created roles are not retroactive additions to a held commit.
                     s.cached_layout = layout;
                     s.surface.apply_commit(&mut state);

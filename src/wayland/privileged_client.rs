@@ -6,10 +6,14 @@
 // socketpair, never named socket clients or credentials. Native
 // GlobalDispatch::can_view applies per-global authorization before bind.
 use super::{client_tracker::TrackedClientData, server::Server};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{Pid, PidfdFlags, pidfd_open},
+};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
-    os::unix::net::UnixStream,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     rc::{Rc, Weak as RcWeak},
     sync::{Arc, Mutex, Weak},
 };
@@ -17,16 +21,44 @@ use wayland_server::{
     Client,
     backend::{ClientData, ClientId, DisconnectReason},
 };
+/// The externally supervised shell's narrowly scoped identities. They are
+/// not the historical trusted shell role and carry no capture/clipboard grant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ShellComponent {
+    Dock,
+    Panel,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Shell,
     Capture,
+    Supervised(ShellComponent),
+}
+struct Supervised {
+    client: ClientId,
+    // Set only after the private peer was inherited by a successfully
+    // spawned direct child. PID reuse cannot re-authorize an old endpoint.
+    process: Option<OwnedFd>,
+}
+impl Supervised {
+    fn live(&self) -> bool {
+        self.process.as_ref().is_some_and(|process| {
+            poll(
+                &mut [PollFd::new(process, PollFlags::IN)],
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            ) == Ok(0)
+        })
+    }
 }
 #[derive(Default)]
 struct Trusted {
     enabled: bool,
     shell: Option<ClientId>,
     captures: HashSet<ClientId>,
+    supervised: HashMap<ShellComponent, Supervised>,
 }
 #[derive(Clone)]
 pub struct PrivilegeGate(Arc<Mutex<Trusted>>);
@@ -48,6 +80,10 @@ impl PrivilegeGate {
             && match kind {
                 Kind::Shell => state.shell.as_ref() == Some(&client.id()),
                 Kind::Capture => state.captures.contains(&client.id()),
+                Kind::Supervised(component) => state
+                    .supervised
+                    .get(&component)
+                    .is_some_and(|entry| entry.client == client.id() && entry.live()),
             }
     }
     pub fn is_trusted(&self, client: &Client) -> bool {
@@ -55,6 +91,15 @@ impl PrivilegeGate {
     }
     pub fn is_capture_connection(&self, client: &Client) -> bool {
         self.authorized(client, Kind::Capture)
+    }
+    /// Protocol owners must additionally enforce their own current session
+    /// and operation/epoch rules; this is connection identity only.
+    pub fn is_supervised_shell(&self, client: &Client, component: ShellComponent) -> bool {
+        self.authorized(client, Kind::Supervised(component))
+    }
+    pub fn is_any_supervised_shell(&self, client: &Client) -> bool {
+        self.is_supervised_shell(client, ShellComponent::Dock)
+            || self.is_supervised_shell(client, ShellComponent::Panel)
     }
 }
 struct Connection {
@@ -75,6 +120,15 @@ impl ClientData for Connection {
             Kind::Capture => {
                 state.captures.insert(id);
             }
+            Kind::Supervised(component) => {
+                state.supervised.insert(
+                    component,
+                    Supervised {
+                        client: id,
+                        process: None,
+                    },
+                );
+            }
         }
     }
     fn disconnected(&self, id: ClientId, _: DisconnectReason) {
@@ -91,6 +145,120 @@ impl ClientData for Connection {
             Kind::Capture => {
                 state.captures.remove(&id);
             }
+            Kind::Supervised(component) => {
+                if state
+                    .supervised
+                    .get(&component)
+                    .is_some_and(|entry| entry.client == id)
+                {
+                    state.supervised.remove(&component);
+                }
+            }
+        }
+    }
+}
+
+/// A factory for *only* supervised component endpoints. This cannot create
+/// capture, trusted shell or arbitrary adopted-socket clients.
+pub(crate) struct SupervisedShellConnections<S: 'static> {
+    server: RcWeak<Server<S>>,
+    gate: PrivilegeGate,
+}
+impl<S: 'static> Clone for SupervisedShellConnections<S> {
+    fn clone(&self) -> Self {
+        Self {
+            server: self.server.clone(),
+            gate: self.gate.clone(),
+        }
+    }
+}
+impl<S: 'static> SupervisedShellConnections<S> {
+    pub(crate) fn create(
+        &self,
+        component: ShellComponent,
+    ) -> io::Result<(UnixStream, SupervisedShellLease<S>)> {
+        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        {
+            let state = self.gate.0.lock().unwrap();
+            if !state.enabled {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            if state.supervised.contains_key(&component) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+        }
+        let (accepted, peer) = UnixStream::pair()?;
+        let client = server.insert_client_with_data(
+            accepted,
+            Arc::new(Connection {
+                state: Arc::downgrade(&self.gate.0),
+                kind: Kind::Supervised(component),
+            }),
+        )?;
+        Ok((
+            peer,
+            SupervisedShellLease {
+                server: self.server.clone(),
+                gate: self.gate.clone(),
+                component,
+                client,
+            },
+        ))
+    }
+}
+
+/// Exact connection lifetime of one child. Dropping/replacing this owner
+/// revokes its role before closing the socket, even if a child passed its
+/// endpoint to another process. No reconnect on the public socket inherits it.
+pub(crate) struct SupervisedShellLease<S: 'static> {
+    server: RcWeak<Server<S>>,
+    gate: PrivilegeGate,
+    component: ShellComponent,
+    client: Client,
+}
+impl<S: 'static> SupervisedShellLease<S> {
+    /// The supervisor supplies only the PID of its actually started child,
+    /// before its Process owner can dispatch a reap. All requests check a
+    /// stable pidfd, never the numeric PID or a claimed identity.
+    pub(crate) fn activate(&self, pid: u32) -> io::Result<()> {
+        let pid = Pid::from_raw(i32::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let process = pidfd_open(pid, PidfdFlags::empty())?;
+        let mut state = self.gate.0.lock().unwrap();
+        if !state.enabled {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let entry = state
+            .supervised
+            .get_mut(&self.component)
+            .filter(|entry| entry.client == self.client.id() && entry.process.is_none())
+            .ok_or(io::ErrorKind::NotConnected)?;
+        entry.process = Some(process);
+        if !entry.live() {
+            entry.process.take();
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+}
+impl<S: 'static> Drop for SupervisedShellLease<S> {
+    fn drop(&mut self) {
+        let id = self.client.id();
+        {
+            let mut state = self.gate.0.lock().unwrap();
+            if state
+                .supervised
+                .get(&self.component)
+                .is_some_and(|entry| entry.client == id)
+            {
+                state.supervised.remove(&self.component);
+            }
+        }
+        if let Some(server) = self.server.upgrade() {
+            server
+                .handle()
+                .backend_handle()
+                .kill_client(id, DisconnectReason::ConnectionClosed);
         }
     }
 }
@@ -110,6 +278,12 @@ impl<S: 'static> PrivilegedClients<S> {
     }
     pub fn gate(&self) -> PrivilegeGate {
         self.gate.clone()
+    }
+    pub(crate) fn supervised_shell_connections(&self) -> SupervisedShellConnections<S> {
+        SupervisedShellConnections {
+            server: self.server.clone(),
+            gate: self.gate.clone(),
+        }
     }
     pub fn shell_client(&self) -> Option<ClientId> {
         self.gate.0.lock().unwrap().shell.clone()
@@ -165,10 +339,74 @@ impl<S: 'static> PrivilegedClients<S> {
         state.enabled = false;
         state.shell = None;
         state.captures.clear();
+        state.supervised.clear();
     }
 }
 impl<S: 'static> Drop for PrivilegedClients<S> {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command};
+    struct ChildFixture(Child);
+    impl Drop for ChildFixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    #[test]
+    fn supervised_roles_require_live_process_and_same_exact_private_connection() {
+        let server = Server::new(()).unwrap();
+        let owner = PrivilegedClients::new(&server);
+        let gate = owner.gate();
+        let factory = owner.supervised_shell_connections();
+        let (plain, _plain_peer) = UnixStream::pair().unwrap();
+        let plain = server.insert_client(plain).unwrap();
+        assert!(!gate.is_any_supervised_shell(&plain));
+        let (_dock_peer, dock) = factory.create(ShellComponent::Dock).unwrap();
+        let (_panel_peer, panel) = factory.create(ShellComponent::Panel).unwrap();
+        assert!(!gate.is_any_supervised_shell(&dock.client));
+        assert!(!gate.is_any_supervised_shell(&panel.client));
+        assert!(factory.create(ShellComponent::Dock).is_err());
+
+        // A local fixture process only; no real login/system session.
+        let mut child = ChildFixture(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        dock.activate(child.0.id()).unwrap();
+        panel.activate(std::process::id()).unwrap();
+        assert!(gate.is_supervised_shell(&dock.client, ShellComponent::Dock));
+        assert!(!gate.is_supervised_shell(&dock.client, ShellComponent::Panel));
+        assert!(gate.is_supervised_shell(&panel.client, ShellComponent::Panel));
+        assert!(!gate.is_supervised_shell(&panel.client, ShellComponent::Dock));
+        assert!(!gate.is_trusted(&dock.client));
+        assert!(!gate.is_capture_connection(&dock.client));
+        assert!(!gate.is_trusted(&panel.client));
+        assert!(!gate.is_capture_connection(&panel.client));
+        assert!(
+            !PrivilegedClients::new(&Server::new(()).unwrap())
+                .gate()
+                .is_any_supervised_shell(&dock.client)
+        );
+
+        // Keep the endpoint open as if transferred. Dead-child authority
+        // must nevertheless be revoked before supervisor callback/reaping.
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!gate.is_any_supervised_shell(&dock.client));
+        assert!(gate.is_any_supervised_shell(&panel.client));
+        let stale = dock.client.clone();
+        drop(dock);
+        let (_peer, replacement) = factory.create(ShellComponent::Dock).unwrap();
+        replacement.activate(std::process::id()).unwrap();
+        assert!(!gate.is_any_supervised_shell(&stale));
+        assert!(gate.is_supervised_shell(&replacement.client, ShellComponent::Dock));
+        owner.shutdown();
+        assert!(!gate.is_any_supervised_shell(&replacement.client));
+        assert!(!gate.is_any_supervised_shell(&panel.client));
+        assert!(factory.create(ShellComponent::Dock).is_err());
     }
 }

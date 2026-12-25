@@ -1847,16 +1847,56 @@ fn managed_toplevel_labels_local_owner_ping_and_acknowledged_resize_are_on_the_w
     });
     assert_eq!(std::fs::metadata(&first_path).unwrap().ino(), inode);
     assert_eq!(std::fs::read_dir(&private.0).unwrap().count(), 2);
-    win.request_close();
-    wait("WM_DELETE_WINDOW", &|| {
+    assert!(win.can_gracefully_close());
+    assert!(win.request_graceful_close());
+    wait("graceful WM_DELETE_WINDOW", &|| {
         s.lock()
             .unwrap()
             .messages
             .iter()
             .any(|(id, _, d)| *id == xid && d[0] == del)
     });
+    // An X client without WM_DELETE_WINDOW can still be closed by the local
+    // WM's legacy policy, but the external task controller must not kill it.
+    prop(
+        protocols,
+        32,
+        u32::from(AtomEnum::ATOM),
+        words(&[ping, focus, sync]),
+    );
+    emit(vec![changed(xid, protocols, 603)]);
+    wait("WM_DELETE_WINDOW capability removed", &|| {
+        !win.can_gracefully_close()
+    });
+    assert!(!win.request_graceful_close());
+    assert!(s.lock().unwrap().killed.is_empty());
+    prop(
+        protocols,
+        32,
+        u32::from(AtomEnum::ATOM),
+        words(&[del, ping, focus, sync]),
+    );
+    emit(vec![changed(xid, protocols, 604)]);
+    wait("WM_DELETE_WINDOW capability restored", &|| {
+        win.can_gracefully_close()
+    });
+    assert!(s.lock().unwrap().killed.is_empty());
+    let close_count = || {
+        s.lock()
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|(id, _, d)| *id == xid && d[0] == del)
+            .count()
+    };
+    let prior_close_count = close_count();
+    win.request_close();
+    wait("WM_DELETE_WINDOW", &|| close_count() > prior_close_count);
     win.ping();
     wait("ping timeout", &|| !win.is_responsive());
+    assert!(!win.request_graceful_close());
+    assert!(!win.can_gracefully_close());
+    assert!(s.lock().unwrap().killed.is_empty());
     let token = s
         .lock()
         .unwrap()

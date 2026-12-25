@@ -314,8 +314,22 @@ pub(super) struct LayerSurface {
     initialized: Cell<bool>,
     mapped: Cell<bool>,
     closed: Cell<bool>,
+    pub(super) status_host_invalidated: lawn_toolkit::base::signal::Signal<()>,
 }
 impl LayerSurface {
+    /// Exact live layer object, never inferred from namespace/app-id.
+    pub(super) fn status_host_shell(&self) -> Option<Rc<ShellSurface>> {
+        (self.mapped.get()
+            && !self.closed.get()
+            && self.band == LayerBand::Top
+            && self.host.window().is_some()
+            && self.root.get().is_some())
+        .then(|| self.host.clone())
+    }
+    pub(super) fn status_host_output(&self) -> Option<String> {
+        self.status_host_shell()?;
+        self.output.borrow().clone()
+    }
     fn new(
         t: &mut SurfaceHierarchy,
         registry: &Rc<LayerRegistry>,
@@ -350,6 +364,7 @@ impl LayerSurface {
             initialized: Cell::new(false),
             mapped: Cell::new(false),
             closed: Cell::new(false),
+            status_host_invalidated: Default::default(),
         });
         let erased: Rc<dyn SurfaceObserver> = this.clone();
         this.observer.set(t.add_surface_observer(root, &erased));
@@ -469,6 +484,7 @@ impl LayerSurface {
         }
     }
     fn release_mapping(&self, t: &mut SurfaceHierarchy) {
+        self.status_host_invalidated.emit(());
         self.host.unmap_layer_host(t);
         if let Some((registry, root)) = self.registry.upgrade().zip(self.root.get()) {
             if let Some(manager) = registry.manager.upgrade() {

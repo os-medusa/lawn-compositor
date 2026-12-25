@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_toplevel_task_v1">
+  <copyright>
+    Copyright 2026 Lawn contributors
+
+    SPDX-License-Identifier: BSD-3-Clause
+  </copyright>
+  <description summary="restricted desktop task state and actions"/>
+  <interface name="lawn_toplevel_task_manager_v1" version="1">
+    <description summary="session-owned dock task interface">
+      This optional interface is restricted to the compositor-supervised
+      Dock's own connection. It neither grants access to screen capture nor
+      creates another toplevel identity. Bind ext_foreign_toplevel_list_v1 to
+      receive the actual toplevel handles and create one task per needed handle.
+
+      When available is zero, no task action is accepted and all prior
+      handles are retired. Once available is one again the client can bind a
+      new ext_foreign_toplevel_list_v1 and create tasks for its fresh handles.
+      Application IDs, titles and layer namespaces never confer authority.
+    </description>
+    <enum name="error">
+      <entry name="unauthorized" value="0" summary="connection has no task authority"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="get_task">
+      <description summary="extend an existing handle">
+        The handle must be live, listable, on this same connection and refer
+        to a controllable normal toplevel. An ineligible or stale handle
+        results in a closed task; no information is disclosed.
+        Destroy tasks before destroying their corresponding foreign handles.
+      </description>
+      <arg name="id" type="new_id" interface="lawn_toplevel_task_v1"/>
+      <arg name="toplevel" type="object" interface="ext_foreign_toplevel_handle_v1"/>
+    </request>
+    <event name="available">
+      <description summary="whether the current secure session admits tasks">
+        The compositor reports zero before/while locked or sleeping, and one
+        when the authorized session is active. This is not a capture grant.
+      </description>
+      <arg name="available" type="uint"/>
+    </event>
+  </interface>
+  <interface name="lawn_toplevel_task_v1" version="1">
+    <description summary="state and restricted actions for one existing toplevel">
+      Every action must present the serial of a recent, unused actual input
+      press delivered to the Dock's own mapped layer surface. Compositor
+      focus, modality, workspace and visibility policy still determine the
+      outcome. Close requests only request graceful client closure, never kill
+      an application. The serial is consumed once; a request cookie has no
+      authority. Stale, closed and revoked task objects are inert.
+    </description>
+    <enum name="state" bitfield="true">
+      <entry name="active" value="1"/>
+      <entry name="minimized" value="2"/>
+      <entry name="hidden" value="4"/>
+      <entry name="other_workspace" value="8"/>
+      <entry name="all_workspaces" value="16"/>
+      <entry name="maximized" value="32"/>
+      <entry name="fullscreen" value="64"/>
+      <entry name="closeable" value="128"/>
+    </enum>
+    <enum name="action_result">
+      <entry name="accepted" value="0" summary="WM accepted a request, not a promise of client closure"/>
+      <entry name="denied" value="1" summary="session, interaction or WM policy denied the request"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="activate">
+      <arg name="serial" type="uint"/>
+      <arg name="cookie" type="uint"/>
+    </request>
+    <request name="minimize">
+      <arg name="serial" type="uint"/>
+      <arg name="cookie" type="uint"/>
+    </request>
+    <request name="restore">
+      <arg name="serial" type="uint"/>
+      <arg name="cookie" type="uint"/>
+    </request>
+    <request name="close">
+      <arg name="serial" type="uint"/>
+      <arg name="cookie" type="uint"/>
+    </request>
+    <event name="state">
+      <description summary="batched live task metadata">
+        Desk is the compositor's session-local desk ID (zero for no assigned
+        desk); output is the logical Wayland output name or empty when unknown.
+        Clients must not infer authority from either value.
+      </description>
+      <arg name="flags" type="uint" enum="state"/>
+      <arg name="desk" type="uint"/>
+      <arg name="output" type="string"/>
+    </event>
+    <event name="done"/>
+    <event name="result">
+      <arg name="cookie" type="uint"/>
+      <arg name="result" type="uint" enum="action_result"/>
+    </event>
+    <event name="closed">
+      <description summary="the task is no longer available">
+        No state or actions are valid after this event. Only destroy is valid.
+      </description>
+    </event>
+  </interface>
+</protocol>

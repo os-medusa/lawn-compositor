@@ -121,6 +121,17 @@ impl X11Windows {
         win.set_icon_file(t, w.icon_file.borrow().clone());
         w.meta.borrow_mut().requests.clear();
         let weak = self.this.clone();
+        let generation = w.generation;
+        win.set_graceful_close_callback(
+            t,
+            Some(Rc::new(move |send| {
+                let Some(owner) = weak.upgrade() else {
+                    return false;
+                };
+                owner.close_gracefully(id, generation, send)
+            })),
+        );
+        let weak = self.this.clone();
         win.set_ping_callback(Some(Rc::new(move || {
             if let Some(o) = weak.upgrade() {
                 o.ping(id);
@@ -191,6 +202,35 @@ impl X11Windows {
             );
             let _ = con.flush();
         }
+    }
+    /// The task controller may only send WM_DELETE_WINDOW. In particular
+    /// never call the ordinary X11 close fallback, which disconnects a
+    /// client that lacks this protocol (possibly owning multiple windows).
+    fn close_gracefully(&self, id: u32, generation: u64, send: bool) -> bool {
+        let (Some(w), Some((p, c, _, _, _))) = (self.current(id, generation), self.protocol())
+        else {
+            return false;
+        };
+        if !w.meta.borrow().delete_window || w.window.borrow().is_none() {
+            return false;
+        }
+        if !send {
+            return true;
+        }
+        let con = p.connection();
+        con.send_event(
+            false,
+            id,
+            EventMask::NO_EVENT,
+            ClientMessageEvent::new(
+                32,
+                id,
+                c.atom("WM_PROTOCOLS"),
+                [c.atom("WM_DELETE_WINDOW"), 0, 0, 0, 0],
+            ),
+        )
+        .is_ok()
+            && con.flush().is_ok()
     }
     fn close(&self, id: u32) {
         let (Some(w), Some((p, c, _, _, _))) = (self.get(id), self.protocol()) else {

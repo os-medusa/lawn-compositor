@@ -479,6 +479,53 @@ impl DrmOutputRuntime {
         self.0.service();
         Ok(result)
     }
+    /// Capture into compositor-owned texture storage using the actual
+    /// current host/target. Off/blanked heads are skipped. A busy, insecure,
+    /// unconfigured or failed lit head aborts the snapshot batch.
+    pub fn capture_transition(
+        &self,
+        paint: &mut dyn FnMut(&mut crate::render::egl_renderer::EglRenderer),
+    ) -> io::Result<Option<Box<dyn crate::render::texture::Texture>>> {
+        use super::drm_output_frames::RouteProof;
+        let driver = self
+            .0
+            .driver
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if !driver.enabled() || driver.blanked() {
+            return Ok(None);
+        }
+        let route = driver.configuration_route();
+        if !route.session_active
+            || route.secure_scanout
+            || route.configuring
+            || route.retiring
+            || driver.route_proof() != RouteProof::Configured
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut host = self
+            .0
+            .host
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let texture = host.capture_transition(paint);
+        drop(host);
+        drop(driver);
+        // Snapshot painting is invoked while the hierarchy is already
+        // borrowed for a desk operation. Service any deferred frame work
+        // after its owner returns, never reenter that transaction inline.
+        let weak = Rc::downgrade(&self.0);
+        self.0.event_loop.post(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.service();
+            }
+        });
+        texture
+            .map(Some)
+            .ok_or_else(|| io::Error::other("Native transition capture failed"))
+    }
+
     pub fn events(&self) -> &Signal<OutputFrameEvent> {
         &self.0.events
     }

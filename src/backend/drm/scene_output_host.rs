@@ -39,6 +39,14 @@ pub trait CompositedTarget {
     fn supports_hdr_output(&self, _renderer: &mut EglRenderer) -> bool {
         false
     }
+    fn capture_transition(
+        &mut self,
+        _: &mut EglRenderer,
+        _: OutputRenderContext,
+        _: &mut dyn FnMut(&mut EglRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        None
+    }
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool;
     /// Successful native swap is reported independently of BO acquisition.
     fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>);
@@ -69,6 +77,16 @@ impl<D: AsFd + 'static> GbmCompositedTarget<D> {
 impl<D: AsFd + 'static> CompositedTarget for GbmCompositedTarget<D> {
     fn supports_hdr_output(&self, renderer: &mut EglRenderer) -> bool {
         renderer.supports_hdr_output(&self.target)
+    }
+    fn capture_transition(
+        &mut self,
+        renderer: &mut EglRenderer,
+        output: OutputRenderContext,
+        paint: &mut dyn FnMut(&mut EglRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        renderer
+            .capture_transition_texture(self.target.clone(), output, paint)
+            .map(|texture| texture as Box<dyn crate::render::texture::Texture>)
     }
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
         renderer.begin_frame(self.target.clone())
@@ -474,6 +492,26 @@ impl OutputDrawHost for SceneOutputDrawHost {
     }
     fn take_composited_swap(&mut self) -> bool {
         std::mem::take(&mut self.composited_swapped)
+    }
+    fn capture_transition(
+        &mut self,
+        paint: &mut dyn FnMut(&mut EglRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        let binding = self.binding.borrow().clone()?;
+        let model = binding.model();
+        let mut output = crate::display::output_frame_binding::render_context(&model, 0);
+        let color = self.settings.color.get();
+        output.has_hdr_content = color.experimental_hdr_enabled
+            && self
+                .scene
+                .has_color_managed_content(output.logical_viewport);
+        if color.hdr_active {
+            output.color_mode = OutputColorMode::HdrPq;
+            output.peak_luminance = color.peak_luminance;
+            output.reference_white = color.reference_white;
+        }
+        let mut renderer = self.renderer.try_borrow_mut().ok()?;
+        self.target.capture_transition(&mut renderer, output, paint)
     }
     fn take_renderer_begin(&mut self) -> bool {
         std::mem::take(&mut self.renderer_began)

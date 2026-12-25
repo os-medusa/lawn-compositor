@@ -31,6 +31,8 @@ pub trait WindowObserver {
     fn on_window_title_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_content_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_visibility_changed(&self, _: &mut SurfaceHierarchy, _: &Window, _: bool) {}
+    /// Task eligibility may change without visibility or a new buffer.
+    fn on_window_task_eligibility_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_hidden_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_desk_hidden_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_minimized_snapshot_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}

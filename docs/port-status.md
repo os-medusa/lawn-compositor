@@ -3522,3 +3522,14 @@ The final source revision must pass the locked build and targeted/full
 regression gate. Record actual invocation, exit status, skipped/ignored
 cases, and physical tests separately in the release evidence; do not reuse
 stage-era test counts for this checkpoint.
+
+## External shell consumer contracts
+
+The native compositor now provides independent supervised Dock and Panel
+connections and the v1 task, focused global menu, bounded status-host and
+read-only panel appearance contracts. See
+[external-shell-contract.md](external-shell-contract.md) and its referenced
+XMLs for exact lifetime, authorization, source owner, and presentation
+boundaries. Existing producer protocols remain unchanged. External client
+implementation and physical device qualification are not represented as
+completed by compositor source tests.

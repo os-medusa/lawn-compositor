@@ -1191,6 +1191,23 @@ impl ShellSurface {
             }
         })));
         let weak = self.this.clone();
+        w.set_graceful_close_callback(
+            t,
+            Some(Rc::new(move |send| {
+                let Some(s) = weak.upgrade() else {
+                    return false;
+                };
+                let close = s.close_callback.borrow().clone();
+                let Some(close) = close else {
+                    return false;
+                };
+                if send {
+                    close();
+                }
+                true
+            })),
+        );
+        let weak = self.this.clone();
         w.set_ping_callback(Some(Rc::new(move || {
             if let Some(s) = weak.upgrade() {
                 let cb = s.ping_callback.borrow().clone();

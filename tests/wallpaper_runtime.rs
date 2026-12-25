@@ -75,6 +75,7 @@ fn native_wallpaper_follows_applied_outputs_and_invalidates_internal_desktop_sou
         appearance_bus: None,
         cache_directory: tmp.0.join("cache"),
         services_settings: services,
+        shell_settings: tmp.0.join("shell.conf"),
         managed_root: tmp.0.join("heic"),
         location_settings: tmp.0.join("wallpaper.conf"),
     })
@@ -125,6 +126,15 @@ fn native_wallpaper_follows_applied_outputs_and_invalidates_internal_desktop_sou
         a.with(|n| n.behavior::<WallpaperNode>().unwrap().gradient().is_some()),
         Some(true)
     );
+    let (before_revision, before) = owner.panel_appearance("Cutefish-1").unwrap();
+    assert!(before.wallpaper_valid && before.blur_allowed);
+    assert!(
+        owner
+            .panel_appearance("Cutefish-2")
+            .unwrap()
+            .1
+            .wallpaper_valid
+    );
     let w = tree
         .mutate(|t| {
             let w = windows
@@ -147,6 +157,17 @@ fn native_wallpaper_follows_applied_outputs_and_invalidates_internal_desktop_sou
         a.with(|n| n.behavior::<WallpaperNode>().unwrap().gradient().is_some()),
         Some(false)
     );
+    let (max_revision, look) = owner.panel_appearance("Cutefish-1").unwrap();
+    assert!(max_revision > before_revision && look.look.maximized && !look.blur_allowed);
+    assert_eq!(look.look.fill, lawn_toolkit::ui::geometry::Color::rgb(0));
+    assert!(
+        !owner
+            .panel_appearance("Cutefish-2")
+            .unwrap()
+            .1
+            .look
+            .maximized
+    );
     tree.mutate(|t| w.restore(t)).unwrap();
     assert_eq!(
         a.with(|n| n.behavior::<WallpaperNode>().unwrap().gradient().is_some()),
@@ -160,6 +181,7 @@ fn native_wallpaper_follows_applied_outputs_and_invalidates_internal_desktop_sou
     assert_eq!(source.rendered_on(), "Cutefish-2");
     assert!(source.active.get());
     session.set_sleeping(true);
+    assert!(owner.panel_appearance_snapshot().1.is_empty());
     assert!(!source.active.get());
     assert!(source.node.borrow().is_none());
     assert!(

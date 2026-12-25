@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="cutefish_panel_appearance_v1">
+  <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <interface name="cutefish_panel_appearance_v1" version="1">
+    <description summary="trusted shell appearance snapshots">
+      Only the compositor-supervised Panel connection may use this interface.
+      Each group of state events followed by done is a complete replacement
+      of the previous snapshot. An empty snapshot clears all state, including
+      when the session is no longer active. Output names match wl_output.name.
+      No wallpaper pixels, foreign surfaces or window identifiers are exposed.
+      Fill and gradient colors are straight ARGB8888; a gradient goes from
+      gradient_argb at its top edge to transparent at its bottom edge.
+    </description>
+    <enum name="flag" bitfield="true">
+      <entry name="light_contents" value="1"/>
+      <entry name="maximized" value="2"/>
+      <entry name="fullscreen" value="4"/>
+      <entry name="blur_allowed" value="8"/>
+      <entry name="wallpaper_valid" value="16"/>
+      <entry name="has_gradient" value="32"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <event name="state">
+      <arg name="output" type="string"/>
+      <arg name="flags" type="uint" enum="flag"/>
+      <arg name="fill_argb" type="uint"/>
+      <arg name="gradient_argb" type="uint"/>
+    </event>
+    <event name="done">
+      <arg name="revision_hi" type="uint"/>
+      <arg name="revision_lo" type="uint"/>
+    </event>
+  </interface>
+</protocol>

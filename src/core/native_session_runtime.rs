@@ -57,6 +57,7 @@ impl NativeSessionRuntime {
         context: NativeSessionContext,
         boost: Option<&Rc<AmdgpuBoost>>,
     ) -> Rc<Self> {
+        context.session.set_seat_active(context.seat.is_active());
         let secure_policy = SecureScanoutPolicy::new(&context.session);
         let runtime: Rc<dyn SecurePresentationRuntime> = outputs.clone();
         secure_policy.set_runtime(Some(&runtime));
@@ -342,6 +343,7 @@ impl NativeSessionRuntime {
         }
         self.head_subscriptions.borrow_mut().clear();
         self.subscriptions.borrow_mut().clear();
+        self.context.session.set_seat_active(false);
         if let Some(input) = &self.context.input_backend {
             input.set_active(false);
         }
@@ -353,6 +355,12 @@ impl NativeSessionRuntime {
         }
     }
     fn seat_active_changed(&self, active: bool) {
+        if self.context.session.seat_active() == active {
+            return;
+        }
+        // Revoke application controls and authentication proof before the
+        // asynchronous output/input reconfiguration of this seat edge.
+        self.context.session.set_seat_active(active);
         if let Some(boost) = self.boost.upgrade() {
             boost.set_active(active);
         }
@@ -360,7 +368,6 @@ impl NativeSessionRuntime {
             // Source output reprobe/transaction listener handles re-enable.
             self.invalidate_outputs();
         } else {
-            self.context.session.withdraw_route_presentations();
             for head in self.outputs.heads() {
                 head.output.runtime.disable();
             }

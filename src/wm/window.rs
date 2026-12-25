@@ -116,6 +116,8 @@ struct Observer {
     observer: Weak<dyn WindowObserver>,
 }
 type Callback = Rc<dyn Fn()>;
+/// Query (false) or request (true) a backend's non-destructive close protocol.
+type GracefulClose = Rc<dyn Fn(bool) -> bool>;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 fn animation_style(role: WindowRole) -> AnimationStyle {
     match role {
@@ -167,6 +169,7 @@ pub struct Window {
     minimized_snapshot: RefCell<Bitmap<'static>>,
     minimize_handoff: Cell<u64>,
     close_callback: RefCell<Option<Callback>>,
+    graceful_close: RefCell<Option<GracefulClose>>,
     ping_callback: RefCell<Option<Callback>>,
     kill_callback: RefCell<Option<Callback>>,
     state: WindowState,
@@ -275,6 +278,7 @@ impl Window {
             minimized_snapshot: RefCell::default(),
             minimize_handoff: Cell::new(0),
             close_callback: RefCell::default(),
+            graceful_close: RefCell::default(),
             ping_callback: RefCell::default(),
             kill_callback: RefCell::default(),
             state: WindowState::new(weak.clone()),
@@ -800,6 +804,7 @@ impl Window {
             }
         }
         self.refresh_visual(tree);
+        self.notify(tree, |o, t| o.on_window_task_eligibility_changed(t, self));
         if role != WindowRole::Normal {
             self.set_decorated(tree, false);
             self.resizable.set(false);
@@ -950,7 +955,21 @@ impl Window {
         self.protected_from_control.get()
     }
     pub fn set_protected_from_control(&self, value: bool) {
-        self.protected_from_control.set(value);
+        if self.protected_from_control.replace(value) != value {
+            let weak = self.reference();
+            self.dispatcher.mutate_when_idle(move |tree| {
+                if let Some(window) = weak.upgrade() {
+                    window.notify(tree, |o, t| {
+                        o.on_window_task_eligibility_changed(t, &window)
+                    });
+                }
+            });
+        }
+    }
+    pub fn set_protected_from_control_in_tree(&self, tree: &mut SurfaceHierarchy, value: bool) {
+        if self.protected_from_control.replace(value) != value {
+            self.notify(tree, |o, t| o.on_window_task_eligibility_changed(t, self));
+        }
     }
     pub fn edge_reach(&self) -> i32 {
         self.edge_reach.get()
@@ -1121,6 +1140,36 @@ impl Window {
     pub fn set_close_callback(&self, callback: Option<Callback>) {
         self.close_callback.replace(callback);
     }
+    /// Restricted controllers must never fall back to the ordinary close
+    /// policy (which can disconnect X11 or force-quit). Backends opt in with
+    /// a side-effect-free capability query and a graceful-only request.
+    pub fn set_graceful_close_callback(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        callback: Option<GracefulClose>,
+    ) {
+        self.graceful_close.replace(callback);
+        self.notify_graceful_close_changed(tree);
+    }
+    pub fn notify_graceful_close_changed(&self, tree: &mut SurfaceHierarchy) {
+        self.notify(tree, |o, t| o.on_window_task_eligibility_changed(t, self));
+    }
+    pub fn can_gracefully_close(&self) -> bool {
+        !self.is_retired()
+            && self.is_responsive()
+            && self
+                .graceful_close
+                .borrow()
+                .clone()
+                .is_some_and(|cb| cb(false))
+    }
+    pub fn request_graceful_close(&self) -> bool {
+        if self.is_retired() || !self.is_responsive() {
+            return false;
+        }
+        let cb = self.graceful_close.borrow().clone();
+        cb.is_some_and(|cb| cb(true))
+    }
     pub fn can_close(&self) -> bool {
         self.close_callback.borrow().is_some()
     }
@@ -1274,6 +1323,7 @@ impl SurfaceObserver for Window {
         if self.surface_opacity.replace(opacity) != opacity {
             self.update_opacity();
         }
+        self.notify(tree, |o, t| o.on_window_task_eligibility_changed(t, self));
         if always == self.surface_always_on_top.get() && above == self.surface_above_dock.get() {
             return;
         }

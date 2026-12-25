@@ -389,7 +389,7 @@ impl AcceleratorController {
                 if let Some(desk) = d.desk_at(i) {
                     d.activate_desk(t, &desk, Switch::IndexedDeskSwitchShortcut)
                 } else {
-                    d.perform_hit_the_wall_animation(false)
+                    d.perform_hit_the_wall_animation_in_tree(t, false)
                 }
             }
             DesksMoveActiveItemLeft | DesksMoveActiveItemRight => {
