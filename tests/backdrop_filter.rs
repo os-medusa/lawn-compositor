@@ -396,7 +396,12 @@ fn add_blur(f: &mut Frame, scene: &Scene, rect: Rect, glass: GlassParams) -> Nod
     );
     scene.root().add_child(node).unwrap()
 }
-fn frame_difference_matches(worst: u8, glass: bool, scale: f64, first_full_frame_worst: u8) -> bool {
+fn frame_difference_matches(
+    worst: u8,
+    glass: bool,
+    scale: f64,
+    first_full_frame_worst: u8,
+) -> bool {
     // The full reference is drawn into a texture FBO, while the tested
     // output is an EGL pbuffer. Fractional filtering and UNORM conversion
     // may round differently by one code even before any kept blur is reused.
