@@ -133,6 +133,7 @@ pub struct WindowManager {
     mru: OnceCell<Rc<MruWindowTracker>>,
     event_handler: OnceCell<Rc<ToplevelEventHandler>>,
     status_items: OnceCell<Rc<super::status_items::StatusItems>>,
+    show_desktop: OnceCell<Rc<super::show_desktop_controller::ShowDesktopController>>,
     owned: RefCell<Vec<Rc<Window>>>,
     stacking: WindowStacking,
     frame_provider: RefCell<Option<Rc<dyn FrameProvider>>>,
@@ -178,6 +179,7 @@ impl WindowManager {
             mru: OnceCell::new(),
             event_handler: OnceCell::new(),
             status_items: OnceCell::new(),
+            show_desktop: OnceCell::new(),
             owned: RefCell::default(),
             stacking: WindowStacking::new(),
             frame_provider: RefCell::default(),
@@ -230,7 +232,18 @@ impl WindowManager {
                 .set(super::status_items::StatusItems::new(&manager))
                 .is_ok()
         );
+        assert!(
+            manager
+                .show_desktop
+                .set(super::show_desktop_controller::ShowDesktopController::new(
+                    &manager
+                ))
+                .is_ok()
+        );
         manager
+    }
+    pub fn show_desktop(&self) -> &Rc<super::show_desktop_controller::ShowDesktopController> {
+        self.show_desktop.get().unwrap()
     }
     pub fn status_items(&self) -> &Rc<super::status_items::StatusItems> {
         self.status_items.get().unwrap()
@@ -283,7 +296,15 @@ impl WindowManager {
         self.event_handler.get().unwrap()
     }
     pub fn on_frame_started(&self, t: &mut SurfaceHierarchy) {
+        self.on_frame_started_at(
+            t,
+            crate::render::output_scheduler::monotonic_now() as f64 / 1_000_000.,
+        );
+    }
+    /// Source compositor frameStarted callback carries monotonic milliseconds.
+    pub fn on_frame_started_at(&self, t: &mut SurfaceHierarchy, frame_time_ms: f64) {
         self.event_handler().on_frame_started(t);
+        self.show_desktop().advance(t, frame_time_ms);
     }
     pub fn cancel_interactions(&self, t: &mut SurfaceHierarchy) {
         self.event_handler().complete_drag(t, DragResult::Success);
@@ -1058,6 +1079,7 @@ impl WindowManager {
         owned.shutdown(t);
     }
     pub fn shutdown(&self, t: &mut SurfaceHierarchy) {
+        self.show_desktop().exit_immediately(t);
         self.status_items().shutdown(t);
         while let Some(w) = self.windows().last().cloned() {
             self.destroy_window(t, &w);

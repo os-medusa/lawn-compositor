@@ -1829,3 +1829,15 @@ policy and native global registration remain part of the compositor host.
 | tests/dmabuf_test.cpp (scanout candidate scenario) | tests/linux_dmabuf_protocol.rs | Additional native socketpair test connects actual WindowManager fullscreen transitions to generated protocol v4 feedback: existing/fullscreen, restore, repeated unchanged state, removal, newly added window and policy cleanup. Existing synthetic hardware-capability/format table tests remain. |
 
 Production backend registration and real DRM/GBM scanout remain unverified.
+
+## Stage 126 — Source Show Desktop controller and moved-aside press routing
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/show_desktop_controller.cpp/.h | src/wm/show_desktop_controller.rs | Original 250 ms cubic ease-out, 12 logical-pixel sliver, nearest side and neighboring-output preference, transient root group geometry, independent Window presentation offset (no change to logical bounds), actual activation and visibility/destroy observers, source desktop activation, reversal, immediate desk-switch cleanup and source locked-session/overview exclusion. Weak ownership, source frame request and explicit monotonic frame timestamp. |
+| src/wm/window_manager.cpp/.h (Show Desktop and frame boundary) | src/wm/window_manager.rs; window_manager_input.rs | Actual owned controller, actual source drawn-window press before frame/resize routing, consumes sliver press with original paired-release policy, activates requested window, updates on existing frame-start callback with exact-time host entry point and clears on shutdown. |
+| tests/show_desktop_test.cpp | tests/show_desktop.rs | Five actual WM/scene/SHM/InputManager test groups cover ten source cases: nearest sliver and reversal, shell/hidden/minimized/popup and empty filtering, dialog/sheet group and bound update, real empty-desktop/sliver pointer routing and activation, old resize zone, close/minimize and desk-exit hooks. Secure activation gate and overview block also verified. |
+
+Actual multi-output display/desk/overview host wiring and compositor's
+frame-start emitter are separate source modules; the source overview state
+is explicitly supplied at the controller action boundary rather than guessed.

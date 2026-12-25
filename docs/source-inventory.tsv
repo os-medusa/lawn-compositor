@@ -822,8 +822,8 @@ src/wm/shell_surface.cpp	partial	src/wm/shell_surface.rs, shell_surface_configur
 src/wm/shell_surface.h	partial	src/wm/shell_surface.rs, shell_surface_configure.rs — actual toplevel/popup Surface/Window, configure/commit snapshots, content barrier, role/grab linkage and source interactive move/resize and native XDG adapter; named output manager and production host pending
 src/wm/shell_surface_geometry.cpp	partial	src/wm/shell_surface_geometry.rs, shell_surface.rs — source actual visible geometry/insets/origin, size constraints, client resize/work-area and configure bounds; interactive drag pending
 src/wm/shell_surface_popup.cpp	implemented	src/wm/shell_surface.rs — original popup parent/child geometry, configure/reposition, lifecycle and manager grabs
-src/wm/show_desktop_controller.cpp	pending	-
-src/wm/show_desktop_controller.h	pending	-
+src/wm/show_desktop_controller.cpp	implemented	src/wm/show_desktop_controller.rs — source animation, sliver/geometry/transients, activation/visibility/destroy, actual WM press and frame hook; production desk/overview/frame and multi-output host pending
+src/wm/show_desktop_controller.h	implemented	src/wm/show_desktop_controller.rs — source animation, sliver/geometry/transients, activation/visibility/destroy, actual WM press and frame hook; production desk/overview/frame and multi-output host pending
 src/wm/snap_drag_controller.cpp	implemented	src/wm/snap_drag_controller.rs — actual Window snap policy/native dwell and scene preview
 src/wm/snap_drag_controller.h	implemented	src/wm/snap_drag_controller.rs — actual Window snap policy/native dwell and scene preview
 src/wm/stacking.cpp	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
@@ -843,8 +843,8 @@ src/wm/window.h	partial	src/wm/window.rs — source Window lifetime, geometry, a
 src/wm/window_cycle_controller.cpp	pending	-
 src/wm/window_cycle_controller.h	pending	-
 src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
-src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; multi-output/desk/show-desktop/app quit/frame integration pending
-src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; multi-output/desk/show-desktop/app quit/frame integration pending
+src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; source ShowDesktop ownership/drawn sliver and frame boundary; multi-output/desk/overview/app quit/production frame host pending
+src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; source ShowDesktop ownership/drawn sliver and frame boundary; multi-output/desk/overview/app quit/production frame host pending
 src/wm/window_modality_controller.cpp	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_modality_controller.h	partial	src/wm/window_modality_controller.rs — original modal queries, blocked event and real activation reevaluation; native input/manager wiring pending
 src/wm/window_observer.h	implemented	src/wm/window_observer.rs — original observer API with weak registration and native hierarchy callback
@@ -1080,7 +1080,7 @@ tests/shell_surface_test_fixture.h	pending	-
 tests/shell_test.cpp	partial	tests/window_renderer.rs — frame scheduling subset only
 tests/shm_pool_test.cpp	ported	tests/shm_pool.rs — real Linux memfd and mapping/truncation; original test cases grouped
 tests/shm_test_util.h	ported	tests/shm_pool.rs — native memfd helper and pool fixtures
-tests/show_desktop_test.cpp	pending	-
+tests/show_desktop_test.cpp	ported	tests/show_desktop.rs — five actual WM/scene/SHM/InputManager groups covering ten original cases and secure/overview gate; live desktop/multi-output not tested
 tests/sleep_lock_test.cpp	pending	-
 tests/status_item_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — native socketpair actual bar/SHM/Seat, configure/placement/lifetime/order/highlight/popup and errors; actual InputManager outside-bar press and paired release; production bar routing integration pending
 tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs — role/layout/hierarchy, real scene node ownership and visibility, SHM fixtures; live rendering pending

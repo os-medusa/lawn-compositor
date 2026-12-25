@@ -10,6 +10,7 @@ pub mod shadow_types;
 pub mod shell_surface;
 mod shell_surface_configure;
 mod shell_surface_geometry;
+pub mod show_desktop_controller;
 pub mod snap_drag_controller;
 pub mod stacking;
 pub mod status_items;

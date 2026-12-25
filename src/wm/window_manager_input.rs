@@ -383,7 +383,15 @@ impl WindowManager {
             self.modality().process_located_event(t, Some(&w), true);
             return true;
         }
-        // Source show-desktop controller (moved-aside windows) is not yet integrated.
+        if self.show_desktop().is_active() {
+            if let Some(w) = self
+                .drawn_window_at(location)
+                .filter(|w| self.show_desktop().is_moved_aside(w))
+            {
+                self.show_desktop().exit(t, Some(&w));
+                return true;
+            }
+        }
         if let Some((w, edge)) = self.resize_handle_at(t, location, false) {
             self.activate_for_press(t, Some(&w));
             if !self.has_window(&w) {
