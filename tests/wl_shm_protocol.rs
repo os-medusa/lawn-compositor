@@ -1389,6 +1389,17 @@ fn original_fractional_scale_initial_unmapped_live_views_and_manager_lifetime() 
     create_compositor_global(&server.handle());
     create_shm_global(&server.handle());
     create_fractional_scale_global(&server.handle());
+    let sync = lawn_compositor::core::scene_sync::SceneSync::new(
+        dispatcher.clone(),
+        &server,
+        main.event_loop(),
+    );
+    let weak = Rc::downgrade(&sync);
+    scene.root().set_change_callback(Some(Rc::new(move || {
+        if let Some(sync) = weak.upgrade() {
+            sync.schedule();
+        }
+    })));
     let fixture = Fixture {
         _main: main,
         server,
@@ -1474,19 +1485,20 @@ fn original_fractional_scale_initial_unmapped_live_views_and_manager_lifetime() 
     assert_eq!(fixture.recv(&rx), [180, 240]);
     dispatcher
         .mutate(|tree| {
+            tree.reparent_surface_node(id, Some(&scene.root().reference()));
             tree.set_surface_position(id, Point::new(-20, 0));
-            tree.notify_output_scale_changed(id);
             assert_eq!(tree.preferred_scale_for(Some(id)), 240);
         })
         .unwrap();
+    fixture._main.event_loop().dispatch().unwrap();
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), [180, 240]);
     dispatcher
         .mutate(|tree| {
             tree.set_surface_position(id, Point::new(-80, 0));
-            tree.notify_output_scale_changed(id);
         })
         .unwrap();
+    fixture._main.event_loop().dispatch().unwrap();
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), [180, 240, 150]);
     assert_eq!(
@@ -1786,6 +1798,18 @@ fn original_native_output_membership_moved_surface_and_withdrawal_grace() {
         },
         main.event_loop(),
     );
+    let sync = lawn_compositor::core::scene_sync::SceneSync::new(
+        dispatcher.clone(),
+        &server,
+        main.event_loop(),
+    );
+    sync.set_output_globals(vec![id]);
+    let weak = Rc::downgrade(&sync);
+    scene.root().set_change_callback(Some(Rc::new(move || {
+        if let Some(sync) = weak.upgrade() {
+            sync.schedule();
+        }
+    })));
     let fixture = Fixture {
         _main: main,
         server,
@@ -1839,19 +1863,19 @@ fn original_native_output_membership_moved_surface_and_withdrawal_grace() {
     dispatcher
         .mutate(|tree| tree.reparent_surface_node(surface, Some(&scene.root().reference())))
         .unwrap();
-    registry.update_membership(id, &dispatcher, &resources);
+    fixture._main.event_loop().dispatch().unwrap();
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), [true]);
     dispatcher
         .mutate(|tree| tree.set_surface_position(surface, Point::new(200, 200)))
         .unwrap();
-    registry.update_moved_membership(id, &dispatcher, &resources, &[surface]);
+    fixture._main.event_loop().dispatch().unwrap();
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), [true, false]);
     dispatcher
         .mutate(|tree| tree.set_surface_position(surface, Point::new(10, 10)))
         .unwrap();
-    registry.update_moved_membership(id, &dispatcher, &resources, &[surface]);
+    fixture._main.event_loop().dispatch().unwrap();
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), [true, false, true]);
     assert!(registry.remove(&fixture.server.handle(), id).unwrap());

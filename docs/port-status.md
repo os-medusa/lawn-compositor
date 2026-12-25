@@ -2829,3 +2829,14 @@ CompositorShell startup remain separate work.
 Only the headless initialization slice is ported. The shell-wide scene
 synchronization timer, global protocol orchestration, executable startup
 and native DRM remain separate work.
+
+## Stage 207 — Source scene synchronization and moved-surface snapshots
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/compositor/surface.cpp (updatePlacement); compositor.cpp (takeMovedSurfaces) | src/compositor/sub_surface.rs | Compare source absolute geometry and shown state (effective visibility with nonempty content), stable SurfaceId snapshot includes ancestor moves and hides, excludes destroyed surfaces. |
+| src/core/compositor_shell.cpp (scheduleSceneSync, syncSceneToClients) | src/core/scene_sync.rs; compositor_shell.rs | Toolkit zero-interval single-shot timer coalesces root/repaint changes; scale observers before incremental wl_output membership, then actual IdleInhibition and optional input-method global scene notifications. Replaces the previous external scene-sync callback in headless startup. |
+| Source moved geometry and scene sync regression | tests/scene_sync.rs; tests/wl_shm_protocol.rs; tests/compositor_shell_headless.rs; tests/xdg_shell_protocol.rs | Native fractional-scale and output enter/leave tests now use actual scene timer rather than manual notifications. Tests include coalesced ancestor geometry and visibility, destruction, no-move protocol notification and the real XDG/headless callback path. |
+
+Full compositor global registration/teardown, native DRM output transaction
+runtime, and embedded desktop shell remain separate work.

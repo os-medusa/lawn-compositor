@@ -71,6 +71,12 @@ impl HeldCommit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Placement {
+    bounds: Rect,
+    shown: bool,
+}
+
 struct HierarchySurface {
     surface: Surface,
     role: Option<SubSurfaceId>,
@@ -87,6 +93,7 @@ struct HierarchySurface {
     observers: Vec<ObserverEntry>,
     node: Option<NodeRef>,
     detached_node: Option<Node>,
+    placement: Placement,
 }
 
 impl HierarchySurface {
@@ -111,6 +118,7 @@ impl HierarchySurface {
             observers: Vec::new(),
             node: None,
             detached_node: None,
+            placement: Placement::default(),
         }
     }
 }
@@ -1337,6 +1345,28 @@ impl SurfaceHierarchy {
     }
     pub fn surface_ids(&self) -> Vec<SurfaceId> {
         self.surfaces.keys().copied().collect()
+    }
+    /// Original Surface::updatePlacement / Compositor::takeMovedSurfaces.
+    /// Compare absolute geometry and shown state, including ancestor moves.
+    /// Monotonic SurfaceIds play the role of source lifetime tokens.
+    pub fn take_moved_surfaces(&mut self) -> Vec<SurfaceId> {
+        self.surfaces
+            .iter_mut()
+            .filter_map(|(&id, state)| {
+                let current = state
+                    .node
+                    .as_ref()
+                    .and_then(|node| {
+                        node.with(|node| Placement {
+                            bounds: node.absolute_geometry(),
+                            shown: node.is_effectively_visible()
+                                && !state.surface.content_size().is_empty(),
+                        })
+                    })
+                    .unwrap_or_default();
+                (std::mem::replace(&mut state.placement, current) != current).then_some(id)
+            })
+            .collect()
     }
     pub fn set_unlit_views(&mut self, ids: Vec<String>) {
         if self.unlit_views == ids {

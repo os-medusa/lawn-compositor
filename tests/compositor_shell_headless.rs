@@ -14,7 +14,10 @@ use lawn_compositor::{
         secure_container::SecureContainer, session_controller::SessionController,
         session_state::SessionState,
     },
-    wayland::protocols::ProtocolState,
+    wayland::{
+        idle_inhibition::IdleInhibition,
+        protocols::{ProtocolState, idle_notify::create_idle_globals},
+    },
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
@@ -59,8 +62,13 @@ fn source_headless_initialization_publishes_outputs_scales_and_session_frames() 
     compositor
         .mutate(|tree| tree.set_output_scale(scale))
         .unwrap();
+    let inhibition = Rc::new(IdleInhibition::default());
+    create_idle_globals(&server, &manager, &input, inhibition.clone()).unwrap();
     let syncs = Rc::new(Cell::new(0));
     let copy = syncs.clone();
+    let _sync = inhibition
+        .scene_changed
+        .connect(move |_| copy.set(copy.get() + 1));
     let headless = init_headless(
         HeadlessDependencies {
             event_loop: main.event_loop(),
@@ -72,7 +80,7 @@ fn source_headless_initialization_publishes_outputs_scales_and_session_frames() 
             session: &session,
             server: &server,
             display_manager: &display,
-            schedule_scene_sync: Rc::new(move || copy.set(copy.get() + 1)),
+            input_method: None,
         },
         2,
         "headless-shell-instance",

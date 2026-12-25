@@ -153,6 +153,13 @@ pub struct ProtocolState {
     fractional_scales: HashMap<ObjectId, Rc<wp_fractional_scale::FractionalBinding>>,
 }
 impl ProtocolState {
+    pub(crate) fn idle_inhibition(
+        &self,
+    ) -> Option<Rc<crate::wayland::idle_inhibition::IdleInhibition>> {
+        self.idle_globals
+            .as_ref()
+            .map(|globals| globals.inhibition.clone())
+    }
     pub fn create_server(
         surfaces: SurfaceDispatcher,
         packed_rgb10_shm: bool,

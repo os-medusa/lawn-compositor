@@ -5,12 +5,14 @@
 use crate::{
     backend::headless::headless_backend::HeadlessBackend,
     compositor::{fence_watch::SurfaceDispatcher, output::Output},
+    core::scene_sync::SceneSync,
     cursor::cursor::Cursor,
     display::{display_manager::DisplayManager, display_runtime::initialize_virtual},
     input::input_manager::InputManager,
     scene::scene::Scene,
     session::{secure_container::SecureOutput, session_controller::SessionController},
     wayland::{
+        input_method_globals::InputMethodGlobals,
         protocols::{ProtocolState, wl_output::OutputId},
         server::Server,
     },
@@ -29,6 +31,7 @@ pub struct HeadlessInitialization {
     pub backend: Rc<HeadlessBackend>,
     pub outputs: Vec<Output>,
     pub output_globals: Vec<OutputId>,
+    pub scene_sync: Rc<SceneSync>,
     _session_frame: Subscription,
     _scene_repaint: Subscription,
 }
@@ -43,7 +46,7 @@ pub struct HeadlessDependencies<'a> {
     pub session: &'a Rc<SessionController>,
     pub server: &'a Rc<Server<ProtocolState>>,
     pub display_manager: &'a DisplayManager,
-    pub schedule_scene_sync: Rc<dyn Fn()>,
+    pub input_method: Option<&'a Rc<InputMethodGlobals>>,
 }
 
 /// The no-DRM startup size is installed before the output models, as in
@@ -82,15 +85,22 @@ pub fn init_headless(
     let additional = backend.create_outputs(&mut primary);
     let mut outputs = vec![primary];
     outputs.extend(additional);
-    let schedule_repaint_sync = d.schedule_scene_sync.clone();
+    let scene_sync = SceneSync::new(d.compositor.clone(), d.server, d.event_loop);
+    scene_sync.set_input_method(d.input_method);
+    let weak_sync = Rc::downgrade(&scene_sync);
     let scene_repaint = d.compositor.read(|tree| {
-        tree.repaint_needed
-            .connect(move |_| schedule_repaint_sync())
+        tree.repaint_needed.connect(move |_| {
+            if let Some(sync) = weak_sync.upgrade() {
+                sync.schedule();
+            }
+        })
     });
     let weak = Rc::downgrade(&backend);
-    let schedule_scene_sync = d.schedule_scene_sync.clone();
+    let weak_sync = Rc::downgrade(&scene_sync);
     d.scene.root().set_change_callback(Some(Rc::new(move || {
-        schedule_scene_sync();
+        if let Some(sync) = weak_sync.upgrade() {
+            sync.schedule();
+        }
         if let Some(backend) = weak.upgrade() {
             backend.request_frame();
         }
@@ -104,6 +114,8 @@ pub fn init_headless(
         .iter()
         .map(|model| registry.create(&d.server.handle(), model.clone(), d.event_loop))
         .collect::<Vec<_>>();
+    scene_sync.set_output_globals(output_globals.clone());
+    scene_sync.set_updating_output(true);
     let scale = d.compositor.read(|tree| tree.output_scale());
     let mut desktop = Rect::default();
     let mut x = 0;
@@ -138,6 +150,7 @@ pub fn init_headless(
     // The source global holds the output model by pointer. The Rust registry
     // owns its metric snapshot, so keep its permanent display identity in sync
     // after discovery, before the server starts dispatching clients.
+    scene_sync.set_updating_output(false);
     for (id, model) in output_globals.iter().zip(&outputs) {
         registry.set_display_id(*id, &model.display_id);
         registry.update_membership(*id, d.compositor, &resources);
@@ -146,6 +159,7 @@ pub fn init_headless(
         backend,
         outputs,
         output_globals,
+        scene_sync,
         _session_frame: subscription,
         _scene_repaint: scene_repaint,
     })

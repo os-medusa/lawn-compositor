@@ -5904,7 +5904,7 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
             session: &session,
             server: &f.server,
             display_manager: &display,
-            schedule_scene_sync: Rc::new(|| {}),
+            input_method: None,
         },
         1,
         "native-headless-wire",
