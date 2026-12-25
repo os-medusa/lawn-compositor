@@ -732,3 +732,189 @@ fn source_lock_startup_power_gates_hdr_restore_and_failed_restore_does_not_spin(
     policy.restore_suspended_color(&backend);
     assert_eq!(backend.changes.borrow().len(), 2);
 }
+
+fn fallback_hardware() -> HardwareSnapshot {
+    let mut snapshot = hardware();
+    snapshot.displays[0].connection_type = DisplayConnectionType::Internal;
+    snapshot.displays[1].connection_type = DisplayConnectionType::External;
+    for (i, display) in snapshot.displays.iter_mut().enumerate() {
+        display.capabilities = display.capabilities | DisplayCapability::HighDynamicRange;
+        display.base_connector_key = format!("port-{i}");
+    }
+    let mut low = snapshot.displays[1].modes[0].clone();
+    low.refresh_millihz = 50000;
+    low.pixel_clock_khz = 100000;
+    low.preferred = false;
+    snapshot.displays[1].modes.push(low);
+    snapshot
+}
+fn recovery_failure(code: DisplayErrorCode, affected: Vec<DisplayId>) -> ConfigurationResult {
+    ConfigurationResult {
+        error: DisplayError {
+            code,
+            message: "test link failure".into(),
+            affected_displays: affected,
+        },
+        ..Default::default()
+    }
+}
+fn recovery_success() -> ConfigurationResult {
+    ConfigurationResult {
+        succeeded: true,
+        ..Default::default()
+    }
+}
+#[test]
+fn native_source_recovery_retries_failed_hdr_group_in_sdr_without_lowering_mode() {
+    use lawn_compositor::display::{
+        native_display_delegate::ConfigureMode,
+        native_fallback_configuration::configure_with_fallback,
+    };
+    let hardware = fallback_hardware();
+    let mut request = configuration(&hardware);
+    request.allow_mode_fallback = true;
+    for output in &mut request.displays {
+        output.color = Some(OutputColorSettings {
+            hdr: true,
+            reference_white: 200,
+        });
+    }
+    let mut probes = vec![];
+    let result = configure_with_fallback(
+        &hardware,
+        7,
+        &request,
+        ConfigureMode::TestOnly,
+        |r, phase| {
+            assert_eq!(phase, ConfigureMode::TestOnly);
+            probes.push(r.clone());
+            if r.displays[1].color.unwrap().hdr {
+                recovery_failure(DisplayErrorCode::TestFailed, vec![id("external")])
+            } else {
+                recovery_success()
+            }
+        },
+        || true,
+        || panic!("resource retry before SDR"),
+    );
+    assert_eq!(probes.len(), 2);
+    assert!(result.succeeded && result.degraded);
+    let selected = result.selected.unwrap();
+    assert!(selected.displays[0].color.unwrap().hdr);
+    assert!(!selected.displays[1].color.unwrap().hdr);
+    assert_eq!(selected.displays[1].mode, request.displays[1].mode);
+    // User previews and commits are exact, never silently select SDR.
+    request.allow_mode_fallback = false;
+    let explicit = configure_with_fallback(
+        &hardware,
+        7,
+        &request,
+        ConfigureMode::TestOnly,
+        |r, _| {
+            assert!(r.displays[1].color.unwrap().hdr);
+            recovery_failure(DisplayErrorCode::TestFailed, vec![])
+        },
+        || panic!("exact preview"),
+        || false,
+    );
+    assert!(!explicit.succeeded && explicit.selected.is_none());
+    request.allow_mode_fallback = true;
+    let commit = configure_with_fallback(
+        &hardware,
+        7,
+        &request,
+        ConfigureMode::Commit,
+        |r, phase| {
+            assert_eq!(phase, ConfigureMode::Commit);
+            assert_eq!(r, &request);
+            recovery_failure(DisplayErrorCode::CommitFailed, vec![])
+        },
+        || panic!("exact commit"),
+        || false,
+    );
+    assert!(!commit.succeeded);
+}
+#[test]
+fn native_source_recovery_uses_affected_connector_mode_and_bounded_resource_retry() {
+    use lawn_compositor::display::{
+        native_display_delegate::ConfigureMode,
+        native_fallback_configuration::configure_with_fallback,
+    };
+    let hardware = fallback_hardware();
+    let mut request = configuration(&hardware);
+    request.allow_mode_fallback = true;
+    let mut probes = vec![];
+    let mut resources = 0;
+    let result = configure_with_fallback(
+        &hardware,
+        7,
+        &request,
+        ConfigureMode::TestOnly,
+        |r, _| {
+            assert_eq!(r.displays[0].mode, request.displays[0].mode);
+            probes.push(r.clone());
+            if r.displays[1].mode.refresh_millihz == 50000 {
+                recovery_success()
+            } else {
+                recovery_failure(DisplayErrorCode::TestFailed, vec![id("external")])
+            }
+        },
+        || true,
+        || {
+            resources += 1;
+            resources <= 3
+        },
+    );
+    assert_eq!(resources, 3); // three retries on initial candidate
+    assert_eq!(probes.len(), 5);
+    assert!(result.succeeded && result.degraded);
+    assert_eq!(
+        result.selected.unwrap().displays[1].mode.refresh_millihz,
+        50000
+    );
+    assert_eq!(result.error.affected_displays, vec![id("external")]);
+}
+#[test]
+fn native_source_recovery_rescues_internal_only_and_rejects_stale_epoch() {
+    use lawn_compositor::display::{
+        native_display_delegate::ConfigureMode,
+        native_fallback_configuration::configure_with_fallback,
+    };
+    let hardware = fallback_hardware();
+    let mut request = configuration(&hardware);
+    request.allow_mode_fallback = true;
+    let result = configure_with_fallback(
+        &hardware,
+        7,
+        &request,
+        ConfigureMode::TestOnly,
+        |r, _| {
+            if !r.displays[1].enabled {
+                recovery_success()
+            } else {
+                recovery_failure(DisplayErrorCode::TestFailed, vec![id("external")])
+            }
+        },
+        || true,
+        || false,
+    );
+    assert!(result.succeeded && result.degraded);
+    let selected = result.selected.unwrap();
+    assert!(selected.displays[0].enabled && !selected.displays[1].enabled);
+    assert_eq!(selected.primary, id("internal"));
+    let valid = std::cell::Cell::new(true);
+    let invalidated = configure_with_fallback(
+        &hardware,
+        7,
+        &request,
+        ConfigureMode::TestOnly,
+        |_, _| {
+            valid.set(false);
+            recovery_success()
+        },
+        || valid.get(),
+        || false,
+    );
+    assert!(!invalidated.succeeded);
+    assert_eq!(invalidated.error.code, DisplayErrorCode::StaleConfiguration);
+}

@@ -19,6 +19,7 @@ pub mod native_discovery;
 pub mod native_display_controller;
 pub mod native_display_delegate;
 pub mod native_exact_configuration;
+pub mod native_fallback_configuration;
 pub mod native_hdr_runtime;
 pub mod native_initial_outputs;
 pub mod native_output_publisher;

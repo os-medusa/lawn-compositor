@@ -3210,3 +3210,14 @@ The initial exact request is integrated but automatic recovery fallback,
 new native resource allocation and topology reprobe are pending. This
 owner is not yet connected to a complete compositor executable. The
 color-management protocol and physical DRM remain unverified.
+
+## Stage 241 — Source automatic native recovery fallback
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (configure) | src/display/native_fallback_configuration.rs; native_display_controller.rs | Exact explicit preview and commit; automatic TEST_ONLY recovery tries requested HDR then affected-group SDR and all SDR before bandwidth fallback. Reuse the source DrmModeFallbackPlanner, external modes only and lower clock/nonincreasing resolution/refresh; validate each candidate, bound to seven rounds plus internal-panel rescue, reject stale hardware/epoch. |
+| Source fallback regression | tests/display_configuration_validator.rs | HDR fallback does not downgrade pixel mode, exact explicit preview/commit, affected connector, bounded resource retries, single-output rescue, stale topology. |
+
+Resource retry loop is tested against controlled allocation callbacks; the
+actual native owner supplies no alternate route allocator until topology
+reprobe is implemented. Physical KMS remains unverified.

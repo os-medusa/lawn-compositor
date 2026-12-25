@@ -12,6 +12,7 @@ use super::{
     display_topology_coordinator::source_topology_candidate,
     display_types::{ConfigurationResult, DisplayError, DisplayErrorCode},
     native_exact_configuration::NativeColorPowerPolicy,
+    native_fallback_configuration::configure_with_fallback,
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
     night_light::NightLight,
@@ -105,7 +106,33 @@ impl NativeDisplayController {
                 let Ok(mut policy) = policy.try_borrow_mut() else {
                     return busy();
                 };
-                policy.configure_exact(&backend, &manager, request, mode)
+                let Some(hardware) = manager.hardware() else {
+                    return ConfigurationResult {
+                        error: DisplayError {
+                            code: DisplayErrorCode::Unavailable,
+                            message: "No hardware snapshot".into(),
+                            affected_displays: vec![],
+                        },
+                        ..Default::default()
+                    };
+                };
+                let revision = manager.applied().map_or(0, |a| a.revision);
+                let epoch = backend.runtime.topology_epoch();
+                configure_with_fallback(
+                    &hardware,
+                    revision,
+                    request,
+                    mode,
+                    |candidate, phase| policy.configure_exact(&backend, &manager, candidate, phase),
+                    || {
+                        manager
+                            .hardware()
+                            .is_some_and(|h| h.topology_generation == hardware.topology_generation)
+                            && backend.runtime.topology_epoch() == epoch
+                    },
+                    // Native route/buffer resource reprobe is not yet available.
+                    || false,
+                )
             }
         });
         let power: PowerHandler = Rc::new({
