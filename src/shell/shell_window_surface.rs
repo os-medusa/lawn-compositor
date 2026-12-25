@@ -3,14 +3,19 @@
 // found in the LICENSE file.
 // Source ShellWindow's compositor role, metadata, surface and lifetime.
 // The existing frame path supplies the actual panel buffer; no fake view.
-use super::shell_popup_geometry::place_popup;
+use super::{shell_popup_geometry::place_popup, shell_window_frame::PanelBuffer};
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
+        shell_buffer::ShellPanelBuffer,
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface::SurfaceBuffer,
     },
-    render::glass::{BackdropItem, GlassParams},
+    render::{
+        gl_texture::GlTexture,
+        glass::{BackdropItem, GlassParams},
+        texture::Texture,
+    },
     wm::{
         shell_surface::{PopupGrabClient, Role, ShellSurface},
         types::{FocusPolicy, PanelBehavior, ScreenEdge, WindowRole},
@@ -39,6 +44,18 @@ use std::{
 
 // The source ShellWindow popup list is distinct from the native role chain:
 // hiding a host also clears the attached buffers and logical visibility.
+enum ShellBuffer {
+    Panel(Rc<ShellPanelBuffer<GlTexture>>),
+    Provided(Rc<dyn SurfaceBuffer>),
+}
+impl ShellBuffer {
+    fn surface_buffer(&self) -> Rc<dyn SurfaceBuffer> {
+        match self {
+            Self::Panel(panel) => panel.clone(),
+            Self::Provided(buffer) => buffer.clone(),
+        }
+    }
+}
 struct ShellWindowState {
     surface: SurfaceId,
     shown: Cell<bool>,
@@ -49,15 +66,21 @@ struct ShellWindowState {
     output_name: RefCell<String>,
     manager: Weak<WindowManager>,
     observed: RefCell<Option<(Weak<Window>, WindowObserverId)>>,
+    this: Weak<ShellWindowState>,
+    role: Weak<ShellSurface>,
+    size: Cell<Size>,
+    under_parent: Cell<bool>,
+    buffer: RefCell<Option<ShellBuffer>>,
 }
 impl ShellWindowState {
     fn new(
         surface: SurfaceId,
         embedded: Rc<RefCell<EmbeddedWindow>>,
         manager: &Rc<WindowManager>,
+        role: &Rc<ShellSurface>,
         parent: Option<&Rc<Self>>,
     ) -> Rc<Self> {
-        Rc::new(Self {
+        Rc::new_cyclic(|this| Self {
             surface,
             shown: Cell::new(false),
             children: RefCell::default(),
@@ -67,9 +90,14 @@ impl ShellWindowState {
             output_name: RefCell::default(),
             manager: Rc::downgrade(manager),
             observed: RefCell::default(),
+            this: this.clone(),
+            role: Rc::downgrade(role),
+            size: Cell::new(Size::default()),
+            under_parent: Cell::new(false),
+            buffer: RefCell::default(),
         })
     }
-    fn update_scale(&self, outputs: &[OutputArea]) {
+    fn update_scale(&self, t: &mut SurfaceHierarchy, outputs: &[OutputArea]) {
         let output_name = self.output_name.borrow();
         let output = if self.parent.is_none() && !output_name.is_empty() {
             outputs.iter().find(|output| output.name == *output_name)
@@ -87,15 +115,19 @@ impl ShellWindowState {
                 .unwrap_or(1.)
         });
         drop(output_name);
+        let changed = self.embedded.borrow().scale() != scale;
         self.embedded.borrow_mut().set_scale(scale);
+        if changed && self.shown.get() {
+            self.commit(t);
+        }
         let children = self.children.borrow().clone();
         for child in children.into_iter().filter_map(|child| child.upgrade()) {
-            child.update_scale(outputs);
+            child.update_scale(t, outputs);
         }
     }
-    fn refresh_scale(&self) {
+    fn refresh_scale(&self, t: &mut SurfaceHierarchy) {
         if let Some(manager) = self.manager.upgrade() {
-            self.update_scale(&manager.output_areas());
+            self.update_scale(t, &manager.output_areas());
         }
     }
     fn detach_observed(&self) {
@@ -109,7 +141,7 @@ impl ShellWindowState {
         self.detach_observed();
         self.embedded.borrow_mut().set_active(false);
     }
-    fn observe(self: &Rc<Self>, window: Option<Rc<Window>>) {
+    fn observe(&self, window: Option<Rc<Window>>) {
         let old = self
             .observed
             .borrow()
@@ -121,11 +153,80 @@ impl ShellWindowState {
         self.detach_observed();
         let active = window.as_ref().is_some_and(|w| w.is_active());
         if let Some(window) = window {
-            let observer: Rc<dyn WindowObserver> = self.clone();
-            let id = window.add_observer(&observer);
-            self.observed.replace(Some((Rc::downgrade(&window), id)));
+            if let Some(this) = self.this.upgrade() {
+                let observer: Rc<dyn WindowObserver> = this;
+                let id = window.add_observer(&observer);
+                self.observed.replace(Some((Rc::downgrade(&window), id)));
+            }
         }
         self.embedded.borrow_mut().set_active(active);
+    }
+    fn observe_window(&self, t: &mut SurfaceHierarchy) {
+        let window = self.role.upgrade().and_then(|role| role.window());
+        if let Some(w) = &window {
+            w.set_under_panel(t, self.under_parent.get());
+        }
+        self.observe(window);
+    }
+    fn new_panel(&self, pixels: Size) -> Rc<ShellPanelBuffer<GlTexture>> {
+        let panel = ShellPanelBuffer::new(Rc::new(RefCell::new(PanelBuffer::new(pixels))));
+        self.buffer.replace(Some(ShellBuffer::Panel(panel.clone())));
+        panel
+    }
+    fn commit(&self, t: &mut SurfaceHierarchy) {
+        let size = self.size.get();
+        if size.is_empty() {
+            return;
+        }
+        let pixels = {
+            let window = self.embedded.borrow();
+            Size::new(window.pixel_width(), window.pixel_height())
+        };
+        if pixels.is_empty() {
+            return;
+        }
+        let replace = self
+            .buffer
+            .borrow()
+            .as_ref()
+            .is_none_or(|buffer| buffer.surface_buffer().size() != pixels);
+        let buffer: Rc<dyn SurfaceBuffer> = if replace {
+            self.new_panel(pixels)
+        } else {
+            self.buffer
+                .borrow()
+                .as_ref()
+                .expect("existing panel buffer")
+                .surface_buffer()
+        };
+        if let Some(surface) = t.surface_mut(self.surface) {
+            if replace || surface.buffer().is_none() {
+                surface.attach(Some(&buffer), Point::default());
+            }
+            surface.set_viewport(Some(size));
+        }
+        t.commit(self.surface);
+        self.observe_window(t);
+    }
+    fn attach_frame(
+        &self,
+        t: &mut SurfaceHierarchy,
+        buffer: &Rc<dyn SurfaceBuffer>,
+        damage: &Region,
+    ) {
+        let size = self.size.get();
+        if !self.shown.get() || size.is_empty() {
+            return;
+        }
+        if let Some(surface) = t.surface_mut(self.surface) {
+            surface.attach(Some(buffer), Point::default());
+            for rect in damage {
+                surface.damage_buffer(*rect);
+            }
+            surface.set_viewport(Some(size));
+        }
+        t.commit(self.surface);
+        self.observe_window(t);
     }
     fn hide_children(&self, t: &mut SurfaceHierarchy) {
         let children = self.children.borrow().clone();
@@ -142,6 +243,7 @@ impl ShellWindowState {
             surface.attach(None, Point::default());
         }
         t.commit(self.surface);
+        self.observe_window(t);
     }
 }
 
@@ -175,8 +277,8 @@ impl WindowObserver for ShellWindowState {
     }
 }
 impl WindowManagerObserver for ShellWindowState {
-    fn on_outputs_changed(&self, _: &mut SurfaceHierarchy) {
-        self.refresh_scale();
+    fn on_outputs_changed(&self, t: &mut SurfaceHierarchy) {
+        self.refresh_scale(t);
     }
 }
 
@@ -187,13 +289,10 @@ pub struct ShellWindowSurface {
     role: Rc<ShellSurface>,
     zone_token: u64,
     metadata: ShellWindowMetadata,
-    size: Size,
     state: Rc<ShellWindowState>,
     output_observer: Option<ManagerObserverId>,
     grab: bool,
     dialog: bool,
-    under_parent: bool,
-    buffer: Option<Rc<dyn SurfaceBuffer>>,
 }
 impl ShellWindowSurface {
     pub fn new(
@@ -230,11 +329,12 @@ impl ShellWindowSurface {
             surface,
             Rc::new(RefCell::new(EmbeddedWindow::new(zone_token))),
             &manager,
+            &shell,
             None,
         );
         let observer: Rc<dyn WindowManagerObserver> = state.clone();
         let output_observer = manager.add_observer(&observer);
-        state.refresh_scale();
+        state.refresh_scale(t);
         Some(Self {
             dispatcher,
             manager,
@@ -242,13 +342,10 @@ impl ShellWindowSurface {
             role: shell,
             zone_token,
             metadata,
-            size: Size::default(),
             state,
             output_observer: Some(output_observer),
             grab: false,
             dialog: false,
-            under_parent: false,
-            buffer: None,
         })
     }
     /// Source popup constructor: no toplevel metadata is applied to a popup.
@@ -310,7 +407,7 @@ impl ShellWindowSurface {
             t.destroy_surface(surface);
             return None;
         }
-        let state = ShellWindowState::new(surface, embedded, &manager, Some(&parent.state));
+        let state = ShellWindowState::new(surface, embedded, &manager, &role, Some(&parent.state));
         parent
             .state
             .children
@@ -321,7 +418,8 @@ impl ShellWindowSurface {
             ..Default::default()
         };
         state.position.set(metadata.position);
-        state.refresh_scale();
+        state.refresh_scale(t);
+        state.size.set(bounds.size());
         state.embedded.borrow_mut().set_popup_geometry(UiRectF {
             x: f64::from(bounds.x()),
             y: f64::from(bounds.y()),
@@ -335,13 +433,10 @@ impl ShellWindowSurface {
             role,
             zone_token,
             metadata,
-            size: bounds.size(),
             state,
             output_observer: None,
             grab,
             dialog: false,
-            under_parent: false,
-            buffer: None,
         })
     }
     pub fn embedded_window(&self) -> &Rc<RefCell<EmbeddedWindow>> {
@@ -384,7 +479,7 @@ impl ShellWindowSurface {
         self.role.reposition(t, bounds);
         self.metadata.position = parent.absolute_origin() + bounds.top_left();
         self.state.position.set(self.metadata.position);
-        self.state.refresh_scale();
+        self.state.refresh_scale(t);
         self.state
             .embedded
             .borrow_mut()
@@ -394,8 +489,8 @@ impl ShellWindowSurface {
                 width: f64::from(bounds.width()),
                 height: f64::from(bounds.height()),
             });
-        if self.size != bounds.size() {
-            self.size = bounds.size();
+        if self.state.size.get() != bounds.size() {
+            self.state.size.set(bounds.size());
             if self.shown() {
                 self.commit(t);
             }
@@ -425,7 +520,7 @@ impl ShellWindowSurface {
         self.role.window()
     }
     pub fn geometry(&self) -> Rect {
-        Rect::from_origin_size(self.metadata.position, self.size)
+        Rect::from_origin_size(self.metadata.position, self.state.size.get())
     }
     pub fn drawn_bounds(&self) -> Rect {
         self.window().map_or_else(
@@ -457,7 +552,7 @@ impl ShellWindowSurface {
         self.state.output_name.replace(name.clone());
         self.metadata.output_name = name;
         self.apply_metadata(t);
-        self.state.refresh_scale();
+        self.state.refresh_scale(t);
     }
     pub fn set_parent_window(&mut self, t: &mut SurfaceHierarchy, id: u64) {
         self.metadata.parent_window = id;
@@ -479,13 +574,13 @@ impl ShellWindowSurface {
         self.metadata.has_position = true;
         self.apply_metadata(t);
         self.state.position.set(position);
-        self.state.refresh_scale();
+        self.state.refresh_scale(t);
     }
     pub fn set_size(&mut self, t: &mut SurfaceHierarchy, size: Size) {
-        if self.size == size || self.is_popup() {
+        if self.state.size.get() == size || self.is_popup() {
             return;
         }
-        self.size = size;
+        self.state.size.set(size);
         self.state.embedded.borrow_mut().set_size(SizeF {
             width: f64::from(size.width),
             height: f64::from(size.height),
@@ -503,7 +598,7 @@ impl ShellWindowSurface {
     }
     fn update_size_limits(&self) {
         let limit = if self.dialog {
-            self.size
+            self.state.size.get()
         } else {
             Size::default()
         };
@@ -522,7 +617,7 @@ impl ShellWindowSurface {
         }
     }
     pub fn set_under_parent(&mut self, t: &mut SurfaceHierarchy, under: bool) {
-        self.under_parent = under;
+        self.state.under_parent.set(under);
         if let Some(w) = self.window() {
             w.set_under_panel(t, under);
         }
@@ -613,29 +708,48 @@ impl ShellWindowSurface {
     pub fn set_close_callback(&self, f: Option<Rc<dyn Fn()>>) {
         self.role.set_close_callback(f);
     }
-    /// Called with the actual buffer from the ShellWindow frame path.
+    /// Existing actual native buffer path (e.g. supplied owned bitmap).
     pub fn set_buffer(
         &mut self,
         t: &mut SurfaceHierarchy,
         buffer: Rc<dyn SurfaceBuffer>,
         damage: &Region,
     ) {
-        self.buffer = Some(buffer.clone());
-        if self.shown() && !self.size.is_empty() {
-            if let Some(surface) = t.surface_mut(self.surface) {
-                surface.attach(Some(&buffer), Point::default());
-                for rect in damage {
-                    surface.damage_buffer(*rect);
-                }
-                surface.set_viewport(Some(self.size));
-            }
-            t.commit(self.surface);
-            self.observe_window(t);
+        self.state
+            .buffer
+            .replace(Some(ShellBuffer::Provided(buffer.clone())));
+        self.state.attach_frame(t, &buffer, damage);
+    }
+    /// Commit the texture supplied by the real PanelTexture producer.
+    /// The original panel buffer identity is reused until device-pixel size changes.
+    pub fn set_panel_texture(
+        &self,
+        t: &mut SurfaceHierarchy,
+        texture: Rc<GlTexture>,
+        damage: &Region,
+    ) {
+        if !self.shown() || self.state.size.get().is_empty() {
+            return;
         }
+        let size = texture.size();
+        if size.is_empty() {
+            return;
+        }
+        let existing = match self.state.buffer.borrow().as_ref() {
+            Some(ShellBuffer::Panel(panel)) if panel.size() == size => Some(panel.clone()),
+            _ => None,
+        };
+        let same_size = existing.is_some();
+        let panel = existing.unwrap_or_else(|| self.state.new_panel(size));
+        panel.panel().borrow_mut().set_texture(texture);
+        let buffer: Rc<dyn SurfaceBuffer> = panel;
+        let empty = Region::default();
+        self.state
+            .attach_frame(t, &buffer, if same_size { damage } else { &empty });
     }
     pub fn show(&mut self, t: &mut SurfaceHierarchy) {
         if self.shown()
-            || self.size.is_empty()
+            || self.state.size.get().is_empty()
             || self
                 .state
                 .parent
@@ -655,27 +769,10 @@ impl ShellWindowSurface {
         self.observe_window(t);
     }
     fn commit(&self, t: &mut SurfaceHierarchy) {
-        if self.size.is_empty() {
-            return;
-        }
-        let Some(buffer) = &self.buffer else {
-            return;
-        };
-        if let Some(surface) = t.surface_mut(self.surface) {
-            if surface.buffer().is_none() {
-                surface.attach(Some(buffer), Point::default());
-            }
-            surface.set_viewport(Some(self.size));
-        }
-        t.commit(self.surface);
-        self.observe_window(t);
+        self.state.commit(t);
     }
     fn observe_window(&self, t: &mut SurfaceHierarchy) {
-        let window = self.window();
-        if let Some(w) = &window {
-            w.set_under_panel(t, self.under_parent);
-        }
-        self.state.observe(window);
+        self.state.observe_window(t);
     }
 }
 impl Drop for ShellWindowSurface {

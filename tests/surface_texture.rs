@@ -615,3 +615,118 @@ fn source_shell_bitmap_buffer_converts_to_owned_premultiplied_pixels() {
     let image = renderer.capture_frame(|r| scene.render(r));
     assert_eq!(image.pixel(1, 1), 0xffff0000);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn source_shell_window_native_placeholder_and_same_panel_texture_on_resize() {
+    use lawn_compositor::{
+        compositor::{fence_watch::SurfaceDispatcher, output_scale::OutputScale},
+        core::main_loop::MainLoop,
+        input::seat::Seat,
+        shell::shell_window_surface::ShellWindowSurface,
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(16, 16));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let (_context, _target, mut renderer) = native_renderer(Size::new(16, 16));
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 16, 16));
+            let mut shell =
+                ShellWindowSurface::new(t, dispatcher.clone(), manager.clone(), 1, WindowRole::Osd)
+                    .unwrap();
+            shell.set_geometry(t, Rect::new(1, 1, 4, 3));
+            shell.show(t);
+            let id = shell.surface();
+            assert!(shell.window().is_some());
+            let first = t.surface(id).unwrap().buffer().unwrap();
+            assert_eq!(first.size(), Size::new(4, 3));
+            assert!(first.shared_texture().is_none());
+            assert_eq!(
+                first.with_pixel_access(&mut |_, _| panic!("panel owns no CPU pixels")),
+                None
+            );
+            assert!(!t.update_surface_texture(id, &mut renderer));
+            let make = |renderer: &mut EglRenderer, size: Size, pixel: [u8; 4]| -> Rc<GlTexture> {
+                let bytes = pixel.repeat((size.width * size.height) as usize);
+                // SAFETY: tightly packed initialized RGBA pixels stay live during synchronous upload.
+                let texture = unsafe {
+                    renderer.create_texture(
+                        size,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                        size.width * 4,
+                        PixelFormat::Rgba8888,
+                    )
+                }
+                .unwrap();
+                Rc::from(texture.downcast::<GlTexture>().ok().unwrap())
+            };
+            let red = make(&mut renderer, Size::new(4, 3), [255, 0, 0, 255]);
+            shell.set_panel_texture(t, red.clone(), &Region::default());
+            let attached = t.surface(id).unwrap().buffer().unwrap();
+            assert!(Rc::ptr_eq(&first, &attached));
+            assert!(t.update_surface_texture(id, &mut renderer));
+            assert!(std::ptr::eq(
+                surface_node(t, id)
+                    .texture()
+                    .unwrap()
+                    .texture()
+                    .downcast_ref::<GlTexture>()
+                    .unwrap(),
+                red.as_ref()
+            ));
+            let blue = make(&mut renderer, Size::new(4, 3), [0, 0, 255, 255]);
+            shell.set_panel_texture(t, blue.clone(), &Region::from(Rect::new(1, 1, 2, 1)));
+            assert!(Rc::ptr_eq(
+                &first,
+                &t.surface(id).unwrap().buffer().unwrap()
+            ));
+            assert!(t.update_surface_texture(id, &mut renderer));
+            assert!(std::ptr::eq(
+                surface_node(t, id)
+                    .texture()
+                    .unwrap()
+                    .texture()
+                    .downcast_ref::<GlTexture>()
+                    .unwrap(),
+                blue.as_ref()
+            ));
+            assert!(!first.buffer().is_released());
+            manager.set_output_scale(t, OutputScale::from_numerator(180).unwrap());
+            let scaled = t.surface(id).unwrap().buffer().unwrap();
+            assert!(!Rc::ptr_eq(&first, &scaled));
+            assert_eq!(scaled.size(), Size::new(6, 5));
+            assert!(scaled.shared_texture().is_none());
+            assert_eq!(shell.window().unwrap().bounds().size(), Size::new(4, 3));
+            let scaled_tex = make(&mut renderer, Size::new(6, 5), [0, 255, 0, 255]);
+            shell.set_panel_texture(t, scaled_tex.clone(), &Region::default());
+            assert!(Rc::ptr_eq(
+                &scaled,
+                &t.surface(id).unwrap().buffer().unwrap()
+            ));
+            shell.set_size(t, Size::new(5, 4));
+            let resized = t.surface(id).unwrap().buffer().unwrap();
+            assert!(!Rc::ptr_eq(&scaled, &resized));
+            assert_eq!(resized.size(), Size::new(8, 6));
+            assert!(resized.shared_texture().is_none());
+            assert_eq!(shell.window().unwrap().bounds().size(), Size::new(5, 4));
+            shell.hide(t);
+            shell.set_panel_texture(t, scaled_tex, &Region::default());
+            assert!(t.surface(id).unwrap().buffer().is_none());
+            shell.show(t);
+            assert!(Rc::ptr_eq(
+                &resized,
+                &t.surface(id).unwrap().buffer().unwrap()
+            ));
+        })
+        .unwrap();
+}

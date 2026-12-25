@@ -2296,3 +2296,15 @@ it does not yet expose source setScreenSize. Actual host layout/draw/input,
 toolkit dismissal callbacks, native frame scheduling and empty PanelBuffer
 resize commits remain to be connected; native WindowManager remains single
 output in this slice.
+
+## Stage 166 — Native ShellWindow commit and real GPU panel replacement
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_window.cpp (commit, first show, size and scale changes) | src/shell/shell_window_surface.rs; src/compositor/shell_buffer.rs | Real empty native PanelBuffer at the Toolkit device-pixel size until frame production, actual attachment/viewport/commit, replacement on DPR/logical size changes, reuse on hide/reshow. Output observer can commit the actual surface in the same native hierarchy. A single owned enum distinguishes a native panel from a supplied buffer. |
+| src/shell/shell_window.cpp (produceFrame buffer identity and device damage portion) | src/shell/shell_window_surface.rs | Existing ShellPanelBuffer/PanelBuffer stores a genuinely supplied GlTexture without copying pixels. Existing same-size placeholder/texture keeps its identity, damaged rects are attached on same-size production, new size creates a new buffer. Hidden window rejects a late texture. |
+| Native GPU panel regression | tests/surface_texture.rs | Real Mesa GLES GlTexture transfer into mapped native ShellWindow; placeholder has no CPU pixels, same adapter identity for red/blue texture, actual native GlTexture pointer identity, DPR resize 4×3→6×5 logical viewport unchanged, logical resize to 5×4 uses 8×6 backing, hide/reshow and late frame. |
+
+This connects the source native commit and texture-replacement portion. Actual
+GPUI PanelTexture producer, frame-starting/producing guard during a native
+producer callback, WindowRenderer scheduling and PanelBatch are still separate.
