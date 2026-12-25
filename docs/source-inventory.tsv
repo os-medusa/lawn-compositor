@@ -198,8 +198,8 @@ src/display/display_preferences.cpp	ported	src/display/display_preferences.rs �
 src/display/display_preferences.h	ported	src/display/display_preferences.rs — original schema2 sorted exact JSON, existing Toolkit serializer/atomic file, bounded read, legacy identity aliases and confirmed monitor color inheritance
 src/display/display_runtime.cpp	pending	-
 src/display/display_runtime.h	pending	-
-src/display/display_topology_coordinator.cpp	pending	-
-src/display/display_topology_coordinator.h	pending	-
+src/display/display_topology_coordinator.cpp	ported	src/display/display_topology_coordinator.rs — source invalidation debounce/retry, previous recovery state, saved topology and known colors, default layout/DPI, empty hardware generation, operation observer token and Busy gates
+src/display/display_topology_coordinator.h	ported	src/display/display_topology_coordinator.rs — source invalidation debounce/retry, previous recovery state, saved topology and known colors, default layout/DPI, empty hardware generation, operation observer token and Busy gates
 src/display/display_transform.cpp	ported	src/display/display_transform.rs — source rotation/scale, global/native point and rect transforms and half-open extent
 src/display/display_transform.h	ported	src/display/display_transform.rs — source rotation/scale, global/native point and rect transforms and half-open extent
 src/display/display_types.cpp	ported	src/display/display_types.rs — source identities, enum/flag values, mode timing and validity, physical snapshots, requests/layout and applied configuration upright pixel lookup
@@ -922,7 +922,7 @@ tests/display_configuration_validator_test.cpp	ported	tests/display_configuratio
 tests/display_layout_test.cpp	ported	tests/display_layout.rs — original negative coordinates/clamping, reroot, cycles/missing/overlap, single output and oversized safe rejection
 tests/display_manager_test.cpp	ported	tests/display_manager.rs — source coherent publication and stale state, gaps/spanning selection, transform and touchscreen/panel fitter; actual InputManager integration
 tests/display_preferences_test.cpp	ported	tests/display_preferences.rs — exact source JSON bytes, restore/fractional numbers/color inheritance, invalid color, legacy aliases and bounded schema failures
-tests/display_runtime_test.cpp	partial	tests/display_identity.rs; tests/display_configurator.rs — source identities, native callback/epoch barrier and recovery fallback; runtime/physical configuration tests pending
+tests/display_runtime_test.cpp	partial	tests/display_identity.rs; tests/display_configurator.rs — source identities, native callback/epoch barrier and recovery fallback; tests/display_topology_coordinator.rs — source retry/operation waits, saved mirror and zero outputs, DPI defaults, insertion reorder/Busy; physical runtime tests pending
 tests/display_transform_test.cpp	ported	tests/display_transform.rs — source fractional extent, rotation roundtrip and half-open adjacent bounds
 tests/display_types_test.cpp	ported	tests/display_types.rs — actual original mode timing identity, snapshot identity uniqueness, mode list membership and applied pixel/rotation/flags regression
 tests/displayctl_pty.py	pending	-

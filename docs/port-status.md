@@ -2582,3 +2582,15 @@ These are the source transaction and preview policy over the existing
 DisplayManager and delegate interface. Real DRM callbacks, hotplug
 coordinator, display IPC authorization and docked-lid policy are subsequent
 source integrations; no real display powers or settings were changed.
+
+## Stage 188 — Native display topology coordinator
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_topology_coordinator.h/.cpp | src/display/display_topology_coordinator.rs | Original 100ms invalidation coalescing, 250ms retry up to three attempts, previous confirmed/rollback recovery state and saved topology, known color, mode and enabled-output preservation, default DPI and rightward layout fallback, generation/revision advancement via empty applied configuration and serialized topology transaction. Native loop posts operation result to match the caller's token. |
+| tests/display_runtime_test.cpp (topology cases) | tests/display_topology_coordinator.rs | Real Toolkit event loop/NativeDisplayDelegate/DisplayManager/DisplayConfigurationController, isolated display preferences; source invalidation waiting for active operation and failed-probe recovery, startup DPI, saved mirror replug after primary removal and zero outputs, insertion/reordering and Busy concurrent power. Saved file remains byte-for-byte unchanged by recovery. |
+
+The actual hardware probe and physical replacement, scene/output globals,
+DRM mode test/commit, power and display-runtime publication hooks remain
+separate source modules. Test callbacks are synthetic; no physical hotplug,
+power action or live DRM presentation is claimed.
