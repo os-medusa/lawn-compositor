@@ -74,8 +74,8 @@ src/backend/drm/drm_device.h	pending	-
 src/backend/drm/drm_device_api.h	partial	src/backend/drm/drm_device_api.rs — atomic property collection/native builder and shared GBM/unshared PRIME device contract; native atomic commit token/out-fence and dumb buffer; full device pending
 src/backend/drm/drm_framebuffer.cpp	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs; gbm_import.rs; dumb_buffer.rs — original import/cache/copy paths and ownership; physical KMS verification pending
 src/backend/drm/drm_framebuffer.h	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs — native PRIME/GBM/dumb RAII and renderer BO user-data cache; actual display backend pending
-src/backend/drm/drm_hotplug_monitor.cpp	pending	-
-src/backend/drm/drm_hotplug_monitor.h	pending	-
+src/backend/drm/drm_hotplug_monitor.cpp	ported	src/backend/drm/drm_hotplug_monitor.rs — native udev socket and Toolkit fd watch, immediate invalidation, 100ms quiet and 750ms deadline, original HDCP property filtering without opening DRM nodes
+src/backend/drm/drm_hotplug_monitor.h	ported	src/backend/drm/drm_hotplug_monitor.rs — native udev socket and Toolkit fd watch, immediate invalidation, 100ms quiet and 750ms deadline, original HDCP property filtering without opening DRM nodes
 src/backend/drm/drm_mode_fallback_planner.cpp	ported	src/backend/drm/drm_mode_fallback_planner.rs — original bounded MST fallback and mode sort
 src/backend/drm/drm_mode_fallback_planner.h	ported	src/backend/drm/drm_mode_fallback_planner.rs — original tester/head/mode and fallback result
 src/backend/drm/drm_multi_device_planner.cpp	ported	src/backend/drm/drm_multi_device_planner.rs — original device transaction rollback, cross-GPU choice, tiled grouping and clone eligibility
@@ -934,7 +934,7 @@ tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-
 tests/dock_layout_test.cpp	pending	-
 tests/drm_configuration_planner_test.cpp	ported	tests/drm_configuration_planner.rs; tests/drm_framebuffer.rs — original route/fallback and commit coordinator cases, exhaustive subset oracle
-tests/drm_hotplug_monitor_test.cpp	pending	-
+tests/drm_hotplug_monitor_test.cpp	ported	tests/drm_hotplug_monitor.rs — five source cases, strict u32 property syntax, deadline and drop, native monitor start/idempotent or clean failure
 tests/drm_multi_device_planner_test.cpp	ported	tests/drm_multi_device_planner.rs — original cases and invalid/overflow boundaries
 tests/drm_output_test.cpp	partial	tests/drm_page_flip_events.rs — exact event token, reverse resume, hotplug/stale handling at dispatch/presentation seam; actual frame ownership and scheduler/queued/timeout/resume driver tests in tests/drm_framebuffer.rs; native timer/render/full lifecycle pending
 tests/drm_properties_test.cpp	ported	tests/drm_plane_assignment.rs; tests/drm_hdr_properties.rs — property map, HDR/SDR metadata, native failure path

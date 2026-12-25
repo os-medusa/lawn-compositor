@@ -20,6 +20,7 @@ lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6
 libc = "=0.2.192"
 libloading = "=0.8.9"
 linux-raw-sys = { version = "=0.12.1", default-features = false, features = ["ioctl", "std"] }
+udev = "=0.9.3"
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_drm", "backend_gbm"] }
 drm-ffi = "=0.9.1"
 gbm-sys = "=0.4.0"

@@ -2646,3 +2646,17 @@ the source policy is not itself a completed implementation of Lawn issue #5.
 When wiring it, only actual system animation should feed the boost, not
 ordinary client frames; lock, DPMS, inactive seat, suspend and teardown
 must release it. No hardware or battery savings are claimed.
+
+## Stage 193 — Native DRM hotplug monitor
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_hotplug_monitor.h/.cpp | src/backend/drm/drm_hotplug_monitor.rs | Native udev 0.9.3 socket and Toolkit EventLoop watch, immediate snapshot invalidation, 100ms trailing quiet period and 750ms maximum holdoff. Strict source decimal property parsing, content-protection resolver using an already-open backend fd, HDCP event does not invalidate/reprobe or cancel a pending topology change. RAII watch and socket teardown. |
+| tests/drm_hotplug_monitor_test.cpp | tests/drm_hotplug_monitor.rs | Five original cases, plus strict numeric boundaries, sustained-burst deadline and drop, native monitor startup/retry cleanup. |
+
+Smithay's UdevBackend uses the same udev crate, but loses the original
+connector PROPERTY and devnode when producing filtered UdevEvent values.
+The port therefore reuses its underlying native library and the existing
+Toolkit event loop instead of introducing a second backend/event loop.
+Actual hardware notifications and backend registration remain unverified;
+no device nodes were opened or hotplug events synthesized on the user's system.

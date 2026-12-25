@@ -5,6 +5,7 @@ pub mod drm_commit_coordinator;
 pub mod drm_configuration_planner;
 pub mod drm_device_api;
 pub mod drm_framebuffer;
+pub mod drm_hotplug_monitor;
 pub mod drm_mode_fallback_planner;
 pub mod drm_multi_device_planner;
 pub mod drm_output_discovery;
