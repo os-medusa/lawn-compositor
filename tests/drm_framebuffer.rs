@@ -4392,3 +4392,226 @@ fn source_inherited_hdr_signaling_is_cleared_on_first_sdr_modeset_without_claimi
     assert_eq!(prop(&next[1].0, CONNECTOR, 301), None);
     f.flip(2, 2);
 }
+
+#[test]
+fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_before_modeset() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            drm_cursor::DrmCursor,
+            drm_output_discovery::NativeOutputConfig,
+            output_hdr_capability::NativeHdrCapability,
+            scene_output_host::{CompositedTarget, SceneDrawCallbacks},
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output_scale::OutputScale},
+        cursor::cursor::Cursor,
+        display::{
+            display_manager::DisplayManager,
+            native_initial_outputs::{
+                NativeInitialDependencies, NativeOutputDevice, PreparedNativeHead,
+                bind_initial_native_outputs,
+            },
+            native_scene_output::{PreparedNativeSceneOutput, SceneOutputContext},
+            output_frame_binding::FrameTokens,
+        },
+        input::{input_manager::InputManager, seat::Seat},
+        render::{
+            cursor_sink::{CursorImage, CursorSink},
+            egl_context::EglContext,
+            egl_render_target::EglRenderTarget,
+            egl_renderer::EglRenderer,
+            renderer::Renderer,
+        },
+        scene::scene::Scene,
+        wm::window_manager::WindowManager,
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct Target(Rc<RefCell<EglRenderTarget>>);
+    impl CompositedTarget for Target {
+        fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
+            renderer.begin_frame(self.0.clone())
+        }
+        fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            let swapped = renderer.end_frame(&self.0);
+            (
+                swapped,
+                swapped.then(|| CompositedBuffer {
+                    primary: composed(55),
+                    storage: Box::new(Storage),
+                }),
+            )
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let input = InputManager::new(seat.clone(), compositor.clone(), main.event_loop().clone());
+    let windows = WindowManager::new(
+        compositor.clone(),
+        main.event_loop().clone(),
+        Some(seat.clone()),
+    );
+    let cursor = Cursor::new(&seat, scene.root(), main.event_loop(), 24);
+    let manager = Rc::new(DisplayManager::default());
+    let scale = OutputScale::from_numerator(180).unwrap();
+    compositor
+        .mutate(|tree| tree.set_output_scale(scale))
+        .unwrap();
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(egl.clone())));
+    let context = SceneOutputContext {
+        renderer: renderer.clone(),
+        scene: scene.clone(),
+        manager: manager.clone(),
+        compositor: compositor.clone(),
+        tokens: Rc::new(FrameTokens::default()),
+        event_loop: main.event_loop().clone(),
+    };
+    let mut heads = Vec::new();
+    let mut devices = Vec::new();
+    let mut writers = Vec::new();
+    let mut cursors = Vec::new();
+    for (index, name) in ["DP-1", "HDMI-A-1"].into_iter().enumerate() {
+        let config = NativeOutputConfig {
+            scanout: commit_config(),
+            primary_plane_id: PRIMARY,
+            mode: native_test_mode(),
+            modes: vec![native_test_mode()],
+            name: name.into(),
+            edid: Vec::new(),
+            port_path: name.into(),
+            physical_size_mm: Size::new(600, 340),
+            subpixel: drm::control::connector::SubPixel::HorizontalRgb,
+            plane_properties: plane_props(true),
+            allow_hdr: false,
+        };
+        let device = FakeDevice::new(vec![]);
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let source =
+            Rc::new(DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap());
+        let mut driver = DrmOutputFrames::new_native(
+            ScanoutController::new(
+                DrmFramebufferImporter::new(device.clone()),
+                config.scanout.clone(),
+            ),
+            source,
+            config.mode,
+            monotonic_now,
+            true,
+            true,
+            || true,
+        );
+        let hardware_cursor = Rc::new(RecordingNativeCursor::default());
+        driver.install_cursor(DrmCursor::create(hardware_cursor.clone(), CRTC));
+        let target = Target(Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+        )));
+        heads.push(PreparedNativeHead {
+            output: PreparedNativeSceneOutput::from_target(
+                driver,
+                target,
+                config,
+                NativeHdrCapability::default(),
+                renderer.clone(),
+            ),
+            device: NativeOutputDevice {
+                key: format!("/sys/devices/gpu{index}"),
+                path: format!("/dev/dri/card{index}"),
+                driver: "virtio_gpu".into(),
+                foreign_renderer: index == 1,
+            },
+        });
+        devices.push(device);
+        cursors.push(hardware_cursor);
+        writers.push(writer);
+    }
+    let bound = bind_initial_native_outputs(
+        heads,
+        NativeInitialDependencies {
+            context: &context,
+            input: &input,
+            window_manager: &windows,
+            cursor: &cursor,
+        },
+        "native-initial",
+        &[],
+        false,
+        false,
+        ColorTransform::default(),
+        |_| SceneDrawCallbacks::default(),
+    )
+    .unwrap();
+    let models = bound.models();
+    assert_eq!(
+        [models[0].name.as_str(), models[1].name.as_str()],
+        ["DP-1", "card1-HDMI-A-1"]
+    );
+    let extent = scale.logical_size(SIZE);
+    assert_eq!(models[0].logical_bounds(), Rect::from(extent));
+    assert_eq!(
+        models[1].logical_bounds(),
+        Rect::from_origin_size(Point::new(extent.width, 0), extent)
+    );
+    assert_eq!(scene.size(), Size::new(extent.width * 2, extent.height));
+    assert_eq!(windows.output_bounds(), Rect::from(scene.size()));
+    assert_eq!(
+        input.topology(),
+        models
+            .iter()
+            .map(|model| model.logical_bounds())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(renderer.borrow().state().raster_scale(), 1.5);
+    assert_ne!(models[0].display_id, models[1].display_id);
+    let applied = manager.applied().unwrap();
+    assert_eq!(applied.logical_displays.len(), 2);
+    assert_eq!(applied.logical_displays[0].wayland_name, "DP-1");
+    assert_eq!(applied.logical_displays[1].wayland_name, "card1-HDMI-A-1");
+    assert!(bound.update_cursor_targets(&manager, &cursor));
+
+    // No modeset was performed by discovery, native model binding or router.
+    for (head, device) in bound.heads.iter().zip(&devices) {
+        assert!(commits(device).is_empty());
+        assert!(
+            !head
+                .output
+                .runtime
+                .inspect(|driver| driver.enabled())
+                .unwrap()
+        );
+    }
+    // Both controlled native outputs can now start with their one shared real
+    // renderer, without a second EGL context or making the targets collide.
+    for (head, device) in bound.heads.iter().zip(&devices) {
+        assert!(head.output.runtime.enable().unwrap());
+        assert_eq!(commits(device).len(), 1);
+    }
+
+    // Source router maps the second head's logical position to native pixels,
+    // and the first head is hidden while the second receives the image.
+    bound
+        .cursor_router
+        .move_cursor(PointF::new(f64::from(extent.width + 10), 10.));
+    assert!(bound.cursor_router.set_cursor_image(CursorImage {
+        pixels: &[255; 16],
+        size: Size::new(2, 2),
+        stride: 8,
+        hotspot: Point::default(),
+    }));
+    assert_eq!(bound.cursor_router.active_target(), 1);
+    assert!(!cursors[1].sets.borrow().is_empty());
+    // Mixed scale forces source software cursor routing.
+    let mut mixed = applied;
+    mixed.revision += 1;
+    mixed.logical_displays[1].scale = OutputScale::default();
+    assert!(manager.install_applied(mixed, None));
+    assert!(!bound.update_cursor_targets(&manager, &cursor));
+    assert!(!cursor.is_hardware());
+    drop(writers);
+}

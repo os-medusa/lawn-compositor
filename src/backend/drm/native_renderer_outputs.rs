@@ -6,6 +6,7 @@ use super::{
     drm_output_discovery::DrmDiscoveryResult,
     gbm_surface::GbmSurfaceOptions,
     native_backend_device::{NativeBackendDevice, SessionDrmFd, managed_color_allowed},
+    scene_output_host::GbmCompositedTarget,
 };
 use crate::{
     display::native_scene_output::{
@@ -35,7 +36,7 @@ fn init_renderer_with_fallback<D, T>(
 /// Prepared native backend renderer and output objects. The outputs go
 /// before the renderer, preserving GBM/EGL target destruction order.
 pub struct NativeRendererOutputs {
-    pub outputs: Vec<PreparedNativeSceneOutput<SessionDrmFd>>,
+    pub outputs: Vec<PreparedNativeSceneOutput<GbmCompositedTarget<SessionDrmFd>>>,
     pub renderer: Rc<RefCell<EglRenderer>>,
     pub format: u32,
     pub alternate_formats: bool,

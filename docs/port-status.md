@@ -3061,3 +3061,14 @@ Light/session owner remain pending.
 
 Actual GBM renderer/target creation requires native GPU; full multi-device
 backend, display model binding and first modeset transaction remain pending.
+
+## Stage 228 — Source initial native output models, scene binding and cursor routing
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (populateOutputModel, applyScale); src/display/display_runtime.cpp (initialize, bindFrames) | src/display/native_initial_outputs.rs; native_scene_output.rs | Bind all prepared native heads to their existing shared renderer and exact source identity/model; assign output scale, horizontal initial logical geometry, scene/WM/input/renderer scale, source manager hardware/applied snapshot and surface views. No modeset during binding/publication. Device metadata stays with each head including foreign scanout identity. |
+| Source DisplayRuntime::updateCursorTargets | src/display/native_initial_outputs.rs; src/cursor/cursor.rs | Existing output cursor router with source destination mapping, weak per-output sink lifetime, uniform normal single-destination scale gate, source cursor scale/position refresh; mixed/rotated/mirrored outputs compose cursor, per-head HDR/plane refusal handled by router. |
+| Native initialization regression | tests/drm_framebuffer.rs | Two actual Mesa EGL targets with a shared renderer, actual source model identities, fractional scale/topology/WM/input, controlled native KMS no initial commit before explicit enable, native cursor routing and mixed-scale rejection. |
+
+The source native multi-device boot/reprobe/configuration transaction owner,
+Wayland global installation and real session remain pending.

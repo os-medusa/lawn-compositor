@@ -16,6 +16,7 @@ pub mod hdr_state;
 pub mod mirror_transform;
 pub mod native_discovery;
 pub mod native_display_delegate;
+pub mod native_initial_outputs;
 pub mod native_scene_output;
 pub mod night_light;
 pub mod output_frame_binding;

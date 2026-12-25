@@ -180,14 +180,31 @@ pub struct NativeOutputTiming {
 /// Original native output after target initialization, before the shell
 /// publishes output models or DisplayRuntime installs its frame callbacks.
 /// The owned target/driver must go before the shared renderer.
-pub struct PreparedNativeSceneOutput<D: AsFd + 'static> {
+pub struct PreparedNativeSceneOutput<T: CompositedTarget + 'static> {
     driver: DrmOutputFrames,
-    target: GbmCompositedTarget<D>,
+    target: T,
     pub config: NativeOutputConfig,
     pub native_hdr: NativeHdrCapability,
     renderer: Rc<RefCell<EglRenderer>>,
 }
-impl<D: AsFd + 'static> PreparedNativeSceneOutput<D> {
+impl<T: CompositedTarget + 'static> PreparedNativeSceneOutput<T> {
+    /// Source also accepts an initialized target and acquire callback for
+    /// controlled renderer tests. Native construction uses the GBM target.
+    pub fn from_target(
+        driver: DrmOutputFrames,
+        target: T,
+        config: NativeOutputConfig,
+        native_hdr: NativeHdrCapability,
+        renderer: Rc<RefCell<EglRenderer>>,
+    ) -> Self {
+        Self {
+            driver,
+            target,
+            config,
+            native_hdr,
+            renderer,
+        }
+    }
     pub fn bind(
         self,
         context: &SceneOutputContext,
@@ -234,7 +251,7 @@ pub fn prepare_native_scene_output<D: AsFd + 'static>(
     options: GbmSurfaceOptions,
     timing: NativeOutputTiming,
     renderer: &Rc<RefCell<EglRenderer>>,
-) -> io::Result<PreparedNativeSceneOutput<D>> {
+) -> io::Result<PreparedNativeSceneOutput<GbmCompositedTarget<D>>> {
     let gbm = Rc::new(DrmGbmSurface::for_output(
         renderer_gbm,
         &config,
@@ -275,13 +292,13 @@ pub fn prepare_native_scene_output<D: AsFd + 'static>(
         move || session_active(),
     );
     driver.install_cursor(DrmCursor::create(cursor_device, crtc));
-    Ok(PreparedNativeSceneOutput {
+    Ok(PreparedNativeSceneOutput::from_target(
         driver,
-        target: GbmCompositedTarget::new(target, importer, primary),
+        GbmCompositedTarget::new(target, importer, primary),
         config,
         native_hdr,
-        renderer: renderer.clone(),
-    })
+        renderer.clone(),
+    ))
 }
 
 /// Convenience path for a single native output when its model is already

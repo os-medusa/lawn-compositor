@@ -440,6 +440,9 @@ impl Cursor {
         self.update_presentation();
         self.cursor_position_changed();
     }
+    pub(crate) fn refresh_position(&self) {
+        self.cursor_position_changed();
+    }
     fn cursor_position_changed(&self) {
         let position = self.seat.cursor_position();
         let mut routed = None;
