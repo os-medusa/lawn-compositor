@@ -3095,3 +3095,14 @@ native configuration application and shell activation remain unverified.
 Production libseat/input startup not run in cloud. Native output configuration
 transaction, Wayland capability/output global installation and dynamic reprobe
 remain pending.
+
+## Stage 231 — Source native Wayland capability globals
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (initDrm native globals and scanout feedback) | src/core/native_wayland_globals.rs | Actual renderer's DMA-BUF imports advertised through existing native global, timeline explicit sync only after actual capability probe, monotonic presentation only on source primary clock. Source associated fullscreen scanout policy and manager refresh, exact single logical/single destination enabled SDR nonforeign primary-plane feedback gate. No unsupported color-management or packed RGB10 SHM advertisement. |
+| Source same DRM file lifetime for timeline operations | src/render/drm_syncobj.rs | Reuse the existing native seat descriptor via shared AsFd owner; imported timelines retain ownership, no second DRM master. |
+| Native protocol regression | tests/linux_dmabuf_protocol.rs; tests/drm_framebuffer.rs | Actual client registry over adopted socket with conditional explicit sync and presentation, native unsupported ioctl probe, exact scanout feedback eligibility on two-output bound runtime. |
+
+Physical DMA-BUF/syncobj and full native output activation/global ownership,
+image capture and color management remain pending.

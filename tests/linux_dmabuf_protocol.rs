@@ -1584,3 +1584,78 @@ fn native_dmabuf_fullscreen_window_policy_updates_feedback_and_removal() {
         })
         .unwrap();
 }
+
+#[test]
+fn source_native_backend_registers_only_actual_capability_globals() {
+    use lawn_compositor::{
+        core::native_wayland_globals::NativeWaylandGlobals,
+        cursor::output_cursor_router::OutputCursorRouter,
+        display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
+        wm::window_manager::WindowManager,
+    };
+    for (supported, monotonic) in [(false, true), (true, false)] {
+        let main = MainLoop::new().unwrap();
+        let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+        let server = ProtocolState::create_server(dispatcher.clone(), true).unwrap();
+        let windows = WindowManager::new(dispatcher.clone(), main.event_loop().clone(), None);
+        let outputs = Rc::new(NativeInitialOutputs {
+            heads: Vec::new(),
+            cursor_router: Rc::new(OutputCursorRouter::default()),
+        });
+        let manager = Rc::new(DisplayManager::default());
+        let sync: Rc<dyn SyncobjDevice> = if supported {
+            MockSyncDevice::new(true, false, true, true)
+        } else {
+            // Actual native ioctl capability error on an ordinary file.
+            Rc::new(DrmSyncobjDevice::from_shared_fd(Rc::new(file(64))))
+        };
+        let globals = NativeWaylandGlobals::register(
+            &server,
+            device(42, fixture_formats(), false),
+            sync,
+            monotonic,
+            &outputs,
+            &manager,
+            &windows,
+        )
+        .unwrap();
+        assert!(globals.dmabuf.is_some());
+        assert_eq!(globals.syncobj.is_some(), supported);
+        assert_eq!(globals.presentation.is_some(), monotonic);
+        assert!(!server.with_state(|s| s.packed_rgb10_shm_enabled()).unwrap());
+        let fixture = Fixture {
+            _main: main,
+            server,
+            dispatcher,
+            global: None,
+        };
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, _) = registry_queue_init::<State>(&conn).unwrap();
+            let names = globals
+                .contents()
+                .clone_list()
+                .into_iter()
+                .map(|g| g.interface)
+                .collect::<Vec<_>>();
+            tx.send(names).unwrap();
+        });
+        let names = fixture.recv(&rx);
+        assert!(names.iter().any(|name| name == "zwp_linux_dmabuf_v1"));
+        assert_eq!(
+            names
+                .iter()
+                .any(|name| name == "wp_linux_drm_syncobj_manager_v1"),
+            supported
+        );
+        assert_eq!(
+            names.iter().any(|name| name == "wp_presentation"),
+            monotonic
+        );
+        assert!(!names.iter().any(|name| name == "wp_color_manager_v1"));
+        task.join().unwrap();
+        drop(globals);
+    }
+}

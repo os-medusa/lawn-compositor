@@ -40,11 +40,16 @@ pub trait SyncobjDevice {
 }
 
 pub struct DrmSyncobjDevice {
-    fd: Rc<OwnedFd>,
+    fd: Rc<dyn AsFd>,
 }
 impl DrmSyncobjDevice {
     pub fn new(fd: OwnedFd) -> Self {
-        Self { fd: Rc::new(fd) }
+        Self::from_shared_fd(Rc::new(fd))
+    }
+    /// Source native backend retains the exact seat file owner through all
+    /// imported syncobj timelines, without creating another master file.
+    pub fn from_shared_fd(fd: Rc<dyn AsFd>) -> Self {
+        Self { fd }
     }
     pub fn create(&self) -> Option<Rc<DrmSyncobj>> {
         Some(Rc::new(DrmSyncobj {
@@ -83,11 +88,11 @@ impl SyncobjDevice for DrmSyncobjDevice {
     }
 }
 struct Handle {
-    fd: Rc<OwnedFd>,
+    fd: Rc<dyn AsFd>,
     handle: u32,
 }
 impl Handle {
-    fn create(fd: Rc<OwnedFd>) -> Option<Self> {
+    fn create(fd: Rc<dyn AsFd>) -> Option<Self> {
         let handle = drm_ffi::syncobj::create(fd.as_fd(), false).ok()?.handle;
         (handle != 0).then_some(Self { fd, handle })
     }

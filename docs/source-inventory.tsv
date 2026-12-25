@@ -928,7 +928,7 @@ tests/display_types_test.cpp	ported	tests/display_types.rs — actual original m
 tests/displayctl_pty.py	pending	-
 tests/displayctl_tool_test.cpp	pending	-
 tests/dmabuf_format_gbm_test.cpp	pending	-
-tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs; tests/linux_dmabuf_protocol.rs — seven native wire tests for versions/capability/feedback/candidate/managed/FD/params/15 exact errors/failed async, actual surface retention and teardown with mock device; native GPU import/scanout requires physical hardware; actual WM fullscreen scanout hint transition and cleanup native wire test
+tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs; tests/linux_dmabuf_protocol.rs — seven native wire tests for versions/capability/feedback/candidate/managed/FD/params/15 exact errors/failed async, actual surface retention and teardown with mock device; native GPU import/scanout requires physical hardware; actual WM fullscreen scanout hint transition and cleanup native wire test; native_wayland_globals.rs source capability registration and scanout provider
 tests/dnd/gtk_client.py	pending	-
 tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-

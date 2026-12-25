@@ -243,6 +243,9 @@ impl DrmOutputFrames {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+    pub fn blanked(&self) -> bool {
+        self.blanked
+    }
     /// Source native output owns the hardware cursor and informs the atomic
     /// controller before the first modeset.
     pub fn install_cursor(&mut self, cursor: Option<DrmCursor>) {
@@ -383,7 +386,7 @@ impl DrmOutputFrames {
             self.schedule_frame(Reason::Scene, false);
         }
     }
-    fn hdr_active(&self) -> bool {
+    pub fn hdr_active(&self) -> bool {
         self.hdr_metadata.unwrap_or(0) != 0
     }
     fn note_hdr_failure(&mut self) {

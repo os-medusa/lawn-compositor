@@ -4405,7 +4405,10 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             submitted_frame::CompositedFrameStorage,
         },
         compositor::{fence_watch::SurfaceDispatcher, output_scale::OutputScale},
-        core::native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
+        core::{
+            native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
+            native_wayland_globals::native_scanout_formats,
+        },
         cursor::cursor::Cursor,
         display::{
             display_manager::DisplayManager,
@@ -4582,6 +4585,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert_eq!(applied.logical_displays[0].wayland_name, "DP-1");
     assert_eq!(applied.logical_displays[1].wayland_name, "card1-HDMI-A-1");
     assert!(bound.update_cursor_targets(&manager, &cursor));
+    assert!(native_scanout_formats(&manager, &bound).is_empty());
 
     // No modeset was performed by discovery, native model binding or router.
     for (head, device) in bound.heads.iter().zip(&devices) {
@@ -4622,6 +4626,30 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         assert_eq!(commits(device).len(), 1);
     }
 
+    assert!(native_scanout_formats(&manager, &bound).is_empty());
+    let mut single = applied.clone();
+    single.revision += 1;
+    single.logical_displays.truncate(1);
+    single.placements.clear();
+    assert!(manager.install_applied(single.clone(), None));
+    assert_eq!(
+        native_scanout_formats(&manager, &bound),
+        bound.heads[0].config.scanout.planes[0].formats
+    );
+    bound.heads[0]
+        .output
+        .runtime
+        .update(|d| d.set_hdr_metadata(Some(9)))
+        .unwrap();
+    assert!(native_scanout_formats(&manager, &bound).is_empty());
+    bound.heads[0]
+        .output
+        .runtime
+        .update(|d| d.set_hdr_metadata(None))
+        .unwrap();
+    let mut applied = applied;
+    applied.revision = single.revision + 1;
+    assert!(manager.install_applied(applied.clone(), None));
     // Source router maps the second head's logical position to native pixels,
     // and the first head is hidden while the second receives the image.
     bound
