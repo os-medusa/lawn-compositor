@@ -840,8 +840,8 @@ src/wm/types.cpp	implemented	src/wm/types.rs — original WM type/role/edge labe
 src/wm/types.h	implemented	src/wm/types.rs — source WM state, role, focus, resize and insets using Toolkit geometry
 src/wm/window.cpp	partial	src/wm/window.rs — source Window lifetime, geometry, actual scene/surface and observer callbacks; WindowManager policy/frame provider pending
 src/wm/window.h	partial	src/wm/window.rs — source Window lifetime, geometry, actual scene/surface and observer callbacks; WindowManager policy/frame provider pending
-src/wm/window_cycle_controller.cpp	pending	-
-src/wm/window_cycle_controller.h	pending	-
+src/wm/window_cycle_controller.cpp	implemented	src/wm/window_cycle_controller.rs — actual MRU/WM app cycle, weak lifetime, native timer, selection and view contract; accelerator filter/production switcher/display host pending
+src/wm/window_cycle_controller.h	implemented	src/wm/window_cycle_controller.rs — source controller and view interface, existing actual WM and xkb
 src/wm/window_frame.h	implemented	src/wm/window_frame.rs — original abstract frame/provider contract
 src/wm/window_manager.cpp	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; source ShowDesktop ownership/drawn sliver and frame boundary; source application quit/force/prompt callbacks; multi-output/desk/overview/production frame and application service host pending
 src/wm/window_manager.h	partial	src/wm/window_manager.rs, src/wm/window_manager_stacking.rs, src/wm/window_manager_observer.rs — actual manager/Seat/scene ownership, single-output zone/placement, shell metadata/sheets, hide application and source popup grab/borrowed keyboard; actual source WM input-sink popup/modality/frame/resize/drag and paired release policy; actual InputManager tree-aware physical boundary; source ShowDesktop ownership/drawn sliver and frame boundary; source application quit/force/prompt callbacks; multi-output/desk/overview/production frame and application service host pending
@@ -887,7 +887,7 @@ src/xwayland/xwm.cpp	pending	-
 src/xwayland/xwm.h	pending	-
 tests/CMakeLists.txt	pending	-
 tests/accelerator_dispatch_test.cpp	pending	-
-tests/accelerator_switching_test.cpp	pending	-
+tests/accelerator_switching_test.cpp	partial	tests/window_cycle.rs — eight actual controller/WM/Seat source switching cases and native timer; physical chord filter and shortcut-inhibitor precedence pending
 tests/accelerator_test.cpp	pending	-
 tests/accelerator_test_fixture.h	pending	-
 tests/amdgpu_boost_test.cpp	pending	-

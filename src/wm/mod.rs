@@ -22,6 +22,7 @@ pub mod toplevel_event_handler;
 pub mod transient_manager;
 pub mod types;
 pub mod window;
+pub mod window_cycle_controller;
 pub mod window_frame;
 pub mod window_modality_controller;
 pub mod window_observer;

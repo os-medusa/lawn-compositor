@@ -1866,3 +1866,14 @@ tested against real processes or the desktop.
 Production decoration frame/theme and ShadowController registration, real
 DRM overlay promotion and live desktop rendering remain host integration
 work; no physical GPU validation is claimed.
+
+## Stage 129 — Source MRU application cycle controller
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/window_cycle_controller.cpp/.h | src/wm/window_cycle_controller.rs | Original application grouping over actual MruWindowTracker and WindowManager application identity, weak window lifetimes and selected-index adjustment, hidden/minimized application restore/raise/activation (including modal target), source delay through real single-shot Toolkit timer, cycle view replacement/selection, pointer threshold and outside/early-click behavior, Escape/grave/arrows/Q/H through existing native xkb keysyms and actual WM quit/hide policy, guarded locked session/active drag. Source View interface and optional applied-display output resolver supplied by the host; no invented switcher UI. |
+| tests/accelerator_switching_test.cpp (controller cases) | tests/window_cycle.rs | Eight actual WM/Seat/controller test groups cover source application grouping, hidden/minimized/modal, fullscreen/drag/secure gates, window removal/group representative and earlier index, real delayed timer and quick release, view replacement, pointer threshold/selection/early press, Q/H/arrow/Escape. |
+
+The physical accelerator filter/chords, shortcut-inhibitor precedence,
+production SwitcherView and DisplayManager resolver are separate source
+modules and have not been claimed as integrated.
