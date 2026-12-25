@@ -3,6 +3,21 @@
 // found in the LICENSE file.
 use super::{login_sessions::LoginSession, secret::Secret};
 use lawn_toolkit::base::signal::Subscription;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A fingerprint backend must echo this attempt with each result. A result
+/// from an earlier scan, stopped scan, or destroyed controller is inert.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FingerprintAttempt(u64);
+impl FingerprintAttempt {
+    pub(super) fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .expect("fingerprint attempt identity exhausted"),
+        )
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AuthPrompt {
@@ -14,8 +29,8 @@ pub struct AuthPrompt {
 pub enum BackendEvent {
     Failed(String),
     Succeeded,
-    FingerprintSucceeded,
-    FingerprintNoMatch,
+    FingerprintSucceeded(FingerprintAttempt),
+    FingerprintNoMatch(FingerprintAttempt),
     FingerprintEnrollmentChanged,
     SystemWoke,
     Prompted(AuthPrompt),
@@ -40,6 +55,6 @@ pub trait AuthBackend {
         false
     }
     fn check_fingerprint_enrollment(&self, _user: &str) {}
-    fn start_fingerprint(&self, _user: &str) {}
+    fn start_fingerprint(&self, _user: &str, _attempt: FingerprintAttempt) {}
     fn stop_fingerprint(&self) {}
 }

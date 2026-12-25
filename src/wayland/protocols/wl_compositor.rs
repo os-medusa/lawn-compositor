@@ -321,7 +321,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
                 });
             }
             wl_surface::Request::Commit => {
-                let _ = state.mutate_surfaces(|tree| tree.commit(id));
+                if state.validate_xdg_commit(id) {
+                    let _ = state.mutate_surfaces(|tree| tree.commit(id));
+                }
             }
             wl_surface::Request::SetBufferTransform { transform } => {
                 if let Some(transform) = convert_transform(transform) {

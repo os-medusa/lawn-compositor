@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use super::{
-    auth_backend::{AuthBackend, AuthPrompt, BackendEvent},
+    auth_backend::{AuthBackend, AuthPrompt, BackendEvent, FingerprintAttempt},
     login_sessions::LoginSession,
     secret::Secret,
 };
@@ -64,6 +64,7 @@ pub struct AuthController {
     notice: RefCell<String>,
     notice_error: Cell<bool>,
     fingerprint_failures: Cell<u32>,
+    fingerprint_attempt: Cell<Option<FingerprintAttempt>>,
     started: Cell<bool>,
     sleeping: Cell<bool>,
     password_required: Cell<bool>,
@@ -104,6 +105,7 @@ impl AuthController {
             notice: Default::default(),
             notice_error: Default::default(),
             fingerprint_failures: Default::default(),
+            fingerprint_attempt: Default::default(),
             started: Default::default(),
             sleeping: Default::default(),
             password_required: Cell::new(true),
@@ -179,6 +181,9 @@ impl AuthController {
     /// Only for the trusted lock owner, after it determines the account policy.
     pub fn set_password_required(&self, required: bool) {
         self.password_required.set(required);
+        if !self.password_required() {
+            self.stop_fingerprint();
+        }
     }
     pub fn user_logins(&self) -> Vec<String> {
         self.users.borrow().clone()
@@ -324,7 +329,7 @@ impl AuthController {
                 self.start_fingerprint();
             }
             BackendEvent::Succeeded => {
-                if self.accepted.get() || !self.busy() {
+                if self.accepted.get() || !self.busy() || self.sleeping.get() {
                     return;
                 }
                 self.accepted.set(true);
@@ -335,23 +340,24 @@ impl AuthController {
                 self.backend.accept();
                 self.emit(Event::AuthenticationSucceeded);
             }
-            BackendEvent::FingerprintSucceeded => {
-                if self.accepted.get() || self.succeeded() || self.fingerprint_locked_out() {
+            BackendEvent::FingerprintSucceeded(attempt) => {
+                if !self.accepts_fingerprint(attempt) {
                     return;
                 }
+                self.fingerprint_attempt.take();
                 self.accepted.set(true);
                 self.set_state(State::Succeeded, String::new());
                 self.backend.accept();
                 self.emit(Event::AuthenticationSucceeded);
             }
-            BackendEvent::FingerprintNoMatch => {
-                if self.mode != Mode::Lock || self.accepted.get() || self.succeeded() {
+            BackendEvent::FingerprintNoMatch(attempt) => {
+                if !self.accepts_fingerprint(attempt) {
                     return;
                 }
                 self.fingerprint_failures
                     .set(self.fingerprint_failures.get().saturating_add(1));
                 if self.fingerprint_locked_out() {
-                    self.backend.stop_fingerprint();
+                    self.stop_fingerprint();
                     self.emit(Event::FingerprintChanged);
                 }
                 self.emit(Event::PasswordAsked);
@@ -361,7 +367,7 @@ impl AuthController {
                 if self.fingerprint_offered() {
                     self.start_fingerprint();
                 } else {
-                    self.backend.stop_fingerprint();
+                    self.stop_fingerprint();
                 }
             }
             BackendEvent::SystemWoke => {
@@ -392,6 +398,22 @@ impl AuthController {
     pub fn fingerprint_locked_out(&self) -> bool {
         self.fingerprint_failures.get() >= Self::FINGERPRINT_ATTEMPTS
     }
+    fn accepts_fingerprint(&self, attempt: FingerprintAttempt) -> bool {
+        self.fingerprint_attempt.get() == Some(attempt)
+            && self.started.get()
+            && !self.sleeping.get()
+            && self.fingerprint_offered()
+            && !self.fingerprint_locked_out()
+            && !self.accepted.get()
+            && !self.succeeded()
+            && !self.busy()
+    }
+    fn stop_fingerprint(&self) {
+        // Invalidate before the backend can deliver a cancellation callback.
+        if self.fingerprint_attempt.take().is_some() {
+            self.backend.stop_fingerprint();
+        }
+    }
     fn start_fingerprint(&self) {
         if self.started.get()
             && !self.sleeping.get()
@@ -401,7 +423,12 @@ impl AuthController {
             && !self.succeeded()
             && !self.busy()
         {
-            self.backend.start_fingerprint(&self.user_name());
+            let attempt = self.fingerprint_attempt.get().unwrap_or_else(|| {
+                let attempt = FingerprintAttempt::fresh();
+                self.fingerprint_attempt.set(Some(attempt));
+                attempt
+            });
+            self.backend.start_fingerprint(&self.user_name(), attempt);
         }
     }
     pub fn prepare(&self) {
@@ -423,7 +450,14 @@ impl AuthController {
     pub fn set_sleeping(&self, sleep: bool) {
         if self.sleeping.replace(sleep) != sleep {
             if sleep {
-                self.backend.stop_fingerprint();
+                self.stop_fingerprint();
+                if self.mode == Mode::Lock && self.busy() {
+                    self.backend.reset();
+                    self.prompt.take();
+                    self.notice.take();
+                    self.set_state(State::Idle, String::new());
+                    self.emit(Event::ConversationChanged);
+                }
             } else {
                 self.start_fingerprint();
             }
@@ -431,7 +465,7 @@ impl AuthController {
     }
     pub fn authenticate(&self, password: String) {
         let mut secret = Secret::take(password);
-        if !self.password_required() || self.succeeded() {
+        if !self.password_required() || self.succeeded() || self.sleeping.get() {
             return;
         }
         if self.busy() {
@@ -445,7 +479,7 @@ impl AuthController {
         if self.interactive() {
             secret.clear();
         }
-        self.backend.stop_fingerprint();
+        self.stop_fingerprint();
         self.set_state(State::Authenticating, String::new());
         let session = self
             .session_index()
@@ -465,7 +499,7 @@ impl AuthController {
         self.emit(Event::ConversationChanged);
     }
     pub fn unlock_without_password(&self) {
-        if !self.password_required() && !self.accepted.replace(true) {
+        if !self.password_required() && !self.sleeping.get() && !self.accepted.replace(true) {
             self.set_state(State::Succeeded, String::new());
             self.emit(Event::AuthenticationSucceeded);
         }

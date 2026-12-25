@@ -189,14 +189,6 @@ impl MenuBarRuntime {
         }
         c.update_geometry(t);
         c.update_look(t);
-        {
-            let mut w = c.window.borrow_mut();
-            let w = w.as_mut().unwrap();
-            w.show(t);
-            c.manager
-                .status_items()
-                .set_bar(t, Some(w.surface()), Some(w.shell_surface()));
-        }
         c.update_limits();
         c.update_look(t);
         let w = c.this.clone();
@@ -465,6 +457,12 @@ impl MenuBarRuntime {
                     w.set_output(t, name);
                     w.set_geometry(t, g);
                     w.set_exclusive_zone(t, ScreenEdge::Top, HEIGHT, false);
+                    w.show(t);
+                    self.manager.status_items().set_bar(
+                        t,
+                        Some(w.surface()),
+                        Some(w.shell_surface()),
+                    );
                 }
                 drop(w);
                 self.update_limits();
@@ -473,6 +471,16 @@ impl MenuBarRuntime {
             } else {
                 self.output.replace(Some(o));
             }
+        } else if self.output.take().is_some() {
+            self.manager.status_items().set_bar(t, None, None);
+            if let Some(w) = self.window.borrow_mut().as_mut() {
+                w.clear_exclusive_zone(t);
+                w.hide(t);
+                w.set_geometry(t, Rect::default());
+            }
+            self.manager.status_items().set_limits(0, 0);
+            self.geometry_changed.emit(());
+            self.request_frame();
         }
         self.refreshing.set(false);
     }

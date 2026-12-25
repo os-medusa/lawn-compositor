@@ -1,0 +1,17 @@
+path_or_install_contract	source_owner	status	required_for_release
+usr/bin/lawn-compositor	Cargo default-run	build-target	Native owner wired; separate selectable session; no silent headless fallback
+usr/bin/cutefish-displayctl	Cargo src/bin/cutefish-displayctl.rs	build-target	Real isolated DisplayConfig service; package conflicts/compatibility resolved
+usr/bin/cutefish-screenshot	Cargo src/bin/cutefish-screenshot.rs (stage 270)	build-target	Verify real capture D-Bus owner and actual screenshot selection/file output; installed desktop command
+usr/libexec/cutefish-auth-helper	Pinned C++ compositor PAM helper	missing	Native helper and package owner; deny closed on missing helper
+etc/pam.d/cutefish-auth	Pinned C++ data/cutefish-auth and distribution variant	missing	Distribution-specific PAM config; no unrequested host file writes
+etc/pam.d/cutefish-auth-fingerprint	Pinned C++ data/cutefish-auth-fingerprint and distribution variant	missing	Fingerprint implementation and package owner
+usr/share/cutefish-compositor/shell/**	Pinned C++ data/shell	missing	Exact artwork or documented compatible shared package; no duplication
+usr/share/locale/*/LC_MESSAGES/cutefish-compositor.mo	Pinned C++ po/*.po	missing	23 catalogs and template, preserve provenance; Russian smoke check
+usr/share/applications/cutefish-screenshot.desktop	Pinned C++ data/cutefish-screenshot.desktop	missing	Screenshot executable contract and translations
+usr/share/applications/cutefish-overview.desktop	Pinned C++ data/cutefish-overview.desktop	missing	Real overview launch contract and translations
+usr/share/dbus-1/interfaces/org.cutefish.DisplayConfig.xml	Pinned display interface (external owner must be verified)	missing	Expose original wire ABI, not a synthesized XML
+usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	available-in-source	All eight license files; transitive dependency notices plus APSL covered-source obligations
+usr/share/licenses/lawn-compositor/{input-method-unstable-v2,virtual-keyboard-unstable-v1,ext-background-effect-v1}.xml	Repository protocols/	available-in-source	Preserve notices; include exact xwayland-shell-v1 XML if feature built
+usr/share/wayland-sessions/lawn.desktop	Session/package owner	decision-required	Separate test login session; existing Cutefish unaffected; desktop ID verified
+usr/libexec/xdg-desktop-portal-cutefish	External portal service owner	external	Compatible trusted executable path/permissions and real isolated capture lifecycle
+usr/libexec/cutefish-screenrecorder	External recorder owner	external	Compatible trusted executable path/permissions

@@ -438,14 +438,14 @@ fn null_parent_unmaps_descendants_and_remap_restores_them() {
 // Original tests/commit_readiness_test.cpp: native pollable socketpair fixtures,
 // not a hardware sync_file or an event loop wakeup.
 #[test]
-fn unrelated_surfaces_do_not_wait_and_desync_child_waits_behind_parent() {
+fn unrelated_surfaces_and_desync_child_do_not_wait_behind_parent() {
     let mut f = Fixture::new();
     f.t.set_commit_behavior(f.sub, false);
     let mut parent_fence = fenced(&mut f.t, f.parent, &f.a);
     attach(&mut f.t, f.child, &f.b);
     f.t.commit(f.child);
-    assert!(!f.t.surface(f.child).unwrap().has_contents());
-    assert_eq!(f.t.held_commit_count(f.child), 1);
+    assert!(equals(&f.t, f.child, &f.b));
+    assert_eq!(f.t.held_commit_count(f.child), 0);
     let other = f.t.create_surface();
     attach(&mut f.t, other, &f.a);
     f.t.commit(other);
@@ -512,7 +512,7 @@ fn child_leaving_tree_stops_waiting() {
     let _fence = fenced(&mut f.t, f.parent, &f.a);
     attach(&mut f.t, f.child, &f.b);
     f.t.commit(f.child);
-    assert!(!f.t.surface(f.child).unwrap().has_contents());
+    assert!(equals(&f.t, f.child, &f.b));
     f.t.destroy_subsurface(f.sub);
     f.t.apply_ready_commits();
     assert!(equals(&f.t, f.child, &f.b));
@@ -531,8 +531,9 @@ fn held_layout_keeps_snapshot_but_reconciles_destroyed_and_added_roles() {
     fence.write_all(&[1]).unwrap();
     f.t.apply_ready_commits();
     assert_eq!(f.t.position(f.child), Some(Point::new(10, 10)));
-    assert_eq!(f.order(), vec![f.parent, f.child, extra]);
+    assert_eq!(f.order(), vec![f.parent, f.child]);
     f.t.commit(f.parent);
+    assert_eq!(f.order(), vec![f.parent, f.child, extra]);
     assert_eq!(f.t.position(f.child), Some(Point::new(20, 20)));
 }
 
@@ -568,4 +569,53 @@ fn hiding_parent_discards_applied_unsubmitted_child_feedback() {
     f.t.set_hidden(f.parent, true);
     assert_eq!(*valid.borrow(), vec![false]);
     assert!(!f.t.effectively_visible(f.child));
+}
+
+#[test]
+fn child_creation_waits_for_parent_state_even_when_child_is_desync() {
+    let mut f = Fixture::new();
+    f.map();
+    let extra = f.t.create_surface();
+    let role = f.t.create_subsurface(extra, f.parent).unwrap();
+    f.t.set_commit_behavior(role, false);
+    attach(&mut f.t, extra, &f.b);
+    f.t.commit(extra);
+    assert!(!f.t.is_mapped(extra));
+    assert!(!f.order().contains(&extra));
+    f.t.commit(f.parent);
+    assert!(f.t.is_mapped(extra));
+    assert!(f.order().contains(&extra));
+}
+
+#[test]
+fn destroying_subsurface_never_allows_xdg_role() {
+    use lawn_compositor::compositor::sub_surface::XdgRoleKind;
+    let mut f = Fixture::new();
+    f.t.destroy_subsurface(f.sub);
+    assert!(!f.t.claim_xdg_role(f.child, XdgRoleKind::Toplevel));
+    assert!(f.t.create_subsurface(f.child, f.parent).is_some());
+}
+
+#[test]
+fn damage_from_earlier_commit_is_not_reannounced() {
+    let mut f = Fixture::new();
+    f.map();
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .damage(lawn_toolkit::base::geometry::Rect::new(1, 1, 2, 2));
+    f.t.commit(f.parent);
+    assert!(
+        !f.t.surface(f.parent)
+            .unwrap()
+            .current_commit_damage()
+            .is_empty()
+    );
+    f.t.commit(f.parent);
+    assert!(
+        f.t.surface(f.parent)
+            .unwrap()
+            .current_commit_damage()
+            .is_empty()
+    );
+    assert!(!f.t.surface(f.parent).unwrap().damage_region().is_empty());
 }

@@ -42,6 +42,8 @@ pub struct SessionController {
     observers: RefCell<Vec<Observer>>,
     next_observer: Cell<u64>,
     presented: RefCell<BTreeSet<String>>,
+    transition_epoch: Cell<u64>,
+    lock_available: Cell<bool>,
     state: Cell<SessionState>,
     unlocking_from: Cell<SessionState>,
     sleeping: Cell<bool>,
@@ -59,6 +61,8 @@ impl SessionController {
             observers: RefCell::default(),
             next_observer: Cell::new(1),
             presented: RefCell::default(),
+            transition_epoch: Cell::new(0),
+            lock_available: Cell::new(true),
             state: Cell::new(initial),
             unlocking_from: Cell::new(SessionState::Locked),
             sleeping: Cell::new(false),
@@ -73,6 +77,26 @@ impl SessionController {
             delegate.on_session_blocked();
         }
         controller
+    }
+    /// Runtime owners must disable locking until the trusted authentication
+    /// and secure presentation paths are both installed. The constructor
+    /// retains the model's initial availability for fixture owners.
+    pub fn set_lock_available(&self, available: bool) {
+        self.lock_available.set(available);
+    }
+    pub fn lock_available(&self) -> bool {
+        self.lock_available.get()
+    }
+    pub fn transition_epoch(&self) -> u64 {
+        self.transition_epoch.get()
+    }
+    fn advance_transition_epoch(&self) {
+        self.transition_epoch.set(
+            self.transition_epoch
+                .get()
+                .checked_add(1)
+                .expect("secure transition epoch exhausted"),
+        );
     }
     pub fn state(&self) -> SessionState {
         self.state.get()
@@ -99,6 +123,7 @@ impl SessionController {
         if previous == state {
             return;
         }
+        self.advance_transition_epoch();
         self.presented.borrow_mut().clear();
         let blocked = state.is_blocked();
         if let Some(secure) = &self.secure {
@@ -139,6 +164,9 @@ impl SessionController {
         self.request_lock_with(Some(tree))
     }
     fn request_lock_with(&self, tree: Option<&mut SurfaceHierarchy>) -> bool {
+        if !self.lock_available() {
+            return false;
+        }
         if self.state() == SessionState::Unlocking
             && self.unlocking_from.get() == SessionState::Locked
         {
@@ -198,6 +226,7 @@ impl SessionController {
         if let Some(secure) = &self.secure {
             let old = secure.outputs();
             if old != outputs {
+                self.advance_transition_epoch();
                 {
                     let mut presented = self.presented.borrow_mut();
                     for old in old.iter().filter(|old| !outputs.contains(old)) {
@@ -238,7 +267,27 @@ impl SessionController {
     pub fn notify_output_presented_in_tree(&self, tree: &mut SurfaceHierarchy, output: &str) {
         self.notify_output_presented_with(output, Some(tree));
     }
+    /// Use the phase epoch captured by the output owner before enqueueing an
+    /// asynchronous presentation acknowledgement.
+    pub fn notify_output_presented_for_epoch_in_tree(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        output: &str,
+        epoch: u64,
+    ) {
+        if epoch == self.transition_epoch() {
+            self.notify_output_presented_with(output, Some(tree));
+        }
+    }
     fn notify_output_presented_with(&self, output: &str, tree: Option<&mut SurfaceHierarchy>) {
+        if self.secure.as_ref().is_some_and(|secure| {
+            !secure
+                .outputs()
+                .iter()
+                .any(|candidate| candidate.name == output)
+        }) {
+            return;
+        }
         if !matches!(
             self.state(),
             SessionState::Locking | SessionState::Unlocking
@@ -275,7 +324,9 @@ impl SessionController {
         self.request_unlock_with(Some(tree))
     }
     fn request_unlock_with(&self, tree: Option<&mut SurfaceHierarchy>) -> bool {
-        if !matches!(self.state(), SessionState::Locked | SessionState::Login) {
+        if !self.lock_available()
+            || !matches!(self.state(), SessionState::Locked | SessionState::Login)
+        {
             return false;
         }
         self.unlocking_from.set(self.state());

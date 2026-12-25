@@ -181,6 +181,16 @@ impl Dispatch<manager::CutefishStatusItemManagerV1, GlobalData> for ProtocolStat
                 StatusItem::new(t, &items, root, owner, callbacks(&server, &native))
             }) {
                 state.status_item_bindings.insert(native.id(), binding);
+            } else {
+                client.kill(
+                    display,
+                    wayland_backend::protocol::ProtocolError {
+                        code: 3,
+                        object_id: 1,
+                        object_interface: "wl_display".into(),
+                        message: "status item resource limit exceeded or role unavailable".into(),
+                    },
+                );
             }
         }
     }
@@ -214,7 +224,16 @@ impl Dispatch<item::CutefishStatusItemV1, ()> for ProtocolState {
                     );
                 }
             }
-            item::Request::SetIdentifier { identifier } => binding.set_identifier(identifier),
+            item::Request::SetIdentifier { identifier } => {
+                if identifier.len() > crate::wm::status_items::MAX_IDENTIFIER_BYTES {
+                    r.post_error(
+                        item::Error::InvalidValue,
+                        "identifier exceeds 256 UTF-8 bytes",
+                    );
+                } else {
+                    binding.set_identifier(identifier);
+                }
+            }
             item::Request::SetHighlight { highlighted } => {
                 if highlighted > 1 {
                     r.post_error(item::Error::InvalidValue, "highlighted must be zero or one");

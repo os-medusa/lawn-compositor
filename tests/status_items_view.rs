@@ -104,3 +104,80 @@ fn source_status_items_are_newest_leftmost_and_place_on_whole_pixels() {
     drop(view);
     assert!(!b.is_placed());
 }
+
+#[test]
+fn invalid_status_buffer_and_out_of_bar_slot_are_not_placed() {
+    use std::cell::Cell;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let d = SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let m = WindowManager::new(d.clone(), main.event_loop().clone(), Some(Seat::new()));
+    let items = m.status_items();
+    let file = File::from(
+        rustix::fs::memfd_create("bounded-status-items", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(1 << 20).unwrap();
+    let pool = ShmPool::create(file.into(), 1 << 20).unwrap();
+    let buffer = |w, h| -> Rc<dyn SurfaceBuffer> {
+        Rc::new(
+            pool.create_buffer(Size::new(w, h), 0, w * 4, PixelFormat::Bgrx8888)
+                .unwrap(),
+        )
+    };
+    let serial = Rc::new(Cell::new(0));
+    let counter = serial.clone();
+    let item = d
+        .mutate(|t| {
+            let bar = t.create_surface();
+            t.surface_mut(bar)
+                .unwrap()
+                .attach(Some(&buffer(200, 32)), Point::default());
+            t.commit(bar);
+            items.set_limits(32, 100);
+            items.set_bar(t, Some(bar), None);
+            let root = t.create_surface();
+            let item = StatusItem::new(
+                t,
+                items,
+                root,
+                "test-app".into(),
+                StatusItemClient {
+                    configure: Some(Rc::new(move |_, _| {
+                        let n = counter.get() + 1;
+                        counter.set(n);
+                        n
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(item.acknowledge_configure(1));
+            t.surface_mut(root)
+                .unwrap()
+                .attach(Some(&buffer(60, 64)), Point::default());
+            t.commit(root);
+            assert!(!item.is_shown());
+            item.place(t, Point::new(10, 0));
+            assert!(!item.is_placed());
+            t.surface_mut(root)
+                .unwrap()
+                .attach(Some(&buffer(60, 32)), Point::default());
+            t.commit(root);
+            assert!(item.is_shown());
+            item.place(t, Point::new(150, 0));
+            assert!(!item.is_placed());
+            item.place(t, Point::new(10, 0));
+            t.commit(bar);
+            assert!(item.is_placed());
+            assert_eq!(item.screen_rect(), Rect::new(10, 0, 60, 32));
+            item
+        })
+        .unwrap();
+    for _ in 0..300 {
+        item.configure();
+    }
+    assert_eq!(serial.get(), 129); // initial + 128 outstanding
+    assert!(item.acknowledge_configure(2));
+    assert_eq!(serial.get(), 130); // coalesced configure after one ack
+    assert!(!item.acknowledge_configure(2));
+}

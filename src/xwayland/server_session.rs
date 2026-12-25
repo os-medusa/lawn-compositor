@@ -510,4 +510,221 @@ mod tests {
         assert!(session.authority().is_none() && !session.is_published());
         session.stop();
     }
+
+    /// Real XWayland, not a mocked X server. Invoke only in a disposable
+    /// user/mount/network namespace with private /tmp and explicit
+    /// LAWN_TEST_XWAYLAND executable. Never use the host DISPLAY.
+    #[test]
+    #[ignore = "requires real XWayland and a disposable private display namespace"]
+    fn real_xwayland_on_private_listeners_maps_and_retires_window() {
+        use crate::{
+            core::{
+                compositor_options::CompositorOptions,
+                headless_shell::{HeadlessShell, HeadlessShellDependencies},
+            },
+            input::input_method_settings::InputMethodSettings,
+        };
+        use std::{os::unix::net::UnixListener, sync::mpsc, thread};
+        use x11rb::{
+            connection::Connection,
+            protocol::xproto::*,
+            rust_connection::{DefaultStream, RustConnection},
+            wrapper::ConnectionExt as _,
+        };
+
+        let executable = PathBuf::from(
+            std::env::var_os("LAWN_TEST_XWAYLAND")
+                .expect("provide the XWayland executable in a disposable namespace"),
+        );
+        assert!(executable.is_absolute() && executable.is_file());
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Temp(std::env::temp_dir().join(format!(
+            "lawn-live-x11-{}",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = root.0.join(".X11-unix");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1700)).unwrap();
+
+        let main = MainLoop::new().unwrap();
+        let options = CompositorOptions::parse(&["lawn-compositor", "--no-drm"], false).unwrap();
+        let shell = HeadlessShell::new(HeadlessShellDependencies {
+            options: &options,
+            event_loop: main.event_loop(),
+            input_method_settings: Rc::new(InputMethodSettings::new(
+                Some(root.0.join("compositor.conf")),
+                vec![root.0.clone()],
+            )),
+            secure_settings: &root.0.join("services.conf"),
+            compositor_settings: &root.0.join("compositor.conf"),
+            shell_settings: &root.0.join("shell.conf"),
+            appearance_bus: None,
+            dependency_bindir: &root.0,
+            portal_backend: &root.0.join("portal"),
+            instance: "private-xwayland-live",
+            persistent_keys: &[],
+        })
+        .unwrap();
+        shell.wayland.server.start_on(main.event_loop()).unwrap();
+        let started = Rc::new(Cell::new(0));
+        let count = started.clone();
+        let session = ServerSession::with_x11_windows(
+            shell.wayland.server.clone(),
+            shell.windows.clone(),
+            shell.compositor.clone(),
+            main.event_loop().clone(),
+            None,
+            Callbacks {
+                ready: Box::new(|| {}),
+                started: Box::new(move || count.set(count.get() + 1)),
+                stopping: Box::new(|| {}),
+                failure: Box::new(|error| eprintln!("private XWayland failed: {error}")),
+                background_client: None,
+            },
+        );
+        assert!(session.start_with(
+            Options {
+                executable,
+                software: true,
+                lazy: true,
+                restart_limit: 0,
+                ..Default::default()
+            },
+            &root.0,
+            |ev| DisplaySockets::open_with(
+                ev,
+                &root.0,
+                |path, second| {
+                    // XWayland inherits only these two private listener FDs.
+                    // The client connects by path: no ambient DISPLAY lookup.
+                    let path = if second {
+                        path.with_extension("aux")
+                    } else {
+                        path.to_owned()
+                    };
+                    UnixListener::bind(path).map(Into::into)
+                },
+                |_| false
+            )
+        ));
+        assert_eq!(session.display(), ":0");
+        assert!(!session.is_ready());
+        assert!(session.is_published());
+        let path = dir.join("X0");
+        let authority = session.authority().unwrap();
+        let bytes = fs::read(&authority).unwrap();
+        assert_eq!(&bytes[8..26], b"MIT-MAGIC-COOKIE-1");
+        let auth = bytes[28..].to_vec();
+        let (mapped_tx, mapped_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let (stream, _) =
+                DefaultStream::from_unix_stream(UnixStream::connect(path).unwrap()).unwrap();
+            let conn = RustConnection::connect_to_stream_with_auth_info(
+                stream,
+                0,
+                b"MIT-MAGIC-COOKIE-1".to_vec(),
+                auth,
+            )
+            .unwrap();
+            let screen = &conn.setup().roots[0];
+            let id = conn.generate_id().unwrap();
+            conn.create_window(
+                screen.root_depth,
+                id,
+                screen.root,
+                30,
+                40,
+                300,
+                180,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new().background_pixel(screen.white_pixel),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            conn.change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"Lawn private X11 window",
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            conn.map_window(id).unwrap().check().unwrap();
+            conn.clear_area(false, id, 0, 0, 300, 180)
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.flush().unwrap();
+            mapped_tx.send(()).unwrap();
+            close_rx.recv().unwrap();
+            conn.destroy_window(id).unwrap().check().unwrap();
+            conn.flush().unwrap();
+            closed_tx.send(()).unwrap();
+        });
+        let until = |predicate: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !predicate() {
+                main.event_loop().dispatch().unwrap();
+                assert!(session.error().is_empty(), "{}", session.error());
+                assert!(shell.wayland.server.last_error().is_none());
+                assert!(Instant::now() < deadline, "private XWayland timed out");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let client_mapped = Cell::new(false);
+        until(&|| {
+            if !client_mapped.get() {
+                client_mapped.set(mapped_rx.try_recv().is_ok());
+            }
+            client_mapped.get()
+                && session.is_ready()
+                && shell
+                    .windows
+                    .windows()
+                    .iter()
+                    .any(|w| w.title() == "Lawn private X11 window" && w.root_surface().is_some())
+        });
+        assert_eq!(started.get(), 1);
+        let windows = shell.windows.windows();
+        let window = windows
+            .iter()
+            .find(|w| w.title() == "Lawn private X11 window")
+            .unwrap();
+        assert!(window.is_visible());
+        assert_eq!(
+            shell
+                .windows
+                .window_for_root_surface(window.root_surface().unwrap())
+                .unwrap()
+                .id(),
+            window.id(),
+        );
+        close_tx.send(()).unwrap();
+        let client_closed = Cell::new(false);
+        until(&|| {
+            if !client_closed.get() {
+                client_closed.set(closed_rx.try_recv().is_ok());
+            }
+            client_closed.get() && !shell.windows.has_window(window)
+        });
+        client.join().unwrap();
+        session.stop();
+        assert!(!authority.exists());
+        assert!(!session.is_published());
+        shell.shutdown().unwrap();
+    }
 }

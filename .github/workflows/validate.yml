@@ -1,0 +1,73 @@
+name: Compositor validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Locked Linux build and isolated real-protocol tests
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "3"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      LAWN_TOOLKIT_REV: 6e6d8d84eb244cd2f2b67abc627f556a378a10b1
+      # The job is a fresh Docker container, with its own /tmp and network.
+      LAWN_DISPOSABLE_X11_NAMESPACE: "1"
+    steps:
+      - name: Install Linux native development and test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 build-essential pkg-config \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev libgl1-mesa-dri libegl-mesa0 \
+            libwayland-dev libxkbcommon-dev libudev-dev libseat-dev libinput-dev \
+            libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev \
+            libxcb1-dev xwayland xauth xkb-data x11-xkb-utils wayland-utils dbus-daemon fonts-dejavu-core xfonts-base
+          command -v wayland-info
+          pkg-config --atleast-version=1.23 wayland-server
+          pkg-config --atleast-version=1.23 libinput
+      - name: Checkout compositor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: source
+          persist-credentials: false
+      - name: Checkout exact private Toolkit dependency
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: os-medusa/lawn-toolkit
+          ref: ${{ env.LAWN_TOOLKIT_REV }}
+          token: ${{ secrets.LAWN_TOOLKIT_READ_TOKEN }}
+          path: toolkit-source
+          persist-credentials: false
+      - name: Install verified Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.101.0 --component rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Validate and record evidence
+        working-directory: source
+        env:
+          LAWN_TOOLKIT_CHECKOUT: ${{ github.workspace }}/toolkit-source
+          LAWN_EVIDENCE_DIR: ${{ github.workspace }}/evidence
+        run: bash ci/validate-linux.sh
+      - name: Retain test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: validation-evidence-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14

@@ -42,7 +42,7 @@ fn fenced(t: &mut SurfaceHierarchy, id: SurfaceId, b: &Rc<dyn SurfaceBuffer>) ->
 }
 
 #[test]
-fn epoll_wake_applies_held_root_and_child_without_manual_poll() {
+fn desynchronized_child_progresses_while_epoll_wake_later_applies_held_parent() {
     let main = MainLoop::new().unwrap();
     let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
     let b = buffer();
@@ -61,7 +61,8 @@ fn epoll_wake_applies_held_root_and_child_without_manual_poll() {
     assert_eq!(dispatcher.watch_count(), 1);
     dispatcher.read(|t| {
         assert!(!t.surface(p).unwrap().has_contents());
-        assert!(!t.surface(c).unwrap().has_contents());
+        assert!(t.surface(c).unwrap().has_contents());
+        assert!(!t.is_mapped(c));
     });
     main.event_loop().dispatch().unwrap();
     w.write_all(&[1]).unwrap();
@@ -116,7 +117,6 @@ fn removal_posts_unblock_to_native_loop_and_other_root_remains_blocked() {
             let parent = t.create_surface();
             let child = t.create_surface();
             let role = t.create_subsurface(child, parent).unwrap();
-            t.set_commit_behavior(role, false);
             let writer = fenced(t, parent, &b);
             attach(t, child, &b);
             t.commit(child);

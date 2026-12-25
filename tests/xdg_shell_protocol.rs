@@ -895,6 +895,7 @@ fn native_popup_relative_configure_reposition_ack_and_parent_lifetime() {
         p.set_gravity(pos::Gravity::BottomRight);
         let popup = x.get_popup(Some(&parent.x), &p, &c.q.handle(), ());
         let id = popup.id().protocol_id();
+        s.commit();
         c.sync();
         assert!(c.state.events.contains(&Event::Popup(id, 20, 41, 120, 90)));
         c.ack_attach(&s, &x, 120, 90);
@@ -966,6 +967,13 @@ fn native_role_validation_serial_errors_and_teardown() {
         (8, xs::Error::InvalidSize as u32),
         (9, top::Error::InvalidResizeEdge as u32),
         (10, xs::Error::InvalidSerial as u32),
+        (11, xs::Error::UnconfiguredBuffer as u32),
+        (12, xs::Error::UnconfiguredBuffer as u32),
+        (13, xs::Error::NotConstructed as u32),
+        (
+            14,
+            wayland_client::protocol::wl_subcompositor::Error::BadSurface as u32,
+        ),
     ] {
         let f = Fixture::new();
         let peer = f.peer();
@@ -1026,6 +1034,31 @@ fn native_role_validation_serial_errors_and_teardown() {
                     c.sync();
                     t.x.ack_configure(c.serial(&t.x));
                     t.x.ack_configure(old);
+                }
+                11 => {
+                    let t = c.top();
+                    let b = c.buffer(8, 8);
+                    t.surface.attach(Some(&b), 0, 0);
+                    t.surface.commit();
+                }
+                12 => {
+                    let t = c.top();
+                    t.surface.commit();
+                    c.sync();
+                    let b = c.buffer(8, 8);
+                    t.surface.attach(Some(&b), 0, 0);
+                    t.surface.commit();
+                }
+                13 => {
+                    let (s, _x) = c.make_surface();
+                    s.commit();
+                }
+                14 => {
+                    let t = c.top();
+                    t.t.destroy();
+                    t.x.destroy();
+                    let parent = c.co.create_surface(&c.q.handle(), ());
+                    let _sub = c.sub.get_subsurface(&t.surface, &parent, &c.q.handle(), ());
                 }
                 _ => unreachable!(),
             }
@@ -1355,12 +1388,14 @@ fn native_nested_popup_grab_reuses_only_parent_proven_serial() {
         p.set_gravity(pos::Gravity::BottomRight);
         let pop = x.get_popup(Some(&t.x), &p, &c.q.handle(), ());
         pop.grab(&c.seat, serial);
+        s.commit();
         c.sync();
         c.ack_attach(&s, &x, 100, 90);
         c.checkpoint(&tx, &permit);
         let (s2, x2) = c.make_surface();
         let pop2 = x2.get_popup(Some(&x), &p, &c.q.handle(), ());
         pop2.grab(&c.seat, serial);
+        s2.commit();
         c.sync();
         c.ack_attach(&s2, &x2, 100, 90);
         c.checkpoint(&tx, &permit);
@@ -3562,7 +3597,7 @@ fn native_status_item_configure_place_pointer_sync_and_appearance() {
         c.sync();
         let serial = c.status_serial(&item);
         item.ack_configure(serial);
-        let b = c.buffer(60, 32);
+        let b = c.buffer(60, 28);
         s.attach(Some(&b), 0, 0);
         s.commit();
         c.checkpoint(&tx, &permit);
@@ -3636,7 +3671,7 @@ fn native_status_item_configure_place_pointer_sync_and_appearance() {
     assert_eq!(
         f.dispatcher
             .read(|t| t.surface(root).unwrap().content_size()),
-        Size::new(60, 32)
+        Size::new(60, 28)
     );
     assert_eq!(item.screen_rect(), Rect::new(637, 0, 60, 28));
     go.send(()).unwrap();
@@ -3995,6 +4030,7 @@ fn native_wm_popup_outside_press_consumes_paired_release() {
         let pop = x.get_popup(Some(&t.x), &p, &c.q.handle(), ());
         let id = pop.id().protocol_id();
         pop.grab(&c.seat, c.press_serial());
+        s.commit();
         c.sync();
         c.ack_attach(&s, &x, 100, 80);
         c.checkpoint(&tx, &permit);
@@ -6325,6 +6361,17 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
             .compositor
             .read(|tree| tree.is_shown_on_any_output(windows[0].root_surface().unwrap()))
     );
+    // The real runtime has no trusted auth UI yet: a user request must fail
+    // closed. Enable only this fixture's synthetic transition to test selection
+    // isolation independent of the unported host.
+    assert!(
+        !shell
+            .compositor
+            .mutate(|tree| shell.session.request_lock_in_tree(tree))
+            .unwrap()
+    );
+    assert!(!shell.session.is_blocked());
+    shell.session.set_lock_available(true);
     assert!(
         shell
             .compositor
@@ -6347,4 +6394,79 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
     assert!(shell.seat.was_shutdown());
     assert_eq!(server.tracked_client_count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn native_foreign_toplevel_revoked_or_blocked_binding_discloses_no_new_metadata() {
+    use lawn_compositor::{
+        session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::foreign_toplevel_list::create_foreign_toplevel_list_global,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for block in [false, true] {
+        let f = Fixture::with_scene(true);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let policy = allowed.clone();
+        let (_, reg) = create_foreign_toplevel_list_global(
+            &f.server,
+            &f.manager,
+            Arc::new(move |_| policy.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let session = SessionController::new(None, None, SessionState::Active);
+        reg.observe_session(session.clone());
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let w = c.map(300, 200);
+            w.t.set_title("Initial".into());
+            w.surface.commit();
+            c.sync();
+            let list: toplevel_list::ExtForeignToplevelListV1 =
+                c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+            c.sync();
+            let handle = c.state.foreign_handles[0].clone();
+            let id = handle.id().protocol_id();
+            assert!(
+                c.state
+                    .events
+                    .contains(&Event::ForeignTitle(id, "Initial".into()))
+            );
+            c.checkpoint(&tx, &permit);
+            w.t.set_title("Private".into());
+            w.t.set_app_id("private.example".into());
+            w.surface.commit();
+            c.sync();
+            assert!(c.state.events.contains(&Event::ForeignClosed(id)));
+            assert!(c.state.events.contains(&Event::ForeignFinished));
+            assert!(
+                !c.state
+                    .events
+                    .contains(&Event::ForeignTitle(id, "Private".into()))
+            );
+            assert!(
+                !c.state
+                    .events
+                    .contains(&Event::ForeignApp(id, "private.example".into()))
+            );
+            handle.destroy();
+            list.destroy();
+            c.sync();
+        });
+        f.recv(&rx);
+        if block {
+            assert!(session.request_lock());
+        } else {
+            allowed.store(false, Ordering::SeqCst);
+        }
+        go.send(()).unwrap();
+        f.drain();
+        client.join().unwrap();
+        reg.shutdown();
+    }
 }

@@ -2398,6 +2398,8 @@ struct DrawHost {
     attempts: Vec<(u64, bool, bool, bool)>, // frame,promotion,retry,already prepared
     drawn: usize,
     skip: bool,
+    callbacks_only: bool,
+    callback_dispatches: usize,
     reject_draw: bool,
     direct: Option<Rc<dyn SurfaceBuffer>>,
     next_presentation: Option<Rc<PresentationContent>>,
@@ -2410,6 +2412,19 @@ struct DrawHost {
 impl OutputDrawHost for DrawHost {
     fn begin_frame(&mut self, _: i64) -> bool {
         !self.skip
+    }
+    fn plan_frame(&mut self, _: i64) -> lawn_compositor::backend::drm::frame_plan::FramePlan {
+        use lawn_compositor::backend::drm::frame_plan::FrameDemand;
+        FrameDemand {
+            callbacks: self.callbacks_only,
+            scene_damage: !self.skip && !self.callbacks_only,
+            ..Default::default()
+        }
+        .plan(false)
+    }
+    fn dispatch_callbacks_only(&mut self, _: i64) -> bool {
+        self.callback_dispatches += 1;
+        true
     }
     fn render_attempt(
         &mut self,
@@ -2590,6 +2605,91 @@ fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time(
     }));
     assert_eq!(f.driver.scheduler().deadline(), None);
 }
+#[test]
+fn output_driver_callback_only_has_no_draw_or_kms_presentation() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    // Startup is allowed its existing warm-up draw. The settled output
+    // then services a callback without opening another display frame.
+    f.request();
+    f.draw_due();
+    f.flip(2, 2);
+    f.driver.take_events();
+    let draw_count = f.host.drawn;
+    let commit_count = commits(&f.device).len();
+    f.host.callbacks_only = true;
+    f.request();
+    f.draw_due();
+    assert_eq!(f.host.callback_dispatches, 1);
+    assert_eq!(f.host.drawn, draw_count);
+    assert_eq!(commits(&f.device).len(), commit_count);
+    assert!(f.driver.take_events().is_empty());
+}
+
+#[test]
+fn output_driver_immediate_sdr_commit_failure_retains_unpresented_damage() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    // Reject both the primary candidate and composition fallback for frame 2.
+    f.device
+        .real_results
+        .borrow_mut()
+        .extend([false, false, true]);
+    f.request();
+    f.draw_due();
+    assert!(f.driver.frames().pending_frame().is_none());
+    // A renderer can now report no new damage; still retry the owed image.
+    f.host.skip = true;
+    f.draw_due();
+    assert_eq!(f.driver.frames().pending_frame(), Some(3));
+    assert!(f.host.color_requests.last().unwrap().2);
+}
+
+#[test]
+fn output_driver_timeout_with_failed_recovery_retains_owners_and_denies_secure_ack() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.driver.set_secure_scanout(true);
+    f.draw_due();
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    let token = f.driver.token_for_frame(2).unwrap();
+    f.driver.take_events();
+    // The token is lost and the subsequent blocking recovery also fails.
+    f.device.real_results.borrow_mut().extend([false, true]);
+    f.now.set(f.driver.flip_timeout_deadline().unwrap());
+    f.driver.on_flip_timeout();
+    assert_eq!(f.driver.route_proof(), RouteProof::Unknown);
+    assert!(!f.driver.last_presented_secure());
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    assert_eq!(f.driver.token_for_frame(2), Some(token));
+    assert!(!f.driver.take_events().iter().any(|e| matches!(
+        e,
+        OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
+    )));
+    // Confirmed blocking recovery proves retirement, not a presentation.
+    f.now.set(f.driver.flip_timeout_deadline().unwrap());
+    f.driver.on_flip_timeout();
+    assert_eq!(f.driver.route_proof(), RouteProof::Configured);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(2));
+    assert_eq!(f.driver.frames().pending_frame(), None);
+    assert!(f.driver.token_for_frame(2).is_none());
+    assert!(!f.driver.last_presented_secure());
+    assert!(!f.driver.take_events().iter().any(|e| matches!(
+        e,
+        OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
+    )));
+    f.send(token, 7); // unknown/retired cookie cannot acknowledge lock
+    assert!(!f.driver.last_presented_secure());
+    f.draw_due();
+    f.flip(3, 8);
+    assert!(f.driver.last_presented_secure());
+}
+
 #[test]
 fn output_driver_queues_second_flip_and_commits_it_before_reporting_previous() {
     let mut f = OutputFixture::new(false, true);
@@ -2779,7 +2879,8 @@ fn output_driver_disable_discards_queued_and_keeps_scanout_if_session_inactive()
             .events
             .contains(&OutputFrameEvent::Discarded { frame: 3 })
     );
-    assert!(f.driver.last_presented_secure());
+    // Losing the session does not prove that the KMS route is dark.
+    assert!(!f.driver.last_presented_secure());
 }
 
 use lawn_compositor::backend::drm::drm_output_runtime::{DrmOutputRuntime, WeakDrmOutputRuntime};
@@ -2934,7 +3035,14 @@ fn runtime_actual_native_timeout_abandons_presentation_and_removes_cookie() {
     }
     assert_eq!(results.borrow().len(), 1);
     assert!(!results.borrow()[0].valid());
-    assert_eq!(f.runtime.timeout_armed(), None);
+    // Recovery may arm a new frame in the same dispatch. The timed-out
+    // frame must never retain its cookie or be presented by the late flip.
+    assert!(
+        f.runtime
+            .inspect(|d| d.token_for_frame(1))
+            .unwrap()
+            .is_none()
+    );
     f.raw_flip(token, 2);
     assert_eq!(results.borrow().len(), 1);
 }
@@ -4370,7 +4478,12 @@ fn source_native_cursor_uses_same_commit_completion_and_timeout() {
         *cursor.moves.borrow(),
         [Point::new(11, 13), Point::new(29, 30)]
     );
-    assert_eq!(f.runtime.timeout_armed(), None);
+    assert!(
+        f.runtime
+            .inspect(|d| d.token_for_frame(2))
+            .unwrap()
+            .is_none()
+    );
 
     f.runtime
         .update(|driver| driver.set_hdr_metadata(Some(9)))

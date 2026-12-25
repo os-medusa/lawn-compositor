@@ -336,10 +336,9 @@ fn lock_cancels_old_transfer_then_rediscovers_both_external_owners_and_reexports
     exercise(false);
 }
 
-// Diagnostic regression: records an ordering limitation in pinned Cutefish,
-// not a desired policy. Update the expectation if the reference is corrected.
+// Deliberate fix to the pinned source ordering limitation.
 #[test]
-fn reference_delayed_own_owner_none_after_unlock_invalidates_pending_native_export() {
+fn delayed_own_owner_none_after_unlock_does_not_invalidate_native_export() {
     exercise(true);
 }
 
@@ -496,41 +495,32 @@ fn exercise(deferred: bool) {
     });
     assert!(session.request_unlock());
     session.notify_frame_presented();
-    if deferred {
-        // The old notification arrives immediately before the InternAtom
-        // reply for the restored local source. The source's unconditional
-        // ++m_generation on owner NONE invalidates the pending export.
-        until(line!(), &|| {
-            p.timestamp() == 601 && pump.pending() == 0 && clip.source().is_some()
-        });
-        assert!(Rc::ptr_eq(&pri.source().unwrap(), &local));
-        x.inspect(|s| {
-            assert_eq!(s.owners[&PRIMARY], 0);
-            assert_eq!(s.claims, [(PRIMARY, s.windows[&PRIMARY]), (PRIMARY, 0)]);
-        });
-    } else {
-        until(line!(), &|| {
-            x.inspect(|s| s.claims.len() == 3) && clip.source().is_some()
-        });
-        assert!(Rc::ptr_eq(&pri.source().unwrap(), &local));
-        let req = x.inspect(|s| {
-            let own = s.windows[&PRIMARY];
-            assert_eq!(s.claims, [(PRIMARY, own), (PRIMARY, 0), (PRIMARY, own)]);
-            SelectionRequestEvent {
-                response_type: SELECTION_REQUEST_EVENT,
-                sequence: s.sequence,
-                time: 601,
-                owner: own,
-                requestor: 779,
-                selection: PRIMARY,
-                target: NATIVE,
-                property: 700,
-            }
-        });
-        x.send(req.serialize());
-        until(line!(), &|| x.inspect(|s| s.delivered));
-        assert_eq!(x.inspect(|s| s.exported.clone()), BYTES);
-    }
+    // The old NONE notification can arrive immediately before the InternAtom
+    // reply. It must not invalidate the restored native source's export.
+    until(line!(), &|| {
+        x.inspect(|s| s.claims.len() == 3 && s.owners[&PRIMARY] == s.windows[&PRIMARY])
+            && clip.source().is_some()
+    });
+    assert!(Rc::ptr_eq(&pri.source().unwrap(), &local));
+    let req = x.inspect(|s| {
+        let own = s.windows[&PRIMARY];
+        assert_eq!(s.owners[&PRIMARY], own);
+        assert_eq!(s.claims, [(PRIMARY, own), (PRIMARY, 0), (PRIMARY, own)]);
+        assert!(!s.pending_owner_loss);
+        SelectionRequestEvent {
+            response_type: SELECTION_REQUEST_EVENT,
+            sequence: s.sequence,
+            time: 601,
+            owner: own,
+            requestor: 779,
+            selection: PRIMARY,
+            target: NATIVE,
+            property: 700,
+        }
+    });
+    x.send(req.serialize());
+    until(line!(), &|| x.inspect(|s| s.delivered));
+    assert_eq!(x.inspect(|s| s.exported.clone()), BYTES);
     drop(driver);
     drop(p);
     drop(c);

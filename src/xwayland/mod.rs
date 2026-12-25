@@ -5,6 +5,7 @@ pub mod fd_watch;
 pub mod launch;
 pub mod native_selection;
 pub mod root_cursor;
+pub mod runtime;
 pub mod runtime_directory;
 pub mod selection_bridge;
 pub mod selection_export;

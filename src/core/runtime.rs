@@ -1,0 +1,329 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Select the backend explicitly and own its lifetime ahead of the shared
+//! active-session scene, seat, WM and Wayland server. Native failure never
+//! silently becomes a successful virtual desktop.
+use super::{
+    capture_runtime::{CaptureDependencies, CaptureRuntime},
+    headless_shell::HeadlessShell,
+    idle_inhibition_policy::IdleInhibitionPolicy,
+    logging::{LogLevel, cf_drm},
+    native_session_runtime::{NativeBackendSession, NativeBackendSessionDependencies},
+    scene_sync::SceneSync,
+    session_runtime::{RuntimeDependencies, SessionRuntime},
+};
+use crate::{
+    backend::drm::{
+        native_backend_device::managed_color_allowed, native_backend_startup::NativeBackendStartup,
+        scene_output_host::SceneDrawCallbacks,
+    },
+    display::{
+        display_types::ConfigurationResult, native_display_controller::NativeDisplayController,
+        native_exact_configuration::NativeColorPowerPolicy,
+        native_output_publisher::NativePublisherContext,
+    },
+    render::color_transform::ColorTransform,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    io,
+    ops::Deref,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+pub struct RuntimeBuilder<'a> {
+    dependencies: RuntimeDependencies<'a>,
+}
+impl<'a> RuntimeBuilder<'a> {
+    pub fn new(dependencies: RuntimeDependencies<'a>) -> Self {
+        Self { dependencies }
+    }
+    pub fn build(self) -> io::Result<Runtime> {
+        let d = self.dependencies;
+        SessionRuntime::validate(&d)?;
+        if d.options.no_drm {
+            HeadlessShell::new(d).map(Runtime::Headless)
+        } else {
+            NativeShell::new(d).map(Runtime::Native)
+        }
+    }
+}
+pub enum Runtime {
+    Headless(HeadlessShell),
+    Native(NativeShell),
+}
+impl Deref for Runtime {
+    type Target = SessionRuntime;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Headless(runtime) => &runtime.common,
+            Self::Native(runtime) => &runtime.common,
+        }
+    }
+}
+impl Runtime {
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Headless(_) => "no DRM",
+            Self::Native(_) => "native DRM",
+        }
+    }
+    pub fn listen_and_start(&self) -> io::Result<()> {
+        match self {
+            Self::Headless(runtime) => runtime.listen_and_start(),
+            Self::Native(runtime) => runtime.listen_and_start(),
+        }
+    }
+    pub fn shutdown(&self) -> io::Result<()> {
+        match self {
+            Self::Headless(runtime) => runtime.shutdown(),
+            Self::Native(runtime) => runtime.shutdown(),
+        }
+    }
+}
+
+/// Native owners precede the common runtime in destruction order: dependent
+/// capture, output bindings, controller and libseat/DRM resources retire while
+/// their scene and Wayland state still exist.
+pub struct NativeShell {
+    pub controller: Rc<NativeDisplayController>,
+    pub capture: Rc<CaptureRuntime>,
+    common: SessionRuntime,
+    _idle_policy: Rc<IdleInhibitionPolicy>,
+    started: Cell<bool>,
+    stopped: Cell<bool>,
+    service_bus: RefCell<Option<lawn_toolkit::base::dbus::Connection>>,
+}
+impl Deref for NativeShell {
+    type Target = SessionRuntime;
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
+}
+impl NativeShell {
+    pub fn new(d: RuntimeDependencies<'_>) -> io::Result<Self> {
+        if d.options.no_drm {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native backend cannot be selected with --no-drm",
+            ));
+        }
+        SessionRuntime::validate(&d)?;
+        let common = SessionRuntime::new(d.clone())?;
+        let hdr_requested =
+            managed_color_allowed(std::env::var_os("CUTEFISH_EXPERIMENTAL_HDR").as_deref());
+        let backend = NativeBackendStartup::open_libseat(
+            Some(Path::new(&d.options.drm_device)),
+            hdr_requested,
+            d.event_loop,
+        )?;
+        // Reuse the actual protocol capture owner and callback factory. No
+        // privileged control grant is fabricated for the unported shell channel.
+        let capture = CaptureRuntime::register(CaptureDependencies {
+            server: &common.wayland.server,
+            restricted: &common.wayland.restricted,
+            event_loop: d.event_loop,
+            compositor: common.compositor.clone(),
+            scene: common.scene.clone(),
+            layers: &common.layers,
+            session: common.session.clone(),
+            teardown: common.teardown.clone(),
+            seat: common.seat.clone(),
+            windows: common.windows.clone(),
+            cursor: Some(common.cursor.clone()),
+            control_grants: None,
+            shadow_bounds: None,
+            effects_visible: None,
+        })?;
+        let scene_sync = SceneSync::new(
+            common.compositor.clone(),
+            &common.wayland.server,
+            d.event_loop,
+        );
+        scene_sync.set_input_method(Some(&common.wayland.restricted.input_method));
+        let idle_policy = IdleInhibitionPolicy::new(&common.session);
+        let inhibition = common.wayland.server.with_state(|s| s.idle_inhibition())?;
+        idle_policy.set_inhibition(inhibition.as_ref());
+        common.cursor.set_held(true);
+        let backend = Rc::new(NativeBackendSession::bind_with_capture(
+            backend,
+            NativeBackendSessionDependencies {
+                session: common.session.clone(),
+                manager: common.display.clone(),
+                compositor: common.compositor.clone(),
+                scene: common.scene.clone(),
+                window_manager: common.windows.clone(),
+                input: common.input.clone(),
+                cursor: common.cursor.clone(),
+                event_loop: d.event_loop.clone(),
+                scene_sync: Some(scene_sync.clone()),
+            },
+            d.instance,
+            d.persistent_keys,
+            hdr_requested,
+            ColorTransform::default(),
+            &capture,
+            |_| SceneDrawCallbacks::default(),
+        )?);
+        let controller = NativeDisplayController::new(
+            backend.clone(),
+            common.session.clone(),
+            NativePublisherContext {
+                outputs: backend.runtime.outputs.clone(),
+                manager: common.display.clone(),
+                // NativeDisplayController replaces this initial policy with
+                // its capability-gated (including managed color) policy.
+                policy: Rc::new(RefCell::new(NativeColorPowerPolicy::default())),
+                compositor: common.compositor.clone(),
+                scene: common.scene.clone(),
+                input: common.input.clone(),
+                windows: common.windows.clone(),
+                cursor: common.cursor.clone(),
+                scene_sync,
+                event_loop: d.event_loop.clone(),
+                server: common.wayland.server.clone(),
+            },
+            PathBuf::new(),
+            false,
+        )?;
+        Ok(Self {
+            controller,
+            capture,
+            common,
+            _idle_policy: idle_policy,
+            started: Cell::new(false),
+            stopped: Cell::new(false),
+            service_bus: RefCell::new(d.appearance_bus),
+        })
+    }
+    pub fn listen_and_start(&self) -> io::Result<()> {
+        if self.stopped.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.started.get() {
+            return Ok(());
+        }
+        // This controller deliberately posts its local TEST_ONLY and Commit
+        // callbacks to the event loop. Do not open a socket or report ready
+        // while an initial layout is still pending, failed or unpublished.
+        let completed = Rc::new(RefCell::new(BTreeMap::new()));
+        let finished = self.controller.controller.operation_finished.connect({
+            let completed = completed.clone();
+            move |(token, result)| {
+                completed.borrow_mut().insert(token.clone(), result.clone());
+            }
+        });
+        if let Some(token) = self.controller.start_initial() {
+            await_local_initial(
+                || completed.borrow_mut().remove(&token),
+                || self.controller.backend.backend.event_loop().dispatch(),
+            )?;
+        }
+        drop(finished);
+        // A zero-head session is legitimate (hotplug can subsequently recover
+        // it), but a rejected configuration with real heads is not.
+        if let Some(error) = self.controller.publisher.take_error()
+            && error.kind() != io::ErrorKind::WouldBlock
+        {
+            return Err(error);
+        }
+        self.controller.publisher.publish()?;
+        self.common.cursor.set_held(false);
+        self.common.listen_and_start()?;
+        if !self.common.options().display_config_service.is_empty()
+            && let Some(connection) = self.service_bus.take()
+        {
+            if !self
+                .controller
+                .register_service(connection, &self.common.options().display_config_service)
+            {
+                cf_drm().log(LogLevel::Warning, |log| {
+                    log.append("Display configuration D-Bus service unavailable");
+                });
+            }
+        }
+        self.started.set(true);
+        Ok(())
+    }
+    pub fn shutdown(&self) -> io::Result<()> {
+        if self.stopped.replace(true) {
+            return Ok(());
+        }
+        // Stop capture and native output work before destroying Wayland state.
+        let detach = self.controller.backend.runtime.attach_capture_owner(None);
+        self.capture.shutdown();
+        self.controller.backend.runtime.stop();
+        detach.and(self.common.shutdown())
+    }
+}
+impl Drop for NativeShell {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// The native configuration delegate uses synchronous KMS calls, split into
+/// locally posted test/commit turns, not external asynchronous hardware work.
+/// With no listener/reader installed yet, pump only a bounded number of local
+/// turns. If this contract ever changes, fail readiness rather than busy wait.
+fn await_local_initial(
+    mut completed: impl FnMut() -> Option<ConfigurationResult>,
+    mut dispatch: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    for turn in 0..=4 {
+        if let Some(result) = completed() {
+            return if result.succeeded {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "Native initial display configuration failed: {}",
+                    result.error.message
+                )))
+            };
+        }
+        if turn < 4 {
+            dispatch()?;
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Native initial display configuration did not finish",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn initial_kms_failure_and_incomplete_layout_prevent_readiness() {
+        let turns = Cell::new(0);
+        let result = await_local_initial(
+            || {
+                (turns.get() == 2).then(|| ConfigurationResult {
+                    succeeded: true,
+                    ..Default::default()
+                })
+            },
+            || {
+                turns.set(turns.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(turns.get(), 2);
+        let failure = await_local_initial(
+            || Some(ConfigurationResult::default()),
+            || panic!("completed synchronously"),
+        );
+        assert!(
+            failure
+                .unwrap_err()
+                .to_string()
+                .starts_with("Native initial display configuration failed")
+        );
+        let incomplete = await_local_initial(|| None, || Ok(()));
+        assert_eq!(incomplete.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+}

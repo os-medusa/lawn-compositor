@@ -18,6 +18,7 @@ pub mod drm_plane;
 pub mod drm_properties;
 pub mod drm_selection;
 pub mod dumb_buffer;
+pub mod frame_plan;
 pub mod gbm_import;
 pub mod gbm_surface;
 pub mod gpu_boost_policy;

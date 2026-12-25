@@ -80,13 +80,11 @@ fn synchronized_child_only_updates_actual_scene_on_parent_commit() {
     let b = buffer(Size::new(64, 32), PixelFormat::Bgrx8888);
     tree.set_position(role, Point::new(10, 20));
     attach(&mut tree, child, &b);
-    assert_eq!(
-        child_node.with(NodeView::parent),
-        Some(Some(parent_node.clone()))
-    );
+    assert_eq!(child_node.with(NodeView::parent), Some(None));
     assert!(child_node.with(NodeView::geometry).unwrap().is_empty());
     assert!(!child_node.with(NodeView::is_visible).unwrap());
     attach(&mut tree, parent, &b);
+    assert_eq!(child_node.with(NodeView::parent), Some(Some(parent_node)));
     assert_eq!(
         child_node.with(NodeView::geometry),
         Some(Rect::new(10, 20, 64, 32))
@@ -133,6 +131,8 @@ fn parent_sentinel_sets_actual_stacking_and_detached_owner_survives() {
     assert!(!an.with(NodeView::is_visible).unwrap());
     let ar2 = tree.create_subsurface(a, parent).unwrap();
     assert_eq!(tree.surface_node(a), Some(an.clone()));
+    assert_eq!(an.with(NodeView::parent), Some(None));
+    tree.commit(parent);
     assert_eq!(an.with(NodeView::parent), Some(Some(nr.clone())));
     tree.destroy_surface(parent);
     assert!(!nr.is_alive());
@@ -253,6 +253,8 @@ fn destroying_old_parent_does_not_detach_child_reparented_by_observer() {
     tree.add_surface_observer(old_parent, &observer).unwrap();
     tree.destroy_surface(old_parent);
     assert_eq!(tree.parent_surface(child), Some(new_parent));
+    assert_eq!(child_node.with(NodeView::parent), Some(None));
+    tree.commit(new_parent);
     assert_eq!(child_node.with(NodeView::parent), Some(Some(new_node)));
     assert_eq!(tree.surface_for_node(&child_node), Some(child));
 }
@@ -617,4 +619,40 @@ fn source_glass_metadata_respects_synchronized_and_held_commit_boundaries() {
     assert_eq!(tree.surface(child).unwrap().background_blur_radius(), 2);
     tree.commit(parent);
     assert_eq!(tree.surface(child).unwrap().background_blur_radius(), 7);
+}
+
+#[test]
+fn callback_only_pacing_does_not_complete_in_flight_generation_or_feedback() {
+    let scene = Scene::default();
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let id = tree.create_surface();
+    let b = buffer(Size::new(32, 32), PixelFormat::Bgra8888);
+    let viewport = Rect::new(0, 0, 200, 200);
+    scene.set_size(viewport.size());
+    let first = Rc::new(Cell::new(None));
+    let second = Rc::new(Cell::new(None));
+    let feedback = Rc::new(Cell::new(false));
+    let a = first.clone();
+    tree.surface_mut(id)
+        .unwrap()
+        .request_frame_callback(move |time| a.set(time));
+    attach(&mut tree, id, &b);
+    assert_eq!(tree.frame_demands(viewport), (true, false));
+    tree.frame_submitted_for_output(viewport, 91);
+    assert_eq!(first.get(), None);
+    let b = second.clone();
+    let f = feedback.clone();
+    let surface = tree.surface_mut(id).unwrap();
+    surface.request_frame_callback(move |time| b.set(time));
+    surface.request_presentation_callback(move |_| f.set(true));
+    tree.commit(id);
+    assert_eq!(tree.frame_demands(viewport), (true, true));
+    tree.complete_frame_callbacks_for_output(viewport, 100);
+    assert_eq!(second.get(), Some(100));
+    assert_eq!(first.get(), None);
+    assert!(!feedback.get());
+    assert_eq!(tree.frame_demands(viewport), (false, true));
+    tree.surface_mut(id).unwrap().frame_drawn(101, 91);
+    assert_eq!(first.get(), Some(101));
+    assert!(!feedback.get());
 }

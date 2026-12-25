@@ -227,6 +227,7 @@ impl CaptureRuntime {
         )?;
         manager.observe_session(d.session.clone());
         let (_, toplevel) = create_foreign_toplevel_list_global(d.server, &d.windows, authorize)?;
+        toplevel.observe_session(d.session.clone());
         let weak = Rc::downgrade(&toplevel);
         manager.set_toplevel_source_resolver(Some(Rc::new(move |r| {
             weak.upgrade().and_then(|l| l.source_for(r))

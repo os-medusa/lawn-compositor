@@ -246,6 +246,8 @@ fn native_desktop_role_metadata_work_area_focus_and_binding_lifetime() {
         role.set_focus_policy(ss::FocusPolicy::Normal);
         role.activate();
         sync(&mut q, &mut state);
+        role.set_focus_policy(ss::FocusPolicy::NoFocus);
+        sync(&mut q, &mut state);
         shell.destroy();
         sync(&mut q, &mut state);
         role.destroy();
@@ -317,9 +319,16 @@ fn native_desktop_role_metadata_work_area_focus_and_binding_lifetime() {
     );
     go.send(()).unwrap();
     assert_eq!(f.recv(&rx), vec![(0, 0, 900, 530)]);
+    assert!(!desktop.is_active());
+    assert_ne!(f.seat.focused_surface(), Some(root));
     go.send(()).unwrap();
     assert!(f.recv(&rx).is_empty());
     assert_eq!(desktop.role(), WindowRole::Desktop);
+    go.send(()).unwrap();
+    assert!(f.recv(&rx).is_empty());
+    assert_eq!(desktop.role(), WindowRole::Normal);
+    assert!(desktop.is_decorated());
+    assert!(desktop.is_resizable());
     assert!(f.manager.shell_metadata(root).is_none());
     go.send(()).unwrap();
     f.recv(&rx);
@@ -514,4 +523,86 @@ fn capture_socketpair_gate_is_distinct_from_shell_and_ordinary_clients() {
         }
         client.join().unwrap();
     }
+}
+
+#[test]
+fn trusted_desktop_selects_named_output_and_recovers_after_unplug() {
+    use lawn_compositor::{
+        backend::headless::headless_backend::HeadlessBackend,
+        compositor::output::Output,
+        display::{display_manager::DisplayManager, display_runtime::initialize_virtual},
+        input::input_manager::InputManager,
+    };
+    use lawn_toolkit::base::geometry::Point;
+
+    let f = Fixture::new();
+    let event_loop = f._main.event_loop();
+    let display = Rc::new(DisplayManager::default());
+    let input = InputManager::new(f.seat.clone(), f.dispatcher.clone(), event_loop.clone());
+    let backend = HeadlessBackend::new(f.dispatcher.clone(), event_loop, 2);
+    let mut primary = Output::default();
+    let extra = backend.create_outputs(&mut primary);
+    let mut models = vec![primary];
+    models.extend(extra);
+    models[1].position = Point::new(1920, 0);
+    f.dispatcher
+        .mutate(|tree| {
+            f.manager.set_display_manager(tree, Some(&display));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "private-shell-display",
+                &[],
+                tree,
+                &input
+            ));
+            f.manager
+                .set_exclusive_zone(tree, 77, ScreenEdge::Top, 40, "Cutefish-2", false);
+        })
+        .unwrap();
+
+    let peer = f.peer(true);
+    let (tx, rx) = mpsc::channel();
+    let (go, run) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (g, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let qh = q.handle();
+        let mut state = State::default();
+        let compositor: wl_compositor::WlCompositor = g.bind(&qh, 4..=4, ()).unwrap();
+        let shell: shell::CutefishShellV1 = g.bind(&qh, 1..=1, ()).unwrap();
+        let surface = compositor.create_surface(&qh, ());
+        let role = shell.get_shell_surface(&surface, &qh, ());
+        role.set_output("Cutefish-2".to_string());
+        role.set_role(ss::Role::Desktop);
+        for _ in 0..3 {
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.areas)).unwrap();
+            run.recv().unwrap();
+        }
+        role.destroy();
+        shell.destroy();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+    });
+    assert_eq!(f.recv(&rx), vec![(0, 40, 1920, 1040)]);
+    let root = f
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    let meta = f.manager.shell_metadata(root).unwrap();
+    assert_eq!(meta.output_name, "Cutefish-2");
+    assert_eq!(meta.position, Point::new(1920, 0));
+    let mut restored = display.applied().unwrap();
+    display.clear_applied(restored.topology_generation);
+    go.send(()).unwrap();
+    assert!(f.recv(&rx).is_empty());
+    restored.revision += 1;
+    assert!(display.install_applied(restored, None));
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), vec![(0, 40, 1920, 1040)]);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
 }

@@ -841,3 +841,58 @@ fn shell_clipboard_history_captures_and_restores_a_native_peer_selection() {
     client.join().unwrap();
     assert_eq!(history.model().count(), 1);
 }
+
+#[test]
+fn data_control_revocation_stops_existing_offers_and_mutations_for_both_protocols() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let allowed = Arc::new(AtomicBool::new(true));
+    let policy = allowed.clone();
+    let f = Fixture::new(Arc::new(move |_| policy.load(Ordering::SeqCst)));
+    let s = DataSource::new(Rc::new(Synthetic));
+    s.offer("text/plain");
+    f.seat.selection().set_source(Some(s));
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Peer::new(peer);
+        let ext = c.ext();
+        let wlr = c.wlr(2);
+        let e = ext.get_data_device(&c.seat, &c.q.handle(), ());
+        let w = wlr.get_data_device(&c.seat, &c.q.handle(), ());
+        c.sync();
+        let eo = c.s.e_regular.clone().unwrap();
+        let wo = c.s.w_regular.clone().unwrap();
+        assert_eq!(
+            c.read(|fd| eo.receive("text/plain".into(), fd)),
+            b"original\0data"
+        );
+        c.checkpoint(&tx, &permit);
+        assert!(c.read(|fd| eo.receive("text/plain".into(), fd)).is_empty());
+        assert!(c.read(|fd| wo.receive("text/plain".into(), fd)).is_empty());
+        e.set_selection(None);
+        w.set_selection(None);
+        c.sync();
+        assert!(
+            c.s.events
+                .contains(&Event::Finished(true, e.id().protocol_id()))
+        );
+        assert!(
+            c.s.events
+                .contains(&Event::Finished(false, w.id().protocol_id()))
+        );
+        c.checkpoint(&tx, &permit);
+        assert!(c.read(|fd| eo.receive("text/plain".into(), fd)).is_empty());
+        assert!(c.read(|fd| wo.receive("text/plain".into(), fd)).is_empty());
+        c.sync();
+    });
+    f.recv(&rx);
+    allowed.store(false, Ordering::SeqCst);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.seat.selection().source().is_some());
+    allowed.store(true, Ordering::SeqCst);
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}

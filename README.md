@@ -9,7 +9,7 @@ The exact original license files remain in this repository, including the
 Chromium, sommelier and APSL notices that apply to their corresponding
 source modules.
 
-This is an incremental port with an **experimental no-DRM executable**, not a complete desktop compositor. Checked
+This is a development port with a common runtime and **experimental native DRM startup**, not yet a qualified complete desktop compositor. Checked
 modules implement the embedded-window frame queue, buffer and fence
 lifetimes, native Linux SHM, surface mapping and commit state, sub-surface
 hierarchy, presentation tracking, Toolkit event-loop fence watches, original
@@ -33,8 +33,11 @@ The original headless backend provides virtual outputs, XDG toplevels, SHM,
 and frame callbacks, not a rendered desktop. The integrated owner is tested
 through real inherited Wayland client sockets; the named runtime socket
 and physical display session have not been tested in the cloud environment.
-The executable intentionally rejects the currently unintegrated native
-DRM, login, demo and trusted shell-control startup modes.
+Native startup uses the existing libseat/DRM/GBM/EGL/KMS backend and must
+complete initial output configuration before publishing socket readiness.
+It is not yet tested on physical DRM hardware; login, demo and trusted
+shell-control modes remain unavailable. Lock is not advertised without
+authentication readiness. See [transactional core](docs/architecture/transactional-core.md) for the architecture and remaining verification gates.
 
 The locked dependency metadata requires at least Rust 1.89. The verified
 build uses Rust 1.101.0; the exact minimum supported compiler has not been

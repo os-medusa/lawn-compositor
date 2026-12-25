@@ -166,4 +166,18 @@ fn source_multi_output_work_areas_and_windows_follow_display_identity() {
     assert_eq!(w.state().restore_bounds(), Rect::new(140, 75, 400, 300));
     assert_eq!(manager.output_bounds(), Rect::new(0, 0, 960, 540));
     assert_eq!(manager.output_areas()[0].scale, 2.0);
+
+    // Removing every applied output must not resurrect the old synthetic
+    // geometry, and reconnecting must restore real output identity.
+    let mut last = display.applied().unwrap();
+    display.clear_applied(last.topology_generation);
+    assert!(manager.output_areas().is_empty());
+    assert!(manager.output_bounds().is_empty());
+    assert!(manager.work_area().is_empty());
+    assert!(manager.output_for_new_window().is_empty());
+    assert!(manager.output_bounds_for(&w).is_empty());
+    last.revision += 1;
+    assert!(display.install_applied(last, None));
+    assert_eq!(manager.output_bounds(), Rect::new(0, 0, 960, 540));
+    assert_eq!(manager.output_areas().len(), 1);
 }

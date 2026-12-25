@@ -162,6 +162,8 @@ pub struct WindowManager {
     remembered: RefCell<HashMap<(String, String), RememberedPlacement>>,
     shell_metadata: RefCell<HashMap<SurfaceId, ShellWindowMetadata>>,
     metadata_observers: RefCell<HashMap<SurfaceId, ObserverId>>,
+    // Normal XDG presentation before private desktop metadata overrides it.
+    desktop_restore: RefCell<HashMap<SurfaceId, (FocusPolicy, bool, bool)>>,
     hidden_docks: RefCell<HashSet<u64>>,
     maximized_outputs: RefCell<Vec<Rect>>,
     output_scale: Cell<OutputScale>,
@@ -224,6 +226,7 @@ impl WindowManager {
             remembered: RefCell::default(),
             shell_metadata: RefCell::default(),
             metadata_observers: RefCell::default(),
+            desktop_restore: RefCell::default(),
             hidden_docks: RefCell::default(),
             maximized_outputs: RefCell::default(),
             output_scale: Cell::default(),
@@ -504,13 +507,6 @@ impl WindowManager {
         *self.displays_changed.borrow_mut() = manager.displays_changed.connect(move |_| {
             let weak = weak.clone();
             let binding = binding.clone();
-            if binding
-                .upgrade()
-                .and_then(|manager| manager.applied())
-                .is_none_or(|applied| applied.logical_displays.is_empty())
-            {
-                return;
-            }
             dispatcher.mutate_when_idle(move |tree| {
                 if let (Some(manager), Some(display)) = (weak.upgrade(), binding.upgrade()) {
                     if manager
@@ -563,9 +559,16 @@ impl WindowManager {
         let Some(display) = self.display_manager() else {
             return;
         };
-        let Some(applied) = display.applied().filter(|a| !a.logical_displays.is_empty()) else {
+        let Some(applied) = display.applied() else {
+            self.notify_outputs_changed(t);
             return;
         };
+        if applied.logical_displays.is_empty() {
+            // Keep previous placement history for reconnection, but expose
+            // an empty topology immediately. No synthetic physical output.
+            self.notify_outputs_changed(t);
+            return;
+        }
         self.follow_displays(t);
         for w in self.windows() {
             if !self.has_window(&w) {
@@ -615,7 +618,6 @@ impl WindowManager {
     pub fn output_bounds(&self) -> Rect {
         self.display_manager()
             .map(|display| display.desktop_bounds())
-            .filter(|bounds| !bounds.is_empty())
             .unwrap_or_else(|| self.output.get())
     }
     pub fn output_bounds_for_window(&self, window: Option<&Window>) -> Rect {
@@ -646,12 +648,13 @@ impl WindowManager {
                     }
                 }
             }
-            if let Some(logical) = logical.or_else(|| match window {
-                Some(w) => display.display_for_rect(w.bounds()),
-                None => display.primary_display(),
-            }) {
-                return logical.bounds;
-            }
+            return logical
+                .or_else(|| match window {
+                    Some(w) => display.display_for_rect(w.bounds()),
+                    None => display.primary_display(),
+                })
+                .map(|logical| logical.bounds)
+                .unwrap_or_default();
         }
         self.output.get()
     }
@@ -670,14 +673,13 @@ impl WindowManager {
             return self.output_bounds_for(&active);
         }
         if let Some(display) = self.display_manager() {
-            if let Some(output) = self
+            return self
                 .seat
                 .as_ref()
                 .and_then(|seat| display.display_at(seat.cursor_position()))
                 .or_else(|| display.primary_display())
-            {
-                return output.bounds;
-            }
+                .map(|output| output.bounds)
+                .unwrap_or_default();
         }
         self.output.get()
     }
@@ -692,10 +694,13 @@ impl WindowManager {
         )
     }
     pub fn work_area(&self) -> Rect {
-        self.display_manager()
-            .and_then(|display| display.primary_display())
-            .map(|logical| self.zoned_work_area(&logical))
-            .unwrap_or_else(|| self.work.get())
+        match self.display_manager() {
+            Some(display) => display
+                .primary_display()
+                .map(|logical| self.zoned_work_area(&logical))
+                .unwrap_or_default(),
+            None => self.work.get(),
+        }
     }
     pub fn set_output_bounds(&self, t: &mut SurfaceHierarchy, output: Rect) {
         if self.output.replace(output) != output {
@@ -725,7 +730,7 @@ impl WindowManager {
         if let Some(logical) = self.logical_for_output(output) {
             return self.zoned_work_area(&logical);
         }
-        if output == self.output.get() {
+        if self.display_manager().is_none() && output == self.output.get() {
             self.work.get()
         } else {
             Rect::default()
@@ -740,14 +745,17 @@ impl WindowManager {
                 false,
             );
         }
-        if output != self.output.get() {
+        if self.display_manager().is_some() || output != self.output.get() {
             return Rect::default();
         }
         self.zones.borrow().apply(output).intersected(output)
     }
     pub fn output_areas(&self) -> Vec<OutputArea> {
-        if let Some(applied) = self.display_manager().and_then(|display| display.applied()) {
-            let areas: Vec<_> = applied
+        if let Some(display) = self.display_manager() {
+            let Some(applied) = display.applied() else {
+                return vec![];
+            };
+            return applied
                 .logical_displays
                 .into_iter()
                 .filter(|logical| !logical.bounds.is_empty())
@@ -759,9 +767,6 @@ impl WindowManager {
                     primary: logical.primary,
                 })
                 .collect();
-            if !areas.is_empty() {
-                return areas;
-            }
         }
         let bounds = self.output.get();
         if bounds.is_empty() {
@@ -885,7 +890,7 @@ impl WindowManager {
                 hidden,
             );
         }
-        if output != self.output.get() {
+        if self.display_manager().is_some() || output != self.output.get() {
             return Rect::default();
         }
         self.zones
@@ -920,13 +925,47 @@ impl WindowManager {
             .window_for_surface(t, surface)
             .filter(|w| w.root_surface() == Some(surface))
         {
+            if matches!(metadata.role, WindowRole::Normal | WindowRole::Desktop) {
+                self.desktop_restore
+                    .borrow_mut()
+                    .entry(surface)
+                    .or_insert_with(|| (w.focus_policy(), w.is_resizable(), w.is_decorated()));
+            }
             self.apply_shell_metadata(t, &w, &metadata);
             if metadata.role != WindowRole::Sheet && metadata.has_position {
                 w.set_client_position(t, metadata.position);
             }
         }
     }
+    /// Release an explicit private cutefish_shell metadata claim while
+    /// retaining the surface's ordinary XDG role and its mapped window.
+    pub fn release_desktop_metadata(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        let restore = self.desktop_restore.borrow_mut().remove(&surface);
+        let metadata = self.shell_metadata(surface);
+        self.clear_shell_metadata(t, surface);
+        let Some((focus, resizable, decorated)) = restore else {
+            return;
+        };
+        if !metadata.is_some_and(|metadata| {
+            matches!(metadata.role, WindowRole::Normal | WindowRole::Desktop)
+        }) {
+            return;
+        }
+        if let Some(w) = self
+            .window_for_surface(t, surface)
+            .filter(|w| w.root_surface() == Some(surface))
+        {
+            w.set_role(t, WindowRole::Normal);
+            w.set_focus_policy(focus);
+            w.set_resizable(resizable);
+            w.set_decorated(t, decorated);
+            w.set_panel_behavior(t, PanelBehavior::default());
+            w.set_protected_from_control(false);
+            w.set_edge_reach(0);
+        }
+    }
     pub fn clear_shell_metadata(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        self.desktop_restore.borrow_mut().remove(&surface);
         self.shell_metadata.borrow_mut().remove(&surface);
         if let Some(id) = self.metadata_observers.borrow_mut().remove(&surface) {
             t.remove_surface_observer(surface, id);
@@ -940,6 +979,12 @@ impl WindowManager {
     ) {
         w.set_role(t, metadata.role);
         w.set_focus_policy(metadata.focus_policy);
+        if metadata.focus_policy == FocusPolicy::NoFocus {
+            self.activation().deactivate(t, w);
+            if self.keyboard_grab().is_some_and(|grab| grab.id() == w.id()) {
+                self.release_keyboard_grab(t);
+            }
+        }
         w.set_panel_behavior(t, metadata.panel_behavior);
         w.set_protected_from_control(metadata.protected_from_control);
         w.set_edge_reach(metadata.edge_reach);
@@ -1436,7 +1481,19 @@ impl WindowManager {
                 }
             }
         }
-        if let Some(metadata) = root.and_then(|id| self.shell_metadata(id)) {
+        if let Some((surface, metadata)) =
+            root.and_then(|id| self.shell_metadata(id).map(|m| (id, m)))
+        {
+            if matches!(metadata.role, WindowRole::Normal | WindowRole::Desktop) {
+                self.desktop_restore.borrow_mut().insert(
+                    surface,
+                    (
+                        w.focus_policy(),
+                        w.is_resizable(),
+                        init.decorated && !w.is_popup(),
+                    ),
+                );
+            }
             self.apply_shell_metadata(t, &w, &metadata);
         }
         self.stacking.add(&w);

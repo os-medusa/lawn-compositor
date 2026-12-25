@@ -143,11 +143,17 @@ impl SceneOutputDrawHost {
 }
 impl OutputDrawHost for SceneOutputDrawHost {
     fn begin_frame(&mut self, sample_time: i64) -> bool {
+        !matches!(
+            self.plan_frame(sample_time),
+            super::frame_plan::FramePlan::Idle
+        )
+    }
+    fn plan_frame(&mut self, sample_time: i64) -> super::frame_plan::FramePlan {
         let Some(binding) = self.binding.borrow().clone() else {
-            return false;
+            return super::frame_plan::FramePlan::Idle;
         };
         let model = binding.model();
-        binding.begin_frame(
+        binding.plan_frame(
             &self.scene,
             sample_time,
             self.callbacks
@@ -159,6 +165,12 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 .as_ref()
                 .is_some_and(|pending| pending(&model.name)),
         )
+    }
+    fn dispatch_callbacks_only(&mut self, _sample_time: i64) -> bool {
+        self.binding
+            .borrow()
+            .as_ref()
+            .is_some_and(|binding| binding.dispatch_callbacks_only().is_ok())
     }
     fn render_attempt(
         &mut self,

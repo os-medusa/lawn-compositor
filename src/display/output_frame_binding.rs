@@ -6,6 +6,7 @@ use crate::{
     backend::drm::{
         drm_output_frames::OutputFrameEvent,
         drm_output_runtime::{DrmOutputRuntime, WeakDrmOutputRuntime},
+        frame_plan::{FrameDemand, FramePlan},
     },
     compositor::{fence_watch::SurfaceDispatcher, output::Output, sub_surface::SurfaceHierarchy},
     render::{
@@ -172,15 +173,43 @@ impl OutputFrameBinding {
         content_pending: bool,
         capture_pending: bool,
     ) -> bool {
+        !matches!(
+            self.plan_frame(scene, sample_ns, content_pending, capture_pending),
+            FramePlan::Idle
+        )
+    }
+
+    /// The immutable decision contains separate callback, presentation,
+    /// scene, producer and capture demand. It is made before EGL work.
+    pub fn plan_frame(
+        &self,
+        scene: &Scene,
+        sample_ns: i64,
+        content_pending: bool,
+        capture_pending: bool,
+    ) -> FramePlan {
         self.compositor
             .frame_started()
             .emit(sample_ns as f64 / 1_000_000.);
         let model = self.model.borrow().clone();
-        scene.has_damage(&render_context(&model, 0))
-            || self
-                .compositor
-                .read(|tree| tree.awaits_frame(model.logical_bounds(), content_pending))
-            || capture_pending
+        let (callbacks, presentation_feedback) = self
+            .compositor
+            .read(|tree| tree.frame_demands(model.logical_bounds()));
+        FrameDemand {
+            scene_damage: scene.has_damage(&render_context(&model, 0)),
+            callbacks,
+            presentation_feedback,
+            producer: content_pending,
+            capture: capture_pending,
+        }
+        .plan(false)
+    }
+
+    pub fn dispatch_callbacks_only(&self) -> io::Result<()> {
+        let viewport = self.model.borrow().logical_bounds();
+        let now_ms = now_in_milliseconds();
+        self.compositor
+            .mutate(|tree| tree.complete_frame_callbacks_for_output(viewport, now_ms))
     }
 
     fn prepare(

@@ -152,6 +152,9 @@ pub(super) struct XdgSurface {
     manager: Weak<WindowManager>,
     server: Weak<Server<ProtocolState>>,
     has_role_object: Cell<bool>,
+    initial_commit_received: Cell<bool>,
+    acknowledged: Cell<bool>,
+    committed_buffer: Cell<bool>,
 }
 impl XdgSurface {
     fn configure_serial(&self) -> u32 {
@@ -173,6 +176,9 @@ impl XdgSurface {
         self.shell.set_kill_callback(None);
         self.shell.clear_role(t);
         self.has_role_object.set(false);
+        self.initial_commit_received.set(false);
+        self.acknowledged.set(false);
+        self.committed_buffer.set(false);
     }
 }
 pub(super) struct Popup {
@@ -563,10 +569,23 @@ impl Dispatch<base::XdgWmBase, ()> for ProtocolState {
                 let Some(manager) = wm.manager.upgrade() else {
                     return;
                 };
+                if state.surfaces.read(|t| {
+                    t.surface(root)
+                        .is_some_and(|s| s.has_contents() || s.has_pending_attached_buffer())
+                }) {
+                    r.post_error(
+                        base::Error::InvalidSurfaceState,
+                        "surface already has attached content",
+                    );
+                    return;
+                }
                 let dispatcher = state.surfaces.clone();
-                let Some(Some(shell)) =
-                    state.mutate_surfaces(|t| ShellSurface::new(t, dispatcher, &manager, root))
-                else {
+                let Some(Some(shell)) = state.mutate_surfaces(|t| {
+                    if !t.reserve_xdg_surface(root) {
+                        return None;
+                    }
+                    ShellSurface::new(t, dispatcher, &manager, root)
+                }) else {
                     return;
                 };
                 if let Ok(credentials) = client.get_credentials(display) {
@@ -579,6 +598,9 @@ impl Dispatch<base::XdgWmBase, ()> for ProtocolState {
                     manager: Rc::downgrade(&manager),
                     server: wm.server.clone(),
                     has_role_object: Cell::new(false),
+                    initial_commit_received: Cell::new(false),
+                    acknowledged: Cell::new(false),
+                    committed_buffer: Cell::new(false),
                 });
                 wm.members.borrow_mut().push(Rc::downgrade(&x));
                 state.xdg_surfaces.insert(native.id(), x);
@@ -736,7 +758,6 @@ impl Dispatch<xs::XdgSurface, ()> for ProtocolState {
                     let binding = Popup::new(&x, &native);
                     x.has_role_object.set(true);
                     state.xdg_popups.insert(native.id(), binding);
-                    state.mutate_surfaces(|t| x.shell.configure_popup(t));
                 } else {
                     let binding = Popup::new(&x, &native);
                     binding.waiting_positioner.replace(Some(p));
@@ -750,10 +771,10 @@ impl Dispatch<xs::XdgSurface, ()> for ProtocolState {
                 width,
                 height,
             } => {
-                if width < 0 || height < 0 {
+                if width <= 0 || height <= 0 {
                     r.post_error(
                         xs::Error::InvalidSize,
-                        "window geometry must not have a negative size",
+                        "window geometry must have positive size",
                     );
                 } else {
                     x.shell.set_geometry(client_rect(left, top, width, height));
@@ -765,6 +786,8 @@ impl Dispatch<xs::XdgSurface, ()> for ProtocolState {
                         xs::Error::InvalidSerial,
                         "the serial was never sent, or has already been superseded",
                     );
+                } else {
+                    x.acknowledged.set(true);
                 }
             }
             _ => {}
@@ -780,9 +803,12 @@ impl Dispatch<xs::XdgSurface, ()> for ProtocolState {
                     .borrow_mut()
                     .retain(|member| !member.ptr_eq(&identity));
             }
-            state
-                .surfaces
-                .mutate_when_idle(move |t| x.shell.shutdown(t));
+            state.surfaces.mutate_when_idle(move |t| {
+                if let Some(root) = x.shell.root_surface() {
+                    t.release_xdg_surface(root);
+                }
+                x.shell.shutdown(t);
+            });
         }
     }
 }
@@ -1005,6 +1031,42 @@ pub enum ParentlessPopupResult {
     Dismissed,
 }
 impl ProtocolState {
+    /// Wire validation occurs before consuming pending state or waiting on a fence.
+    pub(super) fn validate_xdg_commit(&self, id: SurfaceId) -> bool {
+        let Some(x) = self
+            .xdg_surfaces
+            .values()
+            .find(|x| x.shell.root_surface() == Some(id))
+        else {
+            return true;
+        };
+        let Ok(resource) = x.resource.upgrade() else {
+            return false;
+        };
+        if !x.has_role_object.get() || !x.shell.has_role() {
+            resource.post_error(xs::Error::NotConstructed, "xdg_surface is missing a role");
+            return false;
+        }
+        let attachment = self
+            .surfaces
+            .read(|t| t.surface(id).and_then(|s| s.pending_attachment()));
+        if attachment == Some(true) {
+            if !x.initial_commit_received.get() || !x.acknowledged.get() {
+                resource.post_error(
+                    xs::Error::UnconfiguredBuffer,
+                    "initial configure has not been acknowledged",
+                );
+                return false;
+            }
+            x.committed_buffer.set(true);
+        } else if attachment == Some(false) && x.committed_buffer.replace(false) {
+            x.initial_commit_received.set(false);
+            x.acknowledged.set(false);
+        } else {
+            x.initial_commit_received.set(true);
+        }
+        true
+    }
     pub(super) fn check_xdg_surface_destroy(&self, id: SurfaceId) {
         for x in self
             .xdg_surfaces
@@ -1086,6 +1148,8 @@ impl ProtocolState {
             }
         }
         p.pending_seat.replace(None);
+        // Existing custom parentless popup adoption is the protocol-specific initial handshake.
+        x.initial_commit_received.set(true);
         self.mutate_surfaces(|t| x.shell.configure_popup(t));
         ParentlessPopupResult::Adopted
     }

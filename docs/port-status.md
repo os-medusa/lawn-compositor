@@ -3408,3 +3408,22 @@ The dock cursor integration fixture likewise settles the source entry slide
 before testing real pointer focus; native cursor policy is unchanged.
 Shell-window drawn bounds and status-item protocol fixtures also advance
 the actual source entry animation before testing visible geometry and input.
+
+## Transactional core integration — first development checkpoint
+
+This checkpoint keeps stage 270 as the source baseline. It does not certify a
+physical GPU, a complete graphical session, or stable release readiness.
+
+| Boundary | Integrated behavior | Regression suite |
+|---|---|---|
+| Session / backend | Shared runtime, native seat and initial DRM readiness; no false ready marker | headless_backend, session, native entry smoke |
+| Wayland / XDG | Explicit role/configure and synchronized subsurface transactions; exact current damage distinct from upload debt | sub_surface, shell_surface, xdg_shell_protocol, surface_scene |
+| Output frame scheduling | Explicit idle/callback-only/present plans; discarded presentation on lost flip, real verified recovery and full repaint debt | drm_framebuffer |
+| Security / shell | Session-epoch grants, actual authorization boundaries, named logical output placement, status-item quotas | data_control_protocol, private_shell_protocol, status_items_view, wm_display_manager |
+| XWayland | Owned readiness and generation, selection restoration; actual live test is opt-in | xwayland_session_clipboard and XWayland unit tests |
+| Validation | Pinned toolkit source and native dependency CI, positive/negative smoke gates | docs/validation.md |
+
+Local software Mesa and synthetic KMS are useful executable evidence, not
+physical modesetting proof. Named Unix socket restrictions on the development
+executor block the positive entrypoint and live XWayland smoke locally; CI
+requires those positive tests and does not silently skip them.

@@ -237,6 +237,15 @@ impl OwnerState {
         self.source.borrow().clone()
     }
     pub(super) fn owner_gone(&self, ctl: &SelectionController) {
+        // NONE can be the delayed completion of our own relinquish during
+        // session isolation. If the Seat has already restored a native
+        // source and there is no imported (or importing) proxy, NONE is
+        // not a replacement source and must not invalidate its export.
+        // Imported sources, including a pending TARGETS discovery, still
+        // retire on external owner loss.
+        if self.source.borrow().is_none() && ctl.source().is_some() {
+            return;
+        }
         self.next();
         self.retire(ctl);
     }
@@ -648,6 +657,28 @@ mod tests {
 #[cfg(test)]
 mod owner_tests {
     use super::*;
+    #[test]
+    fn owner_loss_retires_import_but_not_a_native_export() {
+        let owner = OwnerState::default();
+        let controller = SelectionController::new();
+        let receive: Rc<Receive> = Rc::new(|_, _, _| {});
+        let importing = owner.discover(&controller, &receive, 0).unwrap();
+        let generation = owner.generation();
+        owner.owner_gone(&controller);
+        assert_ne!(owner.generation(), generation);
+        assert!(!owner.install_if_current(&importing, &controller));
+
+        let local = crate::clipboard::stored_source::StoredSource::new();
+        let source = local.data_source();
+        assert!(controller.set_source(Some(source.clone())));
+        let OwnerAction::Export { generation, .. } = owner.changed(&controller, |_| {}) else {
+            panic!("native source must export");
+        };
+        owner.owner_gone(&controller);
+        assert_eq!(owner.generation(), generation);
+        assert!(Rc::ptr_eq(&controller.source().unwrap(), &source));
+    }
+
     #[test]
     fn isolation_cancels_and_rediscovery_never_exports_restored_proxy() {
         let owner = Rc::new(OwnerState::default());

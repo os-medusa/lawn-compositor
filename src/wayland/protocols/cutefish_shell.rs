@@ -113,13 +113,12 @@ impl ShellSurface {
         }
     }
     fn output_bounds(&self) -> Rect {
-        // Source WindowManager no-display-manager fallback. A named
-        // logical output requires the actual DisplayManager; do not
-        // fabricate name aliases from the fallback output.
-        self.manager
-            .upgrade()
-            .and_then(|m| m.output_areas().first().map(|a| a.bounds))
-            .unwrap_or_default()
+        let Some(manager) = self.manager.upgrade() else {
+            return Rect::default();
+        };
+        let name = self.metadata.borrow().output_name.clone();
+        let outputs = manager.output_areas();
+        select_output(&outputs, &name).unwrap_or_default()
     }
     fn place_on_output(&self, t: &mut SurfaceHierarchy) {
         if self.metadata.borrow().role != WindowRole::Desktop {
@@ -127,16 +126,38 @@ impl ShellSurface {
         }
         let output = self.output_bounds();
         let mut metadata = self.metadata.borrow_mut();
-        if output.is_empty() || (metadata.has_position && metadata.position == output.top_left()) {
+        if output.is_empty() {
+            // Preserve the requested name on hot unplug, but invalidate the
+            // last notification so reconnection sends a fresh work area.
+            self.sent_work_area.set(None);
             return;
         }
-        let placed = metadata.has_position;
+        if metadata.has_position && metadata.position == output.top_left() {
+            return;
+        }
         metadata.position = output.top_left();
         metadata.has_position = true;
         drop(metadata);
-        if placed {
-            self.apply(t);
+        self.sent_work_area.set(None);
+        self.apply(t);
+    }
+    fn set_output(&self, t: &mut SurfaceHierarchy, name: String) -> bool {
+        let Some(manager) = self.manager.upgrade() else {
+            return false;
+        };
+        // An actual named output must be supplied by DisplayManager, not
+        // the synthetic single-output fallback in the headless owner.
+        if manager.display_manager().is_none()
+            || !manager.output_areas().iter().any(|a| a.name == name)
+        {
+            return false;
         }
+        self.metadata.borrow_mut().output_name = name;
+        self.sent_work_area.set(None);
+        self.place_on_output(t);
+        self.apply(t);
+        self.send_work_area();
+        true
     }
     fn send_work_area(&self) {
         let Ok(resource) = self.resource.upgrade() else {
@@ -194,7 +215,7 @@ impl ShellSurface {
                 t.remove_surface_observer(surface, observer);
             }
             if let Some(manager) = manager {
-                manager.clear_shell_metadata(t, surface);
+                manager.release_desktop_metadata(t, surface);
             }
         }
     }
@@ -237,7 +258,7 @@ impl Drop for ShellSurface {
                     t.remove_surface_observer(surface, observer);
                 }
                 if let Some(manager) = manager.upgrade() {
-                    manager.clear_shell_metadata(t, surface);
+                    manager.release_desktop_metadata(t, surface);
                 }
             });
         }
@@ -384,12 +405,12 @@ impl Dispatch<surface::CutefishShellSurfaceV1, ShellGlobalData> for ProtocolStat
                 state.mutate_surfaces(|t| binding.activate(t));
             }
             surface::Request::SetOutput { name } => {
-                // Original returns false without an applied DisplayManager
-                // (the currently ported single-output fallback).
-                r.post_error(
-                    surface::Error::InvalidOutput,
-                    format!("unknown logical output {name}"),
-                );
+                if state.mutate_surfaces(|t| binding.set_output(t, name.clone())) != Some(true) {
+                    r.post_error(
+                        surface::Error::InvalidOutput,
+                        format!("unknown logical output {name}"),
+                    );
+                }
             }
         }
     }
@@ -402,5 +423,52 @@ impl Dispatch<surface::CutefishShellSurfaceV1, ShellGlobalData> for ProtocolStat
         if let Some(binding) = state.shell_surfaces.remove(&r.id()) {
             state.surfaces.mutate_when_idle(move |t| binding.detach(t));
         }
+    }
+}
+
+fn select_output(outputs: &[crate::wm::window_manager::OutputArea], name: &str) -> Option<Rect> {
+    if !name.is_empty() {
+        return outputs
+            .iter()
+            .find(|output| output.name == name)
+            .map(|o| o.bounds);
+    }
+    outputs
+        .iter()
+        .find(|output| output.primary)
+        .or_else(|| outputs.first())
+        .map(|o| o.bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wm::window_manager::OutputArea;
+
+    #[test]
+    fn selects_primary_and_retains_explicit_output_identity() {
+        let left = OutputArea {
+            name: "DP-1".into(),
+            bounds: Rect::new(-1920, 0, 1920, 1080),
+            work_area: Rect::new(-1920, 32, 1920, 1048),
+            scale: 1.0,
+            primary: false,
+        };
+        let right = OutputArea {
+            name: "eDP-1".into(),
+            bounds: Rect::new(0, 0, 1280, 800),
+            work_area: Rect::new(0, 32, 1280, 768),
+            scale: 1.0,
+            primary: true,
+        };
+        let outputs = [left.clone(), right.clone()];
+        assert_eq!(select_output(&outputs, ""), Some(right.bounds));
+        assert_eq!(select_output(&outputs, "DP-1"), Some(left.bounds));
+        assert_eq!(select_output(&[right.clone()], "DP-1"), None);
+        assert_eq!(select_output(&[], ""), None);
+        assert_eq!(
+            select_output(&[left.clone(), right], "DP-1"),
+            Some(left.bounds)
+        );
     }
 }

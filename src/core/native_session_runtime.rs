@@ -49,6 +49,7 @@ pub struct NativeSessionRuntime {
     subscriptions: RefCell<Vec<Subscription>>,
     head_subscriptions: RefCell<Vec<Subscription>>,
     capture_owner: RefCell<Option<Weak<crate::core::capture_runtime::CaptureRuntime>>>,
+    stopped: Cell<bool>,
 }
 impl NativeSessionRuntime {
     pub fn attach(
@@ -82,6 +83,7 @@ impl NativeSessionRuntime {
             subscriptions: RefCell::default(),
             head_subscriptions: RefCell::default(),
             capture_owner: Default::default(),
+            stopped: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
         this.context
@@ -149,8 +151,9 @@ impl NativeSessionRuntime {
                     if let Some(this) = weak.upgrade() {
                         let session = this.context.session.clone();
                         let output = output.clone();
+                        let epoch = session.transition_epoch();
                         this.context.compositor.mutate_when_idle(move |tree| {
-                            session.notify_output_presented_in_tree(tree, &output)
+                            session.notify_output_presented_for_epoch_in_tree(tree, &output, epoch)
                         });
                     }
                 });
@@ -237,12 +240,21 @@ impl NativeSessionRuntime {
     }
     pub fn lock_for_power(&self) -> io::Result<()> {
         self.context.compositor.mutate(|tree| {
-            self.context.session.request_lock_in_tree(tree);
+            // Already-blocked sessions can complete their secure transition,
+            // but never report successful locking when no auth owner exists.
+            if !self.context.session.is_blocked()
+                && !self.context.session.request_lock_in_tree(tree)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Lock unavailable: no trusted authentication owner",
+                ));
+            }
             if let Some(secure) = self.context.session.secure_container() {
                 secure.finish_transition();
             }
-        })?;
-        Ok(())
+            Ok(())
+        })?
     }
     pub fn retire_closing(&self) {
         self.context.scene.retire_closing();
@@ -255,10 +267,31 @@ impl NativeSessionRuntime {
             if head.output.runtime.last_presented_secure() {
                 let id = head.output.binding.model().display_id;
                 let session = self.context.session.clone();
+                let epoch = session.transition_epoch();
                 self.context.compositor.mutate_when_idle(move |tree| {
-                    session.notify_output_presented_in_tree(tree, &id)
+                    session.notify_output_presented_for_epoch_in_tree(tree, &id, epoch)
                 });
             }
+        }
+    }
+    pub fn stop(&self) {
+        if self.stopped.replace(true) {
+            return;
+        }
+        self.context.scene.root().set_change_callback(None);
+        if let Some(sync) = &self.context.scene_sync {
+            sync.stop();
+        }
+        self.head_subscriptions.borrow_mut().clear();
+        self.subscriptions.borrow_mut().clear();
+        if let Some(input) = &self.context.input_backend {
+            input.set_active(false);
+        }
+        if let Some(boost) = self.boost.upgrade() {
+            boost.set_active(false);
+        }
+        for head in self.outputs.heads() {
+            head.output.runtime.disable();
         }
     }
     fn seat_active_changed(&self, active: bool) {
@@ -286,10 +319,7 @@ impl NativeSessionRuntime {
 }
 impl Drop for NativeSessionRuntime {
     fn drop(&mut self) {
-        self.context.scene.root().set_change_callback(None);
-        for head in self.outputs.heads() {
-            head.output.runtime.disable();
-        }
+        self.stop();
     }
 }
 

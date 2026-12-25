@@ -53,6 +53,7 @@ struct Fake {
     has: Cell<bool>,
     enrolled: Cell<bool>,
     running: Cell<bool>,
+    fingerprint_attempt: Cell<Option<super::auth_backend::FingerprintAttempt>>,
 }
 impl Fake {
     fn call(&self, s: &str) {
@@ -109,7 +110,8 @@ impl AuthBackend for Fake {
     fn check_fingerprint_enrollment(&self, _: &str) {
         self.call("enrollment");
     }
-    fn start_fingerprint(&self, _: &str) {
+    fn start_fingerprint(&self, _: &str, attempt: super::auth_backend::FingerprintAttempt) {
+        self.fingerprint_attempt.set(Some(attempt));
         self.running.set(true);
         self.call("reader_start")
     }
@@ -281,8 +283,12 @@ fn fingerprint_lock_only_enrollment_change_wakes_and_fallback() {
     b.emit(BackendEvent::Failed(String::new()));
     assert!(b.running.get());
     assert_eq!(b.count("reader_start"), 4);
-    b.emit(BackendEvent::FingerprintSucceeded);
-    b.emit(BackendEvent::FingerprintSucceeded);
+    b.emit(BackendEvent::FingerprintSucceeded(
+        b.fingerprint_attempt.get().unwrap(),
+    ));
+    b.emit(BackendEvent::FingerprintSucceeded(
+        b.fingerprint_attempt.get().unwrap(),
+    ));
     assert_eq!(b.count("accept"), 1);
 }
 #[test]
@@ -291,7 +297,9 @@ fn five_mismatches_disable_reader_and_leave_password_available() {
     let (e, _s) = watch(&c);
     c.start();
     for _ in 0..5 {
-        b.emit(BackendEvent::FingerprintNoMatch);
+        b.emit(BackendEvent::FingerprintNoMatch(
+            b.fingerprint_attempt.get().unwrap(),
+        ));
     }
     assert!(c.fingerprint_locked_out());
     assert!(!b.running.get());
@@ -302,7 +310,9 @@ fn five_mismatches_disable_reader_and_leave_password_available() {
             .count(),
         5
     );
-    b.emit(BackendEvent::FingerprintSucceeded);
+    b.emit(BackendEvent::FingerprintSucceeded(
+        b.fingerprint_attempt.get().unwrap(),
+    ));
     assert!(!c.succeeded());
     c.user_active();
     assert!(!b.running.get());
@@ -561,8 +571,11 @@ fn screen_input_policy_picker_and_clock_follow_controller_without_unlocking_disp
     assert!(screen.appearance().password_collapsed);
     assert!(!screen.appearance().reader_animated);
     screen.set_blocked(true);
+    c.start();
     assert!(screen.appearance().reader_animated);
-    b.emit(BackendEvent::FingerprintNoMatch);
+    b.emit(BackendEvent::FingerprintNoMatch(
+        b.fingerprint_attempt.get().unwrap(),
+    ));
     assert!(!screen.appearance().password_collapsed);
     assert!(!screen.unlock_key(0xff0d, false));
     c.set_password_required(false);
@@ -633,4 +646,31 @@ fn picker_arrows_return_escape_and_tile_activation_follow_original_auth_ui() {
     c.authenticate("fixture".into());
     a.set_picker_open(true);
     assert!(!a.picker_open());
+}
+
+#[test]
+fn fingerprint_requires_current_live_lock_attempt_not_sleep_or_login() {
+    let (b, c) = Fake::pair(Mode::Lock, true);
+    let unrelated = super::auth_backend::FingerprintAttempt::fresh();
+    b.emit(BackendEvent::FingerprintSucceeded(unrelated));
+    assert!(!c.succeeded());
+    c.start();
+    let old = b.fingerprint_attempt.get().unwrap();
+    c.set_sleeping(true);
+    b.emit(BackendEvent::FingerprintSucceeded(old));
+    assert!(!c.succeeded());
+    c.set_sleeping(false);
+    let current = b.fingerprint_attempt.get().unwrap();
+    assert_ne!(old, current);
+    b.emit(BackendEvent::FingerprintNoMatch(old));
+    b.emit(BackendEvent::FingerprintSucceeded(old));
+    assert!(!c.succeeded());
+    assert!(!c.fingerprint_locked_out());
+    b.emit(BackendEvent::FingerprintSucceeded(current));
+    assert!(c.succeeded());
+
+    let (b, login) = Fake::pair(Mode::Login, true);
+    login.start();
+    b.emit(BackendEvent::FingerprintSucceeded(current));
+    assert!(!login.succeeded());
 }

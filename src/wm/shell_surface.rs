@@ -21,7 +21,7 @@ use super::{
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
-        sub_surface::{SurfaceHierarchy, SurfaceId},
+        sub_surface::{SurfaceHierarchy, SurfaceId, XdgRoleKind},
         surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
     },
     scene::window_animation::WindowAnimation,
@@ -216,14 +216,13 @@ impl ShellSurface {
         if self.has_role() || self.retired.get() {
             return false;
         }
-        let Some(surface) = self
-            .root_surface()
-            .filter(|id| t.surface(*id).is_some() && !t.has_role(*id))
-        else {
+        let Some(surface) = self.root_surface().filter(|id| t.surface(*id).is_some()) else {
             return false;
         };
+        if !t.claim_xdg_role(surface, XdgRoleKind::Toplevel) {
+            return false;
+        }
         self.role.set(Role::Toplevel);
-        t.set_has_other_role(surface, true);
         true
     }
     pub fn clear_role(&self, t: &mut SurfaceHierarchy) {
@@ -556,10 +555,7 @@ impl ShellSurface {
         if self.has_role() || self.retired.get() || self.this.ptr_eq(&parent.this) {
             return false;
         }
-        let Some(surface) = self
-            .root_surface()
-            .filter(|id| t.surface(*id).is_some() && !t.has_role(*id))
-        else {
+        let Some(surface) = self.root_surface().filter(|id| t.surface(*id).is_some()) else {
             return false;
         };
         let mut ancestor = Some(parent.clone());
@@ -569,9 +565,11 @@ impl ShellSurface {
             }
             ancestor = p.popup_parent();
         }
+        if !t.claim_xdg_role(surface, XdgRoleKind::Popup) {
+            return false;
+        }
         self.role.set(Role::Popup);
         self.popup_dismissed.set(false);
-        t.set_has_other_role(surface, true);
         self.popup_parent.replace(Rc::downgrade(parent));
         if !parent
             .child_popups
@@ -648,6 +646,7 @@ impl ShellSurface {
     }
     pub fn configure_popup(&self, t: &mut SurfaceHierarchy) {
         if self.role() == Role::Popup && self.popup_configure_callback.borrow().is_some() {
+            self.initial_configure_sent.set(true);
             self.send_popup_configure(t, self.popup_bounds.get(), false);
         }
     }
@@ -1355,10 +1354,16 @@ impl SurfaceObserver for ShellSurface {
             }
             let has = t.surface(id).is_some_and(|s| s.has_contents());
             if self.role() == Role::Popup {
-                if has && !self.popup_mapped.get() {
-                    self.map_popup(t);
-                } else if !has && self.popup_mapped.get() {
+                if !has && self.popup_mapped.get() {
+                    // Unmapping takes priority over initial configure. A
+                    // compositor-internal popup may never have a wire
+                    // configure callback, but it must release its grab.
                     self.unmap_popup(t);
+                    self.reset_configure_state(t);
+                } else if !has && !self.initial_configure_sent.get() {
+                    self.configure_popup(t);
+                } else if has && !self.popup_mapped.get() {
+                    self.map_popup(t);
                 } else if self.popup_mapped.get() {
                     self.update_popup_position(t);
                 }

@@ -21,6 +21,7 @@ pub struct HeadlessBackend {
     clock: Rc<Timer>,
     repaint: RefCell<Option<Subscription>>,
     generation: Cell<u64>,
+    running: Cell<bool>,
     pub about_to_present: Signal<()>,
 }
 impl HeadlessBackend {
@@ -34,6 +35,7 @@ impl HeadlessBackend {
             clock: Timer::new(ev),
             repaint: RefCell::default(),
             generation: 0.into(),
+            running: Cell::new(false),
             about_to_present: Signal::default(),
         })
     }
@@ -57,6 +59,9 @@ impl HeadlessBackend {
             .collect()
     }
     pub fn start_clock(self: &Rc<Self>) {
+        if self.running.replace(true) {
+            return;
+        }
         self.clock.set_single_shot(true);
         let weak = Rc::downgrade(self);
         let subscription = self.compositor.read(|tree| {
@@ -75,16 +80,27 @@ impl HeadlessBackend {
         });
         self.request_frame();
     }
+    pub fn stop_clock(&self) {
+        self.running.set(false);
+        self.repaint.take();
+        self.clock.stop();
+    }
     pub fn request_frame(&self) {
         // Source coalesces requests without moving the already armed due time.
-        if !self.clock.is_active() {
+        if self.running.get() && !self.clock.is_active() {
             let _ = self.clock.start_with(Duration::from_millis(16));
         }
     }
     fn present(&self) {
+        if !self.running.get() {
+            return;
+        }
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         self.about_to_present.emit(());
+        if !self.running.get() {
+            return;
+        }
         if self
             .compositor
             .mutate(|tree| tree.frame_submitted_all(generation))

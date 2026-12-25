@@ -568,3 +568,48 @@ fn source_mirror_destinations_share_first_mode_pixels_and_each_acknowledge_prese
             .all(|out| out.pixel_size == Size::new(1440, 2160))
     );
 }
+
+#[test]
+fn unavailable_lock_and_previous_phase_or_unknown_head_cannot_certify() {
+    use lawn_compositor::compositor::fence_watch::SurfaceDispatcher;
+    let f = Fixture::new(SessionState::Active);
+    let s = &f.session;
+    let tree = SurfaceDispatcher::new(f._main.event_loop().clone());
+    s.set_outputs(vec![output("a", 0), output("b", 16)]);
+    s.set_lock_available(false);
+    assert!(!s.request_lock());
+    assert_eq!(s.state(), SessionState::Active);
+    s.set_lock_available(true);
+    assert!(s.request_lock());
+    let locking = s.transition_epoch();
+    tree.mutate(|t| {
+        s.notify_output_presented_for_epoch_in_tree(t, "bogus", locking);
+        s.notify_output_presented_for_epoch_in_tree(t, "a", locking);
+        assert_eq!(s.state(), SessionState::Locking);
+        s.notify_output_presented_for_epoch_in_tree(t, "b", locking);
+    })
+    .unwrap();
+    assert_eq!(s.state(), SessionState::Locked);
+    assert!(s.request_unlock());
+    let unlocking = s.transition_epoch();
+    tree.mutate(|t| {
+        s.notify_output_presented_for_epoch_in_tree(t, "a", locking);
+        s.notify_output_presented_for_epoch_in_tree(t, "b", locking);
+        assert_eq!(s.state(), SessionState::Unlocking);
+        s.notify_output_presented_for_epoch_in_tree(t, "a", unlocking);
+    })
+    .unwrap();
+    assert_eq!(s.state(), SessionState::Unlocking);
+    s.set_outputs(vec![output("a", 0), output("b", 32)]);
+    tree.mutate(|t| {
+        s.notify_output_presented_for_epoch_in_tree(t, "b", unlocking);
+    })
+    .unwrap();
+    assert_eq!(s.state(), SessionState::Unlocking);
+    let new_topology = s.transition_epoch();
+    tree.mutate(|t| {
+        s.notify_output_presented_for_epoch_in_tree(t, "b", new_topology);
+    })
+    .unwrap();
+    assert_eq!(s.state(), SessionState::Active);
+}

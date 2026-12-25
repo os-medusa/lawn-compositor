@@ -11,6 +11,7 @@ use super::{
     drm_framebuffer::PropertyBlob,
     drm_output_configuration::{ConfigurationRoute, PreparedOutputRequest},
     drm_properties::make_hdr10_metadata,
+    frame_plan::{FrameDemand, FramePlan},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     scanout_controller::{PlaneContent, ScanoutController},
     scene_output_host::CompositedTarget,
@@ -19,7 +20,7 @@ use super::{
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::CursorImage,
-    output_scheduler::{Duration, MILLISECOND, OutputScheduler, Reason, SECOND, Time},
+    output_scheduler::{Duration, OutputScheduler, Reason, SECOND, Time},
     presentation::{PresentationOutput, PresentationSubmission},
     sync_fence::SyncFence,
 };
@@ -65,6 +66,19 @@ pub struct PreparedFrame {
 pub trait OutputDrawHost {
     fn begin_frame(&mut self, _sample_time: Time) -> bool {
         true
+    }
+    /// Plan output work before acquiring any render target. Legacy hosts
+    /// that actually draw retain their original boolean semantics.
+    fn plan_frame(&mut self, sample_time: Time) -> FramePlan {
+        FrameDemand {
+            scene_damage: self.begin_frame(sample_time),
+            ..Default::default()
+        }
+        .plan(false)
+    }
+    /// Complete real client frame callbacks without GPU/KMS work.
+    fn dispatch_callbacks_only(&mut self, _sample_time: Time) -> bool {
+        false
     }
     fn render_attempt(
         &mut self,
@@ -130,6 +144,15 @@ impl PreparedDriverConfiguration {
         self.hdr_blob.as_ref().map_or(0, PropertyBlob::id)
     }
 }
+/// Evidence of what the KMS route is doing; logical enablement is not a
+/// proof that pixels are dark or safely presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteProof {
+    Unknown,
+    ConfirmedDark,
+    Configured,
+}
+
 /// Source DrmOutput frame-state core. Native page-flip callbacks queue the
 /// exact record; the owning main loop calls dispatch_events outside an
 /// output state borrow (including after nested renderer/event processing).
@@ -160,6 +183,8 @@ pub struct DrmOutputFrames {
     completions: u64,
     enabled: bool,
     blanked: bool,
+    route_proof: RouteProof,
+    recovering_flip: bool,
     configuring: bool,
     retiring: bool,
     force_frame: bool,
@@ -222,6 +247,8 @@ impl DrmOutputFrames {
             completions: 0,
             enabled: false,
             blanked: false,
+            route_proof: RouteProof::Unknown,
+            recovering_flip: false,
             configuring: false,
             retiring: false,
             force_frame: true,
@@ -444,6 +471,12 @@ impl DrmOutputFrames {
         self.hdr_failures = 0;
         self.enabled = item.reservation.enabled;
         self.blanked = item.reservation.blanked;
+        self.recovering_flip = false;
+        self.route_proof = if self.enabled {
+            RouteProof::Configured
+        } else {
+            RouteProof::ConfirmedDark
+        };
         if !self.enabled || self.blanked || self.hdr_active() {
             self.hide_cursor();
         }
@@ -593,8 +626,16 @@ impl DrmOutputFrames {
         self.force_frame = true;
         self.schedule_frame(Reason::Scene, false);
     }
+    pub fn route_proof(&self) -> RouteProof {
+        self.route_proof
+    }
     pub fn last_presented_secure(&self) -> bool {
-        !self.enabled || self.blanked || self.frames.last_presented_secure()
+        (self.session_active)()
+            && match self.route_proof {
+                RouteProof::Unknown => false,
+                RouteProof::ConfirmedDark => true,
+                RouteProof::Configured => self.blanked || self.frames.last_presented_secure(),
+            }
     }
     pub fn set_hdr_metadata(&mut self, metadata: Option<u32>) {
         let was_hdr = self.hdr_active();
@@ -665,7 +706,7 @@ impl DrmOutputFrames {
         self.full_repaint_query = query;
     }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
-        if self.retiring || self.blanked {
+        if self.retiring || self.blanked || self.recovering_flip {
             return;
         }
         if matches!(reason, Reason::Startup | Reason::Resume) {
@@ -761,6 +802,8 @@ impl DrmOutputFrames {
                 return false;
             }
             self.frames.resumed_modeset(frame);
+            self.route_proof = RouteProof::Configured;
+            self.recovering_flip = false;
             self.enabled = true;
             self.outstanding.push(frame);
             self.scheduler.submitted(frame);
@@ -778,6 +821,8 @@ impl DrmOutputFrames {
             self.scheduler.suspend();
             return false;
         }
+        self.route_proof = RouteProof::Configured;
+        self.recovering_flip = false;
         self.scheduler.submitted(frame);
         self.events.push(OutputFrameEvent::Drawn {
             frame,
@@ -897,10 +942,22 @@ impl DrmOutputFrames {
             return;
         }
         let compositor_change = std::mem::take(&mut self.compositor_change);
-        let draw = host.begin_frame(self.scheduler.sample_time()) || self.force_frame;
-        if !draw {
-            self.scheduler.skipped(frame);
-            return;
+        let sample_time = self.scheduler.sample_time();
+        let mut plan = host.plan_frame(sample_time);
+        if self.force_frame {
+            plan = plan.force();
+        }
+        match plan {
+            FramePlan::Idle => {
+                self.scheduler.skipped(frame);
+                return;
+            }
+            FramePlan::CallbacksOnly if host.dispatch_callbacks_only(sample_time) => {
+                // No presentation event, GPU draw, or atomic submission.
+                self.scheduler.skipped(frame);
+                return;
+            }
+            FramePlan::CallbacksOnly | FramePlan::Present(_) => {}
         }
         if self.render_frame(frame, false, host) {
             self.force_frame = false;
@@ -916,10 +973,13 @@ impl DrmOutputFrames {
         } else {
             self.discard(frame);
             self.scheduler.failed(frame);
-            if self.hdr_active() {
-                self.force_frame = true;
-                self.note_hdr_failure();
-            }
+            // Rendering may already have updated the renderer's repair
+            // history before the KMS commit failed; the display still owes
+            // the image. Keep debt even without another client commit.
+            self.force_frame = true;
+            self.retry_full_repaint = true;
+            self.scheduler.request(Reason::Scene, true);
+            self.note_hdr_failure();
         }
     }
     fn commit_queued(&mut self) {
@@ -986,12 +1046,20 @@ impl DrmOutputFrames {
             .wrapping_add(event.microseconds / 1000);
         let presented = (self.monotonic && event.microseconds < 1_000_000)
             .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
+        if self.recovering_flip {
+            // Actual matching late event can prove retirement; feedback was
+            // discarded on timeout. Never publish a fake presentation.
+            self.frames.advance_scanout(frame);
+            if self.tokens.is_empty() && self.frames.pending_frame().is_none() {
+                self.finish_recovery();
+            }
+            return;
+        }
         self.finish_flip(frame, time_ms, presented);
     }
     fn finish_flip(&mut self, frame: u64, time_ms: u32, presented: Option<Time>) {
         self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
-        // Source releases the deferred cursor before a queued frame puts its
-        // own flip in flight; a lost-flip timeout takes the same path.
+        // Release deferred cursor only on a matching observed flip.
         if self.tokens.is_empty() {
             if let Some(cursor) = &self.cursor {
                 cursor.borrow_mut().set_flip_pending(false);
@@ -1025,13 +1093,68 @@ impl DrmOutputFrames {
         {
             return;
         }
-        let Some((&frame, &token)) = self.tokens.first_key_value() else {
+        if self.tokens.is_empty() {
             return;
-        };
-        self.source.retire(token);
-        self.tokens.remove(&frame);
-        self.frames.abandon_frame(frame);
-        self.finish_flip(frame, ((self.now)() / MILLISECOND) as u32, None);
+        }
+        if !self.recovering_flip {
+            self.recovering_flip = true;
+            self.route_proof = RouteProof::Unknown;
+            self.frames.withdraw_secure();
+            self.scheduler.suspend();
+            // Feedback is invalidated immediately, but scanout/pending
+            // buffers are retained until KMS confirms a replacement.
+            self.frames.abandon_presentation();
+            if let Some(queued) = self.frames.discard_queued() {
+                self.discard(queued);
+            }
+            for frame in std::mem::take(&mut self.outstanding) {
+                self.events.push(OutputFrameEvent::Discarded { frame });
+            }
+        }
+        if !(self.session_active)() {
+            self.timeout_deadline = None;
+            return;
+        }
+        let retained = self.frames.retained_planes().map(<[PlaneContent]>::to_vec);
+        // A blocking atomic reassertion proves old scanout retirement
+        // without manufacturing a page-flip timestamp. Retain all possible
+        // owners even on error. Retry only while an actual fault is pending.
+        let recovered = retained.as_ref().is_some_and(|planes| {
+            self.controller.commit(
+                planes,
+                true,
+                None,
+                self.mode_blob,
+                None,
+                self.secure_scanout,
+                self.hdr_metadata,
+            )
+        });
+        if recovered {
+            if let Some(frame) = self.frames.pending_frame() {
+                self.frames.advance_scanout(frame);
+            }
+            for token in std::mem::take(&mut self.tokens).into_values() {
+                self.source.retire(token);
+            }
+            self.finish_recovery();
+        } else {
+            self.timeout_deadline = Some((self.now)() + self.flip_timeout);
+        }
+    }
+    fn finish_recovery(&mut self) {
+        self.timeout_deadline = None;
+        self.recovering_flip = false;
+        self.route_proof = RouteProof::Configured;
+        if let Some(cursor) = &self.cursor {
+            cursor.borrow_mut().set_flip_pending(false);
+        }
+        self.force_frame = true;
+        self.retry_full_repaint = true;
+        if self.enabled && (self.session_active)() && !self.blanked {
+            self.scheduler.resume();
+            self.schedule_frame(Reason::Scene, true);
+        }
     }
     /// Source retirement after the entire replacement topology has been
     /// prepared. A failed atomic retire retains all KMS buffer owners.
@@ -1073,6 +1196,8 @@ impl DrmOutputFrames {
     }
     fn finish_reprobe_retirement(&mut self) {
         self.enabled = false;
+        self.route_proof = RouteProof::Unknown;
+        self.recovering_flip = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });
@@ -1098,11 +1223,16 @@ impl DrmOutputFrames {
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });
         }
-        if self.enabled && session_active && self.controller.disable(self.hdr_active().then_some(0))
-        {
-            self.frames.release_scanout_buffers();
-            self.hdr_metadata = None;
-            self.owned_hdr_blob = None;
+        let needs_disable = self.enabled || self.frames.retained_planes().is_some();
+        if needs_disable {
+            self.route_proof = RouteProof::Unknown;
+            if session_active && self.controller.disable(self.hdr_active().then_some(0)) {
+                self.frames.release_scanout_buffers();
+                self.hdr_metadata = None;
+                self.owned_hdr_blob = None;
+                self.route_proof = RouteProof::ConfirmedDark;
+                self.recovering_flip = false;
+            }
         }
         self.hide_cursor();
         self.enabled = false;

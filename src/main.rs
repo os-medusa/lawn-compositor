@@ -1,7 +1,6 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
-//! Source main.cpp startup/teardown for the ported no-DRM shell.
-//! The full native DRM/embedded session entry point is not yet available.
+//! Source main.cpp startup/teardown for native and virtual active sessions.
 // glibc-specific source header, private to the actual compositor binary.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "core/malloc_policy.rs"]
@@ -9,10 +8,11 @@ mod malloc_policy;
 use lawn_compositor::{
     core::{
         compositor_options::CompositorOptions,
-        headless_shell::{HeadlessShell, HeadlessShellDependencies},
         logging::{LogLevel, cf_wayland, set_logging_rules},
         main_loop::MainLoop,
         preferences::preferences_file,
+        runtime::RuntimeBuilder,
+        session_runtime::RuntimeDependencies,
     },
     display::display_preferences::DisplayPreferences,
     input::input_method_settings::InputMethodSettings,
@@ -104,15 +104,9 @@ fn notify_ready(ready: Option<File>) -> io::Result<()> {
 fn run() -> io::Result<i32> {
     initialize_process();
     let args: Vec<String> = std::env::args().collect();
-    let options = CompositorOptions::parse(&args, false)
+    let options = CompositorOptions::parse(&args, true)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid compositor options"))?;
     let ready = adopt_ready_fd(options.ready_fd);
-    if !options.no_drm {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Native DRM session startup is not yet integrated; use --no-drm for the headless port",
-        ));
-    }
     let signal = match create_signal_fd() {
         Ok(fd) => Some(Rc::new(fd)),
         Err(error) => {
@@ -136,19 +130,22 @@ fn run() -> io::Result<i32> {
         option_env!("CUTEFISH_PORTAL_BACKEND")
             .unwrap_or("/usr/libexec/xdg-desktop-portal-cutefish"),
     );
-    let shell = Rc::new(HeadlessShell::new(HeadlessShellDependencies {
-        options: &options,
-        event_loop: main.event_loop(),
-        input_method_settings: Rc::new(InputMethodSettings::new(None, vec![])),
-        secure_settings: &preferences_file("services"),
-        compositor_settings: &preferences_file("compositor"),
-        shell_settings: &preferences_file("shell"),
-        appearance_bus: lawn_toolkit::base::dbus::Connection::session().ok(),
-        dependency_bindir: bindir,
-        portal_backend: portal,
-        instance: &instance,
-        persistent_keys: &prefs.persistent_keys(),
-    })?);
+    let shell = Rc::new(
+        RuntimeBuilder::new(RuntimeDependencies {
+            options: &options,
+            event_loop: main.event_loop(),
+            input_method_settings: Rc::new(InputMethodSettings::new(None, vec![])),
+            secure_settings: &preferences_file("services"),
+            compositor_settings: &preferences_file("compositor"),
+            shell_settings: &preferences_file("shell"),
+            appearance_bus: lawn_toolkit::base::dbus::Connection::session().ok(),
+            dependency_bindir: bindir,
+            portal_backend: portal,
+            instance: &instance,
+            persistent_keys: &prefs.persistent_keys(),
+        })
+        .build()?,
+    );
     shell.listen_and_start()?;
     let mut watch = None;
     if let Some(fd) = signal {
@@ -174,7 +171,8 @@ fn run() -> io::Result<i32> {
     }
     cf_wayland().log(LogLevel::Info, |log| {
         log.append(&format!(
-            "lawn-compositor started (no DRM), WAYLAND_DISPLAY={}",
+            "lawn-compositor started ({}), WAYLAND_DISPLAY={}",
+            shell.backend_name(),
             shell.wayland.server.socket_name()
         ));
     });

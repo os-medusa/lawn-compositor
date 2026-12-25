@@ -39,6 +39,12 @@ pub struct SubSurfaceEntry {
     pub position: Point,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum XdgRoleKind {
+    Toplevel,
+    Popup,
+}
+
 struct SubSurface {
     surface: Option<SurfaceId>,
     parent: Option<SurfaceId>,
@@ -81,6 +87,8 @@ struct HierarchySurface {
     surface: Surface,
     role: Option<SubSurfaceId>,
     had_subsurface_role: bool,
+    xdg_role: Option<XdgRoleKind>,
+    xdg_surface_reserved: bool,
     has_other_role: bool,
     pending_layout: Vec<SubSurfaceEntry>,
     cached_layout: Vec<SubSurfaceEntry>,
@@ -106,6 +114,8 @@ impl HierarchySurface {
             surface: Surface::default(),
             role: None,
             had_subsurface_role: false,
+            xdg_role: None,
+            xdg_surface_reserved: false,
             has_other_role: false,
             pending_layout: layout.clone(),
             cached_layout: layout.clone(),
@@ -128,7 +138,7 @@ impl HierarchySurface {
 pub type OutputViewsObserver = dyn Fn(&SurfaceHierarchy);
 
 /// Owns the compositor's surfaces and protocol-role identities. Only commits
-/// through this owner participate in root-wide held request ordering.
+/// through this owner participate in synchronized-group held request ordering.
 #[derive(Default)]
 pub struct SurfaceHierarchy {
     next_surface: u64,
@@ -317,7 +327,7 @@ impl SurfaceHierarchy {
                     surface_node
                         .set_presentation_content(state.surface.presentation_content().cloned());
                 }
-                node.notify_damage(&state.surface.damage_region());
+                node.notify_damage(state.surface.current_commit_damage());
             });
         }
     }
@@ -701,9 +711,40 @@ impl SurfaceHierarchy {
         self.roles.get(&id)?.parent
     }
     pub fn has_role(&self, id: SurfaceId) -> bool {
-        self.surfaces
-            .get(&id)
-            .is_some_and(|s| s.role.is_some() || s.has_other_role)
+        self.surfaces.get(&id).is_some_and(|s| {
+            s.role.is_some()
+                || s.has_other_role
+                || s.had_subsurface_role
+                || s.xdg_role.is_some()
+                || s.xdg_surface_reserved
+        })
+    }
+    pub fn reserve_xdg_surface(&mut self, id: SurfaceId) -> bool {
+        if self.has_role(id) {
+            return false;
+        }
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        s.xdg_surface_reserved = true;
+        true
+    }
+    pub fn release_xdg_surface(&mut self, id: SurfaceId) {
+        if let Some(s) = self.surfaces.get_mut(&id) {
+            s.xdg_surface_reserved = false;
+        }
+    }
+    /// The category survives destruction of its role-specific protocol object.
+    pub fn claim_xdg_role(&mut self, id: SurfaceId, kind: XdgRoleKind) -> bool {
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        if s.had_subsurface_role || s.has_other_role || s.xdg_role.is_some_and(|old| old != kind) {
+            return false;
+        }
+        s.xdg_role = Some(kind);
+        s.has_other_role = true;
+        true
     }
     pub fn set_has_other_role(&mut self, id: SurfaceId, value: bool) {
         if let Some(s) = self.surfaces.get_mut(&id) {
@@ -717,7 +758,12 @@ impl SurfaceHierarchy {
     ) -> Option<SubSurfaceId> {
         if !self.surfaces.contains_key(&child)
             || !self.surfaces.contains_key(&parent)
-            || self.has_role(child)
+            || self.surfaces.get(&child).is_some_and(|s| {
+                s.role.is_some()
+                    || s.has_other_role
+                    || s.xdg_role.is_some()
+                    || s.xdg_surface_reserved
+            })
         {
             return None;
         }
@@ -748,10 +794,8 @@ impl SurfaceHierarchy {
         };
         let p = self.surfaces.get_mut(&parent).expect("live parent");
         p.pending_layout.push(entry);
-        p.cached_layout.push(entry);
-        p.layout.push(entry);
-        self.attach_scene_subsurface(child, parent);
-        self.update_scene_geometry(child);
+        // Creation is pending parent state; a child commit alone cannot publish it.
+        self.detach_scene_node(child);
         self.update_mapping(child);
         Some(id)
     }
@@ -934,7 +978,13 @@ impl SurfaceHierarchy {
         if !s.surface.has_contents() {
             return false;
         }
-        !s.had_subsurface_role || self.parent_surface(id).is_some_and(|p| self.is_mapped(p))
+        !s.had_subsurface_role
+            || self.parent_surface(id).is_some_and(|p| {
+                self.surfaces
+                    .get(&p)
+                    .is_some_and(|parent| parent.layout.iter().any(|e| e.surface == id))
+                    && self.is_mapped(p)
+            })
     }
 
     pub fn effectively_visible(&self, id: SurfaceId) -> bool {
@@ -1010,23 +1060,42 @@ impl SurfaceHierarchy {
         root
     }
 
-    fn oldest_held_commit(&self, root: SurfaceId) -> Option<SurfaceId> {
-        let s = self.surfaces.get(&root)?;
-        let mut oldest = s.held.front().map(|r| (r.sequence, root));
-        for child in s.pending_layout.iter().filter(|e| e.surface != root) {
-            if let Some(id) = self.oldest_held_commit(child.surface) {
-                let seq = self.surfaces[&id]
-                    .held
-                    .front()
-                    .expect("oldest exists")
-                    .sequence;
-                if oldest.is_none_or(|(old, _)| seq < old) {
-                    oldest = Some((seq, id));
-                }
+    fn synchronized_group(&self, mut id: SurfaceId) -> SurfaceId {
+        while self.is_synchronized(id) {
+            let Some(parent) = self.parent_surface(id) else {
+                break;
+            };
+            id = parent;
+        }
+        id
+    }
+
+    /// Traverse only this surface tree; unrelated windows do not contribute
+    /// to each other's readiness scans.
+    fn collect_group_heads(
+        &self,
+        id: SurfaceId,
+        groups: &mut BTreeMap<SurfaceId, (u64, SurfaceId)>,
+    ) {
+        let Some(surface) = self.surfaces.get(&id) else {
+            return;
+        };
+        if let Some(head) = surface.held.front() {
+            let group = self.synchronized_group(id);
+            let old = groups.entry(group).or_insert((head.sequence, id));
+            if head.sequence < old.0 {
+                *old = (head.sequence, id);
             }
         }
-        oldest.map(|(_, id)| id)
+        for child in surface
+            .pending_layout
+            .iter()
+            .filter(|entry| entry.surface != id)
+        {
+            self.collect_group_heads(child.surface, groups);
+        }
     }
+
     pub(super) fn has_held_commits(&self) -> bool {
         self.surfaces.values().any(|s| !s.held.is_empty())
     }
@@ -1132,8 +1201,10 @@ impl SurfaceHierarchy {
             }
             return;
         };
-        let root = self.root_surface(child);
-        if self.oldest_held_commit(root).is_some() {
+        let group = self.synchronized_group(child);
+        let mut groups = BTreeMap::new();
+        self.collect_group_heads(group, &mut groups);
+        if groups.contains_key(&group) {
             self.enqueue(
                 child,
                 Request::CommitBehavior {
@@ -1173,11 +1244,21 @@ impl SurfaceHierarchy {
     }
 
     fn apply_ready_root(&mut self, root: SurfaceId) {
-        while let Some(id) = self.oldest_held_commit(root) {
-            let s = self.surfaces.get_mut(&id).expect("live surface");
-            if !s.held.front_mut().expect("oldest exists").is_ready() {
+        loop {
+            // One ordered queue per synchronized group, not per entire window tree.
+            let mut groups = BTreeMap::new();
+            self.collect_group_heads(root, &mut groups);
+            let mut candidates: Vec<_> = groups.into_values().collect();
+            candidates.sort_unstable();
+            let Some(id) = candidates.into_iter().map(|(_, id)| id).find(|id| {
+                self.surfaces
+                    .get_mut(id)
+                    .and_then(|s| s.held.front_mut())
+                    .is_some_and(HeldCommit::is_ready)
+            }) else {
                 break;
-            }
+            };
+            let s = self.surfaces.get_mut(&id).expect("live surface");
             let request = s.held.pop_front().expect("ready").request;
             match request {
                 Request::CommitBehavior { role, synchronized } => {
@@ -1192,11 +1273,7 @@ impl SurfaceHierarchy {
                     // Preserve positions from the snapshot, not later requests.
                     let live = &s.pending_layout;
                     layout.retain(|entry| live.iter().any(|e| e.surface == entry.surface));
-                    for &entry in live {
-                        if !layout.iter().any(|e| e.surface == entry.surface) {
-                            layout.push(entry);
-                        }
-                    }
+                    // Newly created roles are not retroactive additions to a held commit.
                     s.cached_layout = layout;
                     s.surface.apply_commit(&mut state);
                     if !self.is_synchronized(id) {
@@ -1209,7 +1286,12 @@ impl SurfaceHierarchy {
     }
 
     fn commit_desynchronized(&mut self, id: SurfaceId) {
-        self.commit_surface_hierarchy(self.root_surface(id), false);
+        self.commit_surface_hierarchy(id, false);
+        let mut ancestor = self.parent_surface(id);
+        while let Some(parent) = ancestor {
+            self.update_hit_region(parent);
+            ancestor = self.parent_surface(parent);
+        }
     }
     fn commit_surface_hierarchy(&mut self, id: SurfaceId, mut synchronized: bool) {
         let Some(surface) = self.surfaces.get(&id) else {
@@ -1244,6 +1326,9 @@ impl SurfaceHierarchy {
             for entry in &new {
                 if entry.surface == id {
                     continue;
+                }
+                if !old.iter().any(|previous| previous.surface == entry.surface) {
+                    self.attach_scene_subsurface(entry.surface, id);
                 }
                 let ahead = !self.is_synchronized(entry.surface)
                     && old
@@ -1413,31 +1498,52 @@ impl SurfaceHierarchy {
                     || self.visible_extra(&node, VisibilityUse::OnScreen))
         })
     }
+    /// Separate callback pacing from feedback which requires an actual presentation.
+    pub fn frame_demands(&self, viewport: Rect) -> (bool, bool) {
+        let mut coverage = ViewportCoverage::new(viewport);
+        let mut callbacks = false;
+        let mut feedback = false;
+        for (&id, state) in &self.surfaces {
+            let Some(node) = state.node.as_ref() else {
+                continue;
+            };
+            if !self.is_mapped(id) {
+                continue;
+            }
+            let Some((eligible, pending_feedback)) = node.with(|node| {
+                (
+                    node.parent().is_some()
+                        && node.is_effectively_visible()
+                        && node.absolute_geometry().intersects(viewport),
+                    node.behavior::<SurfaceNode>()
+                        .and_then(|node| node.presentation_content())
+                        .is_some_and(|content| content.is_pending()),
+                )
+            }) else {
+                continue;
+            };
+            let pending_callbacks = state.surface.committed_frame_callback_count() != 0;
+            if eligible
+                && (pending_callbacks || pending_feedback)
+                && (!coverage.covered(node)
+                    || self.visible_extra(node, VisibilityUse::FrameCallbacks))
+            {
+                callbacks |= pending_callbacks;
+                feedback |= pending_feedback;
+                if callbacks && feedback {
+                    break;
+                }
+            }
+        }
+        (callbacks, feedback)
+    }
+
     pub fn awaits_frame(&self, viewport: Rect, producer_pending: bool) -> bool {
         if producer_pending {
             return true;
         }
-        let mut coverage = ViewportCoverage::new(viewport);
-        self.surfaces.iter().any(|(&id, state)| {
-            let Some(node) = state.node.as_ref() else {
-                return false;
-            };
-            self.is_mapped(id)
-                && node
-                    .with(|node| {
-                        node.parent().is_some()
-                            && node.is_effectively_visible()
-                            && node.absolute_geometry().intersects(viewport)
-                            && (state.surface.committed_frame_callback_count() != 0
-                                || node
-                                    .behavior::<SurfaceNode>()
-                                    .and_then(|node| node.presentation_content())
-                                    .is_some_and(|content| content.is_pending()))
-                    })
-                    .unwrap_or(false)
-                && (!coverage.covered(node)
-                    || self.visible_extra(node, VisibilityUse::FrameCallbacks))
-        })
+        let (callbacks, feedback) = self.frame_demands(viewport);
+        callbacks || feedback
     }
     /// Source Compositor::abandonUnsubmittedPresentation per-surface
     /// predicate. Visible content which can belong to a different output
@@ -1500,14 +1606,14 @@ impl SurfaceHierarchy {
             self.frame_submitted(id, generation);
         }
     }
-    pub fn frame_submitted_for_output(&mut self, viewport: Rect, generation: u64) {
+    fn frame_callback_ids_for_output(&self, viewport: Rect) -> Vec<SurfaceId> {
         let mut coverage = ViewportCoverage::new(viewport);
-        let ids: Vec<_> = self
-            .surfaces
+        self.surfaces
             .iter()
             .filter_map(|(&id, state)| {
                 let node = state.node.as_ref()?;
-                (state.surface.committed_frame_callback_count() != 0
+                (self.is_mapped(id)
+                    && state.surface.committed_frame_callback_count() != 0
                     && node
                         .with(|node| {
                             node.parent().is_some()
@@ -1519,9 +1625,19 @@ impl SurfaceHierarchy {
                         || self.visible_extra(node, VisibilityUse::FrameCallbacks)))
                 .then_some(id)
             })
-            .collect();
-        for id in ids {
+            .collect()
+    }
+    pub fn frame_submitted_for_output(&mut self, viewport: Rect, generation: u64) {
+        for id in self.frame_callback_ids_for_output(viewport) {
             self.frame_submitted(id, generation);
+        }
+    }
+    /// Pace current callbacks without assigning a new render generation or claiming presentation feedback.
+    pub fn complete_frame_callbacks_for_output(&mut self, viewport: Rect, time_ms: u32) {
+        for id in self.frame_callback_ids_for_output(viewport) {
+            if let Some(surface) = self.surface_mut(id) {
+                surface.complete_current_frame_callbacks(time_ms);
+            }
         }
     }
     pub fn frame_submitted(&mut self, id: SurfaceId, generation: u64) {

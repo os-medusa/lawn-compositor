@@ -95,6 +95,9 @@ impl SleepLock {
         if self.started.get() {
             return true;
         }
+        if locks && !self.session.lock_available() {
+            return false;
+        }
         self.locks.set(locks);
         let this = self.proxy();
         let Ok(watch) = async_io::block_on(self.manager.on_signal("PrepareForSleep", move |m| {

@@ -21,6 +21,7 @@ pub struct SceneSync {
     input_method: RefCell<Option<Weak<InputMethodGlobals>>>,
     output_globals: RefCell<Vec<OutputId>>,
     updating_output: Cell<bool>,
+    stopped: Cell<bool>,
     timer: Rc<Timer>,
 }
 impl SceneSync {
@@ -37,6 +38,7 @@ impl SceneSync {
             input_method: RefCell::default(),
             output_globals: RefCell::default(),
             updating_output: Cell::new(false),
+            stopped: Cell::new(false),
             timer,
         });
         let weak = Rc::downgrade(&this);
@@ -57,11 +59,20 @@ impl SceneSync {
         self.input_method.replace(input_method.map(Rc::downgrade));
     }
     pub fn schedule(&self) {
-        if !self.timer.is_active() {
+        if !self.stopped.get() && !self.timer.is_active() {
             let _ = self.timer.start();
         }
     }
+    pub fn stop(&self) {
+        self.stopped.set(true);
+        self.timer.stop();
+        self.input_method.take();
+        self.output_globals.borrow_mut().clear();
+    }
     fn sync_scene_to_clients(&self) {
+        if self.stopped.get() {
+            return;
+        }
         let Some(server) = self.server.upgrade() else {
             return;
         };

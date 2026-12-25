@@ -12,7 +12,7 @@ use crate::{
 };
 use lawn_toolkit::base::signal::Subscription;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io,
     os::fd::{AsFd, OwnedFd},
@@ -67,6 +67,7 @@ pub struct DeviceId(u64);
 pub(super) struct SourceBinding {
     reference: ResourceReference,
     data: Rc<DataSource>,
+    authorize: Authorize,
 }
 enum SourceWire {
     Ext(WlWeak<es::ExtDataControlSourceV1>),
@@ -75,10 +76,15 @@ enum SourceWire {
 struct SourceDelegate {
     resource: SourceWire,
     server: Weak<Server<ProtocolState>>,
+    authorize: Authorize,
+    seat: Weak<Seat>,
     data: RefCell<Weak<DataSource>>,
 }
 impl DataSourceDelegate for SourceDelegate {
     fn send(&self, mime: &[u8], fd: OwnedFd) {
+        if !seat_clear(&self.seat) {
+            return;
+        }
         if !self
             .data
             .borrow()
@@ -93,7 +99,10 @@ impl DataSourceDelegate for SourceDelegate {
         macro_rules! send {
             ($r:expr) => {
                 if let Ok(r) = $r.upgrade() {
-                    if let Some(c) = r.client().filter(|c| !server.is_client_destroyed(&c.id())) {
+                    if let Some(c) = r
+                        .client()
+                        .filter(|c| !server.is_client_destroyed(&c.id()) && (self.authorize)(c))
+                    {
                         r.send(mime.to_owned(), fd.as_fd());
                         let _ = server.flush_client(&c.id());
                     }
@@ -155,7 +164,7 @@ impl Offer {
             || !self
                 .controller
                 .upgrade()
-                .is_some_and(|c| c.generation() == self.generation)
+                .is_some_and(|c| !c.is_isolated() && c.generation() == self.generation)
             || !self.formats.iter().any(|f| f == mime)
         {
             return;
@@ -165,6 +174,10 @@ impl Offer {
         }
     }
 }
+fn seat_clear(seat: &Weak<Seat>) -> bool {
+    seat.upgrade()
+        .is_some_and(|s| s.session_gate().is_none_or(|g| !g.restricts_input()))
+}
 enum DeviceWire {
     Ext(WlWeak<ed::ExtDataControlDeviceV1>),
     Wlr(WlWeak<wd::ZwlrDataControlDeviceV1>),
@@ -173,6 +186,9 @@ pub(super) struct Device {
     id: DeviceId,
     resource: DeviceWire,
     server: Weak<Server<ProtocolState>>,
+    authorize: Authorize,
+    seat: Weak<Seat>,
+    finished: Cell<bool>,
     controller: Weak<SelectionController>,
     primary: Weak<SelectionController>,
     lifetime: RefCell<Option<Rc<()>>>,
@@ -187,6 +203,7 @@ impl Device {
         resource: DeviceWire,
         server: Weak<Server<ProtocolState>>,
         seat: Option<Rc<Seat>>,
+        authorize: Authorize,
         primary: bool,
     ) -> Rc<Self> {
         let controller = seat.as_ref().map(|s| s.selection().clone());
@@ -218,6 +235,9 @@ impl Device {
                 id,
                 resource,
                 server,
+                authorize,
+                seat: seat.as_ref().map(Rc::downgrade).unwrap_or_default(),
+                finished: Cell::new(false),
                 controller: controller.as_ref().map(Rc::downgrade).unwrap_or_default(),
                 primary: primary.as_ref().map(Rc::downgrade).unwrap_or_default(),
                 lifetime: RefCell::new(controller.as_ref().map(|_| Rc::new(()))),
@@ -235,7 +255,11 @@ impl Device {
         })
     }
     fn finish(&self) {
+        if self.finished.replace(true) {
+            return;
+        }
         self.lifetime.borrow_mut().take();
+        self.offers.borrow_mut().clear();
         let Some(server) = self.server.upgrade() else {
             return;
         };
@@ -254,15 +278,23 @@ impl Device {
             DeviceWire::Wlr(r) => done!(r),
         }
     }
+    fn access_allowed(&self, client: &Client) -> bool {
+        if !(self.authorize)(client) {
+            self.finish();
+            return false;
+        }
+        !self.finished.get() && seat_clear(&self.seat)
+    }
     fn selection(&self, primary: bool) -> Option<Rc<SelectionController>> {
-        if self.lifetime.borrow().is_none() {
+        if self.lifetime.borrow().is_none() || !seat_clear(&self.seat) {
             return None;
         }
-        if primary {
+        let controller = if primary {
             self.primary.upgrade()
         } else {
             self.controller.upgrade()
-        }
+        };
+        controller.filter(|c| !c.is_isolated())
     }
     fn deliver_all(&self) {
         if self.controller.upgrade().is_none() {
@@ -275,11 +307,7 @@ impl Device {
         }
     }
     fn deliver(&self, primary: bool) {
-        let (Some(server), Some(selection), Some(lifetime)) = (
-            self.server.upgrade(),
-            self.selection(primary),
-            self.lifetime.borrow().clone(),
-        ) else {
+        let Some(server) = self.server.upgrade() else {
             return;
         };
         macro_rules! deliver {
@@ -290,8 +318,20 @@ impl Device {
                 let Some(c) = r.client().filter(|c| !server.is_client_destroyed(&c.id())) else {
                     return;
                 };
+                if !(self.authorize)(&c) {
+                    self.finish();
+                    return;
+                }
+                if self.finished.get() {
+                    return;
+                }
                 let mut native = None;
-                if let Some(source) = selection.source() {
+                // Null is safe to disclose while blocked, and clears a client's
+                // stale selection view. Never create an offer until authorized.
+                if let (Some(selection), Some(lifetime)) =
+                    (self.selection(primary), self.lifetime.borrow().clone())
+                    && let Some(source) = selection.source()
+                {
                     let Ok(o) = c.create_resource::<$offer, DeviceId, ProtocolState>(
                         &server.handle(),
                         1,
@@ -359,7 +399,7 @@ macro_rules! wire {
                 data: &GlobalData,
                 init: &mut DataInit<'_, Self>,
             ) {
-                init.init(r, data.seat);
+                init.init(r, data.clone());
                 if !(data.authorize)(client) {
                     client.kill(
                         display,
@@ -373,22 +413,31 @@ macro_rules! wire {
                 }
             }
         }
-        impl Dispatch<$mgr::$mt, SeatId> for ProtocolState {
+        impl Dispatch<$mgr::$mt, GlobalData> for ProtocolState {
             fn request(
                 state: &mut Self,
                 client: &Client,
                 _: &$mgr::$mt,
                 request: $mgr::Request,
-                data: &SeatId,
+                data: &GlobalData,
                 _: &DisplayHandle,
                 init: &mut DataInit<'_, Self>,
             ) {
                 match request {
                     $mgr::Request::CreateDataSource { id } => {
                         let r = init.init(id, ());
+                        if !(data.authorize)(client) {
+                            return;
+                        }
+                        let Some(seat) = state.seats.get(&data.seat).map(|s| s.seat().clone())
+                        else {
+                            return;
+                        };
                         let delegate = Rc::new(SourceDelegate {
                             resource: SourceWire::$variant(r.downgrade()),
                             server: state.server.clone(),
+                            authorize: data.authorize.clone(),
+                            seat: Rc::downgrade(&seat),
                             data: RefCell::default(),
                         });
                         let source = DataSource::new(delegate.clone());
@@ -398,6 +447,7 @@ macro_rules! wire {
                             SourceBinding {
                                 reference: ResourceReference::new(&r),
                                 data: source,
+                                authorize: data.authorize.clone(),
                             },
                         );
                     }
@@ -409,8 +459,9 @@ macro_rules! wire {
                         let device_id = DeviceId(state.next_control_device);
                         let r = init.init(id, device_id);
                         let model = state.seat_from_resource(&seat).filter(|_| {
-                            seat.client().is_some_and(|c| c.id() == client.id())
-                                && seat.data::<SeatData>().is_some_and(|id| id.0 == *data)
+                            (data.authorize)(client)
+                                && seat.client().is_some_and(|c| c.id() == client.id())
+                                && seat.data::<SeatData>().is_some_and(|id| id.0 == data.seat)
                         });
                         let primary = ($primary)(r.version());
                         let d = Device::new(
@@ -418,6 +469,7 @@ macro_rules! wire {
                             DeviceWire::$variant(r.downgrade()),
                             state.server.clone(),
                             model,
+                            data.authorize.clone(),
                             primary,
                         );
                         state.control_devices.insert(device_id, d.clone());
@@ -430,7 +482,7 @@ macro_rules! wire {
         impl Dispatch<$src::$st, ()> for ProtocolState {
             fn request(
                 state: &mut Self,
-                _: &Client,
+                client: &Client,
                 r: &$src::$st,
                 request: $src::Request,
                 _: &(),
@@ -441,7 +493,7 @@ macro_rules! wire {
                     if let Some(binding) = state
                         .control_sources
                         .get(&r.id())
-                        .filter(|b| b.reference.identifies(r))
+                        .filter(|b| b.reference.identifies(r) && (b.authorize)(client))
                     {
                         if binding.data.used() {
                             r.post_error(
@@ -475,17 +527,18 @@ macro_rules! wire {
                     $dev::Request::SetPrimarySelection { source } => (source, true),
                     _ => return,
                 };
-                let Some(selection) = state
-                    .control_devices
-                    .get(id)
-                    .and_then(|d| d.selection(primary))
-                else {
+                let Some(selection) = state.control_devices.get(id).and_then(|d| {
+                    d.access_allowed(client)
+                        .then(|| d.selection(primary))
+                        .flatten()
+                }) else {
                     return;
                 };
                 let source = match source {
                     Some(native) => {
                         let Some(b) = state.control_sources.get(&native.id()).filter(|b| {
                             b.reference.identifies(&native)
+                                && (b.authorize)(client)
                                 && native.client().is_some_and(|c| c.id() == client.id())
                         }) else {
                             return;
@@ -507,7 +560,7 @@ macro_rules! wire {
         impl Dispatch<$off::$ot, DeviceId> for ProtocolState {
             fn request(
                 state: &mut Self,
-                _: &Client,
+                client: &Client,
                 r: &$off::$ot,
                 request: $off::Request,
                 id: &DeviceId,
@@ -515,13 +568,17 @@ macro_rules! wire {
                 _: &mut DataInit<'_, Self>,
             ) {
                 if let $off::Request::Receive { mime_type, fd } = request {
-                    let offer = state.control_devices.get(id).and_then(|d| {
-                        d.offers
-                            .borrow()
-                            .get(&r.id())
-                            .filter(|o| o.reference.identifies(r))
-                            .cloned()
-                    });
+                    let offer = state
+                        .control_devices
+                        .get(id)
+                        .filter(|d| d.access_allowed(client))
+                        .and_then(|d| {
+                            d.offers
+                                .borrow()
+                                .get(&r.id())
+                                .filter(|o| o.reference.identifies(r))
+                                .cloned()
+                        });
                     if let Some(o) = offer {
                         o.receive(mime_type.as_bytes(), fd);
                     }

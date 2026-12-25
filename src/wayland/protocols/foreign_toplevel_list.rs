@@ -53,6 +53,13 @@ struct Entry {
 }
 pub struct ForeignToplevelList {
     this: Weak<Self>,
+    authorize: Authorize,
+    session: RefCell<
+        Option<(
+            Rc<crate::session::session_controller::SessionController>,
+            crate::session::session_controller::SessionObserverId,
+        )>,
+    >,
     id: u64,
     server: Weak<Server<ProtocolState>>,
     manager: Weak<WindowManager>,
@@ -65,6 +72,56 @@ pub struct ForeignToplevelList {
     handles: RefCell<HashMap<ObjectId, Weak<Entry>>>,
 }
 impl ForeignToplevelList {
+    fn authorized(&self, c: &Client) -> bool {
+        (self.authorize)(c)
+            && self
+                .session
+                .borrow()
+                .as_ref()
+                .is_none_or(|(s, _)| s.allows_capture())
+    }
+    /// Stop existing subscriptions as soon as the owner learns a grant is
+    /// revoked, rather than relying on a client to destroy its resources.
+    pub fn refresh_authorization(&self) {
+        self.revoke_matching(|client| !self.authorized(client));
+    }
+    fn revoke_matching(&self, revoked: impl Fn(&Client) -> bool) {
+        let clients: Vec<_> = self.clients.borrow().values().cloned().collect();
+        for binding in clients {
+            if let Ok(resource) = binding.resource.upgrade() {
+                if resource.client().is_some_and(|client| revoked(&client)) {
+                    if !binding.stopped.replace(true) {
+                        resource.finished();
+                    }
+                }
+            }
+        }
+        let entries: Vec<_> = self.entries.borrow().values().cloned().collect();
+        for entry in entries {
+            entry.handles.borrow_mut().retain(|weak| {
+                if let Ok(resource) = weak.upgrade() {
+                    if resource.client().is_some_and(|client| revoked(&client)) {
+                        self.handles.borrow_mut().remove(&resource.id());
+                        resource.closed();
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+    }
+    pub fn observe_session(
+        self: &Rc<Self>,
+        session: Rc<crate::session::session_controller::SessionController>,
+    ) {
+        if let Some((old, id)) = self.session.take() {
+            old.remove_observer(id);
+        }
+        let observer: Rc<dyn crate::session::session_state::SessionObserver> = self.clone();
+        let id = session.add_observer(&observer);
+        self.session.replace(Some((session, id)));
+        self.refresh_authorization();
+    }
     fn listable(t: &SurfaceHierarchy, w: &Window) -> bool {
         !w.is_popup() && w.role() == WindowRole::Normal && !w.skip_taskbar(t)
     }
@@ -142,6 +199,10 @@ impl ForeignToplevelList {
         let Some(client) = list.client() else {
             return;
         };
+        if !self.authorized(&client) {
+            self.refresh_authorization();
+            return;
+        }
         if server.is_client_destroyed(&client.id()) {
             return;
         }
@@ -220,6 +281,10 @@ impl ForeignToplevelList {
         Some(e.shadowed.clone())
     }
     pub fn source_for(&self, r: &handle::ExtForeignToplevelHandleV1) -> Option<Rc<CaptureSource>> {
+        self.refresh_authorization();
+        if !r.client().is_some_and(|client| self.authorized(&client)) {
+            return None;
+        }
         self.handles
             .borrow()
             .get(&r.id())?
@@ -230,6 +295,9 @@ impl ForeignToplevelList {
         self.clients.borrow().len()
     }
     pub fn shutdown(&self) {
+        if let Some((session, id)) = self.session.take() {
+            session.remove_observer(id);
+        }
         let Some(global) = self.global.borrow_mut().take() else {
             return;
         };
@@ -257,6 +325,7 @@ impl ForeignToplevelList {
         self.entries.borrow().get(&w.id()).cloned()
     }
     fn send_metadata(&self, w: &Window, title: bool) {
+        self.refresh_authorization();
         let Some(e) = self.entry(w) else {
             return;
         };
@@ -267,6 +336,9 @@ impl ForeignToplevelList {
             .filter_map(|h| h.upgrade().ok())
             .collect();
         for r in handles {
+            if !r.client().is_some_and(|client| self.authorized(&client)) {
+                continue;
+            }
             if title {
                 r.title(w.title());
             } else {
@@ -283,6 +355,13 @@ impl ForeignToplevelList {
             .and_then(|e| e.upgrade());
         if let Some(e) = e {
             e.handles.borrow_mut().retain(|h| h.id() != r.id());
+        }
+    }
+}
+impl crate::session::session_state::SessionObserver for ForeignToplevelList {
+    fn on_session_state_changed(&self, state: crate::session::session_state::SessionState) {
+        if state.is_blocked() {
+            self.revoke_matching(|_| true);
         }
     }
 }
@@ -339,6 +418,8 @@ pub fn create_foreign_toplevel_list_global(
         let id = s.next_foreign_toplevel_list;
         let binding = Rc::new_cyclic(|this| ForeignToplevelList {
             this: this.clone(),
+            authorize: authorize.clone(),
+            session: RefCell::default(),
             id,
             server: Rc::downgrade(server),
             manager: Rc::downgrade(manager),
@@ -410,6 +491,10 @@ impl GlobalDispatch<list::ExtForeignToplevelListV1, GlobalData> for ProtocolStat
             .get(&data.id)
             .and_then(Weak::upgrade)
         {
+            if !b.authorized(client) {
+                r.finished();
+                return;
+            }
             let c = Rc::new(ClientBinding {
                 resource: r.downgrade(),
                 stopped: Cell::new(false),

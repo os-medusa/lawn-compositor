@@ -302,7 +302,7 @@ fn original_transient_parent_unmap_and_remap_sequence() {
         b.clear_role(t);
         assert_eq!(b.role(), Role::None);
         assert!(b.window().is_none());
-        assert!(!t.has_role(b.root_surface().unwrap()));
+        assert!(t.has_role(b.root_surface().unwrap()));
     });
 }
 
@@ -362,7 +362,7 @@ fn source_dropping_mapped_shell_reparents_transient_children_and_destroys_window
         c.window().unwrap().transient_parent().unwrap().id(),
         a.window().unwrap().id()
     );
-    f.dispatcher.read(|t| assert!(!t.has_role(id)));
+    f.dispatcher.read(|t| assert!(t.has_role(id)));
 }
 
 fn waiting(shell: &ShellSurface) -> bool {

@@ -383,6 +383,7 @@ pub struct Surface {
     upload_buffer: Option<Rc<dyn SurfaceBuffer>>,
     texture_dirty: bool,
     upload_damage: Region,
+    commit_damage: Region,
     upload_all: bool,
     needs_commit_surface: bool,
     last_commit_attached_buffer: bool,
@@ -432,6 +433,7 @@ impl Default for Surface {
             upload_buffer: None,
             texture_dirty: false,
             upload_damage: Region::default(),
+            commit_damage: Region::default(),
             upload_all: true,
             needs_commit_surface: false,
             last_commit_attached_buffer: false,
@@ -637,6 +639,14 @@ impl Surface {
     pub fn attach(&mut self, buffer: Option<&Rc<dyn SurfaceBuffer>>, offset: Point) {
         self.pending.buffer = Some(BufferAttachment::new(buffer));
         self.pending.basic.offset = offset;
+    }
+
+    /// Some(false) explicitly detaches; None leaves existing content unchanged.
+    pub fn pending_attachment(&self) -> Option<bool> {
+        self.pending
+            .buffer
+            .as_ref()
+            .map(|attachment| attachment.buffer().is_some())
     }
 
     pub fn has_pending_attached_buffer(&self) -> bool {
@@ -949,6 +959,10 @@ impl Surface {
             &self.current.buffer_damage,
         )
     }
+    /// Damage introduced by the latest applied commit, independent of queued uploads.
+    pub fn current_commit_damage(&self) -> &Region {
+        &self.commit_damage
+    }
     pub fn pending_frame_callback_count(&self) -> usize {
         self.pending.frame_callbacks.len()
     }
@@ -986,7 +1000,7 @@ impl Surface {
     }
 
     // The hierarchy snapshots pending state before waiting for an older
-    // commit anywhere in the same subsurface tree.
+    // commit in its synchronized group.
     pub(super) fn take_commit_request(&mut self, synchronized: bool) -> CommitRequest {
         let state = std::mem::take(&mut self.pending);
         self.pending.basic = state.basic.clone();
@@ -1171,6 +1185,11 @@ impl Surface {
                 );
             }
         }
+        self.commit_damage = self.mapping().damage_region(
+            self.buffer_size(),
+            &self.cached.damage,
+            &self.cached.buffer_damage,
+        );
         self.current.damage += std::mem::take(&mut self.cached.damage);
         self.current.buffer_damage += std::mem::take(&mut self.cached.buffer_damage);
         self.current
@@ -1182,11 +1201,13 @@ impl Surface {
                     || self.mapping().crop.is_some()
                     || self.mapping().viewport.is_some()))
         {
-            self.current.damage += Region::from(Rect::from_origin_size(Point::default(), old_size));
-            self.current.damage += Region::from(Rect::from_origin_size(
-                Point::default(),
-                self.content_size(),
-            ));
+            let geometry_damage = Region::from(Rect::from_origin_size(Point::default(), old_size))
+                .united(&Region::from(Rect::from_origin_size(
+                    Point::default(),
+                    self.content_size(),
+                )));
+            self.current.damage += geometry_damage.clone();
+            self.commit_damage += geometry_damage;
         }
         self.cached.full_damage = false;
         self.current.damage = self.damage_region();
@@ -1293,6 +1314,13 @@ impl Surface {
         self.frame_generation = generation;
         self.in_flight_frame_callbacks
             .append(&mut self.current.frame_callbacks);
+    }
+
+    /// Callback-only pacing must not overwrite the generation of an in-flight render.
+    pub(super) fn complete_current_frame_callbacks(&mut self, time_ms: u32) {
+        for callback in std::mem::take(&mut self.current.frame_callbacks) {
+            callback(Some(time_ms));
+        }
     }
 
     pub fn frame_discarded(&mut self, generation: u64) {

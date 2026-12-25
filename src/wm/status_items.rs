@@ -20,6 +20,12 @@ use std::{
     collections::{BTreeMap, VecDeque},
     rc::{Rc, Weak},
 };
+const MAX_OUTSTANDING_CONFIGURES: usize = 128;
+const MAX_REMEMBERED_PLACES: usize = 4096;
+const MAX_ITEMS: usize = 1024;
+const MAX_ITEMS_PER_OWNER: usize = 64;
+pub const MAX_IDENTIFIER_BYTES: usize = 256;
+
 #[derive(Default)]
 pub struct StatusItemClient {
     pub configure: Option<Rc<dyn Fn(i32, i32) -> u32>>,
@@ -41,7 +47,9 @@ pub struct StatusItem {
     position: Cell<Point>,
     serials: RefCell<VecDeque<u32>>,
     configured: Cell<bool>,
+    configure_deferred: Cell<bool>,
     width: Cell<i32>,
+    content_height: Cell<i32>,
     highlight_requested: Cell<bool>,
     highlighted: Cell<bool>,
     highlight_sent: Cell<bool>,
@@ -56,7 +64,11 @@ impl StatusItem {
         owner: String,
         client: StatusItemClient,
     ) -> Option<Rc<Self>> {
-        if items.retired.get() || t.surface(surface).is_none() || t.has_role(surface) {
+        if items.retired.get()
+            || t.surface(surface).is_none()
+            || t.has_role(surface)
+            || !items.can_add(&owner)
+        {
             return None;
         }
         let this = Rc::new_cyclic(|this| Self {
@@ -72,7 +84,9 @@ impl StatusItem {
             position: Cell::default(),
             serials: RefCell::default(),
             configured: Cell::new(false),
+            configure_deferred: Cell::new(false),
             width: Cell::new(0),
+            content_height: Cell::new(0),
             highlight_requested: Cell::new(false),
             highlighted: Cell::new(false),
             highlight_sent: Cell::new(false),
@@ -104,7 +118,7 @@ impl StatusItem {
         self.identifier.borrow().clone()
     }
     pub fn set_identifier(&self, value: String) {
-        if *self.identifier.borrow() == value {
+        if value.len() > MAX_IDENTIFIER_BYTES || *self.identifier.borrow() == value {
             return;
         }
         self.identifier.replace(value);
@@ -157,6 +171,11 @@ impl StatusItem {
         if self.surface().is_none() || items.height() <= 0 {
             return;
         }
+        if self.serials.borrow().len() >= MAX_OUTSTANDING_CONFIGURES {
+            self.configure_deferred.set(true);
+            return;
+        }
+        self.configure_deferred.set(false);
         if let Some(callback) = &self.client.configure {
             let serial = callback(items.height(), items.max_width());
             if serial != 0 {
@@ -170,7 +189,11 @@ impl StatusItem {
             return false;
         };
         serials.drain(..=index);
+        drop(serials);
         self.configured.set(true);
+        if self.configure_deferred.get() {
+            self.configure();
+        }
         true
     }
     pub fn is_configured(&self) -> bool {
@@ -184,7 +207,8 @@ impl StatusItem {
             self.surface().is_some()
                 && self.is_configured()
                 && self.width() > 0
-                && (items.max_width() <= 0 || self.width() <= items.max_width())
+                && self.content_height.get() == items.height()
+                && self.width() <= items.max_width()
         })
     }
     pub fn popup_parent(&self) -> Option<Rc<ShellSurface>> {
@@ -214,7 +238,7 @@ impl StatusItem {
     pub fn screen_rect(&self) -> Rect {
         let Some(items) = self
             .registry()
-            .filter(|_| self.is_placed() && self.surface().is_some())
+            .filter(|_| self.is_placed() && self.is_shown())
         else {
             return Rect::default();
         };
@@ -231,12 +255,28 @@ impl StatusItem {
         }
     }
     pub fn place(&self, t: &mut SurfaceHierarchy, position: Point) {
+        if !self.is_shown() {
+            self.unplace(t);
+            return;
+        }
         let Some((surface, bar)) = self
             .surface()
             .zip(self.registry().and_then(|items| items.bar_surface()))
         else {
             return;
         };
+        let slot = Rect::new(
+            position.x,
+            position.y,
+            self.width(),
+            self.content_height.get(),
+        );
+        let bar_size = t.surface(bar).map(|s| s.content_size()).unwrap_or_default();
+        let bar_bounds = Rect::new(0, 0, bar_size.width, bar_size.height);
+        if !bar_bounds.contains_rect(slot) {
+            self.unplace(t);
+            return;
+        }
         if let Some(role) = self.subsurface.get() {
             if t.role_parent(role) != Some(bar) {
                 self.subsurface.set(None);
@@ -371,7 +411,13 @@ impl SurfaceObserver for StatusItem {
             s.content_size()
         };
         let width = if size.is_empty() { 0 } else { size.width };
-        if self.width.replace(width) != width {
+        let height = if size.is_empty() { 0 } else { size.height };
+        let width_changed = self.width.replace(width) != width;
+        let height_changed = self.content_height.replace(height) != height;
+        if !self.is_shown() && self.is_placed() {
+            self.unplace(t);
+        }
+        if width_changed || height_changed {
             if let Some(items) = self.registry() {
                 items.item_changed();
             }
@@ -422,7 +468,7 @@ pub struct StatusItems {
     manager_observer: Cell<Option<ManagerObserverId>>,
     bar_observer: Cell<Option<ObserverId>>,
     items: RefCell<Vec<Weak<StatusItem>>>,
-    remembered_places: RefCell<BTreeMap<String, usize>>,
+    remembered_places: RefCell<BTreeMap<(String, String), usize>>,
     bar_surface: Cell<Option<SurfaceId>>,
     bar_shell: RefCell<Weak<ShellSurface>>,
     bar_origin: Cell<Point>,
@@ -470,22 +516,31 @@ impl StatusItems {
             .filter_map(Weak::upgrade)
             .collect()
     }
+    fn can_add(&self, owner: &str) -> bool {
+        let items = self.items();
+        items.len() < MAX_ITEMS
+            && items.iter().filter(|item| item.owner() == owner).count() < MAX_ITEMS_PER_OWNER
+    }
     fn add(&self, item: &Rc<StatusItem>) {
         self.items.borrow_mut().insert(0, Rc::downgrade(item));
         self.item_changed();
     }
-    fn place_key(owner: &str, identifier: &str) -> String {
-        format!("{owner}\n{identifier}")
+    fn place_key(owner: &str, identifier: &str) -> (String, String) {
+        (owner.to_owned(), identifier.to_owned())
     }
     fn remove_identity(&self, item: &Weak<StatusItem>, owner: &str, identifier: &str) {
         let mut items = self.items.borrow_mut();
         let Some(index) = items.iter().position(|i| i.ptr_eq(item)) else {
             return;
         };
-        if !identifier.is_empty() {
-            self.remembered_places
-                .borrow_mut()
-                .insert(Self::place_key(owner, identifier), items.len() - index - 1);
+        if !owner.is_empty() && !identifier.is_empty() {
+            let key = Self::place_key(owner, identifier);
+            let mut remembered = self.remembered_places.borrow_mut();
+            // Existing identities retain their location. Bound new
+            // persistent identities so an app cannot grow session memory.
+            if remembered.contains_key(&key) || remembered.len() < MAX_REMEMBERED_PLACES {
+                remembered.insert(key, items.len() - index - 1);
+            }
         }
         items.remove(index);
         drop(items);

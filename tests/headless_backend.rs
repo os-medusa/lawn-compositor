@@ -75,6 +75,25 @@ fn source_headless_ticks_only_on_requested_frames() {
     assert_eq!(frames.get(), 2);
 }
 #[test]
+fn stopped_headless_clock_cannot_deliver_or_rearm_a_frame() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let backend = HeadlessBackend::new(dispatcher.clone(), main.event_loop(), 1);
+    let frames = Rc::new(Cell::new(0));
+    let copy = frames.clone();
+    let _subscription = backend
+        .about_to_present
+        .connect(move |_| copy.set(copy.get() + 1));
+    backend.start_clock();
+    backend.stop_clock();
+    backend.request_frame();
+    dispatcher
+        .mutate(|tree| tree.schedule_repaint(false))
+        .unwrap();
+    run_for(&main, Duration::from_millis(60));
+    assert_eq!(frames.get(), 0);
+}
+#[test]
 fn source_committed_frame_callbacks_restart_idle_clock_without_pixel_damage() {
     let main = MainLoop::new().unwrap();
     let scene = Scene::default();

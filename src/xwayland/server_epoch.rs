@@ -35,6 +35,18 @@ pub struct Notifications {
     pub idle: Box<dyn Fn()>,
     pub background_client: Option<Rc<dyn Fn(i32) -> bool>>,
 }
+/// A reserved display name belongs to the outer session; each child must
+/// separately confirm its own displayfd and XWM handshake.
+#[derive(Default)]
+struct StartupReadiness {
+    displayfd: Cell<bool>,
+    xwm: Cell<bool>,
+}
+impl StartupReadiness {
+    fn confirmed(&self, shell_bound: bool) -> bool {
+        self.displayfd.get() && self.xwm.get() && shell_bound
+    }
+}
 pub struct ServerEpoch {
     weak: std::rc::Weak<Self>,
     options: Options,
@@ -50,7 +62,7 @@ pub struct ServerEpoch {
     deferred: Rc<Timer>,
     pending_error: RefCell<String>,
     idle: RefCell<Option<Rc<IdleMonitor>>>,
-    xwm_ready: Cell<bool>,
+    startup: StartupReadiness,
     ready: Cell<bool>,
     stopping: Cell<bool>,
     notifications: Notifications,
@@ -108,7 +120,7 @@ impl ServerEpoch {
                 deferred,
                 pending_error: Default::default(),
                 idle: Default::default(),
-                xwm_ready: false.into(),
+                startup: StartupReadiness::default(),
                 ready: false.into(),
                 stopping: false.into(),
                 notifications,
@@ -191,7 +203,7 @@ impl ServerEpoch {
                         if !ok {
                             s.defer("XWM initialization failed".into());
                         } else {
-                            s.xwm_ready.set(true);
+                            s.startup.xwm.set(true);
                             s.publish();
                         }
                     }
@@ -225,6 +237,7 @@ impl ServerEpoch {
             Ok(None) => {}
             Ok(Some(d)) => {
                 self.display.replace(d);
+                self.startup.displayfd.set(true);
                 self.read_watch.borrow_mut().take();
                 self.publish();
             }
@@ -233,13 +246,13 @@ impl ServerEpoch {
     fn publish(&self) {
         if self.stopping.get()
             || self.ready.get()
-            || !self.xwm_ready.get()
+            || !self.startup.confirmed(
+                self.client
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|c| c.shell_bound()),
+            )
             || self.display.borrow().is_empty()
-            || !self
-                .client
-                .borrow()
-                .as_ref()
-                .is_some_and(|c| c.shell_bound())
         {
             return;
         }
@@ -348,7 +361,8 @@ impl ServerEpoch {
         self.idle.borrow_mut().take();
         self.pending_error.borrow_mut().clear();
         self.ready.set(false);
-        self.xwm_ready.set(false);
+        self.startup.xwm.set(false);
+        self.startup.displayfd.set(false);
         self.read_watch.borrow_mut().take();
         self.xwm.borrow_mut().take();
         if let Some(c) = self.client.borrow_mut().take() {
@@ -360,5 +374,40 @@ impl ServerEpoch {
 impl Drop for ServerEpoch {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::StartupReadiness;
+
+    #[test]
+    fn every_generation_requires_all_three_handshakes_in_any_order() {
+        // The display name can already be reserved (lazy or restarted).
+        // It never substitutes for this child's successful displayfd parse.
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let gate = StartupReadiness::default();
+            let mut shell_bound = false;
+            assert!(!gate.confirmed(shell_bound));
+            for (i, event) in order.into_iter().enumerate() {
+                match event {
+                    0 => gate.displayfd.set(true),
+                    1 => gate.xwm.set(true),
+                    2 => shell_bound = true,
+                    _ => unreachable!(),
+                }
+                assert_eq!(gate.confirmed(shell_bound), i == 2);
+            }
+        }
+        let restarted = StartupReadiness::default();
+        restarted.xwm.set(true);
+        assert!(!restarted.confirmed(true));
     }
 }

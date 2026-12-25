@@ -109,6 +109,11 @@ impl ScreenSaverService {
         let _ = self.lock_request(None);
     }
     fn lock_request(&self, reply: Option<async_channel::Sender<()>>) -> fdo::Result<()> {
+        if !self.session.lock_available() {
+            return Err(fdo::Error::NotSupported(
+                "Secure lock is unavailable in this session".into(),
+            ));
+        }
         if self.session.state() == SessionState::Locked {
             if let Some(reply) = reply {
                 let _ = reply.try_send(());
@@ -312,6 +317,19 @@ mod after_reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_lock_returns_not_supported_without_changing_session() {
+        let ev = EventLoop::new().unwrap();
+        let session = SessionController::new(None, None, SessionState::Active);
+        session.set_lock_available(false);
+        let saver = ScreenSaverService::new(&ev, session.clone(), None);
+        assert!(matches!(
+            saver.lock_request(None),
+            Err(fdo::Error::NotSupported(_))
+        ));
+        assert_eq!(session.state(), SessionState::Active);
+    }
+
     #[test]
     fn cookie_releases_only_its_authenticated_owner_and_only_once() {
         let ev = EventLoop::new().unwrap();
