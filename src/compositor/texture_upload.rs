@@ -55,6 +55,10 @@ pub(super) fn apply_texture_update(
         return true;
     }
     behavior.set_scanout_buffer(None);
+    if let Some(texture) = buffer.shared_texture() {
+        SurfaceNode::set_texture(node, Some(SurfaceTexture::Texture(texture)));
+        return true;
+    }
     let existing = behavior.texture();
     let size = buffer.size();
     let format = buffer.format();
@@ -63,8 +67,8 @@ pub(super) fn apply_texture_update(
     let mut replacement = None;
     let mut accessed = false;
 
-    // The sealed SurfaceBuffer implementation supplies the validated native
-    // memory only inside the callback while its pool handles SIGBUS.
+    // The sealed SurfaceBuffer implementation supplies validated pixels only
+    // inside the callback: guarded SHM or owned shell bitmap storage.
     let ok = buffer.with_pixel_access(&mut |pixels, len| {
         if pixels.is_null() {
             return;
@@ -73,8 +77,8 @@ pub(super) fn apply_texture_update(
         if let Some(texture) = &existing {
             let texture = texture.texture();
             if texture.size() == size && texture.format() == format {
-                // SAFETY: the sealed SHM buffer validated the range and
-                // holds its native access guard and copy claim throughout.
+                // SAFETY: the sealed buffer validates the range and owns its
+                // access guard or bitmap throughout the callback.
                 uploaded = unsafe {
                     renderer.update_texture(texture, pixels, len, stride, format, &upload.damage)
                 };

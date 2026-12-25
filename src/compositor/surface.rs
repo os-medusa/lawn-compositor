@@ -49,14 +49,18 @@ pub trait SurfaceBuffer: sealed::Sealed {
     fn format(&self) -> PixelFormat;
     fn stride(&self) -> i32;
     /// None for buffers sampled directly by the renderer; Some(false) for a SHM fault.
-    /// Sealed native implementations lend a pointer only while buffer storage
-    /// and SIGBUS recovery are valid. It must not be retained by the callback.
+    /// Sealed native implementations lend a pointer only while owned bitmap
+    /// storage or guarded SHM storage is valid. It must not be retained.
     fn with_pixel_access(&self, read: &mut dyn FnMut(*const u8, usize)) -> Option<bool>;
     fn implicit_fences(&self) -> Vec<SyncFence> {
         Vec::new()
     }
     fn supports_explicit_sync(&self) -> bool {
         false
+    }
+    /// A compositor-owned panel texture, distinct from an imported client DMA-BUF.
+    fn shared_texture(&self) -> Option<Rc<dyn crate::render::texture::Texture>> {
+        None
     }
     fn imported_texture(&self) -> Option<Rc<super::dmabuf_buffer::ImportedTexture>> {
         None

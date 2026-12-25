@@ -541,3 +541,77 @@ fn native_shm_filtered_texture_damage_matches_full_capture_source_case() {
         renderer.cancel_frame();
     }
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn source_shell_panel_texture_reuses_actual_gpu_texture_without_cpu_copy() {
+    use lawn_compositor::{
+        compositor::shell_buffer::ShellPanelBuffer, shell::shell_window_frame::PanelBuffer,
+    };
+    let scene = Scene::default();
+    scene.set_size(Size::new(8, 8));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let surface = tree.create_surface();
+    let (_context, _target, mut renderer) = native_renderer(Size::new(8, 8));
+    let size = Size::new(4, 3);
+    let panel = Rc::new(RefCell::new(PanelBuffer::<GlTexture>::new(size)));
+    let adapter: Rc<dyn SurfaceBuffer> = ShellPanelBuffer::new(panel.clone());
+    attach(&mut tree, surface, &adapter);
+    assert!(!tree.update_surface_texture(surface, &mut renderer));
+    assert!(surface_node(&tree, surface).texture().is_none());
+    let make = |renderer: &mut EglRenderer, pixel: [u8; 4]| -> Rc<GlTexture> {
+        let bytes = pixel.repeat((size.width * size.height) as usize);
+        // SAFETY: exact initialized tight RGBA pixels stay live through synchronous upload.
+        let texture = unsafe {
+            renderer.create_texture(
+                size,
+                bytes.as_ptr(),
+                bytes.len(),
+                size.width * 4,
+                PixelFormat::Rgba8888,
+            )
+        }
+        .unwrap();
+        Rc::from(texture.downcast::<GlTexture>().ok().unwrap())
+    };
+    let red = make(&mut renderer, [255, 0, 0, 255]);
+    panel.borrow_mut().set_texture(red.clone());
+    attach(&mut tree, surface, &adapter);
+    assert!(tree.update_surface_texture(surface, &mut renderer));
+    let texture = surface_node(&tree, surface).texture().unwrap();
+    let actual = texture.texture().downcast_ref::<GlTexture>().unwrap();
+    assert!(std::ptr::eq(actual, red.as_ref()));
+    assert_eq!(actual.name(), red.name());
+    let image = renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(image.pixel(1, 1), 0xffff0000);
+    let blue = make(&mut renderer, [0, 0, 255, 255]);
+    panel.borrow_mut().set_texture(blue.clone());
+    attach(&mut tree, surface, &adapter);
+    assert!(tree.update_surface_texture(surface, &mut renderer));
+    let texture = surface_node(&tree, surface).texture().unwrap();
+    let actual = texture.texture().downcast_ref::<GlTexture>().unwrap();
+    assert!(std::ptr::eq(actual, blue.as_ref()));
+    assert_eq!(actual.name(), blue.name());
+    assert!(!adapter.buffer().is_released());
+    let image = renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(image.pixel(1, 1), 0xff0000ff);
+}
+#[test]
+fn source_shell_bitmap_buffer_converts_to_owned_premultiplied_pixels() {
+    use lawn_compositor::compositor::shell_buffer::ShellBitmapBuffer;
+    let scene = Scene::default();
+    scene.set_size(Size::new(8, 8));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let surface = tree.create_surface();
+    let (_context, _target, mut renderer) = native_renderer(Size::new(8, 8));
+    let mut bitmap = Bitmap::new(3, 2, Format::Rgba8888Premultiplied);
+    for chunk in bitmap.bits_mut().chunks_exact_mut(4) {
+        chunk.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    let buffer: Rc<dyn SurfaceBuffer> = ShellBitmapBuffer::new(bitmap);
+    assert_eq!(buffer.format(), PixelFormat::Bgra8888);
+    attach(&mut tree, surface, &buffer);
+    assert!(tree.update_surface_texture(surface, &mut renderer));
+    let image = renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(image.pixel(1, 1), 0xffff0000);
+}

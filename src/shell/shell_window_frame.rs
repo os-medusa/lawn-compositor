@@ -22,7 +22,7 @@ pub struct PanelBuffer<Texture> {
     texture: Option<Rc<Texture>>,
 }
 impl<Texture> PanelBuffer<Texture> {
-    fn new(size: Size) -> Self {
+    pub fn new(size: Size) -> Self {
         Self {
             size,
             texture: None,
@@ -34,7 +34,7 @@ impl<Texture> PanelBuffer<Texture> {
     pub fn texture(&self) -> Option<Rc<Texture>> {
         self.texture.clone()
     }
-    fn set_texture(&mut self, texture: Rc<Texture>) {
+    pub fn set_texture(&mut self, texture: Rc<Texture>) {
         self.texture = Some(texture);
     }
 }

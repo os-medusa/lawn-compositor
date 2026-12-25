@@ -2248,3 +2248,14 @@ surface and embedded-window integration are still pending.
 The host supplies the actual FrameClients and consumes geometry updates.
 Concrete native DockIcon/ShellWindow paint, pointer grabs, strut-settle timer
 and restore-target handoff remain pending.
+
+## Stage 162 — Source shell PanelBuffer and BitmapBuffer in native Surface
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_window.cpp (PanelBuffer and BitmapBuffer) | src/compositor/shell_buffer.rs; src/shell/shell_window_frame.rs | Actual native SurfaceBuffer adapter shares the existing frame PanelBuffer identity/texture, retains source storage and never exposes CPU pixels or scanout for a panel. Owned bitmap buffer converts to source premultiplied ARGB32 and lends scoped BGRA pixels. |
+| src/compositor/surface.cpp (updateTexture shared texture path) | src/compositor/surface.rs; src/compositor/texture_upload.rs | Original direct texture sampling without upload or CPU readback for a compositor-owned panel, distinct from the existing DMA-BUF/scanout path. Missing panel texture clears as source; guarded SHM path unchanged. |
+| Source panel and bitmap rendering | tests/surface_texture.rs | Actual native Mesa GLES shared texture pointer/name identity, reattaching replaced texture on the same panel and real captured red/blue pixels; owned bitmap conversion and actual captured pixels, existing SHM regressions. |
+
+This connects real GPU textures to the native scene, not the still-pending
+GPUI EmbeddedWindow/PanelTexture producer or physical DRM device.
