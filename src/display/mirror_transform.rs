@@ -25,7 +25,7 @@ impl MirrorTransform {
     }
     fn rotate(self, p: PointF) -> PointF {
         match self.rotation {
-            DisplayRotation::Normal => p,
+            DisplayRotation::Normal | DisplayRotation::Unknown(_) => p,
             DisplayRotation::Rotate90 => PointF::new(p.y, 1. - p.x),
             DisplayRotation::Rotate180 => PointF::new(1. - p.x, 1. - p.y),
             DisplayRotation::Rotate270 => PointF::new(1. - p.y, p.x),
@@ -33,7 +33,7 @@ impl MirrorTransform {
     }
     fn unrotate(self, p: PointF) -> PointF {
         match self.rotation {
-            DisplayRotation::Normal => p,
+            DisplayRotation::Normal | DisplayRotation::Unknown(_) => p,
             DisplayRotation::Rotate90 => PointF::new(1. - p.y, p.x),
             DisplayRotation::Rotate180 => PointF::new(1. - p.x, 1. - p.y),
             DisplayRotation::Rotate270 => PointF::new(p.y, 1. - p.x),

@@ -34,7 +34,7 @@ fn opposite(edge: LayoutEdge) -> LayoutEdge {
         LayoutEdge::Top => LayoutEdge::Bottom,
         LayoutEdge::Right => LayoutEdge::Left,
         LayoutEdge::Bottom => LayoutEdge::Top,
-        LayoutEdge::Left => LayoutEdge::Right,
+        LayoutEdge::Left | LayoutEdge::Unknown(_) => LayoutEdge::Right,
     }
 }
 fn normalized_offset(
@@ -69,6 +69,7 @@ fn child_origin(
         LayoutEdge::Right => (x + i64::from(parent.width), y + o),
         LayoutEdge::Bottom => (x + o, y + i64::from(parent.height)),
         LayoutEdge::Left => (x - i64::from(child.width), y + o),
+        LayoutEdge::Unknown(_) => (x, y),
     }
 }
 pub fn resolve(

@@ -249,7 +249,7 @@ impl DisplayPreferences {
                 ("preferredPort", text(&display.port_key)),
                 ("mode", mode_to_json(&request.mode)),
                 ("scale120", number(request.scale.numerator() as i32)),
-                ("rotation", number(request.rotation as i32)),
+                ("rotation", number(request.rotation.raw() as i32)),
             ]);
             if let Some(color) = request.color {
                 monitor.insert(
@@ -273,7 +273,7 @@ impl DisplayPreferences {
                     object([
                         ("display", text(key_for_id(hardware, &placement.display))),
                         ("parent", text(key_for_id(hardware, &placement.parent))),
-                        ("edge", number(placement.edge as i32)),
+                        ("edge", number(placement.edge.raw() as i32)),
                         ("offset", number(placement.offset)),
                     ])
                 })

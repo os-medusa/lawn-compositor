@@ -8,6 +8,7 @@ pub mod core;
 pub mod decoration;
 pub mod display;
 pub mod input;
+pub mod ipc;
 pub mod render;
 pub mod scene;
 pub mod session;

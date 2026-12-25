@@ -97,7 +97,7 @@ impl DisplayTransform {
         let w = f64::from(self.native_size.width);
         let h = f64::from(self.native_size.height);
         match self.rotation {
-            DisplayRotation::Normal => p,
+            DisplayRotation::Normal | DisplayRotation::Unknown(_) => p,
             DisplayRotation::Rotate90 => PointF::new(p.y, h - p.x),
             DisplayRotation::Rotate180 => PointF::new(w - p.x, h - p.y),
             DisplayRotation::Rotate270 => PointF::new(w - p.y, p.x),
@@ -107,7 +107,7 @@ impl DisplayTransform {
         let w = f64::from(self.native_size.width);
         let h = f64::from(self.native_size.height);
         match self.rotation {
-            DisplayRotation::Normal => p,
+            DisplayRotation::Normal | DisplayRotation::Unknown(_) => p,
             DisplayRotation::Rotate90 => PointF::new(h - p.y, p.x),
             DisplayRotation::Rotate180 => PointF::new(w - p.x, h - p.y),
             DisplayRotation::Rotate270 => PointF::new(p.y, w - p.x),

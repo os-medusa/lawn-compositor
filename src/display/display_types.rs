@@ -26,13 +26,32 @@ impl DisplayId {
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u32)]
 pub enum DisplayRotation {
     #[default]
-    Normal = 0,
-    Rotate90 = 1,
-    Rotate180 = 2,
-    Rotate270 = 3,
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    /// C++ accepts a raw integer on IPC. Preserve it safely until the
+    /// original transaction validator reports the appropriate error.
+    Unknown(u32),
+}
+impl DisplayRotation {
+    pub fn from_wire(value: u32) -> Self {
+        Self::try_from(value).unwrap_or(Self::Unknown(value))
+    }
+    pub fn raw(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Rotate90 => 1,
+            Self::Rotate180 => 2,
+            Self::Rotate270 => 3,
+            Self::Unknown(value) => value,
+        }
+    }
+    pub fn is_valid(self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
 }
 impl TryFrom<u32> for DisplayRotation {
     type Error = ();
@@ -270,13 +289,30 @@ impl HardwareSnapshot {
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u32)]
 pub enum LayoutEdge {
     Top,
     #[default]
     Right,
     Bottom,
     Left,
+    Unknown(u32),
+}
+impl LayoutEdge {
+    pub fn from_wire(value: u32) -> Self {
+        Self::try_from(value).unwrap_or(Self::Unknown(value))
+    }
+    pub fn raw(self) -> u32 {
+        match self {
+            Self::Top => 0,
+            Self::Right => 1,
+            Self::Bottom => 2,
+            Self::Left => 3,
+            Self::Unknown(value) => value,
+        }
+    }
+    pub fn is_valid(self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
 }
 impl TryFrom<u32> for LayoutEdge {
     type Error = ();

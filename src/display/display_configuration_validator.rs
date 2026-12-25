@@ -106,8 +106,13 @@ pub fn validate_extended(
                 vec![request.display.clone()],
             );
         }
-        // Source unknown raw rotation is rejected by DisplayRotation::try_from
-        // before construction; Rust requests cannot carry an invalid enum.
+        if !request.rotation.is_valid() {
+            return failure(
+                UnsupportedProperty,
+                "The requested rotation is unknown",
+                vec![request.display.clone()],
+            );
+        }
         if request.rotation != DisplayRotation::Normal
             && !display.capabilities.test_flag(DisplayCapability::Rotation)
         {
@@ -178,7 +183,15 @@ pub fn validate_extended(
             vec![requested.primary.clone()],
         );
     }
-    // Likewise unknown raw placement edges cannot enter this typed request.
+    for placement in &requested.placements {
+        if !placement.edge.is_valid() {
+            return failure(
+                InvalidLayout,
+                "A placement names an unknown edge",
+                vec![placement.display.clone()],
+            );
+        }
+    }
     let layout = display_layout::resolve(
         &requested.primary,
         &logical_sizes,

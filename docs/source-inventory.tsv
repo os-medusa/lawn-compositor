@@ -269,8 +269,8 @@ src/input/xkb_tracker.cpp	implemented	src/input/xkb_tracker.rs — native xkbcom
 src/input/xkb_tracker.h	implemented	src/input/xkb_tracker.rs — native xkbcommon 0.8.0 (same as Smithay), shared keymap, group/layout/lock handling, effective/base/shifted/Latin shortcut syms and keystroke; tested real layouts
 src/ipc/display_config_service.cpp	pending	-
 src/ipc/display_config_service.h	pending	-
-src/ipc/display_dbus_types.cpp	pending	-
-src/ipc/display_dbus_types.h	pending	-
+src/ipc/display_dbus_types.cpp	ported	src/ipc/display_dbus_types.rs — exact legacy zvariant tuples, native state and raw enum conversion, result and preview payloads
+src/ipc/display_dbus_types.h	ported	src/ipc/display_dbus_types.rs — exact legacy zvariant tuples, native state and raw enum conversion, result and preview payloads
 src/main.cpp	pending	-
 src/render/backdrop_filter.cpp	implemented	src/render/backdrop_capture.rs, src/render/backdrop_filter.rs — native GPU capture, scratch/kept/mask caches, partial redo, separable Gaussian, native plain/glass and multi-item frost/aura original GLSL
 src/render/backdrop_filter.h	implemented	src/render/backdrop_filter.rs — native scratch/kept/mask user caches, frame/idle release, Frost cache

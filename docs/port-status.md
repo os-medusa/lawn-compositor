@@ -2607,3 +2607,15 @@ power action or live DRM presentation is claimed.
 DRM discovery already reads the EDID blob using the native backend;
 actual runtime snapshot and HDR/night-light output programming is pending.
 No device color mode, tint or physical HDR state was changed by these tests.
+
+## Stage 190 — Display configuration D-Bus wire types
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/ipc/display_dbus_types.h/.cpp | src/ipc/display_dbus_types.rs | Exact legacy D-Bus tuple signatures, requested and reported mode layouts, scale fallback, physical/logical display state, placement and mirror arrays, HDR status and operation/preview signal payloads; existing Toolkit D-Bus/zvariant marshalling. |
+| src/display/display_types.h and display_configuration_validator.cpp (wire conversion) | src/display/display_types.rs; display_configuration_validator.rs | Preserve unknown raw rotation and edge values safely until source-order validation; preferences still reject invalid values. No unchecked enum conversion. |
+| tests/display_dbus_types.rs | tests/display_dbus_types.rs | Real serialized D-Bus message signatures and manager state, current-mode identity, unknown discriminants and validation precedence. |
+
+The service registration, sender authorization and method dispatch are the next
+source module. Native display management is tested with synthetic fixtures, not
+physical DRM hardware.
