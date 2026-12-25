@@ -61,7 +61,7 @@ impl PlaneContent {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ScanoutConfig {
     pub crtc_id: u32,
     pub crtc_index: i32,

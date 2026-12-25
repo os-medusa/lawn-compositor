@@ -177,9 +177,115 @@ pub struct NativeOutputTiming {
     pub session_active: Rc<dyn Fn() -> bool>,
 }
 
-/// Production construction for the source output's native config. The
-/// renderer GBM device, scanout importer and event source are deliberately
-/// supplied from their existing owners, including foreign-GPU outputs.
+/// Original native output after target initialization, before the shell
+/// publishes output models or DisplayRuntime installs its frame callbacks.
+/// The owned target/driver must go before the shared renderer.
+pub struct PreparedNativeSceneOutput<D: AsFd + 'static> {
+    driver: DrmOutputFrames,
+    target: GbmCompositedTarget<D>,
+    pub config: NativeOutputConfig,
+    pub native_hdr: NativeHdrCapability,
+    renderer: Rc<RefCell<EglRenderer>>,
+}
+impl<D: AsFd + 'static> PreparedNativeSceneOutput<D> {
+    pub fn bind(
+        self,
+        context: &SceneOutputContext,
+        model: Output,
+        settings: Rc<SceneDrawSettings>,
+        callbacks: SceneDrawCallbacks,
+        secure_scanout: bool,
+    ) -> io::Result<SceneOutputBinding> {
+        if !Rc::ptr_eq(&self.renderer, &context.renderer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output belongs to another renderer",
+            ));
+        }
+        let mut color = settings.color.get();
+        color.peak_luminance = self.native_hdr.peak_luminance;
+        settings.color.set(color);
+        let mut bound = SceneOutputBinding::new(
+            self.driver,
+            self.target,
+            context,
+            model,
+            settings,
+            callbacks,
+            secure_scanout,
+        )?;
+        bound.native_hdr = Some(self.native_hdr);
+        Ok(bound)
+    }
+}
+
+/// Production construction for the source output's native config. Retain
+/// source output metadata while its ScanoutController owns the copied plane
+/// and connector configuration, as in the original DrmOutput::init.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_native_scene_output<D: AsFd + 'static>(
+    config: NativeOutputConfig,
+    renderer_gbm: &Rc<gbm::Device<D>>,
+    importer: DrmFramebufferImporter,
+    cursor_device: Rc<dyn DrmCursorDevice>,
+    page_flips: Rc<DrmPageFlipSource>,
+    backend_format: u32,
+    requested_format: u32,
+    options: GbmSurfaceOptions,
+    timing: NativeOutputTiming,
+    renderer: &Rc<RefCell<EglRenderer>>,
+) -> io::Result<PreparedNativeSceneOutput<D>> {
+    let gbm = Rc::new(DrmGbmSurface::for_output(
+        renderer_gbm,
+        &config,
+        backend_format,
+        requested_format,
+        options,
+    )?);
+    let egl = renderer
+        .try_borrow()
+        .map_err(|_| io::ErrorKind::WouldBlock)?
+        .context()
+        .clone();
+    let target = Rc::new(RefCell::new(
+        EglGbmTarget::create(&egl, gbm).map_err(io::Error::other)?,
+    ));
+    let native_hdr = NativeHdrCapability::probe(
+        &config,
+        options.foreign_renderer,
+        &mut *renderer
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?,
+    );
+    let primary = config.primary_plane_id;
+    let crtc = config.scanout.crtc_id;
+    let controller = ScanoutController::new(importer.clone(), config.scanout.clone());
+    if !controller.has_primary_plane() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let now = timing.now;
+    let session_active = timing.session_active;
+    let mut driver = DrmOutputFrames::new_native(
+        controller,
+        page_flips,
+        config.mode,
+        move || now(),
+        timing.monotonic,
+        timing.flip_times_mark_refresh,
+        move || session_active(),
+    );
+    driver.install_cursor(DrmCursor::create(cursor_device, crtc));
+    Ok(PreparedNativeSceneOutput {
+        driver,
+        target: GbmCompositedTarget::new(target, importer, primary),
+        config,
+        native_hdr,
+        renderer: renderer.clone(),
+    })
+}
+
+/// Convenience path for a single native output when its model is already
+/// available. Startup prepares all targets before publishing any models.
 #[allow(clippy::too_many_arguments)]
 pub fn create_native_scene_output<D: AsFd + 'static>(
     config: NativeOutputConfig,
@@ -197,60 +303,17 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
     callbacks: SceneDrawCallbacks,
     secure_scanout: bool,
 ) -> io::Result<SceneOutputBinding> {
-    let gbm = Rc::new(DrmGbmSurface::for_output(
+    prepare_native_scene_output(
+        config,
         renderer_gbm,
-        &config,
+        importer,
+        cursor_device,
+        page_flips,
         backend_format,
         requested_format,
         options,
-    )?);
-    let egl = context
-        .renderer
-        .try_borrow()
-        .map_err(|_| io::ErrorKind::WouldBlock)?
-        .context()
-        .clone();
-    let target = Rc::new(RefCell::new(
-        EglGbmTarget::create(&egl, gbm).map_err(io::Error::other)?,
-    ));
-    let native_hdr = NativeHdrCapability::probe(
-        &config,
-        options.foreign_renderer,
-        &mut *context
-            .renderer
-            .try_borrow_mut()
-            .map_err(|_| io::ErrorKind::WouldBlock)?,
-    );
-    let mut color = settings.color.get();
-    color.peak_luminance = native_hdr.peak_luminance;
-    settings.color.set(color);
-    let primary = config.primary_plane_id;
-    let crtc = config.scanout.crtc_id;
-    let controller = ScanoutController::new(importer.clone(), config.scanout);
-    if !controller.has_primary_plane() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let now = timing.now;
-    let session_active = timing.session_active;
-    let mut driver = DrmOutputFrames::new_native(
-        controller,
-        page_flips,
-        config.mode,
-        move || now(),
-        timing.monotonic,
-        timing.flip_times_mark_refresh,
-        move || session_active(),
-    );
-    driver.install_cursor(DrmCursor::create(cursor_device, crtc));
-    let mut bound = SceneOutputBinding::new(
-        driver,
-        GbmCompositedTarget::new(target, importer, primary),
-        context,
-        model,
-        settings,
-        callbacks,
-        secure_scanout,
-    )?;
-    bound.native_hdr = Some(native_hdr);
-    Ok(bound)
+        timing,
+        &context.renderer,
+    )?
+    .bind(context, model, settings, callbacks, secure_scanout)
 }

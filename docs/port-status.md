@@ -3050,3 +3050,14 @@ remain pending.
 
 Physical HDR transport, device configuration transactions and actual Night
 Light/session owner remain pending.
+
+## Stage 227 — Source primary DRM renderer and target initialization
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_backend.cpp (createOutputs, initRenderer) | src/backend/drm/native_renderer_outputs.rs | Query native primary routes first, preserve selected XRGB/ARGB format, create the shared actual EGL renderer on the native GBM device, allocate all output targets without modeset or model publication. On alternate managed initialization failure, destroy partial targets before renderer, rediscover resources and retry exactly baseline SDR; baseline or rediscovery failure aborts. Native timing from seat and source NVIDIA refresh-clock policy. |
+| Source DrmOutput::init / DisplayRuntime bind separation | src/display/native_scene_output.rs; drm_output_discovery.rs; scanout_controller.rs | Prepared native output retains its source config/driver, target, cursor and HDR capability before callback/model binding; copies only native config values into scanout controller. Binding verifies same renderer identity. |
+| Renderer initialization regression | src/backend/drm/native_renderer_outputs.rs (unit tests) | Real Mesa EGL context and pbuffer allocated for controlled managed target failure, exact target-before-renderer cleanup/requery and baseline fallback, actual baseline target frame, no retry after baseline/requery failure. |
+
+Actual GBM renderer/target creation requires native GPU; full multi-device
+backend, display model binding and first modeset transaction remain pending.

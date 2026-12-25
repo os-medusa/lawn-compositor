@@ -155,6 +155,7 @@ pub fn read_drm_snapshot(device: &impl Device) -> io::Result<DrmProbeSnapshot> {
     })
 }
 
+#[derive(Clone)]
 pub struct NativeOutputConfig {
     pub scanout: ScanoutConfig,
     pub primary_plane_id: u32,

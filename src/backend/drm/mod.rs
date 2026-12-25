@@ -20,6 +20,7 @@ pub mod gbm_import;
 pub mod gbm_surface;
 pub mod gpu_boost_policy;
 pub mod native_backend_device;
+pub mod native_renderer_outputs;
 pub mod output_hdr_capability;
 pub mod page_flip_events;
 pub mod plane_assignment;

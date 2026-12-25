@@ -56,6 +56,9 @@ impl SessionDrmFd {
             fd: Some(fd),
         })))
     }
+    pub fn session_active(&self) -> bool {
+        self.0.session.is_active()
+    }
 }
 impl AsFd for SessionDrmFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
