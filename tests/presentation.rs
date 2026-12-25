@@ -364,3 +364,115 @@ fn last_abandoned_owner_discards_once_and_completion_is_reentrant() {
     assert_eq!(results.borrow().len(), 2);
     assert!(!results.borrow()[1].valid());
 }
+
+#[test]
+fn source_multi_output_abandon_unsubmitted_feedback_keeps_other_visible_outputs() {
+    use lawn_compositor::{
+        compositor::{
+            fence_watch::SurfaceDispatcher, output::OutputView, output_scale::OutputScale,
+            shm_pool::ShmPool, surface::SurfaceBuffer,
+        },
+        core::main_loop::MainLoop,
+        render::texture::PixelFormat,
+        scene::scene::Scene,
+    };
+    use lawn_toolkit::base::geometry::{Point, Rect, Size};
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(200, 100));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let fd = rustix::fs::memfd_create("lawn-abandon-presentation", rustix::fs::MemfdFlags::CLOEXEC)
+        .unwrap();
+    rustix::fs::ftruncate(&fd, 256).unwrap();
+    let pool = ShmPool::create(fd, 256).unwrap();
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+        pool.create_buffer(Size::new(8, 8), 0, 32, PixelFormat::Bgra8888)
+            .unwrap(),
+    );
+    let done = Rc::new(RefCell::new(Vec::new()));
+    let ids = compositor
+        .mutate(|tree| {
+            tree.set_output_views(vec![
+                OutputView {
+                    id: "left".into(),
+                    wayland_name: "left".into(),
+                    scale: OutputScale::default(),
+                    bounds: Rect::new(0, 0, 100, 100),
+                },
+                OutputView {
+                    id: "right".into(),
+                    wayland_name: "right".into(),
+                    scale: OutputScale::default(),
+                    bounds: Rect::new(100, 0, 100, 100),
+                },
+            ]);
+            [10, 120, 96, 220].map(|x| {
+                let id = tree.create_surface();
+                tree.set_surface_position(id, Point::new(x, 5));
+                let surface = tree.surface_mut(id).unwrap();
+                surface.attach(Some(&buffer), Point::default());
+                let done = done.clone();
+                surface.request_presentation_callback(move |result| {
+                    done.borrow_mut().push((x, result.valid()))
+                });
+                tree.commit(id);
+                id
+            })
+        })
+        .unwrap();
+    compositor
+        .abandon_unsubmitted_presentation(
+            Rect::new(0, 0, 100, 100),
+            &PresentationSubmission::default(),
+        )
+        .unwrap();
+    // The visible fully-contained left surface and entirely offscreen one
+    // have no other output to wait for. The right and spanning ones survive.
+    assert_eq!(*done.borrow(), [(10, false), (220, false)]);
+    compositor.read(|tree| {
+        assert!(
+            tree.surface(ids[0])
+                .unwrap()
+                .presentation_content()
+                .is_none()
+        );
+        assert!(
+            tree.surface(ids[1])
+                .unwrap()
+                .presentation_content()
+                .is_some()
+        );
+        assert!(
+            tree.surface(ids[2])
+                .unwrap()
+                .presentation_content()
+                .is_some()
+        );
+        assert!(
+            tree.surface(ids[3])
+                .unwrap()
+                .presentation_content()
+                .is_none()
+        );
+    });
+    let mut submission = PresentationSubmission::default();
+    compositor
+        .read(|tree| submission.add(tree.surface(ids[1]).unwrap().presentation_content(), false));
+    compositor
+        .abandon_unsubmitted_presentation(Rect::new(100, 0, 100, 100), &submission)
+        .unwrap();
+    assert_eq!(done.borrow().len(), 2);
+    // Once the spanning surface is fully offscreen, no other logical
+    // viewport can preserve its still-unsubmitted feedback.
+    compositor
+        .mutate(|tree| tree.set_surface_position(ids[2], Point::new(240, 5)))
+        .unwrap();
+    compositor
+        .abandon_unsubmitted_presentation(
+            Rect::new(0, 0, 100, 100),
+            &PresentationSubmission::default(),
+        )
+        .unwrap();
+    assert_eq!(*done.borrow(), [(10, false), (220, false), (96, false)]);
+}

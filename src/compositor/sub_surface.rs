@@ -240,10 +240,11 @@ impl SurfaceHierarchy {
     ) {
         let ids: Vec<_> = self.surfaces.keys().copied().collect();
         for id in ids {
-            if self.can_defer_texture_upload(id)
-                && !extra_visibility
-                    .is_some_and(|visible| self.surface_node(id).as_ref().is_some_and(visible))
-            {
+            let force_visible = self.surface_node(id).as_ref().is_some_and(|node| {
+                extra_visibility.is_some_and(|visible| visible(node))
+                    || self.visible_extra(node, VisibilityUse::TextureUpload)
+            });
+            if self.can_defer_texture_upload(id) && !force_visible {
                 if let Some(surface) = self.surface_mut(id) {
                     surface.defer_texture_upload();
                 }
@@ -1434,6 +1435,53 @@ impl SurfaceHierarchy {
                 && (!coverage.covered(node)
                     || self.visible_extra(node, VisibilityUse::FrameCallbacks))
         })
+    }
+    /// Source Compositor::abandonUnsubmittedPresentation per-surface
+    /// predicate. Visible content which can belong to a different output
+    /// keeps its unsubmitted feedback for that output's next frame.
+    pub fn abandon_unsubmitted_presentation(
+        &mut self,
+        id: SurfaceId,
+        viewport: Rect,
+        submission: &crate::render::presentation::PresentationSubmission,
+    ) {
+        let Some(node) = self.surface_node(id) else {
+            return;
+        };
+        let Some((bounds, visible, content)) = node.with(|node| {
+            (
+                node.absolute_geometry(),
+                node.is_effectively_visible(),
+                node.behavior::<SurfaceNode>()
+                    .and_then(|node| node.presentation_content()),
+            )
+        }) else {
+            return;
+        };
+        let elsewhere = self
+            .output_views
+            .iter()
+            .any(|output| output.bounds.intersects(bounds));
+        let non_null = |r: Rect| r.width() != 0 || r.height() != 0;
+        if visible
+            && !(non_null(viewport) && non_null(bounds) && viewport.contains_rect(bounds))
+            && elsewhere
+        {
+            return;
+        }
+        if !submission.contains(content.as_ref()) {
+            if let Some(surface) = self.surface_mut(id) {
+                surface.abandon_unsubmitted_presentation(submission);
+            }
+            node.with(|node| {
+                if let Some(behavior) = node.behavior::<SurfaceNode>() {
+                    behavior.set_presentation_content(None);
+                }
+            });
+        }
+        // The temporary lifetime guard survives both owners being cleared.
+        // Drop only after the node borrow has ended.
+        drop(content);
     }
     pub fn frame_submitted_all(&mut self, generation: u64) {
         if generation != 0 && self.have_output_views {

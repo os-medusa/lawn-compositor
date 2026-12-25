@@ -2974,3 +2974,13 @@ production EGL/GBM scene host, capture and HDR remain separate work.
 
 Native DRM hardware and actual HDR capability reporting are supplied by the
 future initialized backend; tests use controlled discovery snapshots.
+
+## Stage 220 — Source output scene preparation and rendering
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (output render context, beginFrame, prepare frame) | src/display/output_frame_binding.rs | Source frame demand, clock/period, renderer color context, scene preparation and live texture upload, global draw token and presentation submission now callable by the native output draw host. |
+| src/compositor/compositor.cpp, src/compositor/surface.cpp, src/scene/surface_node.cpp (frameStarted, presentation abandonment) | src/compositor/fence_watch.rs; sub_surface.rs; scene/surface_node.rs | Stable surface snapshots, defer feedback destruction outside borrow; abandon unsent feedback only when no other output can present it. |
+| Native EGL and frame feedback regression | tests/drm_framebuffer.rs; tests/presentation.rs | Real Mesa software EGL draws the source SHM texture into a native target and verifies red pixel output, controlled KMS frame callback and presentation routing, and multi-output abandoned feedback. |
+
+Physical DRM/GBM output rendering and the production draw host are subsequent work.

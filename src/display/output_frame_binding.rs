@@ -8,7 +8,14 @@ use crate::{
         drm_output_runtime::{DrmOutputRuntime, WeakDrmOutputRuntime},
     },
     compositor::{fence_watch::SurfaceDispatcher, output::Output, sub_surface::SurfaceHierarchy},
-    render::output_scheduler::Reason,
+    render::{
+        color_description::OutputColorMode,
+        output_render_context::OutputRenderContext,
+        output_scheduler::Reason,
+        presentation::PresentationSubmission,
+        renderer::{Renderer, TextureUploader},
+    },
+    scene::scene::Scene,
     wayland::server_util::now_in_milliseconds,
 };
 use lawn_toolkit::base::signal::{Signal, Subscription};
@@ -31,6 +38,38 @@ impl FrameTokens {
             .expect("frame generation exhaustion");
         self.0.set(next);
         next
+    }
+}
+
+/// Exact source renderContext geometry before the output color path is selected.
+pub fn render_context(model: &Output, token: u64) -> OutputRenderContext {
+    OutputRenderContext {
+        output_id: model.name.clone(),
+        logical_viewport: model.logical_bounds(),
+        native_target_size: model.pixel_size,
+        scale: model.render_scale,
+        transform: model.transform as u32,
+        frame: token,
+        native_content_rect: model.native_content_rect,
+        ..OutputRenderContext::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct OutputRenderColor {
+    pub experimental_hdr_enabled: bool,
+    pub hdr_active: bool,
+    pub peak_luminance: f32,
+    pub reference_white: f32,
+}
+impl Default for OutputRenderColor {
+    fn default() -> Self {
+        Self {
+            experimental_hdr_enabled: false,
+            hdr_active: false,
+            peak_luminance: 1000.,
+            reference_white: 203.,
+        }
     }
 }
 
@@ -110,6 +149,26 @@ impl OutputFrameBinding {
         Ok(())
     }
 
+    /// Original begin-frame decision. Content producer and capture demand
+    /// are supplied by their source owners independently of surface damage.
+    pub fn begin_frame(
+        &self,
+        scene: &Scene,
+        sample_ns: i64,
+        content_pending: bool,
+        capture_pending: bool,
+    ) -> bool {
+        self.compositor
+            .frame_started()
+            .emit(sample_ns as f64 / 1_000_000.);
+        let model = self.model.borrow().clone();
+        scene.has_damage(&render_context(&model, 0))
+            || self
+                .compositor
+                .read(|tree| tree.awaits_frame(model.logical_bounds(), content_pending))
+            || capture_pending
+    }
+
     fn prepare(
         &self,
         local_generation: u64,
@@ -136,6 +195,41 @@ impl OutputFrameBinding {
             tree.frame_submitted_for_output(model.logical_bounds(), token)
         })
     }
+    /// Source prepare callback: configure actual output projection/color,
+    /// upload surfaces, then submit the global frame token. The output
+    /// driver's retry reuses the prepared scene.
+    pub fn prepare_renderer<R: Renderer + TextureUploader>(
+        &self,
+        local_generation: u64,
+        sample_ns: i64,
+        scene: &Scene,
+        renderer: &mut R,
+        color: OutputRenderColor,
+    ) -> io::Result<u64> {
+        self.prepare(local_generation, |token, model, tree| {
+            let mut context = render_context(model, token);
+            context.has_hdr_content = color.experimental_hdr_enabled
+                && scene.has_color_managed_content(context.logical_viewport);
+            if color.hdr_active {
+                context.color_mode = OutputColorMode::HdrPq;
+                context.peak_luminance = color.peak_luminance;
+                context.reference_white = color.reference_white;
+            }
+            renderer.set_output_context(context);
+            renderer.state_mut().frame_time = sample_ns as f64 / 1_000_000.;
+            tree.update_surface_textures(renderer, None);
+            tree.frame_submitted_for_output(model.logical_bounds(), token);
+        })
+    }
+    pub fn render_scene(&self, scene: &Scene, renderer: &mut dyn Renderer) {
+        scene.render(renderer);
+    }
+    pub fn presentation_submitted(&self, submission: &PresentationSubmission) -> io::Result<()> {
+        let viewport = self.model.borrow().logical_bounds();
+        self.compositor
+            .abandon_unsubmitted_presentation(viewport, submission)
+    }
+
     fn frame_event(&self, event: OutputFrameEvent) {
         match event {
             OutputFrameEvent::ImagePresented {

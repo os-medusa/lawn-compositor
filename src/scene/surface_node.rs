@@ -158,7 +158,8 @@ impl SurfaceNode {
         self.presentation.borrow().clone()
     }
     pub fn set_presentation_content(&self, content: Option<Rc<PresentationContent>>) {
-        *self.presentation.borrow_mut() = content;
+        let previous = self.presentation.replace(content);
+        drop(previous);
     }
     pub fn set_acquire_fence(&self, fence: SyncFence) {
         *self.acquire_fence.borrow_mut() = Rc::new(fence);

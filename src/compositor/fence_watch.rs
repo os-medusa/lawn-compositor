@@ -9,7 +9,7 @@
 //! triggered watch is removed even if an older commit still blocks the tree.
 use super::sub_surface::SurfaceHierarchy;
 use crate::core::client_work::ClientWorkScope;
-use lawn_toolkit::base::event_loop::EventLoop;
+use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect, signal::Signal};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -29,6 +29,7 @@ struct Inner {
     last_error: RefCell<Option<io::Error>>,
     deferred: RefCell<VecDeque<DeferredEdit>>,
     deferred_posted: Cell<bool>,
+    frame_started: Signal<f64>,
 }
 
 impl Inner {
@@ -187,6 +188,7 @@ impl SurfaceDispatcher {
             last_error: RefCell::new(None),
             deferred: RefCell::default(),
             deferred_posted: Cell::new(false),
+            frame_started: Signal::default(),
         }))
     }
     pub fn read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> T {
@@ -239,6 +241,25 @@ impl SurfaceDispatcher {
         if !self.0.deferred.borrow().is_empty() {
             self.0.post_deferred();
         }
+    }
+    /// Original Compositor::frameStarted, emitted outside the hierarchy
+    /// borrow so source scene/WM animation observers can safely update it.
+    pub fn frame_started(&self) -> &Signal<f64> {
+        &self.0.frame_started
+    }
+    /// The source snapshots lifetime tokens because discarding presentation
+    /// feedback can destroy arbitrary surfaces. Drain deferred destruction
+    /// between individual surfaces.
+    pub fn abandon_unsubmitted_presentation(
+        &self,
+        viewport: Rect,
+        submission: &crate::render::presentation::PresentationSubmission,
+    ) -> io::Result<()> {
+        let ids = self.read(|tree| tree.surface_ids());
+        for id in ids {
+            self.mutate(|tree| tree.abandon_unsubmitted_presentation(id, viewport, submission))?;
+        }
+        Ok(())
     }
     /// Source Compositor::frameDiscarded restores each submitted callback
     /// for the discarded global generation. SurfaceIds remain lifetime safe.
