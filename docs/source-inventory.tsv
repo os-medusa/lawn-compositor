@@ -667,8 +667,8 @@ src/wayland/input_method_launcher.cpp	ported	src/wayland/input_method_launcher.r
 src/wayland/input_method_launcher.h	ported	src/wayland/input_method_launcher.rs — native adopted private client, exact gate, Toolkit Process and Timer, retry/running/termination/restart; protocol registration separate
 src/wayland/privileged_client.cpp	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
 src/wayland/privileged_client.h	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
-src/wayland/protocol_globals.cpp	partial	src/wayland/protocol_globals.rs — source registerCoreGlobals; src/wayland/input_method_globals.rs — input-method slice; remaining privileged global owner and shutdown pending
-src/wayland/protocol_globals.h	partial	src/wayland/protocol_globals.rs — source registerCoreGlobals; src/wayland/input_method_globals.rs — input-method slice; remaining privileged global owner and shutdown pending
+src/wayland/protocol_globals.cpp	partial	src/wayland/protocol_globals.rs, restricted_globals.rs, input_method_globals.rs — source core, IME, clipboard, placement/private shell and partial teardown; capture, computer control, graphics and full host pending
+src/wayland/protocol_globals.h	partial	src/wayland/protocol_globals.rs, restricted_globals.rs, input_method_globals.rs — source core, IME, clipboard, placement/private shell and partial teardown; capture, computer control, graphics and full host pending
 src/wayland/protocols/application_menu.cpp	implemented	src/wayland/protocols/application_menu.rs — native KDE v1/v2 per-surface menu metadata and fallback/lifetime; production registration pending where applicable
 src/wayland/protocols/application_menu.h	implemented	src/wayland/protocols/application_menu.rs — native KDE v1/v2 per-surface menu metadata and fallback/lifetime; production registration pending where applicable
 src/wayland/protocols/color_management.cpp	pending	-

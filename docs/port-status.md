@@ -2865,3 +2865,16 @@ integration steps. Existing individual protocol implementations are reused.
 No external application has been authorized or launched by tests. The
 restricted ProtocolGlobals owner wiring and real session startup are
 separate integration work.
+
+## Stage 210 — Source restricted Wayland global ownership and teardown
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/wayland/protocol_globals.cpp/.h (registerInputMethod, registerClipboard, registerWindowPlacement, registerPrivateShell) | src/wayland/restricted_globals.rs | Existing native IME globals retain actual launcher identity and executable typing policy; clipboard visible to trusted adopted shell or allowlisted executable; window placement visible to allowed executable only; private shell visible only to adopted shell. Existing one native core server and protocol implementation reused. |
+| Source ProtocolGlobals::shutdown (these registered groups) | src/wayland/restricted_globals.rs; protocols/mod.rs | Shutdown after all native clients are gone; remove owned globals, stop IME, drop placement observers, revoke gate. Reject shutdown with live clients, idempotent completed shutdown. |
+| Native permission/teardown regression | tests/restricted_globals.rs | Four ordinary/adopted shell registry cases under deny/allow executable policy; text-input availability but absent unlaunched privileged IME; exact clipboard, virtual keyboard, placement/private-shell decisions; no capture globals advertised. Native disconnect then explicit shutdown. |
+
+Only already-implemented restricted groups are registered. Capture,
+computer-control, color-management, graphics-dependent globals and full
+CompositorShell startup/teardown remain incomplete. Test does not launch
+the IME or interact with a user's desktop.

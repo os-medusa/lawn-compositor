@@ -153,6 +153,12 @@ pub struct ProtocolState {
     fractional_scales: HashMap<ObjectId, Rc<wp_fractional_scale::FractionalBinding>>,
 }
 impl ProtocolState {
+    /// Called by the restricted global owner only after native clients are
+    /// disconnected. Drop window placement observers with their source owner.
+    pub(crate) fn release_restricted_globals(&mut self) {
+        self.placement_globals.clear();
+        self.shell_globals.clear();
+    }
     pub(crate) fn idle_inhibition(
         &self,
     ) -> Option<Rc<crate::wayland::idle_inhibition::IdleInhibition>> {

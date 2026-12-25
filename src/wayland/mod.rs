@@ -6,6 +6,7 @@ pub mod privileged_client;
 pub mod protocol_globals;
 pub mod protocols;
 pub mod resource_reference;
+pub mod restricted_globals;
 pub mod security_delegate;
 pub mod serial_tracker;
 pub mod server;
