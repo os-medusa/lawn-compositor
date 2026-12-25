@@ -403,8 +403,8 @@ src/shell/clipboard/clipboard_picker_view.h	pending	-
 src/shell/clipboard/clipboard_store.cpp	pending	-
 src/shell/clipboard/clipboard_store.h	pending	-
 src/shell/common/CMakeLists.txt	pending	-
-src/shell/common/app_launcher.cpp	pending	-
-src/shell/common/app_launcher.h	pending	-
+src/shell/common/app_launcher.cpp	partial	src/shell/common/app_launcher.rs — source direct launch/fallback, actual Toolkit Process/MIME, activation token; AppRuntime D-Bus transport pending
+src/shell/common/app_launcher.h	partial	src/shell/common/app_launcher.rs — source direct launch/fallback, actual Toolkit Process/MIME, activation token; AppRuntime D-Bus transport pending
 src/shell/common/application_badges.cpp	pending	-
 src/shell/common/application_badges.h	pending	-
 src/shell/common/applications.cpp	ported	src/shell/common/applications.rs — actual Toolkit registry wrapper, no-runner bundles and icon watches
@@ -415,7 +415,7 @@ src/shell/common/file_theme_icon.cpp	pending	-
 src/shell/common/file_theme_icon.h	pending	-
 src/shell/common/file_thread.cpp	ported	src/shell/common/file_thread.rs — original serial worker using Toolkit ThreadPool, wait barrier and shared settings writes
 src/shell/common/file_thread.h	ported	src/shell/common/file_thread.rs — source worker/run/barrier/write APIs
-src/shell/common/list_model.h	pending	-
+src/shell/common/list_model.h	ported	src/shell/common/list_model.rs — source post-mutation model signals
 src/shell/common/mime_icons.cpp	pending	-
 src/shell/common/mime_icons.h	pending	-
 src/shell/common/pending_calls.h	pending	-
@@ -460,8 +460,8 @@ src/shell/dock/dock_icon.h	partial	src/shell/dock/dock_icon_layout.rs — geomet
 src/shell/dock/dock_magnification.cpp	ported	src/shell/dock/dock_magnification.rs — exact source continuous displacement and tracking/held/spring state
 src/shell/dock/dock_magnification.h	ported	src/shell/dock/dock_magnification.rs — original magnification and magnifier APIs
 src/shell/dock/dock_metrics.h	ported	src/shell/dock/dock_metrics.rs — source metrics and drawn interpolation
-src/shell/dock/dock_model.cpp	pending	-
-src/shell/dock/dock_model.h	pending	-
+src/shell/dock/dock_model.cpp	partial	src/shell/dock/pinned_applications.rs — original default pins and serial shared settings persistence; DockModel pending
+src/shell/dock/dock_model.h	partial	src/shell/dock/pinned_applications.rs — original default pins and serial shared settings persistence; DockModel pending
 src/shell/dock/dock_presentation.cpp	ported	src/shell/dock/dock_presentation.rs — source keyed rows, cells/gaps/appearance, drag/placeholder/resize/reveal and native Toolkit FrameClients
 src/shell/dock/dock_presentation.h	ported	src/shell/dock/dock_presentation.rs — original presentation state, tweens and source frame registry
 src/shell/dock/dock_settings.cpp	ported	src/shell/dock/dock_settings.rs — async source defaults/notification/persistence and independent delayed saves using Toolkit

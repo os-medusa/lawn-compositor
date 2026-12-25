@@ -2173,3 +2173,15 @@ registry entries, icon trees and synthetic process data.
 
 Running application D-Bus endpoints, launcher runtime and concrete DockModel
 remain separate. No active user process is examined by the tests.
+
+## Stage 155 — Source launch fallback, persisted pins and model signals
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/common/app_launcher.cpp/.h (invalid/unavailable runtime fallback) | src/shell/common/app_launcher.rs | Original direct desktop-command and argv handling, working directory, XDG activation token, MIME open-URI fallback through actual Toolkit Process and MIME APIs. D-Bus AppRuntime launch/quit and FileManager calls remain pending; invalid-bus behavior is explicit. |
+| src/shell/common/list_model.h | src/shell/common/list_model.rs | Original post-mutation inserted/removed/moved/data-change/reset signals using Toolkit Signal. |
+| src/shell/dock/dock_model.cpp/.h (pinned_applications) | src/shell/dock/pinned_applications.rs | Original default IDs and missing versus explicitly empty saved list, ordered persistence on existing serial FileThread without overwriting other settings. |
+| Source launcher and Dock settings regressions | tests/app_launcher.rs; tests/pinned_applications.rs | Native detached isolated child preserves token/cwd/argv; missing/empty/ordered pins and shared configuration keys. |
+
+No real GUI app, session bus or user configuration is modified by these
+tests. Concrete DockModel and native runtime integration remain distinct.

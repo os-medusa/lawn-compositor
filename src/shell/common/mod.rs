@@ -7,3 +7,6 @@ pub mod applications;
 pub mod process_info;
 
 pub mod task_manager;
+
+pub mod app_launcher;
+pub mod list_model;

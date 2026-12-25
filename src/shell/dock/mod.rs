@@ -19,3 +19,5 @@ pub mod dock_minimize_geometry;
 pub mod trash_scan;
 
 pub mod trash_monitor;
+
+pub mod pinned_applications;
