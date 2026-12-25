@@ -1,0 +1,257 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Source DrmBackend::reprobe preparation of existing native devices. Never
+//! retire an old route until discovery and allocation of its replacement
+//! targets have succeeded. Device addition/removal and publication are owned
+//! by the higher-level topology replacement.
+use super::{
+    drm_output_discovery::{NativeOutputConfig, PreviousOutput},
+    drm_properties::DrmHdrProperties,
+    native_backend_device::{NativeBackendDevice, SessionDrmFd},
+    native_renderer_outputs::NativeRendererOutputs,
+    scene_output_host::GbmCompositedTarget,
+};
+use crate::{
+    core::native_session_runtime::NativeBackendSession,
+    display::native_initial_outputs::{NativeBoundHead, NativeInitialOutputs, PreparedNativeHead},
+};
+use smithay::{backend::allocator::Fourcc, reexports::drm::control::Device as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+
+type PreparedHead = PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReprobeRoute {
+    pub device_path: String,
+    pub connector_id: u32,
+    pub crtc_id: u32,
+    pub primary_plane_id: u32,
+}
+impl ReprobeRoute {
+    fn from_config(device_path: &str, config: &NativeOutputConfig) -> Self {
+        Self {
+            device_path: device_path.into(),
+            connector_id: config.scanout.connector_id,
+            crtc_id: config.scanout.crtc_id,
+            primary_plane_id: config.primary_plane_id,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retirement {
+    pub connector_exists: bool,
+    pub keep_route: bool,
+}
+pub fn plan_retirement(
+    old: &ReprobeRoute,
+    replacement: &BTreeSet<ReprobeRoute>,
+    connectors: &BTreeMap<String, BTreeSet<u32>>,
+) -> Retirement {
+    Retirement {
+        connector_exists: connectors
+            .get(&old.device_path)
+            .is_some_and(|ids| ids.contains(&old.connector_id)),
+        keep_route: replacement.contains(old),
+    }
+}
+/// Preserve the previous native route and the saved SDR connector cap;
+/// probing while an HDR blob is still live must not read its temporary cap
+/// as the original value.
+fn previous_output(head: &NativeBoundHead) -> io::Result<PreviousOutput> {
+    let config = head
+        .config
+        .try_borrow()
+        .map_err(|_| io::ErrorKind::WouldBlock)?;
+    let (enabled, hdr_metadata) = head
+        .output
+        .runtime
+        .inspect(|driver| (driver.enabled(), driver.hdr_active()))?;
+    Ok(PreviousOutput {
+        connector_id: config.scanout.connector_id,
+        crtc_id: config.scanout.crtc_id,
+        primary_plane_id: config.primary_plane_id,
+        enabled,
+        hdr_original_max_bpc: hdr_metadata
+            .then(|| {
+                DrmHdrProperties::from_connector(&config.scanout.connector_properties)
+                    .map(|properties| properties.previous_max_bpc)
+            })
+            .flatten(),
+    })
+}
+pub struct NativePreparedReprobe {
+    pub epoch: u64,
+    pub heads: Vec<PreparedHead>,
+    pub connector_ids: BTreeMap<String, BTreeSet<u32>>,
+    pub routes: BTreeSet<ReprobeRoute>,
+    pub device_formats: BTreeMap<String, u32>,
+}
+impl NativePreparedReprobe {
+    fn append_device(
+        &mut self,
+        session: &NativeBackendSession,
+        device: &NativeBackendDevice,
+        foreign: bool,
+        previous: &NativeInitialOutputs,
+    ) -> io::Result<()> {
+        if !session.backend.session.is_active() || session.runtime.topology_epoch() != self.epoch {
+            return Err(io::Error::other(
+                "native topology invalidated while preparing replacement",
+            ));
+        }
+        let path = device.path.to_string_lossy().into_owned();
+        let previous_heads = previous
+            .heads
+            .iter()
+            .filter(|head| head.device.path == path)
+            .collect::<Vec<_>>();
+        let saved = previous_heads
+            .iter()
+            .map(|head| previous_output(head))
+            .collect::<io::Result<Vec<_>>>()?;
+        // Source takes the DRM resource connector list before queryOutputs.
+        // Include disconnected connectors too; their property IDs still exist.
+        let connectors = device
+            .fd()
+            .resource_handles()?
+            .connectors()
+            .iter()
+            .map(|id| u32::from(*id))
+            .collect::<BTreeSet<_>>();
+        let format = previous_heads.first().map_or_else(
+            || {
+                if foreign {
+                    Fourcc::Xrgb8888 as u32
+                } else {
+                    session.backend.selected_format
+                }
+            },
+            |head| head.device.format,
+        );
+        let discovery = device.query_outputs(&saved, format, 0, !foreign)?;
+        if !discovery.succeeded {
+            return Err(io::Error::other(format!(
+                "native output reprobe failed on {path}"
+            )));
+        }
+        let prepared = NativeRendererOutputs::prepare_reprobe(
+            device,
+            &session.backend.primary,
+            session.backend.renderer.clone(),
+            discovery,
+            foreign,
+        )?;
+        let format = prepared.format;
+        let heads = prepared.into_heads(device, foreign);
+        self.routes.extend(
+            heads
+                .iter()
+                .map(|head| ReprobeRoute::from_config(&path, &head.output.config)),
+        );
+        self.heads.extend(heads);
+        self.connector_ids.insert(path.clone(), connectors);
+        self.device_formats.insert(path, format);
+        Ok(())
+    }
+    /// Current devices only. Source refreshDevices first reconciles the
+    /// device list; this prepare phase neither modesets nor opens new cards.
+    pub fn prepare(session: &NativeBackendSession) -> io::Result<Self> {
+        let mut result = Self {
+            epoch: session.runtime.topology_epoch(),
+            heads: vec![],
+            connector_ids: BTreeMap::new(),
+            routes: BTreeSet::new(),
+            device_formats: BTreeMap::new(),
+        };
+        let previous = &session.runtime.outputs;
+        // Retain primary-first publication order, while allocating all
+        // replacement targets before the caller retires existing routes.
+        result.append_device(session, &session.backend.primary, false, previous)?;
+        for device in &session.backend.secondary {
+            result.append_device(session, device, true, previous)?;
+        }
+        if !session.backend.session.is_active() || session.runtime.topology_epoch() != result.epoch
+        {
+            return Err(io::Error::other(
+                "native topology invalidated while preparing replacement",
+            ));
+        }
+        if previous
+            .heads
+            .iter()
+            .any(|head| !result.connector_ids.contains_key(&head.device.path))
+        {
+            return Err(io::Error::other(
+                "native device list changed; device retirement is required",
+            ));
+        }
+        Ok(result)
+    }
+    /// Return the source keep/withdraw decision using the actual allocated
+    /// replacement routes, not a second unreliable connector probe.
+    pub fn retirement_for(&self, previous: &NativeBoundHead) -> io::Result<Retirement> {
+        let config = previous
+            .config
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        Ok(plan_retirement(
+            &ReprobeRoute::from_config(&previous.device.path, &config),
+            &self.routes,
+            &self.connector_ids,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn source_native_reprobe_keeps_only_exact_connector_crtc_plane_on_same_device() {
+        let old = ReprobeRoute {
+            device_path: "/dev/dri/card0".into(),
+            connector_id: 1,
+            crtc_id: 2,
+            primary_plane_id: 3,
+        };
+        let connectors = BTreeMap::from([(old.device_path.clone(), BTreeSet::from([1, 4]))]);
+        let matches = BTreeSet::from([old.clone()]);
+        assert_eq!(
+            plan_retirement(&old, &matches, &connectors),
+            Retirement {
+                connector_exists: true,
+                keep_route: true
+            }
+        );
+        for changed in [
+            ReprobeRoute {
+                crtc_id: 5,
+                ..old.clone()
+            },
+            ReprobeRoute {
+                primary_plane_id: 6,
+                ..old.clone()
+            },
+            ReprobeRoute {
+                device_path: "/dev/dri/card1".into(),
+                ..old.clone()
+            },
+        ] {
+            assert_eq!(
+                plan_retirement(&old, &BTreeSet::from([changed]), &connectors),
+                Retirement {
+                    connector_exists: true,
+                    keep_route: false
+                }
+            );
+        }
+        assert_eq!(
+            plan_retirement(&old, &BTreeSet::new(), &BTreeMap::new()),
+            Retirement {
+                connector_exists: false,
+                keep_route: false
+            }
+        );
+    }
+}

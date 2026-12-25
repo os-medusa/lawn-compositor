@@ -331,6 +331,17 @@ impl DrmOutputRuntime {
             .try_borrow()
             .is_ok_and(|driver| driver.last_presented_secure())
     }
+    pub fn retire_for_reprobe(&self, connector_exists: bool, keep_route: bool) -> io::Result<bool> {
+        let mut driver = self
+            .0
+            .driver
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let retired = driver.retire_for_reprobe(connector_exists, keep_route);
+        drop(driver);
+        self.0.service();
+        Ok(retired)
+    }
     pub fn disable(&self) {
         self.0.disable_requested.set(true);
         self.0.service();

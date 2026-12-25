@@ -121,6 +121,35 @@ impl NativeRendererOutputs {
         )
     }
 
+    /// Source reprobe reuses the already initialized primary renderer and
+    /// GBM device. Source reprobe resets the linear and route alternatives.
+    pub fn prepare_reprobe(
+        device: &NativeBackendDevice,
+        renderer_device: &NativeBackendDevice,
+        renderer: Rc<RefCell<EglRenderer>>,
+        discovery: DrmDiscoveryResult,
+        foreign_renderer: bool,
+    ) -> io::Result<Self> {
+        if !discovery.succeeded || (foreign_renderer && device.gbm.is_some()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let gbm = renderer_device
+            .gbm
+            .as_ref()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Self::prepare_targets(
+            device,
+            gbm,
+            renderer,
+            discovery,
+            false,
+            GbmSurfaceOptions {
+                foreign_renderer,
+                linear_buffers: false,
+            },
+        )
+    }
+
     fn prepare_targets(
         device: &NativeBackendDevice,
         gbm: &Rc<gbm::Device<SessionDrmFd>>,

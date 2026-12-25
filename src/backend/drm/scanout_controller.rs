@@ -595,6 +595,34 @@ impl ScanoutController {
         true
     }
 
+    /// Source retireForReprobe: one blocking, tokenless modeset. A connector
+    /// removed from drmModeRes must not be named in the atomic request.
+    pub fn retire_for_reprobe(
+        &mut self,
+        connector_exists: bool,
+        hdr_metadata: Option<u32>,
+    ) -> bool {
+        let mut request = self.build_request(&[], true, 0, true, false, hdr_metadata);
+        if !connector_exists {
+            request
+                .properties
+                .retain(|property| property.object_id != self.config.connector_id);
+        }
+        if self
+            .importer
+            .commit_atomic(AtomicCommitRequest::new(
+                &request,
+                DRM_MODE_ATOMIC_ALLOW_MODESET,
+                0,
+                None,
+            ))
+            .is_none()
+        {
+            return false;
+        }
+        self.active_planes.clear();
+        true
+    }
     pub fn disable(&mut self, hdr_metadata: Option<u32>) -> bool {
         let planes = self
             .primary_plane

@@ -3257,3 +3257,15 @@ full embedded shell, physical GPU and named runtime socket remain pending.
 
 Physical GBM/KMS remains unverified; controlled source condition and exact
 configuration policy tests pass.
+
+## Stages 249–250 — Native reprobe retirement and preparation
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (retireForReprobe) | src/backend/drm/drm_output_frames.rs; submitted_frame.rs; scanout_controller.rs; drm_output_runtime.rs | Stop scheduling, retain the lit route only when connector/CRTC/primary route survives with SDR and no client scanout references; otherwise blocking tokenless atomic retire, omit vanished connector properties. Failed retire retains buffer lifetimes, successful retire releases frame and presentation owners and ignores late flip tokens. |
+| Source src/backend/drm/drm_backend.cpp (reprobe, queryOutputs) | src/backend/drm/native_reprobe.rs; native_renderer_outputs.rs | Prepare actual replacement native targets for existing devices with the same renderer, previous native routing and original HDR SDR cap, connector resource list, source reset route/linear attempt; retain replacement route identity before retirement. |
+
+Three controlled KMS retirement regressions plus exact route planning
+pass. The current-device preparation/retire steps are not yet connected
+to atomic topology replacement and device hotplug; physical DRM requires
+a real GPU.

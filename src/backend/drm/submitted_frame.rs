@@ -117,6 +117,14 @@ pub struct OutputFrames {
     last_presented_secure: bool,
 }
 impl OutputFrames {
+    /// An old client buffer must never remain on a route while its owner
+    /// is retired, including a prepared queued frame.
+    pub fn shows_client_buffer(&self) -> bool {
+        [&self.scanout, &self.pending, &self.queued]
+            .into_iter()
+            .flatten()
+            .any(|frame| frame.planes.iter().any(PlaneContent::is_direct_scanout))
+    }
     pub fn scanout_frame(&self) -> Option<u64> {
         self.scanout.as_ref().map(|f| f.frame)
     }

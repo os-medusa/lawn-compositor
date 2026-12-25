@@ -659,7 +659,7 @@ impl DrmOutputFrames {
         self.full_repaint_query = query;
     }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
-        if self.blanked {
+        if self.retiring || self.blanked {
             return;
         }
         if matches!(reason, Reason::Startup | Reason::Resume) {
@@ -738,6 +738,9 @@ impl DrmOutputFrames {
         Some(fence)
     }
     pub fn enable(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) -> bool {
+        if self.retiring {
+            return false;
+        }
         if self.enabled {
             return true;
         }
@@ -1023,6 +1026,49 @@ impl DrmOutputFrames {
         self.tokens.remove(&frame);
         self.frames.abandon_frame(frame);
         self.finish_flip(frame, ((self.now)() / MILLISECOND) as u32, None);
+    }
+    /// Source retirement after the entire replacement topology has been
+    /// prepared. A failed atomic retire retains all KMS buffer owners.
+    pub fn retire_for_reprobe(&mut self, connector_exists: bool, keep_route: bool) -> bool {
+        if self.configuring {
+            return false;
+        }
+        self.retiring = true;
+        self.timeout_deadline = None;
+        self.scheduler.suspend();
+        self.hide_cursor();
+        if !(self.session_active)() {
+            return false;
+        }
+        let preserve = keep_route
+            && connector_exists
+            && !self.hdr_active()
+            && !self.frames.shows_client_buffer();
+        if !preserve
+            && !self
+                .controller
+                .retire_for_reprobe(connector_exists, self.hdr_active().then_some(0))
+        {
+            return false;
+        }
+        self.enabled = false;
+        self.frames.discard_queued();
+        for frame in std::mem::take(&mut self.outstanding) {
+            self.events.push(OutputFrameEvent::Discarded { frame });
+        }
+        for token in std::mem::take(&mut self.tokens).into_values() {
+            self.source.retire(token);
+        }
+        self.incoming.borrow_mut().clear();
+        self.frames.release_scanout_buffers();
+        self.frames.withdraw_secure();
+        self.destroy_mode_blob();
+        self.hdr_metadata = None;
+        self.owned_hdr_blob = None;
+        self.frames.abandon_presentation();
+        self.full_repaint_query = None;
+        self.event_ready = None;
+        true
     }
     pub fn disable(&mut self) {
         let session_active = (self.session_active)();

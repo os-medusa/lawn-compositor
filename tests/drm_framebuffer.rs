@@ -5448,3 +5448,73 @@ fn source_failed_test_only_retains_old_output_and_releases_candidate_mode_blob()
     );
     assert_eq!(commits(&f.device).len(), 1);
 }
+
+#[test]
+fn source_reprobe_retires_unchanged_sdr_without_modeset_and_rejects_late_flip() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    let old_token = commits(&f.device).last().unwrap().2;
+    let before = commits(&f.device).len();
+    assert!(f.driver.retire_for_reprobe(true, true));
+    assert_eq!(commits(&f.device).len(), before);
+    assert!(!f.driver.enabled());
+    assert!(f.driver.frames().scanout_frame().is_none());
+    assert!(f.driver.frames().pending_frame().is_none());
+    let events = f.driver.events.len();
+    f.send(old_token, 2);
+    assert_eq!(f.driver.events.len(), events);
+    assert!(f.driver.frames().scanout_frame().is_none());
+    assert!(!f.driver.enable(&mut f.host));
+    f.request();
+    assert!(f.driver.scheduler().deadline().is_none());
+}
+#[test]
+fn source_reprobe_removed_connector_omits_connector_and_failed_retire_holds_scanout() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+    f.device.real_results.borrow_mut().push_back(false);
+    assert!(!f.driver.retire_for_reprobe(false, false));
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+    assert!(f.driver.enabled());
+    assert!(f.driver.scheduler().deadline().is_none());
+    assert!(f.driver.retire_for_reprobe(false, false));
+    let last = commits(&f.device).pop().unwrap();
+    assert!(
+        last.0
+            .iter()
+            .all(|property| property.object_id != CONNECTOR)
+    );
+    assert_eq!(last.1, drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET);
+    assert_eq!(last.2, 0);
+    assert!(!f.driver.enabled());
+    assert!(f.driver.frames().scanout_frame().is_none());
+}
+
+#[test]
+fn source_reprobe_kept_route_must_disable_when_a_client_buffer_is_scanned_out() {
+    let mut f = OutputFixture::new(true, true);
+    f.host.direct = Some(buffer(XRGB, 0, 1));
+    f.enable();
+    f.flip(1, 1);
+    assert!(f.driver.frames().shows_client_buffer());
+    let before = commits(&f.device).len();
+    assert!(f.driver.retire_for_reprobe(true, true));
+    let all = commits(&f.device);
+    assert_eq!(all.len(), before + 1);
+    assert!(
+        all.last()
+            .unwrap()
+            .0
+            .iter()
+            .any(|property| property.object_id == CONNECTOR
+                && property.property_id == CONNECTOR_CRTC
+                && property.value == 0)
+    );
+    assert!(!f.driver.frames().shows_client_buffer());
+}
