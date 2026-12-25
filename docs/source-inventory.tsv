@@ -471,7 +471,7 @@ src/shell/dock/dock_tooltip.h	pending	-
 src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs — material, radius, window geometry, input band, blur edge extension and exclusive-zone policy; concrete window and interaction pending
 src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs — material, radius, window geometry, input band, blur edge extension and exclusive-zone policy; concrete window and interaction pending
 src/shell/dock/dock_window_interaction.cpp	pending	-
-src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs — fitting, alignment, animated centered panel and magnified slots/dividers; actual view lifecycle and scene integration pending
+src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs + dock_minimize_geometry.rs — fitting, animated centered panel, magnified slots/dividers and native minimize target geometry; actual view/model lifecycle pending
 src/shell/dock/minimized_windows.cpp	pending	-
 src/shell/dock/minimized_windows.h	pending	-
 src/shell/dock/trash_monitor.cpp	pending	-

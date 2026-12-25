@@ -2111,3 +2111,13 @@ separate. The tests do not assert a live dock render.
 
 The concrete ShellWindow host controls commits, input delivery and the
 exclusive-zone token lifetime; the tested APIs do not require a live desktop.
+
+## Stage 149 — Source Dock minimize/restore slot geometry
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window_layout.cpp (minimizedSlot, applicationSlot, magnifiedSlot, shownIconRect, closingSlot and sent-target cache) | src/shell/dock/dock_minimize_geometry.rs | Original predicted settled slot, continuous magnification and cross-edge anchor, aspect-fit thumbnail, narrowing only along the dock during restore, deduplication of sent targets and actual Window::set_minimized_geometry_panel via WindowManager. |
+| tests/shell/shell_components_test.cpp (minimize/restore geometry subsets) | tests/dock_minimize_geometry.rs | Predicted next slot matches settled slot after insertion, closing thumbnail preserves its cross-axis geometry, actual manager panel timing/offset and unchanged-target deduplication. |
+
+Target selection from DockModel/MinimizedWindows task state, restore timeout
+and handoff lifecycle remain distinct tasks; no live animation is asserted.
