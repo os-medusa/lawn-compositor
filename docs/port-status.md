@@ -2227,3 +2227,13 @@ remain separate. No live desktop animation or real trash is asserted.
 | tests/shell/shell_common_test.cpp (badge/text cases) | tests/application_badges.rs; tests/text_match.rs | Source badge URI/count/sender transitions and 99+ formatting, measured placement, original accented/Greek simple fold, contextual lowercase, UTF-16 expansion retry and emoji. Actual DockModel regressions run against ICU. |
 
 Badge D-Bus transport and native live badge views remain distinct.
+
+## Stage 160 — Source DockWindow model-to-layout rows
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window_layout.cpp (rebuild/resize/layoutItems) | src/shell/dock/dock_window_rows.rs | Connects actual Dock model, minimized entries, badges, TrashMonitor and native Toolkit DockPresentation FrameClients to keyed icon metadata, original leaving row geometry and retirement identities, existing animated layout/field, panel/input/glass/strut geometry. The native DockIcon view owns paint and delayed view destruction; no synthetic window or pixels. |
+| tests/shell/shell_components_test.cpp (Dock rebuild/retire and geometry subsets) | tests/dock_model.rs | Actual aggregate, model changes, frame ticks and original panel size, icon counts and leaving geometry, retirement after frame completion, magnified raster size and glass geometry. |
+
+Source host callbacks, concrete DockIcon paint/interaction, compositor
+surface and embedded-window integration are still pending.

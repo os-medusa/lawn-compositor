@@ -471,3 +471,134 @@ fn source_dock_aggregate_shares_settings_and_models_in_no_bus_mode() {
     assert_eq!(dock.primary_geometry(), Rect::new(40, 50, 60, 70));
     drop(dock);
 }
+#[test]
+fn source_dock_window_rebuilds_actual_models_and_retires_after_frame() {
+    use lawn_compositor::shell::{
+        common::application_badges::{ApplicationBadges, BadgeInteger},
+        dock::{
+            dock::Dock,
+            dock_window_layout::DockOutput,
+            dock_window_rows::{DockWindowRows, IconKey},
+            trash_monitor::TrashMonitor,
+        },
+    };
+    use lawn_toolkit::ui::frame_client::FrameClients;
+    let f = Fixture::new();
+    let pins = f.path.join("shell.conf");
+    fs::write(&pins, "[Dock]\nPinned=terminal, files\n").unwrap();
+    let registry = ApplicationRegistry::create(
+        f.main.event_loop(),
+        vec![f.path.join("applications")],
+        vec![],
+    );
+    let apps = RegistryApplications::with_registry(f.main.event_loop(), registry, vec![]);
+    let windows = f
+        .dispatcher
+        .mutate(|t| WmTaskWindows::new(t, f.manager.clone()))
+        .unwrap();
+    let tasks = TaskManager::new(
+        windows,
+        apps,
+        Some(Rc::new(|_| ProcessCommand::default())),
+        Some(Rc::new(|_| 0)),
+    );
+    let launcher = Rc::new(ApplicationLauncher::new(f.main.event_loop(), None));
+    let mount = f.path.join("mountinfo");
+    fs::write(&mount, "").unwrap();
+    let trash = TrashMonitor::new(f.main.event_loop(), mount, f.path.join("Trash"));
+    let dock = Dock::new(
+        f.main.event_loop(),
+        tasks,
+        launcher,
+        pins,
+        Theme::light(),
+        Some(trash),
+    )
+    .unwrap();
+    f.until(|| dock.settings().is_ready() && dock.applications().is_loaded());
+    let theme = Theme::light();
+    let frames = FrameClients::default();
+    let badges = Rc::new(ApplicationBadges::default());
+    badges.update(
+        ":1.1",
+        "application://terminal.desktop",
+        Some(BadgeInteger::I64(7)),
+        Some(true),
+    );
+    let mut rows = DockWindowRows::new(dock.clone(), badges.clone(), &frames);
+    let output = DockOutput {
+        bounds: Rect::new(0, 0, 1440, 960),
+        work_area: Rect::new(0, 30, 1440, 930),
+        scale: 1.,
+    };
+    assert!(rows.resize(Some(output), &theme, false));
+    assert_eq!(rows.geometry.panel.width(), 320);
+    assert_eq!(rows.geometry.panel.height(), 86);
+    assert_eq!(rows.geometry.window, Rect::new(5, 866, 1430, 94));
+    assert!(!rows.application_icon(LAUNCHPAD_ID).unwrap().draggable);
+    assert_eq!(rows.application_icon("terminal").unwrap().count, 7);
+    assert!(
+        rows.application_icon("terminal")
+            .unwrap()
+            .geometry
+            .is_some()
+    );
+    assert_eq!(rows.trash_icon().icon_name, "user-trash-empty");
+    let editor = f
+        .dispatcher
+        .mutate(|t| f.open(t, "editor", "Draft"))
+        .unwrap();
+    rows.rebuild();
+    rows.resize(Some(output), &theme, true);
+    frames.tick(1_000_000_000);
+    frames.tick(2_000_000_000);
+    rows.layout_items(&theme);
+    let previous = rows.application_icon("editor").unwrap().geometry.unwrap();
+    assert!(rows.application_icon("editor").unwrap().running);
+    f.dispatcher
+        .mutate(|t| f.manager.destroy_window(t, &editor))
+        .unwrap();
+    rows.rebuild();
+    rows.resize(Some(output), &theme, true);
+    let leaving = rows.application_icon("editor").unwrap();
+    assert!(!leaving.enabled);
+    assert!(leaving.leaving);
+    assert_eq!(leaving.geometry.unwrap().slot, previous.slot);
+    frames.tick(2_100_000_000);
+    frames.tick(3_000_000_000);
+    rows.layout_items(&theme);
+    assert!(rows.application_icon("editor").is_none());
+    assert!(
+        rows.take_retired()
+            .contains(&IconKey::Application("editor".into()))
+    );
+    assert_eq!(rows.geometry.panel.width(), 320);
+    dock.settings().set_magnified_icon_size(96);
+    rows.resize(Some(output), &theme, false);
+    assert_eq!(rows.geometry.edge_reach, 94);
+    let focus = rows
+        .application_icon("terminal")
+        .unwrap()
+        .geometry
+        .unwrap()
+        .rest_icon
+        .center()
+        .x;
+    rows.magnifier.track(focus);
+    let mut now = 4000.;
+    while rows.magnifier.is_moving() && now < 5000. {
+        now += lawn_compositor::shell::dock::dock_magnification::FRAME_INTERVAL_MS;
+        rows.magnifier.advance(now);
+    }
+    rows.layout_items(&theme);
+    assert!(rows.geometry.drawn_panel.width() > rows.geometry.panel.width());
+    assert_eq!(
+        rows.application_icon("terminal")
+            .unwrap()
+            .geometry
+            .unwrap()
+            .raster_size,
+        96
+    );
+    assert!(rows.geometry.glass.is_some());
+}
