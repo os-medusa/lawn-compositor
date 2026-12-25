@@ -2002,3 +2002,14 @@ Production executable/CompositorShell invocation and build-configured paths
 remain separate. The portal executable is supplied by the actual host
 build configuration, not discovered by PATH or inferred from the operator's
 session. No real privileged capture or control action is performed.
+
+## Stage 139 — Original Look pack reader
+
+| Source | Rust | Status |
+|---|---|---|
+| src/core/look.cpp/.h | src/core/look.rs | Original built-in fallback, XDG look path and traversal rejection, exact per-component optional values/ranges and source JSON parser semantics through existing Toolkit Value, dock scalar or three-point material ramps, RGBA hex/array colors and alpha floors, material depth/profile/rim, radius/shadow, presence springs and exponents, Control Center modules/media/frost/appearance/colors/artwork and OSD positioning. No new material or renderer is introduced. |
+| tests/look_test.cpp | tests/look.rs | All fifteen source test groups: missing/broken/empty, component independence, scalar and ramp values, invalid and partially valid values, pack-relative icons, both presence springs, module/media/frost styles, appearance alpha floors, on-state/OSD style, separate light/dark colors. Fixtures are isolated temporary JSON files. |
+
+The original shell style consumer, glass presence animation and actual
+component views are separate; this stage ports only the source Look model
+and reader.

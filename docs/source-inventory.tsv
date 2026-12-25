@@ -140,8 +140,8 @@ src/core/computer_control_environment.cpp	pending	-
 src/core/computer_control_environment.h	pending	-
 src/core/logging.cpp	ported	src/core/logging.rs — source named categories and rules through existing Toolkit logging
 src/core/logging.h	ported	src/core/logging.rs — original category accessors and rules through Toolkit
-src/core/look.cpp	pending	-
-src/core/look.h	pending	-
+src/core/look.cpp	ported	src/core/look.rs — source Look model, Toolkit JSON and XDG reader, exact optional material/ramp/color/range/presence/component rules
+src/core/look.h	ported	src/core/look.rs — source Look model, Toolkit JSON and XDG reader, exact optional material/ramp/color/range/presence/component rules
 src/core/main_loop.cpp	ported	src/core/main_loop.rs (native Toolkit loop owner)
 src/core/main_loop.h	ported	src/core/main_loop.rs (native Toolkit loop owner)
 src/core/malloc_policy.h	pending	-
@@ -985,7 +985,7 @@ tests/keyboard_modifier_layout_test.cpp	ported	tests/input_primitives.rs; tests/
 tests/keyboard_settings_test.cpp	pending	-
 tests/libseat_session_test.cpp	pending	-
 tests/lock_wallpaper_test.cpp	pending	-
-tests/look_test.cpp	pending	-
+tests/look_test.cpp	ported	tests/look.rs — all 15 original source test groups
 tests/loop_test_util.cpp	pending	-
 tests/loop_test_util.h	pending	-
 tests/main_loop_test.cpp	partial	tests/main_loop.rs (native loop and posting; GUI host pending)
