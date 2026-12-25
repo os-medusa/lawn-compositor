@@ -4797,3 +4797,226 @@ fn source_native_seat_lost_inside_draw_refuses_kms_after_provider_disable() {
     assert!(commits(&f.device).is_empty());
     assert!(!driver.enabled());
 }
+
+use lawn_compositor::backend::drm::drm_output_configuration::{
+    ConfigurationChange, execute_configuration, validate_configuration,
+};
+fn config_change(driver: &DrmOutputFrames, enabled: bool) -> ConfigurationChange {
+    ConfigurationChange {
+        route: driver.configuration_route(),
+        enabled,
+        blanked: false,
+        hdr: false,
+        supports_hdr: false,
+        reference_white: 203,
+    }
+}
+
+#[test]
+fn source_grouped_configuration_preflight_rejects_conflicts_stale_secure_and_inherited_hdr() {
+    let first = OutputFixture::new(true, true);
+    let second = OutputFixture::new(true, true);
+    let a = config_change(&first.driver, true);
+    let mut b = config_change(&second.driver, true);
+    assert_eq!(
+        validate_configuration(&[]).unwrap_err().status,
+        DrmCommitStatus::InvalidRequest
+    );
+    assert_eq!(
+        validate_configuration(&[a, a]).unwrap_err().status,
+        DrmCommitStatus::InvalidRequest
+    );
+    b.route.session_active = false;
+    assert_eq!(
+        validate_configuration(&[a, b]).unwrap_err().status,
+        DrmCommitStatus::Invalidated
+    );
+    b.route.session_active = true;
+    b.route.uncertified_secure = true;
+    assert_eq!(
+        validate_configuration(&[a, b]).unwrap_err().status,
+        DrmCommitStatus::Invalidated
+    );
+    let mut dark_a = a;
+    dark_a.enabled = false;
+    b.blanked = true;
+    assert_eq!(validate_configuration(&[dark_a, b]).unwrap(), [false, true]);
+    b.route.uncertified_secure = false;
+    b.route.inherited_hdr = true;
+    let mut hdr = a;
+    hdr.hdr = true;
+    hdr.supports_hdr = true;
+    assert_eq!(
+        validate_configuration(&[hdr, b]).unwrap_err().status,
+        DrmCommitStatus::InvalidRequest
+    );
+    assert_eq!(validate_configuration(&[hdr]).unwrap(), [false]);
+    hdr.reference_white = 401;
+    assert_eq!(
+        validate_configuration(&[hdr]).unwrap_err().status,
+        DrmCommitStatus::InvalidRequest
+    );
+    hdr.reference_white = 80;
+    hdr.blanked = true;
+    assert_eq!(
+        validate_configuration(&[hdr]).unwrap_err().status,
+        DrmCommitStatus::InvalidRequest
+    );
+}
+
+#[test]
+fn source_grouped_configuration_combines_two_outputs_on_one_actual_device_commit() {
+    let loop_ = MainLoop::new().unwrap();
+    let (reader, _writer) = UnixDatagram::pair().unwrap();
+    let source =
+        Rc::new(DrmPageFlipSource::new(loop_.event_loop().clone(), Rc::new(reader)).unwrap());
+    let device = FakeDevice::new(vec![]);
+    let importer = DrmFramebufferImporter::new(device.clone());
+    let first = DrmOutputFrames::new(
+        ScanoutController::new(importer.clone(), commit_config()),
+        source.clone(),
+        77,
+        100.,
+        monotonic_now,
+        true,
+        true,
+        || true,
+    );
+    let mut second_config = commit_config();
+    second_config.crtc_id += 100;
+    second_config.connector_id += 100;
+    for plane in &mut second_config.planes {
+        plane.id += 100;
+    }
+    let second = DrmOutputFrames::new(
+        ScanoutController::new(importer, second_config),
+        source,
+        88,
+        100.,
+        monotonic_now,
+        true,
+        true,
+        || true,
+    );
+    assert_eq!(
+        validate_configuration(&[config_change(&first, true), config_change(&second, true)])
+            .unwrap(),
+        [false, false]
+    );
+    let requests = || {
+        vec![
+            first.configuration_requests("card0".into(), Some(&composed(55)), 100, 0, true, false),
+            second.configuration_requests(
+                "card0".into(),
+                Some(&PlaneContent {
+                    plane_id: PRIMARY + 100,
+                    ..composed(56)
+                }),
+                200,
+                0,
+                true,
+                false,
+            ),
+        ]
+    };
+    assert!(execute_configuration(requests(), true, || true).succeeded());
+    assert_eq!(tests(&device).len(), 1);
+    assert!(commits(&device).is_empty());
+    let result = execute_configuration(requests(), false, || true);
+    assert!(result.succeeded());
+    assert_eq!(result.batches.len(), 1);
+    assert!(result.batches[0].committed);
+    assert_eq!(tests(&device).len(), 2);
+    let commits = commits(&device);
+    assert_eq!(commits.len(), 1);
+    assert_eq!((commits[0].1, commits[0].2), (ALLOW_MODESET, 0));
+    let props = &commits[0].0;
+    assert_eq!(prop(props, CRTC, MODE_ID), Some(100));
+    assert_eq!(prop(props, CRTC + 100, MODE_ID), Some(200));
+    assert_eq!(prop(props, PRIMARY, 1), Some(55));
+    assert_eq!(prop(props, PRIMARY + 100, 1), Some(56));
+    // No driver/frame mutation before source adoption of the grouped result.
+    assert!(!first.enabled() && !second.enabled());
+}
+
+#[test]
+fn source_grouped_configuration_compensates_prior_device_and_parks_uncertified_route() {
+    let mut first = OutputFixture::new(true, true);
+    let second = OutputFixture::new(true, true);
+    first.enable();
+    first.driver.set_secure_scanout(true);
+    assert!(first.driver.configuration_route().uncertified_secure);
+    let parks = validate_configuration(&[
+        config_change(&first.driver, false),
+        config_change(&second.driver, false),
+    ])
+    .unwrap();
+    assert_eq!(parks, [true, false]);
+    second.device.real_results.borrow_mut().push_back(false);
+    let result = execute_configuration(
+        vec![
+            first
+                .driver
+                .configuration_requests("card0".into(), None, 0, 0, false, parks[0]),
+            second
+                .driver
+                .configuration_requests("card1".into(), None, 0, 0, false, parks[1]),
+        ],
+        false,
+        || true,
+    );
+    assert_eq!(result.status, DrmCommitStatus::RollbackFailed);
+    assert_eq!(result.failed_device.as_deref(), Some("card1"));
+    assert!(
+        result.batches[0].committed
+            && result.batches[0].restored
+            && result.batches[0].parks_uncertified_route
+    );
+    assert!(!result.batches[1].committed);
+    let commits = commits(&first.device);
+    assert_eq!(commits.len(), 3);
+    // Both candidate and compensation keep the uncertified route dark;
+    // never replay a framebuffer from the earlier secure phase.
+    assert_eq!(prop(&commits[1].0, CRTC, ACTIVE), Some(0));
+    assert_eq!(prop(&commits[2].0, CRTC, ACTIVE), Some(0));
+    assert_eq!(prop(&commits[2].0, PRIMARY, 1), Some(0));
+    assert!(first.driver.enabled()); // ownership adoption not executed here
+}
+
+#[test]
+fn source_grouped_configuration_ordinary_rollback_and_invalidation_never_publish_attempted_modes() {
+    let first = OutputFixture::new(true, true);
+    let second = OutputFixture::new(true, true);
+    let requests = || {
+        vec![
+            first.driver.configuration_requests(
+                "card0".into(),
+                Some(&composed(55)),
+                101,
+                0,
+                true,
+                false,
+            ),
+            second.driver.configuration_requests(
+                "card1".into(),
+                Some(&composed(56)),
+                102,
+                0,
+                true,
+                false,
+            ),
+        ]
+    };
+    second.device.real_results.borrow_mut().push_back(false);
+    let result = execute_configuration(requests(), false, || true);
+    assert_eq!(result.status, DrmCommitStatus::CommitFailed);
+    assert!(result.batches[0].restored);
+    assert_eq!(prop(&commits(&first.device)[1].0, CRTC, ACTIVE), Some(0));
+    let first_count = commits(&first.device).len();
+    let second_count = commits(&second.device).len();
+    let baseline = tests(&first.device).len();
+    let stale = execute_configuration(requests(), false, || tests(&first.device).len() == baseline);
+    assert_eq!(stale.status, DrmCommitStatus::Invalidated);
+    assert_eq!(commits(&first.device).len(), first_count);
+    assert_eq!(commits(&second.device).len(), second_count);
+}

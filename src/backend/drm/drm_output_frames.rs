@@ -7,6 +7,7 @@
 //! this module owns no alternate scene or renderer.
 use super::{
     drm_cursor::DrmCursor,
+    drm_output_configuration::{ConfigurationRoute, PreparedOutputRequest},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     scanout_controller::{PlaneContent, ScanoutController},
     submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
@@ -112,6 +113,8 @@ pub struct DrmOutputFrames {
     completions: u64,
     enabled: bool,
     blanked: bool,
+    configuring: bool,
+    retiring: bool,
     force_frame: bool,
     full_repaint_query: Option<Rc<dyn Fn() -> bool>>,
     retry_full_repaint: bool,
@@ -121,6 +124,7 @@ pub struct DrmOutputFrames {
     color_transform: ColorTransform,
     untinted_repaints: u32,
     hdr_metadata: Option<u32>,
+    clear_inherited_hdr: bool,
     hdr_failures: u32,
     flip_timeout: Duration,
     timeout_deadline: Option<Time>,
@@ -169,6 +173,8 @@ impl DrmOutputFrames {
             completions: 0,
             enabled: false,
             blanked: false,
+            configuring: false,
+            retiring: false,
             force_frame: true,
             full_repaint_query: None,
             retry_full_repaint: false,
@@ -178,6 +184,7 @@ impl DrmOutputFrames {
             color_transform: ColorTransform::default(),
             untinted_repaints: 0,
             hdr_metadata: inherited_hdr_reset,
+            clear_inherited_hdr: inherited_hdr_reset.is_some(),
             hdr_failures: 0,
             flip_timeout: SECOND,
             timeout_deadline: None,
@@ -245,6 +252,78 @@ impl DrmOutputFrames {
     }
     pub fn blanked(&self) -> bool {
         self.blanked
+    }
+    pub fn configuration_route(&self) -> ConfigurationRoute {
+        let (device, connector, crtc, primary_plane) = self.controller.configuration_identity();
+        ConfigurationRoute {
+            device: device.device_id(),
+            connector,
+            crtc,
+            primary_plane,
+            configuring: self.configuring,
+            retiring: self.retiring,
+            session_active: (self.session_active)(),
+            inherited_hdr: self.clear_inherited_hdr,
+            uncertified_secure: self.secure_scanout
+                && self.enabled
+                && !self.blanked
+                && (!self.frames.last_presented_secure()
+                    || !self.frames.retained_secure_configuration()),
+        }
+    }
+    /// Source candidate and compensation requests for a prepared output.
+    /// Its old scanout remains owned until the entire grouped commit resolves.
+    pub fn configuration_requests(
+        &self,
+        device_key: String,
+        primary: Option<&PlaneContent>,
+        mode_blob: u32,
+        hdr_blob: u32,
+        enabled: bool,
+        park_on_compensation: bool,
+    ) -> PreparedOutputRequest {
+        let (device, _, _, plane_id) = self.controller.configuration_identity();
+        let color_transition =
+            hdr_blob != 0 || self.hdr_metadata.is_some() || self.clear_inherited_hdr;
+        let candidate = self.controller.build_request(
+            primary.map(std::slice::from_ref).unwrap_or_default(),
+            true,
+            mode_blob,
+            !enabled,
+            self.secure_scanout,
+            color_transition.then_some(hdr_blob),
+        );
+        let mut old = self.frames.retained_planes().unwrap_or_default().to_vec();
+        if !self.enabled && old.is_empty() {
+            old.push(PlaneContent {
+                plane_id,
+                ..Default::default()
+            });
+        }
+        let previous = self.controller.build_request(
+            if park_on_compensation { &[] } else { &old },
+            true,
+            if park_on_compensation {
+                0
+            } else {
+                self.mode_blob
+            },
+            park_on_compensation || !self.enabled,
+            self.secure_scanout,
+            color_transition.then_some(if park_on_compensation {
+                0
+            } else {
+                self.hdr_metadata.unwrap_or(0)
+            }),
+        );
+        PreparedOutputRequest {
+            device,
+            device_key,
+            candidate,
+            previous,
+            inherited: self.clear_inherited_hdr,
+            park_on_compensation,
+        }
     }
     /// Source native output owns the hardware cursor and informs the atomic
     /// controller before the first modeset.
@@ -424,7 +503,7 @@ impl DrmOutputFrames {
                     self.mode_blob,
                     if modeset { None } else { Some(&mut fence) },
                     self.secure_scanout,
-                    self.hdr_metadata,
+                    self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
                 )
             },
         )?;
@@ -435,8 +514,11 @@ impl DrmOutputFrames {
         if self.timeout_deadline.is_none() {
             self.timeout_deadline = Some((self.now)() + self.flip_timeout);
         }
-        if modeset && self.hdr_metadata == Some(0) {
-            self.hdr_metadata = None;
+        if modeset {
+            self.clear_inherited_hdr = false;
+            if self.hdr_metadata == Some(0) {
+                self.hdr_metadata = None;
+            }
         }
         if self.hdr_active() {
             self.hdr_failures = 0;

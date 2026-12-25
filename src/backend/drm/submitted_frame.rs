@@ -168,6 +168,15 @@ impl OutputFrames {
             .first()
             .filter(|plane| !plane.is_direct_scanout())
     }
+    pub fn retained_secure_configuration(&self) -> bool {
+        self.pending
+            .as_ref()
+            .filter(|p| !p.planes.is_empty())
+            .or_else(|| self.scanout.as_ref())
+            .is_some_and(|frame| {
+                frame.secure && frame.planes.len() == 1 && !frame.planes[0].is_direct_scanout()
+            })
+    }
     pub fn retained_planes(&self) -> Option<&[PlaneContent]> {
         self.pending
             .as_ref()

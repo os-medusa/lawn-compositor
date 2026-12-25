@@ -189,6 +189,14 @@ impl ScanoutController {
         debug_assert_eq!(bytes.len(), std::mem::size_of_val(&raw));
         self.importer.create_property_blob(&mut bytes)
     }
+    pub(crate) fn configuration_identity(&self) -> (DrmFramebufferImporter, u32, u32, u32) {
+        (
+            self.importer.clone(),
+            self.config.connector_id,
+            self.config.crtc_id,
+            self.primary_plane.unwrap_or(0),
+        )
+    }
     pub fn has_primary_plane(&self) -> bool {
         self.primary_plane.is_some()
     }
@@ -407,7 +415,7 @@ impl ScanoutController {
         &self.active_planes
     }
 
-    fn build_request(
+    pub(crate) fn build_request(
         &self,
         contents: &[PlaneContent],
         modeset: bool,

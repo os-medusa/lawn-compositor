@@ -3117,3 +3117,15 @@ image capture and color management remain pending.
 
 Physical CRTC export/import and the grouped configuration transaction/adoption
 of prepared modeset buffers remain pending.
+
+## Stage 233 — Source grouped native DRM configuration request transaction
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (configure preflight) | src/backend/drm/drm_output_configuration.rs; drm_output_frames.rs; submitted_frame.rs | Source duplicate connector/CRTC/primary per native device, configuring/retiring/session validity, cross-device uncertified secure and inherited HDR gates, reference white and actual HDR eligibility. Source previous pending/current secure frame and compensation-dark policy, separate inherited signaling state. |
+| Source candidate/previous atomic requests and DeviceBatch transaction | src/backend/drm/drm_output_configuration.rs; scanout_controller.rs; drm_output_frames.rs | Actual source scanout controller builds candidate and old/parked compensation properties, combine per existing native DRM device, all TEST_ONLY before blocking commits, existing multi-device compensation in reverse, explicit failed device/status and committed/restored/inherited/parked outcomes. This phase does not publish an attempted mode or release old scanout ownership. |
+| Grouped native configuration regression | tests/drm_framebuffer.rs | Two actual controllers sharing one device issue a single grouped native fake-KMS test/commit; source preflight gates, rollback with old route, secure parking, topology invalidation and exact candidate/compensation properties. |
+
+Next phases: reserve native configuration target and blobs, adopt all
+acknowledged outputs before notifications, connect actual DisplayRuntime
+configuration and native hardware.
