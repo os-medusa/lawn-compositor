@@ -3006,3 +3006,14 @@ device tint/HDR policy and real DRM are not yet integrated or verified.
 
 Physical GBM/DRM device tests and complete native backend enumeration/transaction
 owner and embedded shell integration remain pending.
+
+## Stage 223 — Source native output color-transform selection
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp/h (setColorTransform, blendsColorTransform, renderAttempt) | src/backend/drm/drm_output_frames.rs; drm_output_runtime.rs; scene_output_host.rs | Store requested color transform in source driver, use existing KMS CTM/LUT when supported; only software blend when unsupported/rejected and SDR. On HDR keep the requested SDR transform; effective native HDR state controls renderer mode and promotion. Source identity transition repaints the four swap buffers and counts successful swaps independently of framebuffer acquisition or commit. Native runtime queues reentrant color requests. |
+| Source renderer and capture order | src/display/native_scene_output.rs; src/render/egl_renderer.rs | Source output-rendered/capture callback before tint, cursor tint after selecting software fallback, EGL swap success separately from source acquire. |
+| Native color regression | tests/drm_framebuffer.rs | Controlled KMS CTM property and rejection/fallback, source four swaps including failed acquisition, effective HDR retains requested SDR tint; real Mesa software EGL verifies red pixel before capture, after blend and after untinted restoration, source cursor tint and actual feedback. |
+
+The complete native HDR mode transaction (target format/metadata/rollback),
+night-light/session owner and physical color programming remain pending.

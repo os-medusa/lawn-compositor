@@ -37,7 +37,8 @@ use std::{
 /// existing GBM surface; an explicit target allows isolated renderer tests.
 pub trait CompositedTarget {
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool;
-    fn finish(&mut self, renderer: &mut EglRenderer) -> Option<CompositedBuffer>;
+    /// Successful native swap is reported independently of BO acquisition.
+    fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>);
 }
 pub struct GbmCompositedTarget<D: AsFd + 'static> {
     target: Rc<RefCell<EglGbmTarget<D>>>,
@@ -63,8 +64,8 @@ impl<D: AsFd + 'static> CompositedTarget for GbmCompositedTarget<D> {
     fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
         renderer.begin_frame(self.target.clone())
     }
-    fn finish(&mut self, renderer: &mut EglRenderer) -> Option<CompositedBuffer> {
-        renderer.end_gbm_frame(
+    fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+        renderer.end_gbm_frame_with_swap(
             &self.target,
             &self.importer,
             self.primary_plane,
@@ -78,7 +79,7 @@ impl<D: AsFd + 'static> CompositedTarget for GbmCompositedTarget<D> {
 pub struct SceneDrawCallbacks {
     pub producer_pending: Option<Rc<dyn Fn(Rect) -> bool>>,
     pub capture_pending: Option<Rc<dyn Fn(&str) -> bool>>,
-    pub scanout_planner: Option<Rc<dyn Fn(Size, usize) -> OverlayPlan>>,
+    pub scanout_planner: Option<Rc<dyn Fn(Size, usize, OutputRenderColor) -> OverlayPlan>>,
     pub output_rendered: Option<Rc<dyn Fn(&mut EglRenderer)>>,
     pub secure_content_settled: Option<Rc<dyn Fn(f64) -> bool>>,
     pub cursor_tint: Option<Rc<dyn Fn(ColorTransform)>>,
@@ -86,8 +87,6 @@ pub struct SceneDrawCallbacks {
 #[derive(Default)]
 pub struct SceneDrawSettings {
     pub color: Cell<OutputRenderColor>,
-    /// The source only blends this tint when native KMS color cannot apply it.
-    pub software_tint: Cell<ColorTransform>,
 }
 /// Native runtime is created before DisplayRuntime's frame binding, as in
 /// the original setPrepareCallback/setRenderCallback sequence.
@@ -102,8 +101,7 @@ pub struct SceneOutputDrawHost<T: CompositedTarget> {
     callbacks: SceneDrawCallbacks,
     composited_overlays: Vec<(DamageId, Rect)>,
     promoted: Vec<NodeRef>,
-    blended: bool,
-    untinted_repaints: u32,
+    composited_swapped: bool,
 }
 impl<T: CompositedTarget> SceneOutputDrawHost<T> {
     pub fn new(
@@ -123,8 +121,7 @@ impl<T: CompositedTarget> SceneOutputDrawHost<T> {
             callbacks,
             composited_overlays: vec![],
             promoted: vec![],
-            blended: false,
-            untinted_repaints: 0,
+            composited_swapped: false,
         }
     }
     fn clear_promotions(&mut self) {
@@ -158,11 +155,13 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
         prepared: &mut bool,
         controller: &mut ScanoutController,
     ) -> Option<PreparedFrame> {
+        self.composited_swapped = false;
         let binding = self.binding.borrow().clone()?;
         let model = binding.model();
         let renderer = self.renderer.clone();
         let mut renderer = renderer.try_borrow_mut().ok()?;
-        let color = self.settings.color.get();
+        let mut color = self.settings.color.get();
+        color.hdr_active = req.hdr_active;
         let mode = if color.hdr_active {
             OutputColorMode::HdrPq
         } else {
@@ -206,12 +205,8 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
             if renderer.state().output_context().color_mode != mode || renderer.frame_failed() {
                 return None;
             }
-            let tint = self.settings.software_tint.get();
-            let blended = !tint.is_identity() && !color.hdr_active;
-            if self.blended && !blended {
-                self.untinted_repaints = 4; // source swap buffers
-            }
-            self.blended = blended;
+            let tint = req.software_tint;
+            let blended = !tint.is_identity();
             if let Some(cursor) = &self.callbacks.cursor_tint {
                 cursor(if blended {
                     tint
@@ -222,7 +217,7 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
             let mut planes = Vec::new();
             if req.allow_promotion && !color.hdr_active && !blended && !req.modeset {
                 if let Some(planner) = &self.callbacks.scanout_planner {
-                    let plan = planner(model.pixel_size, controller.max_overlays());
+                    let plan = planner(model.pixel_size, controller.max_overlays(), color);
                     planes = controller.validate(&plan, &req.previous_composited, req.mode_blob);
                 }
             }
@@ -272,7 +267,7 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
                         &[],
                     );
                 }
-                if req.force_full_repaint || blended || self.untinted_repaints > 0 {
+                if req.force_full_repaint || blended {
                     renderer.invalidate_frame();
                 }
                 binding.render_scene(&self.scene, &mut *renderer);
@@ -287,13 +282,12 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
                 } else {
                     drawn_fence = renderer.create_release_fence();
                 }
-                let acquired = self.target.finish(&mut renderer)?;
-                self.composited_overlays = overlays;
-                if blended {
-                    self.untinted_repaints = 0;
-                } else {
-                    self.untinted_repaints = self.untinted_repaints.saturating_sub(1);
+                let (swapped, acquired) = self.target.finish(&mut renderer);
+                self.composited_swapped = swapped;
+                if swapped {
+                    self.composited_overlays = overlays;
                 }
+                let acquired = acquired?;
                 let mut primary = acquired.primary;
                 if let Some(previous) = planes.first() {
                     primary.plane_id = previous.plane_id;
@@ -336,6 +330,9 @@ impl<T: CompositedTarget> OutputDrawHost for SceneOutputDrawHost<T> {
         if let Some(binding) = self.binding.borrow().clone() {
             let _ = binding.presentation_submitted(submission);
         }
+    }
+    fn take_composited_swap(&mut self) -> bool {
+        std::mem::take(&mut self.composited_swapped)
     }
     fn finish_attempt(&mut self) {
         self.clear_promotions();

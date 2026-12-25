@@ -2401,6 +2401,10 @@ struct DrawHost {
     direct: Option<Rc<dyn SurfaceBuffer>>,
     next_presentation: Option<Rc<PresentationContent>>,
     submit_count: usize,
+    color_requests: Vec<(ColorTransform, bool, bool)>, // blend, effective HDR, whole repaint
+    simulate_swap: bool,
+    swapped: bool,
+    fail_acquire_once: bool,
 }
 impl OutputDrawHost for DrawHost {
     fn begin_frame(&mut self, _: i64) -> bool {
@@ -2414,6 +2418,8 @@ impl OutputDrawHost for DrawHost {
     ) -> Option<PreparedFrame> {
         self.attempts
             .push((req.frame, req.allow_promotion, req.retry, *prepared));
+        self.color_requests
+            .push((req.software_tint, req.hdr_active, req.force_full_repaint));
         *prepared = true;
         if self.reject_draw {
             return None;
@@ -2437,6 +2443,10 @@ impl OutputDrawHost for DrawHost {
                 planes = controller.validate(&plan, &planes[0], req.mode_blob);
             }
         }
+        self.swapped = self.simulate_swap && !planes[0].is_direct_scanout();
+        if self.swapped && std::mem::take(&mut self.fail_acquire_once) {
+            return None;
+        }
         let mut presentation = PresentationSubmission::default();
         if let Some(content) = &self.next_presentation {
             presentation.add(Some(content), planes[0].is_direct_scanout());
@@ -2454,6 +2464,9 @@ impl OutputDrawHost for DrawHost {
     fn presentation_submitted(&mut self, _: &PresentationSubmission) {
         self.submit_count += 1;
     }
+    fn take_composited_swap(&mut self) -> bool {
+        std::mem::take(&mut self.swapped)
+    }
 }
 struct OutputFixture {
     main: MainLoop,
@@ -2469,9 +2482,17 @@ impl OutputFixture {
         Self::with_mode(monotonic, marks, None)
     }
     fn with_mode(monotonic: bool, marks: bool, mode: Option<drm::control::Mode>) -> Self {
+        Self::with_config(monotonic, marks, mode, commit_config())
+    }
+    fn with_config(
+        monotonic: bool,
+        marks: bool,
+        mode: Option<drm::control::Mode>,
+        config: ScanoutConfig,
+    ) -> Self {
         let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
         let controller =
-            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
+            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config);
         let main = MainLoop::new().unwrap();
         let (reader, writer) = UnixDatagram::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
@@ -2771,13 +2792,16 @@ struct NativeRuntimeFixture {
 }
 impl NativeRuntimeFixture {
     fn new(host: impl OutputDrawHost + 'static) -> Self {
-        Self::new_with(MainLoop::new().unwrap(), move |driver, loop_| {
-            (DrmOutputRuntime::new(driver, host, loop_), ())
-        })
+        Self::new_with(
+            MainLoop::new().unwrap(),
+            commit_config(),
+            move |driver, loop_| (DrmOutputRuntime::new(driver, host, loop_), ()),
+        )
         .0
     }
     fn new_with<T>(
         main: MainLoop,
+        config: ScanoutConfig,
         build: impl FnOnce(
             DrmOutputFrames,
             Rc<lawn_toolkit::base::event_loop::EventLoop>,
@@ -2785,7 +2809,7 @@ impl NativeRuntimeFixture {
     ) -> (Self, T) {
         let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
         let controller =
-            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), commit_config());
+            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config);
         let (reader, writer) = UnixDatagram::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         let source =
@@ -3845,7 +3869,7 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
         fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
             renderer.begin_frame(self.target.clone())
         }
-        fn finish(&mut self, renderer: &mut EglRenderer) -> Option<CompositedBuffer> {
+        fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
             // SAFETY: EGL pbuffer current, destination one owned RGBA pixel.
             let mut pixel = [0; 4];
             let gl = self.context.gl().unwrap();
@@ -3863,12 +3887,15 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
             }
             self.captured.borrow_mut().push(pixel);
             if !renderer.end_frame(&self.target) {
-                return None;
+                return (false, None);
             }
-            Some(CompositedBuffer {
-                primary: composed(55),
-                storage: Box::new(Storage),
-            })
+            (
+                true,
+                Some(CompositedBuffer {
+                    primary: composed(55),
+                    storage: Box::new(Storage),
+                }),
+            )
         }
     }
     let main = MainLoop::new().unwrap();
@@ -3927,30 +3954,61 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     ));
     let renderer = Rc::new(RefCell::new(EglRenderer::new(context.clone())));
     let captured = Rc::new(RefCell::new(Vec::new()));
-    let (f, bound) = NativeRuntimeFixture::new_with(main, |driver, event_loop| {
-        let bound = SceneOutputBinding::new(
-            driver,
-            PbufferTarget {
-                context,
-                target,
-                captured: captured.clone(),
-            },
-            &SceneOutputContext {
-                renderer: renderer.clone(),
-                scene: scene.clone(),
-                manager: Rc::new(DisplayManager::default()),
-                compositor: compositor.clone(),
-                tokens: Rc::new(FrameTokens::default()),
-                event_loop,
-            },
-            model,
-            Rc::new(SceneDrawSettings::default()),
-            SceneDrawCallbacks::default(),
-            false,
-        )
-        .unwrap();
-        (bound.runtime.clone(), bound)
-    });
+    let untinted = Rc::new(RefCell::<Vec<[u8; 4]>>::new(Vec::new()));
+    let cursor_tints = Rc::new(RefCell::new(Vec::new()));
+    let (f, bound) =
+        NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
+            let bound = SceneOutputBinding::new(
+                driver,
+                PbufferTarget {
+                    context,
+                    target,
+                    captured: captured.clone(),
+                },
+                &SceneOutputContext {
+                    renderer: renderer.clone(),
+                    scene: scene.clone(),
+                    manager: Rc::new(DisplayManager::default()),
+                    compositor: compositor.clone(),
+                    tokens: Rc::new(FrameTokens::default()),
+                    event_loop,
+                },
+                model,
+                Rc::new(SceneDrawSettings::default()),
+                SceneDrawCallbacks {
+                    output_rendered: Some(Rc::new({
+                        let untinted = untinted.clone();
+                        move |renderer| {
+                            // SAFETY: source capture callback runs on the current
+                            // EGL output before applying the software color tint.
+                            let mut pixel = [0; 4];
+                            let gl = renderer.context().gl().unwrap();
+                            unsafe {
+                                gl.read_pixels(
+                                    6,
+                                    SIZE.height - 5 - 1,
+                                    1,
+                                    1,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelPackData::Slice(Some(&mut pixel)),
+                                );
+                                assert_eq!(gl.get_error(), glow::NO_ERROR);
+                            }
+                            untinted.borrow_mut().push(pixel);
+                        }
+                    })),
+                    cursor_tint: Some(Rc::new({
+                        let cursor_tints = cursor_tints.clone();
+                        move |color| cursor_tints.borrow_mut().push(color)
+                    })),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+            (bound.runtime.clone(), bound)
+        });
     let binding = bound.binding.clone();
     let timestamps = Rc::new(RefCell::new(Vec::new()));
     let copy = timestamps.clone();
@@ -3968,6 +4026,13 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     assert_eq!(*timestamps.borrow(), [123.5]);
     assert!(binding.begin_frame(&scene, 124_000_000, true, false));
     assert!(binding.begin_frame(&scene, 124_500_000, false, true));
+    // The source KMS lacks CTM/GAMMA_LUT: tint only the framebuffer
+    // and cursor after capture, and force the otherwise unchanged scene.
+    let dim = ColorTransform {
+        red: 0.5,
+        ..Default::default()
+    };
+    f.runtime.set_color_transform(dim);
     compositor
         .mutate(|tree| {
             let done = done.clone();
@@ -3983,8 +4048,18 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
         .unwrap();
     f.drive_to_commit(2);
     assert_eq!(done.get(), 2);
-    assert_eq!(*captured.borrow(), [[255, 0, 0, 255], [255, 0, 0, 255]]);
+    assert_eq!(captured.borrow().len(), 2);
+    let pixel = captured.borrow()[1];
+    assert!((127..=128).contains(&pixel[0]), "{pixel:?}");
+    assert_eq!(pixel[1..], [0, 0, 255]);
+    assert_eq!(*untinted.borrow(), [[255, 0, 0, 255], [255, 0, 0, 255]]);
+    assert_eq!(*cursor_tints.borrow(), [ColorTransform::default(), dim]);
     f.flip(2, 2);
+    f.runtime.set_color_transform(ColorTransform::default());
+    f.drive_to_commit(3);
+    assert_eq!(captured.borrow()[2], [255, 0, 0, 255]);
+    assert_eq!(cursor_tints.borrow()[2], ColorTransform::default());
+    f.flip(3, 3);
     assert_eq!(renderer.borrow().state().frame_time, -1.);
     assert_eq!(renderer.borrow().state().frame_period, 0.);
 }
@@ -4010,4 +4085,100 @@ fn source_output_full_repaint_query_is_used_for_external_and_internal_requests()
     assert_eq!(calls.get(), baseline + 2);
     f.runtime.update(|driver| driver.warm_up()).unwrap();
     assert_eq!(calls.get(), baseline + 3);
+}
+
+fn no_color_config() -> ScanoutConfig {
+    let mut config = commit_config();
+    config.crtc_properties.insert("CTM", 0, 0);
+    config.crtc_properties.insert("GAMMA_LUT", 0, 0);
+    config
+}
+
+#[test]
+fn source_output_color_transform_selects_kms_then_software_after_driver_rejection() {
+    let mut f = OutputFixture::new(true, true);
+    f.driver.set_color_transform(WARM);
+    assert!(f.driver.supports_color_transform());
+    assert!(!f.driver.blends_color_transform());
+    f.enable();
+    assert_eq!(
+        f.host.color_requests[0],
+        (ColorTransform::default(), false, false)
+    );
+    assert_ne!(prop(&commits(&f.device)[0].0, CRTC, CTM), Some(0));
+    f.flip(1, 1);
+
+    // The driver rejects advertised CTM; its identity retry succeeds.
+    let changed = ColorTransform { red: 0.8, ..WARM };
+    f.device.real_results.borrow_mut().extend([false, true]);
+    f.driver.set_color_transform(changed);
+    f.draw_due();
+    assert_eq!(
+        f.host.color_requests.last().unwrap().0,
+        ColorTransform::default()
+    );
+    assert!(!f.driver.supports_color_transform());
+    assert!(f.driver.blends_color_transform());
+    f.flip(2, 2);
+
+    f.request();
+    f.draw_due();
+    assert_eq!(f.host.color_requests.last().unwrap().0, changed);
+    f.flip(3, 3);
+}
+
+#[test]
+fn source_output_software_tint_removal_repaints_four_successful_swaps_including_failed_acquire() {
+    let mut f = OutputFixture::with_config(true, true, None, no_color_config());
+    f.host.simulate_swap = true;
+    f.driver.set_color_transform(WARM);
+    assert!(f.driver.blends_color_transform());
+    f.enable();
+    assert_eq!(f.host.color_requests[0].0, WARM);
+    f.flip(1, 1);
+
+    f.driver.set_color_transform(ColorTransform::default());
+    f.host.fail_acquire_once = true;
+    let before = f.host.color_requests.len();
+    f.draw_due(); // source retry: both attempts swapped, first acquire failed.
+    assert_eq!(f.host.color_requests.len(), before + 2);
+    for request in &f.host.color_requests[before..] {
+        assert_eq!(*request, (ColorTransform::default(), false, true));
+    }
+    f.flip(2, 2);
+
+    for frame in 3..=5 {
+        f.request();
+        f.draw_due();
+        assert_eq!(f.host.color_requests.last().unwrap().2, frame < 5);
+        f.flip(frame, frame as u32);
+    }
+}
+
+#[test]
+fn source_output_hdr_uses_native_effective_mode_and_retains_requested_sdr_tint() {
+    let mut f = OutputFixture::new(true, true);
+    f.driver.set_hdr_metadata(Some(77));
+    f.driver.set_color_transform(WARM);
+    assert!(!f.driver.blends_color_transform());
+    f.enable();
+    assert_eq!(
+        f.host.color_requests[0],
+        (ColorTransform::default(), true, false)
+    );
+    assert!(!f.host.attempts[0].1);
+    f.flip(1, 1);
+    f.driver.set_hdr_metadata(Some(0));
+    f.request();
+    f.draw_due();
+    assert_eq!(
+        f.host.color_requests.last().unwrap().0,
+        ColorTransform::default()
+    );
+    assert!(!f.host.color_requests.last().unwrap().1);
+    assert_ne!(
+        prop(&commits(&f.device).last().unwrap().0, CRTC, CTM),
+        Some(0)
+    );
+    f.flip(2, 2);
 }

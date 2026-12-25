@@ -11,6 +11,7 @@ use super::{
     submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
 };
 use crate::render::{
+    color_transform::ColorTransform,
     output_scheduler::{Duration, MILLISECOND, OutputScheduler, Reason, SECOND, Time},
     presentation::{PresentationOutput, PresentationSubmission},
     sync_fence::SyncFence,
@@ -36,6 +37,10 @@ pub struct DrawRequest {
     pub retry: bool,
     pub force_full_repaint: bool,
     pub previous_composited: PlaneContent,
+    /// Effective native output mode, not the requested display setting.
+    pub hdr_active: bool,
+    /// Source encoded-value tint only when KMS cannot apply it.
+    pub software_tint: ColorTransform,
 }
 /// The result of source renderAttempt, before acceptance into an output slot.
 pub struct PreparedFrame {
@@ -61,6 +66,11 @@ pub trait OutputDrawHost {
     ) -> Option<PreparedFrame>;
     fn presentation_submitted(&mut self, _submission: &PresentationSubmission) {}
     fn finish_attempt(&mut self) {}
+    /// The source retires an untinted swap buffer even when the later
+    /// framebuffer acquire or native commit fails.
+    fn take_composited_swap(&mut self) -> bool {
+        false
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFrameEvent {
@@ -104,6 +114,8 @@ pub struct DrmOutputFrames {
     compositor_change: bool,
     direct_scanout: bool,
     secure_scanout: bool,
+    color_transform: ColorTransform,
+    untinted_repaints: u32,
     hdr_metadata: Option<u32>,
     hdr_failures: u32,
     flip_timeout: Duration,
@@ -157,6 +169,8 @@ impl DrmOutputFrames {
             compositor_change: false,
             direct_scanout: true,
             secure_scanout: false,
+            color_transform: ColorTransform::default(),
+            untinted_repaints: 0,
             hdr_metadata: None,
             hdr_failures: 0,
             flip_timeout: SECOND,
@@ -245,7 +259,46 @@ impl DrmOutputFrames {
         !self.enabled || self.blanked || self.frames.last_presented_secure()
     }
     pub fn set_hdr_metadata(&mut self, metadata: Option<u32>) {
+        let was_hdr = self.hdr_active();
         self.hdr_metadata = metadata;
+        if was_hdr && !self.hdr_active() {
+            // The source's SDR output reconfiguration restores the current
+            // desired transform on its scanout controller.
+            self.controller.set_color_transform(self.color_transform);
+        }
+    }
+    pub fn supports_color_transform(&self) -> bool {
+        self.controller.supports_color_transform()
+    }
+    pub fn blends_color_transform(&self) -> bool {
+        !self.hdr_active()
+            && !self.color_transform.is_identity()
+            && !self.supports_color_transform()
+    }
+    pub fn set_color_transform(&mut self, transform: ColorTransform) {
+        let changed = transform != self.color_transform;
+        let blended = self.blends_color_transform();
+        self.color_transform = transform;
+        if self.hdr_active() {
+            return;
+        }
+        if self.controller.set_color_transform(transform) {
+            if self.enabled && (self.session_active)() {
+                self.force_frame = true;
+                self.schedule_frame(Reason::Scene, false);
+            }
+            return;
+        }
+        if !changed || self.supports_color_transform() {
+            return;
+        }
+        if blended && !self.blends_color_transform() {
+            self.untinted_repaints = 4; // source kSwapBuffers
+        }
+        if self.enabled && (self.session_active)() {
+            self.force_frame = true;
+            self.schedule_frame(Reason::Scene, false);
+        }
     }
     pub fn set_flip_timeout(&mut self, timeout: Duration) {
         if timeout > 0 {
@@ -390,6 +443,7 @@ impl DrmOutputFrames {
         if !self.enabled || self.blanked {
             return false;
         }
+        let blended = self.blends_color_transform();
         let request = DrawRequest {
             mode_blob: self.mode_blob,
             frame,
@@ -398,7 +452,13 @@ impl DrmOutputFrames {
             modeset,
             allow_promotion,
             retry,
-            force_full_repaint: self.retry_full_repaint || retry,
+            force_full_repaint: self.retry_full_repaint || retry || self.untinted_repaints > 0,
+            hdr_active: self.hdr_active(),
+            software_tint: if blended {
+                self.color_transform
+            } else {
+                ColorTransform::default()
+            },
             previous_composited: self
                 .frames
                 .scanout_composited_primary()
@@ -406,6 +466,13 @@ impl DrmOutputFrames {
                 .unwrap_or_default(),
         };
         let result = host.render_attempt(request, prepared, &mut self.controller);
+        if host.take_composited_swap() {
+            if blended {
+                self.untinted_repaints = 0;
+            } else {
+                self.untinted_repaints = self.untinted_repaints.saturating_sub(1);
+            }
+        }
         if *prepared && !self.outstanding.contains(&frame) {
             self.outstanding.push(frame);
         }

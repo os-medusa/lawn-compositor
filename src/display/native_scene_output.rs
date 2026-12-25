@@ -98,10 +98,9 @@ impl SceneOutputBinding {
         callbacks.scanout_planner = Some(Rc::new({
             let scene = context.scene.clone();
             let manager = context.manager.clone();
-            let settings = settings.clone();
             let slot = slot.clone();
             let capture_pending = callbacks.capture_pending.clone();
-            move |size, max_overlays| {
+            move |size, max_overlays, color| {
                 let Some(binding) = slot.borrow().clone() else {
                     return OverlayPlan::default();
                 };
@@ -111,7 +110,7 @@ impl SceneOutputBinding {
                     &scene,
                     &model,
                     applied.as_ref(),
-                    settings.color.get(),
+                    color,
                     capture_pending
                         .as_ref()
                         .is_some_and(|pending| pending(&model.name)),

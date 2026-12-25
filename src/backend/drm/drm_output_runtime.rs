@@ -6,7 +6,10 @@
 //! native Toolkit loop. Non-postponable wakeup deadlines, one-shot timeout,
 //! and externally visible frame signals after releasing the runtime borrow.
 use super::drm_output_frames::{DrmOutputFrames, OutputDrawHost, OutputFrameEvent};
-use crate::render::output_scheduler::{MILLISECOND, Reason, Time};
+use crate::render::{
+    color_transform::ColorTransform,
+    output_scheduler::{MILLISECOND, Reason, Time},
+};
 use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal};
 use std::{
     cell::{Cell, RefCell},
@@ -31,6 +34,7 @@ struct Inner {
     disable_requested: Cell<bool>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
+    color_changes: RefCell<VecDeque<ColorTransform>>,
     events: Signal<OutputFrameEvent>,
     event_queue: RefCell<VecDeque<OutputFrameEvent>>,
     emitting: Cell<bool>,
@@ -126,6 +130,10 @@ impl Inner {
             self.drain_secure_changes(&mut driver);
             driver.dispatch_events();
             self.drain_secure_changes(&mut driver);
+            let colors = std::mem::take(&mut *self.color_changes.borrow_mut());
+            for color in colors {
+                driver.set_color_transform(color);
+            }
             if self.timeout_due.replace(false) {
                 driver.on_flip_timeout();
             }
@@ -152,6 +160,7 @@ impl Inner {
                 && !self.wakeup_due.get()
                 && self.pending_requests.borrow().is_empty()
                 && self.secure_changes.borrow().is_empty()
+                && self.color_changes.borrow().is_empty()
             {
                 break;
             }
@@ -211,6 +220,7 @@ impl DrmOutputRuntime {
             disable_requested: Cell::new(false),
             pending_requests: RefCell::default(),
             secure_changes: RefCell::default(),
+            color_changes: RefCell::default(),
             events: Signal::default(),
             event_queue: RefCell::default(),
             emitting: Cell::new(false),
@@ -252,6 +262,10 @@ impl DrmOutputRuntime {
             .pending_requests
             .borrow_mut()
             .push((reason, full_repaint));
+        self.0.service();
+    }
+    pub fn set_color_transform(&self, transform: ColorTransform) {
+        self.0.color_changes.borrow_mut().push_back(transform);
         self.0.service();
     }
     pub fn set_secure_scanout(&self, secure: bool) {

@@ -663,18 +663,32 @@ impl EglRenderer {
         primary_plane: u32,
         transfer: &mut CompositedTransferState,
     ) -> Option<CompositedBuffer> {
+        self.end_gbm_frame_with_swap(target, importer, primary_plane, transfer)
+            .1
+    }
+    /// Preserve source endFrame success separately from framebuffer acquire.
+    pub fn end_gbm_frame_with_swap<D: AsFd + 'static>(
+        &mut self,
+        target: &Rc<RefCell<EglGbmTarget<D>>>,
+        importer: &DrmFramebufferImporter,
+        primary_plane: u32,
+        transfer: &mut CompositedTransferState,
+    ) -> (bool, Option<CompositedBuffer>) {
         if !self.same_target(target) {
-            return None;
+            return (false, None);
         }
         if self.frame_failed || !self.resolve_managed_frame() {
             self.cancel_frame();
-            return None;
+            return (false, None);
         }
         let context = self.context.clone();
         let mut guard = target.borrow_mut();
         let swap = guard.swap(&context, &mut self.swap_state);
         self.end_cleanup();
-        swap?.acquire(importer, primary_plane, transfer)
+        match swap {
+            Some(swap) => (true, swap.acquire(importer, primary_plane, transfer)),
+            None => (false, None),
+        }
     }
     pub fn cancel_frame(&mut self) {
         self.restore_framebuffer();
