@@ -931,3 +931,46 @@ fn source_first_native_resource_retry_requires_all_outputs_disabled() {
     assert!(!can_try_linear_recovery(true, &states));
     assert!(!can_try_linear_recovery(false, &[]));
 }
+
+#[test]
+fn source_native_reprobe_prunes_disconnected_wake_and_hdr_suspension_and_retains_present_power() {
+    use lawn_compositor::display::{
+        hdr_state::HdrStatus, native_display_delegate::PowerState, native_hdr_runtime::HdrNote,
+        native_power::reconcile_reprobed_policy,
+    };
+    let mut hardware = hardware();
+    hardware.displays.truncate(1);
+    let mut policy = NativeColorPowerPolicy::default();
+    policy.power_states.insert(id("internal"), PowerState::Off);
+    policy
+        .power_states
+        .insert(id("external"), PowerState::Suspend);
+    policy
+        .wake_on_input
+        .extend([id("internal"), id("external")]);
+    policy
+        .suspended_color
+        .extend([id("internal"), id("external")]);
+    policy.hdr_notes.insert(
+        id("external"),
+        HdrNote {
+            status: HdrStatus::Failed,
+            detail: "old failure".into(),
+        },
+    );
+    policy.linear_buffers = true;
+    reconcile_reprobed_policy(&mut policy, &hardware, &[id("internal"), id("external")]);
+    assert_eq!(policy.power_states.len(), 1);
+    assert!(policy.is_powered_off(&id("internal")));
+    assert_eq!(
+        policy.wake_on_input.into_iter().collect::<Vec<_>>(),
+        [id("internal")]
+    );
+    assert!(policy.suspended_color.is_empty());
+    assert_eq!(policy.hdr_notes.len(), 1);
+    assert_eq!(
+        policy.hdr_notes[&id("internal")].status,
+        HdrStatus::Reverted
+    );
+    assert!(!policy.linear_buffers);
+}

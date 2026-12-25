@@ -144,6 +144,36 @@ pub fn plan_native_power(
         any_will_be_on,
     })
 }
+/// Source DisplayRuntime::reprobe policy after all new native routes are
+/// bound: a disconnected display must never be targeted by future idle wake.
+pub fn reconcile_reprobed_policy(
+    policy: &mut NativeColorPowerPolicy,
+    hardware: &super::display_types::HardwareSnapshot,
+    hdr_before: &[DisplayId],
+) {
+    let present: BTreeSet<_> = hardware
+        .displays
+        .iter()
+        .map(|display| display.session_id.clone())
+        .collect();
+    for id in hdr_before {
+        if present.contains(id) {
+            policy.hdr_notes.insert(
+                id.clone(),
+                HdrNote {
+                    status: HdrStatus::Reverted,
+                    detail: "HDR was cleared by a display reprobe".into(),
+                },
+            );
+        }
+    }
+    policy.power_states.retain(|id, _| present.contains(id));
+    policy.hdr_notes.retain(|id, _| present.contains(id));
+    policy.suspended_color.clear();
+    policy.wake_on_input.retain(|id| present.contains(id));
+    policy.linear_buffers = false;
+}
+
 impl NativeColorPowerPolicy {
     /// Source KMS power operation. Power/idle state changes only on success;
     /// the owner emits output-color/lit/cursor updates and gated suspended-HDR

@@ -237,6 +237,17 @@ impl NativeBackendDevice {
     pub fn fd(&self) -> &SessionDrmFd {
         &self.fd
     }
+    /// Source HDCP/Content Protection hotplug filtering. Query the
+    /// existing libseat loan only; opening a fresh primary fd could
+    /// accidentally become DRM master during a VT switch.
+    pub fn is_content_protection_property(&self, id: u32) -> bool {
+        let Some(handle) = drm::control::from_u32::<drm::control::property::Handle>(id) else {
+            return false;
+        };
+        self.fd
+            .get_property(handle)
+            .is_ok_and(|property| property.name().to_bytes() == b"Content Protection")
+    }
     pub fn query_outputs(
         &self,
         previous: &[PreviousOutput],

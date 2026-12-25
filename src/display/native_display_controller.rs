@@ -7,19 +7,24 @@ use super::{
         CallbackNativeDisplayDelegate, ConfigureHandler, PowerHandler,
     },
     display_configuration_controller::DisplayConfigurationController,
+    display_identity::DisplayIdentity,
     display_manager::DisplayManager,
     display_preferences::DisplayPreferences,
-    display_topology_coordinator::source_topology_candidate,
-    display_types::{ConfigurationResult, DisplayError, DisplayErrorCode},
+    display_topology_coordinator::{DisplayTopologyCoordinator, source_topology_candidate},
+    display_types::{
+        ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId, HardwareSnapshot,
+    },
     hdr_state::{HdrOutputState, HdrRequestResult},
     native_exact_configuration::{NativeColorPowerPolicy, native_output_states},
     native_fallback_configuration::{can_try_linear_recovery, configure_with_fallback},
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
+    native_power::reconcile_reprobed_policy,
     native_wake_retry::NativeWakeRetry,
     night_light::NightLight,
 };
 use crate::{
+    backend::drm::{drm_hotplug_monitor::DrmHotplugMonitor, native_reprobe::NativePreparedReprobe},
     core::{
         native_session_runtime::NativeBackendSession, native_wayland_globals::NativeWaylandGlobals,
     },
@@ -61,6 +66,8 @@ pub struct NativeDisplayController {
     pub night_light: Rc<NightLight>,
     pub globals: NativeWaylandGlobals,
     pub service: Rc<DisplayConfigService>,
+    pub topology: Rc<DisplayTopologyCoordinator>,
+    identity: RefCell<DisplayIdentity>,
     color_changed: Rc<Signal<()>>,
     _color_notification: Subscription,
     manager: Rc<DisplayManager>,
@@ -70,6 +77,8 @@ pub struct NativeDisplayController {
     observer: RefCell<Option<Rc<dyn SessionObserver>>>,
     observer_id: Cell<Option<SessionObserverId>>,
     _invalidated: Subscription,
+    pub hotplug_monitor: Rc<DrmHotplugMonitor>,
+    _hotplug_subscriptions: Vec<Subscription>,
     _wake: Rc<NativeWakeRetry>,
     _activity: Subscription,
     pending_color: Cell<Option<ColorTransform>>,
@@ -101,6 +110,11 @@ impl NativeDisplayController {
         }
         let event_loop = publisher_context.event_loop.clone();
         let snapshot = manager.hardware().ok_or(io::ErrorKind::NotFound)?;
+        let mut identity = DisplayIdentity::default();
+        identity.seed(&snapshot.displays);
+        identity.remember_persistent_keys(
+            &DisplayPreferences::new(preferences_path.clone()).persistent_keys(),
+        );
         let globals = NativeWaylandGlobals::from_backend(
             &publisher_context.server,
             &backend,
@@ -244,15 +258,66 @@ impl NativeDisplayController {
             delegate.clone(),
             DisplayPreferences::new(preferences_path.clone()),
         );
-        let invalidated = backend.runtime.outputs_invalidated.connect({
-            let delegate = Rc::downgrade(&delegate);
-            move |_| {
-                if let Some(delegate) = delegate.upgrade() {
-                    delegate.invalidate_snapshots();
-                }
-            }
-        });
         let this = Rc::new_cyclic(|weak: &Weak<Self>| {
+            let topology = DisplayTopologyCoordinator::new(
+                &event_loop,
+                manager.clone(),
+                delegate.clone(),
+                controller.clone(),
+                Rc::new({
+                    let weak = weak.clone();
+                    move || weak.upgrade().and_then(|owner| owner.reprobe_existing())
+                }),
+                DisplayPreferences::new(preferences_path.clone()),
+            );
+            let invalidated = backend.runtime.outputs_invalidated.connect({
+                let topology = Rc::downgrade(&topology);
+                move |_| {
+                    if let Some(topology) = topology.upgrade() {
+                        topology.invalidate();
+                    }
+                }
+            });
+            // The source subscribes to both immediate snapshot invalidation
+            // and the monitor's coalesced reprobe event. One monitor covers
+            // all devices owned by the primary, avoiding duplicate watchers.
+            let monitor = DrmHotplugMonitor::new(&event_loop);
+            monitor.set_content_protection_resolver(Some(Rc::new({
+                let backend = Rc::downgrade(&backend);
+                move |path, id| {
+                    let Some(backend) = backend.upgrade() else {
+                        return false;
+                    };
+                    std::iter::once(&backend.backend.primary)
+                        .chain(backend.backend.secondary.iter())
+                        .find(|device| device.path == path)
+                        .is_some_and(|device| device.is_content_protection_property(id))
+                }
+            })));
+            let emit_invalidation =
+                |runtime: Weak<crate::core::native_session_runtime::NativeSessionRuntime>| {
+                    move |_| {
+                        if let Some(runtime) = runtime.upgrade() {
+                            runtime.invalidate_outputs();
+                        }
+                    }
+                };
+            let hotplug_subscriptions = vec![
+                monitor
+                    .snapshots_invalidated
+                    .connect(emit_invalidation(Rc::downgrade(&backend.runtime))),
+                monitor
+                    .reprobe_requested
+                    .connect(emit_invalidation(Rc::downgrade(&backend.runtime))),
+            ];
+            if !monitor.start() {
+                crate::core::logging::cf_drm().log(
+                    crate::core::logging::LogLevel::Warning,
+                    |log| {
+                        log.append("DRM hotplug monitor unavailable");
+                    },
+                );
+            }
             let service = DisplayConfigService::new(
                 &event_loop,
                 manager.clone(),
@@ -325,6 +390,8 @@ impl NativeDisplayController {
                 night_light,
                 globals,
                 service,
+                topology,
+                identity: RefCell::new(identity),
                 color_changed,
                 _color_notification: color_notification,
                 manager,
@@ -334,6 +401,8 @@ impl NativeDisplayController {
                 observer: RefCell::new(None),
                 observer_id: Cell::new(None),
                 _invalidated: invalidated,
+                hotplug_monitor: monitor,
+                _hotplug_subscriptions: hotplug_subscriptions,
                 _wake: wake,
                 _activity: activity,
                 pending_color: Cell::new(None),
@@ -362,6 +431,102 @@ impl NativeDisplayController {
             &DisplayPreferences::new(self.preferences_path.clone()),
         );
         Some(self.controller.apply(&request, "topology", -1))
+    }
+    /// Source current-device reprobe, invoked by the source topology
+    /// coordinator after any pending native configuration completes. All
+    /// replacement EGL/GBM targets and callback owners are prepared before
+    /// retiring a still-working route. The coordinator installs the new
+    /// hardware snapshot and empty baseline, then tests/commits its layout.
+    pub fn reprobe_existing(&self) -> Option<HardwareSnapshot> {
+        let hardware = self.manager.hardware()?;
+        if self.controller.busy()
+            || self.manager.is_publishing()
+            || !self.backend.backend.session.is_active()
+        {
+            return None;
+        }
+        let mut policy = self.policy.try_borrow_mut().ok()?;
+        policy.linear_buffers = false;
+        self.publisher.withdraw_cursor();
+        let mut prepared = match NativePreparedReprobe::prepare(&self.backend) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                crate::core::logging::cf_drm().log(
+                    crate::core::logging::LogLevel::Warning,
+                    |log| {
+                        log.append(&format!("Native reprobe preparation failed: {error}"));
+                    },
+                );
+                return None;
+            }
+        };
+        let mut identity = self.identity.borrow().clone();
+        let (replacement, next_hardware) = self
+            .backend
+            .bind_reprobe_heads(
+                std::mem::take(&mut prepared.heads),
+                &mut identity,
+                &hardware,
+                policy.experimental_hdr_enabled,
+                policy.color_transform,
+            )
+            .ok()?;
+        let old = self.backend.runtime.outputs.heads();
+        let old_hdr = old
+            .iter()
+            .filter_map(|head| {
+                head.output
+                    .runtime
+                    .inspect(|driver| driver.hdr_active())
+                    .ok()
+                    .filter(|active| *active)
+                    .map(|_| DisplayId::new(head.output.binding.model().display_id))
+            })
+            .collect::<Vec<_>>();
+        // Resolve every route before touching any old owner, and never hold
+        // a borrowed head list over native modesets or client callbacks.
+        let retirements = old
+            .iter()
+            .map(|head| prepared.retirement_for(head))
+            .collect::<io::Result<Vec<_>>>()
+            .ok()?;
+        let current = || {
+            self.backend.backend.session.is_active()
+                && self.backend.runtime.topology_epoch() == prepared.epoch
+        };
+        if !current() {
+            return None;
+        }
+        for (head, retire) in old.iter().zip(retirements) {
+            if !current()
+                || !head
+                    .output
+                    .runtime
+                    .retire_for_reprobe(retire.connector_exists, retire.keep_route)
+                    .unwrap_or(false)
+            {
+                // A retirement may have stopped a route even when KMS
+                // rejected the request. Hold old buffer owners, but never
+                // leave the stale physical layout advertised as applied.
+                drop(policy);
+                self.manager.clear_applied(hardware.topology_generation);
+                return None;
+            }
+        }
+        if !current() || self.publisher.replace_outputs(replacement).is_err() {
+            drop(policy);
+            self.manager.clear_applied(hardware.topology_generation);
+            return None;
+        }
+        self.backend.runtime.rebind_head_subscriptions();
+        self.identity.replace(identity);
+        reconcile_reprobed_policy(&mut policy, &next_hardware, &old_hdr);
+        drop(policy);
+        self._wake.reset_if_empty();
+        if !old_hdr.is_empty() {
+            self.refresh_color_later();
+        }
+        Some(next_hardware)
     }
     /// Register the already-built service on the host's authorized session
     /// bus, after native display initialization as in CompositorShell::initDisplay.

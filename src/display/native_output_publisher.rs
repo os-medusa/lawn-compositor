@@ -109,6 +109,11 @@ impl NativeOutputPublisher {
     pub fn globals(&self) -> Vec<Option<OutputId>> {
         self.globals.borrow().clone()
     }
+    /// Source reprobe detaches the cursor route before querying native outputs.
+    pub fn withdraw_cursor(&self) {
+        self.cursor.set_sink(None);
+        self.outputs.cursor_router.set_targets(vec![]);
+    }
     /// Source replaceOutputs: a connector that is still present retains
     /// its native wl_output global, even if enumeration order changes.
     /// No new global is announced until an applied layout is published.
@@ -128,8 +133,7 @@ impl NativeOutputPublisher {
             ));
         }
         let mut kept = vec![None; replacements.len()];
-        self.cursor.set_sink(None);
-        self.outputs.cursor_router.set_targets(vec![]);
+        self.withdraw_cursor();
         for (index, (head, global)) in old.iter().zip(original).enumerate() {
             let Some(global) = global else { continue };
             let name = head.output.binding.model().name;

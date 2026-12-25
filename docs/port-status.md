@@ -3280,3 +3280,14 @@ a real GPU.
 
 The source current-device reprobe owner, udev/seat callbacks, and
 addition/removal of DRM devices are next. Physical GPU remains unverified.
+
+## Stages 254–255 — Native current-device reprobe and hotplug signal
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (reprobe), DisplayTopologyCoordinator | src/display/native_display_controller.rs; native_output_publisher.rs; native_power.rs | Actual current-device probe prepares/rebinds new shared renderer targets, checks topology epoch, retires old route owners, unpublishes on partial failure; remaps same connector globals, rebinds callbacks, retains previous identity and prunes absent power/wake/HDR entries. Existing topology coordinator installs baseline and tests/commits restored layout. |
+| Source src/backend/drm/drm_backend.cpp (hotplug monitor) | src/backend/drm/native_backend_device.rs; native_display_controller.rs | Native udev monitor forwards immediate invalidation and coalesced reprobe to actual source runtime. HDCP filtering uses typed drm-rs property query on an already borrowed libseat fd, never opens another primary node. |
+
+Native current-device connector changes are integrated; auto addition and
+removal of separate DRM devices, further route alternatives, full desktop
+startup, and physical GPU test remain pending.
