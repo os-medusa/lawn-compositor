@@ -3,19 +3,12 @@
 //! Independent libwayland-client process, connecting through the native
 //! WAYLAND_SOCKET descriptor. No named socket or actual desktop is used.
 use lawn_compositor::{
-    compositor::fence_watch::SurfaceDispatcher,
     core::{
         compositor_options::CompositorOptions,
-        compositor_shell::{HeadlessDependencies, init_headless},
+        headless_shell::{HeadlessShell, HeadlessShellDependencies},
         main_loop::MainLoop,
-        wayland_initialization::{WaylandDependencies, WaylandInitialization},
     },
-    cursor::cursor::Cursor,
-    display::display_manager::DisplayManager,
-    input::{input_manager::InputManager, input_method_settings::InputMethodSettings, seat::Seat},
-    scene::{node::Node, scene::Scene},
-    session::{session_controller::SessionController, session_state::SessionState},
-    wm::window_manager::WindowManager,
+    input::input_method_settings::InputMethodSettings,
 };
 use lawn_toolkit::base::{geometry::Size, process::Process};
 use std::{
@@ -29,24 +22,6 @@ use std::{
 #[test]
 fn source_wayland_headless_startup_accepts_independent_libwayland_registry() {
     let main = MainLoop::new().unwrap();
-    let scene = Scene::default();
-    let dispatcher =
-        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
-    let seat = Seat::new();
-    let manager = WindowManager::new(
-        dispatcher.clone(),
-        main.event_loop().clone(),
-        Some(seat.clone()),
-    );
-    let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
-    let display = Rc::new(DisplayManager::default());
-    let popup = scene
-        .root()
-        .add_child(Node::new("input-method-popup"))
-        .ok()
-        .unwrap();
-    let cursor = Cursor::new(&seat, scene.root(), main.event_loop(), 24);
-    let session = SessionController::new(None, None, SessionState::Active);
     let dir = std::env::temp_dir().join(format!(
         "lawn-libwayland-{}",
         lawn_toolkit::base::uuid::Uuid::generate()
@@ -68,41 +43,19 @@ fn source_wayland_headless_startup_accepts_independent_libwayland_registry() {
         false,
     )
     .unwrap();
-    let startup = WaylandInitialization::new(WaylandDependencies {
+    let shell = HeadlessShell::new(HeadlessShellDependencies {
         options: &options,
         event_loop: main.event_loop(),
-        compositor: &dispatcher,
-        seat: &seat,
-        input: &input,
-        window_manager: &manager,
-        display_manager: &display,
-        input_method_popup_layer: popup,
         input_method_settings: settings,
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),
-        packed_rgb10_shm: false,
+        instance: "independent-wayland-instance",
+        persistent_keys: &[],
     })
     .unwrap();
-    let _headless = init_headless(
-        HeadlessDependencies {
-            event_loop: main.event_loop(),
-            scene: &scene,
-            compositor: &dispatcher,
-            window_manager: &manager,
-            input_manager: &input,
-            cursor: &cursor,
-            session: &session,
-            server: &startup.server,
-            display_manager: &display,
-            input_method: Some(&startup.restricted.input_method),
-        },
-        options.headless_outputs,
-        "independent-wayland-instance",
-        &[],
-    )
-    .unwrap();
-    assert_eq!(scene.size(), Size::new(2560, 720));
-    assert_eq!(manager.output_areas().len(), 2);
+    assert_eq!(shell.scene.size(), Size::new(2560, 720));
+    assert_eq!(shell.windows.output_areas().len(), 2);
+    let startup = &shell.wayland;
     // Use the same native loop as the actual Wayland server. Named listening
     // is separate; the accepted socket is supplied by the local test.
     startup.server.start_on(main.event_loop()).unwrap();
@@ -171,7 +124,7 @@ fn source_wayland_headless_startup_accepts_independent_libwayland_registry() {
             main.event_loop().dispatch().unwrap();
         }
     }
-    startup.shutdown().unwrap();
+    shell.shutdown().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -9,7 +9,7 @@ The exact original license files remain in this repository, including the
 Chromium, sommelier and APSL notices that apply to their corresponding
 source modules.
 
-This is an incremental port, **not a runnable compositor yet**. Checked
+This is an incremental port with an **experimental no-DRM executable**, not a complete desktop compositor. Checked
 modules implement the embedded-window frame queue, buffer and fence
 lifetimes, native Linux SHM, surface mapping and commit state, sub-surface
 hierarchy, presentation tracking, Toolkit event-loop fence watches, original
@@ -18,10 +18,27 @@ texture updates, per-output damage and presentation occlusion. Smithay 0.7.1
 ([MIT license](LICENSE.smithay), default features disabled) supplies the
 recognized DMA-BUF plane ownership and DRM FourCC types. Smithay's
 wayland-rs transport (pinned 0.31.11; [MIT license](LICENSE.wayland-rs))
-provides the native server and client lifetime. Production
-GPU rendering, EGL import, native GPUI host and live Wayland backend
-remain incomplete; reuse Smithay components where they preserve the original
-behavior.
+provides the native server and client lifetime. Native EGL/GLES rendering and grouped DRM state are exercised with Mesa software and controlled KMS; physical GPU, live named-socket startup and the embedded GPUI shell remain unverified or incomplete. Reuse Smithay components where they preserve the original behavior.
+
+## Experimental no-DRM entry point
+
+Build and use the headless source startup on a normal Linux host:
+
+```sh
+cargo build --locked --bin lawn-compositor
+target/debug/lawn-compositor --no-drm --socket lawn-test --headless-outputs 1
+```
+
+The original headless backend provides virtual outputs, XDG toplevels, SHM,
+and frame callbacks, not a rendered desktop. The integrated owner is tested
+through real inherited Wayland client sockets; the named runtime socket
+and physical display session have not been tested in the cloud environment.
+The executable intentionally rejects the currently unintegrated native
+DRM, login, demo and trusted shell-control startup modes.
+
+The locked dependency metadata requires at least Rust 1.89. The verified
+build uses Rust 1.101.0; the exact minimum supported compiler has not been
+measured and is not advertised.
 
 ## Check the current slice
 

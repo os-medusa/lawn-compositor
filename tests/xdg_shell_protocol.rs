@@ -6178,3 +6178,106 @@ fn source_xdg_fullscreen_target_tracks_native_output_identity() {
     f.drain();
     client.join().unwrap();
 }
+
+#[test]
+fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
+    use lawn_compositor::{
+        core::{
+            compositor_options::CompositorOptions,
+            headless_shell::{HeadlessShell, HeadlessShellDependencies},
+        },
+        input::input_method_settings::InputMethodSettings,
+    };
+    let main = MainLoop::new().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "lawn-headless-wire-{}",
+        lawn_toolkit::base::uuid::Uuid::generate()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let options = CompositorOptions::parse(
+        &["cutefish-compositor", "--no-drm", "--headless-outputs", "2"],
+        false,
+    )
+    .unwrap();
+    let shell = HeadlessShell::new(HeadlessShellDependencies {
+        options: &options,
+        event_loop: main.event_loop(),
+        input_method_settings: Rc::new(InputMethodSettings::new(
+            Some(dir.join("compositor.conf")),
+            vec![dir.clone()],
+        )),
+        dependency_bindir: &dir,
+        portal_backend: &dir.join("portal"),
+        instance: "headless-shell-shm-frame",
+        persistent_keys: &[],
+    })
+    .unwrap();
+    assert_eq!(shell.headless.output_globals.len(), 2);
+    assert_eq!(shell.scene.size(), Size::new(3840, 1080));
+    assert!(shell.input.event_sink().is_some());
+    let server = &shell.wayland.server;
+    server.start_on(main.event_loop()).unwrap();
+    let (accepted, peer) = UnixStream::pair().unwrap();
+    server.insert_client(accepted).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (permit, next) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let t = c.top();
+        t.surface.commit();
+        c.sync();
+        t.x.ack_configure(c.serial(&t.x));
+        let b = c.buffer(128, 64);
+        let frame = t.surface.frame(&c.q.handle(), ());
+        t.surface.attach(Some(&b), 0, 0);
+        t.surface.damage(0, 0, 128, 64);
+        t.surface.commit();
+        c.sync();
+        while c.state.frames.is_empty() {
+            c.q.blocking_dispatch(&mut c.state).unwrap();
+        }
+        tx.send(c.state.frames[0]).unwrap();
+        next.recv().unwrap();
+        drop(frame);
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        b.destroy();
+        c.sync();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pump = || {
+        main.event_loop().dispatch().unwrap();
+        assert!(server.last_error().is_none());
+        thread::sleep(Duration::from_millis(1));
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(_) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("headless XDG/SHM client failed"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "headless integrated frame timeout"
+        );
+        pump();
+    }
+    let windows = shell.windows.windows();
+    assert_eq!(windows.len(), 1);
+    assert!(
+        shell
+            .compositor
+            .read(|tree| tree.is_shown_on_any_output(windows[0].root_surface().unwrap()))
+    );
+    permit.send(()).unwrap();
+    while !client.is_finished() {
+        assert!(Instant::now() < deadline);
+        pump();
+    }
+    client.join().unwrap();
+    shell.shutdown().unwrap();
+    assert!(shell.seat.was_shutdown());
+    assert_eq!(server.tracked_client_count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

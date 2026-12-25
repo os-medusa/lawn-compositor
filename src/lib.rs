@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Lawn compositor: a source-faithful Rust port of Cutefish Compositor.
-//! This crate is currently a library of ported modules, not a usable Wayland session.
+//! The ported no-DRM owner is available; the full native desktop session is incomplete.
 pub mod backend;
 pub mod clipboard;
 pub mod compositor;

@@ -2,7 +2,7 @@
 name = "lawn-compositor"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+# The locked dependencies require at least Rust 1.89; exact MSRV is not yet verified.
 publish = false
 license = "BSD-3-Clause"
 description = "Lawn Wayland compositor and window manager for Medusa OS"

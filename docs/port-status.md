@@ -3221,3 +3221,18 @@ color-management protocol and physical DRM remain unverified.
 Resource retry loop is tested against controlled allocation callbacks; the
 actual native owner supplies no alternate route allocator until topology
 reprobe is implemented. Physical KMS remains unverified.
+
+## Stages 242–244 — Source no-DRM shell and executable
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (headless initialization, source session gate/input sink and pointer-target observer) | src/core/headless_shell.rs | Real owner of Wayland globals, WM, virtual output publication, original headless clock, input and shutdown. Independent native libwayland registry client tests both trusted and ordinary adopted connections. |
+| e6f5c43 src/main.cpp (source process startup/ready/signal teardown) | src/main.rs | Linux process entry point for active no-DRM mode, source locale/i18n and SIGPIPE, signalfd event loop for INT/TERM/HUP, inherited readiness byte and close, startup and teardown of actual headless owner. CLI help/version, unsupported modes reject, production binary built. |
+| Integrated source client lifecycle | tests/xdg_shell_protocol.rs | Real Wayland XDG configure/ack + SHM buffer, delivered frame callback through actual integrated no-DRM clock, visible mapped WM window, output globals and shutdown. |
+
+The source headless backend does not render a desktop. Actual named socket
+binding in the cloud is unavailable; tests use existing native accepted
+socketpairs. The full DRM root, session services, login, trusted control
+listener and embedded shell remain pending. Locked dependency metadata
+requires at least Rust 1.89; Rust 1.101 was verified, exact MSRV remains
+unmeasured. No physical GPU tests.
