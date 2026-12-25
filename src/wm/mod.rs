@@ -12,6 +12,7 @@ mod shell_surface_configure;
 mod shell_surface_geometry;
 pub mod snap_drag_controller;
 pub mod stacking;
+pub mod toplevel_drag;
 pub mod toplevel_event_handler;
 pub mod transient_manager;
 pub mod types;

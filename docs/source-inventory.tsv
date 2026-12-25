@@ -217,8 +217,8 @@ src/display/recommended_scale.h	pending	-
 src/input/cursor_shape.h	implemented	src/input/cursor_shape.rs — source semantic cursor shape enum, hidden internal
 src/input/dbus_export.cpp	pending	-
 src/input/dbus_export.h	pending	-
-src/input/drag.cpp	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; Stage 81 original return/vanish texture scene animation; top-level frame scheduler and Wayland adapter pending
-src/input/drag.h	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; Stage 81 original return/vanish texture scene animation; top-level frame scheduler and Wayland adapter pending
+src/input/drag.cpp	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; source return/vanish texture scene animation, native Wayland data device and synchronous ToplevelDrag delegate; top-level frame scheduler/host pending
+src/input/drag.h	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; source return/vanish texture scene animation, native Wayland data device and synchronous ToplevelDrag delegate; top-level frame scheduler/host pending
 src/input/event_sink.h	implemented	src/input/event_sink.rs — original consumption/default callbacks
 src/input/gesture_filter.h	pending	-
 src/input/hit_test.cpp	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate
@@ -753,8 +753,8 @@ src/wayland/protocols/xdg_positioner.cpp	implemented	src/wayland/protocols/xdg_p
 src/wayland/protocols/xdg_positioner.h	implemented	src/wayland/protocols/xdg_positioner.rs — exact source standalone copyable positioner geometry and constraint priority, safe i64 intermediates; native xdg-shell child dispatch separate
 src/wayland/protocols/xdg_shell.cpp	partial	src/wayland/protocols/xdg_shell.rs — generated native XDG v6, source role/positioner/configure/ping/serial/drag/popup/grab and parentless adoption; full display/host registration pending
 src/wayland/protocols/xdg_shell.h	partial	src/wayland/protocols/xdg_shell.rs — generated native XDG v6, source role/positioner/configure/ping/serial/drag/popup/grab and parentless adoption; full display/host registration pending
-src/wayland/protocols/xdg_toplevel_drag.cpp	pending	-
-src/wayland/protocols/xdg_toplevel_drag.h	pending	-
+src/wayland/protocols/xdg_toplevel_drag.cpp	implemented	src/wayland/protocols/xdg_toplevel_drag.rs — generated native v1 source claim, attach/destroy and exact errors; production registration pending
+src/wayland/protocols/xdg_toplevel_drag.h	implemented	src/wayland/protocols/xdg_toplevel_drag.rs — generated native v1 source claim, attach/destroy and exact errors; production registration pending
 src/wayland/protocols/zwp_idle_inhibit_manager.cpp	pending	-
 src/wayland/protocols/zwp_idle_inhibit_manager.h	pending	-
 src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.cpp	ported	src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.rs — native generated v1 shortcuts inhibitor using actual Seat focus/rearm and surface observer lifecycle
@@ -830,8 +830,8 @@ src/wm/stacking.cpp	implemented	src/wm/stacking.rs — exact source static role/
 src/wm/stacking.h	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
 src/wm/status_items.cpp	pending	-
 src/wm/status_items.h	pending	-
-src/wm/toplevel_drag.cpp	pending	-
-src/wm/toplevel_drag.h	pending	-
+src/wm/toplevel_drag.cpp	implemented	src/wm/toplevel_drag.rs — source actual window and surface observers, move/preview/opacity/settle/target/drop/cancel/reattach; production compositor and frame host pending
+src/wm/toplevel_drag.h	implemented	src/wm/toplevel_drag.rs — source actual window and surface observers, move/preview/opacity/settle/target/drop/cancel/reattach; production compositor and frame host pending
 src/wm/toplevel_event_handler.cpp	partial	src/wm/toplevel_event_handler.rs — original actual manager drag lifecycle/seat/animation/resize frame hook and timer; native compositor frame and input routing pending
 src/wm/toplevel_event_handler.h	partial	src/wm/toplevel_event_handler.rs — original actual manager drag lifecycle/seat/animation/resize frame hook and timer; native compositor frame and input routing pending
 src/wm/transient_manager.cpp	partial	src/wm/transient_manager.rs — source ordered weak links, cycle checks, detach and observer hooks; real manager integration pending
@@ -1119,7 +1119,7 @@ tests/xdg_decoration_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — na
 tests/xdg_foreign_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — real native cross-client parenting, role recreation, export invalidation, inert unknown and exact non-toplevel errors
 tests/xdg_positioner_test.cpp	implemented	tests/xdg_positioner.rs — all ten source cases grouped in six tests with exact results and anchor offset
 tests/xdg_shell_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — actual native socketpair, mapped SHM/window, role and serial errors, metadata/states, group ping, popup and source input serials; dialog and activation native wire, token/serial/lifetime and trusted placement included; multi-output/full input routing pending
-tests/xdg_toplevel_drag_protocol_test.cpp	pending	-
+tests/xdg_toplevel_drag_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — all fourteen source scenarios grouped in ten native wire tests: source geometry, preview/fade/resize, drop/dock/unmap/escape/reattach, defunct and native error/order checks
 tests/xkb_tracker_test.cpp	ported	tests/xkb_tracker.rs — actual libxkbcommon native layouts, environment ignore, modifier/lock/group and keystroke cases; shared map preparation and held lock release
 tests/xwayland/x11_client.cpp	pending	-
 tests/xwayland_runtime_test.cpp	pending	-

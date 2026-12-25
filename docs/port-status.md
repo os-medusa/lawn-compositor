@@ -1725,3 +1725,14 @@ registration still depends on the compositor host.
 | tests/xdg_shell_protocol_test.cpp (placement subset) | tests/xdg_shell_protocol.rs | Two native socketpair regressions: registry authorization, actual trusted shell connection, pre-map placement, wire position events on client and manager movement, mapped and initial offscreen visibility clamp, maximized window ignores placement. |
 
 Production registration remains separate from this native integration fixture.
+
+## Stage 117 — Native XDG Toplevel Drag
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/toplevel_drag.cpp/.h; src/input/drag.cpp/.h | src/wm/toplevel_drag.rs; src/input/drag_controller.rs | Actual source ToplevelDrag manager/window/surface observer lifecycle, one claimed data source, attach before/after mapping, pointer-relative geometry, source drag preview scaling (320 px/0.5 cap), 40/60 px icon crossfade and real 500 ms settle, same-process dock target commit and shared observer lifetime, input target blocking and actual ToplevelEventHandler move/revert/settle, dropping on another same-process window followed by unmap activates that target. Tree-aware drag start/move/target/end hooks ensure source movement is synchronous before current hit test and release hit test runs while the moving node is excluded. Feedback received during a mutable hierarchy transaction is applied at idle only if no newer target event superseded it; existing weak lifetime and reentry contracts retained. |
+| src/wayland/protocols/xdg_toplevel_drag.cpp/.h | src/wayland/protocols/xdg_toplevel_drag.rs; xdg_shell.rs | Generated native v1 manager and drag resources; uses original native data-source claim and actual toplevel root, source duplicate, attached, ongoing, and selection errors, inert never-mapped defunct root. Matches both original tests: mapped wl_surface with live XDG role is refused on destruction, but a never-mapped root can disappear before a toplevel-drag attaches. |
+| tests/xdg_toplevel_drag_protocol_test.cpp | tests/xdg_shell_protocol.rs; tests/drag_controller.rs | Ten additional native wire test groups cover the fourteen source cases: newly mapped preview and settled actual position, icon fade and live resize, Escape/revert, unmap and reattach, drop target activation, origin unmap continuing DnD, same-process docking after target commit, native 500 ms cancellation settle, subsurface dock/attach/destroy observer sharing, defunct root, four exact protocol errors, self-drop ordering. All eleven source DragController regressions also pass. Actual scene, SHM, WindowManager, Seat and native data offers, not a standalone simulated protocol mock. |
+
+Native XDG toplevel-drag global registration, full input routing and frame
+callbacks in a running desktop remain dependent on the production host.

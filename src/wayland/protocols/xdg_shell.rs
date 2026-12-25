@@ -1011,7 +1011,10 @@ impl ProtocolState {
             .values()
             .filter(|x| x.shell.root_surface() == Some(id))
         {
-            if x.has_role_object.get() {
+            // The original refuses destruction of the mapped role (see
+            // xdg_shell_protocol_test) but permits a never-mapped toplevel
+            // to lose the surface and remain inert (xdg_toplevel_drag test).
+            if x.has_role_object.get() && x.shell.window().is_some() {
                 if let Ok(resource) = x.resource.upgrade() {
                     resource.post_error(
                         xs::Error::DefunctRoleObject,

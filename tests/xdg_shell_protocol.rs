@@ -10,11 +10,12 @@ use lawn_compositor::{
     compositor::fence_watch::SurfaceDispatcher,
     core::main_loop::MainLoop,
     input::{evdev_codes as ev, seat::Seat, types::Timestamp},
-    scene::scene::Scene,
+    scene::{scene::Scene, window_animation::WindowAnimation},
     wayland::{
         protocols::{
             ProtocolState,
             wl_compositor::create_compositor_global,
+            wl_data_device_manager::create_data_device_manager_global,
             wl_seat::create_seat_global,
             wl_shm::create_shm_global,
             wl_subcompositor::create_subcompositor_global,
@@ -25,6 +26,7 @@ use lawn_compositor::{
             xdg_dialog::create_xdg_dialog_global,
             xdg_foreign::create_xdg_foreign_globals,
             xdg_shell::create_xdg_shell_global,
+            xdg_toplevel_drag::create_xdg_toplevel_drag_global,
         },
         server::Server,
     },
@@ -50,8 +52,9 @@ use wayland_client::{
     backend::WaylandError,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+        wl_subsurface, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::xdg::shell::client::{
@@ -67,6 +70,9 @@ use wayland_protocols::xdg::{
     foreign::zv2::client::{
         zxdg_exported_v2 as foreign_exported, zxdg_exporter_v2 as foreign_exporter,
         zxdg_imported_v2 as foreign_imported, zxdg_importer_v2 as foreign_importer,
+    },
+    toplevel_drag::v1::client::{
+        xdg_toplevel_drag_manager_v1 as td_manager, xdg_toplevel_drag_v1 as td,
     },
 };
 
@@ -126,10 +132,16 @@ enum Event {
     ExportHandle(u32, String),
     ImportDestroyed(u32),
     Placement(u32, i32, i32),
+    DndEnter(u32, u32),
+    DndDrop,
+    DndPerformed,
+    DndCancelled,
+    DndFinished,
 }
 #[derive(Default)]
 struct State {
     events: Vec<Event>,
+    drag_offer: Option<wl_data_offer::WlDataOffer>,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
@@ -165,6 +177,53 @@ no_events!(wl_buffer, WlBuffer);
 no_events!(wl_subcompositor, WlSubcompositor);
 no_events!(wl_subsurface, WlSubsurface);
 no_events!(pos, XdgPositioner);
+no_events!(wl_data_device_manager, WlDataDeviceManager);
+no_events!(wl_data_offer, WlDataOffer);
+no_events!(td_manager, XdgToplevelDragManagerV1);
+no_events!(td, XdgToplevelDragV1);
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                id,
+                ..
+            } => {
+                s.events
+                    .push(Event::DndEnter(serial, surface.id().protocol_id()));
+                s.drag_offer = id;
+            }
+            wl_data_device::Event::Drop => s.events.push(Event::DndDrop),
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(State,wl_data_device::WlDataDevice,[0=>(wl_data_offer::WlDataOffer,())]);
+}
+impl Dispatch<wl_data_source::WlDataSource, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::DndDropPerformed => s.events.push(Event::DndPerformed),
+            wl_data_source::Event::DndFinished => s.events.push(Event::DndFinished),
+            wl_data_source::Event::Cancelled => s.events.push(Event::DndCancelled),
+            _ => {}
+        }
+    }
+}
 no_events!(wl_seat, WlSeat);
 no_events!(dec_manager, ZxdgDecorationManagerV1);
 no_events!(dialog_manager, XdgWmDialogV1);
@@ -362,6 +421,8 @@ struct Client {
     globals: GlobalList,
     exporter: foreign_exporter::ZxdgExporterV2,
     importer: foreign_importer::ZxdgImporterV2,
+    drag_manager: td_manager::XdgToplevelDragManagerV1,
+    data_manager: wl_data_device_manager::WlDataDeviceManager,
 }
 struct Top {
     surface: wl_surface::WlSurface,
@@ -386,6 +447,8 @@ impl Client {
             activation: g.bind(&qh, 1..=1, ()).unwrap(),
             exporter: g.bind(&qh, 1..=1, ()).unwrap(),
             importer: g.bind(&qh, 1..=1, ()).unwrap(),
+            drag_manager: g.bind(&qh, 1..=1, ()).unwrap(),
+            data_manager: g.bind(&qh, 3..=3, ()).unwrap(),
             globals: g,
         }
     }
@@ -493,6 +556,26 @@ impl Client {
         self.activation.destroy();
         self.activation = self.globals.bind(&self.q.handle(), 1..=1, ()).unwrap();
     }
+    fn data_source(&self) -> wl_data_source::WlDataSource {
+        let source = self.data_manager.create_data_source(&self.q.handle(), ());
+        source.offer("application/x-cutefish-tab".into());
+        source.set_actions(wl_data_device_manager::DndAction::Move);
+        source
+    }
+    fn press_serial(&self) -> u32 {
+        self.state
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| {
+                if let Event::Press(serial) = event {
+                    Some(*serial)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    }
     fn checkpoint(&mut self, tx: &Sender<()>, go: &Receiver<()>) {
         self.sync();
         tx.send(()).unwrap();
@@ -537,6 +620,8 @@ impl Fixture {
         create_shm_global(&server.handle());
         create_subcompositor_global(&server.handle());
         create_seat_global(&server, seat.clone()).unwrap();
+        create_data_device_manager_global(&server, &seat).unwrap();
+        create_xdg_toplevel_drag_global(&server, &manager).unwrap();
         create_xdg_shell_global(&server, &manager, Duration::from_millis(30)).unwrap();
         create_xdg_decoration_global(&server.handle());
         create_xdg_dialog_global(&server.handle());
@@ -2355,6 +2440,874 @@ fn native_placement_initial_offscreen_request_is_clamped() {
     f.recv(&rx);
     let w = f.only();
     assert!(w.bounds().y() >= 0 && w.bounds().right() >= MINIMUM_ON_SCREEN_AREA);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+fn preview_presentation_scale(w: &Window) -> f64 {
+    w.node()
+        .unwrap()
+        .with(|n| {
+            n.behavior::<WindowAnimation>()
+                .unwrap()
+                .presentation_scale()
+        })
+        .unwrap()
+}
+fn press_drag_origin(f: &Fixture, w: &Window) {
+    f.dispatcher
+        .mutate(|t| {
+            w.set_bounds(t, Rect::new(100, 100, 300, 200));
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(150., 150.), None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, PointF::new(150., 150.), ev::BTN_LEFT, true);
+        })
+        .unwrap();
+}
+#[test]
+fn native_toplevel_drag_new_mapped_window_moves_synchronously_and_settles() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client =
+        thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let _p = c.seat.get_pointer(&c.q.handle(), ());
+            let device = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+            let origin = c.map(300, 200);
+            origin.t.set_title("origin".into());
+            c.checkpoint(&tx, &permit);
+            c.sync();
+            let source = c.data_source();
+            let drag = c
+                .drag_manager
+                .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+            device.start_drag(Some(&source), &origin.surface, None, c.press_serial());
+            c.sync();
+            let detached = c.top();
+            detached.t.set_title("detached".into());
+            drag.attach(&detached.t, 20, 10);
+            detached.surface.commit();
+            c.sync();
+            c.ack_attach(&detached.surface, &detached.x, 200, 150);
+            c.checkpoint(&tx, &permit);
+            assert!(c.state.events.iter().any(
+                |e| matches!(e,Event::DndEnter(_,id) if *id==origin.surface.id().protocol_id())
+            ));
+            c.checkpoint(&tx, &permit);
+            assert_eq!(
+                c.state
+                    .events
+                    .iter()
+                    .filter(|e| **e == Event::DndPerformed)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                c.state
+                    .events
+                    .iter()
+                    .filter(|e| **e == Event::DndCancelled)
+                    .count(),
+                1
+            );
+            drag.destroy();
+            source.destroy();
+            c.sync();
+            tx.send(()).unwrap();
+        });
+    f.recv(&rx);
+    let origin = f.only();
+    press_drag_origin(&f, &origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let detached = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "detached")
+        .unwrap();
+    assert_eq!(detached.bounds(), Rect::new(130, 140, 200, 150));
+    assert!(detached.is_drag_preview());
+    assert!(!detached.is_active());
+    assert!(origin.is_active());
+    assert_eq!(detached.opacity(), 1.);
+    assert_eq!(preview_presentation_scale(&detached), 0.5);
+    assert_eq!(
+        f.manager.event_handler().dragged_window().unwrap().id(),
+        detached.id()
+    );
+    assert!(
+        detached
+            .node()
+            .unwrap()
+            .with(|n| n.is_event_targeting_blocked())
+            .unwrap()
+    );
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(250., 200.), None);
+            assert_eq!(detached.bounds(), Rect::new(230, 190, 200, 150));
+            assert_eq!(f.seat.drag().target(), origin.root_surface());
+            f.seat
+                .on_pointer_button(t, 4_000_000, PointF::new(250., 200.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(!f.seat.drag().active());
+    assert!(!f.manager.event_handler().is_dragging());
+    assert_eq!(detached.bounds(), Rect::new(230, 190, 200, 150));
+    assert!(!detached.is_drag_preview());
+    assert!(detached.is_active());
+    assert_eq!(detached.opacity(), 1.);
+    assert!(
+        !detached
+            .node()
+            .unwrap()
+            .with(|n| n.is_event_targeting_blocked())
+            .unwrap()
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_toplevel_drag_icon_crossfade_and_preview_resize() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let device = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let origin = c.map(300, 200);
+        origin.t.set_title("origin".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        let icon = c.co.create_surface(&c.q.handle(), ());
+        device.start_drag(
+            Some(&source),
+            &origin.surface,
+            Some(&icon),
+            c.press_serial(),
+        );
+        c.sync();
+        let detached = c.top();
+        detached.t.set_title("detached".into());
+        drag.attach(&detached.t, 20, 10);
+        detached.surface.commit();
+        c.sync();
+        c.ack_attach(&detached.surface, &detached.x, 1280, 800);
+        c.checkpoint(&tx, &permit);
+        let b = c.buffer(200, 150);
+        detached.surface.attach(Some(&b), 0, 0);
+        detached.surface.damage(0, 0, 200, 150);
+        detached.surface.commit();
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        drag.destroy();
+        source.destroy();
+        icon.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let origin = f.only();
+    press_drag_origin(&f, &origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let detached = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "detached")
+        .unwrap();
+    assert_eq!(detached.bounds(), Rect::new(130, 140, 1280, 800));
+    assert_eq!(preview_presentation_scale(&detached), 320. / 1280.);
+    assert_eq!(detached.opacity(), 0.);
+    assert_eq!(f.seat.drag().icon_opacity(), 1.);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(detached.bounds(), Rect::new(130, 140, 200, 150));
+    assert_eq!(preview_presentation_scale(&detached), 0.5);
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(150., 220.), None);
+            assert!((detached.opacity() - 0.5).abs() < 0.001);
+            assert!((f.seat.drag().icon_opacity() - 0.5).abs() < 0.001);
+            f.seat
+                .on_pointer_motion(t, 4_000_000, PointF::new(150., 400.), None);
+            assert_eq!(detached.opacity(), 1.);
+            assert_eq!(f.seat.drag().icon_opacity(), 0.);
+            f.seat
+                .on_pointer_button(t, 5_000_000, PointF::new(150., 400.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert_eq!(detached.opacity(), 1.);
+    assert!(!detached.is_drag_preview());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_toplevel_drag_escape_reverts_existing_window() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let t = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        drag.attach(&t.t, 50, 50);
+        dev.start_drag(Some(&source), &t.surface, None, c.press_serial());
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert!(!c.state.events.contains(&Event::DndPerformed));
+        assert!(c.state.events.contains(&Event::DndCancelled));
+        drag.destroy();
+        source.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    press_drag_origin(&f, &w);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(
+        f.manager.event_handler().dragged_window().unwrap().id(),
+        w.id()
+    );
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(300., 250.), None);
+            assert_eq!(w.bounds(), Rect::new(250, 200, 300, 200));
+            f.seat.route_key(t, 4_000_000, ev::KEY_ESC, true);
+            f.seat.route_key(t, 5_000_000, ev::KEY_ESC, false);
+            f.seat
+                .on_pointer_button(t, 6_000_000, PointF::new(300., 250.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(!f.seat.drag().active());
+    assert!(!f.manager.event_handler().is_dragging());
+    assert_eq!(w.bounds(), Rect::new(100, 100, 300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_toplevel_drag_duplicate_source_attach_selection_and_ongoing_error() {
+    for (case, expected) in [
+        (0, td_manager::Error::InvalidSource as u32),
+        (1, td::Error::ToplevelAttached as u32),
+        (2, wl_data_source::Error::InvalidSource as u32),
+        (3, td::Error::OngoingDrag as u32),
+    ] {
+        let f = Fixture::with_scene(true);
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let _p = c.seat.get_pointer(&c.q.handle(), ());
+            let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+            let t = c.map(300, 200);
+            c.checkpoint(&tx, &permit);
+            c.sync();
+            let source = if case == 2 {
+                let source = c.data_manager.create_data_source(&c.q.handle(), ());
+                source.offer("text/plain".into());
+                source
+            } else {
+                c.data_source()
+            };
+            let drag = c
+                .drag_manager
+                .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+            match case {
+                0 => {
+                    let _dup = c
+                        .drag_manager
+                        .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+                }
+                1 => {
+                    let other = c.top();
+                    drag.attach(&t.t, 0, 0);
+                    drag.attach(&other.t, 0, 0);
+                }
+                2 => dev.set_selection(Some(&source), c.press_serial()),
+                3 => {
+                    drag.attach(&t.t, 50, 50);
+                    dev.start_drag(Some(&source), &t.surface, None, c.press_serial());
+                    drag.destroy();
+                }
+                _ => unreachable!(),
+            }
+            let code = c.error();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            assert_eq!(code, expected);
+        });
+        f.recv(&rx);
+        press_drag_origin(&f, &f.only());
+        go.send(()).unwrap();
+        f.recv(&rx);
+        go.send(()).unwrap();
+        client.join().unwrap();
+        f.drain();
+        assert!(f.manager.windows().is_empty());
+        assert!(!f.manager.event_handler().is_dragging());
+    }
+}
+
+#[test]
+fn native_toplevel_drag_defunct_never_mapped_surface_does_not_attach() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let gone = c.top();
+        gone.surface.commit();
+        c.sync();
+        gone.surface.destroy();
+        let next = c.top();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        drag.attach(&gone.t, 0, 0);
+        drag.attach(&next.t, 0, 0);
+        c.sync();
+        drag.destroy();
+        gone.t.destroy();
+        gone.x.destroy();
+        next.t.destroy();
+        next.x.destroy();
+        next.surface.destroy();
+        source.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(f.manager.windows().is_empty());
+}
+
+#[test]
+fn native_toplevel_drag_docking_waits_for_target_commit_and_cancel_settles() {
+    use lawn_compositor::wm::toplevel_drag::SETTLE_DELAY;
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let origin = c.map(300, 200);
+        origin.t.set_title("origin".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        dev.start_drag(Some(&source), &origin.surface, None, c.press_serial());
+        c.sync();
+        let detached = c.top();
+        detached.t.set_title("preview".into());
+        drag.attach(&detached.t, 20, 10);
+        detached.surface.commit();
+        c.sync();
+        c.ack_attach(&detached.surface, &detached.x, 200, 150);
+        // The actual native offer and its enter serial, not a fabricated accept.
+        let serial = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::DndEnter(serial, id) if *id == origin.surface.id().protocol_id() => {
+                    Some(*serial)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let offer = c.state.drag_offer.as_ref().unwrap();
+        offer.accept(serial, Some("application/x-cutefish-tab".into()));
+        offer.set_actions(
+            wl_data_device_manager::DndAction::Move,
+            wl_data_device_manager::DndAction::Move,
+        );
+        c.checkpoint(&tx, &permit);
+        origin.surface.damage(0, 0, 10, 10);
+        origin.surface.commit();
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        drag.destroy();
+        source.destroy();
+        detached.t.destroy();
+        detached.x.destroy();
+        detached.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let origin = f.only();
+    press_drag_origin(&f, &origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let preview = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "preview")
+        .unwrap();
+    assert_eq!(preview.opacity(), 1.);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(preview.opacity(), 0.);
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(600., 500.), None);
+            assert_eq!(preview.opacity(), 1.);
+            f.seat.route_key(t, 4_000_000, ev::KEY_ESC, true);
+            f.seat.route_key(t, 5_000_000, ev::KEY_ESC, false);
+            assert_eq!(preview.opacity(), 0.);
+            f.seat
+                .on_pointer_button(t, 6_000_000, PointF::new(600., 500.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(!f.seat.drag().active());
+    assert!(!preview.is_active());
+    assert!(preview.is_drag_preview());
+    let deadline = Instant::now() + SETTLE_DELAY + Duration::from_secs(1);
+    while preview.is_drag_preview() {
+        assert!(Instant::now() < deadline);
+        f.tick();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(preview.opacity(), 1.);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_toplevel_drag_unmap_detach_then_reattach_and_drop_target_activation() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let target = c.map(300, 200);
+        target.t.set_title("target".into());
+        let origin = c.map(300, 200);
+        origin.t.set_title("origin".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        dev.start_drag(Some(&source), &origin.surface, None, c.press_serial());
+        c.sync();
+        let detached = c.top();
+        detached.t.set_title("preview".into());
+        drag.attach(&detached.t, 20, 10);
+        detached.surface.commit();
+        c.sync();
+        c.ack_attach(&detached.surface, &detached.x, 200, 150);
+        c.checkpoint(&tx, &permit);
+        detached.surface.attach(None, 0, 0);
+        detached.surface.commit();
+        c.checkpoint(&tx, &permit);
+        drag.attach(&detached.t, 20, 10);
+        detached.surface.commit();
+        c.sync();
+        c.ack_attach(&detached.surface, &detached.x, 200, 150);
+        c.checkpoint(&tx, &permit);
+        detached.surface.attach(None, 0, 0);
+        detached.surface.commit();
+        c.checkpoint(&tx, &permit);
+        drag.destroy();
+        source.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let origin = ws.iter().find(|w| w.title() == "origin").unwrap();
+    let target = ws.iter().find(|w| w.title() == "target").unwrap();
+    f.dispatcher
+        .mutate(|t| target.set_bounds(t, Rect::new(500, 100, 300, 200)))
+        .unwrap();
+    press_drag_origin(&f, origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.event_handler().is_dragging());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.windows().len(), 2);
+    assert!(f.seat.drag().active());
+    assert!(!f.manager.event_handler().is_dragging());
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(200., 200.), None)
+        })
+        .unwrap();
+    assert_eq!(origin.bounds(), Rect::new(100, 100, 300, 200));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let preview = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "preview")
+        .unwrap();
+    assert!(preview.is_drag_preview());
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 4_000_000, PointF::new(600., 200.), None);
+            f.seat
+                .on_pointer_button(t, 5_000_000, PointF::new(600., 200.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(preview.is_active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(target.is_active());
+    assert_eq!(f.manager.windows().len(), 2);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_toplevel_drag_unmapped_origin_does_not_cancel_real_offer_drop() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let target = c.map(300, 200);
+        target.t.set_title("target".into());
+        let origin = c.map(300, 200);
+        origin.t.set_title("origin".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        dev.start_drag(Some(&source), &origin.surface, None, c.press_serial());
+        drag.attach(&origin.t, 50, 50);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::DndEnter(serial, id) if *id == target.surface.id().protocol_id() => {
+                    Some(*serial)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let offer = c.state.drag_offer.as_ref().unwrap();
+        offer.accept(serial, Some("application/x-cutefish-tab".into()));
+        offer.set_actions(
+            wl_data_device_manager::DndAction::Move,
+            wl_data_device_manager::DndAction::Move,
+        );
+        c.sync();
+        origin.surface.attach(None, 0, 0);
+        origin.surface.commit();
+        origin.t.destroy();
+        origin.x.destroy();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert!(c.state.events.contains(&Event::DndPerformed));
+        assert!(c.state.events.contains(&Event::DndDrop));
+        assert!(!c.state.events.contains(&Event::DndCancelled));
+        let offer = c.state.drag_offer.take().unwrap();
+        offer.finish();
+        offer.destroy();
+        c.sync();
+        assert!(c.state.events.contains(&Event::DndFinished));
+        drag.destroy();
+        source.destroy();
+        origin.surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let origin = ws.iter().find(|w| w.title() == "origin").unwrap();
+    let target = ws.iter().find(|w| w.title() == "target").unwrap();
+    f.dispatcher
+        .mutate(|t| target.set_bounds(t, Rect::new(500, 100, 300, 200)))
+        .unwrap();
+    press_drag_origin(&f, origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(550., 150.), None)
+        })
+        .unwrap();
+    assert_eq!(f.seat.drag().target(), target.root_surface());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.windows().len(), 1);
+    assert!(f.seat.drag().active());
+    assert!(!f.manager.event_handler().is_dragging());
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 4_000_000, PointF::new(560., 160.), None);
+            f.seat
+                .on_pointer_button(t, 5_000_000, PointF::new(560., 160.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(!f.seat.drag().active());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_toplevel_drag_dock_subsurface_then_attach_target_and_destroy_releases_watch() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let target = c.map(300, 200);
+        target.t.set_title("target".into());
+        let child = c.co.create_surface(&c.q.handle(), ());
+        let sub = c
+            .sub
+            .get_subsurface(&child, &target.surface, &c.q.handle(), ());
+        let b = c.buffer(100, 100);
+        child.attach(Some(&b), 0, 0);
+        child.damage(0, 0, 100, 100);
+        child.commit();
+        target.surface.commit();
+        let origin = c.map(300, 200);
+        origin.t.set_title("origin".into());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        let drag = c
+            .drag_manager
+            .get_xdg_toplevel_drag(&source, &c.q.handle(), ());
+        dev.start_drag(Some(&source), &origin.surface, None, c.press_serial());
+        c.sync();
+        let detached = c.top();
+        detached.t.set_title("preview".into());
+        drag.attach(&detached.t, 20, 10);
+        detached.surface.commit();
+        c.sync();
+        c.ack_attach(&detached.surface, &detached.x, 200, 150);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::DndEnter(serial, id) if *id == child.id().protocol_id() => Some(*serial),
+                _ => None,
+            })
+            .unwrap();
+        let offer = c.state.drag_offer.as_ref().unwrap();
+        offer.accept(serial, Some("application/x-cutefish-tab".into()));
+        offer.set_actions(
+            wl_data_device_manager::DndAction::Move,
+            wl_data_device_manager::DndAction::Move,
+        );
+        c.sync();
+        detached.surface.attach(None, 0, 0);
+        detached.surface.commit();
+        drag.attach(&target.t, 0, 0);
+        c.sync();
+        target.surface.attach(None, 0, 0);
+        target.surface.commit();
+        target.t.destroy();
+        target.x.destroy();
+        target.surface.destroy();
+        c.checkpoint(&tx, &permit);
+        sub.destroy();
+        child.destroy();
+        b.destroy();
+        drag.destroy();
+        source.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let origin = ws.iter().find(|w| w.title() == "origin").unwrap();
+    let target = ws.iter().find(|w| w.title() == "target").unwrap();
+    f.dispatcher
+        .mutate(|t| target.set_bounds(t, Rect::new(500, 100, 300, 200)))
+        .unwrap();
+    press_drag_origin(&f, origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 3_000_000, PointF::new(550., 150.), None)
+        })
+        .unwrap();
+    assert_ne!(f.seat.drag().target(), target.root_surface());
+    assert!(f.seat.drag().target().is_some());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(f.manager.windows().len(), 1);
+    assert!(f.seat.drag().active());
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 4_000_000, PointF::new(200., 150.), None);
+            f.seat
+                .on_pointer_button(t, 5_000_000, PointF::new(200., 150.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert!(!f.seat.drag().active());
+    assert!(!f.manager.event_handler().is_dragging());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+}
+#[test]
+fn native_self_drop_destination_event_precedes_source_completion() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let dev = c.data_manager.get_data_device(&c.seat, &c.q.handle(), ());
+        let origin = c.map(300, 200);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let source = c.data_source();
+        dev.start_drag(Some(&source), &origin.surface, None, c.press_serial());
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::DndEnter(serial, id) if *id == origin.surface.id().protocol_id() => {
+                    Some(*serial)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let offer = c.state.drag_offer.as_ref().unwrap();
+        offer.accept(serial, Some("application/x-cutefish-tab".into()));
+        offer.set_actions(
+            wl_data_device_manager::DndAction::Move,
+            wl_data_device_manager::DndAction::Move,
+        );
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let offer = c.state.drag_offer.take().unwrap();
+        offer.finish();
+        offer.destroy();
+        c.sync();
+        let events: Vec<_> = c
+            .state
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::DndDrop | Event::DndPerformed | Event::DndFinished | Event::DndCancelled
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            events,
+            vec![Event::DndDrop, Event::DndPerformed, Event::DndFinished]
+        );
+        source.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let origin = f.only();
+    press_drag_origin(&f, &origin);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_button(t, 3_000_000, PointF::new(150., 150.), ev::BTN_LEFT, false)
+        })
+        .unwrap();
     go.send(()).unwrap();
     f.recv(&rx);
     client.join().unwrap();

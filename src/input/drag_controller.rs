@@ -45,6 +45,27 @@ pub trait DragWindowDelegate {
     fn drag_moved(&self, location: PointF);
     fn drag_target_changed(&self, target: Option<SurfaceId>, accepted: bool);
     fn drag_ended(&self, released: bool);
+    /// Source window integration must be synchronous before hit testing or
+    /// release; lightweight signal-only consumers retain their original hooks.
+    fn drag_moved_in_tree(&self, _: &mut SurfaceHierarchy, location: PointF) {
+        self.drag_moved(location);
+    }
+    fn drag_target_changed_in_tree(
+        &self,
+        _: &mut SurfaceHierarchy,
+        target: Option<SurfaceId>,
+        accepted: bool,
+    ) {
+        self.drag_target_changed(target, accepted);
+    }
+    fn drag_ended_in_tree(&self, _: &mut SurfaceHierarchy, released: bool) {
+        self.drag_ended(released);
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragStartObserverId(u64);
+pub trait DragStartObserver {
+    fn on_drag_started(&self, tree: &mut SurfaceHierarchy);
 }
 
 struct OfferEntry {
@@ -99,6 +120,8 @@ pub struct DragController {
     cancel_requested: Cell<bool>,
     source_connection: RefCell<Subscription>,
     observers: RefCell<BTreeMap<SurfaceId, ObserverId>>,
+    start_observers: RefCell<Vec<(DragStartObserverId, Weak<dyn DragStartObserver>)>>,
+    next_start_observer: Cell<u64>,
     pub started: Signal<()>,
     pub entered: Signal<(SurfaceId, PointF)>,
     pub moved: Signal<(Timestamp, PointF)>,
@@ -142,6 +165,8 @@ impl DragController {
             cancel_requested: Cell::new(false),
             source_connection: RefCell::default(),
             observers: RefCell::default(),
+            start_observers: RefCell::default(),
+            next_start_observer: Cell::new(0),
             started: Signal::default(),
             entered: Signal::default(),
             moved: Signal::default(),
@@ -335,6 +360,10 @@ impl DragController {
         if !self.current(generation) {
             return false;
         }
+        self.notify_start_observers(tree, generation);
+        if !self.current(generation) {
+            return false;
+        }
         self.set_cursor(self.idle_cursor());
         self.flush_pending(tree);
         if !self.current(generation) {
@@ -370,6 +399,10 @@ impl DragController {
         }
         self.started.emit(());
         self.flush_pending(tree);
+        if !self.current(generation) {
+            return false;
+        }
+        self.notify_start_observers(tree, generation);
         if !self.current(generation) {
             return false;
         }
@@ -410,7 +443,52 @@ impl DragController {
             }
         }
     }
-    fn window_delegate(&self) -> Option<Rc<dyn DragWindowDelegate>> {
+    pub fn add_start_observer(&self, observer: &Rc<dyn DragStartObserver>) -> DragStartObserverId {
+        let weak = Rc::downgrade(observer);
+        let mut entries = self.start_observers.borrow_mut();
+        entries.retain(|(_, o)| o.strong_count() != 0);
+        if let Some((id, _)) = entries.iter().find(|(_, o)| o.ptr_eq(&weak)) {
+            return *id;
+        }
+        let id = DragStartObserverId(
+            self.next_start_observer
+                .get()
+                .checked_add(1)
+                .expect("drag start observer identity exhausted"),
+        );
+        self.next_start_observer.set(id.0);
+        entries.push((id, weak));
+        id
+    }
+    pub fn remove_start_observer(&self, id: DragStartObserverId) {
+        self.start_observers
+            .borrow_mut()
+            .retain(|(entry, _)| *entry != id);
+    }
+    fn notify_start_observers(&self, t: &mut SurfaceHierarchy, generation: u64) {
+        let ids: Vec<_> = self
+            .start_observers
+            .borrow()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let observer = self
+                .start_observers
+                .borrow()
+                .iter()
+                .find(|(entry, _)| *entry == id)
+                .and_then(|(_, o)| o.upgrade());
+            if let Some(observer) = observer {
+                observer.on_drag_started(t);
+                self.flush_pending(t);
+                if !self.current(generation) {
+                    break;
+                }
+            }
+        }
+    }
+    pub fn window_delegate(&self) -> Option<Rc<dyn DragWindowDelegate>> {
         self.window.borrow().as_ref().and_then(Weak::upgrade)
     }
     pub fn set_window_delegate(&self, delegate: Option<&Rc<dyn DragWindowDelegate>>) {
@@ -441,6 +519,11 @@ impl DragController {
     fn notify_window_target(&self) {
         if let Some(window) = self.window_delegate() {
             window.drag_target_changed(self.target(), self.target_accepts_drop());
+        }
+    }
+    fn notify_window_target_in_tree(&self, tree: &mut SurfaceHierarchy) {
+        if let Some(window) = self.window_delegate() {
+            window.drag_target_changed_in_tree(tree, self.target(), self.target_accepts_drop());
         }
     }
     fn offers(&self) -> Vec<Rc<DragOffer>> {
@@ -564,7 +647,7 @@ impl DragController {
             }
         }
         if self.current(generation) {
-            self.notify_window_target();
+            self.notify_window_target_in_tree(tree);
             self.set_cursor(self.idle_cursor());
         }
     }
@@ -592,7 +675,7 @@ impl DragController {
             return;
         }
         if let Some(window) = self.window_delegate() {
-            window.drag_moved(location);
+            window.drag_moved_in_tree(tree, location);
             self.flush_pending(tree);
             if !self.current(generation) {
                 return;
@@ -686,7 +769,7 @@ impl DragController {
             }
             self.finishing.set(false);
             if let Some(window) = window {
-                window.drag_ended(true);
+                window.drag_ended_in_tree(tree, true);
             }
             self.ended.emit(());
         } else {
@@ -751,7 +834,7 @@ impl DragController {
         }
         self.finishing.set(false);
         if let Some(window) = window {
-            window.drag_ended(released);
+            window.drag_ended_in_tree(tree, released);
         }
         if returns {
             self.start_return(home);
