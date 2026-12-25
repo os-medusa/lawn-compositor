@@ -2237,3 +2237,14 @@ Badge D-Bus transport and native live badge views remain distinct.
 
 Source host callbacks, concrete DockIcon paint/interaction, compositor
 surface and embedded-window integration are still pending.
+
+## Stage 161 — Source DockWindow subscriptions and native per-window frame clients
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window.cpp/.h (model/settings signals, MagnificationFrames, announceGeometry) | src/shell/dock/dock_window_controller.rs | Actual Dock aggregate and model signals, initial load completion before enabling animations, source rebuild-versus-resize policy, badge/trash and setting events, native per-window Toolkit FrameClient for magnification and touch-leave, primary geometry notification and source next restore collapse duration. Nested presentation callbacks are drained in the same originating call without holding conflicting borrows. |
+| tests/shell/shell_components_test.cpp (Dock layout event subsets) | tests/dock_model.rs | Real aggregate and model notifications, automatically resized/rebuilt rows, native frame ticks retire leaving entries, settings and badge changes, primary geometry remains stable during magnification, touch input returns to rest and weak controller removal. |
+
+The host supplies the actual FrameClients and consumes geometry updates.
+Concrete native DockIcon/ShellWindow paint, pointer grabs, strut-settle timer
+and restore-target handoff remain pending.

@@ -602,3 +602,115 @@ fn source_dock_window_rebuilds_actual_models_and_retires_after_frame() {
     );
     assert!(rows.geometry.glass.is_some());
 }
+#[test]
+fn source_controller_wires_models_settings_and_native_frame_clients() {
+    use lawn_compositor::shell::{
+        common::application_badges::{ApplicationBadges, BadgeInteger},
+        dock::{
+            dock::Dock, dock_window_controller::DockWindowController,
+            dock_window_layout::DockOutput, trash_monitor::TrashMonitor,
+        },
+    };
+    use lawn_toolkit::{base::geometry::PointF, ui::frame_client::FrameClients};
+    let f = Fixture::new();
+    let pins = f.path.join("shell.conf");
+    fs::write(&pins, "[Dock]\nPinned=terminal, files\n").unwrap();
+    let registry = ApplicationRegistry::create(
+        f.main.event_loop(),
+        vec![f.path.join("applications")],
+        vec![],
+    );
+    let apps = RegistryApplications::with_registry(f.main.event_loop(), registry, vec![]);
+    let windows = f
+        .dispatcher
+        .mutate(|t| WmTaskWindows::new(t, f.manager.clone()))
+        .unwrap();
+    let tasks = TaskManager::new(
+        windows,
+        apps,
+        Some(Rc::new(|_| ProcessCommand::default())),
+        Some(Rc::new(|_| 0)),
+    );
+    let launcher = Rc::new(ApplicationLauncher::new(f.main.event_loop(), None));
+    let mount = f.path.join("mountinfo");
+    fs::write(&mount, "").unwrap();
+    let dock = Dock::new(
+        f.main.event_loop(),
+        tasks,
+        launcher,
+        pins,
+        Theme::light(),
+        Some(TrashMonitor::new(
+            f.main.event_loop(),
+            mount,
+            f.path.join("Trash"),
+        )),
+    )
+    .unwrap();
+    let frames = FrameClients::default();
+    let badges = Rc::new(ApplicationBadges::default());
+    let controller =
+        DockWindowController::new(dock.clone(), badges.clone(), &frames, Theme::light());
+    controller.set_output(Some(DockOutput {
+        bounds: Rect::new(0, 0, 1440, 960),
+        work_area: Rect::new(0, 30, 1440, 930),
+        scale: 1.,
+    }));
+    f.until(|| {
+        dock.settings().is_ready()
+            && dock.applications().is_loaded()
+            && !controller.geometry().window.is_empty()
+    });
+    assert_eq!(controller.geometry().panel.width(), 320);
+    assert_eq!(dock.primary_geometry(), controller.geometry().primary);
+    badges.update(
+        ":1.2",
+        "application://terminal.desktop",
+        Some(BadgeInteger::I64(7)),
+        Some(true),
+    );
+    assert_eq!(controller.application_icon("terminal").unwrap().count, 7);
+    let editor = f
+        .dispatcher
+        .mutate(|t| f.open(t, "editor", "Draft"))
+        .unwrap();
+    assert!(controller.application_icon("editor").is_some());
+    frames.tick(1_000_000_000);
+    frames.tick(2_000_000_000);
+    assert!(controller.geometry().panel.width() > 320);
+    f.dispatcher
+        .mutate(|t| f.manager.destroy_window(t, &editor))
+        .unwrap();
+    assert!(controller.application_icon("editor").unwrap().leaving);
+    frames.tick(2_100_000_000);
+    frames.tick(3_000_000_000);
+    assert!(controller.application_icon("editor").is_none());
+    assert_eq!(controller.geometry().panel.width(), 320);
+    dock.settings().set_magnified_icon_size(96);
+    let idle = controller.geometry();
+    let center = controller
+        .application_icon("terminal")
+        .unwrap()
+        .geometry
+        .unwrap()
+        .rest_icon
+        .center();
+    controller.pointer_moved(PointF::new(center.x, center.y), false);
+    frames.tick(4_000_000_000);
+    for i in 1..30 {
+        frames.tick(4_000_000_000 + i * 16_666_667);
+    }
+    let grown = controller.geometry();
+    assert_eq!(grown.primary, idle.primary);
+    assert!(grown.drawn_panel.width() > idle.panel.width());
+    controller.pointer_moved(PointF::new(center.x, center.y), true);
+    for i in 30..60 {
+        frames.tick(4_000_000_000 + i * 16_666_667);
+    }
+    assert_eq!(
+        controller.geometry().drawn_panel,
+        controller.geometry().panel
+    );
+    drop(controller);
+    assert_eq!(dock.primary_geometry(), Rect::default());
+}

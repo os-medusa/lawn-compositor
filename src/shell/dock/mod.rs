@@ -28,3 +28,5 @@ pub mod dock;
 pub mod minimized_windows;
 
 pub mod dock_window_rows;
+
+pub mod dock_window_controller;

@@ -134,6 +134,7 @@ pub struct DockWindowRows {
     window: Rect,
     pixel_ratio: f64,
     pub drop_gap: bool,
+    initial_items_ready: bool,
     retired: Vec<IconKey>,
 }
 impl DockWindowRows {
@@ -143,6 +144,7 @@ impl DockWindowRows {
         let minimized = DockPresentation::new(frames);
         let mut trash = IconRow::new(IconKey::Trash);
         trash.tooltip = tr("Trash");
+        let initial_items_ready = dock.applications().is_loaded();
         let mut rows = Self {
             dock,
             badges,
@@ -158,10 +160,14 @@ impl DockWindowRows {
             window: Rect::default(),
             pixel_ratio: 1.,
             drop_gap: false,
+            initial_items_ready,
             retired: vec![],
         };
         rows.rebuild();
         rows
+    }
+    pub fn mark_initial_items_ready(&mut self) {
+        self.initial_items_ready = true;
     }
     pub fn rebuild(&mut self) {
         let items = self.dock.applications().items();
@@ -274,7 +280,7 @@ impl DockWindowRows {
         if !self.drop_gap {
             self.geometry.strut = strut(settings, self.state.metrics, true);
         }
-        if model.is_loaded() {
+        if self.initial_items_ready {
             self.applications.set_animations_enabled(true);
             self.minimized.set_animations_enabled(true);
         }
