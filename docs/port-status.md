@@ -2386,3 +2386,14 @@ The pinned Toolkit scaler is reused rather than duplicating Skia; exact
 nonuniform resampling beyond tested cases has not been claimed. The original
 WallpaperCache, live Wallpaper owner/settings and its display/menubar follow
 integration remain separate; no physical GPU or live session claims.
+
+## Stage 173 — Source native wallpaper decode and disk cache format
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/wallpaper/wallpaper_cache.cpp/.h (decode, cacheKey, cacheFilePath) | src/shell/wallpaper/wallpaper_cache_files.rs | Existing Toolkit Bitmap decoder Cover/EXIF transform, exact rounded cover-centre crop and ARGB conversion, 16384 side limit, canonical path/native metadata milliseconds and device size/version SHA1 using Toolkit hash. |
+| src/shell/wallpaper/wallpaper_cache.cpp (readCacheFile/writeCacheFile/cachedOrDecode/trimDirectory) | src/shell/wallpaper/wallpaper_cache_files.rs | Exact native CFWP header and tightly packed native row format, dimensions/stride/file-size checks, key collision miss without treating as corruption, corrupt entry deletion, access-time reuse/mtime, private directory and atomic temporary rename, four-file trim, source off-path disk writes on existing Toolkit ThreadPool. Regular cache files only; concurrent replacement inode check before removing corrupt data, no new decoder or cache format. |
+| Native decoder/disk regressions | src/shell/wallpaper/wallpaper_cache_files.rs | Actual PNG center cover/crop and missing/oversize fallback, real CFWP async write, marker read in next decode, edited original misses, collision preserved, truncated cache removed and directory trim. |
+
+Source in-memory shared picture cache, weak asynchronous request ownership,
+shown/expiry policy and live Wallpaper component are still separate.

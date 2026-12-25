@@ -643,8 +643,8 @@ src/shell/wallpaper/bar_backdrop.cpp	implemented	src/shell/wallpaper/bar_backdro
 src/shell/wallpaper/bar_backdrop.h	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
 src/shell/wallpaper/wallpaper.cpp	pending	-
 src/shell/wallpaper/wallpaper.h	pending	-
-src/shell/wallpaper/wallpaper_cache.cpp	pending	-
-src/shell/wallpaper/wallpaper_cache.h	pending	-
+src/shell/wallpaper/wallpaper_cache.cpp	partial	src/shell/wallpaper/wallpaper_cache_files.rs — exact native PNG/Cover center decode, CFWP disk cache, metadata SHA1, async disk writes and validation; in-memory requests/expiry pending
+src/shell/wallpaper/wallpaper_cache.h	partial	src/shell/wallpaper/wallpaper_cache_files.rs — native decode/disk cache methods; shared cache and request/expiry state pending
 src/shell/window_renderer.cpp	partial	src/shell/window_renderer.rs — scheduling and batch; actual toolkit/renderer host pending
 src/shell/window_renderer.h	partial	src/shell/window_renderer.rs — scheduling and real Toolkit Rect; compositor registration pending
 src/switcher/application_info.cpp	pending	-
