@@ -2921,3 +2921,14 @@ DRM hotplug, full display transaction runtime or complete desktop shell.
 The independent C-library client verifies registry transport and lifecycle,
 not a named-socket listener or an independent C XDG window. Full startup
 readiness, capture/control and graphics-dependent globals remain pending.
+
+## Stage 215 — Source secure scanout presentation withdrawal
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (setSecureScanout, withdrawSecurePresentation) | src/backend/drm/drm_output_frames.rs; submitted_frame.rs | Source same-value secure policy is a no-op. Explicit withdrawal clears current, pending and queued frame secure bits and last-presented flag, forces a scene frame even without damage. Old buffer owners still retire on actual completion but cannot acknowledge a new secure session phase. |
+| Source secure presentation regressions | tests/drm_framebuffer.rs | All three storage slots invalidated; fake KMS frame driver with real event/cookie path forces lock and unlock redraw without scene damage, late old flip remains uncertified, new secure frame alone certifies presentation. |
+
+This closes the source frame-ownership/barrier discrepancy, but session
+observer wiring, HDR suspension/restoration and physical DRM verification
+are separate work. Tests use controlled fake KMS, not physical output.

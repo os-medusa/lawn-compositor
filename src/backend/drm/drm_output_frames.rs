@@ -226,8 +226,16 @@ impl DrmOutputFrames {
         self.direct_scanout = enabled;
     }
     pub fn set_secure_scanout(&mut self, enabled: bool) {
+        if self.secure_scanout == enabled {
+            return;
+        }
         self.secure_scanout = enabled;
+        self.withdraw_secure_presentation();
+    }
+    pub fn withdraw_secure_presentation(&mut self) {
         self.frames.withdraw_secure();
+        self.force_frame = true;
+        self.schedule_frame(Reason::Scene, false);
     }
     pub fn last_presented_secure(&self) -> bool {
         !self.enabled || self.blanked || self.frames.last_presented_secure()

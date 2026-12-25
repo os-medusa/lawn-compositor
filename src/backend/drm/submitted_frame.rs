@@ -187,6 +187,15 @@ impl OutputFrames {
     }
     pub fn withdraw_secure(&mut self) {
         self.last_presented_secure = false;
+        // Source invalidates every storage slot, not merely the current
+        // presentation flag. A late flip from the previous secure phase
+        // must not acknowledge the next lock/unlock transition.
+        for frame in [&mut self.scanout, &mut self.pending, &mut self.queued]
+            .into_iter()
+            .flatten()
+        {
+            frame.secure = false;
+        }
     }
     pub fn abandon_frame(&mut self, frame: u64) {
         self.presentations.abandon_token(frame);

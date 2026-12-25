@@ -3206,3 +3206,72 @@ fn composited_acquire_rejects_unsupported_or_oversized_cpu_copy_and_resets_failu
     assert!(!transfer.transfer_unavailable());
     assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::DmaBufImport));
 }
+
+#[test]
+fn source_secure_withdrawal_invalidates_scanout_pending_and_queued_frames() {
+    let frame = |id| {
+        SubmittedFrame::accepted(
+            id,
+            vec![composed(55)],
+            PresentationSubmission::default(),
+            None,
+            true,
+        )
+    };
+    let mut frames = OutputFrames::default();
+    frames.modeset_committed(frame(1));
+    frames.committed(frame(2), SyncFence::default());
+    frames.queue(frame(3));
+    assert!(frames.last_presented_secure());
+    frames.withdraw_secure();
+    assert!(!frames.last_presented_secure());
+    // Previous-policy pending and queued buffers still retire normally but
+    // neither is permitted to acknowledge a new secure presentation.
+    assert!(frames.advance_scanout(2));
+    assert!(!frames.last_presented_secure());
+    let queued = frames.take_queued().unwrap();
+    assert!(!queued.secure);
+    frames.committed(queued, SyncFence::default());
+    assert!(frames.advance_scanout(3));
+    assert!(!frames.last_presented_secure());
+    frames.committed(frame(4), SyncFence::default());
+    assert!(frames.advance_scanout(4));
+    assert!(frames.last_presented_secure());
+}
+
+#[test]
+fn source_secure_transition_forces_redraw_and_rejects_stale_flip_without_scene_damage() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    f.flip(2, 2);
+    f.host.skip = true;
+    assert_eq!(f.host.drawn, 2);
+    // Locking disables promotion and forces a frame even if the scene
+    // reports no pixel damage.
+    f.driver.set_secure_scanout(true);
+    assert!(!f.driver.last_presented_secure());
+    f.draw_due();
+    assert_eq!(f.host.drawn, 3);
+    assert!(!f.host.attempts.last().unwrap().1);
+    // Unlocking is also secure, but the earlier lock frame cannot satisfy
+    // its presentation barrier. Source explicit withdrawal forces redraw.
+    f.driver.withdraw_secure_presentation();
+    f.flip(3, 3);
+    assert!(!f.driver.last_presented_secure());
+    f.draw_due();
+    assert_eq!(f.host.drawn, 4);
+    f.flip(4, 4);
+    assert!(f.driver.last_presented_secure());
+    // Redundant same-value policy update is a no-op, unlike withdrawal.
+    f.driver.set_secure_scanout(true);
+    assert!(f.driver.last_presented_secure());
+    assert!(f.driver.scheduler().deadline().is_none());
+    f.driver.set_secure_scanout(false);
+    assert!(!f.driver.last_presented_secure());
+    f.draw_due();
+    f.flip(5, 5);
+    assert!(!f.driver.last_presented_secure());
+}
