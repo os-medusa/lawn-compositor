@@ -3028,3 +3028,14 @@ night-light/session owner and physical color programming remain pending.
 
 Actual libseat KMS device/GBM, renderer assembly for all outputs, multi-device
 refresh and live hardware remain unverified.
+
+## Stage 225 — Source native hardware cursor integration
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_output.cpp (init, commit, finishFlip, disable, cursor sink) | src/backend/drm/drm_output_frames.rs; drm_output_runtime.rs; src/display/native_scene_output.rs | Native output creates the existing source double-buffered DrmCursor with its actual native device owner; controller knows whether cursor is owned. Commit marks flip pending; last completion or timeout releases deferred cursor image/move before queued commit. Disabled/blanked heads accept silently, HDR refuses hardware cursor, disable hides. Source runtime implements existing output CursorSink with safe queued reentrant hide/move. |
+| Source cursor/software tint boundary | src/display/native_scene_output.rs | Bind the real native cursor tint to output renderer's prepare/scanout policy, retaining capture-before-tint. |
+| Native cursor integration regressions | tests/drm_framebuffer.rs | Controlled KMS and cursor buffers verify atomic cursor plane ownership, deferred upload/move after actual flip and timeout, HDR plane clear/refusal, disable. Real Mesa bound host plus controlled cursor verifies exact BGRA tint and restored identity. |
+
+Physical cursor hardware and full native output router/shell installation
+remain pending.

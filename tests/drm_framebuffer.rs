@@ -3837,6 +3837,7 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     use lawn_compositor::{
         backend::drm::{
             composited_buffer::CompositedBuffer,
+            drm_cursor::DrmCursor,
             scene_output_host::{CompositedTarget, SceneDrawCallbacks, SceneDrawSettings},
             submitted_frame::CompositedFrameStorage,
         },
@@ -3851,8 +3852,12 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
             output_frame_binding::FrameTokens,
         },
         render::{
-            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
-            renderer::Renderer, texture::PixelFormat,
+            cursor_sink::{CursorImage, CursorSink},
+            egl_context::EglContext,
+            egl_render_target::EglRenderTarget,
+            egl_renderer::EglRenderer,
+            renderer::Renderer,
+            texture::PixelFormat,
         },
         scene::scene::Scene,
     };
@@ -3956,8 +3961,10 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     let captured = Rc::new(RefCell::new(Vec::new()));
     let untinted = Rc::new(RefCell::<Vec<[u8; 4]>>::new(Vec::new()));
     let cursor_tints = Rc::new(RefCell::new(Vec::new()));
+    let native_cursor = Rc::new(RecordingNativeCursor::default());
     let (f, bound) =
-        NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
+        NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
+            driver.install_cursor(DrmCursor::create(native_cursor.clone(), CRTC));
             let bound = SceneOutputBinding::new(
                 driver,
                 PbufferTarget {
@@ -4021,6 +4028,13 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     assert_eq!(done.get(), 1);
     assert!(feedback.borrow().is_empty());
     f.flip(1, 1);
+    assert!(f.runtime.set_cursor_image(CursorImage {
+        pixels: &[255; 16],
+        size: Size::new(2, 2),
+        stride: 8,
+        hotspot: Point::default(),
+    }));
+    assert_eq!(native_cursor.last_pixel(), [255; 4]);
     assert_eq!(*feedback.borrow(), [true]);
     assert!(!binding.begin_frame(&scene, 123_500_000, false, false));
     assert_eq!(*timestamps.borrow(), [123.5]);
@@ -4054,11 +4068,13 @@ fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
     assert_eq!(pixel[1..], [0, 0, 255]);
     assert_eq!(*untinted.borrow(), [[255, 0, 0, 255], [255, 0, 0, 255]]);
     assert_eq!(*cursor_tints.borrow(), [ColorTransform::default(), dim]);
+    assert_eq!(native_cursor.last_pixel(), [255, 255, 128, 255]);
     f.flip(2, 2);
     f.runtime.set_color_transform(ColorTransform::default());
     f.drive_to_commit(3);
     assert_eq!(captured.borrow()[2], [255, 0, 0, 255]);
     assert_eq!(cursor_tints.borrow()[2], ColorTransform::default());
+    assert_eq!(native_cursor.last_pixel(), [255; 4]);
     f.flip(3, 3);
     assert_eq!(renderer.borrow().state().frame_time, -1.);
     assert_eq!(renderer.borrow().state().frame_period, 0.);
@@ -4181,4 +4197,160 @@ fn source_output_hdr_uses_native_effective_mode_and_retains_requested_sdr_tint()
         Some(0)
     );
     f.flip(2, 2);
+}
+
+#[derive(Default)]
+struct RecordingNativeCursor {
+    next: Cell<u32>,
+    sets: RefCell<Vec<(u32, lawn_toolkit::base::geometry::Point)>>,
+    moves: RefCell<Vec<lawn_toolkit::base::geometry::Point>>,
+    storage_events: Rc<RefCell<Vec<Event>>>,
+}
+impl RecordingNativeCursor {
+    fn last_pixel(&self) -> [u8; 4] {
+        self.storage_events
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|event| {
+                if let Event::UnmapDumb(bytes) = event {
+                    Some(bytes[..4].try_into().unwrap())
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    }
+}
+impl lawn_compositor::backend::drm::drm_device_api::DrmCursorDevice for RecordingNativeCursor {
+    fn max_cursor_size(&self) -> Size {
+        Size::new(8, 8)
+    }
+    fn cursor_waits_for_flips(&self) -> bool {
+        true
+    }
+    fn create_cursor_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        let handle = self.next.get() + 1;
+        self.next.set(handle);
+        let stride = size.width as u32 * 4;
+        let bytes = (stride * size.height as u32) as usize;
+        Some(Box::new(FakeDumb {
+            info: DumbBufferInfo {
+                handle,
+                stride,
+                size: bytes as u64,
+            },
+            bytes: vec![0; bytes],
+            fail: false,
+            events: self.storage_events.clone(),
+        }))
+    }
+    fn set_cursor(
+        &self,
+        crtc: u32,
+        handle: u32,
+        _: Size,
+        hotspot: lawn_toolkit::base::geometry::Point,
+    ) -> bool {
+        assert_eq!(crtc, CRTC);
+        self.sets.borrow_mut().push((handle, hotspot));
+        true
+    }
+    fn move_cursor(&self, crtc: u32, position: lawn_toolkit::base::geometry::Point) -> bool {
+        assert_eq!(crtc, CRTC);
+        self.moves.borrow_mut().push(position);
+        true
+    }
+}
+
+#[test]
+fn source_native_cursor_uses_same_commit_completion_and_timeout() {
+    use lawn_compositor::{
+        backend::drm::drm_cursor::DrmCursor,
+        render::cursor_sink::{CursorImage, CursorSink},
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    let cursor = Rc::new(RecordingNativeCursor::default());
+    f.runtime
+        .update(|driver| {
+            driver.install_cursor(DrmCursor::create(cursor.clone(), CRTC));
+        })
+        .unwrap();
+    let first = [255; 16];
+    let second = [100; 16];
+    let image = |pixels| CursorImage {
+        pixels,
+        size: Size::new(2, 2),
+        stride: 8,
+        hotspot: Point::new(1, 1),
+    };
+    assert!(f.runtime.set_cursor_image(image(&first)));
+    assert!(cursor.sets.borrow().is_empty()); // source disabled head
+    assert!(f.runtime.enable().unwrap());
+    assert_eq!(prop(&commits(&f.device)[0].0, CURSOR, 1), None);
+    assert!(f.runtime.set_cursor_image(image(&first)));
+    assert_eq!(cursor.sets.borrow().len(), 1);
+    f.runtime.move_cursor(PointF::new(12.2, 14.2));
+    assert!(f.runtime.set_cursor_image(image(&second)));
+    assert_eq!(cursor.sets.borrow().len(), 1);
+    assert!(cursor.moves.borrow().is_empty());
+    f.flip(1, 1);
+    assert_eq!(cursor.sets.borrow().len(), 2);
+    assert_eq!(*cursor.moves.borrow(), [Point::new(11, 13)]);
+
+    f.runtime
+        .update(|driver| driver.set_flip_timeout(5 * MILLISECOND))
+        .unwrap();
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.drive_to_commit(2);
+    f.runtime.move_cursor(PointF::new(30., 31.));
+    assert_eq!(cursor.moves.borrow().len(), 1);
+    for _ in 0..100 {
+        if cursor.moves.borrow().len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(
+        *cursor.moves.borrow(),
+        [Point::new(11, 13), Point::new(29, 30)]
+    );
+    assert_eq!(f.runtime.timeout_armed(), None);
+
+    f.runtime
+        .update(|driver| driver.set_hdr_metadata(Some(9)))
+        .unwrap();
+    assert!(!f.runtime.set_cursor_image(image(&first)));
+    assert_eq!(cursor.sets.borrow().last().unwrap().0, 0);
+    f.runtime.disable();
+    assert!(f.runtime.set_cursor_image(image(&first)));
+    assert_eq!(cursor.sets.borrow().last().unwrap().0, 0);
+}
+
+#[test]
+fn source_effective_hdr_modeset_clears_cursor_plane_even_when_cursor_owned() {
+    use lawn_compositor::{
+        backend::drm::drm_cursor::DrmCursor,
+        render::cursor_sink::{CursorImage, CursorSink},
+    };
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    let cursor = Rc::new(RecordingNativeCursor::default());
+    f.runtime
+        .update(|driver| {
+            driver.install_cursor(DrmCursor::create(cursor.clone(), CRTC));
+            driver.set_hdr_metadata(Some(9));
+        })
+        .unwrap();
+    assert!(f.runtime.enable().unwrap());
+    assert_eq!(prop(&commits(&f.device)[0].0, CURSOR, 1), Some(0));
+    assert!(!f.runtime.set_cursor_image(CursorImage {
+        pixels: &[255; 16],
+        size: Size::new(2, 2),
+        stride: 8,
+        hotspot: Default::default(),
+    }));
+    assert!(cursor.sets.borrow().is_empty());
+    f.flip(1, 1);
 }

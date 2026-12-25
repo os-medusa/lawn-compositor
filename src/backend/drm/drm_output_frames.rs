@@ -6,16 +6,19 @@
 //! orchestration. Drawing itself is supplied by the original renderer host;
 //! this module owns no alternate scene or renderer.
 use super::{
+    drm_cursor::DrmCursor,
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     scanout_controller::{PlaneContent, ScanoutController},
     submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
 };
 use crate::render::{
     color_transform::ColorTransform,
+    cursor_sink::CursorImage,
     output_scheduler::{Duration, MILLISECOND, OutputScheduler, Reason, SECOND, Time},
     presentation::{PresentationOutput, PresentationSubmission},
     sync_fence::SyncFence,
 };
+use lawn_toolkit::base::geometry::PointF;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
@@ -86,6 +89,7 @@ pub enum OutputFrameEvent {
 /// output state borrow (including after nested renderer/event processing).
 pub struct DrmOutputFrames {
     controller: ScanoutController,
+    cursor: Option<Rc<RefCell<DrmCursor>>>,
     scheduler: OutputScheduler,
     frames: OutputFrames,
     source: Rc<DrmPageFlipSource>,
@@ -141,6 +145,7 @@ impl DrmOutputFrames {
         scheduler.set_max_pending_frames(2);
         Self {
             controller,
+            cursor: None,
             scheduler,
             frames: OutputFrames::default(),
             source,
@@ -237,6 +242,41 @@ impl DrmOutputFrames {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+    /// Source native output owns the hardware cursor and informs the atomic
+    /// controller before the first modeset.
+    pub fn install_cursor(&mut self, cursor: Option<DrmCursor>) {
+        if let Some(old) = self.cursor.take() {
+            old.borrow_mut().hide();
+        }
+        self.cursor = cursor.map(|cursor| Rc::new(RefCell::new(cursor)));
+        self.controller.set_hardware_cursor(self.cursor.is_some());
+    }
+    pub(crate) fn cursor_handle(&self) -> Option<Rc<RefCell<DrmCursor>>> {
+        self.cursor.clone()
+    }
+    pub fn set_cursor_image(&mut self, image: CursorImage<'_>) -> bool {
+        if self.blanked || !self.enabled {
+            return true;
+        }
+        if self.hdr_active() {
+            return false;
+        }
+        self.cursor.as_ref().is_some_and(|cursor| {
+            cursor.try_borrow_mut().is_ok_and(|mut cursor| {
+                cursor.set_image(image.pixels, image.size, image.stride, image.hotspot)
+            })
+        })
+    }
+    pub fn hide_cursor(&mut self) {
+        if let Some(cursor) = &self.cursor {
+            cursor.borrow_mut().hide();
+        }
+    }
+    pub fn move_cursor(&mut self, position: PointF) {
+        if let Some(cursor) = &self.cursor {
+            cursor.borrow_mut().move_to(position.to_point());
+        }
+    }
     pub fn set_presentation_output(&mut self, output: Option<Rc<PresentationOutput>>) {
         self.presentation_output = output;
     }
@@ -261,6 +301,9 @@ impl DrmOutputFrames {
     pub fn set_hdr_metadata(&mut self, metadata: Option<u32>) {
         let was_hdr = self.hdr_active();
         self.hdr_metadata = metadata;
+        if !was_hdr && self.hdr_active() {
+            self.hide_cursor();
+        }
         if was_hdr && !self.hdr_active() {
             // The source's SDR output reconfiguration restores the current
             // desired transform on its scanout controller.
@@ -377,6 +420,9 @@ impl DrmOutputFrames {
             },
         )?;
         self.tokens.insert(frame, token);
+        if let Some(cursor) = &self.cursor {
+            cursor.borrow_mut().set_flip_pending(true);
+        }
         if self.timeout_deadline.is_none() {
             self.timeout_deadline = Some((self.now)() + self.flip_timeout);
         }
@@ -632,6 +678,13 @@ impl DrmOutputFrames {
     }
     fn finish_flip(&mut self, frame: u64, time_ms: u32, presented: Option<Time>) {
         self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
+        // Source releases the deferred cursor before a queued frame puts its
+        // own flip in flight; a lost-flip timeout takes the same path.
+        if self.tokens.is_empty() {
+            if let Some(cursor) = &self.cursor {
+                cursor.borrow_mut().set_flip_pending(false);
+            }
+        }
         if let Some(done) = self.frames.pending_drawn_time(frame) {
             self.scheduler.drawn(frame, done);
         }
@@ -681,6 +734,7 @@ impl DrmOutputFrames {
             self.frames.release_scanout_buffers();
             self.hdr_metadata = None;
         }
+        self.hide_cursor();
         self.enabled = false;
         self.frames.withdraw_secure();
         self.destroy_mode_blob();

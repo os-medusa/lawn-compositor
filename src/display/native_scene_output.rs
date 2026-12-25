@@ -5,6 +5,8 @@
 //! open another native device or replace the shared scene/renderer.
 use crate::{
     backend::drm::{
+        drm_cursor::DrmCursor,
+        drm_device_api::DrmCursorDevice,
         drm_framebuffer::DrmFramebufferImporter,
         drm_output_discovery::NativeOutputConfig,
         drm_output_frames::DrmOutputFrames,
@@ -119,6 +121,16 @@ impl SceneOutputBinding {
                 )
             }
         }));
+        // Match source cursor tint after prepare and before direct/overlay planning.
+        if let Some(cursor) = driver.cursor_handle() {
+            let observed = callbacks.cursor_tint.take();
+            callbacks.cursor_tint = Some(Rc::new(move |color| {
+                cursor.borrow_mut().set_tint(color);
+                if let Some(observed) = &observed {
+                    observed(color);
+                }
+            }));
+        }
         let host = SceneOutputDrawHost::new(
             context.renderer.clone(),
             target,
@@ -170,6 +182,7 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
     model: Output,
     renderer_gbm: &Rc<gbm::Device<D>>,
     importer: DrmFramebufferImporter,
+    cursor_device: Rc<dyn DrmCursorDevice>,
     page_flips: Rc<DrmPageFlipSource>,
     backend_format: u32,
     requested_format: u32,
@@ -197,13 +210,14 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
         EglGbmTarget::create(&egl, gbm).map_err(io::Error::other)?,
     ));
     let primary = config.primary_plane_id;
+    let crtc = config.scanout.crtc_id;
     let controller = ScanoutController::new(importer.clone(), config.scanout);
     if !controller.has_primary_plane() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let now = timing.now;
     let session_active = timing.session_active;
-    let driver = DrmOutputFrames::new_native(
+    let mut driver = DrmOutputFrames::new_native(
         controller,
         page_flips,
         config.mode,
@@ -212,6 +226,7 @@ pub fn create_native_scene_output<D: AsFd + 'static>(
         timing.flip_times_mark_refresh,
         move || session_active(),
     );
+    driver.install_cursor(DrmCursor::create(cursor_device, crtc));
     SceneOutputBinding::new(
         driver,
         GbmCompositedTarget::new(target, importer, primary),

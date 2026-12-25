@@ -8,9 +8,10 @@
 use super::drm_output_frames::{DrmOutputFrames, OutputDrawHost, OutputFrameEvent};
 use crate::render::{
     color_transform::ColorTransform,
+    cursor_sink::{CursorImage, CursorSink},
     output_scheduler::{MILLISECOND, Reason, Time},
 };
-use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal};
+use lawn_toolkit::base::{event_loop::EventLoop, geometry::PointF, signal::Signal};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -19,6 +20,10 @@ use std::{
     time::Duration,
 };
 
+enum CursorChange {
+    Hide,
+    Move(PointF),
+}
 enum SecureChange {
     Policy(bool),
     Withdraw,
@@ -35,6 +40,7 @@ struct Inner {
     pending_requests: RefCell<Vec<(Reason, bool)>>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
     color_changes: RefCell<VecDeque<ColorTransform>>,
+    cursor_changes: RefCell<VecDeque<CursorChange>>,
     events: Signal<OutputFrameEvent>,
     event_queue: RefCell<VecDeque<OutputFrameEvent>>,
     emitting: Cell<bool>,
@@ -137,6 +143,13 @@ impl Inner {
             if self.timeout_due.replace(false) {
                 driver.on_flip_timeout();
             }
+            let cursors = std::mem::take(&mut *self.cursor_changes.borrow_mut());
+            for change in cursors {
+                match change {
+                    CursorChange::Hide => driver.hide_cursor(),
+                    CursorChange::Move(position) => driver.move_cursor(position),
+                }
+            }
             let requests = std::mem::take(&mut *self.pending_requests.borrow_mut());
             for (reason, full) in requests {
                 driver.schedule_frame(reason, full);
@@ -161,6 +174,7 @@ impl Inner {
                 && self.pending_requests.borrow().is_empty()
                 && self.secure_changes.borrow().is_empty()
                 && self.color_changes.borrow().is_empty()
+                && self.cursor_changes.borrow().is_empty()
             {
                 break;
             }
@@ -221,6 +235,7 @@ impl DrmOutputRuntime {
             pending_requests: RefCell::default(),
             secure_changes: RefCell::default(),
             color_changes: RefCell::default(),
+            cursor_changes: RefCell::default(),
             events: Signal::default(),
             event_queue: RefCell::default(),
             emitting: Cell::new(false),
@@ -330,5 +345,30 @@ impl DrmOutputRuntime {
     }
     pub fn timeout_armed(&self) -> Option<Time> {
         self.0.timeout.get().map(|(_, deadline)| deadline)
+    }
+}
+
+impl CursorSink for DrmOutputRuntime {
+    fn set_cursor_image(&self, image: CursorImage<'_>) -> bool {
+        // Synchronous result is required by the source router. A busy
+        // reentrant output cannot certify a hardware upload; use composition.
+        self.0
+            .driver
+            .try_borrow_mut()
+            .is_ok_and(|mut driver| driver.set_cursor_image(image))
+    }
+    fn hide_cursor(&self) {
+        self.0
+            .cursor_changes
+            .borrow_mut()
+            .push_back(CursorChange::Hide);
+        self.0.service();
+    }
+    fn move_cursor(&self, position: PointF) {
+        self.0
+            .cursor_changes
+            .borrow_mut()
+            .push_back(CursorChange::Move(position));
+        self.0.service();
     }
 }
