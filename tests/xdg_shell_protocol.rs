@@ -5876,29 +5876,44 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
 #[test]
 fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
     use lawn_compositor::{
-        backend::headless::headless_backend::HeadlessBackend,
-        compositor::output::{Output, OutputView},
+        core::compositor_shell::{HeadlessDependencies, init_headless},
+        cursor::cursor::Cursor,
+        display::display_manager::DisplayManager,
+        input::input_manager::InputManager,
+        session::{session_controller::SessionController, session_state::SessionState},
     };
     use std::cell::Cell;
     let f = Fixture::with_scene(true);
     let scene = f._scene.as_ref().unwrap();
-    scene.set_size(HeadlessBackend::output_size());
-    let backend = HeadlessBackend::new(f.dispatcher.clone(), f.main.event_loop(), 1);
-    let mut output = Output::default();
-    assert!(backend.create_outputs(&mut output).is_empty());
-    let registry = f.server.with_state(|s| s.outputs.clone()).unwrap();
-    registry.create(&f.server.handle(), output.clone(), f.main.event_loop());
-    f.dispatcher
-        .mutate(|tree| {
-            f.manager.set_output_bounds(tree, output.logical_bounds());
-            tree.set_output_views(vec![OutputView {
-                id: output.name.clone(),
-                bounds: output.logical_bounds(),
-                scale: output.scale,
-                wayland_name: output.name.clone(),
-            }]);
-        })
-        .unwrap();
+    let display = DisplayManager::default();
+    let input = InputManager::new(
+        f.seat.clone(),
+        f.dispatcher.clone(),
+        f.main.event_loop().clone(),
+    );
+    let cursor = Cursor::new(&f.seat, scene.root(), f.main.event_loop(), 24);
+    let session = SessionController::new(None, None, SessionState::Active);
+    let headless = init_headless(
+        HeadlessDependencies {
+            event_loop: f.main.event_loop(),
+            scene,
+            compositor: &f.dispatcher,
+            window_manager: &f.manager,
+            input_manager: &input,
+            cursor: &cursor,
+            session: &session,
+            server: &f.server,
+            display_manager: &display,
+            schedule_scene_sync: Rc::new(|| {}),
+        },
+        1,
+        "native-headless-wire",
+        &[],
+    )
+    .unwrap();
+    let backend = &headless.backend;
+    assert_eq!(scene.size(), Size::new(1920, 1080));
+    assert_eq!(display.applied().unwrap().logical_displays.len(), 1);
     // The toolkit event loop handles native Wayland socket readiness,
     // outbound flush, and the backend's one-shot frame timer.
     f.server.start_on(f.main.event_loop()).unwrap();
@@ -5928,7 +5943,6 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
             pump();
         }
     };
-    backend.start_clock();
     until(&|| frames.get() == 1);
     idle();
     assert_eq!(frames.get(), 1);

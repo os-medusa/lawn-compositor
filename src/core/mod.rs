@@ -5,6 +5,7 @@ pub mod preferences;
 pub mod process_environment;
 
 pub mod compositor_options;
+pub mod compositor_shell;
 pub mod logging;
 
 pub mod look;

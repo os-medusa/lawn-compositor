@@ -134,8 +134,8 @@ src/computer_control/remembered_apps.h	pending	-
 src/core/client_work.h	ported	src/core/client_work.rs
 src/core/compositor_options.cpp	ported	src/core/compositor_options.rs — source CLI options, validation, ready FD CLOEXEC, capture list and optional XWayland compile-time config; production invocation pending
 src/core/compositor_options.h	ported	src/core/compositor_options.rs — source parsed options, demo state and capture executable list
-src/core/compositor_shell.cpp	pending	-
-src/core/compositor_shell.h	pending	-
+src/core/compositor_shell.cpp	partial	src/core/compositor_shell.rs — no-DRM setup, initHeadless, initial applyScale and scene/repaint hooks; remaining owner/startup and DRM runtime pending
+src/core/compositor_shell.h	partial	src/core/compositor_shell.rs — no-DRM setup, initHeadless, initial applyScale and scene/repaint hooks; remaining owner/startup and DRM runtime pending
 src/core/computer_control_environment.cpp	pending	-
 src/core/computer_control_environment.h	pending	-
 src/core/logging.cpp	ported	src/core/logging.rs — source named categories and rules through existing Toolkit logging

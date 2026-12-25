@@ -2817,3 +2817,15 @@ public listening socket, desktop shell or physical DRM.
 This ports only the virtual discovery/initialization branch. Native DRM
 discovery, the full source DisplayRuntime transaction orchestrator and
 CompositorShell startup remain separate work.
+
+## Stage 206 — Source CompositorShell headless initialization
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (no-DRM setup, initHeadless, initial applyScale, repaint hook) | src/core/compositor_shell.rs | Source initial secure headless bounds, actual backend startup and session frame notification; registration of virtual output globals, horizontal scaled layout, scene/window manager/input/cursor geometry, display discovery and output membership. Repaint and scene change invoke the supplied scene synchronization scheduler and headless demand clock. |
+| Source mutable Output identity shared with wl_output global | src/wayland/protocols/wl_output.rs | Internal display identity is synchronized after discovery without emitting a second wire metric update. |
+| Source headless initialization and native Wayland regression | tests/compositor_shell_headless.rs; tests/xdg_shell_protocol.rs | Actual two-output 1.5× initialization with session transition completed by headless presentation. Real XDG client uses this initialization path and receives two idle frame callbacks over a native socketpair without damage. |
+
+Only the headless initialization slice is ported. The shell-wide scene
+synchronization timer, global protocol orchestration, executable startup
+and native DRM remain separate work.

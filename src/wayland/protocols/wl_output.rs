@@ -132,6 +132,15 @@ impl OutputRegistry {
         }
         true
     }
+    /// The source global references its mutable Output model. Discovery changes
+    /// only the internal display identity, not any wl_output wire metrics.
+    pub(crate) fn set_display_id(&self, id: OutputId, display_id: &str) -> bool {
+        let Some(output) = self.get(id).filter(|o| o.active.get()) else {
+            return false;
+        };
+        output.metrics.borrow_mut().display_id = display_id.to_owned();
+        true
+    }
     pub fn update_membership(
         &self,
         id: OutputId,
