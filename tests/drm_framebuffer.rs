@@ -6131,6 +6131,9 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
         .take()
         .expect("capture from actual output presentation");
     assert_eq!(image.pixel(2, 2), 0xffff0000);
+    // Exercise the race deterministically: the startup repaint has already
+    // committed another frame, but its real KMS completion is still pending.
+    f.drive_to_commit(2);
     let notices = Rc::new(Notice::default());
     let screenshots = ScreenshotOwner::new(
         owner.clone(),
@@ -6152,15 +6155,26 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
             r.replace(Some(png));
         }),
     );
-    f.drive_to_commit(2);
-    f.flip(2, 2);
+    // Delivery of the first capture may schedule a startup repaint before
+    // the screenshot request. Complete every actually committed KMS frame,
+    // as the native event source would; frame 2 need not be the screenshot.
     let end = Instant::now() + Duration::from_secs(6);
+    let mut sequence = 1;
     while result.borrow().is_none() {
         f.main.event_loop().dispatch().unwrap();
+        if let Some(frame) = f
+            .runtime
+            .inspect(|driver| driver.frames().pending_frame())
+            .unwrap()
+        {
+            sequence += 1;
+            f.flip(frame, sequence);
+        }
         std::thread::sleep(Duration::from_millis(2));
         assert!(Instant::now() < end);
     }
     let png = result.take().unwrap().unwrap();
+    assert!(commits(&f.device).len() >= 2);
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(notices.images.borrow().as_slice(), [0xffff0000]);
     assert_eq!(notices.memory.get(), 1);
