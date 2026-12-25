@@ -3,6 +3,7 @@ pub mod client_tracker;
 pub mod idle_inhibition;
 pub mod input_method_launcher;
 pub mod privileged_client;
+pub mod protocol_globals;
 pub mod protocols;
 pub mod resource_reference;
 pub mod serial_tracker;

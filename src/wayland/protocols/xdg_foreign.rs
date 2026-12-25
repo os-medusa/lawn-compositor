@@ -80,12 +80,16 @@ impl ProtocolState {
         invalidate_imports(self, imports);
     }
 }
+pub(crate) fn create_xdg_exporter_global(display: &DisplayHandle) -> GlobalId {
+    display.create_global::<ProtocolState, exporter::ZxdgExporterV2, _>(XDG_FOREIGN_VERSION, ())
+}
+pub(crate) fn create_xdg_importer_global(display: &DisplayHandle) -> GlobalId {
+    display.create_global::<ProtocolState, importer::ZxdgImporterV2, _>(XDG_FOREIGN_VERSION, ())
+}
 pub fn create_xdg_foreign_globals(display: &DisplayHandle) -> (GlobalId, GlobalId) {
     (
-        display
-            .create_global::<ProtocolState, exporter::ZxdgExporterV2, _>(XDG_FOREIGN_VERSION, ()),
-        display
-            .create_global::<ProtocolState, importer::ZxdgImporterV2, _>(XDG_FOREIGN_VERSION, ()),
+        create_xdg_exporter_global(display),
+        create_xdg_importer_global(display),
     )
 }
 impl GlobalDispatch<exporter::ZxdgExporterV2, ()> for ProtocolState {

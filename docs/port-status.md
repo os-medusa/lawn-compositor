@@ -2840,3 +2840,15 @@ and native DRM remain separate work.
 
 Full compositor global registration/teardown, native DRM output transaction
 runtime, and embedded desktop shell remain separate work.
+
+## Stage 208 — Source public core Wayland global registration
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/wayland/protocol_globals.cpp/.h (registerCoreGlobals) | src/wayland/protocol_globals.rs | One native ProtocolState registers the original 30 unconditional core globals in source order: compositor/subcompositor, SHM, idle, seat and pointer, clipboard/selection, XDG shell/activation/decorations/dialog/foreign/drag, background effects, hints/menus, scale/output/viewport and status items. Original XDG ping timeout 5000ms. No second Wayland server. |
+| src/wayland/protocols/xdg_foreign.cpp | src/wayland/protocols/xdg_foreign.rs | Split exporter/importer registration so xdg-toplevel-drag is registered between them as in the original. |
+| Native headless wire regression | tests/xdg_shell_protocol.rs | The actual XDG toplevel and callback test now uses source core registration. Checks every registry interface name, numeric version and global order, followed by wl_output. No unimplemented DRM or privileged globals advertised. |
+
+Core registration only. Source input-method, privileged clipboard/capture,
+private shell and computer-control global owner/teardown are separate
+integration steps. Existing individual protocol implementations are reused.

@@ -5881,16 +5881,34 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
         display::display_manager::DisplayManager,
         input::input_manager::InputManager,
         session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocol_globals::register_core_globals,
     };
     use std::cell::Cell;
-    let f = Fixture::with_scene(true);
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(seat.clone()),
+    );
+    let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    let core = register_core_globals(&server, &seat, &input, &manager).unwrap();
+    assert_eq!(core.globals.len(), 30);
+    let f = Fixture {
+        main,
+        server,
+        dispatcher,
+        manager,
+        seat,
+        activation: core.xdg_activation,
+        _scene: Some(scene),
+    };
     let scene = f._scene.as_ref().unwrap();
     let display = DisplayManager::default();
-    let input = InputManager::new(
-        f.seat.clone(),
-        f.dispatcher.clone(),
-        f.main.event_loop().clone(),
-    );
     let cursor = Cursor::new(&f.seat, scene.root(), f.main.event_loop(), 24);
     let session = SessionController::new(None, None, SessionState::Active);
     let headless = init_headless(
@@ -5951,6 +5969,51 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
     let (permit, next) = mpsc::channel();
     let client = thread::spawn(move || {
         let mut c = Client::new(peer);
+        let mut globals = c.globals.contents().clone_list();
+        globals.sort_by_key(|g| g.name);
+        let advertised: Vec<_> = globals
+            .iter()
+            .map(|g| (g.interface.as_str(), g.version))
+            .collect();
+        // Original ProtocolGlobals::registerCoreGlobals, followed by
+        // CompositorShell::initHeadless's wl_output. Graphics-only and
+        // authorization-restricted globals are not part of this slice.
+        assert_eq!(
+            advertised,
+            [
+                ("wl_compositor", 4),
+                ("wl_subcompositor", 1),
+                ("wl_shm", 1),
+                ("ext_idle_notifier_v1", 1),
+                ("zwp_idle_inhibit_manager_v1", 1),
+                ("wl_seat", 8),
+                ("wp_cursor_shape_manager_v1", 1),
+                ("zwp_pointer_constraints_v1", 1),
+                ("zwp_relative_pointer_manager_v1", 1),
+                ("zwp_pointer_gestures_v1", 3),
+                ("zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+                ("zwp_primary_selection_device_manager_v1", 1),
+                ("wl_data_device_manager", 3),
+                ("xdg_activation_v1", 1),
+                ("xdg_wm_base", 6),
+                ("zxdg_decoration_manager_v1", 1),
+                ("xdg_wm_dialog_v1", 1),
+                ("zxdg_exporter_v2", 1),
+                ("xdg_toplevel_drag_manager_v1", 1),
+                ("zxdg_importer_v2", 1),
+                ("cutefish_surface_blur_v1", 1),
+                ("ext_background_effect_manager_v1", 1),
+                ("cutefish_window_hints_v1", 1),
+                ("org_kde_kwin_appmenu_manager", 2),
+                ("gtk_shell1", 1),
+                ("cutefish_main_menu_manager_v1", 1),
+                ("wp_fractional_scale_manager_v1", 1),
+                ("zxdg_output_manager_v1", 3),
+                ("wp_viewporter", 1),
+                ("cutefish_status_item_manager_v1", 1),
+                ("wl_output", 4),
+            ]
+        );
         let _output: wl_output::WlOutput = c.globals.bind(&c.q.handle(), 4..=4, ()).unwrap();
         c.sync();
         assert_eq!(c.state.output_name.as_deref(), Some("Cutefish-1"));
