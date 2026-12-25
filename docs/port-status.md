@@ -2898,3 +2898,15 @@ runtime; no physical monitor or power operation is performed in tests.
 
 Host installation paths remain supplied by the caller. This is source
 policy construction rather than full Wayland/shell startup.
+
+## Stage 213 — Source multi-output WindowManager and XDG fullscreen targets
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/wm/window_manager.cpp/.h (setDisplayManager, followDisplays, output/work area queries) | src/wm/window_manager.rs; display_follow.rs | One existing DisplayManager, weak subscription to source topology publication, logical display selection by explicit/native shell output, active window/pointer/primary new-window target, named or primary exclusive zones, resting/placement/visible work areas and maximized-yield policy. Follow source identities or shared physical destinations, translation for unchanged size, fit for resized outputs and proportional offset on removed outputs, preserve restore rectangles, recover unreachable normal windows and notify WM state. |
+| src/wm/shell_surface.cpp; shell_surface_geometry.cpp (initial placement, fullscreen destination) | src/wm/shell_surface.rs | Source initial output selection and fullscreen target binding/clearing; change already fullscreen toplevel to a newly selected native wl_output, preserve normal-state restoration. |
+| src/core/compositor_shell.cpp (display manager binding) | src/core/compositor_shell.rs | Retain the actual DisplayManager through the headless host and connect the manager before logical display publication, rather than treating multiple outputs as one window placement rectangle. |
+| Source logical display and positioning tests | tests/wm_display_manager.rs; display_follow.rs unit test; tests/xdg_shell_protocol.rs | Actual topology swap/removal with window and restore rectangle migration, primary/named exclusive work areas, logical output identity, source mirror-successor geometry, real XDG request moves fullscreen window to two native output identities. Existing single-output, headless session and native XDG regressions retained. |
+
+This tests virtual topology and actual XDG wire behavior, not a physical
+DRM hotplug, full display transaction runtime or complete desktop shell.

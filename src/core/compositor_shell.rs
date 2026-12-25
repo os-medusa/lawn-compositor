@@ -46,7 +46,7 @@ pub struct HeadlessDependencies<'a> {
     pub cursor: &'a Cursor,
     pub session: &'a Rc<SessionController>,
     pub server: &'a Rc<Server<ProtocolState>>,
-    pub display_manager: &'a DisplayManager,
+    pub display_manager: &'a Rc<DisplayManager>,
     pub input_method: Option<&'a Rc<InputMethodGlobals>>,
 }
 
@@ -67,6 +67,8 @@ pub fn init_headless(
     idle_policy.set_inhibition(inhibition.as_ref());
     let initial = HeadlessBackend::output_size();
     d.compositor.mutate(|tree| {
+        d.window_manager
+            .set_display_manager(tree, Some(d.display_manager));
         d.window_manager
             .set_output_bounds(tree, Rect::from(initial));
         d.scene.set_size(initial);

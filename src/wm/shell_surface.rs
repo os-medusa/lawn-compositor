@@ -16,6 +16,7 @@ use super::{
     window::{Window, WindowHost, WindowObserverId},
     window_manager::{WindowInit, WindowManager},
     window_observer::WindowObserver,
+    wm_event::WmEvent,
 };
 use crate::{
     compositor::{
@@ -500,24 +501,50 @@ impl ShellSurface {
             self.initial_state.set(State::Minimized);
         }
     }
-    /// Preserve the requested native output identity. Current manager uses the
-    /// single-output fallback until the source DisplayManager is integrated.
-    pub fn set_fullscreen_output(&self, _t: &mut SurfaceHierarchy, name: String) {
-        self.fullscreen_output_name.replace(name);
+    /// Preserve the source requested native output identity and move an
+    /// already-fullscreen toplevel to its new target when specified.
+    pub fn set_fullscreen_output(&self, t: &mut SurfaceHierarchy, name: String) {
+        self.fullscreen_output_name.replace(name.clone());
+        if !name.is_empty() {
+            if let (Some(w), Some(manager)) = (self.window(), self.manager()) {
+                if w.state().is_fullscreen() {
+                    manager.set_window_output(&w, name);
+                    w.state().on_event(t, WmEvent::WorkAreaChanged);
+                }
+            }
+        }
     }
     pub fn fullscreen_output_name(&self) -> String {
         self.fullscreen_output_name.borrow().clone()
     }
     pub fn set_fullscreen(&self, t: &mut SurfaceHierarchy, fullscreen: bool) {
-        if !fullscreen {
-            self.fullscreen_output_name.borrow_mut().clear();
-        }
         if let Some(w) = self.window() {
-            self.scope(t, false, |t| w.set_fullscreen(t, fullscreen));
-        } else if fullscreen {
-            self.initial_state.set(State::Fullscreen);
-        } else if self.initial_state.get() == State::Fullscreen {
-            self.initial_state.set(State::Normal);
+            self.scope(t, false, |t| {
+                if fullscreen {
+                    let name = self.fullscreen_output_name();
+                    if !name.is_empty() {
+                        if let Some(manager) = self.manager() {
+                            manager.set_window_output(&w, name);
+                        }
+                    }
+                }
+                w.set_fullscreen(t, fullscreen);
+                if !fullscreen {
+                    self.fullscreen_output_name.borrow_mut().clear();
+                    if let Some(manager) = self.manager() {
+                        manager.clear_window_output(&w);
+                    }
+                }
+            });
+        } else {
+            if fullscreen {
+                self.initial_state.set(State::Fullscreen);
+            } else {
+                if self.initial_state.get() == State::Fullscreen {
+                    self.initial_state.set(State::Normal);
+                }
+                self.fullscreen_output_name.borrow_mut().clear();
+            }
         }
     }
     pub fn set_popup(
@@ -818,7 +845,9 @@ impl ShellSurface {
                 }
                 self.normal_frame_insets().inset_size(work.size())
             }
-            State::Fullscreen => manager.output_bounds().size(),
+            State::Fullscreen => manager
+                .output_bounds_for_window(self.window().as_deref())
+                .size(),
             _ => Size::default(),
         }
     }
@@ -1061,6 +1090,10 @@ impl ShellSurface {
             return;
         }
         self.window.replace(w.reference());
+        let name = self.fullscreen_output_name();
+        if !name.is_empty() {
+            manager.set_window_output(&w, name);
+        }
         let weak = self.this.clone();
         w.set_close_callback(Some(Rc::new(move || {
             if let Some(s) = weak.upgrade() {
@@ -1336,7 +1369,7 @@ impl SurfaceObserver for ShellSurface {
                     if !self.initial_configure_sent.replace(true) {
                         self.initial_output.set(if self.is_position_managed() {
                             self.manager()
-                                .map(|m| m.output_bounds())
+                                .map(|m| m.output_for_new_window())
                                 .unwrap_or_default()
                         } else {
                             Rect::default()

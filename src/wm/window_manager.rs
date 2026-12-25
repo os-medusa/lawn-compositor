@@ -35,6 +35,7 @@ use crate::{
         surface_observer::{ObserverId, SurfaceObserver},
     },
     decoration::window_visual_style::WindowVisualStyle,
+    display::{display_manager::DisplayManager, display_types::LogicalDisplay},
     input::{seat::Seat, session_gate::SessionGate},
     scene::{
         node::NodeRef,
@@ -43,7 +44,8 @@ use crate::{
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
-    geometry::{Point, Rect, Size},
+    geometry::{Point, PointF, Rect, Size},
+    signal::Subscription,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -141,6 +143,10 @@ pub struct WindowManager {
     gate: RefCell<Option<Rc<dyn SessionGate>>>,
     output: Cell<Rect>,
     work: Cell<Rect>,
+    display_manager: RefCell<Weak<DisplayManager>>,
+    displays_changed: RefCell<Subscription>,
+    previous_displays: RefCell<Vec<LogicalDisplay>>,
+    window_outputs: RefCell<HashMap<u64, String>>,
     zones: RefCell<ExclusiveZones>,
     placement: Placement,
     remembered: RefCell<HashMap<(String, String), RememberedPlacement>>,
@@ -192,6 +198,10 @@ impl WindowManager {
             gate: RefCell::default(),
             output: Cell::default(),
             work: Cell::default(),
+            display_manager: RefCell::default(),
+            displays_changed: RefCell::default(),
+            previous_displays: RefCell::default(),
+            window_outputs: RefCell::default(),
             zones: RefCell::default(),
             placement: Placement,
             remembered: RefCell::default(),
@@ -386,16 +396,238 @@ impl WindowManager {
     pub fn set_session_gate(&self, gate: Option<Rc<dyn SessionGate>>) {
         self.gate.replace(gate);
     }
+    pub fn display_manager(&self) -> Option<Rc<DisplayManager>> {
+        self.display_manager.borrow().upgrade()
+    }
+    pub fn set_display_manager(
+        &self,
+        t: &mut SurfaceHierarchy,
+        manager: Option<&Rc<DisplayManager>>,
+    ) {
+        if match (self.display_manager(), manager) {
+            (None, None) => true,
+            (Some(current), Some(manager)) => Rc::ptr_eq(&current, manager),
+            _ => false,
+        } {
+            return;
+        }
+        self.displays_changed.borrow_mut().reset();
+        self.display_manager
+            .replace(manager.map_or_else(Weak::new, Rc::downgrade));
+        self.previous_displays.borrow_mut().clear();
+        self.notify_outputs_changed(t);
+        let Some(manager) = manager else {
+            return;
+        };
+        if let Some(applied) = manager.applied() {
+            self.previous_displays.replace(applied.logical_displays);
+        }
+        let weak = self.this.clone();
+        let dispatcher = self.dispatcher.clone();
+        let binding = Rc::downgrade(manager);
+        *self.displays_changed.borrow_mut() = manager.displays_changed.connect(move |_| {
+            let weak = weak.clone();
+            let binding = binding.clone();
+            if binding
+                .upgrade()
+                .and_then(|manager| manager.applied())
+                .is_none_or(|applied| applied.logical_displays.is_empty())
+            {
+                return;
+            }
+            dispatcher.mutate_when_idle(move |tree| {
+                if let (Some(manager), Some(display)) = (weak.upgrade(), binding.upgrade()) {
+                    if manager
+                        .display_manager()
+                        .is_some_and(|current| Rc::ptr_eq(&display, &current))
+                    {
+                        manager.on_displays_changed(tree);
+                    }
+                }
+            });
+        });
+    }
+    fn follow_displays(&self, t: &mut SurfaceHierarchy) {
+        let Some(applied) = self.display_manager().and_then(|display| display.applied()) else {
+            return;
+        };
+        let displays = applied.logical_displays;
+        if displays.is_empty() {
+            return;
+        }
+        let previous = self.previous_displays.replace(displays.clone());
+        if previous.is_empty() {
+            return;
+        }
+        for w in self.windows() {
+            if !self.has_window(&w) || w.is_shell_window() || w.is_popup() {
+                continue;
+            }
+            let follow = |rect: Rect| {
+                super::display_follow::follow_rect(
+                    rect,
+                    &previous,
+                    &displays,
+                    if w.is_resizable() {
+                        w.minimum_outer_size()
+                    } else {
+                        rect.size()
+                    },
+                    |logical| self.zoned_work_area(logical),
+                )
+            };
+            w.set_bounds(t, follow(w.bounds()));
+            if self.has_window(&w) && w.state().has_restore_bounds() {
+                w.state()
+                    .set_restore_bounds(follow(w.state().restore_bounds()));
+            }
+        }
+    }
+    fn on_displays_changed(&self, t: &mut SurfaceHierarchy) {
+        let Some(display) = self.display_manager() else {
+            return;
+        };
+        let Some(applied) = display.applied().filter(|a| !a.logical_displays.is_empty()) else {
+            return;
+        };
+        self.follow_displays(t);
+        for w in self.windows() {
+            if !self.has_window(&w) {
+                continue;
+            }
+            let bounds = w.bounds();
+            if !applied
+                .logical_displays
+                .iter()
+                .any(|output| bounds.intersects(output.bounds))
+                && w.state().is_normal()
+                && !w.is_shell_window()
+            {
+                let center = super::types::center_pixel(bounds);
+                if let Some(output) =
+                    display.nearest_display(PointF::new(f64::from(center.x), f64::from(center.y)))
+                {
+                    let area = self.zoned_work_area(&output);
+                    let mut target = bounds;
+                    let visible_width = 64.min(target.width());
+                    let visible_height = 32.min(target.height());
+                    let min_x = area.left() - target.width() + visible_width;
+                    let max_x = area.right() - visible_width;
+                    let min_y = area.top();
+                    let max_y = area.bottom() - visible_height;
+                    // A degenerate work area has no valid interval; avoid
+                    // panicking and retain the reachable edge in that case.
+                    target.move_left(if min_x <= max_x {
+                        target.x().clamp(min_x, max_x)
+                    } else {
+                        min_x
+                    });
+                    target.move_top(if min_y <= max_y {
+                        target.y().clamp(min_y, max_y)
+                    } else {
+                        min_y
+                    });
+                    w.set_bounds(t, target);
+                }
+            }
+            if self.has_window(&w) {
+                w.state().on_event(t, WmEvent::WorkAreaChanged);
+            }
+        }
+        self.notify_outputs_changed(t);
+    }
     pub fn output_bounds(&self) -> Rect {
+        self.display_manager()
+            .map(|display| display.desktop_bounds())
+            .filter(|bounds| !bounds.is_empty())
+            .unwrap_or_else(|| self.output.get())
+    }
+    pub fn output_bounds_for_window(&self, window: Option<&Window>) -> Rect {
+        if let Some(display) = self.display_manager() {
+            let mut logical = None;
+            if let Some(window) = window {
+                let applied = display.applied();
+                if let Some(applied) = applied.as_ref() {
+                    if let Some(name) = self.window_outputs.borrow().get(&window.id()) {
+                        logical = applied
+                            .logical_displays
+                            .iter()
+                            .find(|candidate| &candidate.wayland_name == name)
+                            .cloned();
+                    }
+                    if let Some(metadata) = window
+                        .root_surface()
+                        .and_then(|id| self.shell_metadata(id))
+                        .filter(|m| !m.output_name.is_empty())
+                    {
+                        if let Some(candidate) = applied
+                            .logical_displays
+                            .iter()
+                            .find(|candidate| candidate.wayland_name == metadata.output_name)
+                        {
+                            logical = Some(candidate.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(logical) = logical.or_else(|| match window {
+                Some(w) => display.display_for_rect(w.bounds()),
+                None => display.primary_display(),
+            }) {
+                return logical.bounds;
+            }
+        }
         self.output.get()
     }
+    pub fn set_window_output(&self, w: &Window, name: String) {
+        self.window_outputs.borrow_mut().insert(w.id(), name);
+    }
+    pub fn clear_window_output(&self, w: &Window) {
+        self.window_outputs.borrow_mut().remove(&w.id());
+    }
+    pub fn output_for_new_window(&self) -> Rect {
+        if let Some(active) = self
+            .activation()
+            .active_window()
+            .filter(|w| !w.is_shell_window() && !w.is_popup())
+        {
+            return self.output_bounds_for(&active);
+        }
+        if let Some(display) = self.display_manager() {
+            if let Some(output) = self
+                .seat
+                .as_ref()
+                .and_then(|seat| display.display_at(seat.cursor_position()))
+                .or_else(|| display.primary_display())
+            {
+                return output.bounds;
+            }
+        }
+        self.output.get()
+    }
+    fn zoned_work_area(&self, logical: &LogicalDisplay) -> Rect {
+        let zones = self.zones.borrow();
+        let maximized = zones.has_yielding_zone() && self.has_maximized_window(logical.bounds);
+        zones.apply_output(
+            logical.work_area,
+            &logical.wayland_name,
+            logical.primary,
+            maximized,
+        )
+    }
     pub fn work_area(&self) -> Rect {
-        self.work.get()
+        self.display_manager()
+            .and_then(|display| display.primary_display())
+            .map(|logical| self.zoned_work_area(&logical))
+            .unwrap_or_else(|| self.work.get())
     }
     pub fn set_output_bounds(&self, t: &mut SurfaceHierarchy, output: Rect) {
         if self.output.replace(output) != output {
+            self.follow_displays(t);
             self.apply_exclusive_zones(t);
-            self.notify_outputs_changed(t);
+            if self.display_manager().is_none() {
+                self.notify_outputs_changed(t);
+            }
         }
     }
     pub fn set_output_scale(&self, t: &mut SurfaceHierarchy, scale: OutputScale) {
@@ -403,7 +635,20 @@ impl WindowManager {
             self.notify_outputs_changed(t);
         }
     }
+    fn logical_for_output(&self, output: Rect) -> Option<LogicalDisplay> {
+        self.display_manager()
+            .and_then(|display| display.applied())
+            .and_then(|applied| {
+                applied
+                    .logical_displays
+                    .into_iter()
+                    .find(|logical| logical.bounds == output)
+            })
+    }
     pub fn work_area_for_output(&self, output: Rect) -> Rect {
+        if let Some(logical) = self.logical_for_output(output) {
+            return self.zoned_work_area(&logical);
+        }
         if output == self.output.get() {
             self.work.get()
         } else {
@@ -411,12 +656,37 @@ impl WindowManager {
         }
     }
     pub fn resting_work_area_for_output(&self, output: Rect) -> Rect {
+        if let Some(logical) = self.logical_for_output(output) {
+            return self.zones.borrow().apply_output(
+                logical.work_area,
+                &logical.wayland_name,
+                logical.primary,
+                false,
+            );
+        }
         if output != self.output.get() {
             return Rect::default();
         }
         self.zones.borrow().apply(output).intersected(output)
     }
     pub fn output_areas(&self) -> Vec<OutputArea> {
+        if let Some(applied) = self.display_manager().and_then(|display| display.applied()) {
+            let areas: Vec<_> = applied
+                .logical_displays
+                .into_iter()
+                .filter(|logical| !logical.bounds.is_empty())
+                .map(|logical| OutputArea {
+                    bounds: logical.bounds,
+                    work_area: self.resting_work_area_for_output(logical.bounds),
+                    scale: logical.scale.value(),
+                    name: logical.wayland_name,
+                    primary: logical.primary,
+                })
+                .collect();
+            if !areas.is_empty() {
+                return areas;
+            }
+        }
         let bounds = self.output.get();
         if bounds.is_empty() {
             return vec![];
@@ -468,6 +738,9 @@ impl WindowManager {
         }
         self.maximized_outputs.replace(maximized);
         self.apply_exclusive_zones(t);
+        if self.display_manager().is_some() {
+            self.notify_work_area_changed(t);
+        }
         self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
     }
     pub fn set_work_area(&self, t: &mut SurfaceHierarchy, bounds: Rect) {
@@ -488,13 +761,7 @@ impl WindowManager {
     fn apply_exclusive_zones(&self, t: &mut SurfaceHierarchy) {
         let output = self.output.get();
         let zone = self.zones.borrow();
-        let maximized = zone.has_yielding_zone()
-            && self.windows().iter().any(|w| {
-                w.role() == WindowRole::Normal
-                    && !w.is_popup()
-                    && w.is_visible()
-                    && w.state().is_maximized()
-            });
+        let maximized = zone.has_yielding_zone() && self.has_maximized_window(output);
         let area = zone.apply_output(output, "", true, maximized);
         drop(zone);
         self.set_work_area(t, area);
@@ -523,17 +790,28 @@ impl WindowManager {
     pub fn clear_exclusive_zone(&self, t: &mut SurfaceHierarchy, token: u64) {
         if self.zones.borrow_mut().clear(token) {
             self.apply_exclusive_zones(t);
+            if self.display_manager().is_some() {
+                self.notify_work_area_changed(t);
+            }
             self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
     }
     pub fn placement_work_area_for_output(&self, output: Rect) -> Rect {
-        if output != self.output.get() {
-            return Rect::default();
-        }
         let hidden = self.hidden_docks.borrow().iter().any(|id| {
             self.window_by_id(*id)
                 .is_some_and(|w| self.output_bounds_for(&w) == output)
         });
+        if let Some(logical) = self.logical_for_output(output) {
+            return self.zones.borrow().apply_output(
+                logical.work_area,
+                &logical.wayland_name,
+                logical.primary,
+                hidden,
+            );
+        }
+        if output != self.output.get() {
+            return Rect::default();
+        }
         self.zones
             .borrow()
             .apply_output(output, "", true, hidden)
@@ -1123,7 +1401,7 @@ impl WindowManager {
         } else {
             let mut work = self.placement_work_area_for_output(init.output);
             if work.is_empty() {
-                work = self.placement_work_area_for_output(self.output.get());
+                work = self.placement_work_area_for_output(self.output_for_new_window());
             }
             if work.is_empty() {
                 work = self.work_area_for(&w, None);
@@ -1155,6 +1433,7 @@ impl WindowManager {
         self.event_handler().on_window_removing(t, w);
         self.clear_window_input(w);
         self.hidden_docks.borrow_mut().remove(&w.id());
+        self.clear_window_output(w);
         TransientManager::window_destroying(t, w);
         if self
             .popup_keyboard_root
@@ -1261,9 +1540,22 @@ impl WindowHost for WindowManager {
         self.windows()
     }
     fn output_bounds(&self) -> Rect {
-        self.output.get()
+        WindowManager::output_bounds(self)
     }
-    fn work_area_for(&self, w: &Window, _: Option<Rect>) -> Rect {
+    fn output_bounds_for(&self, w: &Window) -> Rect {
+        self.output_bounds_for_window(Some(w))
+    }
+    fn work_area_for(&self, w: &Window, bounds: Option<Rect>) -> Rect {
+        if let Some(logical) = self
+            .display_manager()
+            .and_then(|display| display.display_for_rect(bounds.unwrap_or_else(|| w.bounds())))
+        {
+            return if w.is_shell_window() || w.is_above_dock() {
+                logical.bounds
+            } else {
+                self.zoned_work_area(&logical)
+            };
+        }
         if w.is_shell_window() || w.is_above_dock() {
             self.output.get()
         } else {
@@ -1272,7 +1564,11 @@ impl WindowHost for WindowManager {
     }
     fn visible_area_for(&self, w: &Window, bounds: Rect) -> Rect {
         let mut area = self.work_area_for(w, Some(bounds));
-        let output = self.output.get();
+        let output = self
+            .display_manager()
+            .and_then(|display| display.display_for_rect(bounds))
+            .map(|logical| logical.bounds)
+            .unwrap_or_else(|| self.output.get());
         if !area.is_empty() && output.bottom() > area.bottom() {
             area.set_bottom(output.bottom());
         }

@@ -5920,7 +5920,7 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
         _scene: Some(scene),
     };
     let scene = f._scene.as_ref().unwrap();
-    let display = DisplayManager::default();
+    let display = Rc::new(DisplayManager::default());
     let cursor = Cursor::new(&f.seat, scene.root(), f.main.event_loop(), 24);
     let session = SessionController::new(None, None, SessionState::Active);
     let headless = init_headless(
@@ -6087,5 +6087,94 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
     assert_eq!(frames.get(), mapped_frames + 2);
     permit.send(()).unwrap();
     until(&|| client.is_finished());
+    client.join().unwrap();
+}
+
+#[test]
+fn source_xdg_fullscreen_target_tracks_native_output_identity() {
+    use lawn_compositor::{
+        core::compositor_shell::{HeadlessDependencies, init_headless},
+        cursor::cursor::Cursor,
+        display::display_manager::DisplayManager,
+        input::input_manager::InputManager,
+        session::{session_controller::SessionController, session_state::SessionState},
+    };
+    let f = Fixture::with_scene(true);
+    let scene = f._scene.as_ref().unwrap();
+    let display = Rc::new(DisplayManager::default());
+    let input = InputManager::new(
+        f.seat.clone(),
+        f.dispatcher.clone(),
+        f.main.event_loop().clone(),
+    );
+    let cursor = Cursor::new(&f.seat, scene.root(), f.main.event_loop(), 24);
+    let session = SessionController::new(None, None, SessionState::Active);
+    let _headless = init_headless(
+        HeadlessDependencies {
+            event_loop: f.main.event_loop(),
+            scene,
+            compositor: &f.dispatcher,
+            window_manager: &f.manager,
+            input_manager: &input,
+            cursor: &cursor,
+            session: &session,
+            server: &f.server,
+            display_manager: &display,
+            input_method: None,
+        },
+        2,
+        "fullscreen-output-wire",
+        &[],
+    )
+    .unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let mut globals: Vec<_> = c
+            .globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+            .collect();
+        globals.sort_by_key(|g| g.name);
+        assert_eq!(globals.len(), 2);
+        let first: wl_output::WlOutput =
+            c.globals
+                .registry()
+                .bind(globals[0].name, 4, &c.q.handle(), ());
+        let second: wl_output::WlOutput =
+            c.globals
+                .registry()
+                .bind(globals[1].name, 4, &c.q.handle(), ());
+        let t = c.top();
+        t.t.set_fullscreen(Some(&second));
+        t.surface.commit();
+        c.sync();
+        let state = c.top_state(&t.t);
+        assert_eq!((state.0, state.1), (1920, 1080));
+        c.ack_attach(&t.surface, &t.x, 1920, 1080);
+        c.checkpoint(&tx, &permit);
+        // Source updates the requested output and a fullscreen state's work
+        // area immediately when the next native wl_output is requested.
+        t.t.set_fullscreen(Some(&first));
+        c.checkpoint(&tx, &permit);
+        t.t.destroy();
+        t.x.destroy();
+        t.surface.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    assert!(w.state().is_fullscreen());
+    assert_eq!(w.bounds(), Rect::new(1920, 0, 1920, 1080));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(w.state().is_fullscreen());
+    assert_eq!(w.bounds(), Rect::new(0, 0, 1920, 1080));
+    go.send(()).unwrap();
+    f.drain();
     client.join().unwrap();
 }

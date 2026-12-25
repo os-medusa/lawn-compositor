@@ -56,7 +56,7 @@ fn source_headless_initialization_publishes_outputs_scales_and_session_frames() 
     let secure =
         SecureContainer::with_settings(secure_root, main.event_loop(), test_dir.join("services"));
     let session = SessionController::new(Some(secure.clone()), None, SessionState::Active);
-    let display = DisplayManager::default();
+    let display = Rc::new(DisplayManager::default());
     let server = ProtocolState::create_server(compositor.clone(), false).unwrap();
     let scale = OutputScale::from_numerator(180).unwrap();
     compositor
