@@ -2370,3 +2370,19 @@ transport is not duplicated.
 Actual Toolkit Menu/Popup view ownership, menu successor/rebind, user/power
 actions and ShellInput matcher dispatch, D-Bus-imported activation requests
 and the GPUI renderer remain separate.
+
+## Stage 172 — Native wallpaper picture, scene gradient and menubar backdrop judgment
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/wallpaper/bar_backdrop.cpp/.h | src/shell/wallpaper/bar_backdrop.rs | Source top band and size rounding using actual Toolkit Bitmap copy/smooth scale/ARGB conversion, integer grey neighbor detail, mean color, relative luminance and original white/gradient thresholds and colors. |
+| src/shell/menubar/menu_bar_backdrop.cpp/.h (source present/color/unavailable) | src/shell/menubar/menu_bar_backdrop.rs | Actual source style/validity change deduplication and Toolkit Signal; wallpaper owner follow connection remains separate. |
+| src/scene/wallpaper_picture.cpp/.h | src/scene/wallpaper_picture.rs | One actual native BGRX texture upload shared between scene nodes; retains source bar strip and rows, drops decoded image only after successful upload; original renderer identity/lifetime and release, without re-decoding on another renderer. |
+| src/scene/wallpaper_node.cpp/.h | src/scene/wallpaper_node.rs | Actual native NodeBehavior, opaque/no input, source fallback color, mapped target paint, original six-stop premultiplied gradient texture and renderer/DPR cache, resource retirement and exact opacity policy. Uses existing safe renderer and texture ownership. |
+| Source backdrop and real renderer regressions | tests/menubar_backdrop.rs; tests/surface_texture.rs | Source flat strip and detailed checker, original luminance/gradient/foreground cases, changed-only verdict; actual Mesa GLES shared texture pointer and both rendered pixels, no decode after upload, strip retention, different-renderer/release fallback, real six-stop gradient pixels and mapped logical height. |
+
+Actual native GPU painting and source Bitmap sampling have been integrated.
+The pinned Toolkit scaler is reused rather than duplicating Skia; exact
+nonuniform resampling beyond tested cases has not been claimed. The original
+WallpaperCache, live Wallpaper owner/settings and its display/menubar follow
+integration remain separate; no physical GPU or live session claims.

@@ -14,3 +14,6 @@ pub mod snap_preview_node;
 pub mod surface_node;
 pub mod window_animation;
 pub mod window_visual_node;
+
+pub mod wallpaper_node;
+pub mod wallpaper_picture;

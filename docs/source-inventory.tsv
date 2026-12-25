@@ -364,10 +364,10 @@ src/scene/snap_preview_node.cpp	implemented	src/scene/snap_preview_node.rs — n
 src/scene/snap_preview_node.h	implemented	src/scene/snap_preview_node.rs — native draw, original entrance curve, capture safety and no input
 src/scene/surface_node.cpp	partial	src/scene/surface_node.rs — original texture lifetime, color, blur/shape/revisions and draw order; actual Surface-to-scene binding, EGL and KMS import pending
 src/scene/surface_node.h	partial	src/scene/surface_node.rs — typed node behavior, imported texture ownership, metadata, scanout attribute accessor; actual buffer-owned ScanoutBuffer cache and compositor binding; native framebuffer backend pending
-src/scene/wallpaper_node.cpp	pending	-
-src/scene/wallpaper_node.h	pending	-
-src/scene/wallpaper_picture.cpp	pending	-
-src/scene/wallpaper_picture.h	pending	-
+src/scene/wallpaper_node.cpp	implemented	src/scene/wallpaper_node.rs — actual native NodeBehavior, picture, fallback and source mapped gradient renderer
+src/scene/wallpaper_node.h	implemented	src/scene/wallpaper_node.rs — actual native NodeBehavior, picture, fallback and source mapped gradient renderer
+src/scene/wallpaper_picture.cpp	implemented	src/scene/wallpaper_picture.rs — real native renderer identity/texture lifetime and retained bar strip
+src/scene/wallpaper_picture.h	implemented	src/scene/wallpaper_picture.rs — real native renderer identity/texture lifetime and retained bar strip
 src/scene/window_animation.cpp	implemented	src/scene/window_animation.rs — source timing/state, interruptions, snapshot exports, Genie and dock transition/crossfade
 src/scene/window_animation.h	implemented	src/scene/window_animation.rs — source WindowAnimation behavior and states
 src/scene/window_animation_render.cpp	implemented	src/scene/window_animation.rs — native nested snapshots, damage/reuse, underlay, presented blurs, morph, occlusion and retirement; local whole-pixel rebase matches source test
@@ -532,8 +532,8 @@ src/shell/menubar/gtk_settings.h	pending	-
 src/shell/menubar/menu_bar.cpp	pending	-
 src/shell/menubar/menu_bar.h	pending	-
 src/shell/menubar/menu_bar_app_menus.h	pending	-
-src/shell/menubar/menu_bar_backdrop.cpp	pending	-
-src/shell/menubar/menu_bar_backdrop.h	pending	-
+src/shell/menubar/menu_bar_backdrop.cpp	partial	src/shell/menubar/menu_bar_backdrop.rs — source present/color/unavailable and changed signal; live Wallpaper follow pending
+src/shell/menubar/menu_bar_backdrop.h	partial	src/shell/menubar/menu_bar_backdrop.rs — source present/color/unavailable and changed signal; live Wallpaper follow pending
 src/shell/menubar/menu_bar_panels.h	pending	-
 src/shell/menubar/menu_bar_window.cpp	pending	-
 src/shell/menubar/menu_bar_window.h	pending	-
@@ -639,8 +639,8 @@ src/shell/shell_text_input.cpp	ported	src/shell/shell_text_input.rs — source r
 src/shell/shell_text_input.h	ported	src/shell/shell_text_input.rs — source shell TextInput role/window identity, update, focus/destroy/detach and event dispatch
 src/shell/shell_window.cpp	partial	src/shell/shell_window_frame.rs + src/compositor/shell_buffer.rs + shell_window_surface.rs + shell_popup_geometry.rs — frame scheduling, real panel/bitmap buffer, native logical toplevel and popup lifecycle, native grab/reposition/recursive hide and source popup placement, native glass setters, actual Toolkit EmbeddedWindow state/scale and native activation observation, actual empty native PanelBuffer and real GlTexture identity/resize, native cursor image/scale/hotspot and teardown; actual GPUI producer, toolkit dismissal and frame scheduling pending
 src/shell/shell_window.h	partial	src/shell/shell_window_frame.rs + shell_window_surface.rs — render and native role/lifetime fields; actual Toolkit EmbeddedWindow state/scale, activation observation and real panel buffer, actual GPUI host pending
-src/shell/wallpaper/bar_backdrop.cpp	pending	-
-src/shell/wallpaper/bar_backdrop.h	pending	-
+src/shell/wallpaper/bar_backdrop.cpp	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
+src/shell/wallpaper/bar_backdrop.h	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
 src/shell/wallpaper/wallpaper.cpp	pending	-
 src/shell/wallpaper/wallpaper.h	pending	-
 src/shell/wallpaper/wallpaper_cache.cpp	pending	-

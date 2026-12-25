@@ -19,3 +19,5 @@ pub mod shell_window_surface;
 pub mod shell_cursor;
 
 pub mod menubar;
+
+pub mod wallpaper;

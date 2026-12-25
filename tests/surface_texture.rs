@@ -730,3 +730,131 @@ fn source_shell_window_native_placeholder_and_same_panel_texture_on_resize() {
         })
         .unwrap();
 }
+
+#[test]
+fn source_wallpaper_picture_shared_native_upload_retained_strip_and_release() {
+    use lawn_compositor::render::renderer::Color;
+    use lawn_compositor::scene::{
+        wallpaper_node::WallpaperNode, wallpaper_picture::WallpaperPicture,
+    };
+    let scene = Scene::default();
+    scene.set_size(Size::new(16, 16));
+    let mut image = Bitmap::new(4, 4, Format::Argb32Premultiplied);
+    image.fill(0xff102030);
+    let strip = lawn_compositor::shell::wallpaper::bar_backdrop::strip(&image, 1);
+    let picture = WallpaperPicture::new(image, strip, 1);
+    let first = scene.root().add_child(WallpaperNode::create()).unwrap();
+    let second = scene.root().add_child(WallpaperNode::create()).unwrap();
+    first
+        .with(|node| {
+            node.set_geometry(Rect::new(0, 0, 8, 8));
+            WallpaperNode::set_color(
+                node,
+                Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 0.,
+                    a: 1.,
+                },
+            );
+            WallpaperNode::set_picture(node, Some(picture.clone()));
+        })
+        .unwrap();
+    second
+        .with(|node| {
+            node.set_geometry(Rect::new(8, 0, 8, 8));
+            WallpaperNode::set_color(
+                node,
+                Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 0.,
+                    a: 1.,
+                },
+            );
+            WallpaperNode::set_picture(node, Some(picture.clone()));
+        })
+        .unwrap();
+    let (context, _target, mut renderer) = native_renderer(Size::new(16, 16));
+    assert!(!picture.image().is_null());
+    let captured = renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(captured.pixel(2, 2), 0xff102030);
+    assert_eq!(captured.pixel(12, 2), 0xff102030);
+    assert!(picture.image().is_null());
+    let a = picture.texture(&mut renderer).unwrap();
+    let b = picture.texture(&mut renderer).unwrap();
+    assert!(Rc::ptr_eq(&a, &b));
+    assert_eq!(a.format(), PixelFormat::Bgrx8888);
+    assert_eq!(a.metadata().label.get(), Some("wallpaper"));
+    assert_eq!(picture.bar_strip().pixel(1, 0), 0xff102030);
+    assert_eq!(picture.bar_rows(), 1);
+    let mut other = EglRenderer::new(context.clone());
+    assert!(picture.texture(&mut other).is_none());
+    assert!(Rc::ptr_eq(&a, &picture.texture(&mut renderer).unwrap()));
+    drop(other);
+    drop(a);
+    drop(b);
+    first.with(|node| node.release_render_resources()).unwrap();
+    assert!(picture.texture(&mut renderer).is_none());
+    assert!(picture.image().is_null());
+    assert_eq!(picture.bar_strip().pixel(1, 0), 0xff102030);
+    let captured = renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(captured.pixel(2, 2), 0xff00ff00);
+    assert_eq!(captured.pixel(12, 2), 0xff00ff00);
+}
+
+#[test]
+fn source_wallpaper_gradient_native_pixels_and_mapped_height() {
+    use lawn_compositor::render::renderer::Color;
+    use lawn_compositor::scene::wallpaper_node::{Gradient, WallpaperNode};
+    use lawn_toolkit::{base::geometry::RectF, ui::geometry::Color as UiColor};
+    let scene = Scene::default();
+    scene.set_size(Size::new(16, 16));
+    let node = scene.root().add_child(WallpaperNode::create()).unwrap();
+    node.with(|node| {
+        node.set_geometry(Rect::new(0, 0, 8, 8));
+        WallpaperNode::set_color(
+            node,
+            Color {
+                r: 1.,
+                g: 1.,
+                b: 1.,
+                a: 1.,
+            },
+        );
+        WallpaperNode::set_gradient(
+            node,
+            Some(Gradient {
+                color: UiColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 77,
+                },
+                height: 4,
+            }),
+        );
+    })
+    .unwrap();
+    let (_context, _target, mut renderer) = native_renderer(Size::new(16, 16));
+    let normal = renderer.capture_frame(|r| scene.render(r));
+    let value = |bitmap: &Bitmap<'_>, x, y| (bitmap.pixel(x, y) >> 16) & 0xff;
+    // Source linear interpolated six-stop gradient, premultiplied.
+    assert!((i64::from(value(&normal, 2, 0)) - 183).abs() <= 2);
+    assert!(value(&normal, 2, 0) < value(&normal, 2, 1));
+    assert!(value(&normal, 2, 1) < value(&normal, 2, 2));
+    assert!(value(&normal, 2, 2) < value(&normal, 2, 3));
+    assert_eq!(normal.pixel(2, 4), 0xffffffff);
+    let mapped = renderer.capture_frame(|r| {
+        node.with(|node| WallpaperNode::render_mapped(node, r, RectF::new(0., 0., 16., 16.)))
+            .unwrap();
+    });
+    assert!(value(&mapped, 2, 5) < 255);
+    assert_eq!(mapped.pixel(2, 8), 0xffffffff);
+    node.with(|node| {
+        WallpaperNode::set_gradient(node, None);
+    })
+    .unwrap();
+    let clear = renderer.capture_frame(|r| scene.render(r));
+    assert_eq!(clear.pixel(2, 0), 0xffffffff);
+}
