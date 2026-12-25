@@ -21,7 +21,7 @@ pub trait Session {
     fn open_device(&self, path: &Path) -> Option<OpenedDevice>;
     /// Native provider is notified before its descriptor is closed.
     fn close_device(&self, id: DeviceId);
-    /// Libinput's Rust bindings take ownership of the exact provider fd.
+    /// Native DRM/GBM and libinput bindings retain the exact provider fd.
     /// Keep the native token in the session until that loan is returned.
     fn open_device_owned(&self, path: &Path) -> Result<(DeviceId, OwnedFd), i32>;
     fn close_device_owned(&self, id: DeviceId, fd: OwnedFd);

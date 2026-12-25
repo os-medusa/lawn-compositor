@@ -19,6 +19,7 @@ pub mod dumb_buffer;
 pub mod gbm_import;
 pub mod gbm_surface;
 pub mod gpu_boost_policy;
+pub mod native_backend_device;
 pub mod page_flip_events;
 pub mod plane_assignment;
 pub mod presentation_tracker;

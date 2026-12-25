@@ -61,8 +61,8 @@ src/auth/pam_backend.h	pending	-
 src/auth/secret.h	pending	-
 src/backend/drm/amdgpu_boost.cpp	ported	src/backend/drm/amdgpu_boost.rs — source Performance/session/sleep gates, native Toolkit timer, blocking worker, libdrm AMDGPU context and fan-family exclusion; runtime wiring and physical GPU unverified
 src/backend/drm/amdgpu_boost.h	ported	src/backend/drm/amdgpu_boost.rs — source Performance/session/sleep gates, native Toolkit timer, blocking worker, libdrm AMDGPU context and fan-family exclusion; runtime wiring and physical GPU unverified
-src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, token-preserving pageflip and queryOutputs native resource discovery; actual backend/output creation pending
-src/backend/drm/drm_backend.h	pending	-
+src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, token-preserving pageflip and queryOutputs native resource discovery; native_backend_device.rs — source seat file open/close, atomic capability selection, shared GBM/importer/event source, native discovery; backend renderer/output assembly pending
+src/backend/drm/drm_backend.h	partial	src/backend/drm/native_backend_device.rs — native seat/device/GBM/event owners; remaining multi-device topology and output lifecycle pending
 src/backend/drm/drm_commit_coordinator.cpp	ported	src/backend/drm/drm_commit_coordinator.rs — original two-phase TEST_ONLY and commit publication, revision and invalidation
 src/backend/drm/drm_commit_coordinator.h	ported	src/backend/drm/drm_commit_coordinator.rs — original statuses and diagnostic strings
 src/backend/drm/drm_configuration_planner.cpp	ported	src/backend/drm/drm_configuration_planner.rs — original preferred route search and unit-capacity maximum subset
@@ -103,7 +103,7 @@ src/backend/input/touchpad_contacts.cpp	ported	src/backend/input/touchpad_contac
 src/backend/input/touchpad_contacts.h	ported	src/backend/input/touchpad_contacts.rs — source native evdev MT slot snapshot, tracking origin and timestamps, palm and physical click state, bounded ioctl reads on already-open fd; native libinput device association and close-path cleanup; physical touchpad verification pending
 src/backend/session/libseat_session.cpp	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
 src/backend/session/libseat_session.h	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
-src/backend/session/session.h	ported	src/backend/session/session.rs — original backend seat contract with opaque safe device token and scoped fd access
+src/backend/session/session.h	ported	src/backend/session/session.rs — original backend seat contract with opaque safe device token, scoped fd access and owned loan retained by native DRM/GBM/libinput bindings
 src/clipboard/selection.cpp	ported	src/clipboard/selection.rs — owned fd, source lifecycle, serial authorization, generation/focus eligibility, isolated session preservation
 src/clipboard/selection.h	ported	src/clipboard/selection.rs — owned fd, source lifecycle, serial authorization, generation/focus eligibility, isolated session preservation
 src/clipboard/stored_source.cpp	ported	src/clipboard/stored_source.rs — native Toolkit epoll/timer writer, immutable payload, original 10s progress timeout

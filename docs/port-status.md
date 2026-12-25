@@ -3017,3 +3017,14 @@ owner and embedded shell integration remain pending.
 
 The complete native HDR mode transaction (target format/metadata/rollback),
 night-light/session owner and physical color programming remain pending.
+
+## Stage 224 — Source DRM backend native device ownership and selection
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_backend.cpp (open, closeDevice, device ordering and capability discovery) | src/backend/drm/native_backend_device.rs | Original explicit/automatic device paths (system libdrm primary-node enumeration, up to sixteen), native seat-owned fd loan, Smithay drm-rs universal-plane/atomic checks, display-capable-first and boot GPU/driver preference; return all rejected/unselected tokens before final chosen-file capability check. |
+| Source DrmBackend device and renderer ownership | src/backend/drm/native_backend_device.rs; src/backend/session/session.rs | Retain one real seat descriptor through shared DRM/GBM, native framebuffer/cursor importer and single event source. Foreign device has no second GBM or AMD boost; release native loan only after final owner. Native probe uses existing typed DRM resource/connector selection and source managed-color environment gate. |
+| Source native ownership regressions | src/backend/drm/native_backend_device.rs (unit tests) | Deterministic controlled seat loan checks exact close order/token/descriptor and retained importer/page-flip owner, source boot_vga, no-display fallback, actual DRM ioctl error on a socket, system libdrm primary enumeration. |
+
+Actual libseat KMS device/GBM, renderer assembly for all outputs, multi-device
+refresh and live hardware remain unverified.
