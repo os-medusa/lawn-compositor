@@ -2024,3 +2024,14 @@ and reader.
 
 Component views and native host install/assets remain separate; no live shell
 visual is asserted by these material tests.
+
+## Stage 141 — Source GlassPresence channels and frame-paced animator
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/glass_presence.cpp/.h | src/shell/glass_presence.rs | Original analytically solved, normalized critically damped presence spring, independent lens/tint/rim/blur/opacity/transform channels, thin-lip and final fade rules, actual existing GlassParams/BackdropItem material and aura updates. Source show/hide/reversal, duration scaling, deferred gone callback and generation cancellation use the existing Toolkit Animation and per-window FrameClients registration, with weak lifetime and no separate refresh loop. |
+| tests/shell/glass_presence_test.cpp | tests/glass_presence.rs | All five original pure spring/material test groups plus real Toolkit frame registration, deterministic ticks, reversal, stale deferred callback cancellation, final destruction callback and frame unregister on drop. |
+
+Actual Control Center/OSD component windows must supply their native Toolkit
+FrameClients (as the source window supplies its FrameClient); the full
+embedded shell host and live interactive display remain separate.
