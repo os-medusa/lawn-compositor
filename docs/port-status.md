@@ -2453,3 +2453,16 @@ poster fallback, and wire the same existing cache/picture identity into the
 secure lock. Converge this selector with the shared Rust Core implementation
 when available. The exact source reference and remaining revalidation list
 are recorded in [source-reference-audit.md](source-reference-audit.md).
+
+## Stage 178 — Native managed wallpaper phase owner and shared loader
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/shell/wallpaper/wallpaper.cpp/.h (setBackground, refreshPhase, applyPhase, decoded, loadPicture, sleeping/theme changes) | src/shell/wallpaper/wallpaper.rs; wallpaper_cache.rs | Registered cover selection stays distinct from displayed local still. Uses existing Toolkit Timer and inotify FileWatch, actual local civil time and timezone refresh, local settings for solar coordinates, stops timer while sleeping and reevaluates on resume. Broken phase falls back to existing cover without minute-by-minute retries; repair watcher retries the failed phase. Native cache retains cancellable variant/cover request ownership, including synchronous hits. |
+| tests/shell/medusa_heic_wallpaper_test.cpp, tests/heic_fixtures/{warm,cool,cover}.jpg | tests/wallpaper.rs | Original synthetic JPEG bytes, desktop sample and shared picture identity, theme/suspend/resume and actual file deletion/repair, corrupt still and local solar settings changes. |
+
+The shared-picture signal and loader are source integration seams, not a
+claim of a functioning lock screen: native SecureContainer and SessionController
+are pending. A real shell Theme/Appearance/session owner must drive the
+corresponding hooks. No persistence of phase paths, raw HEIC import or network
+location was introduced.

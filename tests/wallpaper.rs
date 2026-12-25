@@ -355,3 +355,200 @@ fn source_wallpaper_settings_fallback_and_live_property_precedence() {
     }
     assert_eq!(second.background().color, UiColor::rgb(0x334455));
 }
+
+// Exact tiny synthetic JPEG fixtures from the pinned Medusa source regression.
+const WARM_JPEG: &str = "ffd8ffe000104a46494600010100000100010000ffdb00430002020202020102020202030202030306040303030307050504060807090808070808090a0d0b090a0c0a08080b0f0b0c0d0e0e0f0e090b1011100e110d0e0e0effdb004301020303030303070404070e0908090e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0effc00011080018002003011100021101031101ffc4001500010100000000000000000000000000000008ffc40014100100000000000000000000000000000000ffc400160101010100000000000000000000000000000809ffc40014110100000000000000000000000000000000ffda000c03010002110311003f0095d39b68000000000000000007ffd9";
+const COOL_JPEG: &str = "ffd8ffe000104a46494600010100000100010000ffdb00430002020202020102020202030202030306040303030307050504060807090808070808090a0d0b090a0c0a08080b0f0b0c0d0e0e0f0e090b1011100e110d0e0e0effdb004301020303030303070404070e0908090e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0effc00011080018002003011100021101031101ffc4001500010100000000000000000000000000000009ffc40014100100000000000000000000000000000000ffc400160101010100000000000000000000000000000709ffc40014110100000000000000000000000000000000ffda000c03010002110311003f0098ed8048c00000000000000007ffd9";
+const COVER_JPEG: &str = "ffd8ffe000104a46494600010100000100010000ffdb00430002020202020102020202030202030306040303030307050504060807090808070808090a0d0b090a0c0a08080b0f0b0c0d0e0e0f0e090b1011100e110d0e0e0effdb004301020303030303070404070e0908090e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0effc00011080018002003011100021101031101ffc4001500010100000000000000000000000000000005ffc40014100100000000000000000000000000000000ffc400160101010100000000000000000000000000000809ffc40014110100000000000000000000000000000000ffda000c03010002110311003f00b094d98e00000000000000003fffd9";
+
+fn jpeg_bytes(hex: &str) -> Vec<u8> {
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+fn bundle(f: &Fixture, id: char, rules: &str, corrupt: bool) -> PathBuf {
+    let id: String = std::iter::repeat_n(id, 64).collect();
+    let dir = f.directory.join("managed").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(".medusa-heic-v1"), format!("{id}\n")).unwrap();
+    fs::write(
+        dir.join("asset.tsv"),
+        format!("MEDUSA_HEIC\t1\nv\t0\tstill-0000.jpg\nv\t1\tstill-0001.jpg\nd\t0\n{rules}"),
+    )
+    .unwrap();
+    fs::write(dir.join("still-0000.jpg"), jpeg_bytes(WARM_JPEG)).unwrap();
+    fs::write(
+        dir.join("still-0001.jpg"),
+        if corrupt {
+            b"not a JPEG".to_vec()
+        } else {
+            jpeg_bytes(COOL_JPEG)
+        },
+    )
+    .unwrap();
+    let cover = dir.join("cover.jpg");
+    fs::write(&cover, jpeg_bytes(COVER_JPEG)).unwrap();
+    cover
+}
+fn managed_wallpaper(f: &Fixture) -> Rc<Wallpaper> {
+    f.dispatcher
+        .mutate(|t| {
+            Wallpaper::with_managed_settings(
+                t,
+                f.main.event_loop(),
+                f.manager.clone(),
+                f.directory.join("cache"),
+                f.directory.join("services.conf"),
+                f.directory.join("managed"),
+                f.directory.join("wallpaper.conf"),
+            )
+        })
+        .unwrap()
+}
+fn shown_channel(wallpaper: &Wallpaper, channel: usize) -> bool {
+    if !wallpaper.is_ready() {
+        return false;
+    }
+    let Some(picture) = picture(wallpaper, "") else {
+        return false;
+    };
+    let strip = picture.bar_strip();
+    if strip.is_null() {
+        return false;
+    }
+    let pixel = strip.pixel(0, 0);
+    let rgb = [(pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255];
+    rgb[channel] > 150
+        && rgb
+            .iter()
+            .enumerate()
+            .all(|(index, value)| index == channel || *value < 90)
+}
+#[test]
+fn source_managed_phase_shared_loader_fallback_and_file_watch() {
+    use lawn_toolkit::ui::theme::Theme;
+    let f = Fixture::new();
+    let cover = bundle(&f, 'a', "a\tlight\t0\na\tdark\t1\n", false);
+    let corrupt = bundle(&f, 'd', "a\tlight\t0\na\tdark\t1\n", true);
+    let wallpaper = managed_wallpaper(&f);
+    let notices = Rc::new(RefCell::new(Vec::new()));
+    let recorded = notices.clone();
+    let _subscription = wallpaper
+        .shared_picture_changed
+        .connect(move |path| recorded.borrow_mut().push(path));
+    wallpaper.set_background(Background {
+        path: cover.clone(),
+        ..Default::default()
+    });
+    let shared = Rc::new(RefCell::new(None));
+    let target = shared.clone();
+    let size = Size::new(144, 96);
+    let _request = wallpaper.load_picture(&cover, size, size, move |picture| {
+        *target.borrow_mut() = picture
+    });
+    f.until(|| shown_channel(&wallpaper, 0) && shared.borrow().is_some());
+    assert!(Rc::ptr_eq(
+        &shared.borrow().clone().unwrap(),
+        &picture(&wallpaper, "").unwrap()
+    ));
+    assert_eq!(wallpaper.selection().path, cover);
+    assert_eq!(
+        wallpaper.background().path,
+        cover.with_file_name("still-0000.jpg")
+    );
+    wallpaper.set_sleeping(true);
+    wallpaper.set_theme(&Theme::dark());
+    assert_eq!(
+        wallpaper.background().path,
+        cover.with_file_name("still-0000.jpg")
+    );
+    wallpaper.set_sleeping(false);
+    f.until(|| shown_channel(&wallpaper, 2));
+    assert_eq!(
+        wallpaper.background().path,
+        cover.with_file_name("still-0001.jpg")
+    );
+    fs::remove_file(cover.with_file_name("still-0001.jpg")).unwrap();
+    f.until(|| shown_channel(&wallpaper, 1));
+    assert_eq!(wallpaper.background().path, cover);
+    fs::write(
+        cover.with_file_name("still-0001.jpg"),
+        jpeg_bytes(COOL_JPEG),
+    )
+    .unwrap();
+    f.until(|| shown_channel(&wallpaper, 2));
+    wallpaper.set_background(Background {
+        path: corrupt.clone(),
+        ..Default::default()
+    });
+    let fallback = Rc::new(RefCell::new(None));
+    let target = fallback.clone();
+    let _request = wallpaper.load_picture(&corrupt, size, size, move |picture| {
+        *target.borrow_mut() = picture
+    });
+    f.until(|| shown_channel(&wallpaper, 1) && fallback.borrow().is_some());
+    assert!(Rc::ptr_eq(
+        &fallback.borrow().clone().unwrap(),
+        &picture(&wallpaper, "").unwrap()
+    ));
+    assert_eq!(wallpaper.background().path, corrupt);
+    assert_eq!(wallpaper.selection().path, corrupt);
+    wallpaper.theme_changed(); // no retry within the failed phase
+    assert_eq!(wallpaper.background().path, corrupt);
+    fs::write(
+        corrupt.with_file_name("still-0001.jpg"),
+        jpeg_bytes(COOL_JPEG),
+    )
+    .unwrap();
+    f.until(|| shown_channel(&wallpaper, 2));
+    assert!(
+        notices
+            .borrow()
+            .iter()
+            .all(|path| path == &cover || path == &corrupt)
+    );
+    let plain = f.directory.join("plain.jpg");
+    fs::write(&plain, jpeg_bytes(WARM_JPEG)).unwrap();
+    wallpaper.set_background(Background {
+        path: plain.clone(),
+        ..Default::default()
+    });
+    f.until(|| shown_channel(&wallpaper, 0));
+    wallpaper.set_theme(&Theme::light());
+    assert_eq!(wallpaper.background().path, plain);
+    assert_eq!(wallpaper.selection().path, plain);
+}
+
+#[test]
+fn source_managed_local_location_watch_and_resume() {
+    let f = Fixture::new();
+    let location = f.directory.join("wallpaper.conf");
+    fs::write(&location, "[WallpaperSolar]\n").unwrap();
+    let cover = bundle(&f, 'c', "t\t0\t0\ns\t45\t120\t1\n", false);
+    let wallpaper = managed_wallpaper(&f);
+    wallpaper.set_background(Background {
+        path: cover.clone(),
+        ..Default::default()
+    });
+    f.until(|| shown_channel(&wallpaper, 0));
+    wallpaper.set_sleeping(true);
+    fs::write(
+        &location,
+        "[WallpaperSolar]\nLatitude=54.25\nLongitude=68.75\n",
+    )
+    .unwrap();
+    // Deliver the watcher while sleeping. Source defers selection to resume.
+    for _ in 0..8 {
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(
+        wallpaper.background().path,
+        cover.with_file_name("still-0000.jpg")
+    );
+    wallpaper.set_sleeping(false);
+    f.until(|| shown_channel(&wallpaper, 2));
+    fs::write(&location, "[WallpaperSolar]\n").unwrap();
+    f.until(|| shown_channel(&wallpaper, 0));
+    assert_eq!(wallpaper.selection().path, cover);
+}

@@ -56,7 +56,12 @@ struct Request {
 #[must_use = "drop cancels the callback, not the shared wallpaper decode"]
 #[derive(Clone)]
 pub struct RequestHandle {
-    _request: Rc<Request>,
+    _owner: Rc<dyn std::any::Any>,
+}
+impl RequestHandle {
+    pub(crate) fn retain<T: 'static>(owner: Rc<T>) -> Self {
+        Self { _owner: owner }
+    }
 }
 struct Decoded {
     image: Bitmap<'static>,
@@ -216,7 +221,7 @@ impl WallpaperCache {
             work.bar_rows = bar_rows;
         }
         work.requests.push(Rc::downgrade(&request));
-        RequestHandle { _request: request }
+        RequestHandle::retain(request)
     }
     fn finish(&self, key: &Key, decoded: Decoded) {
         let Some(mut work) = self.in_flight.borrow_mut().remove(key) else {

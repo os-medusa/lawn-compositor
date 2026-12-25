@@ -8,6 +8,7 @@ use super::{
         BAR_HEIGHT, GRADIENT_HEIGHT, Sample, Style, sample_color, sample_strip, strip,
         style_for_sample,
     },
+    managed_heic_asset::Asset,
     wallpaper_cache::{RequestHandle, WallpaperCache},
 };
 use crate::{
@@ -33,19 +34,23 @@ use crate::{
 use lawn_toolkit::{
     base::{
         event_loop::EventLoop,
+        file_watcher::FileWatch,
         geometry::{PointF, Rect, Size},
+        paths::data_home,
         settings::Settings,
         signal::Signal,
         thread_pool::{Job, ThreadPool},
+        timer::Timer,
         url::to_local_file,
     },
-    ui::geometry::Color as UiColor,
+    ui::{geometry::Color as UiColor, theme::Theme},
 };
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const MAX_SAMPLES: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,6 +281,31 @@ impl Screen {
     }
 }
 
+// Source session-owned phases retain the original registered cover separately.
+struct Phases {
+    asset: Asset,
+    current: PathBuf,
+    clock: Option<Rc<Timer>>,
+    _location: Option<FileWatch>,
+    _files: Option<FileWatch>,
+}
+#[derive(Default)]
+struct PhaseLoad {
+    variant: RefCell<Option<RequestHandle>>,
+    cover: RefCell<Option<RequestHandle>>,
+}
+#[allow(unsafe_code)]
+fn wall_clock() -> i64 {
+    unsafe extern "C" {
+        fn tzset();
+    }
+    // SAFETY: tzset takes no pointer and refreshes libc's timezone data.
+    unsafe { tzset() };
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
+        |error| -(error.duration().as_secs() as i64),
+        |duration| duration.as_secs() as i64,
+    )
+}
 pub struct Wallpaper {
     this: Weak<Self>,
     ev: Rc<EventLoop>,
@@ -286,13 +316,20 @@ pub struct Wallpaper {
     cache: Rc<WallpaperCache>,
     services_settings: PathBuf,
     settings_job: RefCell<Job>,
+    selection: RefCell<Option<Background>>,
     background: RefCell<Option<Background>>,
+    managed_root: PathBuf,
+    location_settings: PathBuf,
+    phases: RefCell<Option<Phases>>,
+    sleeping: Cell<bool>,
+    dark: Cell<bool>,
     screens: RefCell<Vec<Rc<RefCell<Screen>>>>,
     samples: RefCell<BTreeMap<SampleKey, Sample>>,
     judged: Cell<bool>,
     style: Cell<Style>,
     gradient_suppressed: Cell<bool>,
     pub background_changed: Signal<()>,
+    pub shared_picture_changed: Signal<PathBuf>,
     pub judgement_changed: Signal<()>,
 }
 impl Wallpaper {
@@ -311,6 +348,25 @@ impl Wallpaper {
         cache_directory: PathBuf,
         services_settings: PathBuf,
     ) -> Rc<Self> {
+        Self::with_managed_settings(
+            t,
+            ev,
+            manager,
+            cache_directory,
+            services_settings,
+            PathBuf::new(),
+            PathBuf::new(),
+        )
+    }
+    pub fn with_managed_settings(
+        t: &mut SurfaceHierarchy,
+        ev: &Rc<EventLoop>,
+        manager: Rc<WindowManager>,
+        cache_directory: PathBuf,
+        services_settings: PathBuf,
+        managed_root: PathBuf,
+        location_settings: PathBuf,
+    ) -> Rc<Self> {
         let services_settings = if services_settings.as_os_str().is_empty() {
             preferences_file("services")
         } else {
@@ -325,13 +381,28 @@ impl Wallpaper {
             cache: WallpaperCache::new(ev, cache_directory),
             services_settings,
             settings_job: RefCell::default(),
+            selection: RefCell::default(),
             background: RefCell::default(),
+            managed_root: if managed_root.as_os_str().is_empty() {
+                data_home().join("backgrounds/cutefish/user/medusa-heic")
+            } else {
+                managed_root
+            },
+            location_settings: if location_settings.as_os_str().is_empty() {
+                preferences_file("wallpaper")
+            } else {
+                location_settings
+            },
+            phases: RefCell::default(),
+            sleeping: Cell::new(false),
+            dark: Cell::new(false),
             screens: RefCell::default(),
             samples: RefCell::default(),
             judged: Cell::new(false),
             style: Cell::new(Style::default()),
             gradient_suppressed: Cell::new(false),
             background_changed: Signal::default(),
+            shared_picture_changed: Signal::default(),
             judgement_changed: Signal::default(),
         });
         let observer: Rc<dyn WindowManagerObserver> = wallpaper.clone();
@@ -346,6 +417,10 @@ impl Wallpaper {
     }
     pub fn background(&self) -> Background {
         self.background.borrow().clone().unwrap_or_default()
+    }
+    /// Persistent registered cover, never the time-dependent displayed still.
+    pub fn selection(&self) -> Background {
+        self.selection.borrow().clone().unwrap_or_default()
     }
     pub fn is_judged(&self) -> bool {
         self.judged.get()
@@ -392,8 +467,37 @@ impl Wallpaper {
         device_size: Size,
         done: impl FnOnce(Option<Rc<WallpaperPicture>>) + 'static,
     ) -> Option<RequestHandle> {
-        self.cache
-            .load_picture(path, device_size, bar_rows_for(size, device_size), done)
+        let rows = bar_rows_for(size, device_size);
+        let background = self.background();
+        if self.phases.borrow().is_none()
+            || path != self.selection().path
+            || path == background.path
+        {
+            return self.cache.load_picture(path, device_size, rows, done);
+        }
+        // Cache hits may call done synchronously; no request slot is borrowed
+        // while invoking either load. Drop of the composite cancels both callbacks.
+        let request = Rc::new(PhaseLoad::default());
+        let active = Rc::downgrade(&request);
+        let weak = self.this.clone();
+        let cover = path.to_path_buf();
+        let variant =
+            self.cache
+                .load_picture(&background.path, device_size, rows, move |picture| {
+                    if let Some(active) = active.upgrade() {
+                        if picture.is_some() {
+                            done(picture);
+                        } else if let Some(wallpaper) = weak.upgrade() {
+                            let handle =
+                                wallpaper
+                                    .cache
+                                    .load_picture(&cover, device_size, rows, done);
+                            active.cover.replace(handle);
+                        }
+                    }
+                });
+        request.variant.replace(variant);
+        Some(RequestHandle::retain(request))
     }
     /// Source appearance unavailable: before any background, use its settings file.
     /// A later service outage never replaces what is showing.
@@ -471,13 +575,125 @@ impl Wallpaper {
         Some(source)
     }
     pub fn set_background(&self, background: Background) {
-        if self.background.borrow().as_ref() == Some(&background) {
+        if self.selection.borrow().as_ref() == Some(&background) {
+            return;
+        }
+        self.selection.replace(Some(background.clone()));
+        self.phases.borrow_mut().take();
+        if background.kind == 0
+            && let Some(asset) = Asset::load(&background.path, &self.managed_root)
+        {
+            let clock = asset.needs_clock().then(|| {
+                let clock = Timer::new(&self.ev);
+                let weak = self.this.clone();
+                clock.on_timeout(move |_| {
+                    if let Some(wallpaper) = weak.upgrade() {
+                        wallpaper.refresh_phase(false);
+                    }
+                });
+                clock
+            });
+            let location = if asset.solar.is_empty() {
+                None
+            } else {
+                let weak = self.this.clone();
+                FileWatch::file(&self.ev, &self.location_settings, move || {
+                    if let Some(wallpaper) = weak.upgrade() {
+                        wallpaper.refresh_phase(false);
+                    }
+                })
+                .ok()
+            };
+            let weak = self.this.clone();
+            let files = FileWatch::directory(
+                &self.ev,
+                background.path.parent().unwrap(),
+                move |name| {
+                    if let Some(wallpaper) = weak.upgrade() {
+                        if !wallpaper.sleeping.get()
+                            && wallpaper.background().path == wallpaper.selection().path
+                            && let Some(phases) = wallpaper.phases.borrow_mut().as_mut()
+                            && phases.current.file_name() == Some(name)
+                        {
+                            phases.current.clear();
+                        }
+                        wallpaper.refresh_phase(false);
+                    }
+                },
+                None,
+            )
+            .ok();
+            self.phases.replace(Some(Phases {
+                asset,
+                current: PathBuf::new(),
+                clock,
+                _location: location,
+                _files: files,
+            }));
+            self.refresh_phase(true);
+            return;
+        }
+        self.apply_phase(background, true);
+    }
+    fn refresh_phase(&self, force: bool) {
+        if self.sleeping.get() && !force {
+            return;
+        }
+        let phase = {
+            let mut phases = self.phases.borrow_mut();
+            let Some(phases) = phases.as_mut() else {
+                return;
+            };
+            let coords = if phases.asset.solar.is_empty() {
+                None
+            } else {
+                let settings = Settings::new(self.location_settings.clone());
+                let lat = settings.double_value("WallpaperSolar/Latitude", 999.);
+                let lon = settings.double_value("WallpaperSolar/Longitude", 999.);
+                (lat.abs() <= 90. && lon.abs() <= 180.).then_some((lat, lon))
+            };
+            let phase = phases.asset.select(wall_clock(), self.dark.get(), coords);
+            if let Some(clock) = &phases.clock
+                && !self.sleeping.get()
+                && !clock.is_active()
+            {
+                let _ = clock.start_with(Duration::from_secs(60));
+            }
+            if !force && phases.current == phase {
+                return;
+            }
+            phases.current = phase.clone();
+            phase
+        };
+        let mut next = self.selection();
+        next.path = phase;
+        self.apply_phase(next, force);
+    }
+    pub fn set_sleeping(&self, sleeping: bool) {
+        self.sleeping.set(sleeping);
+        if sleeping {
+            if let Some(clock) = self.phases.borrow().as_ref().and_then(|p| p.clock.as_ref()) {
+                clock.stop();
+            }
+        } else {
+            self.refresh_phase(false);
+        }
+    }
+    pub fn set_theme(&self, theme: &Theme) {
+        self.dark.set(theme.dark_mode);
+        self.theme_changed();
+    }
+    fn apply_phase(&self, background: Background, force: bool) {
+        if !force && self.background.borrow().as_ref() == Some(&background) {
             return;
         }
         self.background.replace(Some(background));
         let screens = self.screens.borrow().clone();
         for screen in screens {
             self.reload(&screen);
+        }
+        if self.phases.borrow().is_some() {
+            self.shared_picture_changed.emit(self.selection().path);
         }
         self.background_changed.emit(());
     }
@@ -640,6 +856,16 @@ impl Wallpaper {
             let request = self.cache.load_picture(&path, size, rows, move |picture| {
                 if let (Some(wallpaper), Some(screen)) = (weak.upgrade(), target.upgrade()) {
                     if screen.borrow().generation != generation {
+                        return;
+                    }
+                    let background = wallpaper.background();
+                    let selection = wallpaper.selection();
+                    if picture.is_none()
+                        && wallpaper.phases.borrow().is_some()
+                        && screen.borrow().pending_path == background.path
+                        && background.path != selection.path
+                    {
+                        wallpaper.apply_phase(selection, false);
                         return;
                     }
                     {
@@ -837,6 +1063,7 @@ impl Wallpaper {
         }
     }
     pub fn theme_changed(&self) {
+        self.refresh_phase(false);
         self.update_gradient();
     }
     fn update_gradient(&self) {
