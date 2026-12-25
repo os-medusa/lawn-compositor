@@ -13,7 +13,7 @@ fn base_key(display: &DisplaySnapshot) -> String {
         format!("edid:{}", display.edid_key)
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DisplayIdentity {
     known: Vec<DisplaySnapshot>,
     ambiguous: BTreeSet<String>,

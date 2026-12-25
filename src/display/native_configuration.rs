@@ -252,11 +252,11 @@ pub fn configure_output_targets(
     ) -> Result<PreparedNativeMode, DrmCommitStatus>,
 ) -> GroupedConfigurationResult {
     use DrmCommitStatus::*;
+    let available_heads = outputs.heads();
     let mut heads = Vec::with_capacity(changes.len());
     let mut routes = Vec::with_capacity(changes.len());
     for change in changes {
-        let Some(head) = outputs
-            .heads
+        let Some(head) = available_heads
             .iter()
             .find(|head| head.output.binding.model().display_id == change.display.value())
         else {

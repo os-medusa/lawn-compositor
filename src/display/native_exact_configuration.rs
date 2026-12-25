@@ -43,8 +43,8 @@ pub fn native_output_states(
     outputs: &NativeInitialOutputs,
 ) -> Result<Vec<NativeOutputState>, DisplayError> {
     outputs
-        .heads
-        .iter()
+        .heads()
+        .into_iter()
         .map(|head| {
             let id = DisplayId::new(head.output.binding.model().display_id);
             let config = head.config.borrow();
@@ -358,7 +358,7 @@ impl NativeColorPowerPolicy {
             self.suspended_color.extend(plan.deferred_hdr);
             for change in &plan.changes {
                 if !change.hdr {
-                    if let Some(head) = backend.runtime.outputs.heads.iter().find(|head| {
+                    if let Some(head) = backend.runtime.outputs.heads().into_iter().find(|head| {
                         head.output.binding.model().display_id == change.display.value()
                     }) {
                         head.output

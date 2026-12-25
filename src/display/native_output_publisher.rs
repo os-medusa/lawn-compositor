@@ -7,7 +7,7 @@ use super::{
     display_manager::DisplayManager,
     display_types::{AppliedConfiguration, DisplayId, DisplayRotation},
     native_exact_configuration::NativeColorPowerPolicy,
-    native_initial_outputs::NativeInitialOutputs,
+    native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
 };
 use crate::{
     compositor::{
@@ -78,7 +78,7 @@ impl NativeOutputPublisher {
     /// Install after native heads exist; caller publishes the first successful
     /// applied KMS configuration, not uninitialized output targets.
     pub fn new(d: NativePublisherContext) -> Rc<Self> {
-        let count = d.outputs.heads.len();
+        let count = d.outputs.heads().len();
         let this = Rc::new_cyclic(|weak| Self {
             this: weak.clone(),
             outputs: d.outputs,
@@ -109,6 +109,56 @@ impl NativeOutputPublisher {
     pub fn globals(&self) -> Vec<Option<OutputId>> {
         self.globals.borrow().clone()
     }
+    /// Source replaceOutputs: a connector that is still present retains
+    /// its native wl_output global, even if enumeration order changes.
+    /// No new global is announced until an applied layout is published.
+    /// Caller must prepare and retire the old native routes first.
+    pub fn replace_outputs(
+        &self,
+        replacements: Vec<Rc<NativeBoundHead>>,
+    ) -> io::Result<Vec<Rc<NativeBoundHead>>> {
+        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        let registry = server.with_state(|state| state.outputs.clone())?;
+        let old = self.outputs.heads();
+        let original = self.globals.borrow().clone();
+        if old.len() != original.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native output/global lists disagree",
+            ));
+        }
+        let mut kept = vec![None; replacements.len()];
+        self.cursor.set_sink(None);
+        self.outputs.cursor_router.set_targets(vec![]);
+        for (index, (head, global)) in old.iter().zip(original).enumerate() {
+            let Some(global) = global else { continue };
+            let name = head.output.binding.model().name;
+            let next = replacements
+                .iter()
+                .enumerate()
+                .find(|(i, head)| kept[*i].is_none() && head.output.binding.model().name == name)
+                .map(|(i, _)| i);
+            if let Some(next) = next {
+                kept[next] = Some(global);
+            } else {
+                registry.remove(&server.handle(), global)?;
+                // If a later removal fails, the original vector still matches
+                // the currently advertised global ownership.
+                self.globals.borrow_mut()[index] = None;
+            }
+        }
+        for (global, head) in kept.iter().zip(&replacements) {
+            if let Some(global) = global {
+                registry.set_display_id(*global, &head.output.binding.model().display_id);
+            }
+        }
+        self.primary_global.set(None);
+        self.scene_sync
+            .set_output_globals(kept.iter().flatten().copied().collect());
+        self.globals.replace(kept);
+        Ok(self.outputs.replace_heads(replacements))
+    }
+
     pub fn output_global(&self) -> Option<OutputId> {
         self.primary_global.get()
     }
@@ -140,6 +190,7 @@ impl NativeOutputPublisher {
         server: &Server<ProtocolState>,
         registry: &OutputRegistry,
         applied: Option<&AppliedConfiguration>,
+        heads: &[Rc<NativeBoundHead>],
     ) -> io::Result<Vec<Output>> {
         let policy = self
             .policy
@@ -159,10 +210,11 @@ impl NativeOutputPublisher {
                 .collect()
         });
         drop(policy);
-        let mut models = self.outputs.models();
-        let colors = self
-            .outputs
-            .heads
+        let mut models: Vec<_> = heads
+            .iter()
+            .map(|head| head.output.binding.model())
+            .collect();
+        let colors = heads
             .iter()
             .map(|head| {
                 head.output.runtime.inspect(|driver| {
@@ -207,7 +259,7 @@ impl NativeOutputPublisher {
             }
             if models[index].color_description != color {
                 models[index].color_description = color;
-                self.outputs.heads[index]
+                heads[index]
                     .output
                     .binding
                     .replace_model(models[index].clone())?;
@@ -227,7 +279,7 @@ impl NativeOutputPublisher {
         }
         let registry = server.with_state(|state| state.outputs.clone())?;
         let applied = self.manager.applied();
-        self.update_lit_and_colors(&server, &registry, applied.as_ref())?;
+        self.update_lit_and_colors(&server, &registry, applied.as_ref(), &self.outputs.heads())?;
         self.outputs
             .update_cursor_targets(&self.manager, &self.cursor);
         Ok(())
@@ -263,7 +315,9 @@ impl NativeOutputPublisher {
         let applied = self.manager.applied();
         self.scene_sync.set_updating_output(true);
         let _publishing = ScopeGuard::new(|| self.scene_sync.set_updating_output(false));
-        let mut models = self.update_lit_and_colors(&server, &registry, applied.as_ref())?;
+        let heads = self.outputs.heads();
+        let mut models =
+            self.update_lit_and_colors(&server, &registry, applied.as_ref(), &heads)?;
         let Some(applied) = applied else {
             // Source unpublished is not removed: keep native globals until
             // reprobe replaces them, but the desktop and cursor go dark.
@@ -307,7 +361,7 @@ impl NativeOutputPublisher {
                     && applied.logical_displays.len() == 1
                     && l.destinations.len() == 1
             });
-            self.outputs.heads[index]
+            heads[index]
                 .output
                 .runtime
                 .update(|driver| driver.set_direct_scanout(direct))?;
@@ -350,10 +404,7 @@ impl NativeOutputPublisher {
                     registry.update(&server, global, model.clone());
                 }
             }
-            self.outputs.heads[index]
-                .output
-                .binding
-                .replace_model(model.clone())?;
+            heads[index].output.binding.replace_model(model.clone())?;
         }
         self.primary_global
             .set(globals.iter().flatten().next().copied());

@@ -67,8 +67,8 @@ impl NativeHdrBackend for NativeHdrBackendRef<'_> {
             .backend
             .runtime
             .outputs
-            .heads
-            .iter()
+            .heads()
+            .into_iter()
             .find(|head| head.output.binding.model().display_id == id.value())
         {
             head.output.runtime.set_color_transform(transform);

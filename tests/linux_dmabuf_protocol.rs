@@ -1589,7 +1589,6 @@ fn native_dmabuf_fullscreen_window_policy_updates_feedback_and_removal() {
 fn source_native_backend_registers_only_actual_capability_globals() {
     use lawn_compositor::{
         core::native_wayland_globals::NativeWaylandGlobals,
-        cursor::output_cursor_router::OutputCursorRouter,
         display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
         wm::window_manager::WindowManager,
     };
@@ -1598,10 +1597,7 @@ fn source_native_backend_registers_only_actual_capability_globals() {
         let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
         let server = ProtocolState::create_server(dispatcher.clone(), true).unwrap();
         let windows = WindowManager::new(dispatcher.clone(), main.event_loop().clone(), None);
-        let outputs = Rc::new(NativeInitialOutputs {
-            heads: Vec::new(),
-            cursor_router: Rc::new(OutputCursorRouter::default()),
-        });
+        let outputs = Rc::new(NativeInitialOutputs::new(vec![]));
         let manager = Rc::new(DisplayManager::default());
         let sync: Rc<dyn SyncobjDevice> = if supported {
             MockSyncDevice::new(true, false, true, true)

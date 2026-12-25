@@ -225,8 +225,8 @@ impl NativeColorPowerPolicy {
                 if let Some(head) = backend
                     .runtime
                     .outputs
-                    .heads
-                    .iter()
+                    .heads()
+                    .into_iter()
                     .find(|h| h.output.binding.model().display_id == id.value())
                 {
                     if head

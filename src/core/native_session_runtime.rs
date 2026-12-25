@@ -47,6 +47,7 @@ pub struct NativeSessionRuntime {
     _secure_policy: Rc<SecureScanoutPolicy>,
     _sleep_policy: Rc<GpuSleepPolicy>,
     subscriptions: RefCell<Vec<Subscription>>,
+    head_subscriptions: RefCell<Vec<Subscription>>,
 }
 impl NativeSessionRuntime {
     pub fn attach(
@@ -78,6 +79,7 @@ impl NativeSessionRuntime {
             _secure_policy: secure_policy,
             _sleep_policy: sleep_policy,
             subscriptions: RefCell::default(),
+            head_subscriptions: RefCell::default(),
         });
         let weak = Rc::downgrade(&this);
         this.context
@@ -90,7 +92,7 @@ impl NativeSessionRuntime {
                     }
                     let compositor_change = !ClientWorkScope::active()
                         || this.context.window_manager.event_handler().is_dragging();
-                    for head in &this.outputs.heads {
+                    for head in this.outputs.heads() {
                         head.output.runtime.schedule_scene_change(compositor_change);
                     }
                 }
@@ -118,8 +120,25 @@ impl NativeSessionRuntime {
         });
         this.subscriptions.borrow_mut().push(secure_outputs);
 
-        for head in &this.outputs.heads {
-            let weak = Rc::downgrade(&this);
+        this.rebind_head_subscriptions();
+        if let Some(sync) = &this.context.scene_sync {
+            let weak = Rc::downgrade(sync);
+            let repaint = this.context.compositor.read(|tree| {
+                tree.repaint_needed.connect(move |_| {
+                    if let Some(sync) = weak.upgrade() {
+                        sync.schedule();
+                    }
+                })
+            });
+            this.subscriptions.borrow_mut().push(repaint);
+        }
+        this
+    }
+    /// Source bindFrames subscriptions track the actual head lifetime.
+    pub fn rebind_head_subscriptions(self: &Rc<Self>) {
+        self.head_subscriptions.borrow_mut().clear();
+        for head in self.outputs.heads() {
+            let weak = Rc::downgrade(self);
             let secure = head
                 .output
                 .binding
@@ -133,7 +152,7 @@ impl NativeSessionRuntime {
                         });
                     }
                 });
-            let weak = Rc::downgrade(&this);
+            let weak = Rc::downgrade(self);
             let boost = head.output.runtime.events().connect(move |event| {
                 if matches!(event, OutputFrameEvent::CompositorFrameDrawn) {
                     if let Some(boost) = weak.upgrade().and_then(|this| this.boost.upgrade()) {
@@ -141,20 +160,8 @@ impl NativeSessionRuntime {
                     }
                 }
             });
-            this.subscriptions.borrow_mut().extend([secure, boost]);
+            self.head_subscriptions.borrow_mut().extend([secure, boost]);
         }
-        if let Some(sync) = &this.context.scene_sync {
-            let weak = Rc::downgrade(sync);
-            let repaint = this.context.compositor.read(|tree| {
-                tree.repaint_needed.connect(move |_| {
-                    if let Some(sync) = weak.upgrade() {
-                        sync.schedule();
-                    }
-                })
-            });
-            this.subscriptions.borrow_mut().push(repaint);
-        }
-        this
     }
     pub fn topology_epoch(&self) -> u64 {
         self.topology_epoch.get()
@@ -183,7 +190,7 @@ impl NativeSessionRuntime {
         if !self.context.session.is_blocked() {
             return;
         }
-        for head in &self.outputs.heads {
+        for head in self.outputs.heads() {
             if head.output.runtime.last_presented_secure() {
                 let id = head.output.binding.model().display_id;
                 let session = self.context.session.clone();
@@ -201,7 +208,7 @@ impl NativeSessionRuntime {
             // Source output reprobe/transaction listener handles re-enable.
             self.invalidate_outputs();
         } else {
-            for head in &self.outputs.heads {
+            for head in self.outputs.heads() {
                 head.output.runtime.disable();
             }
             let seat = self.context.input.seat().clone();
@@ -219,16 +226,23 @@ impl NativeSessionRuntime {
 impl Drop for NativeSessionRuntime {
     fn drop(&mut self) {
         self.context.scene.root().set_change_callback(None);
-        for head in &self.outputs.heads {
+        for head in self.outputs.heads() {
             head.output.runtime.disable();
         }
     }
 }
 
 /// The source backend is retained until after the output/session runtime.
+type NativeDrawCallbacks = Box<
+    dyn FnMut(
+        &crate::compositor::output::Output,
+    ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks,
+>;
 pub struct NativeBackendSession {
     pub runtime: Rc<NativeSessionRuntime>,
     pub backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+    output_context: crate::display::native_scene_output::SceneOutputContext,
+    callbacks: RefCell<NativeDrawCallbacks>,
 }
 pub struct NativeBackendSessionDependencies {
     pub session: Rc<SessionController>,
@@ -254,7 +268,8 @@ impl NativeBackendSession {
         initial_color: crate::render::color_transform::ColorTransform,
         mut callbacks: impl FnMut(
             &crate::compositor::output::Output,
-        ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks,
+        ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks
+        + 'static,
     ) -> std::io::Result<Self> {
         use crate::display::{
             native_initial_outputs::{NativeInitialDependencies, bind_initial_native_outputs},
@@ -274,6 +289,17 @@ impl NativeBackendSession {
             .session
             .secure_container()
             .map(|container| Rc::downgrade(&container));
+        let mut callbacks: NativeDrawCallbacks = Box::new(move |model| {
+            let mut callbacks = callbacks(model);
+            let secure = secure.clone();
+            callbacks.secure_content_settled = Some(Rc::new(move |time| {
+                secure
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_none_or(|container| container.is_settled(time))
+            }));
+            callbacks
+        });
         let outputs = Rc::new(bind_initial_native_outputs(
             std::mem::take(&mut backend.heads),
             NativeInitialDependencies {
@@ -287,17 +313,7 @@ impl NativeBackendSession {
             experimental_hdr_enabled,
             d.session.is_blocked(),
             initial_color,
-            |model| {
-                let mut callbacks = callbacks(model);
-                let secure = secure.clone();
-                callbacks.secure_content_settled = Some(Rc::new(move |time| {
-                    secure
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .is_none_or(|container| container.is_settled(time))
-                }));
-                callbacks
-            },
+            &mut callbacks,
         )?);
         let input_backend = LibinputBackend::create(
             backend.session.clone(),
@@ -325,6 +341,44 @@ impl NativeBackendSession {
             },
             backend.primary.boost_handle(),
         );
-        Ok(Self { runtime, backend })
+        Ok(Self {
+            runtime,
+            backend,
+            output_context: context,
+            callbacks: RefCell::new(callbacks),
+        })
+    }
+    pub fn bind_reprobe_heads(
+        &self,
+        heads: Vec<
+            crate::display::native_initial_outputs::PreparedNativeHead<
+                crate::backend::drm::scene_output_host::GbmCompositedTarget<
+                    crate::backend::drm::native_backend_device::SessionDrmFd,
+                >,
+            >,
+        >,
+        identity: &mut crate::display::display_identity::DisplayIdentity,
+        hardware: &crate::display::display_types::HardwareSnapshot,
+        experimental_hdr_enabled: bool,
+        color_transform: crate::render::color_transform::ColorTransform,
+    ) -> io::Result<(
+        Vec<Rc<crate::display::native_initial_outputs::NativeBoundHead>>,
+        crate::display::display_types::HardwareSnapshot,
+    )> {
+        let mut callbacks = self
+            .callbacks
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        crate::display::native_initial_outputs::bind_reprobe_native_outputs(
+            heads,
+            &self.output_context,
+            identity,
+            &hardware.compositor_instance_id,
+            hardware.topology_generation.wrapping_add(1),
+            experimental_hdr_enabled,
+            self.runtime.session_blocked(),
+            color_transform,
+            &mut *callbacks,
+        )
     }
 }

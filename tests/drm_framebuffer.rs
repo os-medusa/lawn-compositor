@@ -4599,7 +4599,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(native_scanout_formats(&manager, &bound).is_empty());
 
     // No modeset was performed by discovery, native model binding or router.
-    for (head, device) in bound.heads.iter().zip(&devices) {
+    for (head, device) in bound.heads().iter().zip(&devices) {
         assert!(commits(device).is_empty());
         assert!(
             !head
@@ -4634,7 +4634,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     // on the one shared renderer. TEST_ONLY must not publish/enable either
     // head; actual grouped commit then adopts both tokenless scanouts.
     let changes: Vec<_> = bound
-        .heads
+        .heads()
         .iter()
         .map(|head| NativeModeChange {
             display: DisplayId::new(head.output.binding.model().display_id),
@@ -4707,7 +4707,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             },
         );
         assert!(result.succeeded());
-        for (head, device) in bound.heads.iter().zip(&devices) {
+        for (head, device) in bound.heads().iter().zip(&devices) {
             assert_eq!(commits(device).len(), usize::from(!test_only));
             assert_eq!(
                 head.output.runtime.inspect(|d| d.enabled()).unwrap(),
@@ -4815,9 +4815,9 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert_eq!(publisher.globals(), [original_globals[0], None]);
     assert_eq!(
         native_scanout_formats(&manager, &bound),
-        bound.heads[0].config.borrow().scanout.planes[0].formats
+        bound.heads()[0].config.borrow().scanout.planes[0].formats
     );
-    bound.heads[0]
+    bound.heads()[0]
         .output
         .runtime
         .update(|d| d.set_hdr_metadata(Some(9)))
@@ -4831,7 +4831,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         bound.models()[0].color_description.transfer,
         lawn_compositor::render::color_description::ColorTransfer::Pq
     );
-    bound.heads[0]
+    bound.heads()[0]
         .output
         .runtime
         .update(|d| d.set_hdr_metadata(None))
@@ -4842,6 +4842,20 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     let restored_globals = publisher.globals();
     assert_eq!(restored_globals[0], original_globals[0]);
     assert_ne!(restored_globals[1], original_globals[1]);
+    // Source replaceOutputs preserves actual globals across connector order.
+    let mut reversed = bound.heads();
+    reversed.reverse();
+    let old = publisher.replace_outputs(reversed).unwrap();
+    native_runtime.rebind_head_subscriptions();
+    assert_eq!(
+        publisher.globals(),
+        [restored_globals[1], restored_globals[0]]
+    );
+    assert_eq!(publisher.output_global(), None);
+    publisher.replace_outputs(old).unwrap();
+    native_runtime.rebind_head_subscriptions();
+    publisher.publish().unwrap();
+    assert_eq!(publisher.globals(), restored_globals);
     assert_eq!(
         bound.models()[0].color_description.transfer,
         lawn_compositor::render::color_description::ColorTransfer::Srgb
@@ -4881,7 +4895,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     // Source scene callbacks schedule every output; seat disable first
     // stops native outputs before the provider acknowledgement.
     let requests = bound
-        .heads
+        .heads()
         .iter()
         .map(|h| {
             h.output
@@ -4891,7 +4905,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         })
         .collect::<Vec<_>>();
     scene.root().notify_changed();
-    for (head, previous) in bound.heads.iter().zip(requests) {
+    for (head, previous) in bound.heads().iter().zip(requests) {
         assert!(
             head.output
                 .runtime
@@ -4901,7 +4915,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         );
     }
     native_seat.set_active(false);
-    for (head, device) in bound.heads.iter().zip(&devices) {
+    for (head, device) in bound.heads().iter().zip(&devices) {
         assert!(!head.output.runtime.inspect(|d| d.enabled()).unwrap());
         assert_eq!(commits(device).len(), 1); // no KMS after seat lost.
     }
@@ -4909,10 +4923,115 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert_eq!(invalidated.get(), 1);
     assert!(
         bound
-            .heads
+            .heads()
             .iter()
             .all(|head| !head.output.runtime.inspect(|d| d.enabled()).unwrap())
     );
+    // A disappeared connector is withdrawn; only the surviving head
+    // keeps its global and receives subsequent scene callbacks.
+    let mut remaining = bound.heads();
+    let removed = remaining.pop().unwrap();
+    let removed_requests = removed
+        .output
+        .runtime
+        .inspect(|d| d.scheduler().stats().requests)
+        .unwrap();
+    let remaining_requests = remaining[0]
+        .output
+        .runtime
+        .inspect(|d| d.scheduler().stats().requests)
+        .unwrap();
+    let retired = publisher.replace_outputs(remaining).unwrap();
+    native_runtime.rebind_head_subscriptions();
+    assert_eq!(retired.len(), 2);
+    assert_eq!(publisher.globals(), vec![restored_globals[0]]);
+    assert!(registry.metrics(restored_globals[1].unwrap()).is_none());
+    assert_eq!(publisher.output_global(), None);
+    scene.root().notify_changed();
+    assert_eq!(
+        removed
+            .output
+            .runtime
+            .inspect(|d| d.scheduler().stats().requests)
+            .unwrap(),
+        removed_requests
+    );
+    assert!(
+        bound.heads()[0]
+            .output
+            .runtime
+            .inspect(|d| d.scheduler().stats().requests)
+            .unwrap()
+            > remaining_requests
+    );
+    // Prepare a genuinely new target for the surviving connector with
+    // the existing renderer and identity, without touching applied state.
+    let old_hardware = manager.hardware().unwrap();
+    let old_id = bound.models()[0].display_id.clone();
+    let config = bound.heads()[0].config.borrow().clone();
+    let device_info = bound.heads()[0].device.clone();
+    let new_device = FakeDevice::new(vec![]);
+    let (reader, _writer) = UnixDatagram::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let source =
+        Rc::new(DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap());
+    let driver = DrmOutputFrames::new_native(
+        ScanoutController::new(
+            DrmFramebufferImporter::new(new_device.clone()),
+            config.scanout.clone(),
+        ),
+        source,
+        config.mode,
+        monotonic_now,
+        true,
+        true,
+        {
+            let native_seat = native_seat.clone();
+            move || native_seat.active.get()
+        },
+    );
+    let prepared = PreparedNativeHead {
+        output: PreparedNativeSceneOutput::from_target(
+            driver,
+            Target(Rc::new(RefCell::new(
+                EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+            ))),
+            config,
+            NativeHdrCapability::default(),
+            renderer.clone(),
+        ),
+        device: device_info,
+    };
+    let mut identity = lawn_compositor::display::display_identity::DisplayIdentity::default();
+    identity.seed(&old_hardware.displays);
+    let (replacement, hardware) =
+        lawn_compositor::display::native_initial_outputs::bind_reprobe_native_outputs(
+            vec![prepared],
+            &context,
+            &mut identity,
+            &old_hardware.compositor_instance_id,
+            old_hardware.topology_generation + 1,
+            false,
+            false,
+            ColorTransform::default(),
+            |_| SceneDrawCallbacks::default(),
+        )
+        .unwrap();
+    assert_eq!(replacement[0].output.binding.model().display_id, old_id);
+    assert!(!Rc::ptr_eq(&replacement[0], &bound.heads()[0]));
+    assert!(
+        new_device
+            .events()
+            .iter()
+            .all(|e| !matches!(e, Event::Commit(..)))
+    );
+    assert_eq!(manager.hardware().unwrap(), old_hardware);
+    let old = publisher.replace_outputs(replacement).unwrap();
+    assert_eq!(old.len(), 1);
+    native_runtime.rebind_head_subscriptions();
+    assert!(manager.install_hardware(hardware, None));
+    assert_eq!(publisher.globals(), vec![restored_globals[0]]);
+    assert!(registry.metrics(restored_globals[0].unwrap()).is_some());
     drop(writers);
 }
 

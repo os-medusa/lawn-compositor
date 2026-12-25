@@ -47,8 +47,8 @@ pub fn native_scanout_formats(
     }
     let name = &applied.logical_displays[0].wayland_name;
     outputs
-        .heads
-        .iter()
+        .heads()
+        .into_iter()
         .find(|head| {
             head.output.binding.model().name == *name
                 && !head.device.foreign_renderer

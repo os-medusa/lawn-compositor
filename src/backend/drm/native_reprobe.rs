@@ -103,13 +103,13 @@ impl NativePreparedReprobe {
         }
         let path = device.path.to_string_lossy().into_owned();
         let previous_heads = previous
-            .heads
-            .iter()
+            .heads()
+            .into_iter()
             .filter(|head| head.device.path == path)
             .collect::<Vec<_>>();
         let saved = previous_heads
             .iter()
-            .map(|head| previous_output(head))
+            .map(|head| previous_output(head.as_ref()))
             .collect::<io::Result<Vec<_>>>()?;
         // Source takes the DRM resource connector list before queryOutputs.
         // Include disconnected connectors too; their property IDs still exist.
@@ -179,8 +179,8 @@ impl NativePreparedReprobe {
             ));
         }
         if previous
-            .heads
-            .iter()
+            .heads()
+            .into_iter()
             .any(|head| !result.connector_ids.contains_key(&head.device.path))
         {
             return Err(io::Error::other(

@@ -3269,3 +3269,14 @@ Three controlled KMS retirement regressions plus exact route planning
 pass. The current-device preparation/retire steps are not yet connected
 to atomic topology replacement and device hotplug; physical DRM requires
 a real GPU.
+
+## Stages 251–253 — Replaceable native output ownership and stable globals
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (replaceOutputs, bindFrames) | src/display/native_initial_outputs.rs; native_output_publisher.rs; src/core/native_session_runtime.rs | Native output collection owns head lifetimes across callbacks and permits replacement, with source head-specific subscriptions re-bound. Kept wl_output globals follow exact public connector name, enumeration order independent; removed connectors withdraw and no new global appears before actual layout publication. Cursor source reset and stable primary invalidation. |
+| Source reprobe discovery/binding | src/display/native_initial_outputs.rs; display_identity.rs; src/core/native_session_runtime.rs | Bind genuinely new initialized targets against the existing renderer, persistent display identity, event loop and frame-token ownership. Preparation does not modeset, mutate old DisplayManager state or publish new globals. |
+| Native controlled KMS + real Mesa/Wayland regression | tests/drm_framebuffer.rs; tests/linux_dmabuf_protocol.rs | Existing live shared EGL test extended to reorder/remove outputs with unchanged native global IDs, rebind actually allocated fresh target, stable identity and no new modeset/publication before install. |
+
+The source current-device reprobe owner, udev/seat callbacks, and
+addition/removal of DRM devices are next. Physical GPU remains unverified.

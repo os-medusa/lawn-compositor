@@ -91,24 +91,43 @@ pub struct NativeBoundHead {
     pub cursor_sink: Rc<dyn CursorSink>,
 }
 pub struct NativeInitialOutputs {
-    pub heads: Vec<NativeBoundHead>,
+    heads: RefCell<Vec<Rc<NativeBoundHead>>>,
     pub cursor_router: Rc<OutputCursorRouter>,
 }
 impl SecurePresentationRuntime for NativeInitialOutputs {
     fn set_secure_scanout(&self, secure: bool) {
-        for head in &self.heads {
+        for head in self.heads() {
             head.output.runtime.set_secure_scanout(secure);
         }
     }
     fn withdraw_secure_presentation(&self) {
-        for head in &self.heads {
+        for head in self.heads() {
             head.output.runtime.withdraw_secure_presentation();
         }
     }
 }
 impl NativeInitialOutputs {
+    pub fn new(heads: Vec<NativeBoundHead>) -> Self {
+        Self {
+            heads: RefCell::new(heads.into_iter().map(Rc::new).collect()),
+            cursor_router: Rc::new(OutputCursorRouter::default()),
+        }
+    }
+    /// A snapshot owns each head across native callbacks. The source route
+    /// list may be replaced only after preparation/retirement; no RefCell
+    /// borrow is held across callback dispatch or native modesetting.
+    pub fn heads(&self) -> Vec<Rc<NativeBoundHead>> {
+        self.heads.borrow().clone()
+    }
+    pub(crate) fn replace_heads(
+        &self,
+        heads: Vec<Rc<NativeBoundHead>>,
+    ) -> Vec<Rc<NativeBoundHead>> {
+        self.heads.replace(heads)
+    }
+
     pub fn models(&self) -> Vec<Output> {
-        self.heads
+        self.heads()
             .iter()
             .map(|head| head.output.binding.model())
             .collect()
@@ -120,7 +139,7 @@ impl NativeInitialOutputs {
             return false;
         };
         let mut targets = Vec::new();
-        for head in &self.heads {
+        for head in self.heads() {
             let id = DisplayId::new(head.output.binding.model().display_id);
             let Some(logical) = applied
                 .logical_displays
@@ -202,22 +221,10 @@ pub fn bind_initial_native_outputs<T: CompositedTarget + 'static>(
     experimental_hdr_enabled: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
-    mut callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
+    callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
 ) -> io::Result<NativeInitialOutputs> {
     let d = dependencies;
-    let descriptions = heads
-        .iter()
-        .map(|head| NativeOutputDescription {
-            config: &head.output.config,
-            device_key: &head.device.key,
-            device_path: &head.device.path,
-            driver_name: &head.device.driver,
-            foreign_renderer: head.device.foreign_renderer,
-            supports_hdr: head.output.native_hdr.supported,
-            hdr_active: false,
-            requested_reference_white: 203,
-        })
-        .collect::<Vec<_>>();
+    let descriptions = describe_heads(&heads);
     let scale = d.context.compositor.read(|tree| tree.output_scale());
     let (models, hardware, desktop) =
         models_and_snapshot(&descriptions, scale, instance, persistent_keys);
@@ -228,31 +235,15 @@ pub fn bind_initial_native_outputs<T: CompositedTarget + 'static>(
         ));
     }
     drop(descriptions);
-    let mut bound = Vec::with_capacity(heads.len());
-    for (head, model) in heads.into_iter().zip(&models) {
-        let config = head.output.config.clone();
-        let settings = Rc::new(SceneDrawSettings::default());
-        let mut color = settings.color.get();
-        color.experimental_hdr_enabled = experimental_hdr_enabled;
-        settings.color.set(color);
-        let output = head.output.bind(
-            d.context,
-            model.clone(),
-            settings,
-            callbacks(model),
-            secure_scanout,
-        )?;
-        // The original passes current color transform before the first modeset.
-        output.runtime.set_color_transform(color_transform);
-        let cursor_sink: Rc<dyn CursorSink> = Rc::new(output.runtime.clone());
-        bound.push(NativeBoundHead {
-            config: RefCell::new(config),
-            carried_frame: RefCell::new(None),
-            device: head.device,
-            output,
-            cursor_sink,
-        });
-    }
+    let bound = bind_prepared_heads(
+        heads,
+        &models,
+        d.context,
+        experimental_hdr_enabled,
+        secure_scanout,
+        color_transform,
+        callbacks,
+    )?;
     d.context
         .renderer
         .try_borrow_mut()
@@ -280,10 +271,105 @@ pub fn bind_initial_native_outputs<T: CompositedTarget + 'static>(
     if !initialized {
         return Err(io::Error::other("initial native display snapshot rejected"));
     }
-    let runtime = NativeInitialOutputs {
-        heads: bound,
-        cursor_router: Rc::new(OutputCursorRouter::default()),
-    };
+    let runtime = NativeInitialOutputs::new(bound);
     runtime.update_cursor_targets(&d.context.manager, d.cursor);
     Ok(runtime)
+}
+
+fn describe_heads<T: CompositedTarget + 'static>(
+    heads: &[PreparedNativeHead<T>],
+) -> Vec<NativeOutputDescription<'_>> {
+    heads
+        .iter()
+        .map(|head| NativeOutputDescription {
+            config: &head.output.config,
+            device_key: &head.device.key,
+            device_path: &head.device.path,
+            driver_name: &head.device.driver,
+            foreign_renderer: head.device.foreign_renderer,
+            supports_hdr: head.output.native_hdr.supported,
+            hdr_active: false,
+            requested_reference_white: 203,
+        })
+        .collect()
+}
+
+fn bind_prepared_heads<T: CompositedTarget + 'static>(
+    heads: Vec<PreparedNativeHead<T>>,
+    models: &[Output],
+    context: &SceneOutputContext,
+    experimental_hdr_enabled: bool,
+    secure_scanout: bool,
+    color_transform: ColorTransform,
+    mut callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
+) -> io::Result<Vec<NativeBoundHead>> {
+    let mut bound = Vec::with_capacity(heads.len());
+    for (head, model) in heads.into_iter().zip(models) {
+        let config = head.output.config.clone();
+        let settings = Rc::new(SceneDrawSettings::default());
+        let mut color = settings.color.get();
+        color.experimental_hdr_enabled = experimental_hdr_enabled;
+        settings.color.set(color);
+        let output = head.output.bind(
+            context,
+            model.clone(),
+            settings,
+            callbacks(model),
+            secure_scanout,
+        )?;
+        // The original passes current color transform before the first modeset.
+        output.runtime.set_color_transform(color_transform);
+        let cursor_sink: Rc<dyn CursorSink> = Rc::new(output.runtime.clone());
+        bound.push(NativeBoundHead {
+            config: RefCell::new(config),
+            carried_frame: RefCell::new(None),
+            device: head.device,
+            output,
+            cursor_sink,
+        });
+    }
+    Ok(bound)
+}
+
+/// Source reprobe discovery and frame binding, without mutating the old
+/// DisplayManager/output vector or modesetting. Reuse the initialized
+/// renderer, event loop and frame-token owner of the existing session.
+pub fn bind_reprobe_native_outputs<T: CompositedTarget + 'static>(
+    heads: Vec<PreparedNativeHead<T>>,
+    context: &SceneOutputContext,
+    identity: &mut DisplayIdentity,
+    instance: &str,
+    generation: u64,
+    experimental_hdr_enabled: bool,
+    secure_scanout: bool,
+    color_transform: ColorTransform,
+    callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
+) -> io::Result<(Vec<Rc<NativeBoundHead>>, HardwareSnapshot)> {
+    let descriptions = describe_heads(&heads);
+    let mut models = descriptions
+        .iter()
+        .map(|description| {
+            let mut model = Output::default();
+            populate_output_model(description, &mut model);
+            model
+        })
+        .collect::<Vec<_>>();
+    let hardware = discover_native(&mut models, &descriptions, instance, generation, identity);
+    if !hardware.is_valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid native reprobe snapshot",
+        ));
+    }
+    drop(descriptions);
+    let bound = bind_prepared_heads(
+        heads,
+        &models,
+        context,
+        experimental_hdr_enabled,
+        secure_scanout,
+        color_transform,
+        callbacks,
+    )?;
+    Ok((bound.into_iter().map(Rc::new).collect(), hardware))
 }
