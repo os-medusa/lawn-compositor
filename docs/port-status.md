@@ -2080,3 +2080,13 @@ live Dock visual is asserted.
 
 Stateful item presentation/placement, strut/scene synchronization and the
 concrete native DockWindow remain separate. Tests do not claim a live view.
+
+## Stage 146 — Source Dock animated layout state
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window_layout.cpp (metrics, layout start and resting panel) | src/shell/dock/dock_layout_state.rs | Original animated metrics and centered panel with half-pixel bias, independent minimized section and trailing extent, resize interpolation and device placement relative to the settled layout. Uses actual DockPresentation models and their frame clients. |
+| tests/shell/shell_components_test.cpp (rest panel and metric animation subsets) | tests/dock_layout_state.rs | Original launchpad/two-pins/trash panel size and edge offset, fractional-scale animated resize with real Toolkit frame ticks and stable final center. |
+
+Concrete icon views, native ShellWindow callbacks and scene updates remain
+separate; the port does not claim a live desktop.

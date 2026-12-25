@@ -471,7 +471,7 @@ src/shell/dock/dock_tooltip.h	pending	-
 src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs — material, radius, window geometry and rounded input region; concrete window and interaction pending
 src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs — material, radius, window geometry and rounded input region; concrete window and interaction pending
 src/shell/dock/dock_window_interaction.cpp	pending	-
-src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs — original fitting, thumbnail aspect/rounding and device placement; stateful icon and view integration pending
+src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs — fitting, thumbnail alignment, device placement, source animated metrics and centered rest panel on actual presentations; icon and view integration pending
 src/shell/dock/minimized_windows.cpp	pending	-
 src/shell/dock/minimized_windows.h	pending	-
 src/shell/dock/trash_monitor.cpp	pending	-

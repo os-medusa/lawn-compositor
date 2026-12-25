@@ -7,3 +7,5 @@ pub mod dock_settings;
 pub mod dock_material;
 
 pub mod dock_window_layout;
+
+pub mod dock_layout_state;
