@@ -2141,3 +2141,14 @@ separate. No real user trash is scanned or modified by tests.
 
 FileManager D-Bus actions remain pending; no test touches an actual user
 trash or performs a destructive operation.
+
+## Stage 152 — Source TaskWindows and actual WmTaskWindows
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/common/task_windows.h | src/shell/common/task_windows.rs | Source task data, menu identity and exact change bits, signals, snapshot and action interface. |
+| src/shell/common/wm_task_windows.cpp/.h | src/shell/common/wm_task_windows.rs | Actual WindowManager, Window and root Surface observers, original ordered application windows and shell/popup exclusion, MRU active task resolution with transient-root and off-taskbar semantics, menu updates, minimize snapshots and landing/restore signals, action lookup after each potentially destructive step, safe weak observer lifecycle. |
+| tests/shell/wm_task_windows_test.cpp | tests/wm_task_windows.rs | Four original cases (application announcements, state/changes/actions, off-taskbar active history and nested transient parent), plus actual menu address registration, responsiveness/icon flags, root observer drop and removal. |
+
+The runtime consumers DockModel, task manager and native views remain
+separate; tests exercise the actual manager and hierarchy without a desktop.

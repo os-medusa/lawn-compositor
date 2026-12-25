@@ -428,11 +428,11 @@ src/shell/common/service_owner.h	pending	-
 src/shell/common/synced_list.h	pending	-
 src/shell/common/task_manager.cpp	pending	-
 src/shell/common/task_manager.h	pending	-
-src/shell/common/task_windows.h	pending	-
+src/shell/common/task_windows.h	ported	src/shell/common/task_windows.rs — source task data, exact change flags, actions and signals
 src/shell/common/text_match.cpp	pending	-
 src/shell/common/text_match.h	pending	-
-src/shell/common/wm_task_windows.cpp	pending	-
-src/shell/common/wm_task_windows.h	pending	-
+src/shell/common/wm_task_windows.cpp	ported	src/shell/common/wm_task_windows.rs — actual manager/window/surface observers, history, actions and lifetime
+src/shell/common/wm_task_windows.h	ported	src/shell/common/wm_task_windows.rs — actual manager/window/surface observers, history, actions and lifetime
 src/shell/components.cmake	pending	-
 src/shell/controlcenter/control_center.cpp	pending	-
 src/shell/controlcenter/control_center.h	pending	-
@@ -1069,7 +1069,7 @@ tests/shell/shell_style_components_test.cpp	partial	tests/dock_material.rs — D
 tests/shell/shell_style_test.cpp	ported	tests/shell_style.rs — all seven original source test cases and additional exact quantization/media/path/generation
 tests/shell/shell_test_util.h	pending	-
 tests/shell/wallpaper_test.cpp	pending	-
-tests/shell/wm_task_windows_test.cpp	pending	-
+tests/shell/wm_task_windows_test.cpp	ported	tests/wm_task_windows.rs — four source cases and menu/metadata/lifetime regression
 tests/shell_gpu_pixel_test.cpp	partial	tests/shell_window_frame.rs — buffer/resize/commit subset only; not native pixel test
 tests/shell_surface_crossfade_test.cpp	partial	tests/shell_surface.rs — actual scene animation waiting/ack/new content, desync child, native 100 ms timer, viewport and zero-size restore; interactive drag and rendered crossfade integration pending
 tests/shell_surface_multi_display_test.cpp	pending	-
