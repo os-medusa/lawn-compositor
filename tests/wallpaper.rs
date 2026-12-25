@@ -552,3 +552,161 @@ fn source_managed_local_location_watch_and_resume() {
     f.until(|| shown_channel(&wallpaper, 0));
     assert_eq!(wallpaper.selection().path, cover);
 }
+
+#[test]
+fn source_secure_shield_shared_desktop_still_updates_without_rebuilding_auth() {
+    use lawn_compositor::session::secure_container::{SecureContainer, SecureOutput};
+    use lawn_toolkit::ui::theme::Theme;
+    let f = Fixture::new();
+    let cover = bundle(&f, 'e', "a\tlight\t0\na\tdark\t1\n", false);
+    let settings = f.directory.join("services.conf");
+    fs::write(
+        &settings,
+        format!(
+            "[Appearance]\nBackgroundType=0\nWallpaper={}\n",
+            cover.display()
+        ),
+    )
+    .unwrap();
+    let wallpaper = managed_wallpaper(&f);
+    wallpaper.set_background(Background {
+        path: cover.clone(),
+        ..Default::default()
+    });
+    let root = f
+        .scene
+        .root()
+        .add_child(lawn_compositor::scene::node::Node::new("secure"))
+        .unwrap();
+    let secure = SecureContainer::with_settings(root.clone(), f.main.event_loop(), settings);
+    let weak = Rc::downgrade(&wallpaper);
+    secure.set_picture_loader(Some(Rc::new(move |path, size, device, callback| {
+        weak.upgrade()
+            .and_then(|wallpaper| wallpaper.load_picture(path, size, device, callback))
+    })));
+    let weak = Rc::downgrade(&secure);
+    let _sub = wallpaper.shared_picture_changed.connect(move |path| {
+        if let Some(secure) = weak.upgrade() {
+            secure.refresh_shared_picture(&path);
+        }
+    });
+    secure.set_outputs(vec![SecureOutput {
+        name: "panel".into(),
+        bounds: Rect::new(0, 0, 144, 96),
+        scale: 1.,
+        primary: true,
+        pixel_size: Size::new(144, 96),
+    }]);
+    secure.set_blocked(true);
+    secure.set_covered(true, false);
+    let auth = secure.auth_container();
+    let auth_child = auth
+        .with(|node| {
+            node.add_child(lawn_compositor::scene::node::Node::new("auth-child-test"))
+                .unwrap()
+        })
+        .unwrap();
+    let shield = secure
+        .shield_container()
+        .with(|node| node.children()[0].clone())
+        .unwrap();
+    let first_node = shield.with(|node| node.children()[0].clone()).unwrap();
+    let shares = |channel| {
+        shown_channel(&wallpaper, channel)
+            && secure.is_wallpaper_ready()
+            && secure
+                .wallpaper_picture("panel")
+                .zip(picture(&wallpaper, ""))
+                .is_some_and(|(a, b)| Rc::ptr_eq(&a, &b))
+    };
+    f.until(|| shares(0));
+    assert!(secure.wallpaper_image("panel").is_null());
+    wallpaper.set_theme(&Theme::dark());
+    f.until(|| shares(2));
+    assert_eq!(secure.picture(), cover);
+    assert_eq!(
+        shield.with(|n| n.children()[0].clone()).unwrap(),
+        first_node
+    );
+    assert!(auth_child.is_alive());
+    assert!(root.with(|n| n.is_visible()).unwrap());
+    fs::remove_file(cover.with_file_name("still-0001.jpg")).unwrap();
+    f.until(|| shares(1));
+    assert_eq!(secure.picture(), cover);
+    assert_eq!(
+        shield.with(|n| n.children()[0].clone()).unwrap(),
+        first_node
+    );
+    secure.set_blocked(false);
+    assert!(!root.with(|n| n.is_visible()).unwrap());
+}
+
+#[test]
+fn source_secure_shield_account_crossfade_and_locked_settings_follow() {
+    use lawn_compositor::session::secure_container::{SecureContainer, SecureOutput};
+    let f = Fixture::new();
+    let alice = f.directory.join("alice.conf");
+    let bob = f.directory.join("bob.conf");
+    fs::write(
+        &alice,
+        "[Appearance]\nBackgroundType=1\nBackgroundColor=#ff0000\n",
+    )
+    .unwrap();
+    fs::write(
+        &bob,
+        "[Appearance]\nBackgroundType=1\nBackgroundColor=#0000ff\n",
+    )
+    .unwrap();
+    let root = f
+        .scene
+        .root()
+        .add_child(lawn_compositor::scene::node::Node::new("secure"))
+        .unwrap();
+    let secure = SecureContainer::with_settings(root.clone(), f.main.event_loop(), alice.clone());
+    assert!(!secure.is_wallpaper_ready());
+    let output = SecureOutput {
+        name: "panel".into(),
+        bounds: Rect::new(0, 0, 144, 96),
+        scale: 1.75,
+        primary: true,
+        pixel_size: Size::new(251, 169),
+    };
+    secure.set_outputs(vec![output.clone()]);
+    f.until(|| secure.is_wallpaper_ready());
+    assert_eq!(secure.wallpaper_image("panel").size(), Size::new(251, 169));
+    assert_eq!(secure.wallpaper_image("panel").pixel(0, 0), 0xffff0000);
+    let shield = secure
+        .shield_container()
+        .with(|n| n.children()[0].clone())
+        .unwrap();
+    secure.set_settings_file(bob.clone(), true);
+    assert_eq!(shield.with(|n| n.children().len()).unwrap(), 2);
+    assert_eq!(secure.wallpaper_image("panel").pixel(0, 0), 0xffff0000);
+    f.until(|| shield.with(|n| n.children().len()) == Some(1) && secure.is_wallpaper_ready());
+    assert_eq!(secure.wallpaper_image("panel").pixel(0, 0), 0xff0000ff);
+    secure.set_blocked(true);
+    fs::write(
+        &bob,
+        "[Appearance]\nBackgroundType=1\nBackgroundColor=#00ff00\n",
+    )
+    .unwrap();
+    for _ in 0..8 {
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(secure.wallpaper_image("panel").pixel(0, 0), 0xff0000ff);
+    secure.set_blocked(false);
+    f.until(|| {
+        secure.is_wallpaper_ready() && secure.wallpaper_image("panel").pixel(0, 0) == 0xff00ff00
+    });
+    secure.set_outputs(vec![SecureOutput {
+        pixel_size: Size::default(),
+        ..output
+    }]);
+    f.until(|| secure.is_wallpaper_ready());
+    assert_eq!(secure.wallpaper_image("panel").size(), Size::new(252, 168));
+    secure.set_settings_file(alice, false);
+    assert_eq!(shield.with(|n| n.children().len()).unwrap(), 1);
+    assert!(!secure.is_wallpaper_ready());
+    f.until(|| secure.is_wallpaper_ready());
+    assert_eq!(secure.wallpaper_image("panel").pixel(0, 0), 0xffff0000);
+}

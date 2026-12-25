@@ -9,6 +9,7 @@ pub mod decoration;
 pub mod input;
 pub mod render;
 pub mod scene;
+pub mod session;
 pub mod shell;
 pub mod wayland;
 pub mod wm;

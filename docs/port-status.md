@@ -2466,3 +2466,16 @@ claim of a functioning lock screen: native SecureContainer and SessionController
 are pending. A real shell Theme/Appearance/session owner must drive the
 corresponding hooks. No persistence of phase paths, raw HEIC import or network
 location was introduced.
+
+## Stage 179 — Native SecureContainer visual owner
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/session/secure_container.cpp/.h | src/session/secure_container.rs | Original lock-shield/auth-ui child ownership, per-output native geometry and known device pixels, frame-clock cover/uncover easing and late first-frame settling, source settings and inotify paths, asynchronous local bitmap/colour decode, cancellable shared desktop loader, retained previous picture on failed replacement, source crossfade timer, and release only private shield textures when unblocked. |
+| tests/session_lock_test.cpp, tests/lock_wallpaper_test.cpp, tests/shell/medusa_heic_wallpaper_test.cpp | tests/wallpaper.rs; tests/surface_texture.rs | Native shared picture and Mesa texture/pixels on desktop and the shield, theme/repaired or deleted local phase without rebuilding auth nodes, retained old account picture and crossfade, exact mode and rounded fallback pixels, locked settings deferral, scoped direct colour decode, cover/uncover and late-frame samples. |
+
+This is the source visual owner, not an actual authenticated session lock.
+SessionController and its observer/delegate, input and clipboard teardown,
+presentation barrier, capture/direct-scanout gating and compositor startup
+must be connected before the lock screen is usable. The mirrored display
+configuration coordinator is also pending.

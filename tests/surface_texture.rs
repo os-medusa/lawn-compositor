@@ -1051,3 +1051,117 @@ fn source_desktop_capture_combines_actual_wallpaper_and_native_surface_and_retir
     assert!(wallpaper.nodes().is_empty());
     drop(desktop);
 }
+
+#[test]
+fn source_secure_shield_real_pixels_shared_texture_and_cover_transition() {
+    use lawn_compositor::{
+        core::main_loop::MainLoop,
+        render::output_scheduler::monotonic_now,
+        scene::{node::Node, wallpaper_node::WallpaperNode, wallpaper_picture::WallpaperPicture},
+        session::secure_container::{SecureContainer, SecureOutput},
+    };
+    use lawn_toolkit::base::uuid::Uuid;
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Temp(std::env::temp_dir().join(format!("lawn-secure-shield-{}", Uuid::generate())));
+    fs::create_dir(&dir.0).unwrap();
+    let settings = dir.0.join("services.conf");
+    fs::write(
+        &settings,
+        "[Appearance]\nBackgroundType=0\nWallpaper=/synthetic-shared.jpg\n",
+    )
+    .unwrap();
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(16, 16));
+    let root = scene.root().add_child(Node::new("secure")).unwrap();
+    let secure = SecureContainer::with_settings(root.clone(), main.event_loop(), settings);
+    let mut image = Bitmap::new(16, 16, Format::Argb32Premultiplied);
+    image.fill(0xff123456);
+    let shared = WallpaperPicture::new(image, Bitmap::default(), 0);
+    secure.set_picture_loader(Some(Rc::new({
+        let shared = shared.clone();
+        move |_, _, _, done| {
+            done(Some(shared.clone()));
+            None
+        }
+    })));
+    secure.set_outputs(vec![SecureOutput {
+        name: "panel".into(),
+        bounds: Rect::new(0, 0, 16, 16),
+        scale: 1.,
+        primary: true,
+        pixel_size: Size::new(16, 16),
+    }]);
+    assert!(secure.is_wallpaper_ready());
+    assert!(Rc::ptr_eq(
+        &secure.wallpaper_picture("panel").unwrap(),
+        &shared
+    ));
+    let desktop = WallpaperNode::create();
+    desktop.set_geometry(Rect::new(0, 0, 16, 16));
+    WallpaperNode::set_picture(&desktop, Some(shared.clone()));
+    let (_context, _target, mut renderer) = native_renderer(Size::new(16, 16));
+    let actual = renderer.capture_frame(|r| desktop.render(r));
+    assert_eq!(actual.pixel(8, 8), 0xff123456);
+    let texture = shared.texture(&mut renderer).unwrap();
+    secure.set_blocked(true);
+    secure.set_covered(true, true);
+    let now = monotonic_now() as f64 / 1_000_000.;
+    let before = secure.sample(now, 16.);
+    assert!(before.backdrop > 0. && before.backdrop < 0.1);
+    assert!(!secure.is_settled(now));
+    let after = secure.sample(now + 360., 16.);
+    assert_eq!(after.backdrop, 1.);
+    assert!(secure.is_settled(now + 360.));
+    secure.finish_transition();
+    secure.set_covered(false, true);
+    let first = monotonic_now() as f64 / 1_000_000.;
+    secure.sample(first, 16.);
+    let lift = secure.sample(first + 100., 16.);
+    assert!(lift.panel_scale > 1. && lift.panel_opacity < lift.backdrop);
+    assert!(!secure.is_settled(first + 100.));
+    assert_eq!(secure.sample(first + 300., 16.).backdrop, 0.);
+    secure.set_covered(true, true);
+    let late = monotonic_now() as f64 / 1_000_000. + 1000.;
+    assert_eq!(secure.sample(late, 16.).backdrop, 1.);
+    assert!(secure.is_settled(late));
+    secure.finish_transition();
+    let actual = renderer.capture_frame(|r| root.with(|n| n.render(r)).unwrap());
+    assert_eq!(actual.pixel(8, 8), 0xff123456);
+    assert!(Rc::ptr_eq(
+        &texture,
+        &shared.texture(&mut renderer).unwrap()
+    ));
+    secure.set_blocked(false);
+    assert!(Rc::ptr_eq(
+        &texture,
+        &shared.texture(&mut renderer).unwrap()
+    ));
+    // Direct secure fallback uses the Toolkit bitmap decoder or premultiplied colour.
+    let plain = dir.0.join("plain.conf");
+    fs::write(
+        &plain,
+        "[Appearance]\nBackgroundType=1\nBackgroundColor=#80336699\n",
+    )
+    .unwrap();
+    secure.set_picture_loader(None);
+    secure.set_settings_file(plain, false);
+    secure.set_blocked(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !secure.is_wallpaper_ready() {
+        main.event_loop().dispatch().unwrap();
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(secure.wallpaper_image("panel").pixel(4, 4), 0x801a334d);
+    assert!(secure.wallpaper_picture("panel").is_none());
+}
