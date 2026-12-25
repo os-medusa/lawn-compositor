@@ -1,0 +1,702 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+// Source DockModel with the original optional RunningApplications absent.
+use super::{dock_settings::BASE_ICON_SIZE, pinned_applications};
+use crate::shell::common::{
+    app_launcher::ApplicationLauncher, applications::DesktopEntryPtr,
+    file_thread::run_on_file_thread, list_model::ListModelSignals, task_manager::TaskManager,
+    task_windows::TaskWindow,
+};
+use lawn_toolkit::{
+    base::{
+        application_bundle::bundle_path,
+        desktop_entry::DesktopEntry,
+        event_loop::EventLoop,
+        i18n::tr,
+        signal::{Signal, Subscription},
+        thread_pool::Job,
+        timer::Timer,
+    },
+    ui::{icon::theme_icon_path, theme::Theme},
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Component, Path, PathBuf},
+    rc::{Rc, Weak},
+    time::Duration,
+};
+
+pub const LAUNCHPAD_ID: &str = "cutefish-launchpad";
+pub const QUIT_GRACE: Duration = Duration::from_millis(3000);
+pub const UNINSTALL_GRACE: Duration = Duration::from_millis(3000);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockItem {
+    pub id: String,
+    pub icon_name: String,
+    pub visible_name: String,
+    pub desktop_path: String,
+    pub windows: Vec<u64>,
+    pub running: bool,
+    pub current_active: usize,
+    pub is_active: bool,
+    pub is_pinned: bool,
+    pub fixed: bool,
+    pub uninstalled: bool,
+    pub missing: bool,
+}
+impl DockItem {
+    pub fn pinnable(&self) -> bool {
+        !self.fixed && !self.desktop_path.is_empty() && !self.uninstalled
+    }
+    fn update_from_entry(&mut self, entry: &DesktopEntry) {
+        self.id = entry.id.clone();
+        if !entry.icon.is_empty() {
+            self.icon_name = entry.icon.clone();
+        } else if entry.bundle {
+            self.icon_name = "application-x-executable".into();
+        }
+        if !entry.name.is_empty() {
+            self.visible_name = entry.name.clone();
+        }
+        self.desktop_path = entry.path.clone();
+        if entry.should_show() || entry.bundle {
+            self.uninstalled = false;
+            self.missing = false;
+        }
+    }
+    fn show_missing_bundle(&mut self) {
+        self.uninstalled = true;
+        self.missing = true;
+    }
+}
+fn absolute_path(path: &str) -> PathBuf {
+    let p = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            v => out.push(v.as_os_str()),
+        }
+    }
+    out
+}
+fn window_icon(theme: &Theme, client: Option<&TaskWindow>, application: &str) -> String {
+    if let Some(client) = client
+        && !client.icon_file.is_empty()
+    {
+        return client.icon_file.clone();
+    }
+    let lower = application.to_lowercase();
+    if !lower.starts_with('/')
+        && theme_icon_path(&theme.icon_theme, &lower, BASE_ICON_SIZE, 1.).is_some()
+    {
+        return lower;
+    }
+    "application-x-executable".into()
+}
+pub struct DockModel {
+    this: Weak<Self>,
+    tasks: Rc<TaskManager>,
+    launcher: Rc<ApplicationLauncher>,
+    pins_path: PathBuf,
+    theme: RefCell<Theme>,
+    items: RefCell<Vec<DockItem>>,
+    loaded: Cell<bool>,
+    saved_pins: RefCell<Option<Option<Vec<String>>>>,
+    installed_timer: Rc<Timer>,
+    pins_job: RefCell<Job>,
+    subscriptions: RefCell<Vec<Subscription>>,
+    pub signals: ListModelSignals,
+    pub sections_changed: Signal<()>,
+    pub loaded_signal: Signal<()>,
+}
+impl DockModel {
+    pub fn new(
+        ev: &Rc<EventLoop>,
+        tasks: Rc<TaskManager>,
+        launcher: Rc<ApplicationLauncher>,
+        pins_path: PathBuf,
+        theme: Theme,
+    ) -> Rc<Self> {
+        let m = Rc::new_cyclic(|weak| Self {
+            this: weak.clone(),
+            tasks,
+            launcher,
+            pins_path,
+            theme: RefCell::new(theme),
+            items: RefCell::default(),
+            loaded: Cell::new(false),
+            saved_pins: RefCell::default(),
+            installed_timer: Timer::new(ev),
+            pins_job: RefCell::default(),
+            subscriptions: RefCell::default(),
+            signals: ListModelSignals::default(),
+            sections_changed: Signal::default(),
+            loaded_signal: Signal::default(),
+        });
+        m.installed_timer.set_single_shot(true);
+        m.installed_timer.on_timeout({
+            let weak = m.this.clone();
+            move |_| {
+                if let Some(m) = weak.upgrade() {
+                    m.check_installed();
+                }
+            }
+        });
+        m.subscriptions
+            .borrow_mut()
+            .push(m.tasks.ready_changed.connect({
+                let weak = m.this.clone();
+                move |_| {
+                    if let Some(m) = weak.upgrade() {
+                        m.load();
+                    }
+                }
+            }));
+        for signal in [
+            &m.tasks.application_added,
+            &m.tasks.application_removed,
+            &m.tasks.application_changed,
+        ] {
+            m.subscriptions.borrow_mut().push(signal.connect({
+                let weak = m.this.clone();
+                move |app| {
+                    if let Some(m) = weak.upgrade() {
+                        m.sync_application(&app);
+                    }
+                }
+            }));
+        }
+        m.subscriptions.borrow_mut().push(
+            m.tasks
+                .task_windows()
+                .signals()
+                .active_window_changed
+                .connect({
+                    let weak = m.this.clone();
+                    move |id| {
+                        if let Some(m) = weak.upgrade() {
+                            m.on_active_changed(id);
+                        }
+                    }
+                }),
+        );
+        m.subscriptions
+            .borrow_mut()
+            .push(m.tasks.application_source().changed().connect({
+                let weak = m.this.clone();
+                move |_| {
+                    if let Some(m) = weak.upgrade() {
+                        m.on_applications_changed();
+                    }
+                }
+            }));
+        let path = m.pins_path.clone();
+        let weak = m.this.clone();
+        let job = run_on_file_thread(
+            ev,
+            move || pinned_applications::load(&path),
+            move |saved| {
+                if let Some(m) = weak.upgrade() {
+                    m.saved_pins.replace(Some(saved));
+                    m.load();
+                }
+            },
+        );
+        drop(m.pins_job.replace(job));
+        m
+    }
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.get()
+    }
+    pub fn items(&self) -> Vec<DockItem> {
+        self.items.borrow().clone()
+    }
+    pub fn count(&self) -> i32 {
+        self.items.borrow().len() as i32
+    }
+    pub fn at(&self, row: i32) -> Option<DockItem> {
+        self.items.borrow().get(row as usize).cloned()
+    }
+    pub fn index_of(&self, id: &str) -> i32 {
+        self.items
+            .borrow()
+            .iter()
+            .position(|i| i.id == id)
+            .map_or(-1, |i| i as i32)
+    }
+    fn find_by_window(&self, id: u64) -> Option<DockItem> {
+        self.items
+            .borrow()
+            .iter()
+            .find(|i| i.windows.contains(&id))
+            .cloned()
+    }
+    fn find_by_desktop(&self, desktop_file: &str) -> (i32, Option<DesktopEntryPtr>) {
+        let found = self
+            .tasks
+            .application_source()
+            .by_path(Path::new(desktop_file))
+            .or_else(|| self.tasks.application_source().by_id(desktop_file));
+        let row = if let Some(entry) = &found {
+            self.index_of(&entry.id)
+        } else {
+            if !desktop_file.is_empty() {
+                let path = absolute_path(desktop_file);
+                let row = self.items.borrow().iter().position(|item| {
+                    !item.desktop_path.is_empty() && absolute_path(&item.desktop_path) == path
+                });
+                if let Some(row) = row {
+                    return (row as i32, None);
+                }
+            }
+            self.index_of(desktop_file)
+        };
+        (row, found)
+    }
+    pub fn pinned_count(&self) -> i32 {
+        self.items
+            .borrow()
+            .iter()
+            .filter(|item| item.fixed || item.is_pinned)
+            .count() as i32
+    }
+    pub fn first_movable_row(&self) -> i32 {
+        self.items
+            .borrow()
+            .iter()
+            .take_while(|item| item.fixed)
+            .count() as i32
+    }
+    fn changed(&self, row: i32) {
+        if row >= 0 && row < self.count() {
+            self.signals.data_changed.emit((row, row));
+            self.sections_changed.emit(());
+        }
+    }
+    fn load(&self) {
+        if self.loaded.get() || !self.tasks.is_ready() || self.saved_pins.borrow().is_none() {
+            return;
+        }
+        self.loaded.set(true);
+        let saved = self.saved_pins.borrow().clone().unwrap();
+        self.load_pins(saved);
+        for app in self.tasks.applications() {
+            self.sync_application(&app);
+        }
+        self.check_installed();
+        self.loaded_signal.emit(());
+    }
+    fn load_pins(&self, saved: Option<Vec<String>>) {
+        let mut items = vec![DockItem {
+            id: LAUNCHPAD_ID.into(),
+            icon_name: LAUNCHPAD_ID.into(),
+            visible_name: tr("Apps"),
+            fixed: true,
+            ..Default::default()
+        }];
+        let ids = saved.clone().unwrap_or_else(|| {
+            pinned_applications::defaults()
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        });
+        for id in &ids {
+            let entry = self.tasks.application_source().by_id(id);
+            let listed = items.iter().any(|item| item.id == *id);
+            let bundle = bundle_path(id);
+            if (entry.is_none() && bundle.is_none()) || listed {
+                continue;
+            }
+            let mut item = DockItem::default();
+            if let Some(entry) = entry {
+                item.update_from_entry(&entry);
+            } else if let Some(bundle) = bundle {
+                item.id = bundle.to_string_lossy().into_owned();
+                item.desktop_path = item.id.clone();
+                item.visible_name = bundle
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                item.show_missing_bundle();
+            }
+            item.is_pinned = true;
+            items.push(item);
+        }
+        let first = self.count();
+        let added = items.len() as i32;
+        self.items.borrow_mut().extend(items);
+        self.signals.rows_inserted.emit((first, added));
+        self.sections_changed.emit(());
+        if saved.is_some_and(|saved| ((added - 1) as usize) < saved.len()) {
+            self.save_pins();
+        }
+    }
+    fn save_pins(&self) {
+        let ids = self
+            .items
+            .borrow()
+            .iter()
+            .filter(|item| item.is_pinned)
+            .map(|item| item.id.clone())
+            .collect();
+        pinned_applications::save(self.pins_path.clone(), ids);
+    }
+    fn on_applications_changed(&self) {
+        if !self.loaded.get() || self.tasks.application_source().is_loading() {
+            return;
+        }
+        // Snapshot ids; lookup may synchronously notify another consumer.
+        let ids = self
+            .items
+            .borrow()
+            .iter()
+            .filter(|i| !i.fixed)
+            .map(|i| (i.id.clone(), i.windows.is_empty()))
+            .collect::<Vec<_>>();
+        for (id, empty) in ids {
+            let entry = if empty {
+                self.tasks.application_source().by_id(&id)
+            } else {
+                None
+            };
+            let row = self.index_of(&id);
+            if row < 0 {
+                continue;
+            }
+            if let Some(entry) = entry {
+                self.items.borrow_mut()[row as usize].update_from_entry(&entry);
+            }
+            self.changed(row);
+        }
+        let _ = self.installed_timer.start_with(UNINSTALL_GRACE);
+    }
+    fn check_installed(&self) {
+        if self.tasks.application_source().is_loading() {
+            return;
+        }
+        for row in (0..self.count()).rev() {
+            let Some(item) = self.at(row) else {
+                continue;
+            };
+            if item.fixed || item.desktop_path.is_empty() {
+                continue;
+            }
+            let entry = self
+                .tasks
+                .application_source()
+                .by_path(Path::new(&item.desktop_path))
+                .or_else(|| self.tasks.application_source().by_id(&item.id));
+            let bundle = bundle_path(&item.desktop_path).is_some();
+            let uninstalled = entry.as_ref().is_none_or(|e| !e.bundle && !e.should_show());
+            if item.uninstalled == uninstalled {
+                continue;
+            }
+            let row = self.index_of(&item.id);
+            if row < 0 {
+                continue;
+            }
+            if bundle && item.is_pinned {
+                if uninstalled {
+                    self.items.borrow_mut()[row as usize].show_missing_bundle();
+                } else if let Some(entry) = entry {
+                    self.items.borrow_mut()[row as usize].update_from_entry(&entry);
+                }
+                self.changed(row);
+                continue;
+            }
+            self.items.borrow_mut()[row as usize].uninstalled = uninstalled;
+            if uninstalled && item.is_pinned {
+                self.un_pin_at(row, self.pinned_count() - 1);
+            } else {
+                self.changed(row);
+            }
+        }
+    }
+    fn sync_application(&self, application: &str) {
+        if !self.loaded.get() {
+            return;
+        }
+        let windows = self.tasks.windows(application);
+        let row = self.index_of(application);
+        // Source branch without RunningApplications: runs iff a task has windows.
+        if windows.is_empty() {
+            let Some(item) = self.at(row) else {
+                return;
+            };
+            if item.fixed {
+                return;
+            }
+            if item.is_pinned {
+                let mut items = self.items.borrow_mut();
+                let item = &mut items[row as usize];
+                item.windows.clear();
+                item.running = false;
+                item.current_active = 0;
+                item.is_active = false;
+                drop(items);
+                self.changed(row);
+            } else {
+                self.items.borrow_mut().remove(row as usize);
+                self.signals.rows_removed.emit((row, 1));
+                self.sections_changed.emit(());
+            }
+            return;
+        }
+        let created = row < 0;
+        let mut item = self.at(row).unwrap_or_else(|| DockItem {
+            id: application.into(),
+            ..Default::default()
+        });
+        item.windows = windows;
+        item.running = true;
+        let active = self.tasks.task_windows().active_window();
+        let active_index = item.windows.iter().position(|id| *id == active);
+        item.is_active = active_index.is_some();
+        if let Some(index) = active_index {
+            item.current_active = index;
+        } else if item.current_active >= item.windows.len() {
+            item.current_active = 0;
+        }
+        if let Some(entry) = self.tasks.entry(application) {
+            item.update_from_entry(&entry);
+        } else if item.desktop_path.is_empty() {
+            let client = self.tasks.task_windows().window(item.windows[0]);
+            item.visible_name = client
+                .as_ref()
+                .filter(|c| !c.title.is_empty())
+                .map_or_else(|| application.to_owned(), |c| c.title.clone());
+            item.icon_name = window_icon(&self.theme.borrow(), client.as_ref(), application);
+        }
+        if created {
+            self.items.borrow_mut().push(item);
+            self.signals.rows_inserted.emit((self.count() - 1, 1));
+            self.sections_changed.emit(());
+        } else {
+            self.items.borrow_mut()[row as usize] = item;
+            self.changed(row);
+        }
+    }
+    fn on_active_changed(&self, window: u64) {
+        let count = self.count();
+        for row in 0..count {
+            let changed = {
+                let mut items = self.items.borrow_mut();
+                let Some(item) = items.get_mut(row as usize) else {
+                    continue;
+                };
+                let active = item.windows.iter().position(|id| *id == window);
+                if let Some(index) = active {
+                    item.current_active = index;
+                }
+                let changed = item.is_active != active.is_some();
+                item.is_active = active.is_some();
+                changed
+            };
+            if changed {
+                self.signals.data_changed.emit((row, row));
+            }
+        }
+    }
+    pub fn on_theme_changed(&self, theme: Theme) {
+        self.theme.replace(theme);
+        for row in 0..self.count() {
+            let Some(item) = self.at(row) else {
+                continue;
+            };
+            if !item.desktop_path.is_empty() || item.windows.is_empty() {
+                continue;
+            }
+            let client = self.tasks.task_windows().window(item.windows[0]);
+            let icon = window_icon(&self.theme.borrow(), client.as_ref(), &item.id);
+            if icon != item.icon_name {
+                self.items.borrow_mut()[row as usize].icon_name = icon;
+                self.signals.data_changed.emit((row, row));
+            }
+        }
+    }
+    pub fn retranslate(&self) {
+        let row = self.index_of(LAUNCHPAD_ID);
+        if row >= 0 {
+            self.items.borrow_mut()[row as usize].visible_name = tr("Apps");
+            self.changed(row);
+        }
+    }
+    pub fn icon_name_for_window(&self, window: u64) -> String {
+        if let Some(item) = self.find_by_window(window) {
+            return item.icon_name;
+        }
+        self.tasks
+            .task_windows()
+            .window(window)
+            .map_or_else(String::new, |client| {
+                window_icon(&self.theme.borrow(), Some(&client), &client.app_id)
+            })
+    }
+    pub fn app_id_for_window(&self, window: u64) -> String {
+        self.find_by_window(window)
+            .map_or_else(String::new, |item| item.id)
+    }
+    pub fn add_item(&self, desktop_file: &str) {
+        self.insert(desktop_file, self.count(), -1);
+    }
+    pub fn remove_item(&self, desktop_file: &str) {
+        let (row, _) = self.find_by_desktop(desktop_file);
+        if let Some(item) = self.at(row) {
+            self.un_pin(&item.id);
+        }
+    }
+    pub fn is_desktop_pinned(&self, desktop_file: &str) -> bool {
+        self.at(self.find_by_desktop(desktop_file).0)
+            .is_some_and(|item| item.is_pinned)
+    }
+    pub fn desktop_row(&self, desktop_file: &str) -> i32 {
+        let (row, entry) = self.find_by_desktop(desktop_file);
+        if row >= 0
+            && let Some(entry) = entry
+        {
+            self.items.borrow_mut()[row as usize].update_from_entry(&entry);
+            self.changed(row);
+        }
+        row
+    }
+    pub fn pin(&self, id: &str) {
+        let row = self.index_of(id);
+        if self.at(row).is_some_and(|i| !i.fixed && !i.is_pinned) {
+            self.pin_at(row, self.pinned_count());
+        }
+    }
+    pub fn un_pin(&self, id: &str) {
+        let row = self.index_of(id);
+        if self.at(row).is_some_and(|i| !i.fixed && i.is_pinned) {
+            self.un_pin_at(row, self.pinned_count() - 1);
+        }
+    }
+    fn un_pin_at(&self, from: i32, row: i32) {
+        if from < self.first_movable_row() || from >= self.count() {
+            return;
+        }
+        let (running, id) = {
+            let mut items = self.items.borrow_mut();
+            let item = &mut items[from as usize];
+            item.is_pinned = false;
+            (item.running, item.id.clone())
+        };
+        if !running {
+            self.items.borrow_mut().remove(from as usize);
+            self.signals.rows_removed.emit((from, 1));
+            self.sections_changed.emit(());
+        } else {
+            self.move_item(from, row.clamp(self.pinned_count(), self.count() - 1));
+            self.changed(self.index_of(&id));
+        }
+        self.save_pins();
+    }
+    pub fn pin_at(&self, from: i32, row: i32) -> bool {
+        if from < self.first_movable_row() || from >= self.count() {
+            return false;
+        }
+        let item = self.at(from).unwrap();
+        if item.desktop_path.is_empty() || item.uninstalled {
+            return false;
+        }
+        let end = self.pinned_count() - i32::from(item.is_pinned);
+        self.items.borrow_mut()[from as usize].is_pinned = true;
+        self.move_item(
+            from,
+            row.clamp(self.first_movable_row(), self.first_movable_row().max(end)),
+        );
+        self.changed(self.index_of(&item.id));
+        self.save_pins();
+        true
+    }
+    pub fn move_row(&self, from: i32, to: i32, commit: bool) {
+        let first = self.first_movable_row();
+        let count = self.count();
+        if from < first || from >= count || to < first || to >= count {
+            return;
+        }
+        let boundary = self.pinned_count();
+        let pinned = self.at(from).unwrap().is_pinned;
+        if pinned != (to < boundary) {
+            if commit && !pinned {
+                self.pin_at(from, to);
+            }
+            return;
+        }
+        self.move_item(from, to);
+    }
+    fn move_item(&self, from: i32, to: i32) {
+        if from == to || from < 0 || to < 0 || from >= self.count() || to >= self.count() {
+            return;
+        }
+        let mut items = self.items.borrow_mut();
+        if items[from as usize].fixed || items[to as usize].fixed {
+            return;
+        }
+        let item = items.remove(from as usize);
+        items.insert(to as usize, item);
+        drop(items);
+        self.signals.row_moved.emit((from, to));
+        self.sections_changed.emit(());
+    }
+    pub fn drop_application(&self, id: &str, row: i32, pinned: bool) -> bool {
+        let from = self.index_of(id);
+        let Some(item) = self.at(from) else {
+            return false;
+        };
+        if item.fixed || (item.is_pinned && !pinned) {
+            return false;
+        }
+        let to = if from < row { row - 1 } else { row };
+        if pinned {
+            if item.desktop_path.is_empty() {
+                return false;
+            }
+            self.pin_at(from, to);
+        } else {
+            self.move_item(from, to.clamp(self.pinned_count(), self.count() - 1));
+            self.save_pins();
+        }
+        true
+    }
+    pub fn insert(&self, desktop_file: &str, row: i32, existing_row: i32) -> bool {
+        let (mut existing, entry) = self.find_by_desktop(desktop_file);
+        if existing_row >= 0 {
+            if existing_row < self.first_movable_row() || existing_row >= self.count() {
+                return false;
+            }
+            existing = existing_row;
+        }
+        let row = row.clamp(
+            self.first_movable_row(),
+            self.first_movable_row().max(self.pinned_count()),
+        );
+        if existing >= 0 {
+            if let Some(entry) = entry {
+                self.items.borrow_mut()[existing as usize].update_from_entry(&entry);
+            }
+            return self.pin_at(existing, if existing < row { row - 1 } else { row });
+        }
+        let Some(entry) = entry else {
+            return false;
+        };
+        let mut item = DockItem::default();
+        item.update_from_entry(&entry);
+        item.is_pinned = true;
+        self.items.borrow_mut().insert(row as usize, item);
+        self.signals.rows_inserted.emit((row, 1));
+        self.sections_changed.emit(());
+        self.save_pins();
+        true
+    }
+    pub fn launcher(&self) -> &Rc<ApplicationLauncher> {
+        &self.launcher
+    }
+}

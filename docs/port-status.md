@@ -2185,3 +2185,13 @@ remain separate. No active user process is examined by the tests.
 
 No real GUI app, session bus or user configuration is modified by these
 tests. Concrete DockModel and native runtime integration remain distinct.
+
+## Stage 156 — Source Dock model with actual tasks and registry
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_model.cpp/.h (data, load, group, install checks and ordering) | src/shell/dock/dock_model.rs | Original DockItem state, fixed Launchpad, missing/duplicate/default pin handling, asynchronous saved-pin and registry readiness gates, actual TaskManager and RegistryApplications, window icon/title/active state and removal, missing bundle preservation, source 3s uninstall grace, pin/unpin, window/running grouping, reorder/drop/insert with section signals and persisted order. The source optional RunningApplications is absent in this stage. Explicit Theme input matches future host theme notifications. |
+| tests/shell/dock_test.cpp (model subsets) | tests/dock_model.rs | Source pin load and defaults, disappearing/reappearing bundle retained, pin/move/drop/insert order, actual window group/active/icon/removal state. All registry and pin files temporary. |
+
+Click/launch/quit and MIME actions, optional windowless running applications,
+native DockHost and live theme notification are separate.
