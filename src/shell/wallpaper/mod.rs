@@ -2,3 +2,5 @@
 pub mod bar_backdrop;
 
 pub mod wallpaper_cache_files;
+
+pub mod wallpaper_cache;

@@ -858,3 +858,68 @@ fn source_wallpaper_gradient_native_pixels_and_mapped_height() {
     let clear = renderer.capture_frame(|r| scene.render(r));
     assert_eq!(clear.pixel(2, 0), 0xffffffff);
 }
+
+#[test]
+fn source_wallpaper_decode_after_native_upload_keeps_shared_picture_identity() {
+    use lawn_compositor::shell::wallpaper::wallpaper_cache::WallpaperCache;
+    use lawn_toolkit::base::{event_loop::EventLoop, uuid::Uuid};
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp =
+        Temp(std::env::temp_dir().join(format!("lawn-wallpaper-gpu-cache-{}", Uuid::generate())));
+    fs::create_dir(&temp.0).unwrap();
+    let path = temp.0.join("wallpaper.png");
+    let mut image = Bitmap::new(32, 24, Format::Argb32Premultiplied);
+    image.fill(0xff203040);
+    assert!(image.save_png(&path));
+    let ev = EventLoop::new().unwrap();
+    let cache = WallpaperCache::new(&ev, temp.0.join("cache"));
+    let size = Size::new(16, 12);
+    let until = |condition: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            ev.dispatch().unwrap();
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let fetched = Rc::new(RefCell::new(None));
+    let _request = cache
+        .load_picture(&path, size, 3, {
+            let fetched = fetched.clone();
+            move |p| {
+                fetched.replace(p);
+            }
+        })
+        .unwrap();
+    until(&|| fetched.borrow().is_some());
+    let picture = fetched.borrow().as_ref().unwrap().clone();
+    assert_eq!(cache.memory(), (1, 16 * 12 * 4));
+    let (_context, _target, mut renderer) = native_renderer(Size::new(16, 16));
+    assert!(picture.texture(&mut renderer).is_some());
+    assert!(picture.image().is_null());
+    assert_eq!(cache.memory(), (0, 0));
+    let decoded = Rc::new(RefCell::new(Bitmap::default()));
+    let _request = cache
+        .load(&path, size, {
+            let decoded = decoded.clone();
+            move |image| {
+                decoded.replace(image);
+            }
+        })
+        .unwrap();
+    until(&|| !decoded.borrow().is_null());
+    assert_eq!(decoded.borrow().pixel(3, 3), 0xff203040);
+    assert!(Rc::ptr_eq(&picture, &cache.cached(&path, size).unwrap()));
+    assert!(picture.image().is_null());
+    assert_eq!(cache.memory(), (0, 0));
+    assert_eq!(picture.bar_rows(), 3);
+}

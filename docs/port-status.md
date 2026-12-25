@@ -2397,3 +2397,14 @@ integration remain separate; no physical GPU or live session claims.
 
 Source in-memory shared picture cache, weak asynchronous request ownership,
 shown/expiry policy and live Wallpaper component are still separate.
+
+## Stage 174 — Source shared wallpaper cache, asynchronous request lifetime and expiry
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/wallpaper/wallpaper_cache.cpp/.h (load, loadPicture, request, finish) | src/shell/wallpaper/wallpaper_cache.rs | Original path/device-size in-flight sharing using actual Toolkit ThreadPool/Job and weak request handles; synchronous cache hits; decode-only picture gets its strip on image request; last requested barRows governs shared strip; callbacks run after job removal, dropped handle suppresses only callback. |
+| src/shell/wallpaper/wallpaper_cache.cpp/.h (cached, memory, setShown, trimPictures, scheduleExpiry) | src/shell/wallpaper/wallpaper_cache.rs | Source MRU order, holds two unshown or shown plus one, native single-shot 60 second expiry, actual decoded byte accounting, shown pins. Existing picture remains after GPU upload and a new decode alone cannot replace it. |
+| Native shared cache regressions | src/shell/wallpaper/wallpaper_cache.rs; tests/surface_texture.rs | Actual shared Toolkit Bitmap backing identity, weak callback cancellation, last strip height, synchronous hits, MRU and shown/expiry; real Mesa upload discards original decode and a new decode returns actual pixels while retaining original scene picture identity. |
+
+Disk format/decoding from Stage 173 and actual native scene pictures from
+Stage 172 are reused. The live Wallpaper output/settings owner is next.
