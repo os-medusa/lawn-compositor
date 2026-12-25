@@ -3197,3 +3197,16 @@ remains unverified.
 
 The native owner and startup/hotplug fallback remain pending. Physical
 KMS and HDR display verification requires a real GPU.
+
+## Stage 240 — Native display runtime owner
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (configure delegate, initial topology, Night Light and session observer) | src/display/native_display_controller.rs; display_topology_coordinator.rs | Own the actual native backend, source exact configuration and power callbacks, display configuration controller, Night Light timer and session observer, and native Wayland global owners; reuse the source topology candidate. |
+| Source updateLitViews / updateOutputColorModes | src/display/native_output_publisher.rs | Separate color/power refresh from layout publication; retry busy scene through source event loop; stable native globals on HDR change. |
+| Source native rollback failure | src/display/native_exact_configuration.rs | Unpublish stale applied configuration when the native rollback fails. |
+
+The initial exact request is integrated but automatic recovery fallback,
+new native resource allocation and topology reprobe are pending. This
+owner is not yet connected to a complete compositor executable. The
+color-management protocol and physical DRM remain unverified.

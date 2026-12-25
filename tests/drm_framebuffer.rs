@@ -4823,7 +4823,10 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         .update(|d| d.set_hdr_metadata(Some(9)))
         .unwrap();
     assert!(native_scanout_formats(&manager, &bound).is_empty());
-    publisher.publish().unwrap();
+    let single_globals = publisher.globals();
+    publisher.refresh_power_color().unwrap();
+    assert_eq!(publisher.globals(), single_globals);
+    assert_eq!(publisher.output_global(), original_globals[0]);
     assert_eq!(
         bound.models()[0].color_description.transfer,
         lawn_compositor::render::color_description::ColorTransfer::Pq

@@ -16,6 +16,7 @@ pub mod hdr_state;
 pub mod mirror_transform;
 pub mod native_configuration;
 pub mod native_discovery;
+pub mod native_display_controller;
 pub mod native_display_delegate;
 pub mod native_exact_configuration;
 pub mod native_hdr_runtime;

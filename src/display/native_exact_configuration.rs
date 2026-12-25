@@ -325,6 +325,9 @@ impl NativeColorPowerPolicy {
                     .filter(|state| result.failed_device.as_ref() == Some(&state.device_path))
                     .map(|state| state.id.clone())
                     .collect();
+                if result.status == DrmCommitStatus::RollbackFailed {
+                    manager.clear_applied(hardware.topology_generation);
+                }
                 let code = match result.status {
                     DrmCommitStatus::RollbackFailed => RevertFailed,
                     DrmCommitStatus::TestFailed | DrmCommitStatus::TransferUnavailable => {

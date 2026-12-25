@@ -5,14 +5,14 @@
 //! native global through an unpublished/empty recovery baseline.
 use super::{
     display_manager::DisplayManager,
-    display_types::{DisplayId, DisplayRotation},
+    display_types::{AppliedConfiguration, DisplayId, DisplayRotation},
     native_exact_configuration::NativeColorPowerPolicy,
     native_initial_outputs::NativeInitialOutputs,
 };
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
-        output::{OutputTransform, OutputView},
+        output::{Output, OutputTransform, OutputView},
     },
     core::scene_sync::SceneSync,
     cursor::cursor::Cursor,
@@ -22,7 +22,10 @@ use crate::{
     },
     scene::scene::Scene,
     wayland::{
-        protocols::{ProtocolState, wl_output::OutputId},
+        protocols::{
+            ProtocolState,
+            wl_output::{OutputId, OutputRegistry},
+        },
         server::Server,
     },
     wm::window_manager::WindowManager,
@@ -68,6 +71,7 @@ pub struct NativeOutputPublisher {
     globals: RefCell<Vec<Option<OutputId>>>,
     primary_global: Cell<Option<OutputId>>,
     pending: Cell<bool>,
+    refresh_pending: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
 }
 impl NativeOutputPublisher {
@@ -91,6 +95,7 @@ impl NativeOutputPublisher {
             globals: RefCell::new(vec![None; count]),
             primary_global: Cell::new(None),
             pending: Cell::new(false),
+            refresh_pending: Cell::new(false),
             last_error: RefCell::default(),
         });
         let weak = Rc::downgrade(&this);
@@ -130,14 +135,12 @@ impl NativeOutputPublisher {
             }
         }
     }
-    pub fn publish(&self) -> io::Result<()> {
-        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
-        if !self.compositor.can_mutate_now() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        let (registry, resources) =
-            server.with_state(|state| (state.outputs.clone(), state.surface_resources.clone()))?;
-        let applied = self.manager.applied();
+    fn update_lit_and_colors(
+        &self,
+        server: &Server<ProtocolState>,
+        registry: &OutputRegistry,
+        applied: Option<&AppliedConfiguration>,
+    ) -> io::Result<Vec<Output>> {
         let policy = self
             .policy
             .try_borrow()
@@ -184,8 +187,6 @@ impl NativeOutputPublisher {
             })
             .collect::<io::Result<Vec<_>>>()?;
         self.compositor.mutate(|tree| tree.set_unlit_views(unlit))?;
-        self.scene_sync.set_updating_output(true);
-        let _publishing = ScopeGuard::new(|| self.scene_sync.set_updating_output(false));
         // Source updateOutputColorModes precedes layout changes. The one
         // cloned logical global reports the encoding common to all heads.
         for index in 0..models.len() {
@@ -215,6 +216,54 @@ impl NativeOutputPublisher {
                 }
             }
         }
+        Ok(models)
+    }
+    /// Source power/transport changes update effective color and lit views
+    /// without re-announcing an unrelated native output global.
+    pub fn refresh_power_color(&self) -> io::Result<()> {
+        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        if !self.compositor.can_mutate_now() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let registry = server.with_state(|state| state.outputs.clone())?;
+        let applied = self.manager.applied();
+        self.update_lit_and_colors(&server, &registry, applied.as_ref())?;
+        self.outputs
+            .update_cursor_targets(&self.manager, &self.cursor);
+        Ok(())
+    }
+    /// Coalesce a power/color-only publication if the source scene is busy.
+    pub fn request_power_color_refresh(&self) {
+        match self.refresh_power_color() {
+            Ok(()) => {
+                self.last_error.replace(None);
+            }
+            Err(error) => {
+                let retry = error.kind() == io::ErrorKind::WouldBlock;
+                self.last_error.replace(Some(error));
+                if retry && !self.refresh_pending.replace(true) {
+                    let weak = self.this.clone();
+                    self.event_loop.post(move |_| {
+                        if let Some(this) = weak.upgrade() {
+                            this.refresh_pending.set(false);
+                            this.request_power_color_refresh();
+                        }
+                    });
+                }
+            }
+        }
+    }
+    pub fn publish(&self) -> io::Result<()> {
+        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        if !self.compositor.can_mutate_now() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let (registry, resources) =
+            server.with_state(|state| (state.outputs.clone(), state.surface_resources.clone()))?;
+        let applied = self.manager.applied();
+        self.scene_sync.set_updating_output(true);
+        let _publishing = ScopeGuard::new(|| self.scene_sync.set_updating_output(false));
+        let mut models = self.update_lit_and_colors(&server, &registry, applied.as_ref())?;
         let Some(applied) = applied else {
             // Source unpublished is not removed: keep native globals until
             // reprobe replaces them, but the desktop and cursor go dark.
