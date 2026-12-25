@@ -2035,3 +2035,16 @@ visual is asserted by these material tests.
 Actual Control Center/OSD component windows must supply their native Toolkit
 FrameClients (as the source window supplies its FrameClient); the full
 embedded shell host and live interactive display remain separate.
+
+## Stage 142 — Source Dock metrics, magnification and slot presentation
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_metrics.h | src/shell/dock/dock_metrics.rs | Original integer icon scaling, gaps, paddings, dot area, thickness, bounce, end room, length and fractional drawn-metric interpolation. |
+| src/shell/dock/dock_magnification.cpp/.h | src/shell/dock/dock_magnification.rs | Exact continuous integrated cosine-displacement profile, source peak/3.5-slot radius, tracked/held/suppressed/fade state and closed-form damped focus spring, original one-frame cap using the same DockPresentation constant. |
+| src/shell/dock/dock_presentation.cpp/.h | src/shell/dock/dock_presentation.rs | Original keyed rows, leaving entries, separate cell/gap/appearance tweens, slot removal/placeholder and pinned gap, dropped icon settling, source pitch/section resize, delayed reveal and opening easing, per-window actual Toolkit FrameClients with weak lifetime and callback on final removal. |
+| tests/shell/dock_magnification_test.cpp; tests/shell/shell_components_test.cpp (standalone presentation cases) | tests/dock_magnification.rs; tests/dock_presentation.rs | All twelve source magnification cases plus metrics, three source standalone presentation timing/removal/reveal cases and a real frame registry drag/resize contract. |
+
+The concrete DockWindow/DockIcon views, settings/model and shell input/scene
+registration are separate. These tests exercise the source geometry and
+actual frame-client registration, not a live Dock window.

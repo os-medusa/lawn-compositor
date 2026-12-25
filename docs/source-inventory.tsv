@@ -457,13 +457,13 @@ src/shell/dock/dock.cpp	pending	-
 src/shell/dock/dock.h	pending	-
 src/shell/dock/dock_icon.cpp	pending	-
 src/shell/dock/dock_icon.h	pending	-
-src/shell/dock/dock_magnification.cpp	pending	-
-src/shell/dock/dock_magnification.h	pending	-
-src/shell/dock/dock_metrics.h	pending	-
+src/shell/dock/dock_magnification.cpp	ported	src/shell/dock/dock_magnification.rs — exact source continuous displacement and tracking/held/spring state
+src/shell/dock/dock_magnification.h	ported	src/shell/dock/dock_magnification.rs — original magnification and magnifier APIs
+src/shell/dock/dock_metrics.h	ported	src/shell/dock/dock_metrics.rs — source metrics and drawn interpolation
 src/shell/dock/dock_model.cpp	pending	-
 src/shell/dock/dock_model.h	pending	-
-src/shell/dock/dock_presentation.cpp	pending	-
-src/shell/dock/dock_presentation.h	pending	-
+src/shell/dock/dock_presentation.cpp	ported	src/shell/dock/dock_presentation.rs — source keyed rows, cells/gaps/appearance, drag/placeholder/resize/reveal and native Toolkit FrameClients
+src/shell/dock/dock_presentation.h	ported	src/shell/dock/dock_presentation.rs — original presentation state, tweens and source frame registry
 src/shell/dock/dock_settings.cpp	pending	-
 src/shell/dock/dock_settings.h	pending	-
 src/shell/dock/dock_tooltip.cpp	pending	-
@@ -1048,7 +1048,7 @@ tests/shell/clipboard_picker_test.cpp	pending	-
 tests/shell/controlcenter_layout_test.cpp	pending	-
 tests/shell/controlcenter_test.cpp	pending	-
 tests/shell/dbus_test_client.h	pending	-
-tests/shell/dock_magnification_test.cpp	pending	-
+tests/shell/dock_magnification_test.cpp	ported	tests/dock_magnification.rs — all twelve source tests plus dock metrics
 tests/shell/dock_test.cpp	pending	-
 tests/shell/fake_control_center_services.h	pending	-
 tests/shell/glass_presence_test.cpp	ported	tests/glass_presence.rs — all 5 source tests plus actual frame registration, reversal and deferred stale-gone checks
@@ -1064,7 +1064,7 @@ tests/shell/notification_view_test.cpp	pending	-
 tests/shell/screenshot_test.cpp	pending	-
 tests/shell/secret_prompts_test.cpp	pending	-
 tests/shell/shell_common_test.cpp	pending	-
-tests/shell/shell_components_test.cpp	pending	-
+tests/shell/shell_components_test.cpp	partial	tests/dock_presentation.rs — source standalone leaving-icon, final removal notification and new reveal timing, actual frame registry drag/resize; concrete shell component view integration pending
 tests/shell/shell_style_components_test.cpp	pending	-
 tests/shell/shell_style_test.cpp	ported	tests/shell_style.rs — all seven original source test cases and additional exact quantization/media/path/generation
 tests/shell/shell_test_util.h	pending	-
