@@ -413,8 +413,8 @@ src/shell/common/count_badge.cpp	pending	-
 src/shell/common/count_badge.h	pending	-
 src/shell/common/file_theme_icon.cpp	pending	-
 src/shell/common/file_theme_icon.h	pending	-
-src/shell/common/file_thread.cpp	pending	-
-src/shell/common/file_thread.h	pending	-
+src/shell/common/file_thread.cpp	ported	src/shell/common/file_thread.rs — original serial worker using Toolkit ThreadPool, wait barrier and shared settings writes
+src/shell/common/file_thread.h	ported	src/shell/common/file_thread.rs — source worker/run/barrier/write APIs
 src/shell/common/list_model.h	pending	-
 src/shell/common/mime_icons.cpp	pending	-
 src/shell/common/mime_icons.h	pending	-
@@ -464,8 +464,8 @@ src/shell/dock/dock_model.cpp	pending	-
 src/shell/dock/dock_model.h	pending	-
 src/shell/dock/dock_presentation.cpp	ported	src/shell/dock/dock_presentation.rs — source keyed rows, cells/gaps/appearance, drag/placeholder/resize/reveal and native Toolkit FrameClients
 src/shell/dock/dock_presentation.h	ported	src/shell/dock/dock_presentation.rs — original presentation state, tweens and source frame registry
-src/shell/dock/dock_settings.cpp	pending	-
-src/shell/dock/dock_settings.h	pending	-
+src/shell/dock/dock_settings.cpp	ported	src/shell/dock/dock_settings.rs — async source defaults/notification/persistence and independent delayed saves using Toolkit
+src/shell/dock/dock_settings.h	ported	src/shell/dock/dock_settings.rs — source Dock settings and signal APIs
 src/shell/dock/dock_tooltip.cpp	pending	-
 src/shell/dock/dock_tooltip.h	pending	-
 src/shell/dock/dock_window.cpp	pending	-
@@ -1049,7 +1049,7 @@ tests/shell/controlcenter_layout_test.cpp	pending	-
 tests/shell/controlcenter_test.cpp	pending	-
 tests/shell/dbus_test_client.h	pending	-
 tests/shell/dock_magnification_test.cpp	ported	tests/dock_magnification.rs — all twelve source tests plus dock metrics
-tests/shell/dock_test.cpp	pending	-
+tests/shell/dock_test.cpp	partial	tests/dock_settings.rs — source settings defaults, signals, shared writes, magnification size and delayed saves; Dock D-Bus/model/view integration pending
 tests/shell/fake_control_center_services.h	pending	-
 tests/shell/glass_presence_test.cpp	ported	tests/glass_presence.rs — all 5 source tests plus actual frame registration, reversal and deferred stale-gone checks
 tests/shell/launchpad_test.cpp	pending	-

@@ -2048,3 +2048,14 @@ embedded shell host and live interactive display remain separate.
 The concrete DockWindow/DockIcon views, settings/model and shell input/scene
 registration are separate. These tests exercise the source geometry and
 actual frame-client registration, not a live Dock window.
+
+## Stage 143 — Source shell file thread and persisted Dock settings
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/common/file_thread.cpp/.h | src/shell/common/file_thread.rs | Original serial file worker using the existing Toolkit ThreadPool with one worker, native main-loop result delivery and cancellation, wait barrier, and fresh shared Settings read/write so components do not overwrite each other's keys. |
+| src/shell/dock/dock_settings.cpp/.h | src/shell/dock/dock_settings.rs | Original async load with immediate defaults, write absent keys, source ready-before-field notification order, direction/style/visibility/minimize effect and tint handling, independent 300ms icon and magnification saves via Toolkit Timer, shared file ordering. Unknown stored direction/visibility discriminants remain explicit instead of invalid Rust enum values. |
+| tests/shell/dock_test.cpp (settings subset) | tests/dock_settings.rs | Isolated source defaults and ready load/write, field signals and cross-component key retention, source magnification independent of icon size and delayed persistence. |
+
+Dock D-Bus export, model, concrete views and production host registration
+remain separate. Tests use only temporary settings files.

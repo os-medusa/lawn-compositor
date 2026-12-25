@@ -10,3 +10,5 @@ pub mod shell_style;
 pub mod glass_presence;
 
 pub mod dock;
+
+pub mod common;
