@@ -2660,3 +2660,15 @@ The port therefore reuses its underlying native library and the existing
 Toolkit event loop instead of introducing a second backend/event loop.
 Actual hardware notifications and backend registration remain unverified;
 no device nodes were opened or hotplug events synthesized on the user's system.
+
+## Stage 194 — Source native DRM cursor double buffering
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_cursor.h/.cpp | src/backend/drm/drm_cursor.rs | Original retained two mapped buffers, clear full pitch/allocation, copy stride-aware premultiplied ARGB, RGB tint without changing alpha, hotspot positioning, first-image previous-master behavior, duplicate suppression, flip-aware newest-image/move coalescing and driver-rejection composited fallback. Safe checks for malformed pixel slices/stride. |
+| src/backend/drm/drm_device_api.h and drm_device.cpp (cursor capability and operations) | src/backend/drm/drm_device_api.rs; dumb_buffer.rs | Native Smithay drm-rs capability query and existing drm-ffi cursor2/legacy operations; caps default to 64 and clamp to 256; Nvidia pending-flip quirk, cursor2 fallback only on EINVAL/ENOSYS. Reuse existing dumb allocation with retained RAII mapping for cursor buffers. |
+| tests/hardware_cursor_test.cpp (DrmCursor backend cases) | tests/drm_cursor.rs; drm_device_api unit test | All backend source cursor cases, safe malformed slices and pitch padding, native error-code fallback. Test mappings/device callbacks are synthetic. |
+
+The higher-level cursor object, scene sink, output cursor routing, fractional
+scale and lock-session cursor integration are distinct source modules. No
+physical cursor plane, DRM master, or real display hardware was changed.

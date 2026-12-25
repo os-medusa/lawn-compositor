@@ -7,12 +7,12 @@
 
 //! Original atomic property collection. Convert to the tested drm-rs builder
 //! used by Smithay for native requests without a page-flip user-data token.
-use super::dumb_buffer::{DumbBufferStorage, allocate_native};
+use super::dumb_buffer::{DumbBufferStorage, allocate_native, allocate_native_mapped};
 use super::gbm_import::{NativeSharedGbm, SharedGbmDevice};
 use crate::render::sync_fence::SyncFence;
-use lawn_toolkit::base::geometry::Size;
+use lawn_toolkit::base::geometry::{Point, Size};
 use smithay::reexports::drm::control::{atomic::AtomicModeReq, from_u32};
-use std::{io, num::NonZeroU32};
+use std::{cell::Cell, io, num::NonZeroU32};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtomicProperty {
@@ -185,17 +185,77 @@ pub trait DrmFramebufferDevice {
     }
 }
 
+/// The cursor subset of the source DrmDeviceApi. Native storage and
+/// cursor2/legacy fallback remain with the same actual device owner.
+pub trait DrmCursorDevice {
+    fn max_cursor_size(&self) -> Size;
+    fn cursor_waits_for_flips(&self) -> bool;
+    fn create_cursor_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>>;
+    fn set_cursor(&self, crtc_id: u32, handle: u32, size: Size, hotspot: Point) -> bool;
+    fn move_cursor(&self, crtc_id: u32, position: Point) -> bool;
+}
+struct CursorCapabilities {
+    size: Size,
+    waits_for_flips: bool,
+    has_cursor2: Cell<bool>,
+}
+impl CursorCapabilities {
+    fn query(device: &impl smithay::reexports::drm::control::Device) -> Self {
+        use smithay::reexports::drm::DriverCapability;
+        let width = device
+            .get_driver_capability(DriverCapability::CursorWidth)
+            .unwrap_or(64)
+            .min(256) as i32;
+        let height = device
+            .get_driver_capability(DriverCapability::CursorHeight)
+            .unwrap_or(64)
+            .min(256) as i32;
+        let waits_for_flips = device
+            .get_driver()
+            .is_ok_and(|driver| driver.name() == "nvidia-drm");
+        Self {
+            size: Size::new(width, height),
+            waits_for_flips,
+            has_cursor2: Cell::new(true),
+        }
+    }
+    fn set_with_fallback(
+        &self,
+        mut cursor2: impl FnMut() -> io::Result<()>,
+        legacy: impl FnOnce() -> io::Result<()>,
+    ) -> bool {
+        if self.has_cursor2.get() {
+            match cursor2() {
+                Ok(()) => return true,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::ENOSYS)
+                    ) =>
+                {
+                    self.has_cursor2.set(false)
+                }
+                Err(_) => return false,
+            }
+        }
+        legacy().is_ok()
+    }
+}
+
 /// Uses the actual Smithay DRM reexport and accepts a Smithay DrmDeviceFd.
 /// Construct for either the unshared file or the original renderer-shared GBM device.
 pub struct NativeDrmDevice<D: smithay::reexports::drm::control::Device> {
     device: D,
     shared_gbm: Option<Box<dyn SharedGbmDevice>>,
+    cursor: CursorCapabilities,
 }
 impl<D: smithay::reexports::drm::control::Device> NativeDrmDevice<D> {
     pub fn new_unshared(device: D) -> Self {
+        let cursor = CursorCapabilities::query(&device);
         Self {
             device,
             shared_gbm: None,
+            cursor,
         }
     }
 }
@@ -207,7 +267,53 @@ impl<D: smithay::reexports::drm::control::Device + Clone + 'static>
     pub fn new_shared_gbm(device: smithay::reexports::gbm::Device<D>) -> Self {
         let shared_gbm =
             Some(Box::new(NativeSharedGbm::new(device.clone())) as Box<dyn SharedGbmDevice>);
-        Self { device, shared_gbm }
+        let cursor = CursorCapabilities::query(&device);
+        Self {
+            device,
+            shared_gbm,
+            cursor,
+        }
+    }
+}
+#[allow(deprecated)] // Source uses legacy cursor2 and cursor ioctls, not an atomic plane redesign.
+impl<D: smithay::reexports::drm::control::Device> DrmCursorDevice for NativeDrmDevice<D> {
+    fn max_cursor_size(&self) -> Size {
+        self.cursor.size
+    }
+    fn cursor_waits_for_flips(&self) -> bool {
+        self.cursor.waits_for_flips
+    }
+    fn create_cursor_buffer(&self, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
+        allocate_native_mapped(self.device.as_fd(), size)
+    }
+    fn set_cursor(&self, crtc_id: u32, handle: u32, size: Size, hotspot: Point) -> bool {
+        self.cursor.set_with_fallback(
+            || {
+                drm_ffi::mode::set_cursor2(
+                    self.device.as_fd(),
+                    crtc_id,
+                    handle,
+                    size.width as u32,
+                    size.height as u32,
+                    hotspot.x,
+                    hotspot.y,
+                )
+                .map(|_| ())
+            },
+            || {
+                drm_ffi::mode::set_cursor(
+                    self.device.as_fd(),
+                    crtc_id,
+                    handle,
+                    size.width as u32,
+                    size.height as u32,
+                )
+                .map(|_| ())
+            },
+        )
+    }
+    fn move_cursor(&self, crtc_id: u32, position: Point) -> bool {
+        drm_ffi::mode::move_cursor(self.device.as_fd(), crtc_id, position.x, position.y).is_ok()
     }
 }
 impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for NativeDrmDevice<D> {
@@ -447,5 +553,46 @@ mod native {
                 return false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_capability_tests {
+    use super::*;
+    #[test]
+    fn source_cursor2_fallback_is_sticky_only_for_einval_or_enosys() {
+        for errno in [libc::EINVAL, libc::ENOSYS] {
+            let cap = CursorCapabilities {
+                size: Size::new(64, 64),
+                waits_for_flips: false,
+                has_cursor2: Cell::new(true),
+            };
+            let legacy = Cell::new(0);
+            assert!(cap.set_with_fallback(
+                || Err(io::Error::from_raw_os_error(errno)),
+                || {
+                    legacy.set(legacy.get() + 1);
+                    Ok(())
+                }
+            ));
+            assert!(cap.set_with_fallback(
+                || panic!("cursor2 should be disabled"),
+                || {
+                    legacy.set(legacy.get() + 1);
+                    Ok(())
+                }
+            ));
+            assert_eq!(legacy.get(), 2);
+        }
+        let cap = CursorCapabilities {
+            size: Size::new(64, 64),
+            waits_for_flips: false,
+            has_cursor2: Cell::new(true),
+        };
+        assert!(!cap.set_with_fallback(
+            || Err(io::Error::from_raw_os_error(libc::EBUSY)),
+            || panic!("other errors never fall back")
+        ));
+        assert!(cap.set_with_fallback(|| Ok(()), || panic!("native success no fallback")));
     }
 }

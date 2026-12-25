@@ -67,11 +67,11 @@ src/backend/drm/drm_commit_coordinator.cpp	ported	src/backend/drm/drm_commit_coo
 src/backend/drm/drm_commit_coordinator.h	ported	src/backend/drm/drm_commit_coordinator.rs — original statuses and diagnostic strings
 src/backend/drm/drm_configuration_planner.cpp	ported	src/backend/drm/drm_configuration_planner.rs — original preferred route search and unit-capacity maximum subset
 src/backend/drm/drm_configuration_planner.h	ported	src/backend/drm/drm_configuration_planner.rs — original CRTC/connector/plane contract
-src/backend/drm/drm_cursor.cpp	pending	-
-src/backend/drm/drm_cursor.h	pending	-
+src/backend/drm/drm_cursor.cpp	ported	src/backend/drm/drm_cursor.rs — original retained double mapped buffers, ARGB tint/hotspot, deduplication, deferred waiting-driver flips, hide and lifetime; native device cursor2/legacy adapter, hardware verification pending
+src/backend/drm/drm_cursor.h	ported	src/backend/drm/drm_cursor.rs — original retained double mapped buffers, ARGB tint/hotspot, deduplication, deferred waiting-driver flips, hide and lifetime; native device cursor2/legacy adapter, hardware verification pending
 src/backend/drm/drm_device.cpp	partial	src/backend/drm/drm_device_api.rs — native PRIME/GEM/AddFB2/CLOSEFB/RMFB and shared GBM device; atomic commit/release fence and native dumb buffer; full device pending
 src/backend/drm/drm_device.h	pending	-
-src/backend/drm/drm_device_api.h	partial	src/backend/drm/drm_device_api.rs — atomic property collection/native builder and shared GBM/unshared PRIME device contract; native atomic commit token/out-fence and dumb buffer; full device pending
+src/backend/drm/drm_device_api.h	partial	src/backend/drm/drm_device_api.rs — atomic property collection/native builder and shared GBM/unshared PRIME device contract; native atomic commit token/out-fence and dumb buffer, cursor caps and native cursor2/legacy fallback; full device pending
 src/backend/drm/drm_framebuffer.cpp	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs; gbm_import.rs; dumb_buffer.rs — original import/cache/copy paths and ownership; physical KMS verification pending
 src/backend/drm/drm_framebuffer.h	ported	src/backend/drm/drm_framebuffer.rs; renderer_bo.rs — native PRIME/GBM/dumb RAII and renderer BO user-data cache; actual display backend pending
 src/backend/drm/drm_hotplug_monitor.cpp	ported	src/backend/drm/drm_hotplug_monitor.rs — native udev socket and Toolkit fd watch, immediate invalidation, 100ms quiet and 750ms deadline, original HDCP property filtering without opening DRM nodes
@@ -959,7 +959,7 @@ tests/gpu_boost_policy_test.cpp	ported	tests/gpu_boost_policy.rs — all eight s
 tests/greetd_backend_test.cpp	pending	-
 tests/gtest_toolkit_main.cpp	pending	-
 tests/gtk_shell_protocol_test.cpp	ported	tests/menu_protocol.rs — native registry/capability, exact properties, invalid names/paths and root lifetime; KDE appmenu fallback included
-tests/hardware_cursor_test.cpp	pending	-
+tests/hardware_cursor_test.cpp	partial	tests/drm_cursor.rs — all source DrmCursor backend cases and safe bounds; higher-level cursor scene/sink/scaling/lock integration not yet ported
 tests/hdr-probe/README.md	pending	-
 tests/hdr-probe/probe.cpp	pending	-
 tests/hdr-probe/run.sh	pending	-

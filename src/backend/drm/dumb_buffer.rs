@@ -24,6 +24,18 @@ pub trait DumbBufferStorage {
 pub fn allocate_native(fd: BorrowedFd<'_>, size: Size) -> Option<Box<dyn DumbBufferStorage>> {
     native::allocate(fd, size).map(|d| Box::new(d) as Box<dyn DumbBufferStorage>)
 }
+/// Cursor double buffers retain their mappings until retirement, like the
+/// original source. Use the same native dumb allocator and scoped slice API.
+pub fn allocate_native_mapped(
+    fd: BorrowedFd<'_>,
+    size: Size,
+) -> Option<Box<dyn DumbBufferStorage>> {
+    let mut storage = native::allocate(fd, size)?;
+    if !storage.retain_mapping() {
+        return None;
+    }
+    Some(Box::new(storage))
+}
 #[allow(unsafe_code)]
 mod native {
     use super::*;
@@ -35,6 +47,7 @@ mod native {
     pub(super) struct NativeDumb {
         fd: OwnedFd,
         info: DumbBufferInfo,
+        mapped: Option<Mapping>,
     }
     pub(super) fn allocate(fd: BorrowedFd<'_>, size: Size) -> Option<NativeDumb> {
         if size.is_empty() {
@@ -58,10 +71,12 @@ mod native {
                 stride: created.pitch,
                 size: created.size,
             },
+            mapped: None,
         })
     }
     impl Drop for NativeDumb {
         fn drop(&mut self) {
+            self.mapped.take();
             let _ = drm_ffi::mode::dumbbuffer::destroy(self.fd.as_fd(), self.info.handle);
         }
     }
@@ -75,25 +90,24 @@ mod native {
             let _ = unsafe { rustix::mm::munmap(self.ptr.as_ptr().cast(), self.len) };
         }
     }
-    impl DumbBufferStorage for NativeDumb {
-        fn info(&self) -> DumbBufferInfo {
-            self.info
+    impl Mapping {
+        fn with_slice(&mut self, write: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+            // SAFETY: mapping owns the live initialized kernel pages;
+            // its scoped unique slice cannot escape the callback.
+            let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) };
+            write(slice)
         }
-        fn with_mapping(&mut self, write: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
-            let Some(len) = usize::try_from(self.info.size)
+    }
+    impl NativeDumb {
+        fn map(&self) -> Option<Mapping> {
+            let len = usize::try_from(self.info.size)
                 .ok()
-                .filter(|len| *len > 0 && *len <= isize::MAX as usize)
-            else {
-                return false;
-            };
-            let Ok(map) = drm_ffi::mode::dumbbuffer::map(self.fd.as_fd(), self.info.handle, 0, 0)
-            else {
-                return false;
-            };
+                .filter(|len| *len > 0 && *len <= isize::MAX as usize)?;
+            let map =
+                drm_ffi::mode::dumbbuffer::map(self.fd.as_fd(), self.info.handle, 0, 0).ok()?;
             // SAFETY: map the live DRM dumb allocation using its exact
-            // returned size and map offset; &mut self prevents aliasing
-            // simultaneous Rust mappings of this uniquely owned allocation.
-            let Ok(ptr) = (unsafe {
+            // reported size and map offset; callers exclusively own storage.
+            let ptr = unsafe {
                 rustix::mm::mmap(
                     std::ptr::null_mut(),
                     len,
@@ -102,21 +116,31 @@ mod native {
                     self.fd.as_fd(),
                     map.offset,
                 )
-            }) else {
-                return false;
-            };
+            }
+            .ok()?;
             let Some(ptr) = NonNull::new(ptr.cast::<u8>()) else {
-                // A zero-address mapping cannot be represented as a Rust
-                // slice. Unmap that successful mapping instead.
                 let _ = unsafe { rustix::mm::munmap(ptr, len) };
-                return false;
+                return None;
             };
-            let mapping = Mapping { ptr, len };
-            // SAFETY: mapping owns the live initialized kernel pages;
-            // its scoped unique slice cannot escape the callback.
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(mapping.ptr.as_ptr(), mapping.len) };
-            write(slice)
+            Some(Mapping { ptr, len })
+        }
+        pub(super) fn retain_mapping(&mut self) -> bool {
+            if self.mapped.is_none() {
+                self.mapped = self.map();
+            }
+            self.mapped.is_some()
+        }
+    }
+    impl DumbBufferStorage for NativeDumb {
+        fn info(&self) -> DumbBufferInfo {
+            self.info
+        }
+        fn with_mapping(&mut self, write: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+            if let Some(mapping) = &mut self.mapped {
+                return mapping.with_slice(write);
+            }
+            self.map()
+                .is_some_and(|mut mapping| mapping.with_slice(write))
         }
     }
 }

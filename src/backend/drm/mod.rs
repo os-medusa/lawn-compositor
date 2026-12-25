@@ -3,6 +3,7 @@ pub mod amdgpu_boost;
 pub mod composited_buffer;
 pub mod drm_commit_coordinator;
 pub mod drm_configuration_planner;
+pub mod drm_cursor;
 pub mod drm_device_api;
 pub mod drm_framebuffer;
 pub mod drm_hotplug_monitor;
