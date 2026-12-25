@@ -8,6 +8,7 @@ pub mod cutefish_shell;
 pub mod data_control;
 pub mod dbus_address;
 pub mod dmabuf_feedback_manager;
+pub mod dmabuf_scanout_policy;
 pub mod ext_background_effect;
 pub mod foreign_toplevel_list;
 pub mod gtk_shell;

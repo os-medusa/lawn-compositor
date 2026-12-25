@@ -1414,3 +1414,173 @@ fn native_syncobj_exact_errors_on_manager_and_surface() {
         task.join().unwrap();
     }
 }
+
+// Actual native feedback driven by the source WindowManager scanout policy.
+#[test]
+fn native_dmabuf_fullscreen_window_policy_updates_feedback_and_removal() {
+    use lawn_compositor::{
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::dmabuf_scanout_policy::DmaBufScanoutPolicy,
+        wm::{
+            types::WindowStateType,
+            window_manager::{WindowInit, WindowManager},
+        },
+    };
+    use lawn_toolkit::base::geometry::Rect;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let wm = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    dispatcher
+        .mutate(|t| wm.set_output_bounds(t, Rect::new(0, 0, 1280, 800)))
+        .unwrap();
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    let global = create_linux_dmabuf_global(&server, device(7, fixture_formats(), false)).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+        dispatcher,
+        global,
+    };
+    let feedback = fixture.global.as_ref().unwrap().manager().clone();
+    feedback.set_scanout_formats(Some(Rc::new(|| {
+        DmaBufFormats::from([(RGB, vec![B]), (YUV, vec![A])])
+    })));
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let surface = comp.create_surface(&q.handle(), ());
+        let native_feedback = dmabuf.get_surface_feedback(&surface, &q.handle(), 1);
+        let mut state = State::default();
+        for _ in 0..6 {
+            q.roundtrip(&mut state).unwrap();
+            tx.send(std::mem::take(&mut state.feedback)).unwrap();
+            permit.recv().unwrap();
+        }
+        native_feedback.destroy();
+        surface.destroy();
+        dmabuf.destroy();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(vec![]).unwrap();
+    });
+    let scanout = |events: &Vec<(u32, Event)>| {
+        events
+            .iter()
+            .any(|(id, e)| *id == 1 && *e == Event::Flags(1))
+    };
+    assert!(!scanout(&fixture.recv(&rx)));
+    let id = fixture.id();
+    let existing = fixture
+        .dispatcher
+        .mutate(|t| {
+            let w = wm
+                .create_window(
+                    t,
+                    Some(id),
+                    WindowInit {
+                        requested_size: Size::new(300, 200),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            w.set_fullscreen(t, true);
+            assert_eq!(w.state_type(), WindowStateType::Fullscreen);
+            w
+        })
+        .unwrap();
+    // The original policy picks up already-existing fullscreen windows.
+    let policy = DmaBufScanoutPolicy::new(&feedback, &wm).unwrap();
+    assert!(feedback.is_scanout_candidate(id));
+    go.send(()).unwrap();
+    assert!(scanout(&fixture.recv(&rx)));
+    fixture
+        .dispatcher
+        .mutate(|t| existing.set_fullscreen(t, false))
+        .unwrap();
+    assert!(!feedback.is_scanout_candidate(id));
+    go.send(()).unwrap();
+    let normal = fixture.recv(&rx);
+    assert!(!normal.is_empty());
+    assert!(!scanout(&normal));
+    fixture
+        .dispatcher
+        .mutate(|t| existing.set_fullscreen(t, true))
+        .unwrap();
+    assert!(feedback.is_scanout_candidate(id));
+    go.send(()).unwrap();
+    assert!(scanout(&fixture.recv(&rx)));
+    // Identical state does not re-emit feedback.
+    fixture
+        .dispatcher
+        .mutate(|t| existing.set_fullscreen(t, true))
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(fixture.recv(&rx).is_empty());
+    fixture
+        .dispatcher
+        .mutate(|t| wm.destroy_window(t, &existing))
+        .unwrap();
+    assert!(!feedback.is_scanout_candidate(id));
+    go.send(()).unwrap();
+    let normal = fixture.recv(&rx);
+    assert!(!normal.is_empty());
+    assert!(!scanout(&normal));
+    go.send(()).unwrap();
+    fixture.recv(&rx);
+    client.join().unwrap();
+    // Newly created windows are observed independently and removal clears them.
+    fixture
+        .dispatcher
+        .mutate(|t| {
+            let root = t.create_surface();
+            let w = wm
+                .create_window(
+                    t,
+                    Some(root),
+                    WindowInit {
+                        requested_size: Size::new(200, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(!feedback.is_scanout_candidate(root));
+            w.set_fullscreen(t, true);
+            assert!(feedback.is_scanout_candidate(root));
+            wm.destroy_window(t, &w);
+            assert!(!feedback.is_scanout_candidate(root));
+        })
+        .unwrap();
+    drop(policy);
+    // Source destruction of the observer does not attach to future windows.
+    fixture
+        .dispatcher
+        .mutate(|t| {
+            let root = t.create_surface();
+            let w = wm
+                .create_window(
+                    t,
+                    Some(root),
+                    WindowInit {
+                        requested_size: Size::new(100, 100),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            w.set_fullscreen(t, true);
+            assert!(!feedback.is_scanout_candidate(root));
+            wm.destroy_window(t, &w);
+        })
+        .unwrap();
+}

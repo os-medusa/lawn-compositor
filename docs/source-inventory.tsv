@@ -685,8 +685,8 @@ src/wayland/protocols/dbus_address.cpp	implemented	src/wayland/protocols/dbus_ad
 src/wayland/protocols/dbus_address.h	implemented	src/wayland/protocols/dbus_address.rs — source ASCII grammar for bus name/path and limits, exact unit tests; production registration pending where applicable
 src/wayland/protocols/dmabuf_feedback_manager.cpp	ported	src/wayland/protocols/dmabuf_feedback_manager.rs — exact source implicit/modifier blocklist and sealed table, v3 fallback, v4 default/managed/scanout tranche, dynamic actual surface observer and independent resources; WM policy separate
 src/wayland/protocols/dmabuf_feedback_manager.h	ported	src/wayland/protocols/dmabuf_feedback_manager.rs — exact source implicit/modifier blocklist and sealed table, v3 fallback, v4 default/managed/scanout tranche, dynamic actual surface observer and independent resources; WM policy separate
-src/wayland/protocols/dmabuf_scanout_policy.cpp	pending	-
-src/wayland/protocols/dmabuf_scanout_policy.h	pending	-
+src/wayland/protocols/dmabuf_scanout_policy.cpp	implemented	src/wayland/protocols/dmabuf_scanout_policy.rs — actual WM/window fullscreen root candidate hint and lifetime observers; production registration and hardware pending
+src/wayland/protocols/dmabuf_scanout_policy.h	implemented	src/wayland/protocols/dmabuf_scanout_policy.rs — actual WM/window fullscreen root candidate hint and lifetime observers; production registration and hardware pending
 src/wayland/protocols/ext_background_effect.cpp	ported	src/wayland/protocols/ext_background_effect.rs — actual native v1 capability, per-surface unique effect, existing Surface region pending commit, copied scaled/clipped region, destruction/recreation and native errors
 src/wayland/protocols/ext_background_effect.h	ported	src/wayland/protocols/ext_background_effect.rs — actual native v1 capability, per-surface unique effect, existing Surface region pending commit, copied scaled/clipped region, destruction/recreation and native errors
 src/wayland/protocols/foreign_toplevel_list.cpp	implemented	src/wayland/protocols/foreign_toplevel_list.rs — restricted native v1 list/handle resources, real WM listability/metadata/geometry/output observation, shadowed capture sources and lifetimes; production security/registration and image-copy pending
@@ -928,7 +928,7 @@ tests/display_types_test.cpp	pending	-
 tests/displayctl_pty.py	pending	-
 tests/displayctl_tool_test.cpp	pending	-
 tests/dmabuf_format_gbm_test.cpp	pending	-
-tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs; tests/linux_dmabuf_protocol.rs — seven native wire tests for versions/capability/feedback/candidate/managed/FD/params/15 exact errors/failed async, actual surface retention and teardown with mock device; native GPU import/scanout requires physical hardware
+tests/dmabuf_test.cpp	partial	tests/dmabuf_buffer.rs; tests/linux_dmabuf_protocol.rs — seven native wire tests for versions/capability/feedback/candidate/managed/FD/params/15 exact errors/failed async, actual surface retention and teardown with mock device; native GPU import/scanout requires physical hardware; actual WM fullscreen scanout hint transition and cleanup native wire test
 tests/dnd/gtk_client.py	pending	-
 tests/dnd_protocol_test.cpp	pending	-
 tests/dnd_toolkit_test.cpp	pending	-

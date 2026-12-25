@@ -1820,3 +1820,12 @@ image-copy protocol/render scheduling and live output host remain separate.
 The source clipboard-service persistence and password-selection integration
 tests require the separate shell clipboard service; production security
 policy and native global registration remain part of the compositor host.
+
+## Stage 125 — Actual WindowManager DMA-BUF scanout hint policy
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/dmabuf_scanout_policy.cpp/.h | src/wayland/protocols/dmabuf_scanout_policy.rs | Original policy observes actual WM existing/new/removed windows and Window state changes, marks only fullscreen root surfaces as scanout candidates through the existing native DMA-BUF feedback owner, clears on restore/removal and detaches observers at destruction. The candidate remains a feedback hint, not a direct-scanout decision. |
+| tests/dmabuf_test.cpp (scanout candidate scenario) | tests/linux_dmabuf_protocol.rs | Additional native socketpair test connects actual WindowManager fullscreen transitions to generated protocol v4 feedback: existing/fullscreen, restore, repeated unchanged state, removal, newly added window and policy cleanup. Existing synthetic hardware-capability/format table tests remain. |
+
+Production backend registration and real DRM/GBM scanout remain unverified.
