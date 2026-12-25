@@ -3187,3 +3187,13 @@ shell runtime owner remain pending.
 The source suspended HDR restoration/Night Light owner, input wake
 and high-level delegate publication hook are next. Real DPMS/KMS hardware
 remains unverified.
+
+## Stage 239 — Native HDR suspension and Night Light policy
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (HDR, Night Light, lock, setPower) | src/display/native_hdr_runtime.rs; native_exact_configuration.rs; native_power.rs | Suspend active HDR for nonneutral Night Light, lock and power-off; restore only when source eligibility gates permit. Actual grouped native mode transaction and color update, preserving prior SDR tint; no repeated suspension or failed restore loop. |
+| Source policy regressions | tests/display_configuration_validator.rs | Night Light suspension and neutral restoration, lock and power eligibility, failure and PQ tint guards. |
+
+The native owner and startup/hotplug fallback remain pending. Physical
+KMS and HDR display verification requires a real GPU.

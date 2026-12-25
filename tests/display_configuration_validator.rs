@@ -212,6 +212,7 @@ fn native_state(hardware: &HardwareSnapshot) -> Vec<NativeOutputState> {
                 blanked: false,
                 hdr_active: false,
                 reference_white: 203,
+                peak_luminance: 1000.,
                 supports_hdr: display
                     .capabilities
                     .test_flag(DisplayCapability::HighDynamicRange),
@@ -514,4 +515,220 @@ fn source_power_unknown_and_unavailable_modes_rejected_only_on_affected_route() 
     .unwrap();
     assert_eq!(missing.code, DisplayErrorCode::UnsupportedMode);
     assert_eq!(missing.affected_displays, [id("external")]);
+}
+
+use lawn_compositor::{
+    backend::drm::{
+        drm_commit_coordinator::DrmCommitStatus,
+        drm_output_configuration::GroupedConfigurationResult,
+    },
+    display::{
+        hdr_state::HdrStatus,
+        native_configuration::{NativeConfigurationOptions, NativeModeChange},
+        native_hdr_runtime::NativeHdrBackend,
+    },
+};
+use std::cell::{Cell, RefCell};
+struct ControlledHdrBackend {
+    states: RefCell<Vec<NativeOutputState>>,
+    applied: RefCell<Option<AppliedConfiguration>>,
+    changes: RefCell<Vec<(DisplayId, bool)>>,
+    tints: RefCell<Vec<(DisplayId, ColorTransform)>>,
+    secure: Cell<bool>,
+    fail_once: Cell<bool>,
+    notifications: Cell<u32>,
+    recovered: Cell<bool>,
+}
+impl ControlledHdrBackend {
+    fn new() -> Self {
+        let mut hardware = hardware();
+        hardware.displays[0].capabilities =
+            hardware.displays[0].capabilities | DisplayCapability::HighDynamicRange;
+        hardware.displays[0].color.hdr = true;
+        let mut states = native_state(&hardware);
+        states[0].hdr_active = true;
+        let applied = lit_applied(&hardware);
+        Self {
+            states: RefCell::new(states),
+            applied: RefCell::new(Some(applied)),
+            changes: RefCell::default(),
+            tints: RefCell::default(),
+            secure: Cell::default(),
+            fail_once: Cell::default(),
+            notifications: Cell::default(),
+            recovered: Cell::default(),
+        }
+    }
+}
+impl NativeHdrBackend for ControlledHdrBackend {
+    fn states(&self) -> Vec<NativeOutputState> {
+        self.states.borrow().clone()
+    }
+    fn applied(&self) -> Option<AppliedConfiguration> {
+        self.applied.borrow().clone()
+    }
+    fn configure(
+        &self,
+        change: NativeModeChange,
+        _: NativeConfigurationOptions,
+    ) -> GroupedConfigurationResult {
+        self.changes
+            .borrow_mut()
+            .push((change.display.clone(), change.hdr));
+        let status = if self.fail_once.replace(false) {
+            DrmCommitStatus::TestFailed
+        } else {
+            let mut states = self.states.borrow_mut();
+            let output = states
+                .iter_mut()
+                .find(|out| out.id == change.display)
+                .unwrap();
+            output.hdr_active = change.hdr;
+            DrmCommitStatus::Success
+        };
+        GroupedConfigurationResult {
+            status,
+            detail: String::new(),
+            failed_device: None,
+            batches: vec![],
+        }
+    }
+    fn set_tint(&self, id: &DisplayId, tint: ColorTransform) {
+        assert!(
+            !self
+                .states
+                .borrow()
+                .iter()
+                .find(|out| &out.id == id)
+                .unwrap()
+                .hdr_active,
+            "never send SDR tint to PQ"
+        );
+        self.tints.borrow_mut().push((id.clone(), tint));
+    }
+    fn set_secure(&self, secure: bool) {
+        self.secure.set(secure);
+    }
+    fn color_changed(&self) {
+        self.notifications.set(self.notifications.get() + 1);
+    }
+    fn require_recovery(&self) {
+        self.recovered.set(true);
+        self.applied.replace(None);
+    }
+}
+fn non_neutral() -> ColorTransform {
+    ColorTransform {
+        red: 1.,
+        green: 0.8,
+        blue: 0.6,
+    }
+}
+
+#[test]
+fn source_night_light_suspends_hdr_once_and_restores_only_after_neutral() {
+    let backend = ControlledHdrBackend::new();
+    let mut policy = NativeColorPowerPolicy {
+        experimental_hdr_enabled: true,
+        ..Default::default()
+    };
+    policy.set_color_transform(&backend, non_neutral());
+    assert_eq!(*backend.changes.borrow(), [(id("internal"), false)]);
+    assert!(policy.suspended_color.contains(&id("internal")));
+    assert_eq!(
+        policy.hdr_state(&backend, &id("internal")).status,
+        HdrStatus::Reverted
+    );
+    assert!(policy.hdr_state(&backend, &id("internal")).requested);
+    assert_eq!(
+        policy
+            .hdr_state(&backend, &id("internal"))
+            .scanout_bits_per_channel,
+        0
+    );
+    policy.set_color_transform(
+        &backend,
+        ColorTransform {
+            green: 0.7,
+            ..non_neutral()
+        },
+    );
+    assert_eq!(*backend.changes.borrow(), [(id("internal"), false)]);
+    policy.set_color_transform(&backend, ColorTransform::default());
+    assert_eq!(
+        *backend.changes.borrow(),
+        [(id("internal"), false), (id("internal"), true)]
+    );
+    assert!(policy.suspended_color.is_empty());
+    assert_eq!(
+        policy
+            .hdr_state(&backend, &id("internal"))
+            .scanout_bits_per_channel,
+        10
+    );
+}
+#[test]
+fn source_failed_hdr_suspension_never_tints_pq_or_retries_on_animation_step() {
+    let backend = ControlledHdrBackend::new();
+    backend.fail_once.set(true);
+    let mut policy = NativeColorPowerPolicy {
+        experimental_hdr_enabled: true,
+        ..Default::default()
+    };
+    policy.set_color_transform(&backend, non_neutral());
+    policy.set_color_transform(
+        &backend,
+        ColorTransform {
+            blue: 0.5,
+            ..non_neutral()
+        },
+    );
+    assert_eq!(*backend.changes.borrow(), [(id("internal"), false)]);
+    assert!(
+        backend
+            .tints
+            .borrow()
+            .iter()
+            .all(|(id_, _)| id_ == &id("external"))
+    );
+    assert!(policy.hdr_state(&backend, &id("internal")).active);
+    assert!(policy.suspended_color.is_empty());
+}
+#[test]
+fn source_lock_startup_power_gates_hdr_restore_and_failed_restore_does_not_spin() {
+    let backend = ControlledHdrBackend::new();
+    let mut policy = NativeColorPowerPolicy {
+        experimental_hdr_enabled: true,
+        ..Default::default()
+    };
+    policy.set_secure_scanout(&backend, true);
+    assert!(backend.secure.get());
+    assert_eq!(*backend.changes.borrow(), [(id("internal"), false)]);
+    policy.startup_cover_showing = true;
+    policy.set_secure_scanout(&backend, false);
+    assert_eq!(backend.changes.borrow().len(), 1);
+    policy.startup_cover_showing = false;
+    policy.power_states.insert(id("internal"), PowerState::Off);
+    policy.restore_suspended_color(&backend);
+    assert!(policy.suspended_color.contains(&id("internal")));
+    policy.power_states.insert(id("internal"), PowerState::On);
+    backend.fail_once.set(true);
+    policy.restore_suspended_color(&backend);
+    assert_eq!(
+        *backend.changes.borrow(),
+        [(id("internal"), false), (id("internal"), true)]
+    );
+    assert!(policy.suspended_color.is_empty());
+    assert_eq!(
+        policy.hdr_state(&backend, &id("internal")).status,
+        HdrStatus::Reverted
+    );
+    assert!(
+        policy
+            .hdr_state(&backend, &id("internal"))
+            .detail
+            .contains("could not be restored")
+    );
+    policy.restore_suspended_color(&backend);
+    assert_eq!(backend.changes.borrow().len(), 2);
 }

@@ -11,6 +11,7 @@ use super::{
     },
     native_configuration::{NativeConfigurationOptions, NativeModeChange},
     native_display_delegate::{ConfigureMode, PowerState},
+    native_hdr_runtime::HdrNote,
     native_initial_outputs::NativeInitialOutputs,
 };
 use crate::{
@@ -36,6 +37,7 @@ pub struct NativeOutputState {
     pub hdr_active: bool,
     pub reference_white: i32,
     pub supports_hdr: bool,
+    pub peak_luminance: f32,
 }
 pub fn native_output_states(
     outputs: &NativeInitialOutputs,
@@ -77,6 +79,11 @@ pub fn native_output_states(
                 hdr_active,
                 reference_white,
                 supports_hdr: head.output.native_hdr.as_ref().is_some_and(|h| h.supported),
+                peak_luminance: head
+                    .output
+                    .native_hdr
+                    .as_ref()
+                    .map_or(1000., |h| h.peak_luminance),
             })
         })
         .collect()
@@ -86,7 +93,7 @@ pub struct NativeColorPowerPolicy {
     pub power_states: BTreeMap<DisplayId, PowerState>,
     pub wake_on_input: BTreeSet<DisplayId>,
     pub suspended_color: BTreeSet<DisplayId>,
-    pub hdr_notes: BTreeMap<DisplayId, String>,
+    pub hdr_notes: BTreeMap<DisplayId, HdrNote>,
     pub experimental_hdr_enabled: bool,
     pub secure_scanout: bool,
     pub startup_cover_showing: bool,

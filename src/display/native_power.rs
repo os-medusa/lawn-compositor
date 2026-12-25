@@ -7,11 +7,13 @@ use super::{
     display_types::{
         AppliedConfiguration, ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId,
     },
+    hdr_state::HdrStatus,
     native_configuration::{NativeConfigurationOptions, NativeModeChange},
     native_display_delegate::PowerState,
     native_exact_configuration::{
         NativeColorPowerPolicy, NativeOutputState, exact_native_mode, native_output_states,
     },
+    native_hdr_runtime::{HdrNote, NativeHdrBackendRef},
 };
 use crate::{
     backend::drm::drm_commit_coordinator::{DrmCommitStatus, drm_commit_message},
@@ -234,7 +236,10 @@ impl NativeColorPowerPolicy {
                     {
                         self.hdr_notes.insert(
                             id,
-                            "HDR is suspended while the display is powered down".into(),
+                            HdrNote {
+                                status: HdrStatus::Reverted,
+                                detail: "HDR is suspended while the display is powered down".into(),
+                            },
                         );
                         head.output
                             .runtime
@@ -245,6 +250,13 @@ impl NativeColorPowerPolicy {
         }
         self.power_states = plan.next;
         self.wake_on_input = plan.wake_on_input;
+        if state == PowerState::On {
+            self.restore_suspended_color(&NativeHdrBackendRef {
+                backend,
+                manager,
+                color_changed: std::option::Option::None,
+            });
+        }
         if !plan.changed_active.is_empty() {
             if !plan.any_will_be_on {
                 backend.runtime.retire_closing();
