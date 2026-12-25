@@ -2888,3 +2888,13 @@ the IME or interact with a user's desktop.
 
 This is session inhibition policy rather than a completed idle-power or DRM
 runtime; no physical monitor or power operation is performed in tests.
+
+## Stage 212 — Source CompositorShell executable policy construction
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (initWayland executable groups) | src/core/session_security.rs | Source built-in service, portal, system-dialog, computer-control and placement executable names under build-supplied absolute paths plus command-line allowlists. Capture/control are disabled for no-DRM. Input method starts only with explicit override or normal non-login physical session. |
+| Source options/security policy regression | tests/session_security.rs | Actual native peer credentials with isolated executable symlinks and command-line additions, no-DRM gating and all startup-mode combinations, no external executable launched. |
+
+Host installation paths remain supplied by the caller. This is source
+policy construction rather than full Wayland/shell startup.
