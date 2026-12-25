@@ -449,3 +449,156 @@ fn native_software_node_and_hardware_cursor_capture_match_argb_pixels() {
     assert_eq!(software.bits(), captured.bits());
     renderer.cancel_frame();
 }
+
+#[test]
+fn source_session_lock_removes_client_cursor_surface_and_reprograms_plane() {
+    use lawn_compositor::{
+        compositor::{
+            shell_buffer::ShellBitmapBuffer, sub_surface::SurfaceId, surface::SurfaceBuffer,
+        },
+        input::{
+            pointer::Pointer,
+            pointer_delegate::PointerDelegate,
+            types::{ButtonFlags, Timestamp},
+        },
+        session::{
+            secure_container::{SecureContainer, SecureOutput},
+            session_controller::SessionController,
+            session_state::SessionState,
+            session_teardown::SessionTeardown,
+        },
+        wm::window_manager::WindowManager,
+    };
+    use lawn_toolkit::ui::bitmap::{Bitmap, Format};
+    struct Permissive;
+    impl PointerDelegate for Permissive {
+        fn on_pointer_destroying(&self, _: &Pointer) {}
+        fn can_accept_pointer_events_for_surface(&self, _: SurfaceId) -> bool {
+            true
+        }
+        fn on_pointer_enter(&self, _: SurfaceId, _: PointF, _: ButtonFlags) {}
+        fn on_pointer_leave(&self, _: SurfaceId) {}
+        fn on_pointer_motion(&self, _: Timestamp, _: PointF) {}
+        fn on_pointer_button(&self, _: Timestamp, _: ButtonFlags, _: bool) {}
+        fn on_pointer_scroll(&self, _: Timestamp, _: PointF, _: bool) {}
+        fn on_finger_scroll_stop(&self, _: Timestamp) {}
+        fn on_pointer_frame(&self) {}
+    }
+    let directory = Directory::new();
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(800, 600));
+    let surfaces = scene.root().add_child(Node::new("surfaces")).ok().unwrap();
+    let secure_node = scene.root().add_child(Node::new("secure")).ok().unwrap();
+    let cursor_root = scene
+        .root()
+        .add_child(Node::new("cursor root"))
+        .ok()
+        .unwrap();
+    let clients = cursor_root
+        .with(|root| root.add_child(Node::new("client cursors")).ok().unwrap())
+        .unwrap();
+    let dispatcher = surfaces
+        .with(|node| SurfaceDispatcher::with_surface_container(main.event_loop().clone(), node))
+        .unwrap();
+    let seat = Seat::new();
+    seat.set_cursor_container(Some(clients.clone()));
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(seat.clone()),
+    );
+    let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
+    let cursor = cursor_root
+        .with(|node| Cursor::new(&seat, node, main.event_loop(), 24))
+        .unwrap();
+    let secure = SecureContainer::with_settings(
+        secure_node,
+        main.event_loop(),
+        directory.0.join("services.conf"),
+    );
+    let teardown = SessionTeardown::new(dispatcher.clone(), &seat, &manager, Some(&input));
+    let weak = Rc::downgrade(&cursor);
+    teardown.set_cursor_reset(Some(Rc::new(move || {
+        if let Some(cursor) = weak.upgrade() {
+            cursor.refresh();
+        }
+    })));
+    let session = SessionController::new(
+        Some(secure.clone()),
+        Some(teardown.clone()),
+        SessionState::Active,
+    );
+    seat.set_session_gate(Some(session.clone()));
+    manager.set_session_gate(Some(session.clone()));
+    let sink = Rc::new(Sink::default());
+    let erased: Rc<dyn CursorSink> = sink.clone();
+    cursor.set_sink(Some(&erased));
+    assert!(cursor.is_hardware());
+    let pointer = Pointer::new(&seat, Rc::new(Permissive));
+    dispatcher
+        .mutate(|tree| {
+            manager.set_output_bounds(tree, Rect::new(0, 0, 800, 600));
+            input.set_bounds(tree, Size::new(800, 600));
+            session.set_outputs_in_tree(
+                tree,
+                vec![SecureOutput {
+                    name: "DP-1".into(),
+                    bounds: Rect::new(0, 0, 800, 600),
+                    scale: 1.,
+                    primary: true,
+                    pixel_size: Size::new(800, 600),
+                }],
+            );
+            let mut buffers: Vec<Rc<dyn SurfaceBuffer>> = vec![];
+            let mut surface =
+                |tree: &mut lawn_compositor::compositor::sub_surface::SurfaceHierarchy,
+                 size: Size,
+                 pos: Point| {
+                    let id = tree.create_surface();
+                    let mut bitmap =
+                        Bitmap::new(size.width, size.height, Format::Argb32Premultiplied);
+                    bitmap.fill(0xff303030);
+                    let buffer: Rc<dyn SurfaceBuffer> = ShellBitmapBuffer::new(bitmap);
+                    tree.surface_mut(id)
+                        .unwrap()
+                        .attach(Some(&buffer), Point::default());
+                    tree.commit(id);
+                    tree.set_surface_position(id, pos);
+                    buffers.push(buffer);
+                    id
+                };
+            let window = surface(tree, Size::new(200, 150), Point::new(100, 100));
+            seat.update_cursor_position(tree, p(150., 150.));
+            seat.begin_pointer_motion();
+            seat.on_pointer_motion(tree, 1, p(150., 150.), None);
+            seat.end_pointer_motion();
+            assert_eq!(pointer.focused_surface(), Some(window));
+            let client = surface(tree, Size::new(16, 16), Point::default());
+            pointer.set_cursor(tree, Some(client), Point::new(2, 2));
+            assert!(seat.has_client_cursor_request());
+            assert_eq!(
+                tree.surface_node(client).unwrap().with(NodeView::parent),
+                Some(Some(clients.clone()))
+            );
+            let before = sink.images.get();
+            assert!(session.request_lock_in_tree(tree));
+            assert_ne!(
+                tree.surface_node(client).unwrap().with(NodeView::parent),
+                Some(Some(clients.clone()))
+            );
+            assert!(pointer.focused_surface().is_none());
+            assert!(!seat.has_client_cursor_request());
+            assert!(seat.client_cursor_shape().is_none());
+            assert!(sink.images.get() > before);
+            assert!(cursor.is_hardware());
+            assert!(sink.pixel.get().is_some());
+            sink.accept.set(false);
+            cursor.refresh();
+            assert!(!cursor.is_hardware());
+            assert_eq!(sink.pixel.get(), None);
+            assert_eq!(cursor.node().with(NodeView::is_visible), Some(true));
+            seat.shutdown(tree);
+        })
+        .unwrap();
+}

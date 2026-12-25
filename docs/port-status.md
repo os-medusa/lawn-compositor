@@ -2702,3 +2702,13 @@ interfaces without reimplementing their ownership or algorithms. Cursor
 preferences and physical DRM sink registration are subsequent modules.
 Additional lock-session cursor integration and live physical cursor plane
 behavior are not claimed verified.
+
+## Stage 197 — Cursor appearance preferences and session lock regression
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/cursor/preferences.h/.cpp | src/cursor/preferences.rs | Toolkit Settings and directory FileWatch follow atomic replacement of services.conf; source Appearance CursorTheme/CursorSize defaults and valid int conversion; native D-Bus cursorThemeChanged/cursorSizeChanged subscriptions with existing local EventLoop dispatch. |
+| tests/hardware_cursor_test.cpp (session lock cases) | tests/cursor_scene.rs | Actual Seat, Pointer, WindowManager, SessionController and SessionTeardown remove the client's cursor surface, clear its request, reprogram hardware sink and return to software on plane refusal. |
+| source preference integration | src/cursor/preferences.rs tests | Native directory replacement and actual authenticated isolated D-Bus appearance signal delivery. No user's settings or real bus changed. |
+
+Physical sink and actual compositor startup remain unverified.

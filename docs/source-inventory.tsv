@@ -154,8 +154,8 @@ src/cursor/cursor.cpp	ported	src/cursor/cursor.rs — original SeatObserver and 
 src/cursor/cursor.h	ported	src/cursor/cursor.rs — original SeatObserver and scene node, per-theme/size shape cache, native Timer frame changes, source sink fallback/hold/refresh, fractional device scale and capture; runtime wiring pending
 src/cursor/output_cursor_router.cpp	ported	src/cursor/output_cursor_router.rs — source target selection, mirror mapping, desktop gaps, stationary refresh and active-target replacement; weak native sink ownership
 src/cursor/output_cursor_router.h	ported	src/cursor/output_cursor_router.rs — source target selection, mirror mapping, desktop gaps, stationary refresh and active-target replacement; weak native sink ownership
-src/cursor/preferences.cpp	pending	-
-src/cursor/preferences.h	pending	-
+src/cursor/preferences.cpp	ported	src/cursor/preferences.rs — Toolkit settings, parent directory watch, native appearance signal subscription, source default and valid size conversion
+src/cursor/preferences.h	ported	src/cursor/preferences.rs — Toolkit settings, parent directory watch, native appearance signal subscription, source default and valid size conversion
 src/cursor/theme.cpp	ported	src/cursor/theme.rs — source bounded selected-size Xcursor parsing, nominal tie, inherited theme paths and aliases, Toolkit Bitmap/BitmapPainter fallback
 src/cursor/theme.h	ported	src/cursor/theme.rs — source bounded selected-size Xcursor parsing, nominal tie, inherited theme paths and aliases, Toolkit Bitmap/BitmapPainter fallback
 src/decoration/caption_button.cpp	pending	-
@@ -959,7 +959,7 @@ tests/gpu_boost_policy_test.cpp	ported	tests/gpu_boost_policy.rs — all eight s
 tests/greetd_backend_test.cpp	pending	-
 tests/gtest_toolkit_main.cpp	pending	-
 tests/gtk_shell_protocol_test.cpp	ported	tests/menu_protocol.rs — native registry/capability, exact properties, invalid names/paths and root lifetime; KDE appmenu fallback included
-tests/hardware_cursor_test.cpp	partial	tests/drm_cursor.rs; tests/cursor_scene.rs — source backend, sink/fallback, fractional scaling and reprogramming tests; distinct lock-session cursor surface integration pending
+tests/hardware_cursor_test.cpp	partial	tests/drm_cursor.rs; tests/cursor_scene.rs — source backend, sink/fallback, fractional scaling and reprogramming tests; source lock-session client cursor removal, hardware refresh and refusing sink fallback tested
 tests/hdr-probe/README.md	pending	-
 tests/hdr-probe/probe.cpp	pending	-
 tests/hdr-probe/run.sh	pending	-

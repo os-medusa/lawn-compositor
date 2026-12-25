@@ -2,4 +2,4 @@
 pub mod display_dbus_types;
 
 pub mod display_config_service;
-mod local_dispatch;
+pub(crate) mod local_dispatch;
