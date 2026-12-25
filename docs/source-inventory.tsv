@@ -145,8 +145,8 @@ src/core/look.h	pending	-
 src/core/main_loop.cpp	ported	src/core/main_loop.rs (native Toolkit loop owner)
 src/core/main_loop.h	ported	src/core/main_loop.rs (native Toolkit loop owner)
 src/core/malloc_policy.h	pending	-
-src/core/preferences.cpp	pending	-
-src/core/preferences.h	pending	-
+src/core/preferences.cpp	ported	src/core/preferences.rs — source XDG directory and file naming, isolated test override, existing Toolkit paths
+src/core/preferences.h	ported	src/core/preferences.rs — source XDG directory and file naming, isolated test override, existing Toolkit paths
 src/core/process_environment.cpp	pending	-
 src/core/process_environment.h	pending	-
 src/core/scoped_fd.h	pending	-
@@ -225,8 +225,8 @@ src/input/hit_test.cpp	implemented	src/input/hit_test.rs; src/compositor/sub_sur
 src/input/hit_test.h	implemented	src/input/hit_test.rs; src/compositor/sub_surface.rs — actual scene + committed surface stack, fractional local coordinates, capture exclusion, input method and session gate
 src/input/input_manager.cpp	partial	src/input/input_manager.rs — source physical pointer/key/touch/gesture routing, topology, scale, secure gate, pair ownership, user activity; actual Seat/WM and scene, production DisplayManager/device wiring and secure special keys pending
 src/input/input_manager.h	partial	src/input/input_manager.rs — source physical pointer/key/touch/gesture routing, topology, scale, secure gate, pair ownership, user activity; actual Seat/WM and scene, production DisplayManager/device wiring and secure special keys pending
-src/input/input_method_settings.cpp	pending	-
-src/input/input_method_settings.h	pending	-
+src/input/input_method_settings.cpp	partial	src/input/input_method_settings.rs — source provider discovery, Exec parser, validated selection and persistence, signal semantics; session D-Bus export pending (offline dependency)
+src/input/input_method_settings.h	partial	src/input/input_method_settings.rs — source provider discovery, Exec parser, validated selection and persistence, signal semantics; session D-Bus export pending (offline dependency)
 src/input/key_translator.cpp	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
 src/input/key_translator.h	implemented	src/input/key_translator.rs; src/input/evdev_codes.rs — source deferred modifiers, Command/PC, terminal shortcuts and Control-click, delivered-key lifetimes; real XKB client callback tested
 src/input/keyboard.cpp	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
@@ -974,7 +974,7 @@ tests/image_capture_test.cpp	pending	-
 tests/input_method/launched_client.cpp	pending	-
 tests/input_method_launcher_test.cpp	pending	-
 tests/input_method_protocol_test.cpp	pending	-
-tests/input_method_settings_test.cpp	pending	-
+tests/input_method_settings_test.cpp	partial	tests/input_method_settings.rs — first three source groups plus preferences and notification checks; native D-Bus test pending
 tests/input_test.cpp	partial	tests/input_manager.rs; tests/seat_keyboard.rs; tests/seat_pointer.rs; tests/input_hit_test.rs — source physical topology/pointer/keyboard/gesture/secure gate, focus and paired ownership; production hardware backend pending
 tests/input_test_util.h	pending	-
 tests/isolate.py	pending	-

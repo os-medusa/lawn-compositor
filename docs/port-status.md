@@ -1890,3 +1890,17 @@ Production global registration, actual menu-bar/dock rendering and shell
 session transport remain separate. Native idle timer regression retains its
 source per-creation deadline assertion with greater scheduler headroom for
 the cloud socketpair test; no idle implementation change.
+
+## Stage 131 — Source preferences and input-method provider settings
+
+| Source | Rust | Status |
+|---|---|---|
+| src/core/preferences.cpp/.h | src/core/preferences.rs | Original Cutefish configuration directory and process filenames with isolated test override; uses Lawn Toolkit XDG paths. |
+| src/input/input_method_settings.cpp/.h | src/input/input_method_settings.rs | Original provider selection, XDG precedence including non-provider shadowing, recursive desktop discovery, strict source Exec quoting/escapes/field codes and executable checks, persisted selection, reselection restart, transient overrides and change signals with existing Toolkit Settings and Signal. |
+| tests/input_method_settings_test.cpp | tests/input_method_settings.rs | Three original model test groups and preference-path isolation; additional quoting, hidden entries, running and override notifications. |
+
+Native org.cutefish.InputMethod1 session D-Bus export and its fourth source
+test are still pending: the pinned Toolkit D-Bus feature's dependencies
+are not cached in this offline build. Launcher and text-input roles remain
+separate. Fixtures use synthetic desktop entries; no real input method is
+launched. Non-UTF-8 desktop entries are rejected by the Rust text parser.

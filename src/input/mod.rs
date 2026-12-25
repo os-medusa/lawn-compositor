@@ -7,6 +7,7 @@ pub mod event_sink;
 pub mod gesture_filter;
 pub mod hit_test;
 pub mod input_manager;
+pub mod input_method_settings;
 pub mod key_translator;
 pub mod keyboard;
 pub mod keyboard_delegate;
