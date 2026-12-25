@@ -15,6 +15,7 @@ pub mod gtk_shell;
 pub mod idle_notify;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
+pub mod main_menu;
 pub mod primary_selection;
 pub mod status_item;
 pub mod surface_blur;
@@ -125,6 +126,9 @@ pub struct ProtocolState {
     relative_pointers: HashMap<ObjectId, Rc<zwp_relative_pointer_manager::RelativeWire>>,
     pointer_gestures: HashMap<ObjectId, Rc<zwp_pointer_gestures::GestureWire>>,
     cursor_shape_devices: HashMap<ObjectId, cursor_shape::ShapeDevice>,
+    menu_registry: Rc<main_menu::MenuRegistry>,
+    native_menus: HashMap<ObjectId, Rc<main_menu::MenuObject>>,
+    native_menu_items: HashMap<ObjectId, Rc<main_menu::ItemObject>>,
     control_sources: HashMap<ObjectId, data_control::SourceBinding>,
     next_control_device: u64,
     control_devices: HashMap<data_control::DeviceId, Rc<data_control::Device>>,
@@ -204,6 +208,9 @@ impl ProtocolState {
             relative_pointers: HashMap::new(),
             pointer_gestures: HashMap::new(),
             cursor_shape_devices: HashMap::new(),
+            menu_registry: Rc::default(),
+            native_menus: HashMap::new(),
+            native_menu_items: HashMap::new(),
             control_sources: HashMap::new(),
             next_control_device: 0,
             control_devices: HashMap::new(),

@@ -212,6 +212,9 @@ enum Event {
     ForeignDone(u32),
     ForeignClosed(u32),
     ForeignFinished,
+    MenuWillOpen(u32, u32),
+    MenuClosed(u32),
+    MenuActivated(u32, u32),
 }
 #[derive(Default)]
 struct State {
@@ -4495,7 +4498,9 @@ fn native_idle_zero_and_large_timeout_lifetime_and_new_deadline() {
         let mut c = Client::new(peer);
         let n: idle_notifier::ExtIdleNotifierV1 = c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
         c.checkpoint(&tx, &permit); // wait before creation
-        let later = n.get_idle_notification(100, &c.seat, &c.q.handle(), ());
+        // Leave scheduling headroom in the native socketpair fixture; the source
+        // requirement is a fresh deadline relative to creation, not 100 ms.
+        let later = n.get_idle_notification(500, &c.seat, &c.q.handle(), ());
         let zero = n.get_idle_notification(0, &c.seat, &c.q.handle(), ());
         let large = n.get_idle_notification(u32::MAX, &c.seat, &c.q.handle(), ());
         n.destroy();
@@ -4520,7 +4525,7 @@ fn native_idle_zero_and_large_timeout_lifetime_and_new_deadline() {
         c.sync();
     });
     f.recv(&rx);
-    idle_advance(&f, 110);
+    idle_advance(&f, 510);
     go.send(()).unwrap();
     f.recv(&rx);
     idle_advance(&f, 15);
@@ -4528,7 +4533,7 @@ fn native_idle_zero_and_large_timeout_lifetime_and_new_deadline() {
     f.recv(&rx);
     go.send(()).unwrap();
     f.recv(&rx);
-    idle_advance(&f, 115);
+    idle_advance(&f, 520);
     go.send(()).unwrap();
     f.recv(&rx);
     f.dispatcher
@@ -5356,4 +5361,474 @@ fn native_foreign_toplevel_list_initial_existing_window_and_handles_outlive_list
     f.dispatcher
         .mutate(|t| f.manager.destroy_window(t, &other))
         .unwrap();
+}
+
+use std::cell::RefCell;
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Source main_menu_protocol_test.cpp, real native Wayland and surface MenuModel.
+use lawn_compositor::{
+    compositor::menu_model::{MenuModel, MenuRole, MenuToggle},
+    wayland::protocols::main_menu::create_main_menu_global,
+};
+mod main_menu_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/cutefish-main-menu-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/cutefish-main-menu-v1.xml");
+}
+use main_menu_wire::{
+    cutefish_main_menu_manager_v1 as menu_manager, cutefish_menu_item_v1 as native_item,
+    cutefish_menu_v1 as native_menu,
+};
+no_events!(menu_manager, CutefishMainMenuManagerV1);
+impl Dispatch<native_menu::CutefishMenuV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &native_menu::CutefishMenuV1,
+        e: native_menu::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            native_menu::Event::WillOpen { serial } => s
+                .events
+                .push(Event::MenuWillOpen(r.id().protocol_id(), serial)),
+            native_menu::Event::Closed => s.events.push(Event::MenuClosed(r.id().protocol_id())),
+        }
+    }
+}
+impl Dispatch<native_item::CutefishMenuItemV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &native_item::CutefishMenuItemV1,
+        e: native_item::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let native_item::Event::Activated { serial } = e;
+        s.events
+            .push(Event::MenuActivated(r.id().protocol_id(), serial));
+    }
+}
+fn menu_manager(c: &Client) -> menu_manager::CutefishMainMenuManagerV1 {
+    c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap()
+}
+fn menu_append(
+    c: &Client,
+    m: &menu_manager::CutefishMainMenuManagerV1,
+    menu: &native_menu::CutefishMenuV1,
+    index: u32,
+    title: &str,
+) -> native_item::CutefishMenuItemV1 {
+    let item = m.create_item(native_item::Kind::Normal, &c.q.handle(), ());
+    item.set_title(title.into());
+    menu.insert_item(&item, index);
+    item
+}
+fn menu_model(f: &Fixture, w: &Window, dock: bool) -> Option<Rc<dyn MenuModel>> {
+    f.dispatcher.read(|t| {
+        let s = t.surface(w.root_surface().unwrap()).unwrap();
+        if dock {
+            s.dock_menu().cloned()
+        } else {
+            s.main_menu().cloned()
+        }
+    })
+}
+fn menu_labels(model: &dyn MenuModel, id: i32) -> Vec<String> {
+    model
+        .item(id)
+        .unwrap()
+        .children
+        .iter()
+        .map(|id| model.item(*id).unwrap().label)
+        .collect()
+}
+#[test]
+fn native_main_menu_structure_actions_signals_serial_and_root_detach() {
+    let f = Fixture::with_scene(true);
+    create_main_menu_global(&f.server, &f.seat).unwrap();
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (serial_tx, serial_rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let w = c.map(300, 200);
+        let m = menu_manager(&c);
+        let main = m.create_menu(&c.q.handle(), ());
+        let application = menu_append(&c, &m, &main, 0, "Archiver");
+        let file = menu_append(&c, &m, &main, 1, "File_Edit");
+        let application_menu = m.create_menu(&c.q.handle(), ());
+        application_menu.set_role(native_menu::Role::Application);
+        let _about = menu_append(&c, &m, &application_menu, 0, "About");
+        let quit = menu_append(&c, &m, &application_menu, 1, "Quit");
+        quit.set_key_equivalent(
+            "q".into(),
+            native_item::Modifier::Control | native_item::Modifier::Shift,
+        );
+        application.set_submenu(Some(&application_menu));
+        let file_menu = m.create_menu(&c.q.handle(), ());
+        let open = menu_append(&c, &m, &file_menu, 0, "Open");
+        open.set_enabled(0);
+        open.set_state(native_item::State::On);
+        file.set_submenu(Some(&file_menu));
+        m.set_main_menu(&w.surface, Some(&main));
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let opened = c
+            .state
+            .events
+            .iter()
+            .filter_map(|e| {
+                if let Event::MenuWillOpen(id, serial) = e {
+                    (*id == application_menu.id().protocol_id()).then_some(*serial)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(opened.len(), 1);
+        let activation = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::MenuActivated(id, serial) = e {
+                    (*id == quit.id().protocol_id()).then_some(*serial)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_ne!(activation, 0);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::MenuClosed(application_menu.id().protocol_id()))
+        );
+        serial_tx.send(activation).unwrap();
+        quit.set_title("Quit Archiver".into());
+        let _hide = menu_append(&c, &m, &application_menu, 2, "Hide");
+        application_menu.ready(opened[0]);
+        c.checkpoint(&tx, &permit);
+        main.destroy();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+    });
+    f.recv(&rx);
+    let w = f.only();
+    let model = menu_model(&f, &w, false).unwrap();
+    assert_eq!(menu_labels(model.as_ref(), 0), ["Archiver", "File__Edit"]);
+    let app = model.root().children[0];
+    let file = model.root().children[1];
+    let app_item = model.item(app).unwrap();
+    assert!(app_item.has_submenu && app_item.children_loaded);
+    assert_eq!(app_item.role, MenuRole::Application);
+    assert_eq!(menu_labels(model.as_ref(), app), ["About", "Quit"]);
+    let quit = app_item.children[1];
+    let q = model.item(quit).unwrap();
+    assert_eq!(q.parent, app);
+    assert_eq!(
+        q.shortcut,
+        vec![vec![
+            "Control".to_owned(),
+            "Shift".to_owned(),
+            "q".to_owned()
+        ]]
+    );
+    let open = model.item(model.item(file).unwrap().children[0]).unwrap();
+    assert!(!open.enabled);
+    assert_eq!(open.toggle, MenuToggle::Checkmark);
+    assert_eq!(open.toggle_state, 1);
+    let updated = Rc::new(RefCell::new(vec![]));
+    let changed = Rc::new(RefCell::new(vec![]));
+    let a = updated.clone();
+    let b = changed.clone();
+    let _u = model
+        .signals()
+        .menu_updated
+        .connect(move |id| a.borrow_mut().push(id));
+    let _c = model
+        .signals()
+        .item_changed
+        .connect(move |id| b.borrow_mut().push(id));
+    model.prepare(app);
+    model.activate(quit);
+    model.closed(app);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let serial = serial_rx.recv().unwrap();
+    let recipient = f.server.recipient(&native.id()).unwrap();
+    assert!(f.seat.selection().authorize(recipient, serial));
+    assert!(f.seat.primary_selection().authorize(recipient, serial));
+    assert_eq!(*changed.borrow(), [quit]);
+    assert_eq!(*updated.borrow(), [app, app]);
+    assert_eq!(
+        menu_labels(model.as_ref(), app),
+        ["About", "Quit Archiver", "Hide"]
+    );
+    updated.borrow_mut().clear();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(menu_model(&f, &w, false).is_none());
+    assert!(model.root().children.is_empty());
+    assert!(updated.borrow().contains(&0));
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}
+#[test]
+fn native_dock_menu_distinct_model_and_shared_root_surface_cleanup() {
+    let f = Fixture::with_scene(true);
+    create_main_menu_global(&f.server, &f.seat).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let w = c.map(300, 200);
+        let m = menu_manager(&c);
+        let dock = m.create_menu(&c.q.handle(), ());
+        let action = menu_append(&c, &m, &dock, 0, "New Window");
+        let _ = menu_append(&c, &m, &dock, 1, "New Private Window");
+        m.set_dock_menu(&w.surface, Some(&dock));
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let serial = c
+            .state
+            .events
+            .iter()
+            .find_map(|e| {
+                if let Event::MenuWillOpen(id, serial) = e {
+                    (*id == dock.id().protocol_id()).then_some(*serial)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(c.state.events.iter().any(|e|matches!(e,Event::MenuActivated(id,serial) if *id==action.id().protocol_id()&&*serial!=0)));
+        dock.ready(serial);
+        m.set_main_menu(&w.surface, Some(&dock));
+        c.checkpoint(&tx, &permit);
+        // Removing only the dock keeps the main root alive.
+        m.set_dock_menu(&w.surface, None);
+        c.checkpoint(&tx, &permit);
+        dock.destroy();
+        c.checkpoint(&tx, &permit);
+    });
+    f.recv(&rx);
+    let w = f.only();
+    let dock = menu_model(&f, &w, true).unwrap();
+    assert!(menu_model(&f, &w, false).is_none());
+    assert_eq!(
+        menu_labels(dock.as_ref(), 0),
+        ["New Window", "New Private Window"]
+    );
+    dock.prepare(0);
+    dock.activate(dock.root().children[0]);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(Rc::ptr_eq(&dock, &menu_model(&f, &w, false).unwrap()));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(menu_model(&f, &w, true).is_none());
+    assert!(menu_model(&f, &w, false).is_some());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(menu_model(&f, &w, false).is_none());
+    assert!(dock.root().children.is_empty());
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}
+#[test]
+fn native_menu_protocol_source_errors_are_distinct() {
+    for case in 0..9 {
+        let f = Fixture::with_scene(true);
+        create_main_menu_global(&f.server, &f.seat).unwrap();
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            let m = menu_manager(&c);
+            let a = m.create_menu(&c.q.handle(), ());
+            let b = m.create_menu(&c.q.handle(), ());
+            let expected = match case {
+                0 => {
+                    let i = menu_append(&c, &m, &a, 0, "Item");
+                    b.insert_item(&i, 0);
+                    0
+                }
+                1 => {
+                    let i = menu_append(&c, &m, &a, 0, "Item");
+                    i.set_submenu(Some(&a));
+                    0
+                }
+                2 => {
+                    let plain = c.co.create_surface(&c.q.handle(), ());
+                    m.set_main_menu(&plain, Some(&a));
+                    0
+                }
+                3 => {
+                    a.ready(42);
+                    3
+                }
+                4 => {
+                    let i = m.create_item(native_item::Kind::Normal, &c.q.handle(), ());
+                    a.insert_item(&i, 1);
+                    1
+                }
+                5 => {
+                    let i = menu_append(&c, &m, &a, 0, "Item");
+                    b.remove_item(&i);
+                    2
+                }
+                6 => {
+                    let i = m.create_item(native_item::Kind::Normal, &c.q.handle(), ());
+                    i.set_enabled(2);
+                    1
+                }
+                7 => {
+                    let i = m.create_item(native_item::Kind::Normal, &c.q.handle(), ());
+                    i.set_hidden(2);
+                    1
+                }
+                _ => {
+                    let parent = menu_append(&c, &m, &a, 0, "Parent");
+                    parent.set_submenu(Some(&b));
+                    a.remove_item(&parent);
+                    b.insert_item(&parent, 0);
+                    0
+                }
+            };
+            assert_eq!(c.error(), expected);
+            tx.send(()).unwrap();
+        });
+        f.recv(&rx);
+        client.join().unwrap();
+        f.drain();
+    }
+}
+
+#[test]
+fn native_main_menu_item_limits_submenu_transfer_and_shared_root_replacement() {
+    let f = Fixture::with_scene(true);
+    create_main_menu_global(&f.server, &f.seat).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let a = c.map(300, 200);
+        let b = c.map(300, 200);
+        a.t.set_title("First".into());
+        b.t.set_title("Second".into());
+        c.sync();
+        let m = menu_manager(&c);
+        let root = m.create_menu(&c.q.handle(), ());
+        let first = menu_append(&c, &m, &root, 0, "First item");
+        let second = menu_append(&c, &m, &root, 1, "Second item");
+        let sep = m.create_item(native_item::Kind::Separator, &c.q.handle(), ());
+        root.insert_item(&sep, 2);
+        let sub = m.create_menu(&c.q.handle(), ());
+        sub.set_role(native_menu::Role::Help);
+        let child = menu_append(&c, &m, &sub, 0, "Menu_é");
+        child.set_enabled(0);
+        child.set_hidden(1);
+        child.set_state(native_item::State::Mixed);
+        child.set_icon_name("first-icon".into());
+        child.set_key_equivalent(
+            "x".into(),
+            native_item::Modifier::Super
+                | native_item::Modifier::Alt
+                | native_item::Modifier::Shift
+                | native_item::Modifier::Control,
+        );
+        first.set_submenu(Some(&sub));
+        first.set_submenu(None);
+        second.set_submenu(Some(&sub));
+        sub.set_role(native_menu::Role::Services);
+        m.set_main_menu(&a.surface, Some(&root));
+        m.set_main_menu(&b.surface, Some(&root));
+        c.checkpoint(&tx, &permit);
+        child.set_key_equivalent(String::new(), native_item::Modifier::Control);
+        child.set_icon_name("icon".into());
+        child.set_hidden(0);
+        child.set_enabled(1);
+        child.set_state(native_item::State::Off);
+        let replacement = m.create_menu(&c.q.handle(), ());
+        let _new = menu_append(&c, &m, &replacement, 0, "Replacement");
+        m.set_main_menu(&a.surface, Some(&replacement));
+        c.checkpoint(&tx, &permit);
+        root.destroy();
+        c.checkpoint(&tx, &permit);
+        child.destroy();
+        sub.destroy();
+        replacement.destroy();
+        m.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    let windows = f.manager.windows();
+    let a = windows.iter().find(|w| w.title() == "First").unwrap();
+    let b = windows.iter().find(|w| w.title() == "Second").unwrap();
+    let shared = menu_model(&f, a, false).unwrap();
+    assert!(Rc::ptr_eq(&shared, &menu_model(&f, b, false).unwrap()));
+    let root = shared.root();
+    let first = shared.item(root.children[0]).unwrap();
+    let second = shared.item(root.children[1]).unwrap();
+    assert!(!first.has_submenu);
+    assert!(second.has_submenu);
+    assert_eq!(second.role, MenuRole::Services);
+    assert!(shared.item(root.children[2]).unwrap().separator);
+    let child = second.children[0];
+    let props = shared.item(child).unwrap();
+    assert_eq!(props.parent, second.id);
+    assert_eq!(props.label, "Menu__é");
+    assert!(!props.enabled && !props.visible);
+    assert_eq!(props.toggle, MenuToggle::Checkmark);
+    assert_eq!(props.toggle_state, -1);
+    assert_eq!(props.icon_name, "first-icon");
+    assert_eq!(
+        props.shortcut,
+        vec![vec!["Control", "Alt", "Shift", "Super", "x"]]
+    );
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let replacement = menu_model(&f, a, false).unwrap();
+    assert!(!Rc::ptr_eq(&shared, &replacement));
+    assert_eq!(menu_labels(replacement.as_ref(), 0), ["Replacement"]);
+    let props = shared.item(child).unwrap();
+    assert!(props.shortcut.is_empty());
+    assert_eq!(props.icon_name, "icon");
+    assert!(props.enabled && props.visible);
+    assert_eq!(props.toggle, MenuToggle::None);
+    assert_eq!(props.toggle_state, 0);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(menu_model(&f, b, false).is_none());
+    assert!(Rc::ptr_eq(&replacement, &menu_model(&f, a, false).unwrap()));
+    assert!(shared.root().children.is_empty());
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
 }

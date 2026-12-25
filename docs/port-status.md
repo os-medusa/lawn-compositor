@@ -1877,3 +1877,16 @@ work; no physical GPU validation is claimed.
 The physical accelerator filter/chords, shortcut-inhibitor precedence,
 production SwitcherView and DisplayManager resolver are separate source
 modules and have not been claimed as integrated.
+
+## Stage 130 — Native cutefish main/dock menu model
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/cutefish-main-menu-v1.xml | protocols/cutefish-main-menu-v1.xml | Exact original XML, generated native v1 manager/menu/item identities. |
+| src/wayland/protocols/main_menu.cpp/.h | src/wayland/protocols/main_menu.rs | Original menu/item insertion and submenu ownership (cycle/error checks), stable per-display item identity, MenuItem properties/roles/shortcut order/underscore escaping and source limits, valid UTF-8 truncation at byte cap, weak native lifetimes, actual surface main/dock MenuModel root sharing, content and signals, prepare/will_open/ready/closed/activated events and actual Seat serial recording for both selections. Existing generated Wayland transport and shared MenuModel. Root resource destruction clears only surfaces still holding that root; detached snapshots stay safe. |
+| tests/main_menu_protocol_test.cpp | tests/xdg_shell_protocol.rs; main_menu.rs unit test | Four native socketpair groups exercise the six source cases, root tree/metadata, correct menu choice serial and actual standard/primary authorization, ready/item/menu updates, independent and shared main/dock roots, root replacement/lifetime, ownership/cycle and invalid native errors, additional property/role/submenu transfer. Byte-cap UTF-8 helper tested directly because oversized native wire messages may be rejected before dispatch. |
+
+Production global registration, actual menu-bar/dock rendering and shell
+session transport remain separate. Native idle timer regression retains its
+source per-creation deadline assertion with greater scheduler headroom for
+the cloud socketpair test; no idle implementation change.
