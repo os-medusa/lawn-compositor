@@ -2216,3 +2216,14 @@ transport and live views remain separate.
 
 The native DockWindow view, RunningApplications and D-Bus service export
 remain separate. No live desktop animation or real trash is asserted.
+
+## Stage 159 — Source application badge state, count geometry and Unicode matching
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/common/application_badges.cpp/.h (decoded updates) | src/shell/common/application_badges.rs | Original launcher URI desktop id, ASCII case normalization, typed signed/unsigned count conversion and saturation, visibility semantics, last sender ownership and disappearance notification. Native D-Bus subscription remains pending. |
+| src/shell/common/count_badge.cpp/.h (text and placement) | src/shell/common/count_badge.rs | Original count limit, height, font size, measured-ink pill and label baseline geometry with actual Toolkit geometry. Native label measurement and paint await views; no fabricated glyph metrics. |
+| src/shell/common/text_match.cpp/.h | src/shell/common/text_match.rs | Actual original system ICU simple case folding and root-locale UTF-16 lowercase/overflow retry via narrowly checked stable C calls. Uses already locked libloading 0.8.9, no new dependency version. Loads system libicuuc with versioned C symbols; runtime ICU is required as in source. DockModel now uses original native lowercase for icon lookup and quit deduplication. |
+| tests/shell/shell_common_test.cpp (badge/text cases) | tests/application_badges.rs; tests/text_match.rs | Source badge URI/count/sender transitions and 99+ formatting, measured placement, original accented/Greek simple fold, contextual lowercase, UTF-16 expansion retry and emoji. Actual DockModel regressions run against ICU. |
+
+Badge D-Bus transport and native live badge views remain distinct.

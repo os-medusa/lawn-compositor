@@ -7,7 +7,7 @@ use crate::compositor::{menu_model::MenuModel, sub_surface::SurfaceHierarchy};
 use crate::shell::common::{
     app_launcher::ApplicationLauncher, applications::DesktopEntryPtr,
     file_thread::run_on_file_thread, list_model::ListModelSignals, task_manager::TaskManager,
-    task_windows::TaskWindow,
+    task_windows::TaskWindow, text_match::to_lower,
 };
 use lawn_toolkit::{
     base::{
@@ -92,7 +92,7 @@ fn window_icon(theme: &Theme, client: Option<&TaskWindow>, application: &str) ->
     {
         return client.icon_file.clone();
     }
-    let lower = application.to_lowercase();
+    let lower = to_lower(application);
     if !lower.starts_with('/')
         && theme_icon_path(&theme.icon_theme, &lower, BASE_ICON_SIZE, 1.).is_some()
     {
@@ -926,7 +926,7 @@ impl DockModel {
                 continue;
             };
             any_process |= client.pid != 0;
-            let app_id = client.app_id.to_lowercase();
+            let app_id = to_lower(&client.app_id);
             if !app_id.is_empty() {
                 if quit_ids.contains(&app_id) {
                     continue;

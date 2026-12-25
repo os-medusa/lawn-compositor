@@ -10,3 +10,7 @@ pub mod task_manager;
 
 pub mod app_launcher;
 pub mod list_model;
+
+pub mod application_badges;
+pub mod count_badge;
+pub mod text_match;
