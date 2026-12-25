@@ -282,3 +282,210 @@ fn native_resource_read_failure_is_not_a_successful_empty_topology() {
     let (fd, _peer) = UnixStream::pair().unwrap();
     assert!(read_drm_snapshot(&TestDevice(fd)).is_err());
 }
+
+#[test]
+fn source_native_display_runtime_discovers_drm_modes_edid_and_device_identity() {
+    use lawn_compositor::{
+        compositor::{
+            fence_watch::SurfaceDispatcher,
+            output::{Output, Subpixel},
+        },
+        core::main_loop::MainLoop,
+        display::{
+            display_identity::DisplayIdentity,
+            display_manager::DisplayManager,
+            display_types::{DisplayCapability, DisplayConnectionType},
+            native_discovery::{
+                NativeOutputDescription, discover_native, initialize_native, populate_output_model,
+            },
+        },
+        input::{input_manager::InputManager, seat::Seat},
+    };
+    use lawn_toolkit::base::geometry::{Point, Rect};
+    let mut s = snapshot();
+    // Reuse native discovery's MST route and actual drm-rs selected mode.
+    let mut base = connector(99, 7, 0, 0);
+    base.info.connection = State::Disconnected;
+    s.connectors.push(base);
+    s.connectors[0].path = b"mst:99-2-\xe9\0".to_vec();
+    s.connectors[1].info.interface = Interface::EmbeddedDisplayPort;
+    let mut raw: drm_mode_modeinfo = s.connectors[0].modes[1].into();
+    raw.name[0] = b'C' as _;
+    raw.name[1] = b'a' as _;
+    raw.name[2] = b'f' as _;
+    raw.name[3] = 0xe9u8 as _;
+    s.connectors[0].modes[1] = raw.into();
+    let mut edid = vec![0u8; 128];
+    edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+    edid[8..16].copy_from_slice(&[0x10, 0xac, 0x7e, 0xa0, 0x4c, 0x4d, 0x5a, 0x30]);
+    edid[54..59].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
+    edid[59..72].copy_from_slice(b"Panel HDR\n   ");
+    edid[126] = 1;
+    edid[127] = 0u8.wrapping_sub(edid[..127].iter().copied().fold(0u8, u8::wrapping_add));
+    let mut cta = vec![0u8; 128];
+    cta[..4].copy_from_slice(&[2, 3, 14, 0]);
+    cta[4..14].copy_from_slice(&[0xe3, 0x05, 0x80, 0, 0xe5, 0x06, 0x04, 0x01, 0xa0, 0x80]);
+    cta[127] = 0u8.wrapping_sub(cta[..127].iter().copied().fold(0u8, u8::wrapping_add));
+    edid.extend(cta);
+    s.connectors[0].edid = edid;
+    let found = discover_outputs(&s, &[], XRGB, 0, true);
+    assert!(found.succeeded);
+    assert_eq!(found.outputs.len(), 2);
+    let a = NativeOutputDescription {
+        config: &found.outputs[0],
+        device_key: "/sys/devices/gpu-a",
+        device_path: "/dev/dri/card7",
+        driver_name: "amdgpu",
+        foreign_renderer: false,
+        supports_hdr: true,
+        hdr_active: true,
+        requested_reference_white: 250,
+    };
+    let b = NativeOutputDescription {
+        config: &found.outputs[1],
+        device_key: "/sys/devices/gpu-b",
+        device_path: "/dev/dri/card0",
+        driver_name: "i915",
+        foreign_renderer: true,
+        supports_hdr: false,
+        hdr_active: false,
+        requested_reference_white: 203,
+    };
+    let outputs = [a, b];
+    let mut models = [
+        Output::default(),
+        Output::default(),
+        Output {
+            pixel_size: Size::new(1920, 1080),
+            refresh_milli_hz: 60000,
+            name: "Virtual-extra".into(),
+            physical_size_mm: Size::new(509, 286),
+            preferred: true,
+            ..Default::default()
+        },
+    ];
+    for (index, output) in outputs.iter().enumerate() {
+        populate_output_model(output, &mut models[index]);
+    }
+    for (index, model) in models.iter_mut().enumerate() {
+        model.position = Point::new(index as i32 * 1920, 0);
+    }
+    assert_eq!(models[0].name, "DP-2");
+    assert_eq!(models[0].model, "DP-2");
+    assert_eq!(models[0].refresh_milli_hz, 120000);
+    assert_eq!(models[0].subpixel, Subpixel::HorizontalRgb);
+    assert_eq!(models[1].name, "card0-eDP-1");
+    let mut identity = DisplayIdentity::default();
+    let hardware = discover_native(&mut models, &outputs, "native-runtime", 1, &mut identity);
+    assert!(hardware.is_valid());
+    let external = hardware
+        .displays
+        .iter()
+        .find(|d| d.connector_name == "DP-2")
+        .unwrap();
+    assert_eq!(external.base_connector_key, "DP-7");
+    assert_eq!(external.path_topology, ["DP", "7", "2", "é"]);
+    assert_eq!(external.port_key, "/sys/devices/gpu-a/DP-7-2-é");
+    assert_eq!(external.device_path, "/dev/dri/card7");
+    assert_eq!(external.make, "DEL");
+    assert_eq!(external.model, "Panel HDR");
+    assert!(external.persistent_key.starts_with("edid:"));
+    assert_eq!(external.connection_type, DisplayConnectionType::External);
+    assert!(
+        external
+            .capabilities
+            .test_flag(DisplayCapability::ColorTransform)
+    );
+    assert!(
+        external
+            .capabilities
+            .test_flag(DisplayCapability::HighDynamicRange)
+    );
+    assert!(external.color.hdr);
+    assert_eq!(external.color.reference_white, 250);
+    let mode = external.current_mode.as_ref().unwrap();
+    assert_eq!(mode.name, "Café");
+    assert_eq!(mode.pixel_clock_khz, 297000);
+    assert_eq!(mode.horizontal_total, 2200);
+    assert_eq!(mode.vertical_total, 1125);
+    assert_eq!(mode.refresh_millihz, 120000);
+    assert!(mode.preferred);
+    assert_eq!(external.native_mode.as_ref(), Some(mode));
+    let internal = hardware
+        .displays
+        .iter()
+        .find(|d| d.connector_name == "card0-eDP-1")
+        .unwrap();
+    assert_eq!(internal.connection_type, DisplayConnectionType::Internal);
+    assert!(
+        !internal
+            .capabilities
+            .test_flag(DisplayCapability::HighDynamicRange)
+    );
+    assert!(internal.persistent_key.starts_with("port:"));
+    let fallback = hardware
+        .displays
+        .iter()
+        .find(|d| d.connector_name == "Virtual-extra")
+        .unwrap();
+    assert_eq!(fallback.connection_type, DisplayConnectionType::Virtual);
+    assert!(
+        !fallback
+            .capabilities
+            .test_flag(DisplayCapability::ColorTransform)
+    );
+    assert_eq!(fallback.modes.len(), 3);
+    assert_eq!(models[0].display_id, external.session_id.value());
+    let again = discover_native(&mut models, &outputs, "native-runtime", 2, &mut identity);
+    assert_eq!(again.displays, hardware.displays);
+
+    let main = MainLoop::new().unwrap();
+    let compositor = SurfaceDispatcher::new(main.event_loop().clone());
+    let input = InputManager::new(Seat::new(), compositor.clone(), main.event_loop().clone());
+    let manager = DisplayManager::default();
+    assert!(
+        compositor
+            .mutate(|tree| initialize_native(
+                &manager,
+                &mut models,
+                &outputs,
+                "native-runtime",
+                &[],
+                tree,
+                &input,
+            ))
+            .unwrap()
+    );
+    let applied = manager.applied().unwrap();
+    assert_eq!(applied.logical_displays.len(), 3);
+    assert_eq!(applied.logical_displays[0].wayland_name, "DP-2");
+    assert!(applied.logical_displays[0].primary);
+    assert_eq!(
+        input.topology(),
+        [
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(1920, 0, 1920, 1080),
+            Rect::new(3840, 0, 1920, 1080)
+        ]
+    );
+}
+
+#[test]
+fn source_drm_device_key_canonical_sysfs_or_native_path() {
+    use lawn_compositor::display::native_discovery::device_key_in;
+    let base = std::env::temp_dir().join(format!(
+        "lawn-drm-key-{}",
+        lawn_toolkit::base::uuid::Uuid::generate()
+    ));
+    let class = base.join("class");
+    let device = base.join("pci-device");
+    std::fs::create_dir_all(class.join("card4")).unwrap();
+    std::fs::create_dir(&device).unwrap();
+    std::os::unix::fs::symlink(&device, class.join("card4/device")).unwrap();
+    assert_eq!(
+        device_key_in(&class, "/dev/dri/card4"),
+        std::fs::canonicalize(device).unwrap().to_str().unwrap()
+    );
+    assert_eq!(device_key_in(&class, "/dev/dri/card5"), "/dev/dri/card5");
+    std::fs::remove_dir_all(base).unwrap();
+}

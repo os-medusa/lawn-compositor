@@ -32,55 +32,65 @@ fn virtual_mode(size: Size, refresh: i32, preferred: bool) -> DisplayMode {
     }
 }
 
+pub(super) fn connector_topology(route: &str) -> (String, Vec<String>) {
+    let path: Vec<_> = route.split('-').map(str::to_owned).collect();
+    let base = if path.len() > 2 && path[0].eq_ignore_ascii_case("DP") {
+        format!("{}-{}", path[0], path[1])
+    } else {
+        route.to_owned()
+    };
+    (base, path)
+}
+pub(super) fn virtual_snapshot(model: &Output) -> DisplaySnapshot {
+    let mode = virtual_mode(model.pixel_size, model.refresh_milli_hz, model.preferred);
+    let mut modes = vec![mode.clone()];
+    for size in [Size::new(1600, 900), Size::new(1280, 720)] {
+        // Source copies the current mode including its refresh, but the
+        // name for alternatives is always @60000.
+        let mut alternative = virtual_mode(size, mode.refresh_millihz, false);
+        alternative.name = format!("{}x{}@60000", size.width, size.height);
+        if alternative.stable_key() != mode.stable_key() {
+            modes.push(alternative);
+        }
+    }
+    let (base_connector_key, connector_path) = connector_topology(&model.name);
+    DisplaySnapshot {
+        persistent_key: format!("session:{}", model.model),
+        port_key: format!("virtual/{}", model.name),
+        connector_name: model.name.clone(),
+        device_path: "virtual".into(),
+        base_connector_key,
+        path_topology: connector_path,
+        make: model.make.clone(),
+        model: model.model.clone(),
+        physical_size_mm: model.physical_size_mm,
+        connection_type: DisplayConnectionType::Virtual,
+        capabilities: DisplayCapability::Scale
+            | DisplayCapability::Rotation
+            | DisplayCapability::SoftwareMirror
+            | DisplayCapability::Power,
+        modes,
+        current_mode: Some(mode.clone()),
+        native_mode: Some(mode),
+        ..DisplaySnapshot::default()
+    }
+}
 pub fn discover_virtual(
     models: &mut [Output],
     instance: &str,
     generation: u64,
     identity: &mut DisplayIdentity,
 ) -> HardwareSnapshot {
-    let mut physical_displays: Vec<_> = models
-        .iter()
-        .map(|model| {
-            let mode = virtual_mode(model.pixel_size, model.refresh_milli_hz, model.preferred);
-            let mut modes = vec![mode.clone()];
-            for size in [Size::new(1600, 900), Size::new(1280, 720)] {
-                // Source copies the current mode including its refresh, but the
-                // name for alternatives is always @60000.
-                let mut alternative = virtual_mode(size, mode.refresh_millihz, false);
-                alternative.name = format!("{}x{}@60000", size.width, size.height);
-                if alternative.stable_key() != mode.stable_key() {
-                    modes.push(alternative);
-                }
-            }
-            let connector_path: Vec<_> = model.name.split('-').map(str::to_owned).collect();
-            let base_connector_key =
-                if connector_path.len() > 2 && connector_path[0].eq_ignore_ascii_case("DP") {
-                    format!("{}-{}", connector_path[0], connector_path[1])
-                } else {
-                    model.name.clone()
-                };
-            DisplaySnapshot {
-                persistent_key: format!("session:{}", model.model),
-                port_key: format!("virtual/{}", model.name),
-                connector_name: model.name.clone(),
-                device_path: "virtual".into(),
-                base_connector_key,
-                path_topology: connector_path,
-                make: model.make.clone(),
-                model: model.model.clone(),
-                physical_size_mm: model.physical_size_mm,
-                connection_type: DisplayConnectionType::Virtual,
-                capabilities: DisplayCapability::Scale
-                    | DisplayCapability::Rotation
-                    | DisplayCapability::SoftwareMirror
-                    | DisplayCapability::Power,
-                modes,
-                current_mode: Some(mode.clone()),
-                native_mode: Some(mode),
-                ..DisplaySnapshot::default()
-            }
-        })
-        .collect();
+    let physical_displays = models.iter().map(virtual_snapshot).collect();
+    finish_discovery(models, instance, generation, identity, physical_displays)
+}
+pub(super) fn finish_discovery(
+    models: &mut [Output],
+    instance: &str,
+    generation: u64,
+    identity: &mut DisplayIdentity,
+    mut physical_displays: Vec<DisplaySnapshot>,
+) -> HardwareSnapshot {
     identity.assign(&mut physical_displays);
     for model in models {
         if let Some(physical) = physical_displays
@@ -111,6 +121,16 @@ pub fn initialize_virtual(
     let mut identity = DisplayIdentity::default();
     identity.remember_persistent_keys(persistent_keys);
     let snapshot = discover_virtual(models, instance, 1, &mut identity);
+    install_initial(manager, models, snapshot, instance, compositor, input)
+}
+pub(super) fn install_initial(
+    manager: &DisplayManager,
+    models: &[Output],
+    snapshot: HardwareSnapshot,
+    instance: &str,
+    compositor: &mut SurfaceHierarchy,
+    input: &InputManager,
+) -> bool {
     if !manager.install_hardware(snapshot, None) {
         return false;
     }

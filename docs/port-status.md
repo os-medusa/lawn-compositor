@@ -2963,3 +2963,14 @@ multi-output secure presentation aggregation remain unverified/pending.
 
 The output driver host explicitly supplies the prepare phases; actual
 production EGL/GBM scene host, capture and HDR remain separate work.
+
+## Stage 219 — Source native DRM display metadata discovery
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (native discover/initialize) | src/display/native_discovery.rs; display_runtime.rs | Reuse typed drm-rs NativeOutputConfig selected by existing discovery. Convert source mode timing/flags and Latin-1 name, native/current/alternate preferred, EDID identity/model/make, MST path/base connector, driver-based virtual/internal/external classification, actual reported HDR capability and color state, source stable DisplayIdentity. Virtual fallback and initial publication shared with existing source virtual branch. |
+| src/backend/drm/drm_backend.cpp (deviceKey); drm_output.cpp (publicName); core/compositor_shell.cpp (populateOutputModel) | src/display/native_discovery.rs | Source sysfs device canonical identity with path fallback, foreign renderer public connector prefix, output pixel/physical size, subpixel and native refresh model. |
+| Source native metadata regression | tests/drm_output_discovery.rs; tests/display_runtime.rs | Actual typed drm-rs fake probe, MST/native name/EDID, selected timing, HDR metadata, native/virtual identity and logical initial layout; canonical sysfs fixture tests. Existing virtual discovery regressions unchanged. |
+
+Native DRM hardware and actual HDR capability reporting are supplied by the
+future initialized backend; tests use controlled discovery snapshots.
