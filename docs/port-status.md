@@ -2163,3 +2163,13 @@ separate; tests exercise the actual manager and hierarchy without a desktop.
 
 TaskManager grouping is a separate integration. The tests use temporary
 registry entries, icon trees and synthetic process data.
+
+## Stage 154 — Source TaskManager grouping and process claims
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/common/task_manager.cpp/.h | src/shell/common/task_manager.rs | Original first-scan readiness gating, claimed desktop id and unknown task grouping, arrival/group order, precise change flags, re-resolution and content-based identity across registry scans, process claims and bounded ancestor lookup, signal ordering. Uses actual WmTaskWindows and RegistryApplications, existing source ProcessInfo with injectable readers. |
+| tests/shell/shell_common_test.cpp (TaskManager cases) | tests/task_manager.rs | Four source case groups: first scan gating, grouped window changes and removals, unchanged versus renamed desktop entry rescan, process ancestry, claim/release and fallback. Uses real registry scans and real manager/window notifications, with isolated proc readers. |
+
+Running application D-Bus endpoints, launcher runtime and concrete DockModel
+remain separate. No active user process is examined by the tests.

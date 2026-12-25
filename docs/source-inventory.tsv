@@ -426,8 +426,8 @@ src/shell/common/running_applications.h	pending	-
 src/shell/common/sender_filter.h	pending	-
 src/shell/common/service_owner.h	pending	-
 src/shell/common/synced_list.h	pending	-
-src/shell/common/task_manager.cpp	pending	-
-src/shell/common/task_manager.h	pending	-
+src/shell/common/task_manager.cpp	ported	src/shell/common/task_manager.rs — original grouping, first scan gate, source entry identity and ancestor resolution
+src/shell/common/task_manager.h	ported	src/shell/common/task_manager.rs — original grouping, first scan gate, source entry identity and ancestor resolution
 src/shell/common/task_windows.h	ported	src/shell/common/task_windows.rs — source task data, exact change flags, actions and signals
 src/shell/common/text_match.cpp	pending	-
 src/shell/common/text_match.h	pending	-
@@ -1063,7 +1063,7 @@ tests/shell/notification_service_test.cpp	pending	-
 tests/shell/notification_view_test.cpp	pending	-
 tests/shell/screenshot_test.cpp	pending	-
 tests/shell/secret_prompts_test.cpp	pending	-
-tests/shell/shell_common_test.cpp	partial	tests/registry_applications.rs — original no-runner bundle case; other common services pending
+tests/shell/shell_common_test.cpp	partial	tests/registry_applications.rs + task_manager.rs — bundle case and all four source task grouping cases; other common services pending
 tests/shell/shell_components_test.cpp	partial	tests/dock_presentation.rs — source standalone leaving-icon, final removal notification and new reveal timing, actual frame registry drag/resize; concrete shell component view integration pending
 tests/shell/shell_style_components_test.cpp	partial	tests/dock_material.rs — Dock Look and classic material subset; other component views pending
 tests/shell/shell_style_test.cpp	ported	tests/shell_style.rs — all seven original source test cases and additional exact quantization/media/path/generation

@@ -5,3 +5,5 @@ pub mod wm_task_windows;
 
 pub mod applications;
 pub mod process_info;
+
+pub mod task_manager;
