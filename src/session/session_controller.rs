@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     compositor::sub_surface::{SurfaceHierarchy, SurfaceId},
+    display::display_types::AppliedConfiguration,
     input::{event_sink::EventSink, session_gate::SessionGate},
     scene::node::NodeRef,
 };
@@ -152,6 +153,40 @@ impl SessionController {
         }
         self.set_state(SessionState::Locking, tree);
         true
+    }
+    /// A mirror has one logical picture but each physical destination must
+    /// acknowledge its own presentation. All shields use its first mode's
+    /// upright pixels, exactly like the desktop wallpaper.
+    fn display_outputs(configuration: &AppliedConfiguration) -> Vec<SecureOutput> {
+        let mut outputs = Vec::new();
+        for logical in &configuration.logical_displays {
+            let pixels = logical
+                .destinations
+                .first()
+                .map_or_else(Default::default, |destination| {
+                    configuration.pixel_size(logical, destination)
+                });
+            for destination in &logical.destinations {
+                outputs.push(SecureOutput {
+                    name: destination.value().to_string(),
+                    bounds: logical.bounds,
+                    scale: logical.scale.value(),
+                    primary: logical.primary,
+                    pixel_size: pixels,
+                });
+            }
+        }
+        outputs
+    }
+    pub fn set_display_configuration(&self, configuration: &AppliedConfiguration) {
+        self.set_outputs(Self::display_outputs(configuration));
+    }
+    pub fn set_display_configuration_in_tree(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        configuration: &AppliedConfiguration,
+    ) {
+        self.set_outputs_in_tree(tree, Self::display_outputs(configuration));
     }
     pub fn set_outputs(&self, outputs: Vec<SecureOutput>) {
         self.set_outputs_with(outputs, None);

@@ -482,3 +482,89 @@ fn source_session_teardown_fallback_stays_on_visible_desk_and_initial_login_isol
     seat.set_session_gate(None);
     manager.set_session_gate(None);
 }
+
+#[test]
+fn source_mirror_destinations_share_first_mode_pixels_and_each_acknowledge_presentation() {
+    use lawn_compositor::{
+        compositor::output_scale::OutputScale,
+        display::display_types::{
+            AppliedConfiguration, DisplayId, DisplayMode, DisplayRotation, DisplaySnapshot,
+            LogicalDisplay,
+        },
+    };
+    let f = Fixture::new(SessionState::Active);
+    let panel = DisplayId::new("panel");
+    let projector = DisplayId::new("projector");
+    let physical = |id: DisplayId, pixels| DisplaySnapshot {
+        session_id: id,
+        current_mode: Some(DisplayMode {
+            pixel_size: pixels,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let logical = LogicalDisplay {
+        id: panel.clone(),
+        destinations: vec![panel.clone(), projector.clone()],
+        wayland_name: "WL-1".into(),
+        bounds: Rect::new(0, 0, 1235, 823),
+        scale: OutputScale::from_numerator(210).unwrap(),
+        primary: true,
+        ..Default::default()
+    };
+    let applied = AppliedConfiguration {
+        physical_displays: vec![
+            physical(panel, Size::new(2160, 1440)),
+            physical(projector, Size::new(1920, 1080)),
+        ],
+        logical_displays: vec![logical.clone()],
+        ..Default::default()
+    };
+    let sizes = Rc::new(RefCell::new(vec![]));
+    f.secure.set_picture_loader(Some(Rc::new({
+        let sizes = sizes.clone();
+        move |_, _, pixels, done| {
+            sizes.borrow_mut().push(pixels);
+            done(None);
+            None
+        }
+    })));
+    // Select a synthetic picture path for the real loader, without any file decode.
+    let settings = f.directory.join("picture.conf");
+    fs::write(
+        &settings,
+        "[Appearance]\nBackgroundType=0\nWallpaper=/synthetic.jpg\n",
+    )
+    .unwrap();
+    f.secure.set_settings_file(settings, false);
+    f.session.set_display_configuration(&applied);
+    let outputs = f.secure.outputs();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].name, "panel");
+    assert_eq!(outputs[1].name, "projector");
+    assert!(
+        outputs
+            .iter()
+            .all(|out| out.pixel_size == Size::new(2160, 1440))
+    );
+    assert_eq!(*sizes.borrow(), vec![Size::new(2160, 1440); 2]);
+    assert!(f.session.request_lock());
+    f.session.notify_output_presented("panel");
+    assert_eq!(f.session.state(), SessionState::Locking);
+    f.session.notify_output_presented("projector");
+    assert_eq!(f.session.state(), SessionState::Locked);
+    let rotated = AppliedConfiguration {
+        logical_displays: vec![LogicalDisplay {
+            rotation: DisplayRotation::Rotate90,
+            ..logical
+        }],
+        ..applied
+    };
+    f.session.set_display_configuration(&rotated);
+    assert!(
+        f.secure
+            .outputs()
+            .iter()
+            .all(|out| out.pixel_size == Size::new(1440, 2160))
+    );
+}

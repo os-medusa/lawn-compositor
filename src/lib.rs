@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod compositor;
 pub mod core;
 pub mod decoration;
+pub mod display;
 pub mod input;
 pub mod render;
 pub mod scene;

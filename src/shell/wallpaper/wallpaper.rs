@@ -18,6 +18,7 @@ use crate::{
         sub_surface::SurfaceHierarchy,
     },
     core::preferences::preferences_file,
+    display::display_types::AppliedConfiguration,
     render::renderer::{Color, Renderer, opaque_backdrop},
     scene::{
         node::{Node, NodeRef, NodeView},
@@ -755,6 +756,53 @@ impl Wallpaper {
             self.shared_picture_changed.emit(selected);
         }
         self.background_changed.emit(());
+    }
+    /// Shell::updateOutputs: exactly one logical output per mirror group,
+    /// with first destination's actual oriented pixels (or rounded fallback).
+    pub fn set_display_configuration(
+        &self,
+        t: &mut SurfaceHierarchy,
+        configuration: Option<&AppliedConfiguration>,
+    ) {
+        let mut outputs: Vec<_> = configuration
+            .into_iter()
+            .flat_map(|c| {
+                c.logical_displays
+                    .iter()
+                    .filter(|logical| !logical.bounds.is_empty())
+                    .map(|logical| {
+                        let mut pixels = logical
+                            .destinations
+                            .first()
+                            .map_or_else(Size::default, |destination| {
+                                c.pixel_size(logical, destination)
+                            });
+                        if pixels.is_empty() {
+                            pixels = Size::new(
+                                (f64::from(logical.bounds.width()) * logical.scale.value()).round()
+                                    as i32,
+                                (f64::from(logical.bounds.height()) * logical.scale.value()).round()
+                                    as i32,
+                            );
+                        }
+                        WallpaperOutput {
+                            name: logical.wayland_name.clone(),
+                            bounds: logical.bounds,
+                            scale: logical.scale.value(),
+                            primary: logical.primary,
+                            pixel_size: pixels,
+                        }
+                    })
+            })
+            .collect();
+        if outputs.is_empty() {
+            self.explicit_outputs.set(false);
+            self.update_fallback_outputs(t);
+            return;
+        }
+        self.explicit_outputs.set(true);
+        outputs.sort_by_key(|output| !output.primary);
+        self.update_outputs(t, outputs);
     }
     pub fn set_native_outputs(&self, t: &mut SurfaceHierarchy, outputs: &[(Output, bool)]) {
         if outputs.is_empty() {

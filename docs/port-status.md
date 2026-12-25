@@ -2508,3 +2508,16 @@ owner hooks and tested with counters; connection to actual image capture and
 hardware cursor plane remains part of the compositor shell/runtime port.
 Authenticating a lock and presenting settled frames on the real display
 remain unverified, and live direct-scanout/capture policy wiring is pending.
+
+## Stage 182 — Source display types and logical mirror output mapping
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_types.h/.cpp (Chromium BSD notices retained) | src/display/display_types.rs | Source DisplayId, rotation/connection/layout enums and capability flags, full native mode timing identity/validity, physical/hardware snapshot validity and configuration/applied/placement/result types; reuse existing OutputScale/Toolkit geometry. Applied pixel size is upright for the logical rotation and uses the specified physical destination's current mode. |
+| src/session/session_controller.cpp (setDisplayConfiguration); src/shell/shell.cpp (updateOutputs) | src/session/session_controller.rs; src/shell/wallpaper/wallpaper.rs | A mirror group has one logical desktop output from its Wayland name, actual oriented pixels of its first destination (or rounded logical fallback), source stable primary ordering. Its secure shield uses the same pixels for each physical destination and each must acknowledge presentation. Actual shared wallpaper cache works with the same picture for mirrored shields. |
+| tests/display_types_test.cpp and tests/lock_wallpaper_test.cpp | tests/display_types.rs; tests/session.rs; tests/wallpaper.rs | Source mode timing keys, duplicate physical identity/mode membership, rotation and missing mode fallback; real controller mirror mapping/acknowledgment and one native desktop picture shared by both physical secure shields. |
+
+The native hardware display manager, layout/validation/configuration
+coordinator, IPC and actual DRM multi-output/mirror presentation are not
+implemented by these source types. The compositor startup and authenticated
+session remain incomplete.

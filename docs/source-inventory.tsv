@@ -202,8 +202,8 @@ src/display/display_topology_coordinator.cpp	pending	-
 src/display/display_topology_coordinator.h	pending	-
 src/display/display_transform.cpp	pending	-
 src/display/display_transform.h	pending	-
-src/display/display_types.cpp	pending	-
-src/display/display_types.h	pending	-
+src/display/display_types.cpp	ported	src/display/display_types.rs — source identities, enum/flag values, mode timing and validity, physical snapshots, requests/layout and applied configuration upright pixel lookup
+src/display/display_types.h	ported	src/display/display_types.rs — source identities, enum/flag values, mode timing and validity, physical snapshots, requests/layout and applied configuration upright pixel lookup
 src/display/edid.cpp	pending	-
 src/display/edid.h	pending	-
 src/display/hdr_state.h	pending	-
@@ -381,8 +381,8 @@ src/session/screen_saver_service.cpp	pending	-
 src/session/screen_saver_service.h	pending	-
 src/session/secure_container.cpp	partial	src/session/secure_container.rs — native shield/auth scene, wallpaper loading/shared cache GPU texture, settings watcher, crossfade and frame-clock animation; native SessionController state/barrier integration; actual compositor presentation, secure auth and rendering integration pending
 src/session/secure_container.h	partial	src/session/secure_container.rs — native shield/auth scene, wallpaper loading/shared cache GPU texture, settings watcher, crossfade and frame-clock animation; native SessionController state/barrier integration; actual compositor presentation, secure auth and rendering integration pending
-src/session/session_controller.cpp	partial	src/session/session_controller.rs — original state transitions and output presentation barrier, SessionGate policy and observers/delegate, actual shared Wallpaper followSession; source SessionTeardown delegate integrated; applied display configuration and live compositor/auth/presentation wiring pending
-src/session/session_controller.h	partial	src/session/session_controller.rs — original state transitions and output presentation barrier, SessionGate policy and observers/delegate, actual shared Wallpaper followSession; source SessionTeardown delegate integrated; applied display configuration and live compositor/auth/presentation wiring pending
+src/session/session_controller.cpp	partial	src/session/session_controller.rs — original state transitions and output presentation barrier, SessionGate policy and observers/delegate, actual shared Wallpaper followSession; source SessionTeardown delegate integrated; applied mirror configuration mapping integrated; live DisplayManager/compositor/auth/presentation wiring pending
+src/session/session_controller.h	partial	src/session/session_controller.rs — original state transitions and output presentation barrier, SessionGate policy and observers/delegate, actual shared Wallpaper followSession; source SessionTeardown delegate integrated; applied mirror configuration mapping integrated; live DisplayManager/compositor/auth/presentation wiring pending
 src/session/session_state.h	ported	src/session/session_state.rs — original states, blocked policy, names and observer interface
 src/session/session_teardown.cpp	ported	src/session/session_teardown.rs — source touch/popup/drag/interaction/focus/cursor teardown, held physical keys, both selection isolation/restoration, capture/cursor callbacks, active-window/keyboard-grab recovery and visible-desk fallback; actual compositor capture/DRM callbacks pending
 src/session/session_teardown.h	ported	src/session/session_teardown.rs — source touch/popup/drag/interaction/focus/cursor teardown, held physical keys, both selection isolation/restoration, capture/cursor callbacks, active-window/keyboard-grab recovery and visible-desk fallback; actual compositor capture/DRM callbacks pending
@@ -623,8 +623,8 @@ src/shell/secrets/secret_store.cpp	pending	-
 src/shell/secrets/secret_store.h	pending	-
 src/shell/secrets/vpn_secret_fields.cpp	pending	-
 src/shell/secrets/vpn_secret_fields.h	pending	-
-src/shell/shell.cpp	pending	-
-src/shell/shell.h	pending	-
+src/shell/shell.cpp	partial	src/shell/wallpaper/wallpaper.rs — Shell::updateOutputs logical output mapping, primary order, first mirror destination pixels/fallback; actual shell runtime/lifecycle pending
+src/shell/shell.h	partial	src/shell/wallpaper/wallpaper.rs — Shell::updateOutputs logical output mapping, primary order, first mirror destination pixels/fallback; actual shell runtime/lifecycle pending
 src/shell/shell_data.cpp	ported	src/shell/shell_data.rs — source shell resource path, FishUI/popup glass and quantization on actual renderer material
 src/shell/shell_data.h	ported	src/shell/shell_data.rs — original path/quantization/glass API
 src/shell/shell_drag.cpp	pending	-
@@ -641,8 +641,8 @@ src/shell/shell_window.cpp	partial	src/shell/shell_window_frame.rs + src/composi
 src/shell/shell_window.h	partial	src/shell/shell_window_frame.rs + shell_window_surface.rs — render and native role/lifetime fields; actual Toolkit EmbeddedWindow state/scale, activation observation and real panel buffer, actual GPUI host pending
 src/shell/wallpaper/bar_backdrop.cpp	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
 src/shell/wallpaper/bar_backdrop.h	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
-src/shell/wallpaper/wallpaper.cpp	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed phase owner, local clock/theme/watch/sleep seam, registered cover fallback and cancellable shared picture loader; native SecureContainer and SessionController followSession integrated; Appearance transport/overview and live authentication/presentation pending
-src/shell/wallpaper/wallpaper.h	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed phase owner, local clock/theme/watch/sleep seam, registered cover fallback and cancellable shared picture loader; native SecureContainer and SessionController followSession integrated; Appearance transport/overview and live authentication/presentation pending
+src/shell/wallpaper/wallpaper.cpp	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed phase owner, local clock/theme/watch/sleep seam, registered cover fallback and cancellable shared picture loader; native SecureContainer and SessionController followSession integrated; logical mirror mapping using actual applied configuration and first destination pixels; Appearance transport/overview and live authentication/presentation pending
+src/shell/wallpaper/wallpaper.h	partial	src/shell/wallpaper/wallpaper.rs — native static output/async picture and judgment, settings fallback and actual desktop capture; managed phase owner, local clock/theme/watch/sleep seam, registered cover fallback and cancellable shared picture loader; native SecureContainer and SessionController followSession integrated; logical mirror mapping using actual applied configuration and first destination pixels; Appearance transport/overview and live authentication/presentation pending
 src/shell/wallpaper/wallpaper_cache.cpp	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — native decode/CFWP, shared async request and native picture MRU/expiry
 src/shell/wallpaper/wallpaper_cache.h	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — source cache API, shared native picture and weak request/expiry state
 src/shell/window_renderer.cpp	partial	src/shell/window_renderer.rs — scheduling and batch; actual toolkit/renderer host pending
@@ -924,7 +924,7 @@ tests/display_manager_test.cpp	pending	-
 tests/display_preferences_test.cpp	pending	-
 tests/display_runtime_test.cpp	pending	-
 tests/display_transform_test.cpp	pending	-
-tests/display_types_test.cpp	pending	-
+tests/display_types_test.cpp	ported	tests/display_types.rs — actual original mode timing identity, snapshot identity uniqueness, mode list membership and applied pixel/rotation/flags regression
 tests/displayctl_pty.py	pending	-
 tests/displayctl_tool_test.cpp	pending	-
 tests/dmabuf_format_gbm_test.cpp	pending	-
@@ -984,7 +984,7 @@ tests/key_translator_test.cpp	ported	tests/key_translator.rs — 14 combined sou
 tests/keyboard_modifier_layout_test.cpp	ported	tests/input_primitives.rs; tests/fixtures/pointer_acceleration_cpp.tsv — all source cases and 325 gain / 150*64 profile oracle values
 tests/keyboard_settings_test.cpp	pending	-
 tests/libseat_session_test.cpp	pending	-
-tests/lock_wallpaper_test.cpp	partial	tests/surface_texture.rs; tests/wallpaper.rs — real Mesa shared texture, wallpaper retained while blocked, fractional output pixels; native SessionController lock/unlock barrier, actual compositor presentation and mirror coordinator pending
+tests/lock_wallpaper_test.cpp	partial	tests/surface_texture.rs; tests/wallpaper.rs — real Mesa shared texture, wallpaper retained while blocked, fractional output pixels; native SessionController lock/unlock barrier, native mirror first-destination pixel size and physical presentation acknowledgments; actual display runtime/compositor presentation pending
 tests/look_test.cpp	ported	tests/look.rs — all 15 original source test groups
 tests/loop_test_util.cpp	pending	-
 tests/loop_test_util.h	pending	-

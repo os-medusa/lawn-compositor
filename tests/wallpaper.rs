@@ -719,3 +719,89 @@ fn source_secure_shield_account_crossfade_and_locked_settings_follow() {
     f.until(|| secure.is_wallpaper_ready());
     assert_eq!(secure.wallpaper_image("panel").pixel(0, 0), 0xffff0000);
 }
+
+#[test]
+fn source_shell_applied_mirror_uses_single_desktop_picture_and_shared_secure_pixels() {
+    use lawn_compositor::{
+        compositor::output_scale::OutputScale,
+        display::display_types::{
+            AppliedConfiguration, DisplayId, DisplayMode, DisplaySnapshot, LogicalDisplay,
+        },
+        session::{
+            secure_container::SecureContainer, session_controller::SessionController,
+            session_state::SessionState,
+        },
+    };
+    let f = Fixture::new();
+    let image = f.picture("mirror.png", 0xff112233);
+    let settings = f.directory.join("mirror.conf");
+    fs::write(
+        &settings,
+        format!(
+            "[Appearance]\nBackgroundType=0\nWallpaper={}\n",
+            image.display()
+        ),
+    )
+    .unwrap();
+    let wallpaper = f.wallpaper();
+    wallpaper.set_background(Background {
+        path: image,
+        ..Default::default()
+    });
+    let root = f
+        .scene
+        .root()
+        .add_child(lawn_compositor::scene::node::Node::new("secure"))
+        .unwrap();
+    let secure = SecureContainer::with_settings(root, f.main.event_loop(), settings);
+    let session = SessionController::new(Some(secure.clone()), None, SessionState::Active);
+    wallpaper.follow_session(Some(&session));
+    let panel = DisplayId::new("panel");
+    let mirror = DisplayId::new("mirror");
+    let physical = |id: DisplayId, pixels| DisplaySnapshot {
+        session_id: id,
+        current_mode: Some(DisplayMode {
+            pixel_size: pixels,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let logical = LogicalDisplay {
+        id: panel.clone(),
+        destinations: vec![panel.clone(), mirror.clone()],
+        wayland_name: "WL-1".into(),
+        bounds: Rect::new(0, 0, 123, 83),
+        scale: OutputScale::from_numerator(210).unwrap(),
+        primary: true,
+        ..Default::default()
+    };
+    let applied = AppliedConfiguration {
+        physical_displays: vec![
+            physical(panel, Size::new(215, 145)),
+            physical(mirror, Size::new(192, 108)),
+        ],
+        logical_displays: vec![logical],
+        ..Default::default()
+    };
+    f.dispatcher
+        .mutate(|t| wallpaper.set_display_configuration(t, Some(&applied)))
+        .unwrap();
+    session.set_display_configuration(&applied);
+    f.until(|| wallpaper.is_ready() && secure.is_wallpaper_ready());
+    assert_eq!(wallpaper.nodes().len(), 1);
+    assert!(wallpaper.node("").is_none());
+    let picture = picture(&wallpaper, "WL-1").unwrap();
+    assert_eq!(picture.size(), Size::new(215, 145));
+    assert!(Rc::ptr_eq(
+        &picture,
+        &secure.wallpaper_picture("panel").unwrap()
+    ));
+    assert!(Rc::ptr_eq(
+        &picture,
+        &secure.wallpaper_picture("mirror").unwrap()
+    ));
+    f.dispatcher
+        .mutate(|t| wallpaper.set_display_configuration(t, None))
+        .unwrap();
+    assert!(wallpaper.node("WL-1").is_none() && wallpaper.node("").is_some());
+}
