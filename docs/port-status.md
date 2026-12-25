@@ -2270,3 +2270,15 @@ GPUI EmbeddedWindow/PanelTexture producer or physical DRM device.
 
 The actual EmbeddedWindow/PanelTexture host, placeholder buffer scheduling,
 scale, popup role lifecycle, input and window observation are still separate.
+
+## Stage 164 — Native ShellWindow popup role and recursive visibility
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_window.cpp (popup constructor, setPopupBounds/place, grab, acceptsInput, hide and destruction) | src/shell/shell_window_surface.rs | Real ShellSurface popup role, parent-relative source positioner, source no-override position/size/dialog for popup, native shell grab and input region, weak logical child visibility hierarchy; hides/detaches descendant buffers before native parent teardown. |
+| src/shell/shell_window.cpp (activate, setBackgroundBlurItems, setContentGlass) | src/shell/shell_window_surface.rs | Original Capture/Picker keyboard grab versus normal activation, and existing native backdrop/content glass setters with source visible commit policy. |
+| Native popup regression | tests/shell_window_surface.rs | Real supplied popup buffers and nested native windows: parent-relative geometry, reposition propagates to descendants, shell grab and input toggles, parent hide detaches buffers and removes grabs, reshow and parent destruction. |
+
+Native close callbacks are exposed as before; actual toolkit popup dismissal
+callback routing and EmbeddedWindow geometry, output scale, real producer and
+render scheduling are not yet connected.
