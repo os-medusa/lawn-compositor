@@ -15,3 +15,5 @@ pub mod dock_icon_layout;
 pub mod dock_surface_geometry;
 
 pub mod dock_minimize_geometry;
+
+pub mod trash_scan;

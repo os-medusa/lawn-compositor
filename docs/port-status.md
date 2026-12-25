@@ -2121,3 +2121,13 @@ exclusive-zone token lifetime; the tested APIs do not require a live desktop.
 
 Target selection from DockModel/MinimizedWindows task state, restore timeout
 and handoff lifecycle remain distinct tasks; no live animation is asserted.
+
+## Stage 150 — Source TrashMonitor mount and trash scan
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/trash_monitor.cpp/.h (look and mount helpers) | src/shell/dock/trash_scan.rs | Original mountinfo escapes, latest overmount, system/storage type exclusions, access checks, sticky and owned non-symlink trash roots, device/inode deduplication, home and volume files check and watch targets. Uses existing Rustix access and standard Unix metadata; non-UTF8 names are preserved. |
+| tests/shell/dock_test.cpp (trash scan subsets) | tests/trash_scan.rs | Isolated mount table, escaped and non-UTF8 mount names, home/volume full state, memory and remote volume exclusion, last overmount, sticky shared trash and symlink rejection. |
+
+Worker lifecycle, file watches, debounce/retry and D-Bus actions remain
+separate. No real user trash is scanned or modified by tests.
