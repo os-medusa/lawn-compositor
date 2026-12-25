@@ -371,3 +371,227 @@ fn source_application_menu_native_task_switch_title_and_retained_lifetime() {
         })
         .unwrap();
 }
+
+#[test]
+fn source_app_menus_rows_native_desktop_selection_and_key_hold() {
+    use lawn_compositor::{
+        compositor::menu_model::{MenuItem, MenuModel, MenuRole, MenuSignals},
+        shell::menubar::app_menus_model::{AppMenusModel, Kind, Row},
+        wm::{types::WindowRole, window_manager::ShellWindowMetadata},
+    };
+    use lawn_toolkit::ui::event::{CONTROL_MODIFIER, SHIFT_MODIFIER};
+    use std::collections::BTreeMap;
+    struct Model {
+        items: RefCell<BTreeMap<i32, MenuItem>>,
+        signals: MenuSignals,
+        activated: RefCell<Vec<i32>>,
+    }
+    impl Model {
+        fn new(items: Vec<MenuItem>) -> Rc<Self> {
+            Rc::new(Self {
+                items: RefCell::new(items.into_iter().map(|item| (item.id, item)).collect()),
+                signals: MenuSignals::default(),
+                activated: RefCell::default(),
+            })
+        }
+    }
+    impl MenuModel for Model {
+        fn item(&self, id: i32) -> Option<MenuItem> {
+            self.items.borrow().get(&id).cloned()
+        }
+        fn refresh(&self, _: i32) {}
+        fn prepare(&self, _: i32) {}
+        fn opened(&self, _: i32) {}
+        fn closed(&self, _: i32) {}
+        fn activate(&self, id: i32) {
+            self.activated.borrow_mut().push(id);
+        }
+        fn signals(&self) -> &MenuSignals {
+            &self.signals
+        }
+    }
+    let item = |id, label: &str| MenuItem {
+        id,
+        parent: 0,
+        label: label.into(),
+        ..Default::default()
+    };
+    let desktop_menu = Model::new(vec![
+        MenuItem {
+            children: vec![10],
+            children_loaded: true,
+            ..Default::default()
+        },
+        MenuItem {
+            has_submenu: true,
+            ..item(10, "_Desktop File")
+        },
+    ]);
+    let app_menu = Model::new(vec![
+        MenuItem {
+            children: vec![1, 2, 4, 5, 6, 7],
+            children_loaded: true,
+            ..Default::default()
+        },
+        MenuItem {
+            role: MenuRole::Application,
+            has_submenu: true,
+            ..item(1, "_Exported")
+        },
+        MenuItem {
+            children: vec![3],
+            has_submenu: true,
+            ..item(2, "_File")
+        },
+        MenuItem {
+            id: 3,
+            parent: 2,
+            label: "_Save".into(),
+            shortcut: vec![vec!["Control".into(), "Shift".into(), "S".into()]],
+            ..Default::default()
+        },
+        item(4, "_Run"),
+        MenuItem {
+            visible: false,
+            ..item(5, "Hidden")
+        },
+        MenuItem {
+            role: MenuRole::Application,
+            ..item(6, "_Second")
+        },
+        MenuItem {
+            enabled: false,
+            ..item(7, "_Disabled")
+        },
+    ]);
+    let f = Fixture::new();
+    let tasks = f.tasks();
+    f.until(|| tasks.is_ready());
+    let (model, editor) = f
+        .dispatcher
+        .mutate(|t| {
+            let desktop = t.create_surface();
+            t.set_main_menu(desktop, Some(desktop_menu.clone()));
+            f.manager.set_shell_metadata(
+                t,
+                desktop,
+                ShellWindowMetadata {
+                    role: WindowRole::Desktop,
+                    ..Default::default()
+                },
+            );
+            f.manager
+                .create_window(
+                    t,
+                    Some(desktop),
+                    WindowInit {
+                        requested_size: Size::new(1000, 800),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let editor = f.open(t, "org.example.Editor", "Draft", 42);
+            t.set_main_menu(editor.root_surface().unwrap(), Some(app_menu.clone()));
+            tasks.task_windows().activate(t, editor.id());
+            let model = AppMenusModel::new(
+                t,
+                f.main.event_loop(),
+                f.dispatcher.clone(),
+                f.manager.clone(),
+                tasks.clone(),
+            );
+            (model, editor)
+        })
+        .unwrap();
+    assert!(!model.is_desktop());
+    assert_eq!(
+        model.rows(),
+        [
+            Row {
+                kind: Kind::User,
+                title: "".into(),
+                id: -1
+            },
+            Row {
+                kind: Kind::Application,
+                title: "Editor".into(),
+                id: 1
+            },
+            Row {
+                kind: Kind::Menu,
+                title: "File".into(),
+                id: 2
+            },
+            Row {
+                kind: Kind::Menu,
+                title: "Run".into(),
+                id: 4
+            },
+            Row {
+                kind: Kind::Menu,
+                title: "Second".into(),
+                id: 6
+            },
+            Row {
+                kind: Kind::Menu,
+                title: "Disabled".into(),
+                id: 7
+            },
+        ]
+    );
+    assert!(model.has_menu(0) && model.has_menu(1) && model.has_menu(2));
+    assert!(!model.has_menu(3) && !model.has_menu(999));
+    model.trigger(1);
+    model.trigger(3);
+    model.trigger(5);
+    assert_eq!(*app_menu.activated.borrow(), [4]);
+    let keys = Rc::new(RefCell::new(Vec::new()));
+    let _k = model.key_activated.connect({
+        let keys = keys.clone();
+        move |row| keys.borrow_mut().push(row)
+    });
+    let releases = Rc::new(std::cell::Cell::new(0));
+    let _r = model.key_released.connect({
+        let releases = releases.clone();
+        move |_| releases.set(releases.get() + 1)
+    });
+    model.on_key_pressed(
+        31,
+        Some(&|key, mods| key == "S" && mods == (CONTROL_MODIFIER | SHIFT_MODIFIER)),
+    );
+    assert_eq!(*keys.borrow(), [2]);
+    model.on_key_released(30);
+    assert_eq!(releases.get(), 0);
+    model.on_key_released(31);
+    assert_eq!(releases.get(), 1);
+    model.on_key_pressed(
+        31,
+        Some(&|key, mods| key == "S" && mods == (CONTROL_MODIFIER | SHIFT_MODIFIER)),
+    );
+    // Source menu updates coalesce on a zero-delay timer, release held row.
+    app_menu.items.borrow_mut().get_mut(&2).unwrap().label = "_Edit".into();
+    app_menu.signals.item_changed.emit(2);
+    app_menu.items.borrow_mut().get_mut(&2).unwrap().label = "_Recent".into();
+    app_menu.signals.item_changed.emit(2);
+    assert_eq!(model.rows()[2].title, "File");
+    f.until(|| model.rows()[2].title == "Recent");
+    assert_eq!(releases.get(), 2);
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, None))
+        .unwrap();
+    f.until(|| {
+        model.is_desktop()
+            && model
+                .rows()
+                .get(1)
+                .is_some_and(|r| r.title == lawn_toolkit::base::i18n::tr("Desktop"))
+    });
+    assert_eq!(model.rows().last().unwrap().title, "Desktop File");
+    let desktop_held: Rc<dyn MenuModel> = desktop_menu.clone();
+    assert!(Rc::ptr_eq(&model.shown_menu().unwrap(), &desktop_held));
+    f.dispatcher
+        .mutate(|t| tasks.task_windows().activate(t, editor.id()))
+        .unwrap();
+    f.until(|| !model.is_desktop() && model.rows().get(1).is_some_and(|r| r.title == "Editor"));
+    assert_eq!(model.rows()[2].title, "Recent");
+}

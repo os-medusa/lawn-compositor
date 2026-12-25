@@ -507,8 +507,8 @@ src/shell/menubar/CMakeLists.txt	pending	-
 src/shell/menubar/app_menu_registrar.cpp	pending	-
 src/shell/menubar/app_menu_registrar.h	pending	-
 src/shell/menubar/app_menus.cmake	pending	-
-src/shell/menubar/app_menus_model.cpp	pending	-
-src/shell/menubar/app_menus_model.h	pending	-
+src/shell/menubar/app_menus_model.cpp	partial	src/shell/menubar/app_menus_model.rs — native desktop/active mainMenu selection, row updates, trigger and held shortcut; actual popup UI/rebinding and imported activation pending
+src/shell/menubar/app_menus_model.h	partial	src/shell/menubar/app_menus_model.rs — native row selection and signals, view/popup ownership pending
 src/shell/menubar/app_menus_view.cpp	pending	-
 src/shell/menubar/app_menus_view.h	pending	-
 src/shell/menubar/application_menu.cpp	partial	src/shell/menubar/application_menu.rs — source native mainMenu/no-bus selection, coalesced title/lifetime and actions; D-Bus/GTK import/registrar/pending timeout pending

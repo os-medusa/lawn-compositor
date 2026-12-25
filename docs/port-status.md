@@ -2358,3 +2358,15 @@ Implements the original optional session-bus-absent path. D-Bus/GTK import
 cache, registrar and service-watch lifetime, pending-import timeout and
 prefetch/activation from imported menus remain pending; existing Toolkit bus
 transport is not duplicated.
+
+## Stage 171 — Native AppMenusModel rows, desktop selection and held shortcuts
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/menubar/app_menus_model.cpp/.h (updateDesktop, updateDesktopMenu, updateShown, watchShown, updateRows) | src/shell/menubar/app_menus_model.rs | Actual native WindowManager/task-window/Surface MenuModel selection and ApplicationMenu, first application-role entry, visible top-level rows and mnemonic removal, retained previous model through switched signal, source zero-delay coalescing of root/item updates. |
+| src/shell/menubar/app_menus_model.cpp (hasMenu, trigger, holdsKeyEquivalent, key press/release) | src/shell/menubar/app_menus_model.rs | Source row submenu/action policy and actual MenuModel activation. Child-first key matching through existing Toolkit modifier constants, cycle-safe iterative traversal, held evdev key and source release on changed rows/model, native popup grab or drag started signal. |
+| Native menubar model regression | tests/task_manager.rs | Actual native WindowManager/task model and surface menus: desktop fallback then active app, application-role and top-level row ordering, hidden/disabled filtering, trigger activation, nested shortcut and held key release, coalesced native MenuModel item change. |
+
+Actual Toolkit Menu/Popup view ownership, menu successor/rebind, user/power
+actions and ShellInput matcher dispatch, D-Bus-imported activation requests
+and the GPUI renderer remain separate.
