@@ -17,6 +17,7 @@ pub mod mirror_transform;
 pub mod native_configuration;
 pub mod native_discovery;
 pub mod native_display_delegate;
+pub mod native_exact_configuration;
 pub mod native_initial_outputs;
 pub mod native_scene_output;
 pub mod night_light;

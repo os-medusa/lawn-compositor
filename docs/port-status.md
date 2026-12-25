@@ -3152,3 +3152,15 @@ execution and adoption to DisplayRuntime's configuration request.
 Production target allocation uses existing native GBM; physical hardware and
 higher-level DisplayRuntime configuration/controller and output global
 activation/reprobe remain pending.
+
+## Stage 236 — Source DisplayRuntime exact native configuration policy
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (configureExact, independentColorRoutes) | src/display/native_exact_configuration.rs | Validate the actual hardware/revision, source request-to-native-mode comparison, virtual GPU software blank on powered-off heads, exact physical layout-change test, avoid resetting unrelated heads on color-only requests and skip unchanged native modes. Source HDR eligibility, native independent routes, startup/secure/Night Light gates, suspended preview/recovery choices and requested SDR reference white. |
+| Native configuration invocation and error translation | src/display/native_exact_configuration.rs | Invoke existing grouped source native modeset, map native test/commit/rollback/invalidation/resource errors and failed device to affected displays; update suspended color only after commit, reapply source SDR tint. |
+| Source policy regression | tests/display_configuration_validator.rs | Native mode exactness, logical-only no-op, color-only isolation and coordinated layout, software blanking, fresh and deferred HDR blockers and independent clone routes. |
+
+The runtime policy is ready to be attached to the higher-level display delegate;
+native output/global publication, fallback recovery and Night Light owner
+remain pending.

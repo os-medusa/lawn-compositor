@@ -1,0 +1,360 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Source DisplayRuntime::configureExact: translate validated logical
+//! requests to actual DRM modes and color/power policy before configuring.
+use super::{
+    display_configuration_validator::validate_extended,
+    display_manager::DisplayManager,
+    display_types::{
+        AppliedConfiguration, ConfigurationResult, DisplayConfiguration, DisplayError,
+        DisplayErrorCode, DisplayId, DisplayMode, HardwareSnapshot, OutputColorSettings,
+    },
+    native_configuration::{NativeConfigurationOptions, NativeModeChange},
+    native_display_delegate::ConfigureMode,
+    native_initial_outputs::NativeInitialOutputs,
+};
+use crate::{
+    backend::drm::drm_commit_coordinator::{DrmCommitStatus, drm_commit_message},
+    core::native_session_runtime::NativeBackendSession,
+    render::color_transform::ColorTransform,
+};
+use lawn_toolkit::base::geometry::Size;
+use smithay::reexports::drm::control::Mode;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone)]
+pub struct NativeOutputState {
+    pub id: DisplayId,
+    pub device_path: String,
+    pub driver: String,
+    pub foreign_renderer: bool,
+    pub crtc: u32,
+    pub mode: Mode,
+    pub modes: Vec<Mode>,
+    pub enabled: bool,
+    pub blanked: bool,
+    pub hdr_active: bool,
+    pub reference_white: i32,
+    pub supports_hdr: bool,
+}
+pub fn native_output_states(
+    outputs: &NativeInitialOutputs,
+) -> Result<Vec<NativeOutputState>, DisplayError> {
+    outputs
+        .heads
+        .iter()
+        .map(|head| {
+            let id = DisplayId::new(head.output.binding.model().display_id);
+            let config = head.config.borrow();
+            let (enabled, blanked, hdr_active, reference_white) = head
+                .output
+                .runtime
+                .inspect(|driver| {
+                    (
+                        driver.enabled(),
+                        driver.blanked(),
+                        driver.hdr_active(),
+                        driver.requested_reference_white(),
+                    )
+                })
+                .map_err(|_| {
+                    error(
+                        DisplayErrorCode::Busy,
+                        "Native output is busy",
+                        vec![id.clone()],
+                    )
+                })?;
+            Ok(NativeOutputState {
+                id,
+                device_path: head.device.path.clone(),
+                driver: head.device.driver.clone(),
+                foreign_renderer: head.device.foreign_renderer,
+                crtc: config.scanout.crtc_id,
+                mode: config.mode,
+                modes: config.modes.clone(),
+                enabled,
+                blanked,
+                hdr_active,
+                reference_white,
+                supports_hdr: head.output.native_hdr.as_ref().is_some_and(|h| h.supported),
+            })
+        })
+        .collect()
+}
+#[derive(Default)]
+pub struct NativeColorPowerPolicy {
+    pub powered_off: BTreeSet<DisplayId>,
+    pub suspended_color: BTreeSet<DisplayId>,
+    pub hdr_notes: BTreeMap<DisplayId, String>,
+    pub experimental_hdr_enabled: bool,
+    pub secure_scanout: bool,
+    pub startup_cover_showing: bool,
+    pub startup_color_pending: bool,
+    pub color_transform: ColorTransform,
+    pub carry_over_while_secure: bool,
+    pub keep_carried_frame: bool,
+    pub linear_buffers: bool,
+}
+pub struct NativeExactPlan {
+    pub changes: Vec<NativeModeChange>,
+    pub layout_changed: bool,
+    pub deferred_hdr: BTreeSet<DisplayId>,
+}
+fn error(
+    code: DisplayErrorCode,
+    message: impl Into<String>,
+    affected_displays: Vec<DisplayId>,
+) -> DisplayError {
+    DisplayError {
+        code,
+        message: message.into(),
+        affected_displays,
+    }
+}
+fn failure(error: DisplayError) -> ConfigurationResult {
+    ConfigurationResult {
+        error,
+        ..Default::default()
+    }
+}
+fn geometry(mode: Mode) -> Size {
+    let (w, h) = mode.size();
+    Size::new(i32::from(w), i32::from(h))
+}
+fn exact_native_mode(native: Mode, requested: &DisplayMode) -> bool {
+    let raw: drm_ffi::drm_mode_modeinfo = native.into();
+    geometry(native) == requested.pixel_size
+        && raw.clock as i32 == requested.pixel_clock_khz
+        && i32::from(raw.htotal) == requested.horizontal_total
+        && i32::from(raw.vtotal) == requested.vertical_total
+        && raw.flags == requested.flags
+}
+fn same_native_timing(a: Mode, b: Mode) -> bool {
+    let a: drm_ffi::drm_mode_modeinfo = a.into();
+    let b: drm_ffi::drm_mode_modeinfo = b.into();
+    a.clock == b.clock && a.flags == b.flags && a.htotal == b.htotal && a.vtotal == b.vtotal
+}
+pub fn independent_color_routes(states: &[NativeOutputState], destinations: &[DisplayId]) -> bool {
+    let mut device = None;
+    let mut crtcs = BTreeSet::new();
+    for id in destinations {
+        let Some(output) = states.iter().find(|output| &output.id == id) else {
+            return false;
+        };
+        if output.foreign_renderer
+            || device.is_some_and(|device| device != &output.device_path)
+            || !crtcs.insert(output.crtc)
+        {
+            return false;
+        }
+        device = Some(&output.device_path);
+    }
+    true
+}
+
+/// Exact source configure policy. Geometry-only logical scale/rotation does
+/// not recreate native scanout targets; color-only changes leave other heads.
+pub fn plan_exact_native_configuration(
+    hardware: &HardwareSnapshot,
+    applied: Option<&AppliedConfiguration>,
+    configuration: &DisplayConfiguration,
+    states: &[NativeOutputState],
+    policy: &NativeColorPowerPolicy,
+) -> Result<NativeExactPlan, DisplayError> {
+    use DisplayErrorCode::*;
+    let revision = applied.map_or(0, |a| a.revision);
+    let validated = validate_extended(hardware, revision, configuration);
+    if !validated.succeeded {
+        return Err(validated.error);
+    }
+    let mut changes = Vec::new();
+    let mut deferred_hdr = BTreeSet::new();
+    let mut layout_changed = false;
+    let restoring_layout = applied.is_some_and(|applied| applied.logical_displays.is_empty());
+    for output in states {
+        for request in &configuration.displays {
+            if request.display != output.id {
+                continue;
+            }
+            let selected = output
+                .modes
+                .iter()
+                .copied()
+                .find(|mode| exact_native_mode(*mode, &request.mode))
+                .or_else(|| (!request.enabled).then_some(output.mode))
+                .ok_or_else(|| {
+                    error(
+                        UnsupportedMode,
+                        "The requested native mode is unavailable",
+                        vec![output.id.clone()],
+                    )
+                })?;
+            let powered_off = policy.powered_off.contains(&output.id);
+            let blanked = request.enabled
+                && powered_off
+                && matches!(output.driver.as_str(), "virtio_gpu" | "vmwgfx" | "qxl");
+            let enabled = request.enabled && (!powered_off || blanked);
+            layout_changed |= output.enabled != enabled
+                || output.blanked != blanked
+                || geometry(output.mode) != request.mode.pixel_size
+                || !same_native_timing(output.mode, selected);
+            let color = request.color.unwrap_or(OutputColorSettings {
+                hdr: output.hdr_active,
+                reference_white: output.reference_white,
+            });
+            let starting = policy.startup_cover_showing;
+            let held = color.hdr
+                && (((policy.suspended_color.contains(&output.id)
+                    || configuration.restoring_preview)
+                    && (policy.secure_scanout
+                        || !policy.color_transform.is_identity()
+                        || starting))
+                    || (starting
+                        && restoring_layout
+                        && policy.experimental_hdr_enabled
+                        && output.supports_hdr));
+            if enabled && held {
+                deferred_hdr.insert(output.id.clone());
+            }
+            let hdr = enabled && !blanked && color.hdr && !held;
+            if hdr {
+                let unsafe_clone = configuration.mirror_groups.iter().any(|group| {
+                    group.contains(&output.id) && !independent_color_routes(states, group)
+                });
+                let blocker = if !policy.experimental_hdr_enabled || !output.supports_hdr {
+                    Some("HDR10 transport is unavailable for this destination")
+                } else if unsafe_clone {
+                    Some("A clone cannot drive independent native color pipelines")
+                } else if starting {
+                    Some("Wait for desktop startup to finish")
+                } else if policy.secure_scanout {
+                    Some("Unlock the session before enabling HDR")
+                } else if !policy.color_transform.is_identity() {
+                    Some("Turn off Night Light before enabling HDR")
+                } else {
+                    std::option::Option::None
+                };
+                if let Some(blocker) = blocker {
+                    return Err(error(UnsupportedProperty, blocker, vec![output.id.clone()]));
+                }
+            }
+            changes.push(NativeModeChange {
+                display: output.id.clone(),
+                mode: selected,
+                enabled,
+                blanked,
+                hdr,
+                reference_white: color.reference_white,
+            });
+        }
+    }
+    if !layout_changed {
+        changes.retain(|change| {
+            states
+                .iter()
+                .find(|output| output.id == change.display)
+                .is_some_and(|output| {
+                    output.hdr_active != change.hdr
+                        || output.reference_white != change.reference_white
+                })
+        });
+    }
+    Ok(NativeExactPlan {
+        changes,
+        layout_changed,
+        deferred_hdr,
+    })
+}
+impl NativeColorPowerPolicy {
+    pub fn configure_exact(
+        &mut self,
+        backend: &NativeBackendSession,
+        manager: &DisplayManager,
+        configuration: &DisplayConfiguration,
+        mode: ConfigureMode,
+    ) -> ConfigurationResult {
+        use DisplayErrorCode::*;
+        let Some(hardware) = manager.hardware() else {
+            return failure(error(
+                Unavailable,
+                "The hardware snapshot is unavailable",
+                vec![],
+            ));
+        };
+        let applied = manager.applied();
+        let states = match native_output_states(&backend.runtime.outputs) {
+            Ok(states) => states,
+            Err(error) => return failure(error),
+        };
+        let plan = match plan_exact_native_configuration(
+            &hardware,
+            applied.as_ref(),
+            configuration,
+            &states,
+            self,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => return failure(error),
+        };
+        if !plan.changes.is_empty() {
+            let result = backend.configure_native_modes(
+                &plan.changes,
+                NativeConfigurationOptions {
+                    test_only: mode == ConfigureMode::TestOnly,
+                    linear_buffers: self.linear_buffers,
+                    keep_carried_frame: self.keep_carried_frame,
+                    carry_over_while_secure: self.carry_over_while_secure,
+                },
+            );
+            if !result.succeeded() {
+                let affected = states
+                    .iter()
+                    .filter(|state| result.failed_device.as_ref() == Some(&state.device_path))
+                    .map(|state| state.id.clone())
+                    .collect();
+                let code = match result.status {
+                    DrmCommitStatus::RollbackFailed => RevertFailed,
+                    DrmCommitStatus::TestFailed | DrmCommitStatus::TransferUnavailable => {
+                        TestFailed
+                    }
+                    DrmCommitStatus::Invalidated => StaleConfiguration,
+                    DrmCommitStatus::PreparationFailed => ResourceExhausted,
+                    _ => CommitFailed,
+                };
+                let mut message = drm_commit_message(result.status).to_owned();
+                if !result.detail.is_empty() {
+                    message.push_str(": ");
+                    message.push_str(&result.detail);
+                }
+                return failure(error(code, message, affected));
+            }
+        }
+        if mode != ConfigureMode::TestOnly {
+            for request in &configuration.displays {
+                self.hdr_notes.remove(&request.display);
+                if !request.enabled || request.color.is_some_and(|color| !color.hdr) {
+                    self.suspended_color.remove(&request.display);
+                }
+            }
+            if !plan.deferred_hdr.is_empty() && self.startup_cover_showing {
+                self.startup_color_pending = true;
+            }
+            self.suspended_color.extend(plan.deferred_hdr);
+            for change in &plan.changes {
+                if !change.hdr {
+                    if let Some(head) = backend.runtime.outputs.heads.iter().find(|head| {
+                        head.output.binding.model().display_id == change.display.value()
+                    }) {
+                        head.output
+                            .runtime
+                            .set_color_transform(self.color_transform);
+                    }
+                }
+            }
+        }
+        ConfigurationResult {
+            succeeded: true,
+            ..Default::default()
+        }
+    }
+}

@@ -176,3 +176,227 @@ fn source_color_scale_rotation_and_mirror_capability_validation() {
         DisplayErrorCode::UnsupportedProperty
     );
 }
+
+use lawn_compositor::{
+    display::native_exact_configuration::{
+        NativeColorPowerPolicy, NativeOutputState, plan_exact_native_configuration,
+    },
+    render::color_transform::ColorTransform,
+};
+fn native_state(hardware: &HardwareSnapshot) -> Vec<NativeOutputState> {
+    hardware
+        .displays
+        .iter()
+        .enumerate()
+        .map(|(index, display)| {
+            let mode = &display.modes[0];
+            let native: smithay::reexports::drm::control::Mode = drm_ffi::drm_mode_modeinfo {
+                clock: mode.pixel_clock_khz as u32,
+                hdisplay: mode.pixel_size.width as u16,
+                vdisplay: mode.pixel_size.height as u16,
+                htotal: mode.horizontal_total as u16,
+                vtotal: mode.vertical_total as u16,
+                flags: mode.flags,
+                ..Default::default()
+            }
+            .into();
+            NativeOutputState {
+                id: display.session_id.clone(),
+                device_path: display.device_path.clone(),
+                driver: "amdgpu".into(),
+                foreign_renderer: false,
+                crtc: index as u32 + 1,
+                mode: native,
+                modes: vec![native],
+                enabled: true,
+                blanked: false,
+                hdr_active: false,
+                reference_white: 203,
+                supports_hdr: display
+                    .capabilities
+                    .test_flag(DisplayCapability::HighDynamicRange),
+            }
+        })
+        .collect()
+}
+fn source_applied(hardware: &HardwareSnapshot) -> AppliedConfiguration {
+    AppliedConfiguration {
+        compositor_instance_id: hardware.compositor_instance_id.clone(),
+        topology_generation: hardware.topology_generation,
+        revision: 7,
+        physical_displays: hardware.displays.clone(),
+        logical_displays: vec![],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn source_configure_exact_preserves_native_targets_for_logical_and_unchanged_color_requests() {
+    let hardware = hardware();
+    let states = native_state(&hardware);
+    let applied = source_applied(&hardware);
+    let mut request = configuration(&hardware);
+    let policy = NativeColorPowerPolicy::default();
+    // Scale/rotation changes are logical; neither requires a new KMS target.
+    let noop =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(!noop.layout_changed && noop.changes.is_empty());
+    request.displays[1].color = Some(OutputColorSettings {
+        hdr: false,
+        reference_white: 250,
+    });
+    let color =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(!color.layout_changed);
+    assert_eq!(color.changes.len(), 1);
+    assert_eq!(color.changes[0].display, id("external"));
+    assert_eq!(color.changes[0].reference_white, 250);
+    request.displays[1].enabled = false;
+    request.placements.clear();
+    let layout =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(layout.layout_changed);
+    assert_eq!(layout.changes.len(), 2);
+    assert!(!layout.changes[1].enabled);
+}
+
+#[test]
+fn source_configure_exact_powered_off_virtual_driver_uses_software_blank_and_exact_native_mode() {
+    let hardware = hardware();
+    let mut states = native_state(&hardware);
+    let applied = source_applied(&hardware);
+    let request = configuration(&hardware);
+    let mut policy = NativeColorPowerPolicy::default();
+    policy.powered_off.insert(id("external"));
+    states[1].driver = "virtio_gpu".into();
+    let plan =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(plan.layout_changed && plan.changes[1].enabled && plan.changes[1].blanked);
+    states[1].driver = "amdgpu".into();
+    let plan =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(!plan.changes[1].enabled && !plan.changes[1].blanked);
+    // Hardware snapshot advertises a mode that the native route no longer has.
+    states[1].modes.clear();
+    let error =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .err()
+            .unwrap();
+    assert_eq!(error.code, DisplayErrorCode::UnsupportedMode);
+    assert_eq!(error.affected_displays, [id("external")]);
+}
+
+#[test]
+fn source_configure_exact_hdr_policy_refuses_fresh_enable_but_preserves_suspended_choice() {
+    let mut hardware = hardware();
+    hardware.displays[1].capabilities =
+        hardware.displays[1].capabilities | DisplayCapability::HighDynamicRange;
+    let states = native_state(&hardware);
+    let mut applied = source_applied(&hardware);
+    // Existing desktop layout, not startup restoration of an empty layout.
+    applied.logical_displays.push(LogicalDisplay {
+        id: id("internal"),
+        ..Default::default()
+    });
+    let mut request = configuration(&hardware);
+    request.displays[1].color = Some(OutputColorSettings {
+        hdr: true,
+        reference_white: 203,
+    });
+    let mut policy = NativeColorPowerPolicy::default();
+    let unavailable =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .err()
+            .unwrap();
+    assert_eq!(unavailable.code, DisplayErrorCode::UnsupportedProperty);
+    policy.experimental_hdr_enabled = true;
+    let enable =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert_eq!(enable.changes.len(), 1);
+    assert!(enable.changes[0].hdr);
+    policy.secure_scanout = true;
+    let blocked =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .err()
+            .unwrap();
+    assert!(blocked.message.contains("Unlock"));
+    policy.suspended_color.insert(id("external"));
+    let suspended =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(suspended.changes.is_empty());
+    assert!(suspended.deferred_hdr.contains(&id("external")));
+    policy.secure_scanout = false;
+    policy.suspended_color.clear();
+    policy.color_transform = ColorTransform {
+        red: 1.,
+        green: 0.8,
+        blue: 0.6,
+    };
+    let night =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .err()
+            .unwrap();
+    assert!(night.message.contains("Night Light"));
+    request.restoring_preview = true;
+    let deferred =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(deferred.deferred_hdr.contains(&id("external")));
+    policy.color_transform = ColorTransform::default();
+    policy.startup_cover_showing = true;
+    request.restoring_preview = false;
+    applied.logical_displays.clear();
+    let starting =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .unwrap();
+    assert!(starting.deferred_hdr.contains(&id("external")));
+}
+
+#[test]
+fn source_configure_exact_hdr_clone_requires_independent_crtcs_on_renderer_gpu() {
+    let mut hardware = hardware();
+    for output in &mut hardware.displays {
+        output.capabilities = output.capabilities
+            | DisplayCapability::SoftwareMirror
+            | DisplayCapability::HighDynamicRange;
+    }
+    let mut states = native_state(&hardware);
+    let applied = source_applied(&hardware);
+    let mut request = configuration(&hardware);
+    request.displays[1].rotation = DisplayRotation::Normal;
+    request.displays[1].scale = OutputScale::default();
+    request.displays[1].color = Some(OutputColorSettings {
+        hdr: true,
+        reference_white: 203,
+    });
+    request.placements.clear();
+    request.mirror_groups = vec![vec![id("internal"), id("external")]];
+    let policy = NativeColorPowerPolicy {
+        experimental_hdr_enabled: true,
+        ..Default::default()
+    };
+    assert!(
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .is_ok()
+    );
+    states[1].foreign_renderer = true;
+    let foreign =
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .err()
+            .unwrap();
+    assert_eq!(foreign.code, DisplayErrorCode::UnsupportedProperty);
+    assert!(foreign.message.contains("clone"));
+    states[1].foreign_renderer = false;
+    states[1].crtc = states[0].crtc;
+    assert!(
+        plan_exact_native_configuration(&hardware, Some(&applied), &request, &states, &policy)
+            .is_err()
+    );
+}
