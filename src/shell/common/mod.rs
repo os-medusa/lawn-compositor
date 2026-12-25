@@ -14,3 +14,5 @@ pub mod list_model;
 pub mod application_badges;
 pub mod count_badge;
 pub mod text_match;
+
+pub(crate) mod native_icu;

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 // Source shell/common/text_match uses the native ICU Unicode case operations.
+use super::native_icu;
 use libloading::Library;
 use std::sync::OnceLock;
 
@@ -18,40 +19,22 @@ impl Icu {
     // same loaded native library; keep the handle alive for both functions.
     #[allow(unsafe_code)]
     fn load() -> Option<Self> {
-        for file in std::iter::once("libicuuc.so".to_owned())
-            .chain((50..=100).rev().map(|v| format!("libicuuc.so.{v}")))
-        {
-            // SAFETY: standard system ICU library. The handle owns the library
-            // for the entire lifetime of the copied function pointers.
-            let Ok(library) = (unsafe { Library::new(&file) }) else {
-                continue;
-            };
-            for suffix in
-                std::iter::once(String::new()).chain((50..=100).rev().map(|v| format!("_{v}")))
-            {
-                let fold = format!("u_foldCase{suffix}");
-                let lower = format!("u_strToLower{suffix}");
-                // SAFETY: both exports are ICU's documented public C APIs;
-                // their signatures are stable across these ICU versions.
-                let funcs = unsafe {
-                    match (
-                        library.get::<FoldCase>(fold.as_bytes()),
-                        library.get::<StrLower>(lower.as_bytes()),
-                    ) {
-                        (Ok(f), Ok(l)) => Some((*f, *l)),
-                        _ => None,
-                    }
-                };
-                if let Some((fold_case, str_lower)) = funcs {
-                    return Some(Self {
-                        _library: library,
-                        fold_case,
-                        str_lower,
-                    });
-                }
+        let (library, (fold_case, str_lower)) = native_icu::load("uc", |library, suffix| {
+            let fold = format!("u_foldCase{suffix}");
+            let lower = format!("u_strToLower{suffix}");
+            // SAFETY: both exports are documented stable ICU4C C APIs.
+            unsafe {
+                Some((
+                    *library.get::<FoldCase>(fold.as_bytes()).ok()?,
+                    *library.get::<StrLower>(lower.as_bytes()).ok()?,
+                ))
             }
-        }
-        None
+        })?;
+        Some(Self {
+            _library: library,
+            fold_case,
+            str_lower,
+        })
     }
     #[allow(unsafe_code)]
     fn fold(&self, c: char) -> char {

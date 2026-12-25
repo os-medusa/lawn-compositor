@@ -17,3 +17,5 @@ pub mod shell_popup_geometry;
 pub mod shell_window_surface;
 
 pub mod shell_cursor;
+
+pub mod menubar;

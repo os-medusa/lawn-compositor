@@ -2332,3 +2332,17 @@ keyboard/touch and actual Toolkit/GPUI event dispatch are still separate.
 Native operations are real; the actual ShellHost EmbeddedHost callback
 registry, Toolkit popup release/deferred cleanup, text/drag routing,
 GPUI producer and native frame scheduling are not yet connected.
+
+## Stage 169 — Source menubar clock format through native ICU
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/menubar/clock_format.cpp/.h | src/shell/menubar/clock_format.rs | Actual native ICU4C date/time skeleton generator (EEEMMMd, Hmm or hmm). Source conversion to Toolkit locale tokens, independent quoted literals, doubled apostrophes, comma stripping, day-period/hour aliases, unsupported-field/failure fallback and unquoted seconds detection. Scoped native generator lifetime. |
+| Native ICU loading shared with original shell text match | src/shell/common/native_icu.rs; src/shell/common/text_match.rs | Existing system runtime version-suffixed symbols reused via one loader, matching library lifetime; no extra Rust locale data or duplicate date formatter. |
+| Source clock tests | tests/menubar_clock_format.rs | Exact ICU 76 locale patterns for US, Chinese, Spanish and Russian, source apostrophe/unsupported-field/seconds cases, narrow no-break space and fallback. |
+
+The original skeleton generation and pattern conversion are native. The pinned
+Toolkit native-locale DateTime formatting requires the ICU development pkg-config
+files unavailable in this environment; its existing formatter is not duplicated.
+The live menubar clock view/timer and complete source DateTime→label tests remain
+separate.

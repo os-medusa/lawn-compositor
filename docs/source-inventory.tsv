@@ -429,8 +429,8 @@ src/shell/common/synced_list.h	pending	-
 src/shell/common/task_manager.cpp	ported	src/shell/common/task_manager.rs — original grouping, first scan gate, source entry identity and ancestor resolution
 src/shell/common/task_manager.h	ported	src/shell/common/task_manager.rs — original grouping, first scan gate, source entry identity and ancestor resolution
 src/shell/common/task_windows.h	ported	src/shell/common/task_windows.rs — source task data, exact change flags, actions and signals
-src/shell/common/text_match.cpp	ported	src/shell/common/text_match.rs — exact source native ICU fold and lowercase through existing locked libloading
-src/shell/common/text_match.h	ported	src/shell/common/text_match.rs — exact source native ICU fold and lowercase through existing locked libloading
+src/shell/common/text_match.cpp	ported	src/shell/common/text_match.rs + native_icu.rs — exact source native ICU fold and lowercase through existing locked libloading
+src/shell/common/text_match.h	ported	src/shell/common/text_match.rs + native_icu.rs — exact source native ICU fold and lowercase through existing locked libloading
 src/shell/common/wm_task_windows.cpp	ported	src/shell/common/wm_task_windows.rs — actual manager/window/surface observers, history, actions and lifetime
 src/shell/common/wm_task_windows.h	ported	src/shell/common/wm_task_windows.rs — actual manager/window/surface observers, history, actions and lifetime
 src/shell/components.cmake	pending	-
@@ -519,8 +519,8 @@ src/shell/menubar/battery.cpp	pending	-
 src/shell/menubar/battery.h	pending	-
 src/shell/menubar/brightness.cpp	pending	-
 src/shell/menubar/brightness.h	pending	-
-src/shell/menubar/clock_format.cpp	pending	-
-src/shell/menubar/clock_format.h	pending	-
+src/shell/menubar/clock_format.cpp	implemented	src/shell/menubar/clock_format.rs — source native ICU skeleton generation and format syntax, actual ICU patterns; Toolkit DateTime label integration remains separate
+src/shell/menubar/clock_format.h	implemented	src/shell/menubar/clock_format.rs — pattern, conversion, seconds
 src/shell/menubar/dbus_menu.cpp	pending	-
 src/shell/menubar/dbus_menu.h	pending	-
 src/shell/menubar/device_usage.cpp	pending	-
