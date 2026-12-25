@@ -11,7 +11,7 @@ protocols/ext-background-effect-v1.xml	ported	protocols/ext-background-effect-v1
 protocols/gtk-shell.xml	implemented	protocols/gtk-shell.xml exact source, gtk-shell-wire.xml description-only scanner compatibility (identical wire schema)
 protocols/input-method-unstable-v2.xml	pending	-
 protocols/virtual-keyboard-unstable-v1.xml	pending	-
-protocols/wlr-data-control-unstable-v1.xml	pending	-
+protocols/wlr-data-control-unstable-v1.xml	implemented	protocols/wlr-data-control-unstable-v1.xml — exact original v1/v2 native scanner XML and notices
 src/accelerators/accelerator.cpp	pending	-
 src/accelerators/accelerator.h	pending	-
 src/accelerators/accelerator_actions.cpp	pending	-
@@ -679,8 +679,8 @@ src/wayland/protocols/cutefish_computer_control.cpp	pending	-
 src/wayland/protocols/cutefish_computer_control.h	pending	-
 src/wayland/protocols/cutefish_shell.cpp	partial	src/wayland/protocols/cutefish_shell.rs — native private authentication, role, activation, metadata and work area fallback; named logical DisplayManager and XDG integration pending
 src/wayland/protocols/cutefish_shell.h	partial	src/wayland/protocols/cutefish_shell.rs — native private authentication, role, activation, metadata and work area fallback; named logical DisplayManager and XDG integration pending
-src/wayland/protocols/data_control.cpp	pending	-
-src/wayland/protocols/data_control.h	pending	-
+src/wayland/protocols/data_control.cpp	implemented	src/wayland/protocols/data_control.rs — restricted generated ext v1/wlr v1,v2 using actual Seat clipboard and primary controller, source snapshots/lifetimes/FD/errors; production security and registration pending
+src/wayland/protocols/data_control.h	implemented	src/wayland/protocols/data_control.rs — restricted generated ext v1/wlr v1,v2 using actual Seat clipboard and primary controller, source snapshots/lifetimes/FD/errors; production security and registration pending
 src/wayland/protocols/dbus_address.cpp	implemented	src/wayland/protocols/dbus_address.rs — source ASCII grammar for bus name/path and limits, exact unit tests; production registration pending where applicable
 src/wayland/protocols/dbus_address.h	implemented	src/wayland/protocols/dbus_address.rs — source ASCII grammar for bus name/path and limits, exact unit tests; production registration pending where applicable
 src/wayland/protocols/dmabuf_feedback_manager.cpp	ported	src/wayland/protocols/dmabuf_feedback_manager.rs — exact source implicit/modifier blocklist and sealed table, v3 fallback, v4 default/managed/scanout tranche, dynamic actual surface observer and independent resources; WM policy separate
@@ -910,7 +910,7 @@ tests/cursor_test.cpp	pending	-
 tests/damage_gbm_test.cpp	pending	-
 tests/damage_pixel_test.cpp	partial	tests/egl_renderer.rs — source 192 partial/full color comparisons and missing age; tests/surface_texture.rs adds 48 actual guarded SHM filtered texture comparisons; remaining effects pending
 tests/damage_test.cpp	partial	tests/render_damage.rs; tests/surface_node.rs; tests/scene_damage.rs — original geometry, blur/history, actual synchronized SHM scene/damage; real WindowAnimation covering window and GPU pixels pending
-tests/data_control_protocol_test.cpp	pending	-
+tests/data_control_protocol_test.cpp	partial	tests/data_control_protocol.rs — seven native socketpair protocol groups, cross-client binary FD/shared selections, focus/primary/v1/auth/errors/invalid seat/cleanup; external clipboard service persistence/password cases pending
 tests/decoration_look_test.cpp	pending	-
 tests/decoration_test.cpp	partial	tests/shadow_geometry.rs, tests/window_visual_node.rs — continuous raster, palette/opaque and observer, native asset cache; Look, WM/input pending
 tests/desk_switch_node_test.cpp	pending	-

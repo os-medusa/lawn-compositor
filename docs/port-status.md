@@ -1808,3 +1808,15 @@ remain part of the running compositor host.
 Native capture metadata and source lifetimes are integrated with the real
 WindowManager and SurfaceHierarchy. Production capture authorization,
 image-copy protocol/render scheduling and live output host remain separate.
+
+## Stage 124 — Restricted native ext/wlr data control
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/wlr-data-control-unstable-v1.xml | protocols/wlr-data-control-unstable-v1.xml | Exact original protocol XML with notices; native wlr v2/v1 generation. Ext v1 uses the pinned wayland-protocols generated schema. |
+| src/wayland/protocols/data_control.cpp/.h | src/wayland/protocols/data_control.rs | Actual ext-data-control v1 and zwlr-data-control v1/v2 managers, explicit clipboard-specific authorization at discovery and bind; live native seat identity validation with inert finished invalid devices. Shared actual Seat clipboard and primary SelectionControllers, exact native server-created offer identities, source used/late MIME errors, opaque format snapshots, generation and device lifetime checks independent of focus, owned FD transfer and closure, per-source cancellation, controller destruction and wlr v1 primary omission. Shared implementation for two generated native wire interfaces rather than a second Smithay Seat/selection ownership stack. |
+| tests/data_control_protocol_test.cpp | tests/data_control_protocol.rs | Seven native socketpair groups exercise both protocols, focused standard wl_data_device and focus-independent privileged offers, stale/unknown MIME/FD rejection, binary bytes cross-client ext/wlr, separate primary/v1 behavior, used and late MIME errors, explicit registry authorization/recheck, invalid seat, destroyed device/controller and cancellation. All data is synthetic. |
+
+The source clipboard-service persistence and password-selection integration
+tests require the separate shell clipboard service; production security
+policy and native global registration remain part of the compositor host.
