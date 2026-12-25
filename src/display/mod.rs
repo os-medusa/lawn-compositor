@@ -16,4 +16,5 @@ pub mod hdr_state;
 pub mod mirror_transform;
 pub mod native_display_delegate;
 pub mod night_light;
+pub mod output_frame_binding;
 pub mod recommended_scale;

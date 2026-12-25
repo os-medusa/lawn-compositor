@@ -2952,3 +2952,14 @@ No physical DRM, HDR transition, or full session-to-DRM host verification.
 
 Actual GPU pstate operations, full DRM DisplayRuntime HDR suspension and
 multi-output secure presentation aggregation remain unverified/pending.
+
+## Stage 218 — Source DisplayRuntime output frame token routing
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (bindFrames, generation tokens, redraw signal) | src/display/output_frame_binding.rs | One source global frame token allocator shared by every bound output; map local generations to the compositor generation, update retained output model, use existing native output events. Complete wl_surface.frame at Drawn rather than flip, report image presentation, withdraw discarded token or notify secure presentation, forward repaint reasons. |
+| Source Compositor::frameDiscarded | src/compositor/fence_watch.rs | Restore callbacks of a discarded global frame generation over stable live surface identities. |
+| Actual native loop regression | tests/drm_framebuffer.rs | Two output runtimes with fake KMS and real event/cookie handling; both local frame 1 map to distinct global tokens, callbacks for each surface only on its own draw, out-of-order flips preserve token mapping, failed commit restores callback, next real draw completes once. |
+
+The output driver host explicitly supplies the prepare phases; actual
+production EGL/GBM scene host, capture and HDR remain separate work.

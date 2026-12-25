@@ -240,6 +240,17 @@ impl SurfaceDispatcher {
             self.0.post_deferred();
         }
     }
+    /// Source Compositor::frameDiscarded restores each submitted callback
+    /// for the discarded global generation. SurfaceIds remain lifetime safe.
+    pub fn frame_discarded_all(&self, generation: u64) -> io::Result<()> {
+        self.mutate(|tree| {
+            for id in tree.surface_ids() {
+                if let Some(surface) = tree.surface_mut(id) {
+                    surface.frame_discarded(generation);
+                }
+            }
+        })
+    }
     /// Snapshot live surface IDs before completing callbacks; callbacks that
     /// enqueue dispatcher edits may remove a different surface before its
     /// turn. Process each surface with a separate exclusive owner borrow.

@@ -3387,3 +3387,184 @@ fn source_secure_scanout_session_observer_requires_new_unlock_presentation() {
     assert_eq!(session.state(), SessionState::Active);
     assert!(!f.runtime.last_presented_secure());
 }
+
+#[test]
+fn source_bound_outputs_route_local_generations_to_distinct_surface_callbacks() {
+    use lawn_compositor::{
+        compositor::{
+            fence_watch::SurfaceDispatcher,
+            output::{Output, OutputView},
+            shm_pool::ShmPool,
+        },
+        display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        render::texture::PixelFormat,
+        scene::scene::Scene,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    use std::rc::Weak;
+
+    struct BoundHost {
+        binding: Rc<RefCell<Option<Weak<OutputFrameBinding>>>>,
+        host: DrawHost,
+    }
+    impl OutputDrawHost for BoundHost {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            if !*prepared {
+                self.binding
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("bound output")
+                    .submit_prepared_frame(req.frame)
+                    .unwrap();
+            }
+            self.host.render_attempt(req, prepared, controller)
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(200, 100));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let fd = rustix::fs::memfd_create("lawn-output-frame-tokens", rustix::fs::MemfdFlags::CLOEXEC)
+        .unwrap();
+    rustix::fs::ftruncate(&fd, 256).unwrap();
+    let pool = ShmPool::create(fd, 256).unwrap();
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+        pool.create_buffer(Size::new(8, 8), 0, 32, PixelFormat::Bgra8888)
+            .unwrap(),
+    );
+    let mut models = [Output::default(), Output::default()];
+    for (index, model) in models.iter_mut().enumerate() {
+        model.pixel_size = Size::new(100, 100);
+        model.position = Point::new(index as i32 * 100, 0);
+        model.name = format!("output-{index}");
+        model.display_id = format!("native-{index}");
+    }
+    let callbacks = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    let ids = compositor
+        .mutate(|tree| {
+            tree.set_output_views(
+                models
+                    .iter()
+                    .map(|model| OutputView {
+                        id: model.display_id.clone(),
+                        bounds: model.logical_bounds(),
+                        scale: model.scale,
+                        wayland_name: model.name.clone(),
+                    })
+                    .collect(),
+            );
+            [0, 1].map(|index| {
+                let id = tree.create_surface();
+                tree.set_surface_position(id, Point::new(index as i32 * 100, 5));
+                let s = tree.surface_mut(id).unwrap();
+                s.attach(Some(&buffer), Point::default());
+                let count = callbacks[index].clone();
+                s.request_frame_callback(move |when| {
+                    if when.is_some() {
+                        count.set(count.get() + 1);
+                    }
+                });
+                tree.commit(id);
+                id
+            })
+        })
+        .unwrap();
+    let allocator = Rc::new(FrameTokens::default());
+    let slots = [Rc::new(RefCell::new(None)), Rc::new(RefCell::new(None))];
+    let fixtures = slots.each_ref().map(|slot| {
+        NativeRuntimeFixture::new(BoundHost {
+            binding: slot.clone(),
+            host: DrawHost::default(),
+        })
+    });
+    let bindings = [0, 1].map(|index| {
+        let binding = OutputFrameBinding::new(
+            compositor.clone(),
+            &fixtures[index].runtime,
+            models[index].clone(),
+            allocator.clone(),
+            false,
+        )
+        .unwrap();
+        slots[index].replace(Some(Rc::downgrade(&binding)));
+        binding
+    });
+    let drawn = Rc::new(RefCell::new(Vec::new()));
+    let presented = Rc::new(RefCell::new(Vec::new()));
+    let discarded = Rc::new(RefCell::new(Vec::new()));
+    let _draw = bindings.each_ref().map(|binding| {
+        let drawn = drawn.clone();
+        binding
+            .output_drawn
+            .connect(move |(token, _)| drawn.borrow_mut().push(token))
+    });
+    let _present = bindings.each_ref().map(|binding| {
+        let presented = presented.clone();
+        binding
+            .output_presented
+            .connect(move |(token, _)| presented.borrow_mut().push(token))
+    });
+    let _discard = bindings.each_ref().map(|binding| {
+        let discarded = discarded.clone();
+        binding
+            .output_discarded
+            .connect(move |token| discarded.borrow_mut().push(token))
+    });
+
+    // Both outputs use local frame 1, but the source global generation
+    // distinguishes their surfaces. Callback done is at Drawn, before flip.
+    assert!(fixtures[0].runtime.enable().unwrap());
+    assert_eq!(callbacks[0].get(), 1);
+    assert_eq!(callbacks[1].get(), 0);
+    assert!(fixtures[1].runtime.enable().unwrap());
+    assert_eq!(callbacks[1].get(), 1);
+    assert_eq!(*drawn.borrow(), [1, 2]);
+    assert!(presented.borrow().is_empty());
+    fixtures[1].flip(1, 1);
+    fixtures[0].flip(1, 1);
+    assert_eq!(*presented.borrow(), [2, 1]);
+
+    // Failed submission must restore committed callbacks without completing
+    // them; the next real frame can then deliver once.
+    compositor
+        .mutate(|tree| {
+            let count = callbacks[0].clone();
+            tree.surface_mut(ids[0])
+                .unwrap()
+                .request_frame_callback(move |when| {
+                    if when.is_some() {
+                        count.set(count.get() + 1);
+                    }
+                });
+            tree.commit(ids[0]);
+        })
+        .unwrap();
+    fixtures[0]
+        .device
+        .real_results
+        .borrow_mut()
+        .extend([false, false]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while discarded.borrow().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        fixtures[0].main.event_loop().dispatch().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(*discarded.borrow(), [3]);
+    assert_eq!(callbacks[0].get(), 1);
+    fixtures[0].runtime.schedule_frame(Reason::Surface, false);
+    while callbacks[0].get() != 2 {
+        assert!(std::time::Instant::now() < deadline);
+        fixtures[0].main.event_loop().dispatch().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(*drawn.borrow(), [1, 2, 4]);
+    assert_eq!(callbacks[1].get(), 1);
+}
