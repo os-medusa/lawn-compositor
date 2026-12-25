@@ -12,3 +12,6 @@ pub mod glass_presence;
 pub mod dock;
 
 pub mod common;
+
+pub mod shell_popup_geometry;
+pub mod shell_window_surface;

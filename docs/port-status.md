@@ -2259,3 +2259,14 @@ and restore-target handoff remain pending.
 
 This connects real GPU textures to the native scene, not the still-pending
 GPUI EmbeddedWindow/PanelTexture producer or physical DRM device.
+
+## Stage 163 — Native ShellWindow surface lifecycle and source popup placement
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_window.cpp/.h (native compositor role/metadata, geometry, blur/input, zones and lifetime) | src/shell/shell_window_surface.rs | Actual Surface and ShellSurface toplevel ownership, role/metadata/position, focus policy, edge reach, input/glass, exclusive zone, source provided-buffer show/hide and viewport/commit, ordered native teardown. Actual supplied SurfaceBuffer is retained, not fabricated. |
+| src/shell/shell_window.cpp (placePopup) | src/shell/shell_popup_geometry.rs | Source separate edge rounding/minimum anchor size, offset, flip/slide/resize masks and unbounded no-adjustment policy, actual Toolkit PopupPlacement and existing WaylandPositioner relative to parent work area. |
+| Native role and popup regressions | tests/shell_window_surface.rs; tests/shell_popup_geometry.rs | Real ShellSurface maps a supplied bitmap buffer, metadata, input/glass and source work area, hide/reshow and teardown; popup rounding, unconstrained and constrained flip geometry. |
+
+The actual EmbeddedWindow/PanelTexture host, placeholder buffer scheduling,
+scale, popup role lifecycle, input and window observation are still separate.
