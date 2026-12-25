@@ -468,8 +468,8 @@ src/shell/dock/dock_settings.cpp	ported	src/shell/dock/dock_settings.rs — asyn
 src/shell/dock/dock_settings.h	ported	src/shell/dock/dock_settings.rs — source Dock settings and signal APIs
 src/shell/dock/dock_tooltip.cpp	pending	-
 src/shell/dock/dock_tooltip.h	pending	-
-src/shell/dock/dock_window.cpp	pending	-
-src/shell/dock/dock_window.h	pending	-
+src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs — original glass material/radius and whole-device step; concrete window, layout and input pending
+src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs — original glass material/radius and whole-device step; concrete window, layout and input pending
 src/shell/dock/dock_window_interaction.cpp	pending	-
 src/shell/dock/dock_window_layout.cpp	pending	-
 src/shell/dock/minimized_windows.cpp	pending	-
@@ -1065,7 +1065,7 @@ tests/shell/screenshot_test.cpp	pending	-
 tests/shell/secret_prompts_test.cpp	pending	-
 tests/shell/shell_common_test.cpp	pending	-
 tests/shell/shell_components_test.cpp	partial	tests/dock_presentation.rs — source standalone leaving-icon, final removal notification and new reveal timing, actual frame registry drag/resize; concrete shell component view integration pending
-tests/shell/shell_style_components_test.cpp	pending	-
+tests/shell/shell_style_components_test.cpp	partial	tests/dock_material.rs — Dock Look and classic material subset; other component views pending
 tests/shell/shell_style_test.cpp	ported	tests/shell_style.rs — all seven original source test cases and additional exact quantization/media/path/generation
 tests/shell/shell_test_util.h	pending	-
 tests/shell/wallpaper_test.cpp	pending	-

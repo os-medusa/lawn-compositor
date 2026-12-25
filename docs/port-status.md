@@ -2059,3 +2059,14 @@ actual frame-client registration, not a live Dock window.
 
 Dock D-Bus export, model, concrete views and production host registration
 remain separate. Tests use only temporary settings files.
+
+## Stage 144 — Source Dock material and radius
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window.cpp/.h (material helpers) | src/shell/dock/dock_material.rs | Original 21-sample tint pace, monotonic Hermite ramp, premultiplied tint, Look overrides and classic defaults, separate opaque-backdrop material, corner radius ratio and whole-device step. Uses existing Look, Toolkit Theme and renderer GlassParams; source 16-bit component/24.8 rounding retained. |
+| tests/shell/shell_style_components_test.cpp (Dock material subset) | tests/dock_material.rs | Source Dock Look override and classic parity in both themes, opaque policy and premultiplied zero-alpha tint, exact endpoints and device step. |
+
+Concrete DockWindow and scene/GPUI view integration remain separate; no
+live Dock visual is asserted.
+

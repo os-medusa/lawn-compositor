@@ -3,3 +3,5 @@ pub mod dock_metrics;
 pub mod dock_presentation;
 
 pub mod dock_settings;
+
+pub mod dock_material;
