@@ -2910,3 +2910,14 @@ policy construction rather than full Wayland/shell startup.
 
 This tests virtual topology and actual XDG wire behavior, not a physical
 DRM hotplug, full display transaction runtime or complete desktop shell.
+
+## Stage 214 — Source Wayland initialization owner and independent client
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.cpp (initWayland, currently ported global groups) | src/core/wayland_initialization.rs | One native server owns source core and available restricted groups, source executable authorization from options, source initial scale, IME launch decision and caret-display work area. Original addSocket/start API kept as explicit host step; shutdown disconnects clients before the restricted global owner. |
+| Headless connected-fd interoperability | tests/libwayland_interop.rs | Separate native process dynamically uses system libwayland-client, connects via inherited WAYLAND_SOCKET, performs real registry roundtrips through two-output headless initialization. Ordinary vs adopted trusted registry receives the correct permitted globals, no capture/control, no unlaunched IME global; child exits and server cleans up. Child test is separately ignored by the main harness and actually executed by its parent. Existing Rust native XDG tests cover window mapping/frame callbacks/fullscreen. |
+
+The independent C-library client verifies registry transport and lifecycle,
+not a named-socket listener or an independent C XDG window. Full startup
+readiness, capture/control and graphics-dependent globals remain pending.

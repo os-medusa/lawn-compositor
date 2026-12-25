@@ -10,5 +10,6 @@ pub mod idle_inhibition_policy;
 pub mod logging;
 pub mod scene_sync;
 pub mod session_security;
+pub mod wayland_initialization;
 
 pub mod look;
