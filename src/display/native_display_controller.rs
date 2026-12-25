@@ -12,8 +12,8 @@ use super::{
     display_topology_coordinator::source_topology_candidate,
     display_types::{ConfigurationResult, DisplayError, DisplayErrorCode},
     hdr_state::{HdrOutputState, HdrRequestResult},
-    native_exact_configuration::NativeColorPowerPolicy,
-    native_fallback_configuration::configure_with_fallback,
+    native_exact_configuration::{NativeColorPowerPolicy, native_output_states},
+    native_fallback_configuration::{can_try_linear_recovery, configure_with_fallback},
     native_hdr_runtime::NativeHdrBackendRef,
     native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
     native_wake_retry::NativeWakeRetry,
@@ -72,6 +72,8 @@ pub struct NativeDisplayController {
     _invalidated: Subscription,
     _wake: Rc<NativeWakeRetry>,
     _activity: Subscription,
+    pending_color: Cell<Option<ColorTransform>>,
+    color_posted: Cell<bool>,
 }
 struct ColorSessionObserver(Weak<NativeDisplayController>);
 impl SessionObserver for ColorSessionObserver {
@@ -139,21 +141,37 @@ impl NativeDisplayController {
                 };
                 let revision = manager.applied().map_or(0, |a| a.revision);
                 let epoch = backend.runtime.topology_epoch();
-                configure_with_fallback(
+                let linear = Cell::new(policy.linear_buffers);
+                let result = configure_with_fallback(
                     &hardware,
                     revision,
                     request,
                     mode,
-                    |candidate, phase| policy.configure_exact(&backend, &manager, candidate, phase),
+                    |candidate, phase| {
+                        policy.linear_buffers = linear.get();
+                        policy.configure_exact(&backend, &manager, candidate, phase)
+                    },
                     || {
                         manager
                             .hardware()
                             .is_some_and(|h| h.topology_generation == hardware.topology_generation)
                             && backend.runtime.topology_epoch() == epoch
                     },
-                    // Native route/buffer resource reprobe is not yet available.
-                    || false,
-                )
+                    || {
+                        // The source first retries with a linear GBM allocation
+                        // without changing connector routes. Never replace live targets.
+                        let Ok(states) = native_output_states(&backend.runtime.outputs) else {
+                            return false;
+                        };
+                        if !can_try_linear_recovery(linear.get(), &states) {
+                            return false;
+                        }
+                        linear.set(true);
+                        true
+                    },
+                );
+                policy.linear_buffers = linear.get();
+                result
             }
         });
         let power_impl: PowerHandler = Rc::new({
@@ -318,6 +336,8 @@ impl NativeDisplayController {
                 _invalidated: invalidated,
                 _wake: wake,
                 _activity: activity,
+                pending_color: Cell::new(None),
+                color_posted: Cell::new(false),
             }
         });
         let observer: Rc<dyn SessionObserver> = Rc::new(ColorSessionObserver(Rc::downgrade(&this)));
@@ -410,18 +430,38 @@ impl NativeDisplayController {
             }
         });
     }
-    pub fn set_color_transform(&self, transform: ColorTransform) {
-        if let Ok(mut policy) = self.policy.try_borrow_mut() {
-            let changed = || self.refresh_color_later();
-            policy.set_color_transform(
-                &NativeHdrBackendRef {
-                    backend: &self.backend,
-                    manager: &self.manager,
-                    color_changed: Some(&changed),
-                },
-                transform,
-            );
-        }
+    pub fn set_color_transform(self: &Rc<Self>, transform: ColorTransform) {
+        self.pending_color.set(Some(transform));
+        self.apply_pending_color();
+    }
+    fn apply_pending_color(self: &Rc<Self>) {
+        let Ok(mut policy) = self.policy.try_borrow_mut() else {
+            // The final neutral animation step must not disappear during a
+            // native transaction; yield until policy becomes available, keeping
+            // the most recent source Night Light transform.
+            if !self.color_posted.replace(true) {
+                let weak = Rc::downgrade(self);
+                self.event_loop.post(move |_| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.color_posted.set(false);
+                        owner.apply_pending_color();
+                    }
+                });
+            }
+            return;
+        };
+        let Some(transform) = self.pending_color.take() else {
+            return;
+        };
+        let changed = || self.refresh_color_later();
+        policy.set_color_transform(
+            &NativeHdrBackendRef {
+                backend: &self.backend,
+                manager: &self.manager,
+                color_changed: Some(&changed),
+            },
+            transform,
+        );
     }
     fn secure_changed(self: &Rc<Self>, secure: bool) {
         if let Ok(mut policy) = self.policy.try_borrow_mut() {
@@ -440,7 +480,7 @@ impl NativeDisplayController {
             let weak = Rc::downgrade(self);
             self.event_loop.post(move |_| {
                 if let Some(owner) = weak.upgrade() {
-                    owner.secure_changed(secure);
+                    owner.secure_changed(owner.session.is_blocked());
                 }
             });
         }

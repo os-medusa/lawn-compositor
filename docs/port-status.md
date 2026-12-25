@@ -3247,3 +3247,13 @@ unmeasured. No physical GPU tests.
 
 Native route alternatives and hotplug replacement, real authentication UI,
 full embedded shell, physical GPU and named runtime socket remain pending.
+
+## Stage 248 — Source first native resource fallback
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/drm/drm_backend.cpp (tryNextConfigurationResources, first linear attempt) | src/display/native_fallback_configuration.rs; native_display_controller.rs | For automatic native recovery after failed TEST_ONLY, retry with actual linear GBM target allocation only when all heads are disabled and it has not been tried. No live route replacement; further route alternatives remain pending. |
+| Source Night Light and secure observer | src/display/native_display_controller.rs | Preserve the final latest transform if native policy is borrowed, and reevaluate the actual session state on deferred secure changes. |
+
+Physical GBM/KMS remains unverified; controlled source condition and exact
+configuration policy tests pass.

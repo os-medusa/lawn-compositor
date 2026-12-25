@@ -918,3 +918,16 @@ fn native_source_recovery_rescues_internal_only_and_rejects_stale_epoch() {
     assert!(!invalidated.succeeded);
     assert_eq!(invalidated.error.code, DisplayErrorCode::StaleConfiguration);
 }
+
+#[test]
+fn source_first_native_resource_retry_requires_all_outputs_disabled() {
+    use lawn_compositor::display::native_fallback_configuration::can_try_linear_recovery;
+    let mut states = native_state(&hardware());
+    assert!(!can_try_linear_recovery(false, &states));
+    states[0].enabled = false;
+    assert!(!can_try_linear_recovery(false, &states));
+    states[1].enabled = false;
+    assert!(can_try_linear_recovery(false, &states));
+    assert!(!can_try_linear_recovery(true, &states));
+    assert!(!can_try_linear_recovery(false, &[]));
+}

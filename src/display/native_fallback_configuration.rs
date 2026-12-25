@@ -34,6 +34,15 @@ fn candidate(mode: &DisplayMode, preferred: bool) -> DrmModeCandidate {
 fn key(display: &DisplaySnapshot) -> String {
     format!("{}:{}", display.device_path, display.base_connector_key)
 }
+/// Source DrmBackend::tryNextConfigurationResources first tries linear
+/// buffers only before *any* native output is enabled. Alternate route
+/// replacement is independent and follows this attempt.
+pub fn can_try_linear_recovery(
+    already_linear: bool,
+    states: &[super::native_exact_configuration::NativeOutputState],
+) -> bool {
+    !already_linear && !states.is_empty() && states.iter().all(|output| !output.enabled)
+}
 fn hdr_retryable(code: DisplayErrorCode) -> bool {
     matches!(
         code,
