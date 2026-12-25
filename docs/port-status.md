@@ -1933,3 +1933,18 @@ input-method-v2 authorization, keyboard grabs, virtual keyboard and popup
 scene integration remain pending. No incomplete production protocol global
 is advertised; the socketpair test registers fixture globals solely to
 exercise the actual generated event methods.
+
+## Stage 134 — Native text-input v1/v3 relay and actual Seat focus
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/input-method-unstable-v2.xml | protocols/input-method-unstable-v2.xml | Exact source XML and generated native input-method-v2 resource/event types ahead of complete privileged method global registration. |
+| src/wayland/protocols/text_input.h; input_method.cpp/.h (relay) | src/wayland/protocols/input_method_relay.rs | Actual SeatObserver and source input-restriction gate, native client ownership, weak text objects/active context, idle-batched v1 updates, focus transition deactivation before text leave/enter, native method state/event transport, late/duplicate method attachment and current edit delivery interfaces. Method bind/request dispatch and keyboard/popup stage still pending. |
+| src/wayland/protocols/text_input_v3.cpp | src/wayland/protocols/native_text_input_v3.rs; text_input_v3.rs | Actual native manager and text v3 dispatch, exact seat identity check, source focus and commit transitions, actual shared relay and source done/preedit events, native resource destruction. |
+| src/wayland/protocols/zwp_text_input_v1.cpp | src/wayland/protocols/native_text_input_v1.rs; zwp_text_input_v1.rs | Actual native manager and text v1 dispatch, source SurfaceObserver attach/deactivate/detach and destruction, activation at actual focus, source modifier map/content updates/reset/commit and actual relay state. |
+| tests/input_method_protocol_test.cpp | tests/text_input_native.rs | Actual socketpair v1/v3 client requests against real ProtocolState, native Seat and Surface: unfocused commit, focus, v1 precedence, v3 competing enable, disable/re-enable, UTF-8 surrounding and v1 content mapping, done/preedit after focus loss, focused surface destruction. |
+
+Native input-method-v2 bind and requests, popup scene roles and grab/virtual
+keyboard forwarding, host global registration and shell text inputs remain
+pending. Only native text-input interfaces are explicitly registered in
+the fixture; the incomplete privileged method global is not advertised.

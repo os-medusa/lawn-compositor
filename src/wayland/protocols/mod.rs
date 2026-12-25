@@ -65,6 +65,10 @@ struct BufferBinding {
     buffer: Rc<dyn SurfaceBuffer>,
 }
 pub struct ProtocolState {
+    next_text_input_manager: u64,
+    text_input_managers: HashMap<u64, Rc<input_method_relay::InputMethodManager>>,
+    native_text_input_v3: HashMap<ObjectId, Rc<native_text_input_v3::NativeTextInputV3>>,
+    native_text_input_v1: HashMap<ObjectId, Rc<native_text_input_v1::NativeTextInputV1>>,
     pub surfaces: SurfaceDispatcher,
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
@@ -152,6 +156,10 @@ impl ProtocolState {
     ) -> io::Result<Rc<Server<Self>>> {
         let guard_surfaces = surfaces.clone();
         let server = Server::new(Self {
+            next_text_input_manager: 0,
+            text_input_managers: HashMap::new(),
+            native_text_input_v3: HashMap::new(),
+            native_text_input_v1: HashMap::new(),
             surfaces,
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
@@ -317,3 +325,7 @@ pub mod input_method;
 pub mod text_input;
 pub mod text_input_v3;
 pub mod zwp_text_input_v1;
+
+pub mod input_method_relay;
+pub mod native_text_input_v1;
+pub mod native_text_input_v3;
