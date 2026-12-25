@@ -147,8 +147,8 @@ src/core/main_loop.h	ported	src/core/main_loop.rs (native Toolkit loop owner)
 src/core/malloc_policy.h	pending	-
 src/core/preferences.cpp	ported	src/core/preferences.rs — source XDG directory and file naming, isolated test override, existing Toolkit paths
 src/core/preferences.h	ported	src/core/preferences.rs — source XDG directory and file naming, isolated test override, existing Toolkit paths
-src/core/process_environment.cpp	pending	-
-src/core/process_environment.h	pending	-
+src/core/process_environment.cpp	ported	src/core/process_environment.rs — original child environment snapshot using OS strings
+src/core/process_environment.h	ported	src/core/process_environment.rs — original child environment snapshot using OS strings
 src/core/scoped_fd.h	pending	-
 src/cursor/cursor.cpp	pending	-
 src/cursor/cursor.h	pending	-
@@ -663,8 +663,8 @@ src/wayland/client_tracker.cpp	ported	src/wayland/client_tracker.rs — native C
 src/wayland/client_tracker.h	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
 src/wayland/idle_inhibition.cpp	implemented	src/wayland/idle_inhibition.rs — source shared count/ignored/signal policy; production ScreenSaver and secure host wiring pending
 src/wayland/idle_inhibition.h	implemented	src/wayland/idle_inhibition.rs — source shared count/ignored/signal policy; production ScreenSaver and secure host wiring pending
-src/wayland/input_method_launcher.cpp	pending	-
-src/wayland/input_method_launcher.h	pending	-
+src/wayland/input_method_launcher.cpp	ported	src/wayland/input_method_launcher.rs — native adopted private client, exact gate, Toolkit Process and Timer, retry/running/termination/restart; protocol registration separate
+src/wayland/input_method_launcher.h	ported	src/wayland/input_method_launcher.rs — native adopted private client, exact gate, Toolkit Process and Timer, retry/running/termination/restart; protocol registration separate
 src/wayland/privileged_client.cpp	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
 src/wayland/privileged_client.h	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
 src/wayland/protocol_globals.cpp	pending	-
@@ -971,8 +971,8 @@ tests/heic_fixtures/warm.jpg	pending	-
 tests/hot_corner_test.cpp	pending	-
 tests/idle_notify_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — five socketpair groups covering six source cases, real physical activity, timers, shared/ignored count, mapped/hidden/ancestor/WM visibility and resource lifetime
 tests/image_capture_test.cpp	pending	-
-tests/input_method/launched_client.cpp	pending	-
-tests/input_method_launcher_test.cpp	pending	-
+tests/input_method/launched_client.cpp	partial	tests/input_method_launcher.rs — actual child and socketpair fixtures for launch/authorization/retry/environment/failure/exit; wire registry visibility pending input method protocol
+tests/input_method_launcher_test.cpp	partial	tests/input_method_launcher.rs — actual child and socketpair fixtures for launch/authorization/retry/environment/failure/exit; wire registry visibility pending input method protocol
 tests/input_method_protocol_test.cpp	pending	-
 tests/input_method_settings_test.cpp	partial	tests/input_method_settings.rs — first three source groups plus preferences and notification checks; native D-Bus test pending
 tests/input_test.cpp	partial	tests/input_manager.rs; tests/seat_keyboard.rs; tests/seat_pointer.rs; tests/input_hit_test.rs — source physical topology/pointer/keyboard/gesture/secure gate, focus and paired ownership; production hardware backend pending

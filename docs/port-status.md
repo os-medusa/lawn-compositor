@@ -1904,3 +1904,16 @@ test are still pending: the pinned Toolkit D-Bus feature's dependencies
 are not cached in this offline build. Launcher and text-input roles remain
 separate. Fixtures use synthetic desktop entries; no real input method is
 launched. Non-UTF-8 desktop entries are rejected by the Rust text parser.
+
+## Stage 132 — Native input-method launcher
+
+| Source | Rust | Status |
+|---|---|---|
+| src/core/process_environment.cpp/.h | src/core/process_environment.rs | Original snapshot of child environment; existing Rust OS strings avoid lossy conversion. |
+| src/wayland/input_method_launcher.cpp/.h | src/wayland/input_method_launcher.rs | Original private adopted socketpair and exact native client identity, actual Toolkit Process/Timer, inherited WAYLAND_SOCKET and OOM drop, running notification, intentional disconnect/stop versus connection-loss retry, source bounded exponential retry and stable uptime reset, graceful termination and kill fallback, wait for previous child before replacement, safe callback retirement. Native ClientData revokes authorization immediately, then wakes the compositor loop for local process/timer work via eventfd. |
+| tests/input_method_launcher_test.cpp; tests/input_method/launched_client.cpp | tests/input_method_launcher.rs | Five native socketpair and synthetic process groups cover source launched-only authorization/FD/process ID, initial launch plus five retries, environment refresh, immediate failure without native client/signal, delayed child exit before restart. |
+
+Actual input-method-v2 registry filtering and shell integration follow
+the native protocol manager; this stage tests the exact authorization gate
+directly, not visibility of the not-yet-registered protocol. Test children
+are isolated shell fixtures; no real input method is launched.

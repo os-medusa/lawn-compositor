@@ -2,3 +2,4 @@
 pub mod client_work;
 pub mod main_loop;
 pub mod preferences;
+pub mod process_environment;
