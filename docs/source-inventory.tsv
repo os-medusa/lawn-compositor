@@ -532,8 +532,8 @@ src/shell/menubar/gtk_settings.h	pending	-
 src/shell/menubar/menu_bar.cpp	pending	-
 src/shell/menubar/menu_bar.h	pending	-
 src/shell/menubar/menu_bar_app_menus.h	pending	-
-src/shell/menubar/menu_bar_backdrop.cpp	partial	src/shell/menubar/menu_bar_backdrop.rs — source present/color/unavailable and changed signal; live Wallpaper follow pending
-src/shell/menubar/menu_bar_backdrop.h	partial	src/shell/menubar/menu_bar_backdrop.rs — source present/color/unavailable and changed signal; live Wallpaper follow pending
+src/shell/menubar/menu_bar_backdrop.cpp	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
+src/shell/menubar/menu_bar_backdrop.h	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
 src/shell/menubar/menu_bar_panels.h	pending	-
 src/shell/menubar/menu_bar_window.cpp	pending	-
 src/shell/menubar/menu_bar_window.h	pending	-
@@ -641,8 +641,8 @@ src/shell/shell_window.cpp	partial	src/shell/shell_window_frame.rs + src/composi
 src/shell/shell_window.h	partial	src/shell/shell_window_frame.rs + shell_window_surface.rs — render and native role/lifetime fields; actual Toolkit EmbeddedWindow state/scale, activation observation and real panel buffer, actual GPUI host pending
 src/shell/wallpaper/bar_backdrop.cpp	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
 src/shell/wallpaper/bar_backdrop.h	implemented	src/shell/wallpaper/bar_backdrop.rs — actual Toolkit Bitmap strip and source luminance/detail/style
-src/shell/wallpaper/wallpaper.cpp	pending	-
-src/shell/wallpaper/wallpaper.h	pending	-
+src/shell/wallpaper/wallpaper.cpp	partial	src/shell/wallpaper/wallpaper.rs — native output fallback/explicit mode, asynchronous picture and bar judgment, gradient, lifecycle; Appearance/settings/capture/overview pending
+src/shell/wallpaper/wallpaper.h	partial	src/shell/wallpaper/wallpaper.rs — native output fallback/explicit mode, asynchronous picture and bar judgment, gradient, lifecycle; Appearance/settings/capture/overview pending
 src/shell/wallpaper/wallpaper_cache.cpp	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — native decode/CFWP, shared async request and native picture MRU/expiry
 src/shell/wallpaper/wallpaper_cache.h	implemented	src/shell/wallpaper/wallpaper_cache_files.rs + wallpaper_cache.rs — source cache API, shared native picture and weak request/expiry state
 src/shell/window_renderer.cpp	partial	src/shell/window_renderer.rs — scheduling and batch; actual toolkit/renderer host pending

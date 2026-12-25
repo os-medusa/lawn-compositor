@@ -2408,3 +2408,17 @@ shown/expiry policy and live Wallpaper component are still separate.
 
 Disk format/decoding from Stage 173 and actual native scene pictures from
 Stage 172 are reused. The live Wallpaper output/settings owner is next.
+
+## Stage 175 — Native Wallpaper output owner and same-turn menubar judgment
+
+| Source | Rust | Status |
+|---|---|
+| src/shell/wallpaper/wallpaper.cpp/.h (updateOutputs, reload, decoded, tryCommit, restrip) | src/shell/wallpaper/wallpaper.rs | Actual native scene WallpaperNode under the surface container, source WindowManager output fallback and explicit selected native output mode pixels, stable primary ordering and bar rows. Source shared asynchronous cache, primary strip re-sampling/redecode, eight-entry sample cache, pending/shown pin set, color fallback/unreadable picture retention, same-turn picture and judgment commit; weak screen lifetime and generation guard. |
+| src/shell/wallpaper/wallpaper.cpp (publish, present, updateGradient, readiness) | src/shell/wallpaper/wallpaper.rs | Native scene gradient and source opacity/backdrop/suppression policy, judged style changes only, ready semantics and output removal. |
+| src/shell/menubar/menu_bar_backdrop.cpp/.h (follow) | src/shell/menubar/menu_bar_backdrop.rs | Actual Wallpaper judgment subscription, immediate presentation, source stopping follow leaves last verdict. |
+| Native wallpaper owner regressions | tests/wallpaper.rs | Native manager fallback/scene node, actual selected fractional native mode pixels, source dark→mid picture held until judgment, same-turn signal sees new picture, actual menubar subscriber, gradient suppression, opaque override, unreadable image retained/initial color fallback, native output removal and teardown. |
+
+The applied DisplayManager owner, desktop capture source/overview wiring,
+actual Appearance D-Bus service and source settings fallback are still separate.
+Native output snapshots use existing compositor Output rather than inventing
+a physical mode. No physical GPU or live shell session claimed.

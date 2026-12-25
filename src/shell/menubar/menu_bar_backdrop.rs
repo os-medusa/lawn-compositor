@@ -2,16 +2,41 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 // Source MenuBarBackdrop presentation, independently of the Wallpaper owner.
-use crate::shell::wallpaper::bar_backdrop::{Style, sample_color, style_for_sample};
-use lawn_toolkit::{base::signal::Signal, ui::geometry::Color};
-use std::cell::Cell;
+use crate::shell::wallpaper::{
+    bar_backdrop::{Style, sample_color, style_for_sample},
+    wallpaper::Wallpaper,
+};
+use lawn_toolkit::{
+    base::signal::{Signal, Subscription},
+    ui::geometry::Color,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 #[derive(Default)]
 pub struct MenuBarBackdrop {
     valid: Cell<bool>,
     style: Cell<Style>,
     pub changed: Signal<()>,
+    judgement: RefCell<Option<Subscription>>,
 }
 impl MenuBarBackdrop {
+    pub fn follow(self: &Rc<Self>, wallpaper: Option<&Rc<Wallpaper>>) {
+        self.judgement.borrow_mut().take();
+        let Some(wallpaper) = wallpaper else {
+            return;
+        };
+        let this = Rc::downgrade(self);
+        let weak = Rc::downgrade(wallpaper);
+        self.judgement
+            .replace(Some(wallpaper.judgement_changed.connect(move |_| {
+                if let (Some(this), Some(wallpaper)) = (this.upgrade(), weak.upgrade()) {
+                    this.present(wallpaper.is_judged(), wallpaper.style());
+                }
+            })));
+        self.present(wallpaper.is_judged(), wallpaper.style());
+    }
     pub fn is_valid(&self) -> bool {
         self.valid.get()
     }
