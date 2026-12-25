@@ -44,12 +44,11 @@ jobs:
         with:
           path: source
           persist-credentials: false
-      - name: Checkout exact private Toolkit dependency
+      - name: Checkout exact public Toolkit dependency
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: os-medusa/lawn-toolkit
           ref: ${{ env.LAWN_TOOLKIT_REV }}
-          token: ${{ secrets.LAWN_TOOLKIT_READ_TOKEN }}
           path: toolkit-source
           persist-credentials: false
       - name: Install verified Rust toolchain

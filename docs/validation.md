@@ -4,12 +4,12 @@ Use the pinned Cutefish C++ source **e6f5c43e3d4bf772a574af28801e6d5046f64766** 
 
 ## Locked CI
 
-The private repository workflow uses Linux, pinned Rust 1.101.0 and exact Toolkit commit 6e6d8d84eb244cd2f2b67abc627f556a378a10b1. The maintainer must configure the read-only repository secret **LAWN_TOOLKIT_READ_TOKEN**, limited to contents:read on os-medusa/lawn-toolkit. A missing token is a failed build, not skipped validation. The checkout action does not persist credentials. No private source is uploaded as an artifact. Review the build-inputs artifact for OS native package versions and the dependency tree; this provides reproducibility evidence, not yet bit-for-bit reproducible packages. The Debian container tag and native package versions must become pinned snapshot/digest inputs before claiming that property.
+The private repository workflow uses Linux, pinned Rust 1.101.0 and exact Toolkit commit 6e6d8d84eb244cd2f2b67abc627f556a378a10b1. The Toolkit repository is public; the pinned checkout uses the standard read-only GitHub Actions credential, without a custom Toolkit read secret. A failed checkout is a failed build, not skipped validation. The checkout action does not persist credentials. No private source is uploaded as an artifact. Review the build-inputs artifact for OS native package versions and the dependency tree; this provides reproducibility evidence, not yet bit-for-bit reproducible packages. The Debian container tag and native package versions must become pinned snapshot/digest inputs before claiming that property.
 
 To reproduce from a normal isolated Linux build checkout:
 
 ```sh
-export LAWN_TOOLKIT_CHECKOUT=/path/to/private/lawn-toolkit-checkout
+export LAWN_TOOLKIT_CHECKOUT=/path/to/lawn-toolkit-checkout
 export LAWN_EVIDENCE_DIR=/path/to/empty/evidence
 # Only inside a fresh isolated VM/container with private /tmp and network:
 export LAWN_DISPOSABLE_X11_NAMESPACE=1
