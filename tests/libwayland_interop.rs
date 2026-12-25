@@ -49,6 +49,7 @@ fn source_wayland_headless_startup_accepts_independent_libwayland_registry() {
         input_method_settings: settings,
         secure_settings: &dir.join("services.conf"),
         compositor_settings: &dir.join("compositor.conf"),
+        shell_settings: &dir.join("shell.conf"),
         appearance_bus: None,
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),

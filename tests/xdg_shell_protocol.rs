@@ -3470,6 +3470,16 @@ fn show_status_bar(f: &Fixture) -> NativeStatusBar {
             t.commit(root);
             let w = shell.window().unwrap();
             w.set_bounds(t, Rect::new(0, 0, 1280, 32));
+            // Native source layout now owns panel entry animation. These
+            // protocol fixtures target an already-visible status bar, and
+            // must advance the existing owner before hit-testing its children.
+            f.manager.dock_layout().advance(t, 1000.);
+            f.manager.dock_layout().advance(
+                t,
+                1000. + f64::from(lawn_compositor::wm::dock_layout_manager::SLIDE_DURATION_MS),
+            );
+            assert_eq!(w.presentation_offset(), Point::default());
+            assert!(!w.is_presentation_hidden());
             let items = f.manager.status_items();
             items.set_bar_origin(Point::default());
             items.set_limits(32, 300);
@@ -6208,6 +6218,7 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
         )),
         secure_settings: &dir.join("services.conf"),
         compositor_settings: &dir.join("compositor.conf"),
+        shell_settings: &dir.join("shell.conf"),
         appearance_bus: None,
         dependency_bindir: &dir,
         portal_backend: &dir.join("portal"),

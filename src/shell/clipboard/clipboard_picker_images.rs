@@ -24,17 +24,20 @@ use std::{
     rc::{Rc, Weak},
 };
 const THUMBNAIL_PIXELS: i32 = 48;
-pub const PADDING: f64 = 12.;
-pub const HEADER_HEIGHT: f64 = 40.;
+pub use super::clipboard_picker_view::{HEADER_HEIGHT, PADDING};
 /// The right-hand pane allocated by the source layout.
 pub fn preview_pane(width: f64, height: f64) -> SizeF {
-    let body_width = width - 2. * PADDING;
-    let body_y = PADDING + HEADER_HEIGHT + 1. + PADDING;
-    let list_width = ((body_width - 1.) / 2.).floor() - PADDING;
-    let preview_x = list_width + PADDING + 1. + PADDING;
+    use super::clipboard_picker_view::{PickerLayout, PreviewMeasurements};
+    let pane = PickerLayout::arrange(
+        width,
+        height,
+        PreviewMeasurements::default(),
+        SizeF::default(),
+    )
+    .preview;
     SizeF {
-        width: body_width - preview_x,
-        height: height - body_y - PADDING,
+        width: pane.width,
+        height: pane.height,
     }
 }
 pub fn fitted(size: SizeF, area: SizeF) -> SizeF {

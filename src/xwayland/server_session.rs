@@ -57,6 +57,40 @@ pub struct ServerSession {
     cursor_theme: RefCell<String>,
 }
 impl ServerSession {
+    /// Construct the source XWM owner for each epoch. This does not start a
+    /// process or open a listener. Native SIGKILL is deliberately opt-in;
+    /// a host may provide the explicit verified-local-PID callback, while
+    /// XKillClient always remains on the private X connection.
+    pub fn with_x11_windows(
+        server: Rc<Server<ProtocolState>>,
+        manager: Rc<WindowManager>,
+        tree: SurfaceDispatcher,
+        ev: Rc<EventLoop>,
+        terminate_local: Option<Rc<dyn Fn(u32)>>,
+        callbacks: Callbacks,
+    ) -> Rc<Self> {
+        let wm = manager.clone();
+        let surfaces = tree.clone();
+        Self::new(
+            server,
+            manager,
+            tree,
+            ev,
+            Box::new(move |association, _server_pid, options, _directory| {
+                let windows = super::xwm_windows::X11Windows::new(
+                    wm.clone(),
+                    surfaces.clone(),
+                    association,
+                    options.window_limit,
+                );
+                windows.set_ping_timeout(options.ping_timeout_ms.max(0) as u64);
+                windows.set_local_termination_handler(terminate_local.clone());
+                // ServerEpoch supplies the current process id and private icon directory.
+                windows
+            }),
+            callbacks,
+        )
+    }
     pub fn new(
         server: Rc<Server<ProtocolState>>,
         manager: Rc<WindowManager>,

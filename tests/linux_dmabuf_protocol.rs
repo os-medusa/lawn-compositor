@@ -1655,3 +1655,77 @@ fn source_native_backend_registers_only_actual_capability_globals() {
         drop(globals);
     }
 }
+
+#[test]
+fn source_native_color_global_gates_packed_shm_on_actual_renderer_probe() {
+    use lawn_compositor::{
+        core::native_wayland_globals::NativeWaylandGlobals,
+        display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
+        render::{egl_context::EglContext, egl_renderer::EglRenderer},
+        wm::window_manager::WindowManager,
+    };
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let server = ProtocolState::create_server(dispatcher.clone(), true).unwrap();
+    let windows = WindowManager::new(dispatcher.clone(), main.event_loop().clone(), None);
+    let outputs = Rc::new(NativeInitialOutputs::new(vec![]));
+    let manager = Rc::new(DisplayManager::default());
+    let sync: Rc<dyn SyncobjDevice> = MockSyncDevice::new(true, false, true, true);
+    let mut globals = NativeWaylandGlobals::register(
+        &server,
+        device(42, fixture_formats(), false),
+        sync,
+        false,
+        &outputs,
+        &manager,
+        &windows,
+    )
+    .unwrap();
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let mut renderer = EglRenderer::new(context);
+    assert!(
+        !globals
+            .enable_color_management(&mut renderer, false)
+            .unwrap()
+    );
+    assert!(!server.with_state(|s| s.packed_rgb10_shm_enabled()).unwrap());
+    let supported = renderer.supports_managed_color();
+    assert_eq!(
+        globals
+            .enable_color_management(&mut renderer, true)
+            .unwrap(),
+        supported
+    );
+    assert_eq!(globals.color_management_enabled(), supported);
+    assert_eq!(
+        server.with_state(|s| s.packed_rgb10_shm_enabled()).unwrap(),
+        supported
+    );
+    let fixture = Fixture {
+        _main: main,
+        server,
+        dispatcher,
+        global: None,
+    };
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let connection = Connection::from_socket(peer).unwrap();
+        let (globals, _) = registry_queue_init::<State>(&connection).unwrap();
+        let present = globals
+            .contents()
+            .clone_list()
+            .iter()
+            .any(|g| g.interface == "wp_color_manager_v1");
+        tx.send(present).unwrap();
+    });
+    assert_eq!(fixture.recv(&rx), supported);
+    client.join().unwrap();
+    drop(globals);
+    assert!(
+        !fixture
+            .server
+            .with_state(|s| s.packed_rgb10_shm_enabled())
+            .unwrap()
+    );
+}

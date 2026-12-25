@@ -3382,21 +3382,29 @@ Inventory updated from pending to partial only when the respective Rust
 module is present and the remaining source owner/transport limitation is
 explicit. No claim of complete graphical desktop or physical GPU.
 
-## Next integrated source wave — XWM lifecycle, shell interaction, secure capture and common owners
+## Stage 270 — Seventh source wave
 
 | Source | Rust | Status / tested boundary |
 |---|---|---|
-| XWayland 16–20 | src/xwayland | Native setup owner, child-specific Wayland globals, launch-generation/ready and restart supervision, external socket lifecycle source policy on private fixtures and passed FDs. Real display socket bind, ordinary X11 managed window owner and live XWayland remain pending. |
-| Source CompositorShell keyboard/accelerators/session | src/core/shell_interaction_runtime.rs; headless_shell.rs | Shared actual WM/Seat/Overview/ShortcutRuntime, cycle and lock teardown, focused terminal/command policy and explicit source D-Bus settings, no-DRM gating; headless source owner retains runtime. Actual real shell delegates/embedded switcher pending. |
-| Source desk effect extra visibility | src/core/shell_desks_runtime.rs | Source active Overview/DeskSwitch/SlideOut bypasses normal visibility proof for all three queries; source capture owner can chain it without overriding visibility. |
-| Native capture owner | src/core/capture_runtime.rs; native_session_runtime.rs; src/display/output_frame_binding.rs; src/wayland/restricted_globals.rs; src/shell/screenshot/screenshot_owner.rs | Explicit opt-in actual native output callbacks, source authorization, epoch, actual renderer formats, global frame tokens, protected descendants fail closed. Source owner mock PNG and real Mesa/native frame fixture; no default production capture globals or host capture. |
-| MenuBar 7–12 | src/shell/menubar | Source StatusNotifier, MenuBar IPC/settings, native status items/actual Panel/WM and primary-output updates; authenticated synthetic peers with deterministic readiness. Embedded bar/tray icon view and native Framework service transports pending. |
-| Dock 3/common application runtime | src/shell/common/{app_launcher,application_badges}.rs | Source exact asynchronous AppRuntime and Unity badge isolated wire and deadline/token/fallback behavior; tests use synthetic peer/subprocess only. |
-| Secrets 1–3 and notresponding 2 | src/shell/secrets; src/shell/notresponding | Source authenticated Secret Service/NetworkManager peer lifecycle, cancel/retry and no stale prompt/OTP persistence, native protected role and input/Wait source interaction. No live keyring, network services or GPUI content host. |
-| Computer consent and controller model | src/computer_control | Source remembered identity/consent and inert fail-closed admission/lifetime, explicit test policy; no control global, real input, capture, protected surfaces or clipboard access enabled. |
-| Source compositor colors and close style | src/toolkit/{compositor_colors,close_button_style}.rs; src/scene/overview_desk_bar.rs; src/shell/notification/notification_controls.rs | Existing Toolkit ColorMixer exact 17 recipes/34 values, shared actual overview/notification style and native Mesa checks; no alternate graphics system. |
-| Source WM demo/effect preferences | src/wm/{demo_controller,effect_preferences}.rs | Explicit dev-only original timed WM actions and Genie settings file reload with native WM fixture; no production default execution. |
+| Source XWayland 21–26 | src/xwayland | Actual native XWM managed toplevel, EWMH/ICCCM/XSync, verified XRes identity, source PNG icon cache ABI, server lifetime/epoch restart and startup error handling; native socketpair fixtures, live X server unverified. |
+| Source ShellDrag | src/shell/shell_drag.rs | Actual Seat and DragController, deferred start, owned icon buffer, nonblocking native pipe and action negotiation; embedded widget host callback pending. |
+| Source color management | src/wayland/protocols/color_management.rs; src/core/native_wayland_globals.rs; src/display/native_display_controller.rs | Native Wayland color management including output updates, actual Mesa renderer capability gate and packed RGB10 selection; hardware HDR unverified. |
+| Source Dock WM | src/wm/dock_layout_manager.rs; dock_preferences.rs | Actual WM layout, preferences and timer over two outputs, private settings fixture. |
+| Source ClipboardPicker, Wallpaper and icons | src/shell/clipboard; wallpaper; common/file_theme_icon.rs; launchpad/launchpad_view.rs | Picker view model and image handling, actual Overview/appearance peer, native Toolkit icon cache and launchpad preload. Embedded widgets and live session services pending. |
+| Source MenuBar 13–15 | src/shell/menubar | Device use/inotify, reconnect policy, wireless and tray view with explicit isolated framework transport; actual live desktop services/panel host pending. |
+| Source screenshot CLI and recording 1–3 | src/bin/cutefish-screenshot.rs; src/tools/screenshot.rs; src/shell/screenshot | Exact CLI options and isolated typed native D-Bus, recording owner lifecycle and overlay/toolbar geometry; real audio/capture and widget presentation pending. |
+| Source ShellControl and allocator | src/wayland/shell_control_channel.rs; src/core/malloc_policy.rs | Explicit authorized preopened FD transfer and exact source glibc startup policy; no default socket/adoption, no test mutates live allocator policy. |
 
-Source inventory marks newly present but incomplete source modules partial,
-with the unresolved native/host integrations recorded. The integrated full
-suite remains the publication gate.
+Full suite is the publication gate. Software-Mesa/native protocol and isolated
+system-service fixtures do not establish a physical DRM or complete graphical
+Medusa session.
+
+The overview input regression fixture now advances the newly owned source
+DockLayoutManager's initial 200 ms entry slide before testing the visible
+dock hit region. The source animation itself remains unchanged.
+The existing asynchronous D-Bus menu fixture waits for both actual submenu
+model replies, not just recorded request arrival; no menu policy changed.
+The dock cursor integration fixture likewise settles the source entry slide
+before testing real pointer focus; native cursor policy is unchanged.
+Shell-window drawn bounds and status-item protocol fixtures also advance
+the actual source entry animation before testing visible geometry and input.

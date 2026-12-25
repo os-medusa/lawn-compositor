@@ -75,13 +75,14 @@ impl Drop for Allocation {
 }
 impl Allocation {
     #[allow(unsafe_code)]
-    fn event(&mut self, connection: &XCBConnection) -> Result<Event, ParseError> {
+    fn event(&mut self, connection: &XCBConnection) -> Result<(Event, u32), ParseError> {
         // SAFETY: all libxcb events have 32 bytes of wire header, then a
         // full_sequence u32. For XGE only, libxcb allocates the complete wire
         // payload after that u32. Match x11rb XCBConnection::wrap_event,
         // using overlap-safe copy and exclusive allocation ownership.
         unsafe {
             let p = self.0.as_ptr().cast::<u8>();
+            let seq = ptr::read_unaligned(p.add(32).cast::<u32>());
             let mut len = 32;
             if *p & 0x7f == GE_GENERIC_EVENT {
                 let words = ptr::read_unaligned(p.add(4).cast::<u32>()) as usize;
@@ -92,7 +93,9 @@ impl Allocation {
                 ptr::copy(p.add(36), p.add(32), n);
                 len += n;
             }
-            connection.parse_event(std::slice::from_raw_parts(p, len))
+            connection
+                .parse_event(std::slice::from_raw_parts(p, len))
+                .map(|e| (e, seq))
         }
     }
     #[allow(unsafe_code)]
@@ -121,6 +124,7 @@ pub struct ReplyPump {
     api: Api,
     queue: RefCell<VecDeque<Pending>>,
     draining: Cell<bool>,
+    event_sequence: Cell<u32>,
 }
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Drain {
@@ -180,10 +184,14 @@ impl NativeConnection {
             api: self.api,
             queue: Default::default(),
             draining: Cell::new(false),
+            event_sequence: 0.into(),
         }
     }
 }
 impl ReplyPump {
+    pub(super) fn event_sequence(&self) -> u32 {
+        self.event_sequence.get()
+    }
     pub fn connection(&self) -> &XCBConnection {
         &self.connection
     }
@@ -240,7 +248,7 @@ impl ReplyPump {
     /// Poll only libxcb's already-read event queue: reply polling and
     /// flushing may consume data from the fd without another readiness edge.
     #[allow(unsafe_code)]
-    fn poll_queued(&self) -> Result<Option<Event>, ConnectionError> {
+    fn poll_queued(&self) -> Result<Option<(Event, u32)>, ConnectionError> {
         // SAFETY: the XCBConnection is live and owns this connection; non-null
         // results are transferred into Allocation, which frees exactly once.
         let raw = unsafe { (self.api.poll_queued)(self.connection.get_raw_xcb_connection()) };
@@ -262,9 +270,10 @@ impl ReplyPump {
         };
         let mut out = EventDrain::default();
         while out.events < 256 {
-            let Some(e) = self.connection.poll_for_event()? else {
+            let Some((e, seq)) = self.connection.poll_for_event_with_sequence()? else {
                 break;
             };
+            self.event_sequence.set(seq as u32);
             event(&e)?;
             out.events += 1;
         }
@@ -273,7 +282,10 @@ impl ReplyPump {
         roots();
         while out.queued < 256 {
             self.connection.flush()?;
-            let Some(e) = self.poll_queued()? else { break };
+            let Some((e, seq)) = self.poll_queued()? else {
+                break;
+            };
+            self.event_sequence.set(seq);
             event(&e)?;
             out.queued += 1;
         }

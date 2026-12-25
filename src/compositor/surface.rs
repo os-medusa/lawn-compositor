@@ -375,6 +375,7 @@ pub struct Surface {
     fullscreen_bars_push: bool,
     has_viewport: bool,
     has_fractional_scale: bool,
+    has_color_management: bool,
     pending: ExtendedState,
     cached: ExtendedState,
     current: ExtendedState,
@@ -423,6 +424,7 @@ impl Default for Surface {
             fullscreen_bars_push: false,
             has_viewport: false,
             has_fractional_scale: false,
+            has_color_management: false,
             pending: ExtendedState::default(),
             cached: ExtendedState::default(),
             current: ExtendedState::default(),
@@ -831,6 +833,12 @@ impl Surface {
     }
     pub fn set_client_scale(&mut self, scale: f64) {
         self.pending.basic.mapping.set_client_scale(scale);
+    }
+    pub fn has_color_management(&self) -> bool {
+        self.has_color_management
+    }
+    pub fn set_has_color_management(&mut self, value: bool) {
+        self.has_color_management = value;
     }
     pub fn set_color_description(&mut self, description: ColorDescription) {
         self.pending.basic.color_description = description;

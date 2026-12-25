@@ -9,10 +9,12 @@ use super::{
     app_menus_view::AppMenusView,
     bar_item,
     battery::StatusFactory,
+    device_usage::DeviceUsage,
     menu_bar::MenuBar,
     menu_bar_app_menus::{MenuBarAppMenus, MenuBarAppMenusHost},
     menu_bar_backdrop::MenuBarBackdrop,
     status_items_view::StatusItemsView,
+    system_tray_view::{SystemTrayHost, SystemTrayView},
 };
 use crate::{
     compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy},
@@ -43,7 +45,7 @@ use lawn_toolkit::{
     ui::{
         geometry::{Color, PointF, RectF},
         path::Path,
-        theme::Theme,
+        theme::{Theme, accent},
     },
 };
 use std::{
@@ -91,12 +93,17 @@ fn gradient_prefers_white(top: Color, wallpaper: Color) -> bool {
 }
 pub struct MenuBarRuntime {
     this: Weak<Self>,
+    ev: Rc<EventLoop>,
     manager: Rc<WindowManager>,
     dispatcher: SurfaceDispatcher,
     window: RefCell<Option<ShellWindowSurface>>,
     menu: Rc<MenuBar>,
     apps: Rc<AppMenusModel>,
     view: RefCell<Option<Rc<AppMenusView>>>,
+    tray_view: RefCell<Option<Rc<SystemTrayView>>>,
+    tray_view_changed: RefCell<Option<Subscription>>,
+    device_usage: RefCell<Option<Rc<DeviceUsage>>>,
+    device_usage_changed: RefCell<Option<Subscription>>,
     status: Rc<StatusItemsView>,
     backdrop: Rc<MenuBarBackdrop>,
     wallpaper: RefCell<Weak<Wallpaper>>,
@@ -147,12 +154,17 @@ impl MenuBarRuntime {
         let status = StatusItemsView::new(t, manager.status_items().clone(), dispatcher.clone());
         let c = Rc::new_cyclic(|this| Self {
             this: this.clone(),
+            ev: ev.clone(),
             manager,
             dispatcher,
             window: RefCell::new(Some(window)),
             menu,
             apps,
             view: Default::default(),
+            tray_view: Default::default(),
+            tray_view_changed: Default::default(),
+            device_usage: Default::default(),
+            device_usage_changed: Default::default(),
             status,
             backdrop: Rc::new(MenuBarBackdrop::default()),
             wallpaper: Default::default(),
@@ -324,6 +336,61 @@ impl MenuBarRuntime {
             )
         }));
     }
+    /// Source MenuBarWindow::setDeviceUsage: the owner injects the privacy
+    /// monitor, and the normal host layout/renderer consumes its accent color.
+    pub fn set_device_usage(&self, usage: Option<Rc<DeviceUsage>>) {
+        self.device_usage_changed.take();
+        if let Some(usage) = &usage {
+            let weak = self.this.clone();
+            self.device_usage_changed
+                .replace(Some(usage.uses_changed.connect(move |_| {
+                    if let Some(runtime) = weak.upgrade() {
+                        runtime.request_frame();
+                    }
+                })));
+        }
+        self.device_usage.replace(usage);
+        self.request_frame();
+    }
+    pub fn device_usage(&self) -> Option<Rc<DeviceUsage>> {
+        self.device_usage.borrow().clone()
+    }
+    pub fn privacy_indicator_color(&self) -> Option<Color> {
+        let usage = self.device_usage.borrow();
+        let usage = usage.as_ref()?;
+        if usage.camera() {
+            Some(accent::GREEN)
+        } else if usage.microphone() {
+            Some(accent::ORANGE)
+        } else if usage.system_audio() {
+            Some(accent::PURPLE)
+        } else {
+            None
+        }
+    }
+    /// The actual embedded host owns native Toolkit menu/drag presentation.
+    /// Runtime retains the source tray view state on the same SystemTrayModel.
+    pub fn attach_system_tray_host(&self, host: Option<Rc<dyn SystemTrayHost>>) {
+        self.tray_view_changed.take();
+        if let Some(old) = self.tray_view.take() {
+            old.close_menu();
+        }
+        if let Some(host) = host {
+            let tray = SystemTrayView::new(&self.ev, self.menu.system_tray().clone(), host);
+            let weak = self.this.clone();
+            self.tray_view_changed
+                .replace(Some(tray.changed.connect(move |_| {
+                    if let Some(runtime) = weak.upgrade() {
+                        runtime.request_frame();
+                    }
+                })));
+            self.tray_view.replace(Some(tray));
+        }
+        self.request_frame();
+    }
+    pub fn system_tray_view(&self) -> Option<Rc<SystemTrayView>> {
+        self.tray_view.borrow().clone()
+    }
     pub fn app_menus_view(&self) -> Option<Rc<AppMenusView>> {
         self.view.borrow().clone()
     }
@@ -476,6 +543,9 @@ impl MenuBarRuntime {
         if let Some(view) = self.view.borrow().as_ref() {
             view.bar_changed();
         }
+        if let Some(tray) = self.tray_view.borrow().as_ref() {
+            tray.bar_changed();
+        }
         self.appearance_changed.emit(());
         self.refreshing.set(false);
         self.update_plate_blur(t);
@@ -590,6 +660,10 @@ impl WindowObserver for MenuBarRuntime {
 impl Drop for MenuBarRuntime {
     fn drop(&mut self) {
         self.subscriptions.get_mut().clear();
+        self.tray_view_changed.get_mut().take();
+        if let Some(tray) = self.tray_view.get_mut().take() {
+            tray.close_menu();
+        }
         if let Some(o) = self.observer.take() {
             self.manager.remove_observer(o);
         }

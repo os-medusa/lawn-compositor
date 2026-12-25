@@ -3,6 +3,8 @@ pub mod activation;
 pub mod anchored_placement;
 pub mod desks;
 mod display_follow;
+pub mod dock_layout_manager;
+pub mod dock_preferences;
 pub mod gestures;
 pub mod mru_window_tracker;
 pub mod overview;

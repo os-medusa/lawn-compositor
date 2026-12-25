@@ -6,3 +6,5 @@ pub mod clipboard_monitor;
 pub mod clipboard_picker;
 pub mod clipboard_picker_images;
 pub mod clipboard_store;
+
+pub mod clipboard_picker_view;

@@ -427,6 +427,20 @@ fn pointer_cursor_and_minimized_selection_and_panel_pass_through() {
         f.m.activation().activate(t, Some(&a));
         b.minimize(t);
     });
+    // This port now owns the source DockLayoutManager in WindowManager.
+    // Its source enter() initially parks a new dock and slides it in over
+    // kSlideDurationMs. The original overview-only fixture had no layout;
+    // settle the actual native initial slide before testing its hit region.
+    let start = f.now.get() as f64;
+    f.edit(|t| f.m.dock_layout().advance(t, start));
+    f.edit(|t| {
+        f.m.dock_layout().advance(
+            t,
+            start + f64::from(lawn_compositor::wm::dock_layout_manager::SLIDE_DURATION_MS),
+        );
+    });
+    assert_eq!(panel.presentation_offset(), Point::default());
+    assert!(!panel.is_presentation_hidden());
     f.show();
     let o = f.m.overview();
     assert_eq!(1, o.items().len());

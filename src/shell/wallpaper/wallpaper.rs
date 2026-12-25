@@ -4,6 +4,7 @@
 // Native source Wallpaper owner: a new picture and its bar verdict are
 // committed in the same loop turn. No invented renderer or GPUI window.
 use super::{
+    appearance_transport::AppearanceTransport,
     bar_backdrop::{
         BAR_HEIGHT, GRADIENT_HEIGHT, Sample, Style, sample_color, sample_strip, strip,
         style_for_sample,
@@ -38,6 +39,7 @@ use crate::{
 };
 use lawn_toolkit::{
     base::{
+        dbus::Connection,
         event_loop::EventLoop,
         file_watcher::FileWatch,
         geometry::{PointF, Rect, Size},
@@ -321,6 +323,7 @@ pub struct Wallpaper {
     cache: Rc<WallpaperCache>,
     services_settings: PathBuf,
     settings_job: RefCell<Job>,
+    appearance: RefCell<Option<Rc<AppearanceTransport>>>,
     selection: RefCell<Option<Background>>,
     background: RefCell<Option<Background>>,
     managed_root: PathBuf,
@@ -387,6 +390,7 @@ impl Wallpaper {
             cache: WallpaperCache::new(ev, cache_directory),
             services_settings,
             settings_job: RefCell::default(),
+            appearance: RefCell::default(),
             selection: RefCell::default(),
             background: RefCell::default(),
             managed_root: if managed_root.as_os_str().is_empty() {
@@ -506,6 +510,18 @@ impl Wallpaper {
         request.variant.replace(variant);
         Some(RequestHandle::retain(request))
     }
+    /// The shell supplies its existing Appearance session connection.
+    /// Null detaches the owner without reading an ambient session or setting.
+    pub fn follow_appearance(&self, bus: Option<Connection>) {
+        self.appearance.borrow_mut().take();
+        if let Some(bus) = bus {
+            self.appearance.replace(Some(AppearanceTransport::new(
+                self.this.clone(),
+                &self.ev,
+                bus,
+            )));
+        }
+    }
     /// Source appearance unavailable: before any background, use its settings file.
     /// A later service outage never replaces what is showing.
     pub fn appearance_unavailable(&self) {
@@ -527,8 +543,8 @@ impl Wallpaper {
         );
         drop(self.settings_job.replace(job));
     }
-    /// Values accepted from the original Appearance client; bus transport is
-    /// supplied by the shell's existing client once connected.
+    /// Values accepted from the original Appearance client, or supplied by
+    /// the host already owning that client.
     pub fn apply_appearance_properties(&self, kind: i32, path: &str, color: &str) {
         self.settings_job.borrow_mut().cancel();
         self.set_background(background_properties(kind, path, color));
@@ -904,6 +920,7 @@ impl Wallpaper {
             self.reload(&screen);
         }
         self.update_gradient();
+        self.manager.overview().set_wallpaper_nodes(self.nodes());
         self.update_shown_pictures();
     }
     fn reload(&self, screen: &Rc<RefCell<Screen>>) {
@@ -1209,6 +1226,8 @@ impl SessionObserver for Wallpaper {
 impl Drop for Wallpaper {
     fn drop(&mut self) {
         self.follow_session(None);
+        self.appearance.get_mut().take();
+        self.manager.overview().set_wallpaper_nodes(vec![]);
         if let Some(observer) = self.observer.take() {
             self.manager.remove_observer(observer);
         }

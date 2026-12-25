@@ -631,3 +631,57 @@ fn runtime_follows_primary_named_virtual_output_and_releases_previous_zone() {
     drop(bar);
     assert_eq!(f.manager.work_area_for_output(right), right);
 }
+
+#[test]
+fn runtime_source_privacy_indicator_priority_and_replaces_monitor() {
+    use lawn_compositor::shell::menubar::device_usage::{DeviceUsage, DeviceUse, Kind};
+    use lawn_toolkit::ui::theme::accent;
+    use std::cell::Cell;
+    let f = Fixture::new();
+    let tasks = f.tasks();
+    f.until(|| tasks.is_ready());
+    let bar = f
+        .dispatcher
+        .mutate(|t| {
+            MenuBarRuntime::new(
+                t,
+                f.main.event_loop(),
+                f.dispatcher.clone(),
+                f.manager.clone(),
+                tasks,
+                120,
+                None,
+                f.path.join("privacy.conf"),
+                None,
+                Theme::default(),
+            )
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(bar.privacy_indicator_color(), None);
+    let used = |kind| DeviceUse {
+        kind,
+        pid: 42,
+        ..Default::default()
+    };
+    let usage = DeviceUsage::new(None, None, None);
+    let requests = Rc::new(Cell::new(0));
+    let counter = requests.clone();
+    let _frame = bar
+        .frame_requested
+        .connect(move |_| counter.set(counter.get() + 1));
+    bar.set_device_usage(Some(usage.clone()));
+    assert_eq!(requests.get(), 1);
+    usage.set_uses_for_testing(vec![used(Kind::SystemAudio)]);
+    assert_eq!(bar.privacy_indicator_color(), Some(accent::PURPLE));
+    usage.set_uses_for_testing(vec![used(Kind::SystemAudio), used(Kind::Microphone)]);
+    assert_eq!(bar.privacy_indicator_color(), Some(accent::ORANGE));
+    usage.set_uses_for_testing(vec![used(Kind::Microphone), used(Kind::Camera)]);
+    assert_eq!(bar.privacy_indicator_color(), Some(accent::GREEN));
+    assert_eq!(requests.get(), 4);
+    bar.set_device_usage(None);
+    assert_eq!(bar.privacy_indicator_color(), None);
+    assert!(bar.device_usage().is_none());
+    usage.set_uses_for_testing(vec![]);
+    assert_eq!(requests.get(), 5);
+}

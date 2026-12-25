@@ -92,6 +92,9 @@ impl WindowStacking {
     pub fn set_desk_overlays(&self, nodes: Vec<NodeRef>) {
         self.desk_overlays.replace(nodes);
     }
+    pub fn dock_transitions_above_panels(&self) -> bool {
+        self.dock_transitions_above_panels.get()
+    }
     pub fn set_dock_transitions_above_panels(&self, above: bool) {
         self.dock_transitions_above_panels.set(above);
     }

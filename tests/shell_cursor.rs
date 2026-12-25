@@ -77,6 +77,18 @@ fn source_shell_window_image_cursor_native_surface_reuse_focus_and_teardown() {
                 ShellBitmapBuffer::new(Bitmap::new(200, 100, Format::Argb32Premultiplied));
             shell.set_buffer(t, b, &Region::default());
             shell.show(t);
+            // The source DockLayoutManager starts new docks with an entry
+            // slide. This cursor test targets the actual visible window,
+            // not its pre-entry parked position.
+            manager.dock_layout().advance(t, 1000.);
+            manager.dock_layout().advance(
+                t,
+                1000. + f64::from(lawn_compositor::wm::dock_layout_manager::SLIDE_DURATION_MS),
+            );
+            assert_eq!(
+                shell.window().unwrap().presentation_offset(),
+                Point::default()
+            );
             let pointer = Pointer::new(&seat, Rc::new(Accept(shell.surface())));
             let image = Bitmap::new(32, 24, Format::Argb32Premultiplied);
             shell.set_cursor(

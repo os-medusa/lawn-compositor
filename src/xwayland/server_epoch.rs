@@ -150,6 +150,11 @@ impl ServerEpoch {
                 .process
                 .spawn(&this.options, &ch, authority, previous_display, listen);
             let windows = window_owner(assoc, this.process.pid());
+            // Filter the server itself from resource-client PID attribution.
+            windows.set_server_pid(this.process.pid());
+            if let Some(directory) = authority.parent() {
+                windows.set_icon_directory(directory)?;
+            }
             let LaunchChannels {
                 wm,
                 display_read,

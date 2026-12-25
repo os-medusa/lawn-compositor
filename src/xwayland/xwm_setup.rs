@@ -44,6 +44,11 @@ use x11rb::{
 /// Operations of the ordinary X11Window collection shared with Xwm::setup.
 /// Never infer X window ownership from a foreign wl_surface or a client PID.
 pub trait ClientWindows {
+    fn set_icon_directory(&self, _directory: &std::path::Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_server_pid(&self, _pid: Option<u32>) {}
+    fn attached(&self, _owner: std::rc::Weak<XwmSetup>) {}
     fn window_for_surface(&self, surface: SurfaceId) -> Window;
     fn root_entries(&self) -> Vec<(Window, u64, Rc<WmWindow>)>;
     fn event(
@@ -79,6 +84,7 @@ pub struct XwmSetup {
     startup: RefCell<Option<Rc<Startup>>>,
     running: RefCell<Option<Rc<Running>>>,
     ready: Cell<bool>,
+    initialization_failed: Cell<bool>,
     initialized: RefCell<Option<Box<dyn FnOnce(bool)>>>,
     failed: Box<dyn Fn(io::Error)>,
 }
@@ -104,9 +110,11 @@ impl XwmSetup {
             startup: Default::default(),
             running: Default::default(),
             ready: false.into(),
+            initialization_failed: false.into(),
             initialized: RefCell::new(Some(Box::new(initialized))),
             failed: Box::new(failed),
         });
+        this.windows.attached(Rc::downgrade(&this));
         let observer: Rc<dyn WindowManagerObserver> = this.clone();
         this.manager_observer
             .set(Some(this.manager.add_observer(&observer)));
@@ -176,13 +184,14 @@ impl XwmSetup {
             done(ready);
         }
     }
-    fn coord(&self) -> Coordinates {
+    pub(super) fn coord(&self) -> Coordinates {
         Coordinates {
             origin: self.manager.output_bounds().top_left(),
             scale: self.resources.borrow().scale,
         }
     }
     fn claimed(self: &Rc<Self>, ok: bool) {
+        let ok = ok && !self.initialization_failed.get();
         let Some(r) = self.running.borrow().clone() else {
             return;
         };
@@ -264,8 +273,30 @@ impl XwmSetup {
             stop,
         )?))
     }
+    pub(super) fn event_loop(&self) -> Rc<EventLoop> {
+        self.ev.clone()
+    }
+    pub(super) fn window_protocol(
+        &self,
+    ) -> Option<(Rc<ReplyPump>, Rc<ClaimedRoot>, u32, bool, bool)> {
+        let r = self.running.borrow().clone()?;
+        let c = r.claim.borrow().clone()?;
+        Some((
+            r.pump.clone(),
+            c,
+            r.caps.root,
+            r.caps.sync_event != 0,
+            r.caps.client_pids,
+        ))
+    }
     pub fn root_claimed(&self) -> bool {
         self.ready.get()
+    }
+    pub(super) fn owns_dnd_window(&self, id: Window) -> bool {
+        self.running
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.bridges.borrow().as_ref().is_some_and(|b| b.dnd.owns(id)))
     }
     pub fn owns_bridge_window(&self, id: Window) -> bool {
         id != 0
@@ -285,6 +316,39 @@ impl XwmSetup {
         if let Some(b) = r.bridges.borrow().as_ref()
             && (b.dnd.event(event)? || b.primary.event(event)? || b.clipboard.event(event)?)
         {
+            return Ok(());
+        }
+        if let Event::Error(error) = event {
+            // Other clients can withdraw a window while we have requests in
+            // flight. The source ignores BadWindow, whereas any other error
+            // before setup completed must keep the XWM from publishing.
+            use lawn_toolkit::base::logging::{LogCategory, LogLevel};
+            let log = LogCategory::default_category();
+            if error.error_code == x11rb::protocol::xproto::WINDOW_ERROR {
+                lawn_toolkit::lawn_log!(
+                    log,
+                    LogLevel::Debug,
+                    "XWM request on a destroyed window: major {} minor {} window {}",
+                    error.major_opcode,
+                    error.minor_opcode,
+                    error.bad_value
+                );
+            } else {
+                lawn_toolkit::lawn_log!(
+                    log,
+                    LogLevel::Warning,
+                    "XWM request error {} major {} minor {} sequence {} resource {}",
+                    error.error_code,
+                    error.major_opcode,
+                    error.minor_opcode,
+                    r.pump.event_sequence(),
+                    error.bad_value
+                );
+                if !self.ready.get() {
+                    self.initialization_failed.set(true);
+                    self.initialized(false);
+                }
+            }
             return Ok(());
         }
         self.windows.event(event, &r.pump, &claim, &r.caps)

@@ -148,7 +148,7 @@ fn source_toolbar_selection_video_and_countdown_lock_invalidation() {
     assert!(output_name(&outputs, "").is_none());
     assert_eq!(output_name(&outputs, "right"), Some("right".into()));
     capture.start_toolbar(&outputs, Some(&outputs[0]));
-    assert_eq!(capture.selection(), Rect::new(-75, 20, 50, 40));
+    assert_eq!(capture.selection(), Rect::new(-76, 19, 50, 40));
     assert_eq!(capture.source(), Source::Region);
     f.settings.set_timer(2);
     f.settings.set_show_pointer(true);
@@ -160,13 +160,13 @@ fn source_toolbar_selection_video_and_countdown_lock_invalidation() {
     assert_eq!(capture.countdown(), 2);
     assert!(capture.tick_countdown().is_none());
     let intent = capture.tick_countdown().unwrap();
-    assert_eq!(intent.target.region, Rect::new(-75, 20, 50, 40));
+    assert_eq!(intent.target.region, Rect::new(-76, 19, 50, 40));
     assert_eq!(intent.pointer_settle_ms, 150);
     assert!(intent.cursor && !intent.video);
     assert!(capture.allows_intent(&intent));
     assert!(!capture.active());
     capture.start_toolbar(&outputs, Some(&outputs[1]));
-    assert_eq!(capture.selection(), Rect::new(-75, 20, 50, 40));
+    assert_eq!(capture.selection(), Rect::new(-76, 19, 50, 40));
     capture.set_mode(Kind::Video, Source::Screen, Some(&outputs[1]));
     assert!(
         capture
@@ -192,6 +192,13 @@ fn source_toolbar_selection_video_and_countdown_lock_invalidation() {
         .unwrap();
     assert_eq!(intent.target.region, Rect::new(0, 5, 30, 20));
     assert!(intent.to_clipboard);
+    // The central pixel of a two-pixel selection straddling x=0 is x=-1.
+    capture.start_partial(false);
+    let crossing = capture
+        .finish_selection(Rect::new(-1, 0, 2, 2), &outputs, false)
+        .unwrap();
+    assert_eq!(crossing.target.outputs, ["left"]);
+    assert_eq!(crossing.target.region, Rect::new(-1, 0, 1, 2));
     assert_eq!(
         Picked {
             kind: PickedKind::Desktop,

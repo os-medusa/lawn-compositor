@@ -82,8 +82,10 @@ impl SurfaceObserver for Role {
         }
         let association = self.association.clone();
         // Hierarchy installs only while the surface and its observer still exist.
-        Some(Box::new(move |_, s| {
-            association.borrow_mut().add_surface(serial, s);
+        Some(Box::new(move |tree, s| {
+            association
+                .borrow_mut()
+                .add_surface_in_tree(tree, serial, s);
         }))
     }
 }

@@ -103,6 +103,7 @@ impl Fixture {
     fn new() -> Self {
         let m = MainLoop::new().unwrap();
         let scene = Scene::default();
+        scene.set_size(Rect::new(0, 0, 1280, 800).size());
         let d = SurfaceDispatcher::with_surface_container(m.event_loop().clone(), scene.root());
         let seat = Seat::new();
         let wm = WindowManager::new(d.clone(), m.event_loop().clone(), Some(seat.clone()));
@@ -397,4 +398,388 @@ fn preview_and_thumbnail_decode_actual_png_at_native_and_scaled_sizes() {
     f.m.event_loop().dispatch().unwrap();
     assert!(pics.preview().is_none());
     assert!(pics.thumbnail(&key).is_none());
+}
+
+#[test]
+fn source_picker_view_exact_layout_native_toolkit_field_and_overlay_controls() {
+    use lawn_compositor::shell::clipboard::clipboard_picker_view::{
+        ClearAction, FocusTarget, OverlayLayout, OverlayMeasurements, PickerStyle,
+        PreviewMeasurements,
+    };
+    use lawn_toolkit::ui::{
+        geometry::{Color, RectF, SizeF},
+        scroll_view::BarPolicy,
+    };
+    let f = Fixture::new();
+    let view = &f.p.state;
+    assert_eq!(view.empty_label().as_deref(), Some("Clipboard Is Empty"));
+    f.entries();
+    f.h.toggle();
+    let layout = view.layout(PreviewMeasurements {
+        font_height: 14.,
+        line_height: 17.,
+    });
+    let r = |x, y, width, height| RectF {
+        x,
+        y,
+        width,
+        height,
+    };
+    assert_eq!(layout.filter, r(12., 12., 696., 40.));
+    assert_eq!(layout.list, r(12., 65., 335., 363.));
+    assert_eq!(layout.preview, r(372., 65., 336., 363.));
+    assert_eq!(layout.preview_text_local, r(0., 11., 336., 352.));
+    assert_eq!(layout.maximum_lines, 20);
+    assert_eq!(layout.horizontal_hairline, r(12., 52., 696., 1.));
+    assert_eq!(layout.vertical_hairline, r(359., 65., 1., 363.));
+    assert_eq!(layout.empty, r(12., 65., 696., 363.));
+    assert_eq!(layout.overlay, r(0., 0., 720., 440.));
+    assert_eq!(view.list_geometry().row_count, 3);
+    assert_eq!(view.list_geometry().row_height, 36.);
+    assert_eq!(view.vertical_bar_policy(), BarPolicy::AlwaysOff);
+    assert!(!view.list_elastic() && view.list_clips_children());
+    assert!(view.preview_clips_children() && view.preview_wrap_anywhere());
+    assert_eq!(view.focus_target(), FocusTarget::Filter);
+    {
+        let filter = view.filter_field();
+        assert!(!filter.frame_visible);
+        assert_eq!(filter.text_margins, Some((12., 12.)));
+        assert_eq!(filter.placeholder, "Search Clipboard");
+        assert!(filter.context_menu_enabled); // existing Toolkit TextField native menu
+        assert!((filter.font_size - 16.8).abs() < 0.001);
+    }
+    assert_eq!(view.preview_label().text(), "gamma");
+    // Source intercepts navigation before the real native Toolkit text edit.
+    assert!(f.p.handle_key(&KeyEvent {
+        key: keys::DOWN,
+        ..Default::default()
+    }));
+    assert_eq!(view.current_index(), 1);
+    for ch in ["b", "e"] {
+        let event = KeyEvent {
+            key: ch.as_bytes()[0] as u32,
+            text: ch.into(),
+            ..Default::default()
+        };
+        assert!(!f.p.handle_key(&event));
+        assert!(view.edit_filter(|field| field.insert(&event.text, true)));
+    }
+    assert_eq!(view.filter(), "be");
+    assert_eq!(view.current_index(), 0);
+    assert_eq!(view.preview_label().text(), "beta");
+    assert_eq!(view.list_geometry().row_count, 1);
+    // Ordinary text-edit context menu operations use the pinned Toolkit
+    // TextField model and a synthetic payload, never the ambient clipboard.
+    assert_eq!(
+        view.edit_filter(|field| {
+            field.select_all();
+            field.copy()
+        }),
+        Some("be".into())
+    );
+    assert_eq!(view.edit_filter(|field| field.cut()), Some("be".into()));
+    assert_eq!(view.filter(), "");
+    assert_eq!(view.list_geometry().row_count, 3);
+    assert!(view.edit_filter(|field| field.paste("nomatch")));
+    assert_eq!(view.empty_text_label().text(), "No Results");
+    assert_eq!(view.empty_label().as_deref(), Some("No Results"));
+    assert!(view.edit_filter(|field| field.undo()));
+    assert_eq!(view.filter(), "");
+    view.set_filter("nomatch");
+    f.key(keys::DELETE, true);
+    assert!(view.is_confirming_clear()); // actual history nonempty despite zero filtered rows
+    assert_eq!(view.focus_target(), FocusTarget::ClearOverlay);
+    assert!(!view.filter_field().enabled);
+    assert!(!view.edit_filter(|field| field.insert("ignored", true)));
+    {
+        let overlay = view.overlay();
+        assert_eq!(overlay.question.text(), "Clear the clipboard history?");
+        assert_eq!(overlay.cancel.text(), "Cancel");
+        assert_eq!(overlay.clear.text(), "Clear");
+    }
+    let overlay = OverlayLayout::arrange(
+        720.,
+        440.,
+        OverlayMeasurements {
+            question: SizeF {
+                width: 210.,
+                height: 20.,
+            },
+            cancel: SizeF {
+                width: 64.,
+                height: 32.,
+            },
+            clear: SizeF {
+                width: 70.,
+                height: 34.,
+            },
+        },
+    );
+    assert_eq!(overlay.question, r(255., 185., 210., 20.));
+    assert_eq!(overlay.cancel, r(287., 221., 64., 32.));
+    assert_eq!(overlay.clear, r(363., 221., 70., 34.));
+    view.retranslate();
+    assert_eq!(view.filter(), "nomatch");
+    assert!(view.is_confirming_clear());
+    assert_eq!(view.focus_target(), FocusTarget::ClearOverlay);
+    assert!(view.overlay_action(ClearAction::Cancel));
+    assert!(view.filter_field().enabled);
+    assert_eq!(view.focus_target(), FocusTarget::Filter);
+    f.key(keys::ESCAPE, false);
+    assert_eq!(view.list_geometry().row_count, 3);
+    assert!(f.p.is_open());
+    f.key(keys::DELETE, true);
+    assert!(view.overlay_action(ClearAction::Clear));
+    assert_eq!(view.empty_label().as_deref(), Some("Clipboard Is Empty"));
+    assert!(!view.is_confirming_clear());
+    let light = PickerStyle::for_theme(&Theme::light());
+    let dark = PickerStyle::for_theme(&Theme::dark());
+    assert_eq!(light.overlay, Color::rgb(0xfafafc).with_alpha(0.92));
+    assert_eq!(dark.overlay, Color::rgb(0x242529).with_alpha(0.92));
+    assert_eq!(light.hairline, Color::rgb(0).with_alpha(0.1));
+    assert_eq!(dark.hairline, Color::rgb(0xffffff).with_alpha(0.1));
+    assert_eq!(light.row_radius, 6.);
+    assert_eq!(light.card_radius, 18.);
+}
+#[test]
+fn source_picker_scroll_to_selection_filter_reset_and_model_async_removal() {
+    use lawn_compositor::shell::clipboard::clipboard_picker_view::ROW_HEIGHT;
+    let f = Fixture::new();
+    for i in 0..20 {
+        assert!(f.h.store().add(
+            &vec![(
+                b"text/plain".to_vec(),
+                format!("fixture-{i:02}").into_bytes()
+            )],
+            None
+        ));
+        f.until(|| f.h.model().count() == i + 1);
+    }
+    f.h.toggle();
+    let view = &f.p.state;
+    assert_eq!(view.visible_rows(), 0..11);
+    assert_eq!(view.scroll_position().y, 0.);
+    f.key(keys::END, false);
+    assert_eq!(view.current_index(), 19);
+    assert_eq!(view.scroll_position().y, 20. * ROW_HEIGHT - 363.);
+    assert_eq!(view.visible_rows(), 9..20);
+    assert_eq!(
+        view.row_at(PointF {
+            x: 112.,
+            y: 65. + 362.
+        }),
+        Some(19)
+    );
+    assert_eq!(
+        view.row_at(PointF {
+            x: 500.,
+            y: 65. + 362.
+        }),
+        None
+    );
+    view.retranslate();
+    assert_eq!(view.current_index(), 19);
+    assert_eq!(view.scroll_position().y, 357.);
+    f.h.remove(19);
+    // Source modelChanged keeps an invalid selection after an asynchronous
+    // history change, hides preview, clamps on the next explicit select.
+    assert_eq!(view.current_index(), 19);
+    assert_eq!(view.list_geometry().row_count, 19);
+    assert!(view.preview_text().is_none());
+    assert_eq!(view.scroll_position().y, 321.);
+    f.key(keys::DOWN, false);
+    assert_eq!(view.current_index(), 18);
+    f.key(keys::HOME, false);
+    assert_eq!(view.current_index(), 0);
+    assert_eq!(view.scroll_position().y, 0.);
+    f.key(keys::PAGE_DOWN, false);
+    assert_eq!(view.current_index(), 6);
+    view.set_filter("fixture-1");
+    assert_eq!(view.current_index(), 0);
+    assert_eq!(view.scroll_position().y, 0.);
+    assert_eq!(view.list_geometry().row_count, 10);
+}
+#[test]
+fn source_picker_row_hover_press_release_native_copy_paste_and_outside_press() {
+    use lawn_compositor::{
+        input::{event_sink::EventSink, input_manager::InputManager},
+        shell::clipboard::clipboard_picker_view::{ClearAction, PickerRow},
+    };
+    use lawn_toolkit::ui::{event::MouseButton, geometry::SizeF};
+    let f = Fixture::new();
+    f.entries();
+    f.h.toggle();
+    let view = &f.p.state;
+    let mut beta = PickerRow::default();
+    assert!(beta.bind(view, 1, &Theme::light(), 1.));
+    assert_eq!(beta.title.text(), "beta");
+    assert!(!beta.selected);
+    let center = PointF {
+        x: 112.,
+        y: 65. + 36. + 18.,
+    };
+    assert_eq!(view.row_at(center), Some(1));
+    assert!(!beta.hover_move(view, center));
+    assert!(!beta.hover_move(view, center));
+    assert_eq!(view.current_index(), 0);
+    let moved = PointF {
+        x: center.x + 1.,
+        y: center.y,
+    };
+    assert!(beta.hover_move(view, moved));
+    assert_eq!(view.current_index(), 1);
+    assert!(beta.bind(view, 1, &Theme::light(), 1.));
+    assert!(beta.selected);
+    let sz = SizeF {
+        width: 335.,
+        height: 36.,
+    };
+    let local = PointF { x: 100., y: 18. };
+    beta.pointer_press(MouseButton::Right);
+    assert!(!beta.pointer_release(view, local, sz)); // source has no row context menu
+    beta.pointer_press(MouseButton::Left);
+    assert!(!beta.pointer_release(view, PointF { x: -1., y: 18. }, sz));
+    f.key(keys::DELETE, true);
+    beta.pointer_press(MouseButton::Left);
+    assert!(!beta.pointer_release(view, local, sz)); // clear overlay captures
+    view.overlay_action(ClearAction::Cancel);
+    assert!(f.p.is_open());
+    assert_eq!(f.h.model().title(0), "gamma");
+    beta.pointer_press(MouseButton::Left);
+    assert!(beta.pointer_release(view, local, sz));
+    f.until(|| !f.p.is_open());
+    assert_eq!(f.h.model().title(0), "beta");
+    assert_eq!(f.seat.focused_surface(), Some(f.app.surface()));
+    assert_eq!(
+        *f.rec.0.borrow(),
+        [
+            (ev::KEY_LEFTCTRL, true),
+            (ev::KEY_V, true),
+            (ev::KEY_V, false),
+            (ev::KEY_LEFTCTRL, false)
+        ]
+    );
+    f.h.toggle();
+    let input = InputManager::new(f.seat.clone(), f.d.clone(), f.m.event_loop().clone());
+    let sink: Rc<dyn EventSink> = f.wm.clone();
+    input.set_event_sink(Some(&sink));
+    f.d.mutate(|t| {
+        input.set_bounds(t, Rect::new(0, 0, 1280, 800).size());
+        // Real native InputManager pointer on synthetic app, outside picker.
+        input.on_pointer_motion_logical(
+            t,
+            1,
+            lawn_toolkit::base::geometry::PointF::new(150., 150.),
+        );
+        input.on_pointer_button(t, 2, ev::BTN_LEFT, true);
+        input.on_pointer_button(t, 3, ev::BTN_LEFT, false);
+    })
+    .unwrap();
+    assert!(!f.p.is_open());
+    assert_eq!(f.seat.focused_surface(), Some(f.app.surface()));
+}
+#[test]
+fn source_picker_recycled_image_file_and_text_row_binding_exact_icon_geometry() {
+    use lawn_compositor::shell::clipboard::{
+        clipboard_picker_view::{PickerRow, PreviewMeasurements},
+        clipboard_store::Kind,
+    };
+    use lawn_toolkit::ui::{
+        geometry::{RectF, SizeF},
+        image_view::FillMode,
+    };
+    let f = Fixture::new();
+    let mut image = Bitmap::new(400, 200, Format::Argb32Premultiplied);
+    image.fill(0xff2965a8);
+    f.h.store().add(
+        &vec![(b"image/png".to_vec(), image.encode_png().unwrap())],
+        None,
+    );
+    f.until(|| f.h.model().count() == 1);
+    f.h.toggle();
+    let view = &f.p.state;
+    let mut row = PickerRow::default();
+    let r = |x, y, width, height| RectF {
+        x,
+        y,
+        width,
+        height,
+    };
+    assert!(row.bind(view, 0, &Theme::dark(), 1.25));
+    assert_eq!(row.kind, Kind::Image);
+    assert!(row.thumbnail_visible() && !row.file_icon_visible());
+    assert!(row.thumbnail.is_none());
+    let key = f.h.model().key_at(0);
+    f.until(|| view.images.thumbnail(&key).is_some() && view.preview_image_visible());
+    assert!(row.bind(view, 0, &Theme::dark(), 1.25));
+    let thumbnail = row.thumbnail.as_ref().unwrap();
+    assert_eq!(
+        thumbnail.size(),
+        lawn_toolkit::base::geometry::Size::new(48, 24)
+    );
+    assert_eq!(thumbnail.pixel(10, 10), 0xff2965a8);
+    assert_eq!(row.thumbnail_fill, FillMode::Stretch);
+    let layout = row.layout(335., 36.);
+    assert_eq!(layout.thumbnail, r(12., 12., 24., 12.));
+    assert_eq!(layout.title, r(44., 0., 279., 36.));
+    assert_eq!(layout.file_icon, r(12., 6., 24., 24.));
+    let preview = view.layout(PreviewMeasurements {
+        font_height: 14.,
+        line_height: 17.,
+    });
+    assert_eq!(preview.preview_image_local, r(0., 0., 336., 168.));
+    assert!(view.preview_text().is_none());
+    // Synthetic fixture file only; inject a theme resolver instead of
+    // searching actual user's icon directories.
+    let file = f._tmp.path().join("fixture.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let uri = format!("file://{}\r\n", file.display());
+    assert!(
+        f.h.store()
+            .add(&vec![(b"text/uri-list".to_vec(), uri.into_bytes())], None)
+    );
+    f.until(|| f.h.model().count() == 2);
+    let calls = RefCell::new(vec![]);
+    let fallback = f._tmp.path().join("fixture-icon.svg");
+    assert!(
+        row.bind_with_resolver(view, 0, &Theme::light(), 1.5, |theme, name, size, scale| {
+            calls
+                .borrow_mut()
+                .push((theme.to_owned(), name.to_owned(), size, scale));
+            if name == "text-x-generic" {
+                Some(fallback.clone())
+            } else {
+                None
+            }
+        })
+    );
+    assert_eq!(row.kind, Kind::Files);
+    assert!(row.file_icon_visible() && !row.thumbnail_visible());
+    assert_eq!(row.file_icon.as_ref(), Some(&fallback));
+    assert_eq!(row.file_icon_fill, FillMode::PreserveAspectFit);
+    assert_eq!(
+        row.file_icon_source_size,
+        SizeF {
+            width: 24.,
+            height: 24.
+        }
+    );
+    assert_eq!(calls.borrow().last().unwrap().1, "text-x-generic");
+    assert!(calls.borrow().iter().all(|c| c.2 == 96 && c.3 == 1.5));
+    assert_eq!(row.title.text(), "fixture.txt");
+    assert_eq!(row.layout(335., 36.).title, r(44., 0., 279., 36.));
+    assert!(f.h.store().add(
+        &vec![(b"text/plain".to_vec(), b"hello fixture".to_vec())],
+        None
+    ));
+    f.until(|| f.h.model().count() == 3);
+    assert!(
+        row.bind_with_resolver(view, 0, &Theme::light(), 1., |_, _, _, _| panic!(
+            "text rows don't resolve icons"
+        ))
+    );
+    assert_eq!(row.kind, Kind::Text);
+    assert!(!row.file_icon_visible() && !row.thumbnail_visible());
+    assert_eq!(row.title.text(), "hello fixture");
+    assert_eq!(row.layout(335., 36.).title, r(12., 0., 311., 36.));
 }

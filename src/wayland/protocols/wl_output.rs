@@ -9,7 +9,12 @@
 //! Actual v4 output bindings retain the source selected-mode metrics and
 //! per-client surface membership. Global removal is delayed three seconds
 //! and old resources become inert. XDG output/color/capture adapters follow.
-use super::{ProtocolState, wl_compositor::SurfaceResources};
+use super::{
+    ProtocolState,
+    color_management::{ColorOutputState, Feedback},
+    wl_compositor::SurfaceResources,
+};
+use crate::render::color_description::ColorDescription;
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
@@ -53,6 +58,7 @@ struct Binding {
 }
 struct OutputState {
     capture: Rc<crate::compositor::capture_source::CaptureSource>,
+    color: Rc<ColorOutputState>,
     metrics: RefCell<Output>,
     active: Cell<bool>,
     global: GlobalId,
@@ -79,6 +85,7 @@ struct RegistryState {
     next: u64,
     next_binding: u64,
     outputs: BTreeMap<OutputId, Rc<OutputState>>,
+    color_feedback: Vec<(ObjectId, Weak<Feedback>)>,
 }
 #[derive(Clone, Default)]
 pub struct OutputRegistry(Rc<RefCell<RegistryState>>);
@@ -109,6 +116,11 @@ impl OutputRegistry {
                     output: RefCell::new(metrics.clone()),
                     ..Default::default()
                 }),
+                color: Rc::new(ColorOutputState {
+                    description: metrics.color_description.into(),
+                    active: true.into(),
+                    ..Default::default()
+                }),
                 metrics: RefCell::new(metrics),
                 active: Cell::new(true),
                 global,
@@ -117,6 +129,8 @@ impl OutputRegistry {
                 event_loop: Rc::downgrade(event_loop),
             }),
         );
+        drop(registry);
+        self.notify_preferred_output_color(false);
         id
     }
     pub fn metrics(&self, id: OutputId) -> Option<Output> {
@@ -132,7 +146,13 @@ impl OutputRegistry {
             return false;
         };
         output.capture.output.replace(metrics.clone());
-        *output.metrics.borrow_mut() = metrics;
+        *output.metrics.borrow_mut() = metrics.clone();
+        if output.color.description.replace(metrics.color_description) != metrics.color_description
+        {
+            output.color.changed.emit(());
+        }
+        self.notify_preferred_output_color(false);
+        // Capture owner observes all source metric changes, not only size.
         output.capture.changed.emit(());
         for binding in output.ordered_bindings() {
             send_metrics(server, &output, &binding, false);
@@ -160,6 +180,7 @@ impl OutputRegistry {
         for binding in output.ordered_bindings() {
             update_membership(&output, &binding, dispatcher, resources);
         }
+        self.notify_preferred_output_color(true);
     }
     pub fn update_moved_membership(
         &self,
@@ -201,6 +222,7 @@ impl OutputRegistry {
                 }
             }
         }
+        self.notify_preferred_output_color(true);
     }
     pub fn remove(&self, handle: &DisplayHandle, id: OutputId) -> io::Result<bool> {
         let Some(output) = self.get(id) else {
@@ -229,6 +251,8 @@ impl OutputRegistry {
         })?;
         output.removal.set(Some(timer));
         output.active.set(false);
+        output.color.active.set(false);
+        self.notify_preferred_output_color(false);
         output.capture.active.set(false);
         output.capture.changed.emit(());
         for binding in output.ordered_bindings() {
@@ -242,6 +266,60 @@ impl OutputRegistry {
         }
         handle.disable_global::<ProtocolState>(output.global.clone());
         Ok(true)
+    }
+    pub(super) fn color_output_from_resource(
+        &self,
+        resource: &wl_output::WlOutput,
+    ) -> Option<Rc<ColorOutputState>> {
+        let output = self.get(resource.data::<OutputData>()?.0)?;
+        output
+            .bindings
+            .borrow()
+            .get(&resource.id())
+            .filter(|b| b.reference.identifies(resource))?;
+        Some(output.color.clone())
+    }
+    pub(super) fn add_color_feedback(&self, id: ObjectId, feedback: &Rc<Feedback>) {
+        self.0
+            .borrow_mut()
+            .color_feedback
+            .push((id, Rc::downgrade(feedback)));
+    }
+    pub(super) fn remove_color_feedback(&self, id: &ObjectId) {
+        self.0
+            .borrow_mut()
+            .color_feedback
+            .retain(|(key, _)| key != id);
+    }
+    pub(super) fn active_color_outputs(&self) -> Vec<(Rect, ColorDescription)> {
+        self.0
+            .borrow()
+            .outputs
+            .values()
+            .filter(|o| o.active.get())
+            .map(|o| {
+                (
+                    o.metrics.borrow().logical_bounds(),
+                    o.color.description.get(),
+                )
+            })
+            .collect()
+    }
+    fn notify_preferred_output_color(&self, geometry_only: bool) {
+        let feedbacks = self
+            .0
+            .borrow()
+            .color_feedback
+            .iter()
+            .filter_map(|(_, feedback)| feedback.upgrade())
+            .collect::<Vec<_>>();
+        if feedbacks.is_empty() {
+            return;
+        }
+        let outputs = self.active_color_outputs();
+        for feedback in feedbacks {
+            feedback.notify(&outputs, geometry_only);
+        }
     }
     pub fn capture_source(
         &self,

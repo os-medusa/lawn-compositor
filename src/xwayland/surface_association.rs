@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 // Port of src/xwayland/surface_association.{h,cpp}.
-use crate::compositor::sub_surface::SurfaceId;
+use crate::compositor::sub_surface::{SurfaceHierarchy, SurfaceId};
 use std::collections::BTreeMap;
 
 /// Role limit, not a limit on the number of serials in the lifetime of a generation.
@@ -15,6 +15,8 @@ pub struct SurfaceAssociation {
     last_surface_serial: u64,
     last_window_serial: u64,
     pub associated: Option<Box<dyn FnMut(u32, SurfaceId)>>,
+    pub(super) associated_in_tree:
+        Option<Box<dyn FnMut(Option<&mut SurfaceHierarchy>, u32, SurfaceId)>>,
 }
 
 impl SurfaceAssociation {
@@ -34,7 +36,20 @@ impl SurfaceAssociation {
             return false;
         }
         self.surfaces.insert(serial, surface);
-        self.match_serial(serial);
+        self.match_serial(serial, None);
+        true
+    }
+    pub(super) fn add_surface_in_tree(
+        &mut self,
+        tree: &mut SurfaceHierarchy,
+        serial: u64,
+        surface: SurfaceId,
+    ) -> bool {
+        if serial == 0 {
+            return false;
+        }
+        self.surfaces.insert(serial, surface);
+        self.match_serial(serial, Some(tree));
         true
     }
     pub fn add_window(&mut self, serial: u64, window: u32) -> bool {
@@ -44,15 +59,18 @@ impl SurfaceAssociation {
         self.last_window_serial = serial;
         self.remove_window(window);
         self.windows.insert(serial, window);
-        self.match_serial(serial);
+        self.match_serial(serial, None);
         true
     }
-    fn match_serial(&mut self, serial: u64) {
+    fn match_serial(&mut self, serial: u64, tree: Option<&mut SurfaceHierarchy>) {
         if let (Some(&surface), Some(&window)) =
             (self.surfaces.get(&serial), self.windows.get(&serial))
         {
             self.surfaces.remove(&serial);
             self.windows.remove(&serial);
+            if let Some(callback) = self.associated_in_tree.as_mut() {
+                callback(tree, window, surface);
+            }
             if let Some(callback) = self.associated.as_mut() {
                 callback(window, surface);
             }

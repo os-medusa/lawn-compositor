@@ -36,3 +36,5 @@ pub mod notresponding;
 pub mod panel_runtime;
 
 pub mod secrets;
+
+pub mod shell_drag;

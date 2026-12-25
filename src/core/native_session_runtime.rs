@@ -302,6 +302,7 @@ type NativeDrawCallbacks = Box<
 pub struct NativeBackendSession {
     pub runtime: Rc<NativeSessionRuntime>,
     pub backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+    pub experimental_hdr_requested: bool,
     output_context: crate::display::native_scene_output::SceneOutputContext,
     callbacks: RefCell<NativeDrawCallbacks>,
 }
@@ -405,6 +406,7 @@ impl NativeBackendSession {
         Ok(Self {
             runtime,
             backend,
+            experimental_hdr_requested: experimental_hdr_enabled,
             output_context: context,
             callbacks: RefCell::new(callbacks),
         })

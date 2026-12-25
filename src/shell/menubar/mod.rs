@@ -39,3 +39,10 @@ pub mod bar_item;
 pub mod status_items_view;
 
 pub mod menu_bar_runtime;
+
+pub mod device_usage;
+pub mod pipewire_reconnect;
+
+pub mod wireless_status;
+
+pub mod system_tray_view;

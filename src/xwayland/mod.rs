@@ -31,3 +31,5 @@ pub mod xwm_resources;
 pub mod xwm_roots;
 pub mod xwm_setup;
 pub mod xwm_start;
+mod xwm_window_metadata;
+pub mod xwm_windows;

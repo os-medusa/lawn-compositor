@@ -20,3 +20,5 @@ pub(crate) mod native_icu;
 pub mod mime_icons;
 
 pub mod running_applications;
+
+pub mod file_theme_icon;

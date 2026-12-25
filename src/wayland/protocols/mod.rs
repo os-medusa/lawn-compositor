@@ -3,6 +3,7 @@
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
 pub mod application_menu;
+pub mod color_management;
 pub mod cursor_shape;
 pub mod cutefish_shell;
 pub mod data_control;
@@ -78,6 +79,11 @@ pub struct ProtocolState {
     pub surfaces: SurfaceDispatcher,
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
+    color_surfaces: HashMap<ObjectId, crate::compositor::sub_surface::SurfaceId>,
+    color_outputs: HashMap<ObjectId, color_management::ColorOutput>,
+    color_feedback: HashMap<ObjectId, Rc<color_management::Feedback>>,
+    color_params: HashMap<ObjectId, color_management::Params>,
+    color_descriptions: HashMap<ObjectId, color_management::Description>,
     pub window_hints: window_hints::WindowHintsRegistry,
     pub(crate) capture_registry: image_capture::CaptureRegistry,
     next_foreign_toplevel_list: u64,
@@ -188,6 +194,11 @@ impl ProtocolState {
             surfaces,
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
+            color_surfaces: HashMap::new(),
+            color_outputs: HashMap::new(),
+            color_feedback: HashMap::new(),
+            color_params: HashMap::new(),
+            color_descriptions: HashMap::new(),
             window_hints: window_hints::WindowHintsRegistry::default(),
             capture_registry: Default::default(),
             next_foreign_toplevel_list: 0,

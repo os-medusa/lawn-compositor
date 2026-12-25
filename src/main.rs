@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Source main.cpp startup/teardown for the ported no-DRM shell.
 //! The full native DRM/embedded session entry point is not yet available.
+// glibc-specific source header, private to the actual compositor binary.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "core/malloc_policy.rs"]
+mod malloc_policy;
 use lawn_compositor::{
     core::{
         compositor_options::CompositorOptions,
@@ -138,6 +142,7 @@ fn run() -> io::Result<i32> {
         input_method_settings: Rc::new(InputMethodSettings::new(None, vec![])),
         secure_settings: &preferences_file("services"),
         compositor_settings: &preferences_file("compositor"),
+        shell_settings: &preferences_file("shell"),
         appearance_bus: lawn_toolkit::base::dbus::Connection::session().ok(),
         dependency_bindir: bindir,
         portal_backend: portal,
@@ -183,6 +188,8 @@ fn run() -> io::Result<i32> {
     Ok(result)
 }
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(test)))]
+    malloc_policy::apply_malloc_policy();
     match run() {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(error) => {

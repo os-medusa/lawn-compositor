@@ -64,6 +64,17 @@ fn source_shell_window_native_metadata_buffer_mapping_and_teardown() {
             assert_eq!(w.focus_policy(), FocusPolicy::NoFocus);
             assert_eq!(w.bounds(), Rect::new(5, 866, 1430, 94));
             assert_eq!(w.edge_reach(), 94);
+            // Bounds are source logical geometry throughout the entry slide;
+            // drawn_bounds includes its actual presentation offset.
+            manager.dock_layout().advance(t, 1000.);
+            manager.dock_layout().advance(
+                t,
+                1000. + f64::from(lawn_compositor::wm::dock_layout_manager::SLIDE_DURATION_MS),
+            );
+            assert_eq!(
+                w.presentation_offset(),
+                lawn_toolkit::base::geometry::Point::default()
+            );
             assert_eq!(shell.drawn_bounds(), w.bounds());
             assert_eq!(t.surface(id).unwrap().input_region(), Some(&input));
             assert_eq!(t.surface(id).unwrap().background_blur_radius(), 28);

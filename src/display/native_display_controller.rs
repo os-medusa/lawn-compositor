@@ -121,11 +121,10 @@ impl NativeDisplayController {
             &manager,
             &publisher_context.windows,
         )?;
-        // Source enables experimental HDR only after color protocol registration.
-        // That native protocol is not ported, so this remains false.
+        // Source enables experimental HDR only after verified color protocol registration.
         let policy = Rc::new(RefCell::new(NativeColorPowerPolicy {
             secure_scanout: session.is_blocked(),
-            experimental_hdr_enabled: false,
+            experimental_hdr_enabled: globals.color_management_enabled(),
             carry_over_while_secure: login,
             ..Default::default()
         }));

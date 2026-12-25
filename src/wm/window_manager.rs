@@ -10,6 +10,8 @@ mod input_routing;
 use super::{
     activation::{Activation, ActivationObserver},
     anchored_placement::place_at_anchor,
+    dock_layout_manager::DockLayoutManager,
+    dock_preferences::DockPreferences,
     mru_window_tracker::MruWindowTracker,
     placement::{Placement, adjust_bounds_to_ensure_minimum_visibility, adjust_bounds_to_fit},
     shell_surface::ShellSurface,
@@ -38,6 +40,7 @@ use crate::{
     display::{display_manager::DisplayManager, display_types::LogicalDisplay},
     input::{seat::Seat, session_gate::SessionGate},
     scene::{
+        animation_types::MinimizeEffect,
         node::NodeRef,
         window_animation::{AnimationStyle, WindowAnimation},
     },
@@ -140,6 +143,9 @@ pub struct WindowManager {
     show_desktop: OnceCell<Rc<super::show_desktop_controller::ShowDesktopController>>,
     desks: OnceCell<Rc<super::desks::DesksController>>,
     overview: OnceCell<Rc<super::overview::overview_controller::OverviewController>>,
+    dock_layout: OnceCell<Rc<DockLayoutManager>>,
+    dock_preferences: RefCell<Option<Rc<DockPreferences>>>,
+    minimize_effect: Cell<MinimizeEffect>,
     owned: RefCell<Vec<Rc<Window>>>,
     stacking: WindowStacking,
     frame_provider: RefCell<Option<Rc<dyn FrameProvider>>>,
@@ -199,6 +205,9 @@ impl WindowManager {
             show_desktop: OnceCell::new(),
             desks: OnceCell::new(),
             overview: OnceCell::new(),
+            dock_layout: OnceCell::new(),
+            dock_preferences: RefCell::default(),
+            minimize_effect: Cell::new(MinimizeEffect::Scale),
             owned: RefCell::default(),
             stacking: WindowStacking::new(),
             frame_provider: RefCell::default(),
@@ -280,7 +289,36 @@ impl WindowManager {
                 .set(super::overview::overview_controller::OverviewController::new(&manager))
                 .is_ok()
         );
+        assert!(
+            manager
+                .dock_layout
+                .set(DockLayoutManager::new(&manager))
+                .is_ok()
+        );
         manager
+    }
+    pub fn dock_layout(&self) -> &Rc<DockLayoutManager> {
+        self.dock_layout.get().unwrap()
+    }
+    /// Source compositor-shell preference lifetime. The host supplies the
+    /// shared shell.conf path explicitly; headless fixtures never open the
+    /// user's configuration just because a WindowManager is constructed.
+    pub fn attach_dock_preferences(
+        self: &Rc<Self>,
+        path: std::path::PathBuf,
+    ) -> Rc<DockPreferences> {
+        let preferences = DockPreferences::new(self, path);
+        self.dock_preferences.replace(Some(preferences.clone()));
+        preferences
+    }
+    pub fn set_minimize_effect(&self, effect: MinimizeEffect) {
+        self.minimize_effect.set(effect);
+    }
+    pub fn minimize_effect(&self) -> MinimizeEffect {
+        self.minimize_effect.get()
+    }
+    pub fn dock_transitions_above_panels(&self) -> bool {
+        self.stacking.dock_transitions_above_panels()
     }
     pub fn overview(&self) -> &Rc<super::overview::overview_controller::OverviewController> {
         self.overview.get().unwrap()
@@ -361,6 +399,7 @@ impl WindowManager {
     pub fn on_frame_started_at(&self, t: &mut SurfaceHierarchy, frame_time_ms: f64) {
         self.event_handler().on_frame_started(t);
         self.show_desktop().advance(t, frame_time_ms);
+        self.dock_layout().advance(t, frame_time_ms);
         self.overview().advance(frame_time_ms);
     }
     pub fn cancel_interactions(&self, t: &mut SurfaceHierarchy) {
@@ -1569,6 +1608,9 @@ impl WindowManager {
     }
 }
 impl WindowHost for WindowManager {
+    fn minimize_effect(&self) -> MinimizeEffect {
+        WindowManager::minimize_effect(self)
+    }
     fn genie_duration_ms(&self) -> i32 {
         super::effect_preferences::effect_preferences().genie_duration_ms as i32
     }
@@ -1659,6 +1701,9 @@ impl WindowHost for WindowManager {
             self.stacking.insert_into_stacking_order(w, false);
             self.restack_scene(t);
             self.schedule_repaint();
+            if let Some(layout) = self.dock_layout.get() {
+                layout.update(t);
+            }
         }
     }
     fn on_window_modal_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {

@@ -14,6 +14,7 @@ use super::{
     launchpad_navigation::register_launchpad_glyphs,
     launchpad_search_field::SearchField,
 };
+use crate::shell::common::file_theme_icon::FileIconCache;
 use lawn_toolkit::base::{
     event_loop::EventLoop, geometry::Size, signal::Subscription, timer::Timer,
 };
@@ -22,6 +23,14 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+#[derive(Clone)]
+struct IconPreload {
+    cache: Rc<FileIconCache>,
+    theme: String,
+    scale: f64,
+    repaint: Rc<dyn Fn()>,
+    lifetime: Rc<()>,
+}
 pub struct LaunchpadView {
     controller: Rc<Launchpad>,
     drag: Rc<LaunchpadDrag>,
@@ -37,6 +46,11 @@ pub struct LaunchpadView {
     folder: RefCell<FolderView>,
     search_timer: Rc<Timer>,
     wheel_timer: Rc<Timer>,
+    preload_timer: Rc<Timer>,
+    icons: RefCell<Option<IconPreload>>,
+    preloaded_names: RefCell<Vec<String>>,
+    preloaded_key: RefCell<String>,
+    alive: Rc<()>,
     wheel: Cell<f64>,
     settle_until: Cell<Option<Instant>>,
     menu: Cell<bool>,
@@ -61,6 +75,11 @@ impl LaunchpadView {
             folder: Default::default(),
             search_timer: Timer::new(ev),
             wheel_timer: Timer::new(ev),
+            preload_timer: Timer::new(ev),
+            icons: Default::default(),
+            preloaded_names: Default::default(),
+            preloaded_key: Default::default(),
+            alive: Rc::new(()),
             wheel: 0.0.into(),
             settle_until: Default::default(),
             menu: Default::default(),
@@ -79,6 +98,14 @@ impl LaunchpadView {
         a.wheel_timer.on_timeout(move |_| {
             if let Some(a) = w.upgrade() {
                 a.wheel.set(0.);
+            }
+        });
+        let w = Rc::downgrade(&a);
+        a.preload_timer.set_single_shot(true);
+        a.preload_timer.set_interval(Duration::ZERO);
+        a.preload_timer.on_timeout(move |_| {
+            if let Some(a) = w.upgrade() {
+                a.preload_icons();
             }
         });
         let mut s = a.subscriptions.borrow_mut();
@@ -263,7 +290,104 @@ impl LaunchpadView {
     pub fn not_found(&self) -> bool {
         self.model.count() == 0 && self.is_searching()
     }
+    /// The actual embedded content host supplies its one shared native
+    /// icon raster cache, current theme/scale and paint invalidation callback.
+    /// No ambient theme lookup or extra renderer is introduced in this view.
+    pub fn follow_icon_cache(
+        &self,
+        cache: Rc<FileIconCache>,
+        theme: String,
+        scale: f64,
+        repaint: Rc<dyn Fn()>,
+    ) {
+        self.icons.replace(Some(IconPreload {
+            cache,
+            theme,
+            scale,
+            repaint,
+            lifetime: Rc::new(()),
+        }));
+        self.preloaded_names.borrow_mut().clear();
+        self.preloaded_key.borrow_mut().clear();
+        if self.shown.get() {
+            self.preload_icons();
+        } else {
+            let _ = self.preload_timer.start();
+        }
+    }
+    pub fn icon_environment_changed(&self, theme: String, scale: f64) {
+        if let Some(context) = self.icons.borrow_mut().as_mut() {
+            context.theme = theme;
+            context.scale = scale;
+            let _ = self.preload_timer.start();
+        }
+    }
+    pub fn clear_icon_cache(&self) {
+        self.preload_timer.stop();
+        self.icons.borrow_mut().take();
+        self.preloaded_names.borrow_mut().clear();
+        self.preloaded_key.borrow_mut().clear();
+    }
+    // Source LaunchpadView::preloadIcons. All items (not just current filtered
+    // page) and folder children are sorted/deduplicated before the pool warms.
+    pub fn preload_icons(&self) {
+        self.preload_timer.stop();
+        let Some(context) = self.icons.borrow().clone() else {
+            return;
+        };
+        let metrics = self.metrics();
+        if metrics.width <= 0 {
+            return;
+        }
+        let mut names = vec![];
+        let name = |item: &LaunchpadItem| {
+            if item.icon_name.is_empty() {
+                "application-x-desktop".into()
+            } else {
+                item.icon_name.clone()
+            }
+        };
+        for item in self.model.all_items() {
+            if !item.is_folder() {
+                names.push(name(&item));
+            }
+            for child in &item.children {
+                names.push(name(child));
+            }
+        }
+        names.sort();
+        names.dedup();
+        // C++ std::to_string(double) used the six-decimal scale for this key.
+        let key = format!(
+            "{}/{}@{:.6}",
+            context.theme, metrics.icon_size, context.scale
+        );
+        if names.is_empty()
+            || (*self.preloaded_names.borrow() == names && *self.preloaded_key.borrow() == key)
+        {
+            return;
+        }
+        self.preloaded_names.replace(names.clone());
+        self.preloaded_key.replace(key);
+        let alive = Rc::downgrade(&self.alive);
+        let attached = Rc::downgrade(&context.lifetime);
+        let repaint = context.repaint.clone();
+        context.cache.preload(
+            &context.theme,
+            names,
+            metrics.icon_size,
+            context.scale,
+            Some(Box::new(move || {
+                if alive.upgrade().is_some() && attached.upgrade().is_some() {
+                    repaint();
+                }
+            })),
+        );
+    }
     fn sync(&self) {
+        if self.icons.borrow().is_some() {
+            let _ = self.preload_timer.start();
+        }
         let total = self.page_total();
         self.page.set(if total == 0 {
             -1
@@ -297,6 +421,7 @@ impl LaunchpadView {
         }
         self.field.borrow_mut().set_animated(shown);
         if shown {
+            self.preload_icons();
             return;
         }
         self.field.borrow_mut().focus_changed(false);

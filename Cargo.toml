@@ -29,7 +29,7 @@ udev = "=0.9.3"
 smithay = { version = "=0.7.1", default-features = false, features = ["backend_drm", "backend_gbm"] }
 drm-ffi = "=0.9.1"
 gbm-sys = "=0.4.0"
-rustix = { version = "=1.1.7", features = ["event", "fs", "mm", "net", "pipe", "process", "time"] }
+rustix = { version = "=1.1.7", features = ["event", "fs", "mm", "net", "pipe", "process", "system", "time"] }
 downcast-rs = "=1.2.1"
 khronos-egl = { version = "=6.0.0", features = ["dynamic"] }
 glow = "=0.16.0"
@@ -39,6 +39,7 @@ linesweeper = "=0.5.0"
 xkbcommon = "=0.8.0"
 # Smithay's protocol transport, retaining our original compositor/Seat state.
 wayland-server = "=0.31.11"
+wayland-client = "=0.31.11" # Source screenshot tool enumerates wl_output.
 # Generate the original project XML protocols using the same already-pinned scanner.
 wayland-scanner = "=0.31.11"
 bitflags = "=2.13.2" # Used by generated protocol bitfield enums.
@@ -55,5 +56,4 @@ serde = "1"
 
 [dev-dependencies]
 zbus = { version = "=5.19.0", default-features = false, features = ["bus-impl", "p2p"] }
-wayland-client = "=0.31.11"
 wayland-protocols = { version = "=0.32.8", features = ["client"] }

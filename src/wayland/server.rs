@@ -92,6 +92,7 @@ pub struct Server<S: 'static> {
     flush_requested: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
     dispatch_guard: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    after_dispatch: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 impl<S: 'static> Server<S> {
     pub fn new(state: S) -> io::Result<Rc<Self>> {
@@ -129,6 +130,7 @@ impl<S: 'static> Server<S> {
             flush_requested: Cell::new(false),
             last_error: RefCell::default(),
             dispatch_guard: RefCell::default(),
+            after_dispatch: RefCell::default(),
         }))
     }
     pub fn display(self: &Rc<Self>) -> DisplayReference<S> {
@@ -300,6 +302,20 @@ impl<S: 'static> Server<S> {
     pub fn set_dispatch_guard(&self, guard: impl Fn() -> bool + 'static) {
         *self.dispatch_guard.borrow_mut() = Some(Rc::new(guard));
     }
+    /// The Rust backend installs data for a client-created object only after
+    /// its request returns. A destructor event on that *new* object inside
+    /// the creating callback removes the not-yet-initialized slot. Complete
+    /// such events after native request dispatch and before the next flush.
+    pub(crate) fn after_dispatch(&self, callback: impl FnOnce() + 'static) {
+        if self.closed.get() {
+            return;
+        }
+        if self.dispatching.get() {
+            self.after_dispatch.borrow_mut().push(Box::new(callback));
+        } else {
+            callback();
+        }
+    }
     pub fn dispatch(&self, timeout: Duration) -> io::Result<usize> {
         if self.closed.get() {
             return Err(io::ErrorKind::NotConnected.into());
@@ -347,6 +363,10 @@ impl<S: 'static> Server<S> {
         drop(display);
         drop(state);
         drop(dispatching);
+        let completions = std::mem::take(&mut *self.after_dispatch.borrow_mut());
+        for complete in completions {
+            complete();
+        }
         self.remove_dead_clients();
         if self.flush_requested.replace(false) {
             self.flush()?;
@@ -415,6 +435,7 @@ impl<S: 'static> Server<S> {
             .try_borrow_mut()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         self.closed.set(true);
+        self.after_dispatch.borrow_mut().clear();
         self.stop();
         self.serial_tracker.shutdown();
         self.sockets.borrow_mut().clear();

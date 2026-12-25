@@ -8,3 +8,5 @@ pub mod wallpaper_cache;
 pub mod wallpaper;
 
 pub mod managed_heic_asset;
+
+mod appearance_transport;

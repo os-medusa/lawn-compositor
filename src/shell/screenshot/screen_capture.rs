@@ -103,7 +103,9 @@ pub struct Intent {
     pub capture_epoch: u64,
 }
 pub fn rounded_down_center(r: Rect) -> Point {
-    Point::new(r.x() + r.width() / 2, r.y() + r.height() / 2)
+    // Source: even-sized rectangles use the preceding central pixel, not
+    // the integer boundary on the neighboring output.
+    Point::new(r.x() + (r.width() - 1) / 2, r.y() + (r.height() - 1) / 2)
 }
 pub fn default_selection(output: Option<&Output>) -> Rect {
     output.map_or_else(Rect::default, |o| {
@@ -187,6 +189,7 @@ pub struct ScreenCapture {
     source: Cell<Source>,
     selection: Cell<Rect>,
     picked: RefCell<Option<Picked>>,
+    pointer: Cell<Option<Point>>,
     countdown: Cell<i32>,
     countdown_area: Cell<Rect>,
     pending: RefCell<Option<Intent>>,
@@ -209,6 +212,7 @@ impl ScreenCapture {
             source: Cell::new(Source::Region),
             selection: Cell::new(Rect::default()),
             picked: Default::default(),
+            pointer: Cell::new(None),
             countdown: Cell::new(0),
             countdown_area: Cell::new(Rect::default()),
             pending: Default::default(),
@@ -218,6 +222,21 @@ impl ScreenCapture {
     }
     pub fn active(&self) -> bool {
         self.style.get().is_some()
+    }
+    pub fn style(&self) -> Option<Style> {
+        self.style.get()
+    }
+    /// Source partial-capture Space toggles window selection and crosshair.
+    pub fn toggle_window_selection(&self) {
+        if self.style.get() != Some(Style::Selection) {
+            return;
+        }
+        self.source.set(if self.source.get() == Source::Window {
+            Source::Region
+        } else {
+            Source::Window
+        });
+        self.picked.take();
     }
     pub fn source(&self) -> Source {
         self.source.get()
@@ -267,6 +286,7 @@ impl ScreenCapture {
                 default_selection(toolbar)
             },
         );
+        self.picked.take();
         self.active_epoch.set((self.epoch)());
         self.style.set(Some(Style::Toolbar));
     }
@@ -278,6 +298,7 @@ impl ScreenCapture {
         self.source.set(Source::Region);
         self.selection.set(Rect::default());
         self.clipboard_shortcut.set(clipboard);
+        self.picked.take();
         self.active_epoch.set((self.epoch)());
         self.style.set(Some(Style::Selection));
     }
@@ -288,12 +309,46 @@ impl ScreenCapture {
         }
         self.kind.set(kind);
         self.source.set(source);
+        self.picked.take();
         if self.style.get() == Some(Style::Toolbar) {
             self.settings.set_last_mode(kind as i32, source as i32);
             if source == Source::Region && self.selection.get().is_empty() {
                 self.selection.set(default_selection(toolbar));
             }
         }
+    }
+    /// Source setMode immediately repicks under the last global pointer.
+    pub fn set_mode_and_pick(
+        &self,
+        kind: Kind,
+        source: Source,
+        toolbar: Option<&Output>,
+        resolve: &dyn Fn(Point) -> Option<Picked>,
+    ) {
+        if !self.active() || self.countdown.get() > 0 || kind == Kind::Video && self.recording.get()
+        {
+            return;
+        }
+        self.set_mode(kind, source, toolbar);
+        self.refresh_picked(resolve);
+    }
+    // One global pointer, as in source ScreenCapture, for all output overlays.
+    pub fn pointer_moved(&self, position: Point, resolve: &dyn Fn(Point) -> Option<Picked>) {
+        self.pointer.set(Some(position));
+        self.refresh_picked(resolve);
+    }
+    pub fn refresh_picked(&self, resolve: &dyn Fn(Point) -> Option<Picked>) {
+        if self.countdown.get() > 0 {
+            return;
+        }
+        let picked = if self.active() && self.source.get() == Source::Window {
+            self.pointer.get().and_then(resolve).filter(|picked| {
+                self.kind.get() != Kind::Video || picked.kind == PickedKind::Window
+            })
+        } else {
+            None
+        };
+        self.picked.replace(picked);
     }
     pub fn set_selection(&self, r: Rect) {
         self.selection.set(r);
@@ -302,6 +357,17 @@ impl ScreenCapture {
         self.picked.replace(picked);
     }
     pub fn cancel(&self) {
+        if !self.active() {
+            return;
+        }
+        self.pointer.take();
+        self.picked.take();
+        if self.style.get() == Some(Style::Toolbar)
+            && self.settings.values().remember_selection
+            && !self.selection.get().is_empty()
+        {
+            self.settings.set_last_selection(self.selection.get());
+        }
         self.style.set(None);
         self.pending.take();
         self.countdown.set(0);
@@ -347,12 +413,6 @@ impl ScreenCapture {
         if !self.authorized() || !self.allows_intent(&intent) {
             self.cancel();
             return None;
-        }
-        if self.active()
-            && self.style.get() == Some(Style::Toolbar)
-            && self.source.get() == Source::Region
-        {
-            self.settings.set_last_selection(self.selection.get());
         }
         self.cancel();
         Some(intent)

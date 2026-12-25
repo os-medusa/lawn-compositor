@@ -50,6 +50,7 @@ pub struct HeadlessShellDependencies<'a> {
     pub input_method_settings: Rc<InputMethodSettings>,
     pub secure_settings: &'a Path,
     pub compositor_settings: &'a Path,
+    pub shell_settings: &'a Path,
     pub appearance_bus: Option<Connection>,
     pub dependency_bindir: &'a Path,
     pub portal_backend: &'a Path,
@@ -110,6 +111,7 @@ impl HeadlessShell {
         seat.set_cursor_container(Some(layers.client_cursors.clone()));
         let windows =
             WindowManager::new(compositor.clone(), d.event_loop.clone(), Some(seat.clone()));
+        windows.attach_dock_preferences(d.shell_settings.to_owned());
         let session_bus = d.appearance_bus.clone();
         let decoration = DecorationRuntime::with_settings(
             &windows,

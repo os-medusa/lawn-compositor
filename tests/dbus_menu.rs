@@ -540,6 +540,11 @@ mod application {
             .unwrap();
         f.until(|| menu.title() == "Editor" && menu.menu().is_some());
         let imported = menu.menu().unwrap();
+        // The wire fixture records GetLayout before delivering its async
+        // response. Source menu readiness is the root layout, not every
+        // prefetched submenu. Wait for the actual model updates, not just
+        // the peer's request count, before checking imported children.
+        f.until(|| imported.item(10).is_some() && imported.item(20).is_some());
         assert!(imported.item(10).is_some() && imported.item(20).is_some());
         let activation = Rc::new(RefCell::new(Vec::new()));
         let a = activation.clone();
