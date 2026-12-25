@@ -192,23 +192,23 @@ src/display/display_identity.cpp	ported	src/display/display_identity.rs — sour
 src/display/display_identity.h	ported	src/display/display_identity.rs — source stable IDs, duplicate EDID ambiguity, persistent port/virtual keys and remembered migration, existing Toolkit UUID
 src/display/display_layout.cpp	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
 src/display/display_layout.h	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
-src/display/display_manager.cpp	pending	-
-src/display/display_manager.h	pending	-
+src/display/display_manager.cpp	ported	src/display/display_manager.rs — source snapshot/revision/publish guards, output selection, mapping, touchscreen panel fitter and InputManager DisplayInput interface; live runtime publisher pending
+src/display/display_manager.h	ported	src/display/display_manager.rs — source snapshot/revision/publish guards, output selection, mapping, touchscreen panel fitter and InputManager DisplayInput interface; live runtime publisher pending
 src/display/display_preferences.cpp	ported	src/display/display_preferences.rs — original schema2 sorted exact JSON, existing Toolkit serializer/atomic file, bounded read, legacy identity aliases and confirmed monitor color inheritance
 src/display/display_preferences.h	ported	src/display/display_preferences.rs — original schema2 sorted exact JSON, existing Toolkit serializer/atomic file, bounded read, legacy identity aliases and confirmed monitor color inheritance
 src/display/display_runtime.cpp	pending	-
 src/display/display_runtime.h	pending	-
 src/display/display_topology_coordinator.cpp	pending	-
 src/display/display_topology_coordinator.h	pending	-
-src/display/display_transform.cpp	pending	-
-src/display/display_transform.h	pending	-
+src/display/display_transform.cpp	ported	src/display/display_transform.rs — source rotation/scale, global/native point and rect transforms and half-open extent
+src/display/display_transform.h	ported	src/display/display_transform.rs — source rotation/scale, global/native point and rect transforms and half-open extent
 src/display/display_types.cpp	ported	src/display/display_types.rs — source identities, enum/flag values, mode timing and validity, physical snapshots, requests/layout and applied configuration upright pixel lookup
 src/display/display_types.h	ported	src/display/display_types.rs — source identities, enum/flag values, mode timing and validity, physical snapshots, requests/layout and applied configuration upright pixel lookup
 src/display/edid.cpp	pending	-
 src/display/edid.h	pending	-
 src/display/hdr_state.h	pending	-
-src/display/mirror_transform.cpp	pending	-
-src/display/mirror_transform.h	pending	-
+src/display/mirror_transform.cpp	ported	src/display/mirror_transform.rs — source normalized rotation, letterboxed native content and inverse clipping
+src/display/mirror_transform.h	ported	src/display/mirror_transform.rs — source normalized rotation, letterboxed native content and inverse clipping
 src/display/native_display_delegate.h	ported	src/display/native_display_delegate.rs — original control/query/configure/power callback and invalidation interface
 src/display/night_light.cpp	pending	-
 src/display/night_light.h	pending	-
@@ -920,10 +920,10 @@ tests/display_config_service_test.cpp	pending	-
 tests/display_configuration_controller_test.cpp	partial	tests/display_configurator.rs — source invalidation during test/commit and busy/fallback; preview/confirmation/controller policy pending
 tests/display_configuration_validator_test.cpp	ported	tests/display_configuration_validator.rs — mixed scale/rotation, stale/unknown/mode/disabled, raw enum rejection, different-mode mirror and property validation
 tests/display_layout_test.cpp	ported	tests/display_layout.rs — original negative coordinates/clamping, reroot, cycles/missing/overlap, single output and oversized safe rejection
-tests/display_manager_test.cpp	pending	-
+tests/display_manager_test.cpp	ported	tests/display_manager.rs — source coherent publication and stale state, gaps/spanning selection, transform and touchscreen/panel fitter; actual InputManager integration
 tests/display_preferences_test.cpp	ported	tests/display_preferences.rs — exact source JSON bytes, restore/fractional numbers/color inheritance, invalid color, legacy aliases and bounded schema failures
 tests/display_runtime_test.cpp	partial	tests/display_identity.rs; tests/display_configurator.rs — source identities, native callback/epoch barrier and recovery fallback; runtime/physical configuration tests pending
-tests/display_transform_test.cpp	pending	-
+tests/display_transform_test.cpp	ported	tests/display_transform.rs — source fractional extent, rotation roundtrip and half-open adjacent bounds
 tests/display_types_test.cpp	ported	tests/display_types.rs — actual original mode timing identity, snapshot identity uniqueness, mode list membership and applied pixel/rotation/flags regression
 tests/displayctl_pty.py	pending	-
 tests/displayctl_tool_test.cpp	pending	-
@@ -1000,7 +1000,7 @@ tests/manual/subsurface_client.cpp	pending	-
 tests/manual/xdg_client.cpp	pending	-
 tests/manual/xwayland_startup_fault.cpp	pending	-
 tests/menu_shortcut_test.cpp	pending	-
-tests/mirror_transform_test.cpp	pending	-
+tests/mirror_transform_test.cpp	ported	tests/display_transform.rs — source letterbox, all-rotation and fractional native-pixel roundtrips
 tests/motion_test.cpp	implemented	tests/motion.rs — source closed forms, velocity, retargeting, fast tween and preview
 tests/mouse_settings_test.cpp	pending	-
 tests/native_display_delegate_test.cpp	pending	-

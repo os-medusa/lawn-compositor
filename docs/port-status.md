@@ -2558,3 +2558,15 @@ This is the original configuration transaction coordinator and injectable
 native delegate. Actual hardware backend callbacks, preview/confirmation/
 rollback controller, topology runtime and IPC are still pending. Tests do not
 change physical modes or power.
+
+## Stage 186 — DisplayManager and native coordinate transforms
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_transform.h/.cpp and mirror_transform.h/.cpp | src/display/display_transform.rs; mirror_transform.rs | Source exact point/rectangle global-native transforms and inverse rotation, existing OutputScale and Toolkit geometry; letterboxed mirror with native-content half-open inverse clipping. |
+| src/display/display_manager.h/.cpp | src/display/display_manager.rs | Hardware generation/revision and applied-layout validation, publisher-before-public-observer ordering with reentrant Busy guard, desktop bounds and half-open/nearest/largest-intersection display selection, native destination mapping, internal panel touchscreen and panel fitter, HDR preference revision. Existing native InputManager DisplayInput is implemented directly without another mapping engine. |
+| tests/display_manager_test.cpp, display_transform_test.cpp, mirror_transform_test.cpp | tests/display_manager.rs; tests/display_transform.rs | All source coherent-publication, geometry, rotation, letterbox and fractional native-pixel cases, real InputManager pointer/touch position with native manager and publication guard, mirror placement and stale generation clearing. |
+
+The runtime publisher that updates actual compositor outputs, physical backend
+modesetting, and the configuration controller are subsequent source modules.
+No live hardware operation or authenticated lock is represented by these tests.
