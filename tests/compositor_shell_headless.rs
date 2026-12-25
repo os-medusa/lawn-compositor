@@ -107,7 +107,10 @@ fn source_headless_initialization_publishes_outputs_scales_and_session_frames() 
     }
     assert_eq!(secure.outputs()[0].name, "headless");
     assert_eq!(secure.outputs()[0].bounds, Rect::new(0, 0, 1920, 1080));
+    inhibition.acquire();
+    assert!(inhibition.inhibited());
     assert!(session.request_lock());
+    assert!(!inhibition.inhibited());
     assert_eq!(session.state(), SessionState::Locking);
     let until = Instant::now() + Duration::from_secs(1);
     while session.state() == SessionState::Locking {
@@ -116,6 +119,52 @@ fn source_headless_initialization_publishes_outputs_scales_and_session_frames() 
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(session.state(), SessionState::Locked);
+    assert!(!inhibition.inhibited());
+    assert!(session.request_unlock());
+    assert_eq!(session.state(), SessionState::Unlocking);
+    assert!(!inhibition.inhibited());
+    let until = Instant::now() + Duration::from_secs(1);
+    while session.state() == SessionState::Unlocking {
+        assert!(Instant::now() < until);
+        main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(session.state(), SessionState::Active);
+    assert!(inhibition.inhibited());
+    inhibition.release();
+    assert!(!inhibition.inhibited());
     assert!(syncs.get() > 0);
     std::fs::remove_dir_all(test_dir).unwrap();
+}
+
+#[test]
+fn source_idle_inhibition_policy_applies_initial_blocked_state_to_late_counter() {
+    use lawn_compositor::core::idle_inhibition_policy::IdleInhibitionPolicy;
+    let session = SessionController::new(None, None, SessionState::Login);
+    let policy = IdleInhibitionPolicy::new(&session);
+    let inhibition = Rc::new(IdleInhibition::default());
+    inhibition.acquire();
+    inhibition.acquire();
+    assert!(inhibition.inhibited());
+    policy.set_inhibition(Some(&inhibition));
+    assert!(!inhibition.inhibited());
+    inhibition.release();
+    assert!(!inhibition.inhibited());
+    assert!(session.request_unlock());
+    assert_eq!(session.state(), SessionState::Unlocking);
+    assert!(!inhibition.inhibited());
+    session.notify_frame_presented();
+    assert_eq!(session.state(), SessionState::Active);
+    assert!(inhibition.inhibited());
+    inhibition.release();
+    assert!(!inhibition.inhibited());
+    // Source policy holds weak references; dropping the counter must not
+    // retain a service or make a subsequent session transition unsafe.
+    let weak = Rc::downgrade(&inhibition);
+    drop(inhibition);
+    assert!(weak.upgrade().is_none());
+    assert!(session.request_lock());
+    drop(policy);
+    session.notify_frame_presented();
+    assert_eq!(session.state(), SessionState::Locked);
 }

@@ -6,6 +6,7 @@ pub mod process_environment;
 
 pub mod compositor_options;
 pub mod compositor_shell;
+pub mod idle_inhibition_policy;
 pub mod logging;
 pub mod scene_sync;
 

@@ -5,7 +5,7 @@
 use crate::{
     backend::headless::headless_backend::HeadlessBackend,
     compositor::{fence_watch::SurfaceDispatcher, output::Output},
-    core::scene_sync::SceneSync,
+    core::{idle_inhibition_policy::IdleInhibitionPolicy, scene_sync::SceneSync},
     cursor::cursor::Cursor,
     display::{display_manager::DisplayManager, display_runtime::initialize_virtual},
     input::input_manager::InputManager,
@@ -32,6 +32,7 @@ pub struct HeadlessInitialization {
     pub outputs: Vec<Output>,
     pub output_globals: Vec<OutputId>,
     pub scene_sync: Rc<SceneSync>,
+    _idle_policy: Rc<IdleInhibitionPolicy>,
     _session_frame: Subscription,
     _scene_repaint: Subscription,
 }
@@ -59,6 +60,11 @@ pub fn init_headless(
     persistent_keys: &[String],
 ) -> io::Result<HeadlessInitialization> {
     let d = dependencies;
+    // Original CompositorShell installs the idle policy after global
+    // registration and before any secure presentation transition.
+    let idle_policy = IdleInhibitionPolicy::new(d.session);
+    let inhibition = d.server.with_state(|s| s.idle_inhibition())?;
+    idle_policy.set_inhibition(inhibition.as_ref());
     let initial = HeadlessBackend::output_size();
     d.compositor.mutate(|tree| {
         d.window_manager
@@ -160,6 +166,7 @@ pub fn init_headless(
         outputs,
         output_globals,
         scene_sync,
+        _idle_policy: idle_policy,
         _session_frame: subscription,
         _scene_repaint: scene_repaint,
     })

@@ -2878,3 +2878,13 @@ Only already-implemented restricted groups are registered. Capture,
 computer-control, color-management, graphics-dependent globals and full
 CompositorShell startup/teardown remain incomplete. Test does not launch
 the IME or interact with a user's desktop.
+
+## Stage 211 — Source session IdleInhibitionPolicy
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/core/compositor_shell.h/.cpp (IdleInhibitionPolicy) | src/core/idle_inhibition_policy.rs; compositor_shell.rs | Weak session observer and inhibitor counter binding. Apply initial blocked state to late service; ignore inhibitors during Login/Locking/Locked/Unlocking, preserve counts and restore only on Active. Native headless session initialization retains the policy before first presentation. |
+| Source secure transition regression | tests/compositor_shell_headless.rs | Real headless timer completes Locking and Unlocking with an active native inhibitor count, ignored while blocked and restored only after presentation. Initial Login, late binding, partial release, weak counter/observer teardown tested. |
+
+This is session inhibition policy rather than a completed idle-power or DRM
+runtime; no physical monitor or power operation is performed in tests.
