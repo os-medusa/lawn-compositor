@@ -29,9 +29,9 @@ The crate depends on the private Lawn Toolkit repository at revision
 `6e6d8d84eb244cd2f2b67abc627f556a378a10b1` with GUI features disabled.
 Configure access to the private repository using your normal Git credentials.
 The Linux native dependencies include DRM/GBM, EGL/GLES, Wayland, xkbcommon,
-udev, libseat and fontconfig. Install the corresponding development packages
+udev, libseat, libinput and fontconfig. Install the corresponding development packages
 for your distribution (for Debian, libdrm-dev, libgbm-dev, libegl-dev,
-libgles-dev, libwayland-dev, libxkbcommon-dev, libudev-dev, libseat-dev,
+libgles-dev, libwayland-dev, libxkbcommon-dev, libudev-dev, libseat-dev, libinput-dev,
 and libfontconfig1-dev). The libseat descriptor tests select the noop backend
 in an isolated subprocess, not the user's graphical seat.
 

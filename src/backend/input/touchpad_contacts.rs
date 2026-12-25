@@ -71,6 +71,9 @@ impl TouchpadContacts {
     pub fn create(fd: BorrowedFd<'_>) -> Option<Self> {
         Self::with_query(Rc::new(native::NativeQuery::new(fd)?))
     }
+    pub(super) fn create_shared(fd: Rc<std::os::fd::OwnedFd>, original_fd: RawFd) -> Option<Self> {
+        Self::with_query(Rc::new(native::NativeQuery::shared(fd, original_fd)))
+    }
     fn with_query(query: Rc<dyn Query>) -> Option<Self> {
         let bits = query.abs_bits()?;
         if [
@@ -206,15 +209,18 @@ mod native {
     use rustix::ioctl::{Direction, opcode};
     use std::os::fd::{AsRawFd, OwnedFd};
     pub(super) struct NativeQuery {
-        fd: OwnedFd,
+        fd: Rc<OwnedFd>,
         original_fd: RawFd,
     }
     impl NativeQuery {
         pub(super) fn new(fd: BorrowedFd<'_>) -> Option<Self> {
             Some(Self {
-                fd: fd.try_clone_to_owned().ok()?,
+                fd: Rc::new(fd.try_clone_to_owned().ok()?),
                 original_fd: fd.as_raw_fd(),
             })
+        }
+        pub(super) fn shared(fd: Rc<OwnedFd>, original_fd: RawFd) -> Self {
+            Self { fd, original_fd }
         }
         // Compute dynamic EVIOCG* opcodes via rustix's platform-aware
         // _IOC function, matching Linux's input.h. All buffers are initialized

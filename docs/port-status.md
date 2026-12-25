@@ -2753,3 +2753,18 @@ pending; tests neither read a real user's input device nor change its settings.
 No real user's configuration or D-Bus session was changed. Actual named
 bus broker and native libinput device setting application remain separate
 runtime integration work.
+
+## Stage 201 — Native libinput context and session device loans
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/input/libinput_backend.cpp/.h (openRestricted, closeRestricted, open, dispatch, setActive) | src/backend/input/libinput_context.rs; backend/session/session.rs; libseat_session.rs | Same provider-owned fd loan to native input 0.10.0 (libinput 1.23 feature), source access/nonblocking flags, path-to-device map, drop touchpad trackers before restricted close, native context/Toolkit watch, initial drain and suspend/resume drain. Session retains the native libseat token while loaned fd is owned by libinput; close returns fd, retires provider token before fd drop. A safely shared duplicate anchors touchpad read-only queries while preserving the same open-file description. |
+| source native lifecycle and descriptor preservation | tests/libseat_session.rs; libinput_context unit test | Actual isolated libseat noop restricted open/close and nonblocking descriptor, native libinput path context dispatch, suspend/resume and teardown with no devices. No real udev seat or user's input device accessed. |
+
+The higher-level Smithay input backend uses the same native input bindings;
+version 0.10.0 exposes the source custom acceleration profile for later
+configuration. Its use here preserves Toolkit's event loop and native event
+types. Original device classification/settings application, keyboard LED
+and seat-holder policy, pointer/touch/gesture delivery through InputManager
+remain to be connected and tested. This is a partial backend module, not
+working physical input support.

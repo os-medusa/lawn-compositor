@@ -15,7 +15,8 @@ struct Device {
     native: libseat::Device,
     // libseat never closes this fd. Keep the provider token until we call
     // close_device; then Rust's OwnedFd drops the descriptor exactly once.
-    fd: OwnedFd,
+    fd: Option<OwnedFd>,
+    raw_fd: std::os::fd::RawFd,
 }
 pub struct LibseatSession {
     event_loop: Rc<EventLoop>,
@@ -159,6 +160,35 @@ impl LibseatSession {
         }
     }
 }
+impl LibseatSession {
+    fn acquire(&self, path: &Path) -> Result<(DeviceId, libseat::Device, OwnedFd), i32> {
+        let text = path.to_str().ok_or(libc::EINVAL)?;
+        if text.contains('\0') {
+            return Err(libc::EINVAL);
+        }
+        let next = self.next_id.get().checked_add(1).ok_or(libc::EMFILE)?;
+        let native = match self.seat.borrow_mut().open_device(&path) {
+            Ok(native) => native,
+            Err(error) => {
+                log(
+                    LogLevel::Warning,
+                    format!("Failed to open device {} through the seat", path.display()),
+                );
+                return Err(error.into());
+            }
+        };
+        let fd = native::own_fd(&native);
+        let id = DeviceId(self.next_id.replace(next));
+        Ok((id, native, fd))
+    }
+    fn retire(&self, device: Device) {
+        if self.seat.borrow_mut().close_device(device.native).is_err() {
+            log(LogLevel::Warning, "Failed to close device through libseat");
+        }
+        drop(device.fd);
+    }
+}
+
 impl Session for LibseatSession {
     fn seat_name(&self) -> String {
         self.name.clone()
@@ -167,41 +197,57 @@ impl Session for LibseatSession {
         self.active.get()
     }
     fn open_device(&self, path: &Path) -> Option<OpenedDevice> {
-        // The library accepts a C UTF-8 path; fail rather than panic if a
-        // caller supplies an unrepresentable path or embedded nul.
-        let path_text = path.to_str()?;
-        if path_text.contains('\0') {
-            return None;
-        }
-        let next = self.next_id.get().checked_add(1)?;
-        let native = match self.seat.borrow_mut().open_device(&path) {
-            Ok(native) => native,
-            Err(_) => {
-                log(
-                    LogLevel::Warning,
-                    format!("Failed to open device {} through the seat", path.display()),
-                );
-                return None;
-            }
-        };
-        let fd = native::own_fd(&native);
+        let (id, native, fd) = self.acquire(path).ok()?;
         let raw = fd.as_raw_fd();
-        let id = DeviceId(self.next_id.replace(next));
-        self.devices.borrow_mut().insert(id, Device { native, fd });
+        self.devices.borrow_mut().insert(
+            id,
+            Device {
+                native,
+                fd: Some(fd),
+                raw_fd: raw,
+            },
+        );
         Some(OpenedDevice { id, fd: raw })
     }
     fn close_device(&self, id: DeviceId) {
-        let device = self.devices.borrow_mut().remove(&id);
-        if let Some(Device { native, fd }) = device {
-            // In logind the native device id is the fd and close_device
-            // still stats it, so do not drop the fd until after the call.
-            if self.seat.borrow_mut().close_device(native).is_err() {
-                log(
-                    LogLevel::Warning,
-                    format!("Failed to close device {:?}", id),
-                );
+        // A loan is closed by its restricted-close callback, which returns
+        // the owning fd. Never close the loan out from under libinput.
+        if self
+            .devices
+            .borrow()
+            .get(&id)
+            .is_some_and(|d| d.fd.is_some())
+        {
+            if let Some(device) = self.devices.borrow_mut().remove(&id) {
+                self.retire(device);
             }
-            drop(fd);
+        }
+    }
+    fn open_device_owned(&self, path: &Path) -> Result<(DeviceId, OwnedFd), i32> {
+        let (id, native, fd) = self.acquire(path)?;
+        let raw_fd = fd.as_raw_fd();
+        self.devices.borrow_mut().insert(
+            id,
+            Device {
+                native,
+                fd: None,
+                raw_fd,
+            },
+        );
+        Ok((id, fd))
+    }
+    fn close_device_owned(&self, id: DeviceId, fd: OwnedFd) {
+        let matches = self
+            .devices
+            .borrow()
+            .get(&id)
+            .is_some_and(|d| d.fd.is_none() && d.raw_fd == fd.as_raw_fd());
+        if matches {
+            let device = self.devices.borrow_mut().remove(&id);
+            if let Some(mut device) = device {
+                device.fd = Some(fd);
+                self.retire(device);
+            }
         }
     }
     fn with_device_fd(&self, id: DeviceId, action: &mut dyn FnMut(BorrowedFd<'_>)) -> bool {
@@ -209,7 +255,10 @@ impl Session for LibseatSession {
         let Some(device) = devices.get(&id) else {
             return false;
         };
-        action(device.fd.as_fd());
+        let Some(fd) = &device.fd else {
+            return false;
+        };
+        action(fd.as_fd());
         true
     }
     fn switch_session(&self, vt: i32) {
@@ -229,10 +278,12 @@ impl Drop for LibseatSession {
         if self.watch.get() != 0 {
             self.event_loop.unwatch(self.watch.get());
         }
-        let ids: Vec<_> = self.devices.get_mut().keys().copied().collect();
-        for id in ids {
-            self.close_device(id);
+        let devices = std::mem::take(self.devices.get_mut());
+        for (_, device) in devices {
+            self.retire(device);
         }
+        // A loaned descriptor always belongs to a libinput context holding
+        // Rc<Session>; that context returns it before this destructor runs.
         // The safe libseat crate closes its seat last.
     }
 }

@@ -68,4 +68,36 @@ fn native_noop_child() {
     drop(session);
     assert!(!open(first.fd));
     assert!(!open(second.fd));
+    {
+        use lawn_compositor::backend::input::libinput_context::RestrictedDevices;
+        use libinput::LibinputInterface;
+        use rustix::fs::{OFlags, fcntl_getfl};
+        let session = LibseatSession::create(main.event_loop()).unwrap();
+        let mut restricted = RestrictedDevices::new(session.clone());
+        let fd = restricted
+            .open_restricted(Path::new("/dev/null"), libc::O_RDWR | libc::O_NONBLOCK)
+            .unwrap();
+        let raw = fd.as_raw_fd();
+        assert_eq!(restricted.fd_for_path(Path::new("/dev/null")), Some(raw));
+        assert!(fcntl_getfl(&fd).unwrap().contains(OFlags::NONBLOCK));
+        // A non-evdev device does not produce a contact mapping.
+        assert!(!restricted.track_touchpad(Path::new("/dev/null")));
+        let other = restricted
+            .open_restricted(Path::new("/dev/zero"), libc::O_RDONLY)
+            .unwrap();
+        let other_raw = other.as_raw_fd();
+        restricted.close_restricted(fd);
+        assert!(!open(raw));
+        assert!(open(other_raw));
+        assert!(restricted.fd_for_path(Path::new("/dev/null")).is_none());
+        assert!(
+            restricted
+                .open_restricted(Path::new("/nonexistent/lawn-device"), libc::O_RDONLY)
+                .is_err()
+        );
+        restricted.close_restricted(other);
+        assert!(!open(other_raw));
+        drop(restricted);
+        drop(session);
+    }
 }

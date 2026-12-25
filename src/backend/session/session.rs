@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use lawn_toolkit::base::signal::Signal;
 use std::{
-    os::fd::{BorrowedFd, RawFd},
+    os::fd::{BorrowedFd, OwnedFd, RawFd},
     path::Path,
 };
 /// Opaque session-local token for the original libseat device id.
@@ -21,6 +21,10 @@ pub trait Session {
     fn open_device(&self, path: &Path) -> Option<OpenedDevice>;
     /// Native provider is notified before its descriptor is closed.
     fn close_device(&self, id: DeviceId);
+    /// Libinput's Rust bindings take ownership of the exact provider fd.
+    /// Keep the native token in the session until that loan is returned.
+    fn open_device_owned(&self, path: &Path) -> Result<(DeviceId, OwnedFd), i32>;
+    fn close_device_owned(&self, id: DeviceId, fd: OwnedFd);
     fn with_device_fd(&self, id: DeviceId, action: &mut dyn FnMut(BorrowedFd<'_>)) -> bool;
     fn switch_session(&self, vt: i32);
     /// In particular false is emitted before acknowledging a seat disable.

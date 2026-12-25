@@ -97,8 +97,8 @@ src/backend/drm/scanout_controller.cpp	ported	src/backend/drm/scanout_controller
 src/backend/drm/scanout_controller.h	ported	src/backend/drm/scanout_controller.rs — config, plane content, validated plan; native commit, active plane/secure cleanup, CTM/LUT and driver tint fallback; output retirement pending
 src/backend/headless/headless_backend.cpp	pending	-
 src/backend/headless/headless_backend.h	pending	-
-src/backend/input/libinput_backend.cpp	pending	-
-src/backend/input/libinput_backend.h	pending	-
+src/backend/input/libinput_backend.cpp	partial	src/backend/input/libinput_context.rs — native restricted device open/close, same provider fd loan, path mapping and touchpad teardown, initial event drain and suspend/resume; device classification, configuration and event policy pending
+src/backend/input/libinput_backend.h	partial	src/backend/input/libinput_context.rs — context and restricted-device portion, actual InputManager integration pending
 src/backend/input/touchpad_contacts.cpp	ported	src/backend/input/touchpad_contacts.rs — source native evdev MT slot snapshot, tracking origin and timestamps, palm and physical click state, bounded ioctl reads on already-open fd; libinput integration pending
 src/backend/input/touchpad_contacts.h	ported	src/backend/input/touchpad_contacts.rs — source native evdev MT slot snapshot, tracking origin and timestamps, palm and physical click state, bounded ioctl reads on already-open fd; libinput integration pending
 src/backend/session/libseat_session.cpp	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
