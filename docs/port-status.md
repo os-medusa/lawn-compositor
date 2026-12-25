@@ -2346,3 +2346,15 @@ Toolkit native-locale DateTime formatting requires the ICU development pkg-confi
 files unavailable in this environment; its existing formatter is not duplicated.
 The live menubar clock view/timer and complete source DateTime→label tests remain
 separate.
+
+## Stage 170 — Native ApplicationMenu for the source no-bus path
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/menubar/application_menu.cpp/.h (native mainMenu selection, title, commit and actions) | src/shell/menubar/application_menu.rs | Actual existing WmTaskWindows/TaskManager model and Toolkit zero-delay single-shot timer coalesce active/title/menu/registry changes. Source desktop title, desktop entry → native application-role label → window title priority, native Surface MenuModel retention through switched signal, separate titleChanged signal, native quit/hide/hide-other routing. |
+| Native model regression | tests/task_manager.rs | Real WindowManager, WmTaskWindows, isolated application registry, native Surface mainMenu seam: burst switch, precedence, mnemonic removal, title-only versus model change, old menu retained during switch then released, desktop selection and actual hide/hide-other state. |
+
+Implements the original optional session-bus-absent path. D-Bus/GTK import
+cache, registrar and service-watch lifetime, pending-import timeout and
+prefetch/activation from imported menus remain pending; existing Toolkit bus
+transport is not duplicated.

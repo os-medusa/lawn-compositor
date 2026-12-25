@@ -241,3 +241,133 @@ fn source_registry_content_identity_and_process_ancestors() {
     );
     assert!(tasks.entry_for_process(300, "").is_none());
 }
+
+#[test]
+fn source_application_menu_native_task_switch_title_and_retained_lifetime() {
+    use lawn_compositor::{
+        compositor::menu_model::{MenuItem, MenuModel, MenuRole, MenuSignals},
+        shell::menubar::application_menu::ApplicationMenu,
+    };
+    use std::collections::BTreeMap;
+    struct NativeMenu {
+        items: BTreeMap<i32, MenuItem>,
+        signals: MenuSignals,
+    }
+    impl NativeMenu {
+        fn application(label: &str) -> Rc<Self> {
+            let root = MenuItem {
+                children: vec![1],
+                children_loaded: true,
+                ..Default::default()
+            };
+            let item = MenuItem {
+                id: 1,
+                parent: 0,
+                label: label.into(),
+                role: MenuRole::Application,
+                has_submenu: true,
+                ..Default::default()
+            };
+            Rc::new(Self {
+                items: BTreeMap::from([(0, root), (1, item)]),
+                signals: MenuSignals::default(),
+            })
+        }
+    }
+    impl MenuModel for NativeMenu {
+        fn item(&self, id: i32) -> Option<MenuItem> {
+            self.items.get(&id).cloned()
+        }
+        fn refresh(&self, _: i32) {}
+        fn prepare(&self, _: i32) {}
+        fn opened(&self, _: i32) {}
+        fn closed(&self, _: i32) {}
+        fn activate(&self, _: i32) {}
+        fn signals(&self) -> &MenuSignals {
+            &self.signals
+        }
+    }
+    let f = Fixture::new();
+    let tasks = f.tasks();
+    f.until(|| tasks.is_ready());
+    let application = ApplicationMenu::new(f.main.event_loop(), tasks.clone());
+    let switches = Rc::new(RefCell::new(Vec::<String>::new()));
+    let _sw = application.switched.connect({
+        let switches = switches.clone();
+        let weak = Rc::downgrade(&application);
+        move |_| switches.borrow_mut().push(weak.upgrade().unwrap().title())
+    });
+    let titles = Rc::new(RefCell::new(Vec::<String>::new()));
+    let _title = application.title_changed.connect({
+        let titles = titles.clone();
+        let weak = Rc::downgrade(&application);
+        move |_| titles.borrow_mut().push(weak.upgrade().unwrap().title())
+    });
+    let menu = NativeMenu::application("_Exported");
+    let weak_old = Rc::downgrade(&menu);
+    let (editor, viewer) = f
+        .dispatcher
+        .mutate(|t| {
+            let editor = f.open(t, "org.example.Editor", "Draft", 42);
+            let viewer = f.open(t, "org.example.Viewer", "Picture", 43);
+            t.set_main_menu(editor.root_surface().unwrap(), Some(menu.clone()));
+            tasks.task_windows().activate(t, viewer.id());
+            tasks.task_windows().activate(t, editor.id());
+            (editor, viewer)
+        })
+        .unwrap();
+    assert_eq!(application.title(), "");
+    f.until(|| application.title() == "Editor");
+    assert_eq!(*switches.borrow(), ["Editor"]);
+    let actual = application.menu().unwrap();
+    let erased: Rc<dyn MenuModel> = menu.clone();
+    assert!(Rc::ptr_eq(&actual, &erased));
+    drop(actual);
+    drop(erased);
+    drop(menu);
+    f.dispatcher
+        .mutate(|t| editor.set_application_id(t, "org.example.Unknown"))
+        .unwrap();
+    f.until(|| application.title() == "Exported");
+    assert_eq!(*titles.borrow(), ["Exported"]);
+    assert_eq!(*switches.borrow(), ["Editor"]);
+    let retained = Rc::new(std::cell::Cell::new(false));
+    let _retained = application.switched.connect({
+        let retained = retained.clone();
+        let weak_old = weak_old.clone();
+        move |_| {
+            retained.set(weak_old.upgrade().is_some());
+        }
+    });
+    f.dispatcher
+        .mutate(|t| {
+            t.set_main_menu(editor.root_surface().unwrap(), None);
+            editor.set_title(t, "Native Window");
+        })
+        .unwrap();
+    f.until(|| application.title() == "Native Window");
+    assert!(retained.get());
+    assert!(weak_old.upgrade().is_none());
+    assert!(application.menu().is_none());
+    assert_eq!(*switches.borrow(), ["Editor", "Native Window"]);
+    application.set_desktop(true);
+    f.until(|| application.title() == lawn_toolkit::base::i18n::tr("Desktop"));
+    assert!(application.menu().is_none());
+    application.set_desktop(false);
+    f.until(|| application.title() == "Native Window");
+    f.dispatcher
+        .mutate(|t| {
+            tasks.task_windows().activate(t, viewer.id());
+            application.hide_other_applications(t);
+            assert!(tasks.task_windows().window(editor.id()).unwrap().hidden);
+            assert!(!tasks.task_windows().window(viewer.id()).unwrap().hidden);
+        })
+        .unwrap();
+    f.until(|| application.title() == "Viewer");
+    f.dispatcher
+        .mutate(|t| {
+            application.hide_application(t);
+            assert!(tasks.task_windows().window(viewer.id()).unwrap().hidden);
+        })
+        .unwrap();
+}
