@@ -2409,7 +2409,13 @@ fn native_placement_trusted_registry_only_and_actual_window_positions() {
     use lawn_compositor::wm::placement::MINIMUM_ON_SCREEN_AREA;
     let f = Fixture::new();
     let privileged = PrivilegedClients::new(&f.server);
-    create_window_placement_global(&f.server, &f.manager, &privileged).unwrap();
+    let gate = privileged.gate();
+    create_window_placement_global(
+        &f.server,
+        &f.manager,
+        std::sync::Arc::new(move |client| gate.is_trusted(client)),
+    )
+    .unwrap();
     let ordinary = f.peer();
     let (tx, rx) = mpsc::channel();
     let ordinary_client = thread::spawn(move || {
@@ -2513,7 +2519,13 @@ fn native_placement_initial_offscreen_request_is_clamped() {
     use lawn_compositor::wm::placement::MINIMUM_ON_SCREEN_AREA;
     let f = Fixture::new();
     let privileged = PrivilegedClients::new(&f.server);
-    create_window_placement_global(&f.server, &f.manager, &privileged).unwrap();
+    let gate = privileged.gate();
+    create_window_placement_global(
+        &f.server,
+        &f.manager,
+        std::sync::Arc::new(move |client| gate.is_trusted(client)),
+    )
+    .unwrap();
     let (a, peer) = UnixStream::pair().unwrap();
     privileged.adopt_shell_connection(a).unwrap();
     let (tx, rx) = mpsc::channel();

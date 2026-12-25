@@ -69,21 +69,37 @@ impl ClientTracker {
     /// Allows adapter-owned client data alongside the lifetime observer, not
     /// an independent client registry.
     pub fn client_data_with(&self, data: Arc<dyn ClientData>) -> Arc<TrackedClientData> {
+        self.client_data_with_credentials(data, None)
+    }
+    pub(crate) fn client_data_with_credentials(
+        &self,
+        data: Arc<dyn ClientData>,
+        credentials: Option<rustix::net::UCred>,
+    ) -> Arc<TrackedClientData> {
         Arc::new(TrackedClientData {
             tracker: Arc::downgrade(&self.state),
             data,
+            credentials,
         })
     }
 }
 pub struct TrackedClientData {
     tracker: Weak<Mutex<State>>,
     data: Arc<dyn ClientData>,
+    credentials: Option<rustix::net::UCred>,
 }
 impl TrackedClientData {
     pub fn inner_data(&self) -> &Arc<dyn ClientData> {
         &self.data
     }
+    /// Immutable kernel SO_PEERCRED from the actual accepted socket. A native
+    /// registry filter runs under the backend lock and must not call back into
+    /// DisplayHandle::get_client_credentials.
+    pub(crate) fn credentials(&self) -> Option<rustix::net::UCred> {
+        self.credentials
+    }
 }
+
 impl ClientData for TrackedClientData {
     fn initialized(&self, client_id: ClientId) {
         if let Some(tracker) = self.tracker.upgrade() {

@@ -721,8 +721,8 @@ src/wayland/protocols/wayland_touch_delegate.cpp	ported	src/wayland/protocols/wa
 src/wayland/protocols/wayland_touch_delegate.h	ported	src/wayland/protocols/wayland_touch_delegate.rs — native touch down/up/motion/frame/cancel, actual source touch owner, scaled coordinates and serial tracker
 src/wayland/protocols/window_hints.cpp	implemented	src/wayland/protocols/window_hints.rs — all source native hints requests and optional manager work area/event observers; actual drag/reveal producers separate
 src/wayland/protocols/window_hints.h	implemented	src/wayland/protocols/window_hints.rs — all source native hints requests and optional manager work area/event observers; actual drag/reveal producers separate
-src/wayland/protocols/window_placement.cpp	implemented	src/wayland/protocols/window_placement.rs — native trusted global, actual requested position/manager placement and position notifications; production registration pending
-src/wayland/protocols/window_placement.h	implemented	src/wayland/protocols/window_placement.rs — native trusted global, actual requested position/manager placement and position notifications; production registration pending
+src/wayland/protocols/window_placement.cpp	ported	src/wayland/protocols/window_placement.rs — source explicit bind authorizer, owner-only positions and native placement requests
+src/wayland/protocols/window_placement.h	ported	src/wayland/protocols/window_placement.rs — source explicit bind authorizer, owner-only positions and native placement requests
 src/wayland/protocols/wl_compositor.cpp	ported	src/wayland/protocols/wl_compositor.rs — actual v4 wl_surface/region/buffer/commit/frame/scale and lifecycle
 src/wayland/protocols/wl_compositor.h	ported	src/wayland/protocols/wl_compositor.rs — actual v4 wl_surface/region/buffer/commit/frame/scale and lifecycle
 src/wayland/protocols/wl_data_device_manager.cpp	ported	src/wayland/protocols/wl_data_device_manager.rs — actual native v3 manager/source/device/offer, selection authorization/ownership/focus/FD, existing DragController/DragOffer actions/serial/grab/lifetime, xdg drag source claim
@@ -768,8 +768,8 @@ src/wayland/protocols/zwp_relative_pointer_manager.h	ported	src/wayland/protocol
 src/wayland/protocols/zwp_text_input_v1.cpp	ported	src/wayland/protocols/zwp_text_input_v1.rs; native_text_input_v1.rs — native requests, source focus and SurfaceObserver, relay, hint/purpose, modifiers/deletion/styles and actual edit events
 src/wayland/resource_reference.h	ported	src/wayland/resource_reference.rs — weak backend and generation-tagged native ObjectId, live checkout with no raw listener
 src/wayland/scoped_wl.h	partial	wayland-rs Display/ListeningSocket/resource handles and native Rust owned FDs replace raw manual Wayland destruction; other protocol types not yet integrated
-src/wayland/security_delegate.cpp	pending	-
-src/wayland/security_delegate.h	pending	-
+src/wayland/security_delegate.cpp	ported	src/wayland/security_delegate.rs — source executable allowlist and kernel peer UID/PID policy; safe immutable SO_PEERCRED cache in existing ClientTracker
+src/wayland/security_delegate.h	ported	src/wayland/security_delegate.rs — source executable allowlist and kernel peer UID/PID policy; safe immutable SO_PEERCRED cache in existing ClientTracker
 src/wayland/serial_tracker.cpp	ported	src/wayland/serial_tracker.rs — one per Display, exact wrap and typed ring, activation/interaction native resource/client security and popup time
 src/wayland/serial_tracker.h	ported	src/wayland/serial_tracker.rs — one per Display, exact wrap and typed ring, activation/interaction native resource/client security and popup time
 src/wayland/server.cpp	partial	src/wayland/server.rs — actual wayland-rs display, native loop and socket transport, client lifetime and scales; serial tracker attached Stage 83; real named socket test pending

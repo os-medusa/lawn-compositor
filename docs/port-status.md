@@ -2852,3 +2852,16 @@ runtime, and embedded desktop shell remain separate work.
 Core registration only. Source input-method, privileged clipboard/capture,
 private shell and computer-control global owner/teardown are separate
 integration steps. Existing individual protocol implementations are reused.
+
+## Stage 209 — Source executable-based authorization and native registry safety
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/wayland/security_delegate.h/.cpp | src/wayland/security_delegate.rs | Source executable groups canonicalized once, unresolved paths dropped, actual kernel peer uid and /proc process owner checked, separate clipboard/capture/dialog/control/placement policies, no-DRM capture gate; source placement group also authorizes key binding. Invalid PIDs fail closed. |
+| Source native client credential handling | src/wayland/server.rs; client_tracker.rs | Cache immutable kernel SO_PEERCRED from actual accepted socket in existing tracked client data; no client-provided identity. wayland-rs registry filter executes under its backend lock, so calling get_client_credentials inside can_view would deadlock; the same socket-derived identity is available without reentry. |
+| src/wayland/protocols/window_placement.cpp | src/wayland/protocols/window_placement.rs | Original explicit authorization callback for visibility and bind, rather than assuming trusted shell identity; own-surface positions and owner-only event delivery remain. Access is checked at source bind boundary. |
+| Source permission regression | tests/security_delegate.rs; tests/xdg_shell_protocol.rs | Native peer credentials, symlink canonicalization, invalid and missing paths, capture disabled, exact position/key group, actual registry allow/deny for ordinary and adopted shell socket, existing native placement and server lifecycle tests. |
+
+No external application has been authorized or launched by tests. The
+restricted ProtocolGlobals owner wiring and real session startup are
+separate integration work.

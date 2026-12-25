@@ -4,10 +4,7 @@
 use super::{ProtocolState, wl_compositor::SurfaceResources};
 use crate::{
     compositor::sub_surface::SurfaceHierarchy,
-    wayland::{
-        privileged_client::{PrivilegeGate, PrivilegedClients},
-        server::Server,
-    },
+    wayland::{security_delegate::ClientAuthorizer, server::Server},
     wm::{
         window::Window,
         window_manager::{ManagerObserverId, WindowManager},
@@ -49,14 +46,13 @@ use protocol::cutefish_window_placement_v1 as placement;
 #[derive(Clone)]
 pub struct GlobalData {
     id: u64,
-    gate: PrivilegeGate,
+    authorize: ClientAuthorizer,
 }
 pub(super) struct Placement {
     manager: Weak<WindowManager>,
     observer: Cell<Option<ManagerObserverId>>,
     resources: SurfaceResources,
     bindings: RefCell<Vec<WlWeak<placement::CutefishWindowPlacementV1>>>,
-    gate: PrivilegeGate,
 }
 impl Placement {
     fn send_position(&self, window: &Window) {
@@ -80,9 +76,7 @@ impl Placement {
             .filter_map(|weak| weak.upgrade().ok())
             .collect();
         for r in bindings {
-            if r.client()
-                .is_some_and(|c| c.id() == owner.id() && self.gate.is_trusted(&c))
-            {
+            if r.client().is_some_and(|c| c.id() == owner.id()) {
                 r.position(&surface, position.x, position.y);
             }
         }
@@ -106,9 +100,8 @@ impl Drop for Placement {
 pub fn create_window_placement_global(
     server: &Rc<Server<ProtocolState>>,
     manager: &Rc<WindowManager>,
-    privileged: &PrivilegedClients<ProtocolState>,
+    authorize: ClientAuthorizer,
 ) -> io::Result<GlobalId> {
-    let gate = privileged.gate();
     let data = server.with_state_mut(|state| {
         state.next_placement_global = state
             .next_placement_global
@@ -120,12 +113,11 @@ pub fn create_window_placement_global(
             observer: Cell::new(None),
             resources: state.surface_resources.clone(),
             bindings: RefCell::default(),
-            gate: gate.clone(),
         });
         let observer: Rc<dyn WindowManagerObserver> = binding.clone();
         binding.observer.set(Some(manager.add_observer(&observer)));
         state.placement_globals.insert(id, binding);
-        GlobalData { id, gate }
+        GlobalData { id, authorize }
     })?;
     Ok(server
         .handle()
@@ -133,7 +125,7 @@ pub fn create_window_placement_global(
 }
 impl GlobalDispatch<placement::CutefishWindowPlacementV1, GlobalData> for ProtocolState {
     fn can_view(client: Client, data: &GlobalData) -> bool {
-        data.gate.is_trusted(&client)
+        (data.authorize)(&client)
     }
     fn bind(
         state: &mut Self,
@@ -144,7 +136,7 @@ impl GlobalDispatch<placement::CutefishWindowPlacementV1, GlobalData> for Protoc
         init: &mut DataInit<'_, Self>,
     ) {
         let native = init.init(r, data.clone());
-        if !data.gate.is_trusted(client) {
+        if !(data.authorize)(client) {
             client.kill(
                 display,
                 wayland_backend::protocol::ProtocolError {
@@ -171,9 +163,6 @@ impl Dispatch<placement::CutefishWindowPlacementV1, GlobalData> for ProtocolStat
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        if !data.gate.is_trusted(client) {
-            return;
-        }
         if let placement::Request::SetPosition { surface, x, y } = request {
             let Some(manager) = state
                 .placement_globals

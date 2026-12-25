@@ -254,9 +254,11 @@ impl<S: 'static> Server<S> {
         // watched only on EAGAIN so pending output wakes the existing loop
         // when a slow client starts reading, matching libwayland's watcher.
         let fd = stream.try_clone()?;
-        let client = self
-            .handle()
-            .insert_client(stream, self.tracker.client_data_with(data))?;
+        let credentials = rustix::net::sockopt::socket_peercred(&stream).ok();
+        let client = self.handle().insert_client(
+            stream,
+            self.tracker.client_data_with_credentials(data, credentials),
+        )?;
         self.writes
             .borrow_mut()
             .insert(client.id(), ClientWrite { fd, watched: false });
