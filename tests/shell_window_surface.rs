@@ -350,3 +350,126 @@ fn source_shell_embedded_window_geometry_scale_and_activation_observation() {
         })
         .unwrap();
 }
+
+#[test]
+fn source_shell_host_popup_blur_tracks_actual_toolkit_geometry_and_theme() {
+    use lawn_compositor::shell::shell_data::popup_glass;
+    use lawn_toolkit::ui::{
+        embedded_host::NoHost,
+        embedded_window::EmbeddedWindow,
+        geometry::{PointF, RectF, SizeF},
+        path::Path,
+        popup_placement::PopupPlacement,
+        theme::Theme,
+    };
+    use std::cell::RefCell;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, Rect::new(0, 0, 800, 600));
+            let mut parent = ShellWindowSurface::new(
+                t,
+                dispatcher.clone(),
+                manager.clone(),
+                1,
+                WindowRole::Dock,
+            )
+            .unwrap();
+            parent.set_geometry(t, Rect::new(100, 100, 200, 100));
+            parent.set_background_blur(
+                t,
+                Rect::new(0, 0, 200, 100),
+                7,
+                fishui_glass(),
+                Path::new(),
+            );
+            parent.show(t);
+            parent.toolkit_frame_starting(t, &Theme::dark());
+            assert_eq!(
+                t.surface(parent.surface()).unwrap().glass(),
+                &fishui_glass()
+            );
+            let window = Rc::new(RefCell::new(EmbeddedWindow::popup(
+                2,
+                1,
+                PopupPlacement::default(),
+                false,
+            )));
+            let mut shape = Path::new();
+            shape.add_rect(RectF {
+                x: 12.,
+                y: 24.,
+                width: 8.,
+                height: 10.,
+            });
+            {
+                let mut window = window.borrow_mut();
+                window.set_size(SizeF {
+                    width: 100.,
+                    height: 80.,
+                });
+                window.set_blur(
+                    &mut NoHost,
+                    RectF {
+                        x: 10.4,
+                        y: 20.6,
+                        width: 20.4,
+                        height: 30.2,
+                    },
+                    8.6,
+                );
+                window.set_blur_shape(&mut NoHost, shape);
+            }
+            let mut popup =
+                ShellWindowSurface::new_embedded_popup(t, &parent, 2, window.clone()).unwrap();
+            popup.show_embedded_popup(t, &Theme::light());
+            let id = popup.surface();
+            assert!(popup.window().is_some());
+            assert_eq!(
+                t.surface(id).unwrap().background_blur_rect(),
+                Rect::new(10, 21, 21, 30)
+            );
+            assert_eq!(t.surface(id).unwrap().background_blur_radius(), 9);
+            assert_eq!(
+                t.surface(id).unwrap().glass(),
+                &popup_glass(1., 1., 1., 0.6)
+            );
+            assert!(
+                t.surface(id)
+                    .unwrap()
+                    .background_blur_shape()
+                    .contains(PointF { x: 15., y: 28. })
+            );
+            popup.toolkit_frame_starting(t, &Theme::dark());
+            assert_eq!(
+                t.surface(id).unwrap().glass(),
+                &popup_glass(0.17, 0.17, 0.19, 0.6)
+            );
+            assert_eq!(
+                t.surface(id).unwrap().background_blur_rect(),
+                Rect::new(10, 21, 21, 30)
+            );
+            window
+                .borrow_mut()
+                .set_blur(&mut NoHost, RectF::default(), 0.);
+            popup.sync_toolkit_blur(t, &Theme::dark());
+            assert_eq!(
+                t.surface(id).unwrap().background_blur_rect(),
+                Rect::default()
+            );
+            assert_eq!(t.surface(id).unwrap().background_blur_radius(), 0);
+            assert_eq!(
+                t.surface(id).unwrap().glass(),
+                &popup_glass(0.17, 0.17, 0.19, 0.6)
+            );
+        })
+        .unwrap();
+}

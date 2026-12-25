@@ -5,6 +5,7 @@
 // The existing frame path supplies the actual panel buffer; no fake view.
 use super::{
     shell_cursor::{ShellCursor, ShellWindowCursor},
+    shell_data::popup_glass,
     shell_popup_geometry::place_popup,
     shell_window_frame::PanelBuffer,
 };
@@ -40,6 +41,7 @@ use lawn_toolkit::{
         geometry::{RectF as UiRectF, SizeF},
         path::Path,
         popup_placement::PopupPlacement,
+        theme::Theme,
     },
 };
 use std::{
@@ -299,6 +301,7 @@ pub struct ShellWindowSurface {
     grab: bool,
     dialog: bool,
     cursor: ShellWindowCursor,
+    glass_dark: Cell<Option<bool>>,
 }
 impl ShellWindowSurface {
     pub fn new(
@@ -353,6 +356,7 @@ impl ShellWindowSurface {
             grab: false,
             dialog: false,
             cursor: ShellWindowCursor::default(),
+            glass_dark: Cell::new(None),
         })
     }
     /// Source popup constructor: no toplevel metadata is applied to a popup.
@@ -445,6 +449,7 @@ impl ShellWindowSurface {
             grab,
             dialog: false,
             cursor: ShellWindowCursor::default(),
+            glass_dark: Cell::new(None),
         })
     }
     pub fn embedded_window(&self) -> &Rc<RefCell<EmbeddedWindow>> {
@@ -681,6 +686,57 @@ impl ShellWindowSurface {
     pub fn apply_cursor(&self, t: &mut SurfaceHierarchy, pointer: &Pointer) {
         let view_shape = self.state.embedded.borrow().cursor_shape();
         self.cursor.apply(t, pointer, self.surface, view_shape);
+    }
+    /// Source ShellHost::blurChanged. Read the actual Toolkit state before
+    /// borrowing the native hierarchy for the surface commit.
+    pub fn sync_toolkit_blur(&self, t: &mut SurfaceHierarchy, theme: &Theme) {
+        let (rect, radius, shape) = {
+            let window = self.state.embedded.borrow();
+            (
+                window.blur_rect(),
+                window.blur_radius(),
+                window.blur_shape().clone(),
+            )
+        };
+        let left = rect.x.round() as i32;
+        let top = rect.y.round() as i32;
+        let bounds = Rect::new(
+            left,
+            top,
+            ((rect.x + rect.width).round() as i32).saturating_sub(left),
+            ((rect.y + rect.height).round() as i32).saturating_sub(top),
+        );
+        let dark = theme.dark_mode;
+        let glass = if dark {
+            popup_glass(0.17, 0.17, 0.19, 0.6)
+        } else {
+            popup_glass(1., 1., 1., 0.6)
+        };
+        self.glass_dark.set(Some(dark));
+        self.set_background_blur(t, bounds, radius.round() as i32, glass, shape);
+    }
+    /// Source ShellHost::frameStarting: only previously Toolkit-driven blur
+    /// follows a subsequent theme switch.
+    pub fn toolkit_frame_starting(&self, t: &mut SurfaceHierarchy, theme: &Theme) {
+        if self
+            .glass_dark
+            .get()
+            .is_some_and(|dark| dark != theme.dark_mode)
+        {
+            self.sync_toolkit_blur(t, theme);
+        }
+    }
+    /// Source ShellHost::popupShown: apply preexisting popup blur before the
+    /// first native commit. The caller supplies the shell's current Toolkit theme.
+    pub fn show_embedded_popup(&mut self, t: &mut SurfaceHierarchy, theme: &Theme) {
+        if !self.is_popup() || self.shown() {
+            return;
+        }
+        let rect = self.state.embedded.borrow().blur_rect();
+        if rect.width > 0. && rect.height > 0. {
+            self.sync_toolkit_blur(t, theme);
+        }
+        self.show(t);
     }
     pub fn set_background_blur(
         &self,

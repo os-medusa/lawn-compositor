@@ -629,8 +629,8 @@ src/shell/shell_data.cpp	ported	src/shell/shell_data.rs — source shell resourc
 src/shell/shell_data.h	ported	src/shell/shell_data.rs — original path/quantization/glass API
 src/shell/shell_drag.cpp	pending	-
 src/shell/shell_drag.h	pending	-
-src/shell/shell_host.cpp	pending	-
-src/shell/shell_host.h	pending	-
+src/shell/shell_host.cpp	partial	src/shell/shell_window_surface.rs — actual Toolkit blurChanged/frameStarting material and popup pre-show native commit; callback registry, release/text/drag and producer pending
+src/shell/shell_host.h	partial	src/shell/shell_window_surface.rs — Toolkit blur/theme tracking; full EmbeddedHost ownership pending
 src/shell/shell_input.cpp	partial	src/shell/shell_cursor.rs — exact source seatCursor mapping and actual focused pointer applyCursor; pointer delegate and event routing pending
 src/shell/shell_input.h	partial	src/shell/shell_cursor.rs — native cursor operations; full ShellInput owner and delegate state pending
 src/shell/shell_style.cpp	ported	src/shell/shell_style.rs — original Look component/module/media material and radius, actual opaque backdrop precedence, generation

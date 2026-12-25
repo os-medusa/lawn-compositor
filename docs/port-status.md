@@ -2320,3 +2320,15 @@ producer callback, WindowRenderer scheduling and PanelBatch are still separate.
 The native cursor path is connected to existing ShellWindow and Pointer.
 The full ShellInput pointer delegate, automatic cursor-change callback routing,
 keyboard/touch and actual Toolkit/GPUI event dispatch are still separate.
+
+## Stage 168 — ShellHost source popup blur and Toolkit theme
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/shell_host.cpp (blurChanged, frameStarting) | src/shell/shell_window_surface.rs | Reads actual pinned Toolkit EmbeddedWindow blur rectangle, radius and path. Rounds independent edges and radius as source, applies original dark/light popupGlass material to actual native Surface; tracks previous theme only for Toolkit-driven blur and reapplies on frame-start theme change. |
+| src/shell/shell_host.cpp (popupShown preexisting blur) | src/shell/shell_window_surface.rs | Source host pre-show positive-size blur rule before the first actual native popup surface commit. Caller supplies the real Toolkit Theme. |
+| Native host blur regression | tests/shell_window_surface.rs | Actual Toolkit state set before popup show, native committed blur geometry, path, radius and original light/dark material, zero geometry clearing, unrelated parent native glass not overwritten by theme change. |
+
+Native operations are real; the actual ShellHost EmbeddedHost callback
+registry, Toolkit popup release/deferred cleanup, text/drag routing,
+GPUI producer and native frame scheduling are not yet connected.
