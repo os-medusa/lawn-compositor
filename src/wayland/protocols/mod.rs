@@ -9,6 +9,7 @@ pub mod dbus_address;
 pub mod dmabuf_feedback_manager;
 pub mod ext_background_effect;
 pub mod gtk_shell;
+pub mod idle_notify;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
 pub mod primary_selection;
@@ -35,6 +36,7 @@ pub mod xdg_foreign;
 pub mod xdg_positioner;
 pub mod xdg_shell;
 pub mod xdg_toplevel_drag;
+pub mod zwp_idle_inhibit_manager;
 pub mod zwp_keyboard_shortcuts_inhibit_manager;
 pub mod zwp_pointer_constraints;
 pub mod zwp_pointer_gestures;
@@ -63,6 +65,9 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    idle_globals: Option<Rc<idle_notify::IdleGlobals>>,
+    idle_notifications: HashMap<ObjectId, Rc<idle_notify::Notification>>,
+    idle_inhibitors: HashMap<ObjectId, Rc<zwp_idle_inhibit_manager::IdleInhibitor>>,
     gtk_menu_surfaces: HashMap<ObjectId, gtk_shell::GtkSurface>,
     application_menu_surfaces: HashMap<ObjectId, application_menu::MenuSurface>,
     next_placement_global: u64,
@@ -139,6 +144,9 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            idle_globals: None,
+            idle_notifications: HashMap::new(),
+            idle_inhibitors: HashMap::new(),
             gtk_menu_surfaces: HashMap::new(),
             application_menu_surfaces: HashMap::new(),
             next_placement_global: 0,

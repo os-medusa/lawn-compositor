@@ -204,6 +204,7 @@ enum Event {
     StatusAppearance(u32, u32, u32),
     StatusHighlight(u32, u32),
     StatusPlaced(u32, i32, i32, i32, i32),
+    Idle(u32, bool),
 }
 #[derive(Default)]
 struct State {
@@ -4344,4 +4345,379 @@ fn native_input_manager_modal_consumed_press_never_reaches_client_release() {
     f.recv(&rx);
     client.join().unwrap();
     f.drain();
+}
+
+// Idle protocol regressions ported from tests/idle_notify_protocol_test.cpp.
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license in LICENSE.
+use lawn_compositor::wayland::{
+    idle_inhibition::IdleInhibition, protocols::idle_notify::create_idle_globals,
+};
+use wayland_protocols::{
+    ext::idle_notify::v1::client::{
+        ext_idle_notification_v1 as idle_notification, ext_idle_notifier_v1 as idle_notifier,
+    },
+    wp::idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1 as idle_inhibit, zwp_idle_inhibitor_v1 as idle_inhibitor,
+    },
+};
+no_events!(idle_notifier, ExtIdleNotifierV1);
+no_events!(idle_inhibit, ZwpIdleInhibitManagerV1);
+no_events!(idle_inhibitor, ZwpIdleInhibitorV1);
+impl Dispatch<idle_notification::ExtIdleNotificationV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &idle_notification::ExtIdleNotificationV1,
+        e: idle_notification::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match e {
+            idle_notification::Event::Idled => {
+                s.events.push(Event::Idle(r.id().protocol_id(), true))
+            }
+            idle_notification::Event::Resumed => {
+                s.events.push(Event::Idle(r.id().protocol_id(), false))
+            }
+            _ => {}
+        }
+    }
+}
+fn idle_advance(f: &Fixture, ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        f.tick();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+fn idle_events(c: &Client, r: &idle_notification::ExtIdleNotificationV1) -> Vec<bool> {
+    c.state
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Idle(id, idle) if *id == r.id().protocol_id() => Some(*idle),
+            _ => None,
+        })
+        .collect()
+}
+#[test]
+fn native_idle_notification_restarts_on_consumed_key_and_is_not_repeated() {
+    let f = Fixture::with_scene(true);
+    let input = physical_input_manager(&f);
+    let inhibition = Rc::new(IdleInhibition::default());
+    create_idle_globals(&f.server, &f.manager, &input, inhibition).unwrap();
+    struct Sink;
+    impl lawn_compositor::input::event_sink::EventSink for Sink {
+        fn on_key(&self, _: Timestamp, _: u32, _: bool) -> bool {
+            true
+        }
+    }
+    let sink: Rc<dyn lawn_compositor::input::event_sink::EventSink> = Rc::new(Sink);
+    input.set_event_sink(Some(&sink));
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let peer = f.peer();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let n: idle_notifier::ExtIdleNotifierV1 = c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        assert_eq!(n.version(), 1);
+        let short = n.get_idle_notification(30, &c.seat, &c.q.handle(), ());
+        let long = n.get_idle_notification(500, &c.seat, &c.q.handle(), ());
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &short), [true]);
+        assert!(idle_events(&c, &long).is_empty());
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &short), [true]);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert_eq!(idle_events(&c, &short), [true, false]);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert_eq!(idle_events(&c, &short), [true, false, true]);
+        assert!(idle_events(&c, &long).is_empty());
+        short.destroy();
+        long.destroy();
+        n.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    idle_advance(&f, 40);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| {
+            input.on_key(
+                t,
+                1,
+                30,
+                true,
+                lawn_compositor::input::types::KeyboardModifierLayout::Pc,
+            )
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}
+#[test]
+fn native_idle_zero_and_large_timeout_lifetime_and_new_deadline() {
+    let f = Fixture::with_scene(true);
+    let input = physical_input_manager(&f);
+    create_idle_globals(
+        &f.server,
+        &f.manager,
+        &input,
+        Rc::new(IdleInhibition::default()),
+    )
+    .unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let n: idle_notifier::ExtIdleNotifierV1 = c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.checkpoint(&tx, &permit); // wait before creation
+        let later = n.get_idle_notification(100, &c.seat, &c.q.handle(), ());
+        let zero = n.get_idle_notification(0, &c.seat, &c.q.handle(), ());
+        let large = n.get_idle_notification(u32::MAX, &c.seat, &c.q.handle(), ());
+        n.destroy();
+        c.seat.release();
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &zero), [true]);
+        assert!(idle_events(&c, &later).is_empty());
+        assert!(idle_events(&c, &large).is_empty());
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert_eq!(idle_events(&c, &later), [true]);
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        assert_eq!(idle_events(&c, &zero), [true, false, true]);
+        assert_eq!(idle_events(&c, &later), [true, false]);
+        assert!(idle_events(&c, &large).is_empty());
+        zero.destroy();
+        later.destroy();
+        large.destroy();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+    });
+    f.recv(&rx);
+    idle_advance(&f, 110);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    idle_advance(&f, 15);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    idle_advance(&f, 115);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| input.on_pointer_motion(t, 1, PointF::new(1., 1.), PointF::new(1., 1.)))
+        .unwrap();
+    idle_advance(&f, 15);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| input.on_pointer_button(t, 2, ev::BTN_LEFT, true))
+        .unwrap();
+    idle_advance(&f, 15);
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}
+#[test]
+fn native_idle_shared_count_ignored_and_last_release_reset_deadline() {
+    let f = Fixture::with_scene(true);
+    let input = physical_input_manager(&f);
+    let inhibition = Rc::new(IdleInhibition::default());
+    create_idle_globals(&f.server, &f.manager, &input, inhibition.clone()).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let n: idle_notifier::ExtIdleNotifierV1 = c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let watch = n.get_idle_notification(30, &c.seat, &c.q.handle(), ());
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &watch), [true]);
+        let inhibited = n.get_idle_notification(30, &c.seat, &c.q.handle(), ());
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &watch), [true, false]);
+        c.checkpoint(&tx, &permit);
+        assert!(idle_events(&c, &inhibited).is_empty());
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &watch), [true, false]);
+        assert!(idle_events(&c, &inhibited).is_empty());
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &watch), [true, false, true]);
+        assert_eq!(idle_events(&c, &inhibited), [true]);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &watch), [true, false, true, false]);
+        assert_eq!(idle_events(&c, &inhibited), [true, false]);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(idle_events(&c, &watch), [true, false, true, false, true]);
+        assert_eq!(idle_events(&c, &inhibited), [true, false, true]);
+        watch.destroy();
+        inhibited.destroy();
+        n.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    inhibition.acquire();
+    inhibition.acquire();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    inhibition.release();
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    inhibition.set_ignored(true);
+    assert!(!inhibition.inhibited());
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    inhibition.set_ignored(false);
+    assert!(inhibition.inhibited());
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    inhibition.release();
+    idle_advance(&f, 65);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}
+#[test]
+fn native_idle_inhibitors_track_mapped_hidden_ancestor_and_resource_lifetimes() {
+    let f = Fixture::with_scene(true);
+    let input = physical_input_manager(&f);
+    let inhibition = Rc::new(IdleInhibition::default());
+    create_idle_globals(&f.server, &f.manager, &input, inhibition.clone()).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let m: idle_inhibit::ZwpIdleInhibitManagerV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let s = c.co.create_surface(&c.q.handle(), ());
+        let a = m.create_inhibitor(&s, &c.q.handle(), ());
+        let b = m.create_inhibitor(&s, &c.q.handle(), ());
+        c.checkpoint(&tx, &permit);
+        let buffer = c.buffer(10, 10);
+        s.attach(Some(&buffer), 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        s.attach(None, 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        s.attach(Some(&buffer), 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        m.destroy();
+        a.destroy();
+        c.checkpoint(&tx, &permit);
+        s.destroy();
+        c.checkpoint(&tx, &permit);
+        b.destroy();
+        c.sync();
+    });
+    f.recv(&rx);
+    assert!(!inhibition.inhibited());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(inhibition.inhibited());
+    let id = f
+        .server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    f.dispatcher.mutate(|t| t.set_hidden(id, true)).unwrap();
+    inhibition.scene_changed.emit(());
+    assert!(!inhibition.inhibited());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher.mutate(|t| t.set_hidden(id, false)).unwrap();
+    inhibition.scene_changed.emit(());
+    assert!(inhibition.inhibited());
+    let parent = f._scene.as_ref().unwrap().root().reference();
+    f.dispatcher
+        .mutate(|t| t.reparent_surface_node(id, Some(&parent)))
+        .unwrap();
+    parent.with(|p| p.set_visible(false));
+    inhibition.scene_changed.emit(());
+    assert!(!inhibition.inhibited());
+    parent.with(|p| p.set_visible(true));
+    inhibition.scene_changed.emit(());
+    assert!(inhibition.inhibited());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!inhibition.inhibited());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(inhibition.inhibited());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(inhibition.inhibited());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!inhibition.inhibited());
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+}
+
+#[test]
+fn native_idle_inhibition_follows_actual_window_visibility_and_disconnect() {
+    let f = Fixture::with_scene(true);
+    let input = physical_input_manager(&f);
+    let inhibition = Rc::new(IdleInhibition::default());
+    create_idle_globals(&f.server, &f.manager, &input, inhibition.clone()).unwrap();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let m: idle_inhibit::ZwpIdleInhibitManagerV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let w = c.map(160, 120);
+        let _inhibitor = m.create_inhibitor(&w.surface, &c.q.handle(), ());
+        c.checkpoint(&tx, &permit);
+        // Disconnect with both native resources still alive.
+    });
+    f.recv(&rx);
+    assert!(inhibition.inhibited());
+    let w = f.only();
+    f.dispatcher.mutate(|t| w.set_hidden(t, true)).unwrap();
+    assert!(!inhibition.inhibited());
+    f.dispatcher.mutate(|t| w.set_hidden(t, false)).unwrap();
+    assert!(inhibition.inhibited());
+    go.send(()).unwrap();
+    f.drain();
+    client.join().unwrap();
+    assert!(!inhibition.inhibited());
 }

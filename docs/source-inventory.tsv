@@ -661,8 +661,8 @@ src/tools/displayctl_hdr.h	pending	-
 src/tools/screenshot.cpp	pending	-
 src/wayland/client_tracker.cpp	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
 src/wayland/client_tracker.h	ported	src/wayland/client_tracker.rs — native ClientData callbacks, non-reused recipient identity, weak tracker lifetime
-src/wayland/idle_inhibition.cpp	pending	-
-src/wayland/idle_inhibition.h	pending	-
+src/wayland/idle_inhibition.cpp	implemented	src/wayland/idle_inhibition.rs — source shared count/ignored/signal policy; production ScreenSaver and secure host wiring pending
+src/wayland/idle_inhibition.h	implemented	src/wayland/idle_inhibition.rs — source shared count/ignored/signal policy; production ScreenSaver and secure host wiring pending
 src/wayland/input_method_launcher.cpp	pending	-
 src/wayland/input_method_launcher.h	pending	-
 src/wayland/privileged_client.cpp	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
@@ -693,8 +693,8 @@ src/wayland/protocols/foreign_toplevel_list.cpp	pending	-
 src/wayland/protocols/foreign_toplevel_list.h	pending	-
 src/wayland/protocols/gtk_shell.cpp	implemented	src/wayland/protocols/gtk_shell.rs — native v1 global/menu address and inert surface lifetime; production registration pending where applicable
 src/wayland/protocols/gtk_shell.h	implemented	src/wayland/protocols/gtk_shell.rs — native v1 global/menu address and inert surface lifetime; production registration pending where applicable
-src/wayland/protocols/idle_notify.cpp	pending	-
-src/wayland/protocols/idle_notify.h	pending	-
+src/wayland/protocols/idle_notify.cpp	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
+src/wayland/protocols/idle_notify.h	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
 src/wayland/protocols/image_capture.cpp	pending	-
 src/wayland/protocols/image_capture.h	pending	-
 src/wayland/protocols/input_method.cpp	pending	-
@@ -755,8 +755,8 @@ src/wayland/protocols/xdg_shell.cpp	partial	src/wayland/protocols/xdg_shell.rs �
 src/wayland/protocols/xdg_shell.h	partial	src/wayland/protocols/xdg_shell.rs — generated native XDG v6, source role/positioner/configure/ping/serial/drag/popup/grab and parentless adoption; full display/host registration pending
 src/wayland/protocols/xdg_toplevel_drag.cpp	implemented	src/wayland/protocols/xdg_toplevel_drag.rs — generated native v1 source claim, attach/destroy and exact errors; production registration pending
 src/wayland/protocols/xdg_toplevel_drag.h	implemented	src/wayland/protocols/xdg_toplevel_drag.rs — generated native v1 source claim, attach/destroy and exact errors; production registration pending
-src/wayland/protocols/zwp_idle_inhibit_manager.cpp	pending	-
-src/wayland/protocols/zwp_idle_inhibit_manager.h	pending	-
+src/wayland/protocols/zwp_idle_inhibit_manager.cpp	implemented	src/wayland/protocols/zwp_idle_inhibit_manager.rs — generated native v1 distinct visibility inhibitors, commit/destroy/scene/WM observers and cleanup; production general sceneChanged emitter pending
+src/wayland/protocols/zwp_idle_inhibit_manager.h	implemented	src/wayland/protocols/zwp_idle_inhibit_manager.rs — generated native v1 distinct visibility inhibitors, commit/destroy/scene/WM observers and cleanup; production general sceneChanged emitter pending
 src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.cpp	ported	src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.rs — native generated v1 shortcuts inhibitor using actual Seat focus/rearm and surface observer lifecycle
 src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.h	ported	src/wayland/protocols/zwp_keyboard_shortcuts_inhibit_manager.rs — native generated v1 shortcuts inhibitor using actual Seat focus/rearm and surface observer lifecycle
 src/wayland/protocols/zwp_pointer_constraints.cpp	ported	src/wayland/protocols/zwp_pointer_constraints.rs — native generated v1 lock/confine using actual PointerConstraints and surface observer with pending region/hint snapshot and committed update, oneshot/persistent/duplicate/error lifetime
@@ -969,7 +969,7 @@ tests/heic_fixtures/cool.jpg	pending	-
 tests/heic_fixtures/cover.jpg	pending	-
 tests/heic_fixtures/warm.jpg	pending	-
 tests/hot_corner_test.cpp	pending	-
-tests/idle_notify_protocol_test.cpp	pending	-
+tests/idle_notify_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — five socketpair groups covering six source cases, real physical activity, timers, shared/ignored count, mapped/hidden/ancestor/WM visibility and resource lifetime
 tests/image_capture_test.cpp	pending	-
 tests/input_method/launched_client.cpp	pending	-
 tests/input_method_launcher_test.cpp	pending	-

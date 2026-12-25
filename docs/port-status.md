@@ -1782,3 +1782,16 @@ pointer/keyboard/touch routing path.
 The native input policy is integrated into the existing actual WindowManager,
 Seat, SurfaceDispatcher and scene. Source production DisplayManager, hardware
 device events and full secure/ShowDesktop policy remain separate.
+
+## Stage 122 — Native idle notification and inhibition
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/idle_inhibition.cpp/.h | src/wayland/idle_inhibition.rs | Original shared count, first/last inhibitor transition, ignored session policy preserves count, source inhibited/scene signals, safe reference ownership. |
+| src/wayland/protocols/idle_notify.cpp/.h | src/wayland/protocols/idle_notify.rs | Real generated native ext-idle-notify v1, valid native seat identity, per-resource monotonic deadline and original ceil/clamped signed-millisecond timer rules, consumed actual InputManager activity, no repeated idle, inhibit/resume/reset, manager/seat proxy destruction independence, zero and maximum timeout and cancellation; existing Toolkit timer and Wayland transport. Smithay notifier instead requires its own Seat/calloop and advertises v2, so no second state stack. |
+| src/wayland/protocols/zwp_idle_inhibit_manager.cpp/.h | src/wayland/protocols/zwp_idle_inhibit_manager.rs | Native v1 source per-resource inhibitor, actual mapped/hidden/effectively-visible scene condition, SurfaceObserver commit/destroy and scene change subscription, source counted inhibitor identity, actual WindowManager visibility observer and resource/client cleanup. Existing generated native binding rather than a second Smithay Wayland frontend. |
+| tests/idle_notify_protocol_test.cpp | tests/xdg_shell_protocol.rs | Five native socketpair test groups cover source six scenarios: consumed physical key resets, short/long independent deadlines, zero/max timeout and manager/seat release, new timer starts at creation, shared inhibition/ignored/count/restart, actual SHM mapped/hidden/ancestor/unmap/remap and manager/resource destruction, actual WM hidden state and disconnect. |
+
+The production screen-saver D-Bus service, secure-session ignored-state
+wiring, general compositor frame sceneChanged emitter and registration
+remain part of the running compositor host.
