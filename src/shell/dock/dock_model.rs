@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 // Source DockModel with the original optional RunningApplications absent.
 use super::{dock_settings::BASE_ICON_SIZE, pinned_applications};
+use crate::compositor::{menu_model::MenuModel, sub_surface::SurfaceHierarchy};
 use crate::shell::common::{
     app_launcher::ApplicationLauncher, applications::DesktopEntryPtr,
     file_thread::run_on_file_thread, list_model::ListModelSignals, task_manager::TaskManager,
@@ -101,6 +102,11 @@ fn window_icon(theme: &Theme, client: Option<&TaskWindow>, application: &str) ->
 }
 pub struct DockModel {
     this: Weak<Self>,
+    ev: Rc<EventLoop>,
+    hide_launchpad: RefCell<Option<Rc<dyn Fn()>>>,
+    toggle_launchpad: RefCell<Option<Rc<dyn Fn()>>>,
+    launched: RefCell<Option<Rc<dyn Fn(&str)>>>,
+    quit_timers: RefCell<Vec<Rc<Timer>>>,
     tasks: Rc<TaskManager>,
     launcher: Rc<ApplicationLauncher>,
     pins_path: PathBuf,
@@ -125,6 +131,11 @@ impl DockModel {
     ) -> Rc<Self> {
         let m = Rc::new_cyclic(|weak| Self {
             this: weak.clone(),
+            ev: ev.clone(),
+            hide_launchpad: RefCell::default(),
+            toggle_launchpad: RefCell::default(),
+            launched: RefCell::default(),
+            quit_timers: RefCell::default(),
             tasks,
             launcher,
             pins_path,
@@ -698,5 +709,258 @@ impl DockModel {
     }
     pub fn launcher(&self) -> &Rc<ApplicationLauncher> {
         &self.launcher
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub id: u64,
+    pub title: String,
+    pub active: bool,
+}
+impl DockModel {
+    pub fn set_hide_launchpad(&self, callback: impl Fn() + 'static) {
+        self.hide_launchpad.replace(Some(Rc::new(callback)));
+    }
+    pub fn set_toggle_launchpad(&self, callback: impl Fn() + 'static) {
+        self.toggle_launchpad.replace(Some(Rc::new(callback)));
+    }
+    pub fn set_launched(&self, callback: impl Fn(&str) + 'static) {
+        self.launched.replace(Some(Rc::new(callback)));
+    }
+    fn hide_launchpad(&self) {
+        let callback = self.hide_launchpad.borrow().clone();
+        if let Some(f) = callback {
+            f();
+        }
+    }
+    fn item_by_id(&self, id: &str) -> Option<DockItem> {
+        self.at(self.index_of(id))
+    }
+    fn set_current_active(&self, id: &str, index: usize) {
+        let row = self.index_of(id);
+        if row >= 0 {
+            self.items.borrow_mut()[row as usize].current_active = index;
+        }
+    }
+    fn unhide(&self, t: &mut SurfaceHierarchy, item: &DockItem) -> bool {
+        let mut hidden = false;
+        for id in &item.windows {
+            if self
+                .tasks
+                .task_windows()
+                .window(*id)
+                .is_some_and(|w| w.hidden)
+            {
+                self.tasks.task_windows().set_hidden(t, *id, false);
+                hidden = true;
+            }
+        }
+        hidden
+    }
+    pub fn clicked(&self, t: &mut SurfaceHierarchy, id: &str) {
+        let Some(item) = self.item_by_id(id) else {
+            return;
+        };
+        if item.id != LAUNCHPAD_ID {
+            self.hide_launchpad();
+        }
+        if item.windows.is_empty() {
+            self.open_new_instance(id);
+            return;
+        }
+        if self.unhide(t, &item) {
+            if let Some(item) = self.item_by_id(id)
+                && !item.windows.is_empty()
+            {
+                let active = if item.current_active >= item.windows.len() {
+                    0
+                } else {
+                    item.current_active
+                };
+                self.set_current_active(id, active);
+                self.tasks.task_windows().activate(t, item.windows[active]);
+            }
+        } else if item.windows.len() > 1 {
+            let active = (item.current_active + 1) % item.windows.len();
+            self.set_current_active(id, active);
+            self.tasks.task_windows().activate(t, item.windows[active]);
+        } else {
+            self.tasks.task_windows().activate(t, item.windows[0]);
+        }
+    }
+    pub fn raise_window(&self, t: &mut SurfaceHierarchy, id: &str) {
+        let Some(item) = self.item_by_id(id).filter(|i| !i.windows.is_empty()) else {
+            return;
+        };
+        let index = if item.current_active >= item.windows.len() {
+            0
+        } else {
+            item.current_active
+        };
+        self.set_current_active(id, index);
+        self.hide_launchpad();
+        self.unhide(t, &item);
+        self.tasks.task_windows().activate(t, item.windows[index]);
+    }
+    pub fn activate_window(&self, t: &mut SurfaceHierarchy, window: u64) {
+        let Some(item) = self.find_by_window(window) else {
+            return;
+        };
+        self.hide_launchpad();
+        if let Some(index) = item.windows.iter().position(|id| *id == window) {
+            self.set_current_active(&item.id, index);
+        }
+        self.tasks.task_windows().activate(t, window);
+    }
+    pub fn windows(&self, id: &str) -> Vec<WindowInfo> {
+        let Some(item) = self.item_by_id(id) else {
+            return vec![];
+        };
+        let active = self.tasks.task_windows().active_window();
+        item.windows
+            .iter()
+            .map(|id| {
+                let title = self
+                    .tasks
+                    .task_windows()
+                    .window(*id)
+                    .map(|w| w.title)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| item.visible_name.clone());
+                WindowInfo {
+                    id: *id,
+                    title,
+                    active: *id == active,
+                }
+            })
+            .collect()
+    }
+    pub fn dock_menu(&self, id: &str) -> Option<Rc<dyn MenuModel>> {
+        let item = self.item_by_id(id)?;
+        item.windows
+            .into_iter()
+            .find_map(|id| self.tasks.task_windows().window(id)?.dock_menu)
+    }
+    pub fn open_new_instance(&self, id: &str) -> bool {
+        let Some(item) = self.item_by_id(id) else {
+            return false;
+        };
+        if item.id == LAUNCHPAD_ID {
+            let callback = self.toggle_launchpad.borrow().clone();
+            if let Some(f) = callback {
+                f();
+            }
+            return true;
+        }
+        self.hide_launchpad();
+        let entry = self.tasks.application_source().by_id(&item.id);
+        match &entry {
+            None if item.missing => {
+                let bundle = DesktopEntry {
+                    id: item.desktop_path.clone(),
+                    ..Default::default()
+                };
+                self.launcher.launch(&bundle, &[], |_| {});
+            }
+            Some(e) if e.bundle && e.exec.is_empty() => {
+                ApplicationLauncher::open_in_file_manager(&e.path);
+            }
+            Some(e) => {
+                self.launcher.launch(e, &[], |_| {});
+            }
+            None => return false,
+        }
+        if !item.running && entry.as_ref().is_none_or(|e| e.startup_notify) {
+            let callback = self.launched.borrow().clone();
+            if let Some(f) = callback {
+                f(&item.id);
+            }
+        }
+        true // source reports dispatch; actual launch completion belongs to launcher
+    }
+    pub fn opens_files(&self, id: &str, mime_types: &[String]) -> bool {
+        let Some(entry) = self
+            .item_by_id(id)
+            .and_then(|item| self.tasks.application_source().by_id(&item.id))
+        else {
+            return false;
+        };
+        !entry.exec.is_empty()
+            && !mime_types.is_empty()
+            && mime_types.iter().all(|ty| {
+                entry.mime_types.iter().any(|listed| {
+                    listed == ty
+                        || lawn_toolkit::base::mime_database::inherits(ty, listed)
+                        || listed
+                            .strip_suffix("/*")
+                            .is_some_and(|prefix| ty.starts_with(&format!("{prefix}/")))
+                })
+            })
+    }
+    pub fn open_files(&self, id: &str, paths: &[String]) -> bool {
+        let Some(entry) = self
+            .item_by_id(id)
+            .and_then(|item| self.tasks.application_source().by_id(&item.id))
+        else {
+            return false;
+        };
+        if entry.exec.is_empty() || paths.is_empty() {
+            return false;
+        }
+        self.hide_launchpad();
+        self.launcher.launch(&entry, paths, |_| {});
+        true
+    }
+    pub fn quit(&self, t: &mut SurfaceHierarchy, id: &str) {
+        let Some(item) = self.item_by_id(id) else {
+            return;
+        };
+        if item.windows.is_empty() {
+            return;
+        }
+        let mut quit_ids = Vec::new();
+        let mut any_process = false;
+        for window in item.windows {
+            let Some(client) = self.tasks.task_windows().window(window) else {
+                continue;
+            };
+            any_process |= client.pid != 0;
+            let app_id = client.app_id.to_lowercase();
+            if !app_id.is_empty() {
+                if quit_ids.contains(&app_id) {
+                    continue;
+                }
+                quit_ids.push(app_id);
+            }
+            self.tasks.task_windows().quit_application(t, window);
+        }
+        if any_process {
+            return;
+        }
+        let Some(runtime_id) = self
+            .tasks
+            .application_source()
+            .by_path(Path::new(&item.desktop_path))
+            .map(|entry| entry.id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let timer = Timer::new(&self.ev);
+        timer.set_single_shot(true);
+        let weak = self.this.clone();
+        let id = id.to_owned();
+        timer.on_timeout(move |_| {
+            if let Some(m) = weak.upgrade()
+                && m.item_by_id(&id).is_none_or(|i| i.windows.is_empty())
+            {
+                m.launcher.quit_application(&runtime_id);
+            }
+        });
+        let _ = timer.start_with(QUIT_GRACE);
+        let mut timers = self.quit_timers.borrow_mut();
+        timers.retain(|timer| timer.is_active());
+        timers.push(timer);
     }
 }

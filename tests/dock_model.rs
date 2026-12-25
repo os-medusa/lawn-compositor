@@ -246,3 +246,105 @@ fn source_pins_moves_drops_and_follows_real_windows() {
         })
         .unwrap();
 }
+
+#[test]
+fn source_click_cycles_real_windows_unhides_and_quits_deduplicated() {
+    use std::cell::RefCell;
+    let f = Fixture::new();
+    let m = f.start(Some("files"));
+    let quits = Rc::new(RefCell::new(vec![]));
+    f.manager.set_application_quit(Some(Rc::new({
+        let quits = quits.clone();
+        move |w| {
+            quits.borrow_mut().push(w.id());
+            true
+        }
+    })));
+    f.dispatcher
+        .mutate(|t| {
+            let first = f.open(t, "files", "Home");
+            let second = f.open(t, "files", "Documents");
+            f.manager.activation().activate(t, Some(&second));
+            assert!(m.at(1).unwrap().is_active);
+            m.clicked(t, "files");
+            assert_eq!(
+                f.manager.activation().active_window().unwrap().id(),
+                first.id()
+            );
+            m.clicked(t, "files");
+            assert_eq!(
+                f.manager.activation().active_window().unwrap().id(),
+                second.id()
+            );
+            first.set_hidden(t, true);
+            m.clicked(t, "files");
+            assert!(!first.is_hidden());
+            m.activate_window(t, first.id());
+            assert_eq!(
+                f.manager.activation().active_window().unwrap().id(),
+                first.id()
+            );
+            m.raise_window(t, "files");
+            assert_eq!(
+                f.manager.activation().active_window().unwrap().id(),
+                first.id()
+            );
+            assert_eq!(
+                m.windows("files")
+                    .iter()
+                    .map(|w| w.title.as_str())
+                    .collect::<Vec<_>>(),
+                ["Home", "Documents"]
+            );
+            m.quit(t, "files");
+            assert_eq!(quits.borrow().len(), 1);
+        })
+        .unwrap();
+}
+#[test]
+fn source_launchpad_launch_notification_and_mime_policy() {
+    use std::cell::{Cell, RefCell};
+    let f = Fixture::new();
+    fs::write(f.path.join("applications/launch.desktop"),"[Desktop Entry]\nType=Application\nName=Launch\nExec=/bin/true\nStartupNotify=true\nMimeType=image/*;text/plain;inode/directory;\n").unwrap();
+    fs::write(
+        f.path.join("applications/capture.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Capture\nExec=/bin/true\nStartupNotify=false\n",
+    )
+    .unwrap();
+    let m = f.start(Some("launch, capture, files"));
+    let hidden = Rc::new(Cell::new(false));
+    let toggled = Rc::new(Cell::new(false));
+    let launched = Rc::new(RefCell::new(vec![]));
+    m.set_hide_launchpad({
+        let c = hidden.clone();
+        move || c.set(true)
+    });
+    m.set_toggle_launchpad({
+        let c = toggled.clone();
+        move || c.set(true)
+    });
+    m.set_launched({
+        let c = launched.clone();
+        move |id| c.borrow_mut().push(id.to_owned())
+    });
+    f.dispatcher
+        .mutate(|t| {
+            m.clicked(t, "launch");
+            assert!(hidden.get());
+            assert_eq!(*launched.borrow(), ["launch"]);
+            m.clicked(t, LAUNCHPAD_ID);
+            assert!(toggled.get());
+            m.clicked(t, "capture");
+            assert_eq!(*launched.borrow(), ["launch"]);
+            assert!(m.opens_files("launch", &["image/png".into(), "inode/directory".into()]));
+            assert!(m.opens_files("launch", &["text/x-csrc".into()]));
+            assert!(!m.opens_files("launch", &["image/png".into(), "audio/mpeg".into()]));
+            assert!(!m.opens_files("files", &["image/png".into()]));
+            assert!(!m.opens_files(LAUNCHPAD_ID, &["image/png".into()]));
+            assert!(m.open_files("launch", &["/tmp/isolated-test-file".into()])); // benign /bin/true, no file operation
+            let unknown = f.open(t, "test.NoDesktopEntry", "Unknown");
+            assert!(!m.open_new_instance("test.NoDesktopEntry"));
+            f.manager.destroy_window(t, &unknown);
+        })
+        .unwrap();
+}

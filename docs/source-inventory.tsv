@@ -460,8 +460,8 @@ src/shell/dock/dock_icon.h	partial	src/shell/dock/dock_icon_layout.rs — geomet
 src/shell/dock/dock_magnification.cpp	ported	src/shell/dock/dock_magnification.rs — exact source continuous displacement and tracking/held/spring state
 src/shell/dock/dock_magnification.h	ported	src/shell/dock/dock_magnification.rs — original magnification and magnifier APIs
 src/shell/dock/dock_metrics.h	ported	src/shell/dock/dock_metrics.rs — source metrics and drawn interpolation
-src/shell/dock/dock_model.cpp	partial	src/shell/dock/pinned_applications.rs + dock_model.rs — source pins, load, grouping, active state, install grace, reorder; action methods and optional RunningApplications pending
-src/shell/dock/dock_model.h	partial	src/shell/dock/pinned_applications.rs + dock_model.rs — source pins, load, grouping, active state, install grace, reorder; action methods and optional RunningApplications pending
+src/shell/dock/dock_model.cpp	partial	src/shell/dock/pinned_applications.rs + dock_model.rs — source pins, load, grouping, actions, install grace, reorder; optional RunningApplications and native D-Bus runtime pending
+src/shell/dock/dock_model.h	partial	src/shell/dock/pinned_applications.rs + dock_model.rs — source pins, load, grouping, actions, install grace, reorder; optional RunningApplications and native D-Bus runtime pending
 src/shell/dock/dock_presentation.cpp	ported	src/shell/dock/dock_presentation.rs — source keyed rows, cells/gaps/appearance, drag/placeholder/resize/reveal and native Toolkit FrameClients
 src/shell/dock/dock_presentation.h	ported	src/shell/dock/dock_presentation.rs — original presentation state, tweens and source frame registry
 src/shell/dock/dock_settings.cpp	ported	src/shell/dock/dock_settings.rs — async source defaults/notification/persistence and independent delayed saves using Toolkit

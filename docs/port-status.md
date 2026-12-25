@@ -2195,3 +2195,13 @@ tests. Concrete DockModel and native runtime integration remain distinct.
 
 Click/launch/quit and MIME actions, optional windowless running applications,
 native DockHost and live theme notification are separate.
+
+## Stage 157 — Source DockModel window and launch actions
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_model.cpp/.h (click, raise, activate, launch, quit and file actions) | src/shell/dock/dock_model.rs | Original clicking and cycling across actual TaskWindows, unhide and active index, per-window title and dock menu, Launchpad callbacks, no desktop-entry command fallback, startup notification, source MIME inheritance and wildcards, deduplicated quit via WindowManager and 3s runtime quit timer. ApplicationLauncher retains source direct fallback; no fabricated runtime. |
+| tests/shell/dock_test.cpp (actions subsets) | tests/dock_model.rs | Actual manager click/cycle/unhide/activation and safe quit callback deduplication, Launchpad and startup notifications with isolated benign child, source MIME acceptance/refusal and unknown app launch refusal. |
+
+Optional windowless RunningApplications, actual runtime/file-manager D-Bus
+transport and live views remain separate.
