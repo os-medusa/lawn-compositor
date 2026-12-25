@@ -8,24 +8,29 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum StackingLayer {
-    Desktop = 0,
-    Normal = 1,
-    AlwaysOnTop = 2,
-    DesktopPopup = 3,
-    UnderPanel = 4,
-    Panel = 5,
-    Launchpad = 6,
-    Dock = 7,
-    AboveDock = 8,
-    Notification = 9,
-    Osd = 10,
-    Picker = 11,
-    Capture = 12,
+    LayerBackground = 0,
+    Desktop = 1,
+    LayerBottom = 2,
+    Normal = 3,
+    AlwaysOnTop = 4,
+    DesktopPopup = 5,
+    UnderPanel = 6,
+    Panel = 7,
+    Launchpad = 8,
+    Dock = 9,
+    AboveDock = 10,
+    LayerTop = 11,
+    Notification = 12,
+    LayerOverlay = 13,
+    Osd = 14,
+    Picker = 15,
+    Capture = 16,
 }
 /// Original static role mapping.
 pub fn layer_for_role(role: WindowRole, behavior: PanelBehavior) -> StackingLayer {
     match role {
         WindowRole::Desktop => StackingLayer::Desktop,
+        WindowRole::Layer => StackingLayer::LayerTop,
         WindowRole::Normal | WindowRole::Sheet => StackingLayer::Normal,
         WindowRole::Launchpad => StackingLayer::Launchpad,
         WindowRole::Panel => {
@@ -56,6 +61,15 @@ pub fn layer_for(window: Option<&Window>) -> StackingLayer {
     let Some(window) = window else {
         return Normal;
     };
+    if window.role() == WindowRole::Layer {
+        use super::layer_shell::LayerBand;
+        return match window.layer_band() {
+            LayerBand::Background => LayerBackground,
+            LayerBand::Bottom => LayerBottom,
+            LayerBand::Top => LayerTop,
+            LayerBand::Overlay => LayerOverlay,
+        };
+    }
     if window.role() == WindowRole::Sheet {
         if let Some(parent) = window.transient_parent() {
             return layer_for(Some(&parent));

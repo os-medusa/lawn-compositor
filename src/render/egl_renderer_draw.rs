@@ -1103,8 +1103,26 @@ impl Renderer for EglRenderer {
     ) -> Option<Box<dyn Texture>> {
         self.render_shadow_native(size, lobes, |renderer| paint(renderer))
     }
-    fn wait_fence(&mut self, fence: &super::sync_fence::SyncFence) {
-        self.fences.wait(fence, self.current.is_some(), 500);
+    fn wait_fence(&mut self, fence: &super::sync_fence::SyncFence) -> bool {
+        let ready = !matches!(
+            self.fences.wait(fence, self.current.is_some(), 500),
+            super::egl_fence::FenceWait::Cpu(false)
+        );
+        if !ready {
+            self.frame_failed = true;
+        }
+        ready
+    }
+    fn retain_gpu_sample(
+        &mut self,
+        sample: &Rc<crate::compositor::dmabuf_buffer::PreparedSample>,
+    ) -> bool {
+        if !self.current_draw() {
+            self.frame_failed = true;
+            return false;
+        }
+        self.gpu_reads.record(sample);
+        true
     }
     fn set_output_context(&mut self, context: OutputRenderContext) {
         self.set_context(context);

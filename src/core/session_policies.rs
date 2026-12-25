@@ -87,10 +87,22 @@ impl GpuSleepPolicy {
     pub fn set_boost(&self, boost: Option<&Rc<AmdgpuBoost>>) {
         self.boost
             .replace(boost.map_or_else(Weak::new, Rc::downgrade));
+        if let Some(boost) = boost {
+            // An unavailable session is never a performance authorization.
+            boost.set_blocked(
+                self.session
+                    .upgrade()
+                    .is_none_or(|session| session.is_blocked()),
+            );
+        }
     }
 }
 impl SessionObserver for GpuSleepPolicy {
-    fn on_session_state_changed(&self, _: SessionState) {}
+    fn on_session_state_changed(&self, state: SessionState) {
+        if let Some(boost) = self.boost.borrow().upgrade() {
+            boost.set_blocked(state.is_blocked());
+        }
+    }
     fn on_session_sleeping_changed(&self, sleeping: bool) {
         let boost = self.boost.borrow().upgrade();
         if let Some(boost) = boost {

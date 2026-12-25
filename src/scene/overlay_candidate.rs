@@ -60,7 +60,12 @@ struct SceneItem {
     surface: Option<NodeRef>,
     presentation: Option<Rc<PresentationContent>>,
 }
-fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>) {
+#[derive(Clone, Copy)]
+enum ContentSource {
+    Committed,
+    Sampled,
+}
+fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>, source: ContentSource) {
     if !node.is_visible() && !node.paints_when_hidden() {
         return;
     }
@@ -79,11 +84,14 @@ fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>) {
     let children = node.children();
     let split = node.children_below_parent().min(children.len());
     for child in children.iter().take(split) {
-        child.with(|node| flatten(node, output, items));
+        child.with(|node| flatten(node, output, items, source));
     }
-    let content = node.content();
+    let surface = node.behavior::<SurfaceNode>();
+    let content = match (&source, &surface) {
+        (ContentSource::Committed, Some(surface)) => surface.committed_content(),
+        _ => node.content(),
+    };
     if content != Content::None && !bounds.is_empty() {
-        let surface = node.behavior::<SurfaceNode>();
         items.push(SceneItem {
             bounds,
             opaque: content == Content::Opaque,
@@ -96,7 +104,7 @@ fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>) {
         });
     }
     for child in children.iter().skip(split) {
-        child.with(|node| flatten(node, output, items));
+        child.with(|node| flatten(node, output, items, source));
     }
 }
 
@@ -105,8 +113,18 @@ pub fn remove_occluded_presentation(
     logical_size: Size,
     submission: &mut PresentationSubmission,
 ) {
+    remove_occluded_presentation_in_viewport(root, Rect::from(logical_size), submission);
+}
+
+/// Feedback is associated with an actual output, not with visibility on
+/// some other output elsewhere in the scene.
+pub fn remove_occluded_presentation_in_viewport(
+    root: &NodeView,
+    viewport: Rect,
+    submission: &mut PresentationSubmission,
+) {
     let mut items = Vec::new();
-    flatten(root, Rect::from(logical_size), &mut items);
+    flatten(root, viewport, &mut items, ContentSource::Sampled);
     let mut covered = Region::default();
     for item in items.iter().rev() {
         if Region::from(item.bounds).subtracted(&covered).is_empty() {
@@ -122,15 +140,18 @@ pub fn remove_occluded_presentation(
 
 // The original's WindowAnimation subtype is the only subtree that must
 // advance by drawing even when covered by a fullscreen client buffer.
-fn has_animation(node: &NodeView) -> bool {
+fn has_animation(node: &NodeView, viewport: Rect) -> bool {
     if !node.is_visible() && !node.paints_when_hidden() {
         return false;
     }
-    (node.is_window_animation() && node.paints_subtree())
-        || node
-            .children()
-            .iter()
-            .any(|child| child.with(has_animation).unwrap_or(false))
+    (node.is_window_animation()
+        && node.paints_subtree()
+        && node.absolute_paint_bounds().intersects(viewport))
+        || node.children().iter().any(|child| {
+            child
+                .with(|node| has_animation(node, viewport))
+                .unwrap_or(false)
+        })
 }
 
 fn collect_blur_samples(node: &NodeView, output: Rect, samples: &mut Vec<Rect>) {
@@ -188,6 +209,8 @@ fn is_unscaled(surface: &SurfaceNode, pixels: Size) -> bool {
     surface.scanout_buffer().is_some_and(|buffer| {
         buffer.scanout_attributes().is_some_and(|attrs| {
             !surface.has_content_shape()
+                && !surface.has_subsurface_blur()
+                && !surface.reads_content_glass()
                 && surface.alpha() == 1.0
                 && surface.texture_mapping().is_identity()
                 && !attrs.y_inverted()
@@ -231,8 +254,14 @@ fn make_candidate(item: &SceneItem, display_rect: Rect, z_order: i32) -> Option<
     let node = item.surface.as_ref()?;
     node.with(|node_view| {
         let surface = node_view.behavior::<SurfaceNode>()?;
-        let buffer = surface.scanout_buffer()?;
-        let original_fence = surface.acquire_fence();
+        let (buffer, original_fence) = surface.scanout_view()?;
+        // KMS IN_FENCE_FD can express only one kernel fence. Unknown or
+        // unmerged dependencies must not become an implicit -1 submission.
+        if (!original_fence.is_empty() && !original_fence.is_valid())
+            || original_fence.status() == crate::render::sync_fence::FenceStatus::Failed
+        {
+            return None;
+        }
         let acquire_fence = original_fence.duplicate();
         if original_fence.is_valid() && !acquire_fence.is_valid() {
             return None;
@@ -269,16 +298,46 @@ pub fn propose_overlays(
     max_overlays: usize,
     scale: f64,
 ) -> OverlayPlan {
-    let mut plan = OverlayPlan::default();
-    if output_pixels.is_empty() || !scale.is_finite() || scale <= 0.0 || has_animation(root) {
-        return plan;
+    if output_pixels.is_empty() || !scale.is_finite() || scale <= 0.0 {
+        return OverlayPlan::default();
     }
     let output = Rect::from(Size::new(
         (f64::from(output_pixels.width) / scale).ceil() as i32,
         (f64::from(output_pixels.height) / scale).ceil() as i32,
     ));
+    propose_overlays_in_viewport(root, output, output_pixels, max_overlays, scale)
+}
+
+/// Geometry for one independent, normally transformed, full-content output.
+/// The caller remains responsible for the logical-to-physical route, HDR,
+/// mirror, protection and renderer-scale eligibility checks and KMS validation.
+pub fn propose_overlays_in_viewport(
+    root: &NodeView,
+    output: Rect,
+    output_pixels: Size,
+    max_overlays: usize,
+    scale: f64,
+) -> OverlayPlan {
+    let mut plan = OverlayPlan::default();
+    if output.is_empty()
+        || output_pixels.is_empty()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || output.size()
+            != Size::new(
+                (f64::from(output_pixels.width) / scale).ceil() as i32,
+                (f64::from(output_pixels.height) / scale).ceil() as i32,
+            )
+        || has_animation(root, output)
+    {
+        return plan;
+    }
+    // Candidate and coverage geometry are still global while flattening.
+    // KMS plane rectangles must be relative to this particular CRTC.
+    let local =
+        |rect: Rect| rect.translated(output.x().saturating_neg(), output.y().saturating_neg());
     let mut items = Vec::new();
-    flatten(root, output, &mut items);
+    flatten(root, output, &mut items, ContentSource::Committed);
 
     if let Some(item) = items.last() {
         if item.opaque && item.bounds == output && item_is_unscaled(item, output_pixels) {
@@ -302,7 +361,7 @@ pub fn propose_overlays(
         if item.surface.is_none() || !item.opaque {
             continue;
         }
-        let Some(display) = overlay_display_rect(item.bounds, output_pixels, scale) else {
+        let Some(display) = overlay_display_rect(local(item.bounds), output_pixels, scale) else {
             continue;
         };
         if !item_is_unscaled(item, display.size()) {
@@ -310,7 +369,7 @@ pub fn propose_overlays(
         }
         let occluded = items[i + 1..]
             .iter()
-            .any(|above| device_pixels_around(above.bounds, scale).intersects(display))
+            .any(|above| device_pixels_around(local(above.bounds), scale).intersects(display))
             || blur_samples
                 .iter()
                 .any(|sample| sample.intersects(item.bounds));

@@ -46,3 +46,5 @@ pub mod window_manager;
 pub mod window_manager_observer;
 mod window_manager_stacking;
 pub mod window_positioner;
+
+pub mod layer_shell;

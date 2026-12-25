@@ -89,8 +89,9 @@ impl Renderer for Recorder {
     ) {
         self.draw_texture(texture, rect, alpha);
     }
-    fn wait_fence(&mut self, _: &SyncFence) {
+    fn wait_fence(&mut self, _: &SyncFence) -> bool {
         self.calls.push(Call::Wait);
+        true
     }
     fn draw_background_blur(
         &mut self,
@@ -369,6 +370,9 @@ fn scene_color_managed_content_tracks_actual_surface_node_and_hidden() {
     assert!(scene.has_color_managed_content(Rect::new(100, 0, 100, 100)));
     assert!(!scene.has_color_managed_content(Rect::new(0, 0, 100, 100)));
     reference.with(|n| n.set_visible(false));
+    // A hidden ordinary node cannot influence output promotion or HDR.
+    assert!(!scene.has_color_managed_content(Rect::default()));
+    reference.with(|n| n.set_visible(true));
     assert!(scene.has_color_managed_content(Rect::default()));
     reference.with(|n| SurfaceNode::set_color_description(n, ColorDescription::default()));
     assert!(!scene.has_color_managed_content(Rect::default()));

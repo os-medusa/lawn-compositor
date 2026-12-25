@@ -44,6 +44,7 @@ impl ShadowControllerDelegate for WmShadowControllerDelegate {
             | WindowRole::Picker => true,
             WindowRole::Desktop
             | WindowRole::Panel
+            | WindowRole::Layer
             | WindowRole::Launchpad
             | WindowRole::Capture => false,
         }

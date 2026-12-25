@@ -119,3 +119,20 @@ fn fault_callback_is_one_shot() {
     buffer.report_fault();
     assert_eq!(faults.get(), 1);
 }
+
+#[test]
+fn acquire_snapshot_is_not_retargeted_on_reattach() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let buffer = Buffer::new(true);
+    let (a, mut a_peer) = UnixStream::pair().unwrap();
+    let (b, _b_peer) = UnixStream::pair().unwrap();
+    buffer.set_acquire_fence(SyncFence::new(a.into()));
+    let first = buffer.acquire_fence();
+    buffer.set_acquire_fence(SyncFence::new(b.into()));
+    let second = buffer.acquire_fence();
+    assert_ne!(first.get(), second.get());
+    a_peer.write_all(&[1]).unwrap();
+    assert!(first.is_signaled());
+    assert!(!second.is_signaled());
+}

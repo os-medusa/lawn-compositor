@@ -88,6 +88,8 @@ struct HierarchySurface {
     role: Option<SubSurfaceId>,
     had_subsurface_role: bool,
     xdg_role: Option<XdgRoleKind>,
+    had_layer_role: bool,
+    layer_role_active: bool,
     xdg_surface_reserved: bool,
     has_other_role: bool,
     pending_layout: Vec<SubSurfaceEntry>,
@@ -115,6 +117,8 @@ impl HierarchySurface {
             role: None,
             had_subsurface_role: false,
             xdg_role: None,
+            had_layer_role: false,
+            layer_role_active: false,
             xdg_surface_reserved: false,
             has_other_role: false,
             pending_layout: layout.clone(),
@@ -716,6 +720,7 @@ impl SurfaceHierarchy {
                 || s.has_other_role
                 || s.had_subsurface_role
                 || s.xdg_role.is_some()
+                || s.had_layer_role
                 || s.xdg_surface_reserved
         })
     }
@@ -739,12 +744,42 @@ impl SurfaceHierarchy {
         let Some(s) = self.surfaces.get_mut(&id) else {
             return false;
         };
-        if s.had_subsurface_role || s.has_other_role || s.xdg_role.is_some_and(|old| old != kind) {
+        if s.had_subsurface_role
+            || s.had_layer_role
+            || s.has_other_role
+            || s.xdg_role.is_some_and(|old| old != kind)
+        {
             return false;
         }
         s.xdg_role = Some(kind);
         s.has_other_role = true;
         true
+    }
+    /// Layer-shell has its own permanent role category, never an XDG role.
+    pub fn claim_layer_role(&mut self, id: SurfaceId) -> bool {
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        if s.had_subsurface_role
+            || s.xdg_role.is_some()
+            || s.xdg_surface_reserved
+            || s.has_other_role
+            || s.layer_role_active
+        {
+            return false;
+        }
+        s.had_layer_role = true;
+        s.layer_role_active = true;
+        s.has_other_role = true;
+        true
+    }
+    pub fn release_layer_role(&mut self, id: SurfaceId) {
+        if let Some(s) = self.surfaces.get_mut(&id) {
+            if s.layer_role_active {
+                s.layer_role_active = false;
+                s.has_other_role = false;
+            }
+        }
     }
     pub fn set_has_other_role(&mut self, id: SurfaceId, value: bool) {
         if let Some(s) = self.surfaces.get_mut(&id) {
@@ -762,6 +797,7 @@ impl SurfaceHierarchy {
                 s.role.is_some()
                     || s.has_other_role
                     || s.xdg_role.is_some()
+                    || s.had_layer_role
                     || s.xdg_surface_reserved
             })
         {
@@ -1269,6 +1305,11 @@ impl SurfaceHierarchy {
                     mut layout,
                     role_state,
                 } => {
+                    if state.wait_failed {
+                        // A failed dependency cancels this commit rather than
+                        // silently applying unproven content or blocking forever.
+                        continue;
+                    }
                     // Roles can be added or removed while the snapshot waits.
                     // Preserve positions from the snapshot, not later requests.
                     let live = &s.pending_layout;
@@ -1297,6 +1338,10 @@ impl SurfaceHierarchy {
         let Some(surface) = self.surfaces.get(&id) else {
             return;
         };
+        // Removing the last visible buffer damages the previous display
+        // even though the resulting surface is no longer visible. Keep
+        // that before-state until the mapping transaction has completed.
+        let was_visible = self.effectively_visible(id);
         if surface.surface.needs_commit_surface() && (synchronized || !self.is_synchronized(id)) {
             for observer in self.observer_ids(id) {
                 if !self.surfaces.contains_key(&id) {
@@ -1314,11 +1359,21 @@ impl SurfaceHierarchy {
             synchronized = true;
             let (old, new, colors_changed) = {
                 let s = self.surfaces.get_mut(&id).expect("live surface");
-                if s.surface.cached_attachment_pending() {
+                let attaching = s.surface.cached_attachment_pending();
+                if attaching {
                     s.moved_ahead_of_content = false;
                 }
                 let previous_color = s.surface.color_description();
                 s.surface.apply_cached_state();
+                if attaching {
+                    if let Some(node) = &s.node {
+                        node.with(|node| {
+                            if let Some(surface_node) = node.behavior::<SurfaceNode>() {
+                                surface_node.commit_buffer(s.surface.buffer());
+                            }
+                        });
+                    }
+                }
                 let colors_changed = previous_color != s.surface.color_description();
                 let old = std::mem::replace(&mut s.layout, s.cached_layout.clone());
                 (old, s.layout.clone(), colors_changed)
@@ -1372,9 +1427,10 @@ impl SurfaceHierarchy {
         }
         self.update_hit_region(id);
         self.update_mapping(id);
-        // Source schedules a repaint on application of visible surface state,
-        // including a committed frame callback without pixel damage.
-        if synchronized && self.effectively_visible(id) {
+        // A newly visible or still visible commit may require frame pacing;
+        // a previously visible surface that unmaps must also erase its old
+        // pixels or retire a direct-scanout plane. Hidden-to-hidden stays idle.
+        if synchronized && (was_visible || self.effectively_visible(id)) {
             self.schedule_repaint(false);
         }
     }

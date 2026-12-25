@@ -24,12 +24,15 @@ use super::{
 use crate::{
     compositor::surface::SurfaceBuffer,
     render::{
-        color_transform::ColorTransform, dmabuf_color_formats::is_unconverted_sdr_scanout_format,
-        sync_fence::SyncFence,
+        color_transform::ColorTransform,
+        dmabuf_color_formats::is_unconverted_sdr_scanout_format,
+        presentation::PresentationContent,
+        sync_fence::{FenceStatus, SyncFence},
     },
     scene::{
         node::NodeRef,
         overlay_candidate::{OverlayCandidate, OverlayPlan},
+        surface_node::SurfaceNode,
     },
 };
 use drm_ffi::{
@@ -38,6 +41,41 @@ use drm_ffi::{
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
 use std::rc::Rc;
+
+/// A validated candidate can survive compositor callbacks before submission.
+/// Retain the client's storage, not just its Rust object/fds; snapshot feedback
+/// while this exact scene generation is still applied. This is a reservation,
+/// not proof of a real KMS commit or presentation.
+pub struct PlaneReservation {
+    buffer: Rc<dyn SurfaceBuffer>,
+    presentation: Option<Rc<PresentationContent>>,
+}
+impl PlaneReservation {
+    fn reserve(candidate: &OverlayCandidate) -> Rc<Self> {
+        let buffer = candidate.buffer.clone();
+        buffer.buffer().on_scanout_acquired();
+        let presentation = candidate
+            .node
+            .with(|n| {
+                n.behavior::<SurfaceNode>()
+                    .and_then(|surface| surface.presentation_content())
+            })
+            .flatten();
+        Rc::new(Self {
+            buffer,
+            presentation,
+        })
+    }
+}
+impl Drop for PlaneReservation {
+    fn drop(&mut self) {
+        // TEST_ONLY/rejected planes never submitted a read. If handed off,
+        // the accepted frame already owns a separate KMS storage claim.
+        self.buffer
+            .buffer()
+            .on_scanout_released(SyncFence::default());
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct PlaneContent {
@@ -51,8 +89,13 @@ pub struct PlaneContent {
     pub acquire_fence: Option<Rc<SyncFence>>,
     pub buffer: Option<Rc<dyn SurfaceBuffer>>,
     pub node: Option<NodeRef>,
+    /// Opaque owner, shared by copies of this validated plan.
+    pub reservation: Option<Rc<PlaneReservation>>,
 }
 impl PlaneContent {
+    pub fn prepared_presentation(&self) -> Option<Rc<PresentationContent>> {
+        self.reservation.as_ref()?.presentation.clone()
+    }
     pub fn is_direct_scanout(&self) -> bool {
         self.buffer.is_some()
     }
@@ -220,21 +263,22 @@ impl ScanoutController {
         if !is_unconverted_sdr_scanout_format(buffer.scanout_attributes().format()) {
             return None;
         }
+        let acquire_fence = match candidate.acquire_fence.status() {
+            FenceStatus::Signaled => None,
+            FenceStatus::Pending if candidate.acquire_fence.fd().is_some() => {
+                let fence = candidate.acquire_fence.duplicate();
+                fence.fd()?;
+                Some(Rc::new(fence))
+            }
+            // A failed fence (even one with an fd), or a pending group that
+            // cannot fit the single IN_FENCE_FD property, cannot be promoted.
+            _ => return None,
+        };
+        let reservation = PlaneReservation::reserve(candidate);
         let previous = self.importer.import_failures();
         let imported = self.importer.framebuffer_for(buffer);
-        // Keep original per-controller failure accounting while the cache
-        // itself belongs to the common DRM-file importer.
         self.import_failures += self.importer.import_failures() - previous;
         let fb = imported?;
-        let acquire_fence = if candidate.acquire_fence.is_valid() {
-            let fence = candidate.acquire_fence.duplicate();
-            if !fence.is_valid() {
-                return None;
-            }
-            Some(Rc::new(fence))
-        } else {
-            None
-        };
         Some(PlaneContent {
             plane_id: 0,
             framebuffer_id: fb.id,
@@ -245,6 +289,7 @@ impl ScanoutController {
             acquire_fence,
             buffer: Some(candidate.buffer.clone()),
             node: Some(candidate.node.clone()),
+            reservation: Some(reservation),
         })
     }
     /// Validate only; if no native assignment succeeds, return the exact
@@ -524,6 +569,23 @@ impl ScanoutController {
         secure: bool,
         hdr_metadata: Option<u32>,
     ) -> bool {
+        if planes.iter().any(|plane| {
+            plane
+                .acquire_fence
+                .as_ref()
+                .is_some_and(|fence| match fence.status() {
+                    FenceStatus::Failed => true,
+                    FenceStatus::Pending => {
+                        fence.fd().is_none()
+                            || self
+                                .plane_by_id(plane.plane_id)
+                                .is_none_or(|p| p.properties.id("IN_FENCE_FD") == 0)
+                    }
+                    FenceStatus::Signaled => false,
+                })
+        }) {
+            return false;
+        }
         let token = event_token.unwrap_or(0);
         let flags = if modeset {
             DRM_MODE_ATOMIC_ALLOW_MODESET

@@ -6,7 +6,7 @@
 
 use lawn_compositor::{
     compositor::buffer::{Buffer, BufferRelease, TimelineId},
-    render::sync_fence::SyncFence,
+    render::sync_fence::{FenceStatus, SyncFence},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -243,7 +243,7 @@ fn buffer_on_several_planes_and_two_surfaces_waits_for_all() {
 }
 
 #[test]
-fn newer_release_point_on_same_timeline_signals_superseded_one() {
+fn newer_release_point_on_same_timeline_never_signals_superseded_reader_early() {
     let _guard = LOCK.lock().unwrap();
     let buffer = Buffer::new(true);
     let timeline = TimelineId::new(7);
@@ -259,9 +259,9 @@ fn newer_release_point_on_same_timeline_signals_superseded_one() {
     });
     buffer.add_release(old.clone());
     buffer.add_release(next.clone());
-    assert_eq!(old.signals.get(), 1);
+    assert_eq!(old.signals.get(), 0);
     assert_eq!(next.signals.get(), 0);
-    assert_eq!(buffer.pending_release_count(), 1);
+    assert_eq!(buffer.pending_release_count(), 2);
     buffer.on_attach(false);
     buffer.on_detach(false);
     assert_eq!(old.signals.get(), 1);
@@ -318,4 +318,137 @@ fn signalling_a_release_can_reenter_buffer_without_losing_new_release() {
     buffer.on_attach(false);
     buffer.on_detach(false);
     assert_eq!(follow.signals.get(), 1);
+}
+
+#[test]
+fn failed_kernel_merge_preserves_independent_readers_and_cannot_export_a_subset() {
+    let _guard = LOCK.lock().unwrap();
+    let mut first = FakeFence::new();
+    let mut second = FakeFence::new();
+    let mut merged = SyncFence::merge(vec![first.take(), second.take()]);
+    assert_eq!(merged.status(), FenceStatus::Pending);
+    assert!(merged.fd().is_none());
+    assert!(merged.try_clone_fd().is_err());
+    assert!(merged.release().is_err());
+    assert_eq!(merged.pending_fds().count(), 2);
+    first.signal();
+    assert_eq!(merged.status(), FenceStatus::Pending);
+    assert!(!merged.wait(0));
+    assert_eq!(merged.pending_fds().count(), 1);
+    let copy = merged.duplicate();
+    drop(merged);
+    second.signal();
+    assert_eq!(copy.status(), FenceStatus::Signaled);
+}
+
+#[test]
+fn hangup_and_missing_completion_are_not_a_readiness_proof() {
+    let _guard = LOCK.lock().unwrap();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    let hung_up = SyncFence::new(reader.into());
+    drop(writer);
+    assert_eq!(hung_up.status(), FenceStatus::Failed);
+    assert!(!hung_up.wait(0));
+    assert_eq!(hung_up.pending_fds().count(), 0);
+    let unknown = SyncFence::uncertain();
+    assert!(!unknown.is_empty());
+    assert!(!unknown.is_valid());
+    assert!(!unknown.is_signaled());
+    let merged = SyncFence::merge(vec![SyncFence::default(), unknown]);
+    assert_eq!(merged.duplicate().status(), FenceStatus::Failed);
+}
+
+#[test]
+fn two_reader_completion_waits_for_both_on_owner_event_loop() {
+    let _guard = LOCK.lock().unwrap();
+    let ev = lawn_toolkit::base::event_loop::EventLoop::new().unwrap();
+    let buffer = Buffer::new(true);
+    buffer.set_completion_event_loop(&ev);
+    let release = Rc::new(RecordingRelease::default());
+    let legacy = Rc::new(Cell::new(0));
+    buffer.set_release_callback({
+        let release = release.clone();
+        let legacy = legacy.clone();
+        move || {
+            assert_eq!(release.signals.get(), 1);
+            legacy.set(legacy.get() + 1);
+        }
+    });
+    buffer.on_attach(false);
+    buffer.add_release(release.clone());
+    let sample_a = buffer.lease_sampled();
+    let sample_b = buffer.lease_sampled();
+    let mut a = FakeFence::new();
+    let mut b = FakeFence::new();
+    sample_a.complete(a.take());
+    buffer.on_detach(false);
+    assert_eq!(legacy.get(), 0);
+    sample_b.complete(b.take());
+    assert_eq!(release.signals.get(), 0);
+    a.signal();
+    ev.dispatch().unwrap();
+    assert_eq!(legacy.get(), 0);
+    assert_eq!(release.signals.get(), 0);
+    b.signal();
+    ev.dispatch().unwrap();
+    assert_eq!(release.signals.get(), 1);
+    assert!(release.received.borrow()[0].is_signaled());
+    assert_eq!(legacy.get(), 1);
+    ev.dispatch().unwrap();
+    assert_eq!(legacy.get(), 1);
+}
+
+#[test]
+fn single_explicit_dependency_can_transfer_but_legacy_release_waits() {
+    let _guard = LOCK.lock().unwrap();
+    let ev = lawn_toolkit::base::event_loop::EventLoop::new().unwrap();
+    let buffer = Buffer::new(true);
+    buffer.set_completion_event_loop(&ev);
+    let release = Rc::new(RecordingRelease::default());
+    let legacy = Rc::new(Cell::new(0));
+    buffer.set_release_callback({
+        let legacy = legacy.clone();
+        move || legacy.set(legacy.get() + 1)
+    });
+    buffer.on_attach(false);
+    buffer.on_scanout_acquired();
+    buffer.add_release(release.clone());
+    buffer.on_detach(false);
+    let mut completion = FakeFence::new();
+    buffer.on_scanout_released(completion.take());
+    assert_eq!(release.signals.get(), 1);
+    assert!(!release.received.borrow()[0].is_signaled());
+    assert_eq!(legacy.get(), 0);
+    completion.signal();
+    ev.dispatch().unwrap();
+    assert_eq!(legacy.get(), 1);
+    assert_eq!(release.signals.get(), 1);
+}
+
+#[test]
+fn dropped_sample_lease_does_not_release_legacy_or_timeline() {
+    let _guard = LOCK.lock().unwrap();
+    let release = Rc::new(RecordingRelease::default());
+    let legacy = Rc::new(Cell::new(0));
+    {
+        let buffer = Buffer::new(true);
+        buffer.set_release_callback({
+            let legacy = legacy.clone();
+            move || legacy.set(legacy.get() + 1)
+        });
+        buffer.on_attach(false);
+        buffer.add_release(release.clone());
+        let sampled = buffer.lease_sampled();
+        buffer.on_detach(false);
+        drop(sampled);
+        buffer.poll_completion();
+        assert_eq!(release.signals.get(), 0);
+        assert_eq!(legacy.get(), 0);
+        assert!(!buffer.is_released());
+    }
+    // Destruction conveys unknown completion to suppress a timeline
+    // adapter's implicit drop-to-signal path; it is never a successful release.
+    assert_eq!(release.signals.get(), 1);
+    assert_eq!(release.received.borrow()[0].status(), FenceStatus::Failed);
+    assert_eq!(legacy.get(), 0);
 }

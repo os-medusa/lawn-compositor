@@ -4,13 +4,17 @@
 use super::ProtocolState;
 use crate::{
     compositor::{
-        buffer::ShmBuffer,
         capture_source::{CaptureKind, CaptureSource},
         surface::SurfaceBuffer,
     },
     render::{
-        color_description::OutputColorMode, dmabuf::DmaBufFormats, egl_renderer::EglRenderer,
-        gl_render_pass::GlPendingImage, renderer::Renderer, texture::PixelFormat,
+        color_description::OutputColorMode,
+        dmabuf::DmaBufFormats,
+        egl_renderer::EglRenderer,
+        gl_render_pass::{CaptureWriteOutcome, GlPendingImage},
+        renderer::Renderer,
+        sync_fence::SyncFence,
+        texture::PixelFormat,
     },
     scene::{
         damage_tracker::DamageTracker,
@@ -263,6 +267,8 @@ struct Frame {
     attached: Cell<bool>,
     captured: Cell<bool>,
     finished: Cell<bool>,
+    writing: Cell<bool>,
+    write_failure: Cell<Option<frame::FailureReason>>,
     drawn: RefCell<DrawnState>,
     internal_handle: Option<Weak<()>>,
     done: RefCell<Option<CaptureDone>>,
@@ -282,6 +288,8 @@ impl Frame {
             attached: Cell::new(internal),
             captured: Cell::new(internal),
             finished: Cell::new(false),
+            writing: Cell::new(false),
+            write_failure: Cell::new(None),
             drawn: Default::default(),
             internal_handle,
             done: RefCell::new(done),
@@ -382,6 +390,8 @@ impl Frame {
         }
         if self.internal() {
             self.finish_internal(Bitmap::default(), transform);
+        } else if self.writing.get() {
+            self.write_failure.set(Some(reason));
         } else if let Some(r) = self.resource() {
             r.failed(reason);
         }
@@ -389,6 +399,14 @@ impl Frame {
             && let Some(m) = manager
         {
             m.request_repaint();
+        }
+    }
+    fn capture_write_completed(&self) {
+        self.writing.set(false);
+        if let Some(reason) = self.write_failure.take()
+            && let Some(r) = self.resource()
+        {
+            r.failed(reason);
         }
     }
     fn cancel(&self) {
@@ -410,7 +428,7 @@ impl Frame {
         let Some(m) = self.session.manager.upgrade() else {
             return;
         };
-        if self.finished.get() {
+        if self.finished.get() || self.writing.get() {
             return;
         }
         if !m.allowed() || !self.authorized(&m) || !self.session.active() {
@@ -768,11 +786,7 @@ impl ImageCaptureManager {
                 }
                 if f.internal() {
                     f.drawn.borrow_mut().image = image;
-                } else if !f
-                    .buffer()
-                    .and_then(|b| b.capture_shm().map(|b| write_image(b, &image)))
-                    .unwrap_or(false)
-                {
+                } else if !f.buffer().is_some_and(|b| write_image(&b, &image)) {
                     f.fail(frame::FailureReason::Unknown);
                     continue;
                 }
@@ -803,8 +817,14 @@ impl Drop for ImageCaptureManager {
         self.shutdown();
     }
 }
-fn write_image(shm: &ShmBuffer, image: &Bitmap<'_>) -> bool {
-    !image.is_null()
+fn write_image(buffer: &Rc<dyn SurfaceBuffer>, image: &Bitmap<'_>) -> bool {
+    let Some(shm) = buffer.capture_shm() else {
+        return false;
+    };
+    let Some(lease) = buffer.buffer().try_lease_capture_write() else {
+        return false;
+    };
+    let written = !image.is_null()
         && image.size() == shm.size()
         && shm.pool().write_rows(
             shm.offset() as usize,
@@ -813,7 +833,11 @@ fn write_image(shm: &ShmBuffer, image: &Bitmap<'_>) -> bool {
             image.width() as usize * 4,
             image.bits(),
             image.stride(),
-        )
+        );
+    // SHM storage is synchronously written by the CPU; no GPU dependency
+    // survives this call, even when the pool reports a fault.
+    lease.complete(SyncFence::default());
+    written
 }
 pub fn buffer_damage(
     logical: &Region,
@@ -1251,8 +1275,12 @@ impl ImageCaptureManager {
                 .as_ref()
                 .is_some_and(|b| b.size() == size && (window || size == base.native_target_size));
             let format_ok = shm.is_some_and(|s| s.format() == PixelFormat::Bgra8888)
-                || dma
-                    .is_some_and(|a| renderer.capture_dma_buf_formats().contains_key(&a.format()));
+                || dma.is_some_and(|a| {
+                    renderer
+                        .capture_dma_buf_formats()
+                        .get(&a.format())
+                        .is_some_and(|modifiers| modifiers.contains(&a.modifier()))
+                });
             if !f.internal() && (!size_ok || !format_ok) {
                 f.fail(frame::FailureReason::BufferConstraints);
                 continue;
@@ -1357,8 +1385,54 @@ impl ImageCaptureManager {
                     }
                 }
             };
-            let copied = if let Some(dma) = dma {
-                renderer.capture_to_dma_buf(&context, size, dma, paint)
+            let copied = if dma.is_some() {
+                let destination = buffer.as_ref().expect("validated capture buffer");
+                // A context failure may leave hardware still writing. Keep
+                // frame.failed/ready deferred until the renderer's proof
+                // tracker releases the actual destination. The callback is
+                // posted to avoid reentrant protocol work during rendering.
+                f.writing.set(true);
+                let deferred = Rc::downgrade(&f);
+                let ev = self.event_loop.clone();
+                let epoch = self.capture_epoch();
+                match renderer.capture_to_buffer(
+                    &context,
+                    size,
+                    destination,
+                    paint,
+                    || {
+                        self.allowed()
+                            && s.active()
+                            && f.authorized(self)
+                            && !f.finished.get()
+                            && self.capture_epoch() == epoch
+                    },
+                    move || {
+                        ev.post(move |_| {
+                            if let Some(f) = deferred.upgrade() {
+                                f.capture_write_completed();
+                            }
+                        });
+                    },
+                ) {
+                    CaptureWriteOutcome::Complete => {
+                        f.capture_write_completed();
+                        true
+                    }
+                    CaptureWriteOutcome::Rejected => {
+                        f.capture_write_completed();
+                        false
+                    }
+                    CaptureWriteOutcome::Revoked => {
+                        f.capture_write_completed();
+                        f.fail(frame::FailureReason::Stopped);
+                        continue;
+                    }
+                    CaptureWriteOutcome::Unproven => {
+                        f.fail(frame::FailureReason::Unknown);
+                        continue;
+                    }
+                }
             } else {
                 let capture = if window {
                     capture_image(renderer, &context, size, true, paint)
@@ -1384,7 +1458,9 @@ impl ImageCaptureManager {
                     f.drawn.borrow_mut().image = capture.image;
                     ok
                 } else {
-                    shm.is_some_and(|b| write_image(b, &capture.image))
+                    buffer
+                        .as_ref()
+                        .is_some_and(|b| write_image(b, &capture.image))
                 }
             };
             if f.finished.get() {

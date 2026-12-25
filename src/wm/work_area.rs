@@ -1,7 +1,10 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use super::types::ScreenEdge;
+use super::{
+    layer_shell::{Margins, reserve},
+    types::ScreenEdge,
+};
 use lawn_toolkit::base::geometry::Rect;
 use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +19,7 @@ struct Zone {
 #[derive(Default)]
 pub struct ExclusiveZones {
     zones: BTreeMap<u64, Zone>,
+    layer_zones: BTreeMap<String, Margins>,
 }
 impl ExclusiveZones {
     pub fn set(
@@ -48,7 +52,7 @@ impl ExclusiveZones {
         self.zones.remove(&token).is_some()
     }
     pub fn is_empty(&self) -> bool {
-        self.zones.is_empty()
+        self.zones.is_empty() && self.layer_zones.is_empty()
     }
     pub fn has_yielding_zone(&self) -> bool {
         self.zones.values().any(|zone| zone.yields_to_maximized)
@@ -56,7 +60,36 @@ impl ExclusiveZones {
     pub fn apply(&self, output: Rect) -> Rect {
         self.apply_output(output, "", true, false)
     }
+    pub fn set_layer_zones(&mut self, zones: BTreeMap<String, Margins>) -> bool {
+        if self.layer_zones == zones {
+            return false;
+        }
+        self.layer_zones = zones;
+        true
+    }
     pub fn apply_output(
+        &self,
+        output: Rect,
+        output_name: &str,
+        primary: bool,
+        maximized: bool,
+    ) -> Rect {
+        let mut area = self.apply_legacy_output(output, output_name, primary, maximized);
+        if let Some(reserved) = self.layer_zones.get(output_name) {
+            for (edge, amount) in [
+                (ScreenEdge::Top, reserved.top),
+                (ScreenEdge::Bottom, reserved.bottom),
+                (ScreenEdge::Left, reserved.left),
+                (ScreenEdge::Right, reserved.right),
+            ] {
+                area = reserve(area, edge, amount).0;
+            }
+        }
+        area
+    }
+    /// Legacy Cutefish struts keep their source max-per-edge/yield semantics.
+    /// Standard layer surfaces then consume the remaining area additively.
+    pub fn apply_legacy_output(
         &self,
         output: Rect,
         output_name: &str,

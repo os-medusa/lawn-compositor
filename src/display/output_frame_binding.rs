@@ -16,7 +16,7 @@ use crate::{
         presentation::PresentationSubmission,
         renderer::{Renderer, TextureUploader},
     },
-    scene::scene::Scene,
+    scene::scene::{Scene, SceneDamageHandle},
     wayland::server_util::now_in_milliseconds,
 };
 use lawn_toolkit::base::signal::{Signal, Subscription};
@@ -74,12 +74,53 @@ impl Default for OutputRenderColor {
     }
 }
 
+struct BoundSceneDamage {
+    handle: SceneDamageHandle,
+    output_id: String,
+    scope: Option<u64>,
+}
+impl BoundSceneDamage {
+    fn reset_if_owned(self) {
+        if let Some(scope) = self.scope {
+            self.handle.forget_output_if_scope(&self.output_id, scope);
+        }
+    }
+}
+
+struct StagedSceneFrame {
+    handle: SceneDamageHandle,
+    output_id: String,
+    scope: u64,
+}
+impl StagedSceneFrame {
+    fn still_owns_tracker(&self) -> bool {
+        self.handle.tracker_scope(&self.output_id) == Some(self.scope)
+    }
+    fn accept(&self, token: u64) {
+        if self.still_owns_tracker() {
+            self.handle.accept_frame(&self.output_id, token);
+        }
+    }
+    fn present(&self, token: u64) {
+        if self.still_owns_tracker() {
+            self.handle.present_frame(&self.output_id, token);
+        }
+    }
+    fn discard(&self, token: u64) {
+        if self.still_owns_tracker() {
+            self.handle.discard_frame(&self.output_id, token);
+        }
+    }
+}
+
 pub struct OutputFrameBinding {
     compositor: SurfaceDispatcher,
     output: WeakDrmOutputRuntime,
     model: RefCell<Output>,
     allocator: Rc<FrameTokens>,
     tokens: RefCell<BTreeMap<u64, u64>>,
+    scene_owner: RefCell<Option<BoundSceneDamage>>,
+    scene_frames: RefCell<BTreeMap<u64, StagedSceneFrame>>,
     subscriptions: RefCell<Vec<Subscription>>,
     pub output_drawn: Signal<(u64, u64)>,
     pub output_presented: Signal<(u64, u64)>,
@@ -105,6 +146,8 @@ impl OutputFrameBinding {
             model: RefCell::new(model),
             allocator,
             tokens: RefCell::default(),
+            scene_owner: RefCell::default(),
+            scene_frames: RefCell::default(),
             subscriptions: RefCell::default(),
             output_drawn: Signal::default(),
             output_presented: Signal::default(),
@@ -161,7 +204,54 @@ impl OutputFrameBinding {
             self.model.replace(previous);
             return Err(error);
         }
+        if previous.name != self.model.borrow().name {
+            if let Some(owner) = self.scene_owner.borrow_mut().take() {
+                owner.reset_if_owned();
+            }
+        }
         Ok(())
+    }
+
+    /// This binding's first use of an output/scene pair establishes a fresh
+    /// output history. Reusing an unchanged binding keeps its buffer debt.
+    fn ensure_scene_owner(&self, scene: &Scene, output_id: &str) -> SceneDamageHandle {
+        let handle = scene.damage_handle();
+        let mut owner = self.scene_owner.borrow_mut();
+        if owner
+            .as_ref()
+            .is_some_and(|old| old.output_id == output_id && old.handle.same_owner(&handle))
+        {
+            return handle;
+        }
+        if let Some(old) = owner.take() {
+            old.reset_if_owned();
+        }
+        handle.forget_output(output_id);
+        *owner = Some(BoundSceneDamage {
+            handle: handle.clone(),
+            output_id: output_id.to_owned(),
+            scope: None,
+        });
+        handle
+    }
+
+    fn record_scene_stage(&self, handle: SceneDamageHandle, output_id: &str, token: u64) {
+        let Some(scope) = handle.tracker_scope(output_id) else {
+            return;
+        };
+        if let Some(owner) = self.scene_owner.borrow_mut().as_mut() {
+            if owner.output_id == output_id && owner.handle.same_owner(&handle) {
+                owner.scope = Some(scope);
+            }
+        }
+        self.scene_frames.borrow_mut().insert(
+            token,
+            StagedSceneFrame {
+                handle,
+                output_id: output_id.to_owned(),
+                scope,
+            },
+        );
     }
 
     /// Original begin-frame decision. Content producer and capture demand
@@ -192,6 +282,7 @@ impl OutputFrameBinding {
             .frame_started()
             .emit(sample_ns as f64 / 1_000_000.);
         let model = self.model.borrow().clone();
+        self.ensure_scene_owner(scene, &model.name);
         let (callbacks, presentation_feedback) = self
             .compositor
             .read(|tree| tree.frame_demands(model.logical_bounds()));
@@ -225,6 +316,9 @@ impl OutputFrameBinding {
         self.tokens.borrow_mut().insert(local_generation, token);
         if let Err(error) = self.compositor.mutate(|tree| work(token, &model, tree)) {
             self.tokens.borrow_mut().remove(&local_generation);
+            if let Some(staged) = self.scene_frames.borrow_mut().remove(&token) {
+                staged.discard(token);
+            }
             let _ = self.compositor.frame_discarded_all(token);
             return Err(error);
         }
@@ -238,6 +332,32 @@ impl OutputFrameBinding {
             tree.frame_submitted_for_output(model.logical_bounds(), token)
         })
     }
+    /// Early direct path has already validated plane geometry and content.
+    /// Stage its scene snapshot while the compositor transaction is held,
+    /// before any deferred edits/callbacks can publish newer damage.
+    pub fn submit_direct_frame(&self, scene: &Scene, local_generation: u64) -> io::Result<u64> {
+        let output = self.model.borrow().name.clone();
+        self.ensure_scene_owner(scene, &output);
+        // A retry after a completed prepare may retain the same global token.
+        // Never observe a newer scene on behalf of an earlier validated image.
+        if let Some(token) = self.tokens.borrow().get(&local_generation).copied() {
+            if self.scene_frames.borrow().contains_key(&token) {
+                return Ok(token);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct frame already prepared without a staged image",
+            ));
+        }
+        self.prepare(local_generation, |token, model, tree| {
+            let context = render_context(model, token);
+            let handle = self.ensure_scene_owner(scene, &context.output_id);
+            scene.stage_scanout(&context);
+            self.record_scene_stage(handle, &context.output_id, token);
+            tree.frame_submitted_for_output(model.logical_bounds(), token);
+        })
+    }
+
     /// Source prepare callback: configure actual output projection/color,
     /// upload surfaces, then submit the global frame token. The output
     /// driver's retry reuses the prepared scene.
@@ -270,7 +390,12 @@ impl OutputFrameBinding {
         color: OutputRenderColor,
         produce: impl FnOnce(&mut SurfaceHierarchy, &mut R),
     ) -> io::Result<u64> {
-        self.prepare(local_generation, |token, model, tree| {
+        let output = self.model.borrow().name.clone();
+        self.ensure_scene_owner(scene, &output);
+        // A direct candidate may already have latched the callback token
+        // before any renderer work. Its composition fallback must upload
+        // resources for that same token rather than allocate a second frame.
+        let prepare_content = |token, model: &Output, tree: &mut SurfaceHierarchy, submit: bool| {
             let mut context = render_context(model, token);
             context.has_hdr_content = color.experimental_hdr_enabled
                 && scene.has_color_managed_content(context.logical_viewport);
@@ -283,11 +408,42 @@ impl OutputFrameBinding {
             renderer.state_mut().frame_time = sample_ns as f64 / 1_000_000.;
             produce(tree, renderer);
             tree.update_surface_textures(renderer, None);
-            tree.frame_submitted_for_output(model.logical_bounds(), token);
-        })
+            if submit {
+                tree.frame_submitted_for_output(model.logical_bounds(), token);
+            }
+        };
+        let existing = self.tokens.borrow().get(&local_generation).copied();
+        if let Some(token) = existing {
+            let model = self.model.borrow().clone();
+            self.compositor
+                .mutate(|tree| prepare_content(token, &model, tree, false))?;
+            Ok(token)
+        } else {
+            self.prepare(local_generation, |token, model, tree| {
+                prepare_content(token, model, tree, true)
+            })
+        }
     }
     pub fn render_scene(&self, scene: &Scene, renderer: &mut dyn Renderer) {
+        let context = renderer.state().output_context().clone();
+        if renderer.state().capturing || !self.owns_frame_token(context.frame) {
+            scene.render(renderer);
+            return;
+        }
+        let handle = self.ensure_scene_owner(scene, &context.output_id);
         scene.render(renderer);
+        self.record_scene_stage(handle, &context.output_id, context.frame);
+    }
+
+    /// Explicit direct-scanout counterpart to render_scene. Called before the
+    /// host attempts KMS acceptance, with the same prepared global token.
+    pub fn stage_direct_scanout(&self, scene: &Scene, context: &OutputRenderContext) {
+        if !self.owns_frame_token(context.frame) {
+            return;
+        }
+        let handle = self.ensure_scene_owner(scene, &context.output_id);
+        scene.stage_scanout(context);
+        self.record_scene_stage(handle, &context.output_id, context.frame);
     }
     pub fn presentation_submitted(&self, submission: &PresentationSubmission) -> io::Result<()> {
         let viewport = self.model.borrow().logical_bounds();
@@ -309,6 +465,9 @@ impl OutputFrameBinding {
             OutputFrameEvent::Drawn { frame, aimed_ns } => {
                 let token = self.tokens.borrow().get(&frame).copied();
                 if let Some(token) = token {
+                    if let Some(staged) = self.scene_frames.borrow().get(&token) {
+                        staged.accept(token);
+                    }
                     let _ = self
                         .compositor
                         .frame_drawn_all(now_in_milliseconds(), token);
@@ -317,6 +476,11 @@ impl OutputFrameBinding {
             }
             OutputFrameEvent::Presented { frame, .. } => {
                 let token = self.tokens.borrow_mut().remove(&frame);
+                if let Some(token) = token {
+                    if let Some(staged) = self.scene_frames.borrow_mut().remove(&token) {
+                        staged.present(token);
+                    }
+                }
                 if token.is_some()
                     && self
                         .output
@@ -330,11 +494,22 @@ impl OutputFrameBinding {
             OutputFrameEvent::Discarded { frame } => {
                 let token = self.tokens.borrow_mut().remove(&frame);
                 if let Some(token) = token {
+                    if let Some(staged) = self.scene_frames.borrow_mut().remove(&token) {
+                        staged.discard(token);
+                    }
                     self.output_discarded.emit(token);
                     let _ = self.compositor.frame_discarded_all(token);
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Drop for OutputFrameBinding {
+    fn drop(&mut self) {
+        if let Some(owner) = self.scene_owner.get_mut().take() {
+            owner.reset_if_owned();
         }
     }
 }

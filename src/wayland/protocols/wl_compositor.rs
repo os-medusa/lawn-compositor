@@ -223,6 +223,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
         match request {
             wl_surface::Request::Destroy => state.check_xdg_surface_destroy(id),
             wl_surface::Request::Attach { buffer, x, y } => {
+                if !state.validate_layer_attach(id, buffer.is_some()) {
+                    return;
+                }
                 let buffer = buffer.as_ref().and_then(|b| state.buffer_from_resource(b));
                 let offset = client_point_to_logical(Point::new(x, y), scale);
                 let _ = state.mutate_surfaces(|tree| {
@@ -321,7 +324,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
                 });
             }
             wl_surface::Request::Commit => {
-                if state.validate_xdg_commit(id) {
+                if state.validate_xdg_commit(id) && state.validate_layer_commit(id) {
                     let _ = state.mutate_surfaces(|tree| tree.commit(id));
                 }
             }

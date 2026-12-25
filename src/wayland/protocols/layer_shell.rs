@@ -1,0 +1,833 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! Standard zwlr_layer_shell_v1 adapter. Keep resources on this Wayland
+//! connection; the existing WindowManager and SurfaceHierarchy own mapping.
+use super::{
+    ProtocolState,
+    wl_output::{OutputId, OutputRegistry},
+    xdg_shell::ParentlessPopupResult,
+};
+use crate::{
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        sub_surface::{SurfaceHierarchy, SurfaceId},
+        surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+    },
+    wayland::{serial_tracker::EventType, server::Server},
+    wm::{
+        layer_shell::{Commit, Handshake, LayerBand, Margins, StateError, reserve},
+        shell_surface::ShellSurface,
+        types::{FocusPolicy, ScreenEdge, WindowRole},
+        window::Window,
+        window_manager::{
+            ManagerObserverId, OutputArea, ShellWindowMetadata, WindowInit, WindowManager,
+        },
+        window_manager_observer::WindowManagerObserver,
+    },
+};
+use lawn_toolkit::base::geometry::{Point, Rect, Size};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    io,
+    rc::{Rc, Weak},
+};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+    Weak as WlWeak,
+    backend::{ClientId, GlobalId},
+};
+
+pub mod protocol {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_protocols::xdg::shell::server::*;
+    use wayland_server;
+    use wayland_server::protocol::*;
+    pub mod __interfaces {
+        use wayland_protocols::xdg::shell::server::__interfaces::*;
+        use wayland_server::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/wlr-layer-shell-unstable-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_server_code!("protocols/wlr-layer-shell-unstable-v1.xml");
+}
+use protocol::{zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as surface};
+// Deliberately expose only v1 (not set_layer/on-demand/exclusive_edge).
+pub const LAYER_SHELL_VERSION: u32 = 1;
+
+#[derive(Clone, Copy)]
+pub struct GlobalData(u64);
+
+pub(super) struct LayerRegistry {
+    manager: Weak<WindowManager>,
+    server: Weak<Server<ProtocolState>>,
+    outputs: OutputRegistry,
+    output_subscription: RefCell<Option<lawn_toolkit::base::signal::Subscription>>,
+    entries: RefCell<Vec<Weak<LayerSurface>>>,
+    observer: Cell<Option<ManagerObserverId>>,
+    reflowing: Cell<bool>,
+    keyboard_owner: Cell<Option<u64>>,
+}
+
+struct ReflowGuard<'a>(&'a Cell<bool>);
+impl Drop for ReflowGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+impl LayerRegistry {
+    fn new(
+        server: &Rc<Server<ProtocolState>>,
+        manager: &Rc<WindowManager>,
+        outputs: OutputRegistry,
+    ) -> Rc<Self> {
+        let this = Rc::new(Self {
+            manager: Rc::downgrade(manager),
+            server: Rc::downgrade(server),
+            outputs,
+            output_subscription: RefCell::new(None),
+            entries: Default::default(),
+            observer: Cell::new(None),
+            reflowing: Cell::new(false),
+            keyboard_owner: Cell::new(None),
+        });
+        let erased: Rc<dyn WindowManagerObserver> = this.clone();
+        this.observer.set(Some(manager.add_observer(&erased)));
+        let weak = Rc::downgrade(&this);
+        let dispatcher = manager.surface_dispatcher();
+        this.output_subscription
+            .replace(Some(this.outputs.on_removed(move |_| {
+                let weak = weak.clone();
+                dispatcher.mutate_when_idle(move |t| {
+                    if let Some(registry) = weak.upgrade() {
+                        registry.reflow(t);
+                    }
+                });
+            })));
+        this
+    }
+    fn entries(&self) -> Vec<Rc<LayerSurface>> {
+        let mut entries = self.entries.borrow_mut();
+        entries.retain(|w| w.strong_count() != 0);
+        entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| !s.closed.get())
+            .collect()
+    }
+    fn reflow(&self, t: &mut SurfaceHierarchy) {
+        if self.reflowing.replace(true) {
+            return;
+        }
+        let _guard = ReflowGuard(&self.reflowing);
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        let outputs = manager.output_areas();
+        let mut entries = self.entries();
+        // Stable within each band; topmost reserving surfaces arrange first.
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.band));
+        for entry in &entries {
+            if entry
+                .output_id
+                .get()
+                .is_some_and(|id| self.outputs.metrics(id).is_none())
+            {
+                entry.close(t);
+                continue;
+            }
+            if entry.output.borrow().is_none() {
+                let target = manager.output_for_new_window();
+                if let Some(output) = outputs
+                    .iter()
+                    .find(|o| o.bounds == target)
+                    .or_else(|| outputs.iter().find(|o| o.primary))
+                    .or_else(|| outputs.first())
+                {
+                    entry.output.replace(Some(output.name.clone()));
+                    entry.output_id.set(self.outputs.id_by_name(&output.name));
+                }
+            }
+            let output = entry.output.borrow().clone();
+            if let Some(name) = output {
+                if outputs.iter().any(|o| o.name == name) {
+                    entry.had_output.set(true);
+                } else if entry.had_output.get() {
+                    if manager
+                        .display_manager()
+                        .is_some_and(|d| d.applied().is_none())
+                        && entry
+                            .output_id
+                            .get()
+                            .is_some_and(|id| self.outputs.metrics(id).is_some())
+                    {
+                        entry.release_mapping(t);
+                    } else {
+                        entry.close(t);
+                    }
+                }
+            }
+        }
+        let mut zones = BTreeMap::new();
+        for output in &outputs {
+            let mut area = manager.layer_base_work_area(output.bounds);
+            if area.is_empty() {
+                continue;
+            }
+            let living: Vec<_> = entries
+                .iter()
+                .filter(|e| {
+                    !e.closed.get()
+                        && e.initialized.get()
+                        && e.output.borrow().as_deref() == Some(output.name.as_str())
+                })
+                .collect();
+            let mut margins = Margins::default();
+            for entry in &living {
+                let Some((edge, amount)) = entry.spec.get().reservation() else {
+                    continue;
+                };
+                entry.arrange(t, &manager, output, area);
+                if entry.host.window().is_some() {
+                    let (remaining, n) = reserve(area, edge, amount);
+                    area = remaining;
+                    match edge {
+                        ScreenEdge::Top => margins.top += n,
+                        ScreenEdge::Bottom => margins.bottom += n,
+                        ScreenEdge::Left => margins.left += n,
+                        ScreenEdge::Right => margins.right += n,
+                    }
+                }
+            }
+            for entry in living {
+                if entry.spec.get().reservation().is_some() {
+                    continue;
+                }
+                let placement = if entry.spec.get().zone == -1 {
+                    output.bounds
+                } else {
+                    area
+                };
+                entry.arrange(t, &manager, output, placement);
+            }
+            if margins != Margins::default() {
+                let name = if manager.display_manager().is_some() {
+                    output.name.clone()
+                } else {
+                    String::new()
+                };
+                zones.insert(name, margins);
+            }
+        }
+        manager.set_layer_zones(t, zones);
+        for entry in &entries {
+            if !entry.closed.get() {
+                entry.host.configure_ready_layer_popups(t);
+            }
+        }
+        // Exclusive focus is separate from ordinary app activation. Never
+        // replace a non-layer grab (lock, picker, popup or input-method owner).
+        let target = entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                !e.closed.get() && e.band >= LayerBand::Top && e.spec.get().exclusive_keyboard
+            })
+            .filter_map(|e| e.host.window().map(|w| (e.band, w)))
+            .max_by_key(|(band, _)| *band)
+            .map(|(_, w)| w);
+        let old = self.keyboard_owner.get();
+        let next = target.as_ref().map(|w| w.id());
+        if old != next && manager.keyboard_grab().is_some_and(|w| Some(w.id()) == old) {
+            manager.release_keyboard_grab(t);
+        }
+        self.keyboard_owner.set(None);
+        if let Some(w) = target {
+            if manager.keyboard_grab().is_none()
+                || manager.keyboard_grab().is_some_and(|g| g.id() == w.id())
+            {
+                manager.set_keyboard_grab(t, &w);
+                if manager.keyboard_grab().is_some_and(|g| g.id() == w.id()) {
+                    self.keyboard_owner.set(Some(w.id()));
+                }
+            }
+        }
+    }
+}
+impl WindowManagerObserver for LayerRegistry {
+    fn on_outputs_changed(&self, t: &mut SurfaceHierarchy) {
+        self.reflow(t);
+    }
+    fn on_exclusive_zones_changed(&self, t: &mut SurfaceHierarchy) {
+        self.reflow(t);
+    }
+    fn on_active_window_changed(&self, t: &mut SurfaceHierarchy, _: Option<&Window>) {
+        self.reflow(t);
+    }
+}
+impl Drop for LayerRegistry {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.upgrade() {
+            if let Some(id) = self.observer.take() {
+                manager.remove_observer(id);
+            }
+            let dispatcher = manager.surface_dispatcher();
+            let owner = self.keyboard_owner.take();
+            dispatcher.mutate_when_idle(move |t| {
+                if manager
+                    .keyboard_grab()
+                    .is_some_and(|w| Some(w.id()) == owner)
+                {
+                    manager.release_keyboard_grab(t);
+                }
+                manager.set_layer_zones(t, BTreeMap::new());
+            });
+        }
+    }
+}
+pub(super) struct LayerSurface {
+    this: Weak<Self>,
+    registry: Weak<LayerRegistry>,
+    dispatcher: SurfaceDispatcher,
+    resource: WlWeak<surface::ZwlrLayerSurfaceV1>,
+    root: Cell<Option<SurfaceId>>,
+    observer: Cell<Option<ObserverId>>,
+    host: Rc<ShellSurface>,
+    band: LayerBand,
+    output: RefCell<Option<String>>,
+    output_id: Cell<Option<OutputId>>,
+    had_output: Cell<bool>,
+    handshake: RefCell<Handshake>,
+    requested: Cell<Option<Commit>>,
+    committed: Cell<Option<Commit>>,
+    committed_generation: Cell<u64>,
+    spec: Cell<crate::wm::layer_shell::LayerSpec>,
+    initialized: Cell<bool>,
+    mapped: Cell<bool>,
+    closed: Cell<bool>,
+}
+impl LayerSurface {
+    fn new(
+        t: &mut SurfaceHierarchy,
+        registry: &Rc<LayerRegistry>,
+        root: SurfaceId,
+        output: Option<(String, OutputId)>,
+        band: LayerBand,
+        resource: &surface::ZwlrLayerSurfaceV1,
+    ) -> Option<Rc<Self>> {
+        let manager = registry.manager.upgrade()?;
+        let dispatcher = manager.surface_dispatcher();
+        let host = ShellSurface::new(t, dispatcher.clone(), &manager, root)?;
+        if !host.set_layer_host(t) {
+            return None;
+        }
+        let this = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
+            registry: Rc::downgrade(registry),
+            dispatcher,
+            resource: resource.downgrade(),
+            root: Cell::new(Some(root)),
+            observer: Cell::new(None),
+            host,
+            band,
+            output: RefCell::new(output.as_ref().map(|(name, _)| name.clone())),
+            output_id: Cell::new(output.as_ref().map(|(_, id)| *id)),
+            had_output: Cell::new(output.is_some()),
+            handshake: RefCell::default(),
+            requested: Cell::default(),
+            committed: Cell::default(),
+            committed_generation: Cell::new(0),
+            spec: Cell::default(),
+            initialized: Cell::new(false),
+            mapped: Cell::new(false),
+            closed: Cell::new(false),
+        });
+        let erased: Rc<dyn SurfaceObserver> = this.clone();
+        this.observer.set(t.add_surface_observer(root, &erased));
+        Some(this)
+    }
+    fn error(&self, err: StateError) {
+        if let Ok(resource) = self.resource.upgrade() {
+            let (code, message) = match err {
+                StateError::InvalidAnchor => (surface::Error::InvalidAnchor, "invalid anchors"),
+                StateError::InvalidSize => (
+                    surface::Error::InvalidSize,
+                    "invalid dimensions or missing opposite anchors",
+                ),
+                StateError::InvalidState => (
+                    surface::Error::InvalidSurfaceState,
+                    "invalid state or buffer before configure acknowledgement",
+                ),
+                StateError::InvalidSerial => (
+                    surface::Error::InvalidSurfaceState,
+                    "unknown or already acknowledged configure",
+                ),
+            };
+            resource.post_error(code, message);
+        }
+    }
+    fn configure(&self, hint: Size) {
+        let mut h = self.handshake.borrow_mut();
+        if h.generation() != self.committed_generation.get() || !h.needs_configure(hint) {
+            return;
+        }
+        let Some(server) = self.registry.upgrade().and_then(|r| r.server.upgrade()) else {
+            return;
+        };
+        let Ok(resource) = self.resource.upgrade() else {
+            return;
+        };
+        let serial = server.serial_tracker().next_serial(EventType::OtherEvent);
+        h.sent_configure(serial, hint);
+        resource.configure(serial, hint.width as u32, hint.height as u32);
+        drop(h);
+        if let Some(client) = resource.client() {
+            let _ = server.flush_client(&client.id());
+        }
+    }
+    fn arrange(
+        &self,
+        t: &mut SurfaceHierarchy,
+        manager: &Rc<WindowManager>,
+        output: &OutputArea,
+        area: Rect,
+    ) {
+        let Some(root) = self.root.get() else {
+            return;
+        };
+        let spec = self.spec.get();
+        let content = self
+            .mapped
+            .get()
+            .then(|| t.surface(root).map(|s| s.content_size()))
+            .flatten()
+            .filter(|s| !s.is_empty());
+        let (bounds, hint) = spec.arrange(area, content);
+        self.configure(hint);
+        // Until a too-large old buffer is replaced after output shrink, do
+        // not let it spill into a neighbouring output. Size is a suggestion.
+        if content.is_none_or(|s| s.width > area.width() || s.height > area.height())
+            || bounds.is_empty()
+        {
+            if self.host.window().is_some() {
+                self.host.unmap_layer_host(t);
+            }
+            return;
+        }
+        let focus = if spec.exclusive_keyboard {
+            FocusPolicy::Normal
+        } else {
+            FocusPolicy::NoFocus
+        };
+        manager.set_shell_metadata(
+            t,
+            root,
+            ShellWindowMetadata {
+                role: WindowRole::Layer,
+                focus_policy: focus,
+                position: bounds.top_left(),
+                has_position: true,
+                output_name: output.name.clone(),
+                protected_from_control: true,
+                ..Default::default()
+            },
+        );
+        let window = if let Some(window) = self.host.window() {
+            window
+        } else {
+            let Some(window) = manager.create_window(
+                t,
+                Some(root),
+                WindowInit {
+                    requested_size: bounds.size(),
+                    output: output.bounds,
+                    focus_policy: focus,
+                    ..Default::default()
+                },
+            ) else {
+                return;
+            };
+            if !self.host.attach_layer_window(t, &window) {
+                manager.destroy_window(t, &window);
+                return;
+            }
+            window
+        };
+        window.set_layer_band(t, self.band);
+        window.set_resizable(false);
+        if window.bounds() != bounds {
+            window.set_bounds(t, bounds);
+        }
+    }
+    fn release_mapping(&self, t: &mut SurfaceHierarchy) {
+        self.host.unmap_layer_host(t);
+        if let Some((registry, root)) = self.registry.upgrade().zip(self.root.get()) {
+            if let Some(manager) = registry.manager.upgrade() {
+                manager.clear_shell_metadata(t, root);
+            }
+        }
+    }
+    fn close(&self, t: &mut SurfaceHierarchy) {
+        if self.closed.replace(true) {
+            return;
+        }
+        self.release_mapping(t);
+        if let Ok(resource) = self.resource.upgrade() {
+            resource.closed();
+        }
+    }
+    fn destroy(&self, t: &mut SurfaceHierarchy) {
+        self.closed.set(true);
+        self.release_mapping(t);
+        if let Some(root) = self.root.take() {
+            if let Some(observer) = self.observer.take() {
+                t.remove_surface_observer(root, observer);
+            }
+        }
+        self.host.shutdown(t);
+        if let Some(registry) = self.registry.upgrade() {
+            registry.reflow(t);
+        }
+    }
+}
+impl SurfaceObserver for LayerSurface {
+    fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+        if self.root.get() == Some(id) {
+            self.destroy(t);
+        }
+    }
+    fn on_surface_commit_requested(
+        &self,
+        _: &mut SurfaceHierarchy,
+        id: SurfaceId,
+    ) -> Option<InstallRoleState> {
+        if self.root.get() != Some(id) || self.closed.get() {
+            return None;
+        }
+        let commit = self.requested.take()?;
+        let weak = self.this.clone();
+        Some(Box::new(move |_, id| {
+            if let Some(this) = weak
+                .upgrade()
+                .filter(|s| s.root.get() == Some(id) && !s.closed.get())
+            {
+                this.committed.set(Some(commit));
+            }
+        }))
+    }
+    fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+        if self.root.get() != Some(id) || self.closed.get() {
+            return;
+        }
+        let Some(commit) = self.committed.take() else {
+            return;
+        };
+        if commit.reset {
+            self.initialized.set(false);
+            self.mapped.set(false);
+            self.release_mapping(t);
+        } else {
+            self.initialized.set(true);
+            self.mapped.set(commit.mapped);
+        }
+        self.committed_generation.set(commit.generation);
+        self.spec.set(commit.spec);
+        if let Some(registry) = self.registry.upgrade() {
+            registry.reflow(t);
+        }
+    }
+}
+impl Drop for LayerSurface {
+    fn drop(&mut self) {
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        let observer = self.observer.take();
+        let host = self.host.clone();
+        let registry = self.registry.clone();
+        self.dispatcher.mutate_when_idle(move |t| {
+            if let Some(observer) = observer {
+                t.remove_surface_observer(root, observer);
+            }
+            host.unmap_layer_host(t);
+            host.shutdown(t);
+            if let Some(registry) = registry.upgrade() {
+                if let Some(manager) = registry.manager.upgrade() {
+                    manager.clear_shell_metadata(t, root);
+                }
+                registry.reflow(t);
+            }
+        });
+    }
+}
+pub fn create_layer_shell_global(
+    server: &Rc<Server<ProtocolState>>,
+    manager: &Rc<WindowManager>,
+) -> io::Result<GlobalId> {
+    let data = server.with_state_mut(|state| {
+        if !state.layer_shell_globals.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "layer-shell registry already exists",
+            ));
+        }
+        state.next_layer_shell_global = state
+            .next_layer_shell_global
+            .checked_add(1)
+            .expect("layer shell identity exhausted");
+        let id = state.next_layer_shell_global;
+        state.layer_shell_globals.insert(
+            id,
+            LayerRegistry::new(server, manager, state.outputs.clone()),
+        );
+        Ok(GlobalData(id))
+    })??;
+    Ok(server
+        .handle()
+        .create_global::<ProtocolState, shell::ZwlrLayerShellV1, _>(LAYER_SHELL_VERSION, data))
+}
+impl GlobalDispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        new: New<shell::ZwlrLayerShellV1>,
+        data: &GlobalData,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        init.init(new, *data);
+    }
+}
+impl Dispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &shell::ZwlrLayerShellV1,
+        request: shell::Request,
+        data: &GlobalData,
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        if let shell::Request::GetLayerSurface {
+            id,
+            surface,
+            output,
+            layer,
+            namespace: _,
+        } = request
+        {
+            let native = init.init(id, ());
+            let band = match layer {
+                WEnum::Value(shell::Layer::Background) => LayerBand::Background,
+                WEnum::Value(shell::Layer::Bottom) => LayerBand::Bottom,
+                WEnum::Value(shell::Layer::Top) => LayerBand::Top,
+                WEnum::Value(shell::Layer::Overlay) => LayerBand::Overlay,
+                _ => {
+                    resource.post_error(shell::Error::InvalidLayer, "invalid layer");
+                    return;
+                }
+            };
+            let Some(root) = state
+                .surface_resources
+                .surface_from_resource(&surface)
+                .filter(|_| surface.client().is_some_and(|c| c.id() == client.id()))
+            else {
+                resource.post_error(
+                    shell::Error::Role,
+                    "surface does not belong to this connection",
+                );
+                return;
+            };
+            if state.surfaces.read(|t| {
+                t.surface(root)
+                    .is_some_and(|s| s.has_contents() || s.has_pending_attached_buffer())
+                    || t.held_commit_count(root) != 0
+            }) {
+                resource.post_error(
+                    shell::Error::AlreadyConstructed,
+                    "surface already has a buffer or held commit",
+                );
+                return;
+            }
+            let invalid_output = output
+                .as_ref()
+                .is_some_and(|o| state.outputs.active_id_from_resource(o).is_none());
+            let output = output.and_then(|output| {
+                state
+                    .outputs
+                    .active_id_from_resource(&output)
+                    .zip(state.outputs.output_name_from_resource(&output))
+                    .map(|(id, name)| (name, id))
+            });
+            let Some(registry) = state.layer_shell_globals.get(&data.0).cloned() else {
+                native.closed();
+                return;
+            };
+            if let Some(Some(binding)) = state
+                .mutate_surfaces(|t| LayerSurface::new(t, &registry, root, output, band, &native))
+            {
+                registry.entries.borrow_mut().push(Rc::downgrade(&binding));
+                if invalid_output {
+                    let _ = state.mutate_surfaces(|t| binding.close(t));
+                }
+                state.layer_surfaces.insert(native.id(), binding);
+            } else {
+                resource.post_error(shell::Error::Role, "surface already has another role");
+            }
+        }
+    }
+}
+impl Dispatch<surface::ZwlrLayerSurfaceV1, ()> for ProtocolState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &surface::ZwlrLayerSurfaceV1,
+        request: surface::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let Some(binding) = state
+            .layer_surfaces
+            .get(&resource.id())
+            .cloned()
+            .filter(|s| !s.closed.get())
+        else {
+            return;
+        };
+        match request {
+            surface::Request::SetSize { width, height } => {
+                let mut h = binding.handshake.borrow_mut();
+                h.pending.width = width;
+                h.pending.height = height;
+            }
+            surface::Request::SetAnchor { anchor } => {
+                if let WEnum::Value(anchor) = anchor {
+                    binding.handshake.borrow_mut().pending.anchors = anchor.bits();
+                } else {
+                    binding.error(StateError::InvalidAnchor);
+                }
+            }
+            surface::Request::SetExclusiveZone { zone } => {
+                binding.handshake.borrow_mut().pending.zone = zone
+            }
+            surface::Request::SetMargin {
+                top,
+                right,
+                bottom,
+                left,
+            } => {
+                binding.handshake.borrow_mut().pending.margin = Margins {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                }
+            }
+            surface::Request::SetKeyboardInteractivity {
+                keyboard_interactivity,
+            } => match keyboard_interactivity {
+                WEnum::Value(surface::KeyboardInteractivity::None) => {
+                    binding.handshake.borrow_mut().pending.exclusive_keyboard = false
+                }
+                WEnum::Value(surface::KeyboardInteractivity::Exclusive) => {
+                    binding.handshake.borrow_mut().pending.exclusive_keyboard = true
+                }
+                _ => resource.post_error(
+                    surface::Error::InvalidKeyboardInteractivity,
+                    "v1 only supports none or exclusive",
+                ),
+            },
+            surface::Request::AckConfigure { serial } => {
+                let result = binding.handshake.borrow_mut().ack(serial);
+                if let Err(err) = result {
+                    binding.error(err);
+                } else if let Some(registry) = binding.registry.upgrade() {
+                    let _ = state.mutate_surfaces(|t| registry.reflow(t));
+                }
+            }
+            surface::Request::GetPopup { popup } => {
+                if !popup.client().is_some_and(|c| c.id() == client.id()) {
+                    binding.error(StateError::InvalidState);
+                    return;
+                }
+                let result = state.adopt_parentless_popup(
+                    &popup,
+                    Some(&binding.host),
+                    Point::default(),
+                    |child, bounds| {
+                        state.mutate_surfaces(|t| child.set_popup(t, &binding.host, bounds))
+                            == Some(true)
+                    },
+                );
+                if matches!(result, ParentlessPopupResult::HasParent) {
+                    binding.error(StateError::InvalidState);
+                }
+            }
+            surface::Request::Destroy => {}
+            _ => resource.post_error(
+                surface::Error::InvalidSurfaceState,
+                "request unsupported at layer-shell v1",
+            ),
+        }
+    }
+    fn destroyed(state: &mut Self, _: ClientId, resource: &surface::ZwlrLayerSurfaceV1, _: &()) {
+        if let Some(binding) = state.layer_surfaces.remove(&resource.id()) {
+            state.surfaces.mutate_when_idle(move |t| binding.destroy(t));
+        }
+    }
+}
+impl ProtocolState {
+    pub(super) fn validate_layer_attach(&self, id: SurfaceId, nonnull: bool) -> bool {
+        let Some(binding) = self
+            .layer_surfaces
+            .values()
+            .find(|s| s.root.get() == Some(id))
+        else {
+            return true;
+        };
+        if binding.closed.get() {
+            return false;
+        }
+        if nonnull && !binding.handshake.borrow().configured() {
+            binding.error(StateError::InvalidState);
+            return false;
+        }
+        true
+    }
+    pub(super) fn validate_layer_commit(&self, id: SurfaceId) -> bool {
+        let Some(binding) = self
+            .layer_surfaces
+            .values()
+            .find(|s| s.root.get() == Some(id))
+        else {
+            return true;
+        };
+        if binding.closed.get() {
+            return false;
+        }
+        let attachment = self
+            .surfaces
+            .read(|t| t.surface(id).and_then(|s| s.pending_attachment()));
+        let result = binding.handshake.borrow_mut().snapshot(attachment);
+        match result {
+            Ok(commit) => {
+                binding.requested.set(Some(commit));
+                true
+            }
+            Err(err) => {
+                binding.error(err);
+                false
+            }
+        }
+    }
+}

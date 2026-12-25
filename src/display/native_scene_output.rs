@@ -26,18 +26,18 @@ use crate::{
     },
     display::{
         display_manager::DisplayManager,
-        display_types::AppliedConfiguration,
+        display_types::{AppliedConfiguration, DisplayRotation},
         output_frame_binding::{FrameTokens, OutputFrameBinding, OutputRenderColor},
     },
     render::{egl_render_target::EglGbmTarget, egl_renderer::EglRenderer, output_scheduler::Time},
     scene::{
-        overlay_candidate::{OverlayPlan, propose_overlays},
+        overlay_candidate::{OverlayPlan, propose_overlays_in_viewport},
         scene::Scene,
     },
 };
 use lawn_toolkit::base::{
     event_loop::EventLoop,
-    geometry::{Point, Size, fuzzy_compare},
+    geometry::{Rect, Size, fuzzy_compare},
 };
 use smithay::reexports::gbm;
 use std::{cell::RefCell, io, os::fd::AsFd, rc::Rc};
@@ -57,17 +57,52 @@ pub fn propose_output_overlays(
         || (color.experimental_hdr_enabled
             && scene.has_color_managed_content(model.logical_bounds()))
         || applied.is_none_or(|applied| {
-            applied.logical_displays.len() != 1
-                || applied.logical_displays[0].destinations.len() != 1
+            // Select the unique logical display owning this physical head.
+            // Other independent desktops do not prevent local promotion;
+            // cloned or ambiguous destination assignments still compose.
+            let mut matching = applied.logical_displays.iter().filter(|logical| {
+                logical
+                    .destinations
+                    .iter()
+                    .any(|physical| physical.value() == model.display_id)
+            });
+            let Some(logical) = matching.next() else {
+                return true;
+            };
+            if matching.next().is_some()
+                || applied.logical_displays.iter().any(|other| {
+                    !std::ptr::eq(other, logical) && other.bounds.intersects(logical.bounds)
+                })
+            {
+                return true;
+            }
+            let [physical] = logical.destinations.as_slice() else {
+                return true;
+            };
+            // A stale output binding must not promote a buffer to a different
+            // physical destination while the topology is being republished.
+            !physical.is_valid()
+                || physical.value() != model.display_id
+                || logical.bounds != model.logical_bounds()
+                || logical.scale != model.scale
+                || logical.rotation != DisplayRotation::Normal
         })
+        || size != model.pixel_size
+        || model.logical_size() != model.scale.logical_size(size)
+        || (!model.native_content_rect.is_empty() && model.native_content_rect != Rect::from(size))
         || capture_pending
-        || model.position != Point::default()
         || model.transform != OutputTransform::Normal
         || !fuzzy_compare(model.render_scale, model.scale.value())
     {
         return OverlayPlan::default();
     }
-    propose_overlays(scene.root(), size, max_overlays, model.scale.value())
+    propose_overlays_in_viewport(
+        scene.root(),
+        model.logical_bounds(),
+        size,
+        max_overlays,
+        model.scale.value(),
+    )
 }
 
 /// Source runtime dependencies shared between every output of the same

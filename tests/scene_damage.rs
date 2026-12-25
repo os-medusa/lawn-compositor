@@ -1182,3 +1182,135 @@ fn scene_outputs_use_separate_stable_backdrop_scopes() {
     assert_eq!(renderer.state.backdrop_scope, 0);
     assert!(!scene.has_damage(&left) && !scene.has_damage(&right));
 }
+
+#[test]
+fn display_damage_debt_survives_discarded_and_queued_frames_without_spanning_gaps() {
+    let _lock = lock();
+    let scene = Scene::default();
+    scene.set_size(Size::new(400, 300));
+    let node = add(scene.root(), r(0, 0, 400, 300));
+    let mut renderer = Recorder::default();
+    let mut context = OutputRenderContext {
+        output_id: "queued-output".into(),
+        logical_viewport: r(0, 0, 400, 300),
+        frame: 1,
+        ..Default::default()
+    };
+    renderer.set_output_context(context.clone());
+    scene.render(&mut renderer);
+    assert!(scene.has_damage(&context));
+    assert!(scene.accept_frame(&context.output_id, 1));
+    assert!(!scene.has_damage(&context));
+    assert!(scene.present_frame(&context.output_id, 1));
+    let a = r(10, 20, 2, 3);
+    let b = r(350, 250, 2, 3);
+    node.with(|node| node.notify_damage(&region(a)));
+    context.frame = 2;
+    renderer.set_output_context(context.clone());
+    scene.render(&mut renderer);
+    assert_eq!(*renderer.damage.last().unwrap(), region(a));
+    assert!(scene.accept_frame(&context.output_id, 2));
+    assert!(!scene.has_damage(&context));
+    node.with(|node| node.notify_damage(&region(b)));
+    context.frame = 3;
+    renderer.set_output_context(context.clone());
+    scene.render(&mut renderer);
+    let debt = region(a).united(&region(b));
+    assert_eq!(*renderer.damage.last().unwrap(), debt);
+    assert!(!debt.intersects_rect(r(100, 100, 10, 10)));
+    assert!(scene.accept_frame(&context.output_id, 3));
+    assert!(scene.discard_frame(&context.output_id, 2));
+    assert!(!scene.has_damage(&context)); // newer accepted image covers both
+    assert!(scene.discard_frame(&context.output_id, 3));
+    assert!(scene.has_damage(&context));
+    assert!(!scene.present_frame(&context.output_id, 2)); // stale page flip
+    context.frame = 4;
+    renderer.set_output_context(context.clone());
+    scene.render(&mut renderer);
+    assert_eq!(*renderer.damage.last().unwrap(), debt);
+    assert!(scene.accept_frame(&context.output_id, 4));
+    assert!(scene.present_frame(&context.output_id, 4));
+    assert!(!scene.has_damage(&context));
+}
+
+#[test]
+fn older_presentation_does_not_pay_newer_debt_and_direct_scanout_can_settle_it() {
+    let _lock = lock();
+    let scene = Scene::default();
+    scene.set_size(Size::new(200, 100));
+    let node = add(scene.root(), r(0, 0, 200, 100));
+    let mut context = OutputRenderContext {
+        output_id: "scanout".into(),
+        logical_viewport: r(0, 0, 200, 100),
+        frame: 20,
+        ..Default::default()
+    };
+    scene.stage_scanout(&context);
+    assert!(scene.accept_frame(&context.output_id, 20));
+    node.with(|node| node.notify_damage(&region(r(5, 5, 5, 5))));
+    context.frame = 21;
+    scene.stage_scanout(&context);
+    assert!(scene.present_frame(&context.output_id, 20));
+    assert!(scene.has_damage(&context)); // 21 did not present
+    assert!(scene.discard_frame(&context.output_id, 21));
+    assert!(scene.has_damage(&context));
+    context.frame = 22;
+    scene.stage_scanout(&context);
+    assert!(scene.accept_frame(&context.output_id, 22));
+    assert!(scene.present_frame(&context.output_id, 22));
+    assert!(!scene.has_damage(&context));
+    let other = OutputRenderContext {
+        output_id: "other".into(),
+        ..context.clone()
+    };
+    assert!(scene.has_damage(&other));
+    scene.forget_output(&context.output_id);
+    assert!(scene.has_damage(&context));
+}
+
+#[test]
+fn spanning_surface_covered_only_on_one_output_has_feedback_only_on_other() {
+    let _lock = lock();
+    let scene = Scene::default();
+    scene.set_size(Size::new(200, 100));
+    let mut contents = Vec::new();
+    for (geometry, opaque) in [(r(80, 10, 100, 80), false), (r(0, 0, 100, 100), true)] {
+        let node = SurfaceNode::create("spanning");
+        node.set_geometry(geometry);
+        SurfaceNode::set_texture(
+            &node,
+            Some(SurfaceTexture::Texture(Rc::new(TestTexture {
+                size: geometry.size(),
+                ..Default::default()
+            }))),
+        );
+        SurfaceNode::set_opaque(&node, opaque);
+        let content = Rc::new(PresentationContent::default());
+        node.behavior::<SurfaceNode>()
+            .unwrap()
+            .set_presentation_content(Some(content.clone()));
+        contents.push(content);
+        scene.root().add_child(node).unwrap();
+    }
+    let mut renderer = Recorder::default();
+    renderer.set_output_context(OutputRenderContext {
+        output_id: "left".into(),
+        logical_viewport: r(0, 0, 100, 100),
+        ..Default::default()
+    });
+    renderer.state.presentation_submission = Some(PresentationSubmission::default());
+    scene.render(&mut renderer);
+    let left = renderer.state.presentation_submission.as_ref().unwrap();
+    assert!(!left.contains(Some(&contents[0])));
+    assert!(left.contains(Some(&contents[1])));
+    renderer.set_output_context(OutputRenderContext {
+        output_id: "right".into(),
+        logical_viewport: r(100, 0, 100, 100),
+        ..Default::default()
+    });
+    renderer.state.presentation_submission = Some(PresentationSubmission::default());
+    scene.render(&mut renderer);
+    let right = renderer.state.presentation_submission.as_ref().unwrap();
+    assert!(right.contains(Some(&contents[0])));
+    assert!(!right.contains(Some(&contents[1])));
+}

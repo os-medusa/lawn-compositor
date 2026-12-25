@@ -207,3 +207,61 @@ fn fence_signalled_between_commit_and_watch_registration_is_not_lost() {
     assert!(dispatcher.read(|t| t.surface(s).unwrap().has_contents()));
     assert_eq!(dispatcher.watch_count(), 0);
 }
+
+#[test]
+fn multi_fence_waits_for_every_dependency_and_registers_every_fd() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (reader_a, mut writer_a) = UnixStream::pair().unwrap();
+    let (reader_b, mut writer_b) = UnixStream::pair().unwrap();
+    let id = dispatcher
+        .mutate(|t| {
+            let id = t.create_surface();
+            attach(t, id, &b);
+            t.surface_mut(id)
+                .unwrap()
+                .set_acquire_fence(SyncFence::merge(vec![
+                    SyncFence::new(reader_a.into()),
+                    SyncFence::new(reader_b.into()),
+                ]));
+            t.commit(id);
+            id
+        })
+        .unwrap();
+    assert_eq!(dispatcher.watch_count(), 2);
+    writer_a.write_all(&[1]).unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert!(!dispatcher.read(|t| t.surface(id).unwrap().has_contents()));
+    assert_eq!(dispatcher.watch_count(), 1);
+    writer_b.write_all(&[1]).unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert!(dispatcher.read(|t| t.surface(id).unwrap().has_contents()));
+    assert_eq!(dispatcher.watch_count(), 0);
+}
+
+#[test]
+fn errored_pending_fence_does_not_apply_content_or_block_next_commit() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let a = buffer();
+    let b = buffer();
+    let (id, writer) = dispatcher
+        .mutate(|t| {
+            let id = t.create_surface();
+            let writer = fenced(t, id, &a);
+            attach(t, id, &b);
+            t.commit(id);
+            (id, writer)
+        })
+        .unwrap();
+    assert!(!dispatcher.read(|t| t.surface(id).unwrap().has_contents()));
+    drop(writer); // strict HUP failure, never positive completion
+    main.event_loop().dispatch().unwrap();
+    dispatcher.read(|t| {
+        assert_eq!(t.held_commit_count(id), 0);
+        assert!(Rc::ptr_eq(&t.surface(id).unwrap().buffer().unwrap(), &b));
+    });
+    assert_eq!(a.buffer().attach_count(), 0);
+    assert_eq!(dispatcher.watch_count(), 0);
+}

@@ -155,10 +155,13 @@ impl SyncobjTimeline for DrmSyncobj {
                 .fd;
             native::owned_export(raw).map(SyncFence::new)
         };
-        export().unwrap_or_default()
+        export().unwrap_or_else(SyncFence::uncertain)
     }
     fn signal(&self, point: u64, fence: &SyncFence) -> bool {
         let Some(fd) = fence.fd() else {
+            if !fence.is_signaled() {
+                return false;
+            }
             return drm_ffi::syncobj::timeline_signal(
                 self.native.fd.as_fd(),
                 &[self.native.handle],

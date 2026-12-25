@@ -5955,7 +5955,7 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
     let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
     let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
     let core = register_core_globals(&server, &seat, &input, &manager).unwrap();
-    assert_eq!(core.globals.len(), 30);
+    assert_eq!(core.globals.len(), 31); // includes native layer-shell v1
     let f = Fixture {
         main,
         server,
@@ -6054,6 +6054,7 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
                 ("wl_data_device_manager", 3),
                 ("xdg_activation_v1", 1),
                 ("xdg_wm_base", 6),
+                ("zwlr_layer_shell_v1", 1),
                 ("zxdg_decoration_manager_v1", 1),
                 ("xdg_wm_dialog_v1", 1),
                 ("zxdg_exporter_v2", 1),

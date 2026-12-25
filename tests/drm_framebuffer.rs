@@ -188,8 +188,15 @@ impl DrmFramebufferDevice for FakeDevice {
             return None;
         }
         if request.out_fence_property().is_some() {
-            let (fd, _peer) = UnixStream::pair().unwrap();
-            Some(SyncFence::new(fd.into()))
+            // The controlled recording KMS device models a completed
+            // out-fence. Dropping a socket peer would model POLLHUP/failure,
+            // not successful completion, under strict fence validation.
+            let fd = rustix::event::eventfd(
+                1,
+                rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+            )
+            .unwrap();
+            Some(SyncFence::new(fd))
         } else {
             Some(SyncFence::default())
         }
@@ -677,6 +684,48 @@ fn controller_plane_counts_and_fullscreen_candidate() {
     ));
     assert_eq!(tests(&device).len(), 1);
 }
+#[test]
+fn validated_plane_reserves_storage_until_rejection_or_accepted_handoff() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device), config(0));
+    let plan = primary_candidate(XRGB, 0);
+    let buffer = &plan.primary.as_ref().unwrap().buffer;
+    buffer.buffer().on_attach(false);
+    let planes = ctl.validate(&plan, &composed(55), 0);
+    assert!(planes[0].is_direct_scanout());
+    buffer.buffer().on_detach(false); // e.g. deferred cleanup during callback latching
+    assert!(!buffer.buffer().is_released());
+    drop(planes); // no real commit, no GPU/KMS read to retire
+    assert!(buffer.buffer().is_released());
+
+    buffer.buffer().on_attach(false);
+    let planes = ctl.validate(&plan, &composed(55), 0);
+    buffer.buffer().on_detach(false);
+    let frame = SubmittedFrame::accepted(1, planes, PresentationSubmission::default(), None, false);
+    assert!(frame.planes()[0].reservation.is_none());
+    assert!(!buffer.buffer().is_released());
+    let mut frames = OutputFrames::default();
+    frames.modeset_committed(frame);
+    frames.release_scanout_buffers(); // explicit modeled teardown proof
+    assert!(buffer.buffer().is_released());
+}
+
+#[test]
+fn controller_rejects_failed_single_fd_at_validation_and_before_real_commit() {
+    let device = FakeDevice::new(vec![Some(7)]);
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(0));
+    let mut plan = primary_candidate(XRGB, 0);
+    let (reader, writer) = UnixStream::pair().unwrap();
+    plan.primary.as_mut().unwrap().acquire_fence = SyncFence::new(reader.into());
+    let planes = ctl.validate(&plan, &composed(55), 0);
+    assert!(planes[0].is_direct_scanout());
+    drop(writer); // valid fd, failed dependency -- not "no fence"
+    assert!(!ctl.commit(&planes, false, Some(1), 0, None, false, None));
+    assert!(commits(&device).is_empty());
+    assert!(!ctl.validate(&plan, &composed(55), 0)[0].is_direct_scanout());
+    assert_eq!(tests(&device).len(), 1);
+}
+
 #[test]
 fn controller_unsupported_format_never_imports_and_unsupported_modifier_never_tests() {
     let device = FakeDevice::new(vec![Some(7)]);
@@ -2781,6 +2830,7 @@ fn output_driver_resume_retains_pending_and_old_token_independent() {
     assert_eq!(f.host.drawn, before);
     let fresh = f.driver.token_for_frame(3).unwrap();
     assert_ne!(old, fresh);
+    assert!(f.driver.token_for_frame(2).is_none());
     f.send(fresh, 3);
     f.send(old, 2);
     assert_eq!(f.driver.frames().scanout_frame(), Some(2)); // retained storage
@@ -5734,7 +5784,7 @@ fn source_failed_test_only_retains_old_output_and_releases_candidate_mode_blob()
 }
 
 #[test]
-fn source_reprobe_retires_unchanged_sdr_without_modeset_and_rejects_late_flip() {
+fn source_reprobe_retains_composited_storage_until_confirmed_disable_and_rejects_late_flip() {
     let mut f = OutputFixture::new(true, true);
     f.enable();
     f.flip(1, 1);
@@ -5743,8 +5793,13 @@ fn source_reprobe_retires_unchanged_sdr_without_modeset_and_rejects_late_flip() 
     assert_eq!(f.driver.frames().pending_frame(), Some(2));
     let old_token = commits(&f.device).last().unwrap().2;
     let before = commits(&f.device).len();
+    // The unchanged route still reads the local composited frame. A
+    // failed disable cannot release its owner, even on a keep-route plan.
+    f.device.real_results.borrow_mut().push_back(false);
+    assert!(!f.driver.retire_for_reprobe(true, true));
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
     assert!(f.driver.retire_for_reprobe(true, true));
-    assert_eq!(commits(&f.device).len(), before);
+    assert_eq!(commits(&f.device).len(), before + 2);
     assert!(!f.driver.enabled());
     assert!(f.driver.frames().scanout_frame().is_none());
     assert!(f.driver.frames().pending_frame().is_none());
@@ -6167,4 +6222,222 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
     owner.shutdown();
     restricted.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(temp);
+}
+
+#[test]
+fn output_double_drop_never_signals_client_read_after_unconfirmed_retirement() {
+    let buffer = acquired_client();
+    let releases = Rc::new(RefCell::new(Vec::new()));
+    buffer
+        .buffer()
+        .add_release(Rc::new(ReleaseRecord(releases.clone())));
+    let legacy = Rc::new(Cell::new(0));
+    buffer.buffer().set_release_callback({
+        let legacy = legacy.clone();
+        move || legacy.set(legacy.get() + 1)
+    });
+    {
+        let mut frames = OutputFrames::default();
+        frames.modeset_committed(submitted(1, &buffer));
+        buffer.buffer().on_detach(false);
+        assert!(!buffer.buffer().is_released());
+    }
+    assert!(releases.borrow().is_empty());
+    assert_eq!(legacy.get(), 0);
+    assert!(!buffer.buffer().is_released());
+}
+
+#[test]
+fn output_confirmed_disable_retires_old_token_and_new_route_has_no_stale_timeout() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    let old = f.driver.token_for_frame(1).unwrap();
+    f.driver.take_events();
+    f.driver.disable();
+    assert!(f.driver.token_for_frame(1).is_none());
+    assert!(f.driver.flip_timeout_deadline().is_none());
+    f.enable();
+    let new = f.driver.token_for_frame(2).unwrap();
+    assert_ne!(old, new);
+    f.send(new, 4);
+    assert!(f.driver.flip_timeout_deadline().is_none());
+    f.driver.take_events();
+    f.send(old, 5);
+    assert!(f.driver.take_events().is_empty());
+    assert!(f.driver.flip_timeout_deadline().is_none());
+}
+
+#[test]
+fn output_blocked_resume_draws_fresh_instead_of_reasserting_old_client_scanout() {
+    let mut f = OutputFixture::new(true, true);
+    f.host.direct = Some(buffer(XRGB, 0, 1));
+    f.enable();
+    f.flip(1, 1);
+    assert!(f.driver.frames().shows_client_buffer());
+    f.driver.set_secure_scanout(true);
+    f.session_active.set(false);
+    f.driver.disable();
+    let drawn = f.host.drawn;
+    assert!(f.driver.frames().shows_client_buffer());
+    f.session_active.set(true);
+    f.enable();
+    assert!(f.host.drawn > drawn);
+    assert!(!f.driver.frames().shows_client_buffer());
+}
+
+#[test]
+fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            scene_output_host::{
+                CompositedTarget, SceneDrawCallbacks, SceneDrawSettings, SceneOutputDrawHost,
+            },
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{
+            fence_watch::SurfaceDispatcher,
+            output::{Output, OutputView},
+        },
+        display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        render::{
+            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+        },
+        scene::{overlay_candidate::propose_overlays, scene::Scene},
+    };
+    use lawn_toolkit::base::geometry::Point;
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct CountingTarget {
+        target: Rc<RefCell<EglRenderTarget>>,
+        begins: Rc<Cell<usize>>,
+    }
+    impl CompositedTarget for CountingTarget {
+        fn begin(&mut self, r: &mut EglRenderer) -> bool {
+            self.begins.set(self.begins.get() + 1);
+            r.begin_frame(self.target.clone())
+        }
+        fn finish(&mut self, r: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            let ok = r.end_frame(&self.target);
+            (
+                ok,
+                ok.then(|| CompositedBuffer {
+                    primary: composed(55),
+                    storage: Box::new(Storage),
+                }),
+            )
+        }
+    }
+
+    // Real software EGL target for ordinary composition. Plane TEST_ONLY and
+    // submission use the same recording atomic device as the native fixtures.
+    let main = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(SIZE);
+    let tree = SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let model = Output {
+        name: "direct-test".into(),
+        display_id: "direct-test".into(),
+        pixel_size: SIZE,
+        ..Default::default()
+    };
+    let id = tree
+        .mutate(|tree| {
+            tree.set_output_views(vec![OutputView {
+                id: model.display_id.clone(),
+                wayland_name: model.name.clone(),
+                scale: model.scale,
+                bounds: model.logical_bounds(),
+            }]);
+            tree.create_surface()
+        })
+        .unwrap();
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(egl.clone())));
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+    ));
+    let begins = Rc::new(Cell::new(0));
+    let slot = Rc::new(RefCell::new(None));
+    let (f, binding) = NativeRuntimeFixture::new_with(main, config(0), |driver, loop_| {
+        let host = SceneOutputDrawHost::new(
+            renderer,
+            CountingTarget {
+                target,
+                begins: begins.clone(),
+            },
+            scene.clone(),
+            slot.clone(),
+            Rc::new(SceneDrawSettings::default()),
+            SceneDrawCallbacks {
+                scanout_planner: Some(Rc::new({
+                    let scene = scene.clone();
+                    move |size, max, _| propose_overlays(scene.root(), size, max, 1.)
+                })),
+                ..Default::default()
+            },
+        );
+        let runtime = DrmOutputRuntime::new(driver, host, loop_);
+        let binding = OutputFrameBinding::new(
+            tree.clone(),
+            &runtime,
+            model,
+            Rc::new(FrameTokens::default()),
+            false,
+        )
+        .unwrap();
+        slot.replace(Some(binding.clone()));
+        (runtime, binding)
+    });
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    assert_eq!(begins.get(), 1);
+    // The client buffer is committed before any EGL upload. Direct scanout
+    // must use the committed plane, not consume a composited EGL swap first.
+    let client = buffer(XRGB, 0, 1);
+    let feedback = Rc::new(RefCell::new(Vec::new()));
+    tree.mutate(|tree| {
+        let surface = tree.surface_mut(id).unwrap();
+        surface.attach(Some(&client), Point::default());
+        // TextureDevice's synthetic Texture uses the conservative RGBA
+        // default even for XRGB DMA-BUF attributes. Supply the client
+        // opaque-region commitment required for fullscreen promotion.
+        surface.set_opaque_region(&lawn_toolkit::base::region::Region::from(Rect::from(SIZE)));
+        surface.request_presentation_callback({
+            let feedback = feedback.clone();
+            move |result| feedback.borrow_mut().push(result.clone())
+        });
+        tree.commit(id);
+    })
+    .unwrap();
+    assert!(
+        propose_overlays(scene.root(), SIZE, 0, 1.).has_direct_scanout(),
+        "the committed fullscreen surface must be eligible before EGL upload"
+    );
+    f.drive_to_commit(2);
+    assert_eq!(begins.get(), 1);
+    assert!(
+        f.runtime
+            .inspect(|d| d.frames().retained_planes().unwrap()[0].is_direct_scanout())
+            .unwrap()
+    );
+    f.flip(2, 2);
+    assert_eq!(feedback.borrow().len(), 1);
+    assert!(feedback.borrow()[0].valid());
+    assert_ne!(
+        feedback.borrow()[0].flags & PresentationResult::ZERO_COPY,
+        0
+    );
+    assert!(!binding.begin_frame(&scene, monotonic_now(), false, false));
+
+    // Leaving direct scanout cannot reuse the older EGL contents as if they
+    // had just been displayed. The first composed frame reacquires target.
+    tree.mutate(|tree| {
+        tree.surface_mut(id).unwrap().attach(None, Point::default());
+        tree.commit(id);
+    })
+    .unwrap();
+    f.drive_to_commit(3);
+    assert_eq!(begins.get(), 2);
+    f.flip(3, 3);
 }

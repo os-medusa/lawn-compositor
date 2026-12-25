@@ -648,3 +648,40 @@ fn actual_native_clock_matches_monotonic_and_invalid_period_rejected() {
     assert!(!s.set_period(0));
     assert_eq!(s.period(), PERIOD);
 }
+
+#[test]
+fn boost_pressure_requires_measured_punctual_compositor_deadline_miss() {
+    fn proposed(compositor: bool, measured: bool, late: bool, actual_miss: bool) -> bool {
+        let mut f = Fixture::new();
+        f.establish_vblank();
+        f.request();
+        f.due();
+        if late {
+            f.advance(2 * MS);
+        }
+        let frame = f.s.begin();
+        assert_ne!(frame, 0);
+        assert!(f.s.submitted_with_compositor_work(frame, compositor));
+        let aimed = f.s.frame_time() + PERIOD;
+        f.at(if actual_miss { aimed + PERIOD } else { aimed });
+        if measured {
+            let end = if actual_miss {
+                aimed + PERIOD / 4
+            } else {
+                aimed - MS
+            };
+            f.s.drawn(frame, end);
+        }
+        assert!(!f.s.compositor_deadline_pressure(frame.wrapping_add(1), Some(f.now.get())));
+        assert!(!f.s.compositor_deadline_pressure(frame, None));
+        let pressure = f.s.compositor_deadline_pressure(frame, Some(f.now.get()));
+        assert!(f.s.complete(frame, Some(f.now.get())));
+        assert!(!f.s.compositor_deadline_pressure(frame, Some(f.now.get())));
+        pressure
+    }
+    assert!(proposed(true, true, false, true));
+    assert!(!proposed(false, true, false, true));
+    assert!(!proposed(true, false, false, true));
+    assert!(!proposed(true, true, true, true));
+    assert!(!proposed(true, true, false, false));
+}

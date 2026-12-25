@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Original SurfaceNode texture ownership, blur regions and draw ordering.
-//! Actual EGL texture/scanout imports and SurfaceHierarchy attachment follow.
+//! Committed attachment facts are independent of the sampler cache.
 use super::{
     node::{Content, Node, NodeView},
     node_behavior::NodeBehavior,
 };
 use crate::{
-    compositor::{dmabuf_buffer::ImportedTexture, surface::SurfaceBuffer},
+    compositor::{dmabuf_buffer::PreparedSample, surface::SurfaceBuffer},
     render::{
         color_description::ColorDescription,
         glass::{BackdropItem, GlassParams, samples_alike},
@@ -36,16 +36,32 @@ use std::{
 /// texture; the draw call sees the real underlying texture.
 #[derive(Clone)]
 pub enum SurfaceTexture {
+    /// Shared shell/producer storage: never overwrite this via a SHM upload.
     Texture(Rc<dyn Texture>),
-    Imported(Rc<ImportedTexture>),
+    /// Private upload backing owned by this node.
+    Copied(Rc<dyn Texture>),
+    Imported(Rc<PreparedSample>),
 }
 impl SurfaceTexture {
     pub fn texture(&self) -> &dyn Texture {
         match self {
-            Self::Texture(texture) => texture.as_ref(),
+            Self::Texture(texture) | Self::Copied(texture) => texture.as_ref(),
             Self::Imported(imported) => imported.texture(),
         }
     }
+}
+
+/// Facts of the last *applied* wl_surface attachment, never the pending or
+/// merely cached subsurface state. Copied storage need not be kept alive to
+/// block an occluded plane. A scanout-capable buffer keeps its own acquire
+/// dependency even if another surface attaches that same wl_buffer again.
+enum CommittedBufferView {
+    Empty,
+    Composited,
+    Scanout {
+        buffer: Rc<dyn SurfaceBuffer>,
+        acquire: Rc<SyncFence>,
+    },
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -71,8 +87,9 @@ pub struct ContentGlass {
 }
 pub struct SurfaceNode {
     texture: RefCell<Option<SurfaceTexture>>,
-    scanout: RefCell<Option<Rc<dyn SurfaceBuffer>>>,
-    acquire_fence: RefCell<Rc<SyncFence>>,
+    committed: RefCell<Option<CommittedBufferView>>,
+    sample_ready: Cell<bool>,
+    last_sample_present: Cell<bool>,
     presentation: RefCell<Option<Rc<PresentationContent>>>,
     mapping: RefCell<AffineTransform>,
     color: Cell<ColorDescription>,
@@ -92,8 +109,9 @@ impl SurfaceNode {
     pub fn create(name: impl Into<String>) -> Node {
         let behavior = Rc::new(Self {
             texture: RefCell::default(),
-            scanout: RefCell::default(),
-            acquire_fence: RefCell::new(Rc::new(SyncFence::default())),
+            committed: RefCell::default(),
+            sample_ready: Cell::new(false),
+            last_sample_present: Cell::new(false),
             presentation: RefCell::default(),
             mapping: RefCell::default(),
             color: Cell::default(),
@@ -118,13 +136,19 @@ impl SurfaceNode {
         node
     }
     pub fn texture(&self) -> Option<SurfaceTexture> {
-        self.texture.borrow().clone()
+        if self.sample_ready.get() {
+            self.texture.borrow().clone()
+        } else {
+            None
+        }
     }
     pub fn set_texture(node: &NodeView, texture: Option<SurfaceTexture>) {
         let Some(s) = node.behavior::<Self>() else {
             return;
         };
-        let changed = s.texture.borrow().is_some() != texture.is_some();
+        // Retiring the previous generation at commit must not turn every tiny
+        // DMA-BUF update into a full-node invalidation.
+        let changed = s.last_sample_present.replace(texture.is_some()) != texture.is_some();
         if let Some(texture) = &texture {
             texture
                 .texture()
@@ -132,15 +156,21 @@ impl SurfaceNode {
                 .content_opaque
                 .set(s.opaque.get());
         }
-        *s.texture.borrow_mut() = texture;
+        s.sample_ready.set(texture.is_some());
+        let previous = s.texture.replace(texture);
+        drop(previous);
         if changed {
             node.notify_changed();
         }
     }
     pub fn take_texture(node: &NodeView) -> Option<SurfaceTexture> {
         let s = node.behavior::<Self>()?;
+        let texture = s.texture();
+        s.texture.borrow_mut().take();
+        s.sample_ready.set(false);
+        s.last_sample_present.set(false);
         node.notify_changed();
-        s.texture.borrow_mut().take()
+        texture
     }
     pub fn texture_mapping(&self) -> AffineTransform {
         self.mapping.borrow().clone()
@@ -161,18 +191,64 @@ impl SurfaceNode {
         let previous = self.presentation.replace(content);
         drop(previous);
     }
-    pub fn set_acquire_fence(&self, fence: SyncFence) {
-        *self.acquire_fence.borrow_mut() = Rc::new(fence);
+    /// Called exactly once per applied attachment. Do not hold all SHM
+    /// wl_buffers here: their copy/release is governed by UploadBuffer.
+    pub fn commit_buffer(&self, buffer: Option<Rc<dyn SurfaceBuffer>>) {
+        let view = match buffer {
+            None => CommittedBufferView::Empty,
+            Some(buffer) if buffer.scanout_buffer().is_some() => {
+                let acquire = buffer.buffer().acquire_fence();
+                CommittedBufferView::Scanout { buffer, acquire }
+            }
+            Some(_) => CommittedBufferView::Composited,
+        };
+        let detached = matches!(view, CommittedBufferView::Empty);
+        let previous = self.committed.replace(Some(view));
+        drop(previous);
+        // Never paint a previous client attachment during capture or fallback.
+        // A private copied allocation may still be reused by the next upload.
+        self.sample_ready.set(false);
+        if detached || !matches!(*self.texture.borrow(), Some(SurfaceTexture::Copied(_))) {
+            let previous = self.texture.borrow_mut().take();
+            drop(previous);
+        }
     }
-    pub fn acquire_fence(&self) -> Rc<SyncFence> {
-        self.acquire_fence.borrow().clone()
+    pub fn scanout_view(&self) -> Option<(Rc<dyn SurfaceBuffer>, Rc<SyncFence>)> {
+        match self.committed.borrow().as_ref()? {
+            CommittedBufferView::Scanout { buffer, acquire } => {
+                Some((buffer.clone(), acquire.clone()))
+            }
+            _ => None,
+        }
     }
     pub fn scanout_buffer(&self) -> Option<Rc<dyn SurfaceBuffer>> {
-        self.scanout.borrow().clone()
+        self.scanout_view().map(|(buffer, _)| buffer)
     }
-    pub fn set_scanout_buffer(&self, buffer: Option<Rc<dyn SurfaceBuffer>>) {
-        // Only original DMA-BUF-backed buffers have scanout attributes.
-        *self.scanout.borrow_mut() = buffer.filter(|b| b.scanout_buffer().is_some());
+    /// Plane planning must see every new SHM/shared surface above the
+    /// candidate, even when its texture has never been uploaded. Non-protocol
+    /// nodes (e.g. drag snapshots) are still described by their texture.
+    pub(super) fn committed_content(&self) -> Content {
+        let has_content = match self.committed.borrow().as_ref() {
+            Some(CommittedBufferView::Empty) => false,
+            Some(_) => true,
+            None => self.texture().is_some(),
+        };
+        self.classify_content(has_content)
+    }
+    pub(crate) fn reusable_copy(&self) -> Option<SurfaceTexture> {
+        match self.texture.borrow().as_ref() {
+            Some(SurfaceTexture::Copied(texture)) => Some(SurfaceTexture::Copied(texture.clone())),
+            _ => None,
+        }
+    }
+    fn classify_content(&self, has_content: bool) -> Content {
+        if !has_content {
+            Content::None
+        } else if !self.has_background_blur() && self.is_opaque() && self.alpha() >= 1.0 {
+            Content::Opaque
+        } else {
+            Content::Translucent
+        }
     }
     pub fn alpha(&self) -> f32 {
         self.alpha.get()
@@ -389,13 +465,7 @@ impl Drop for RestoreSourceColor<'_> {
 
 impl NodeBehavior for SurfaceNode {
     fn content(&self) -> Content {
-        if self.texture.borrow().is_none() {
-            Content::None
-        } else if !self.has_background_blur() && self.is_opaque() && self.alpha() >= 1.0 {
-            Content::Opaque
-        } else {
-            Content::Translucent
-        }
+        self.classify_content(self.texture().is_some())
     }
     fn render(&self, node: &NodeView, renderer: &mut dyn Renderer) {
         if node.is_visible()
@@ -418,7 +488,13 @@ impl NodeBehavior for SurfaceNode {
             }
             return;
         }
-        renderer.wait_fence(&self.acquire_fence());
+        if let SurfaceTexture::Imported(sample) = &texture {
+            if !renderer.wait_fence(sample.acquire()) || !renderer.retain_gpu_sample(sample) {
+                return;
+            }
+        } else if !renderer.wait_fence(&SyncFence::default()) {
+            return;
+        }
         let alpha = self.alpha() * renderer.state().opacity_scale;
         {
             let previous = renderer.state().source_color_description();
@@ -455,7 +531,7 @@ impl NodeBehavior for SurfaceNode {
         }
     }
     fn paint_backdrop(&self, node: &NodeView, renderer: &mut dyn Renderer, absolute: Rect) {
-        if self.texture.borrow().is_none()
+        if !self.sample_ready.get()
             || absolute.is_empty()
             || (node.is_promoted_to_overlay() && !renderer.state().capturing)
         {

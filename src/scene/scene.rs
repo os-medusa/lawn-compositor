@@ -5,19 +5,67 @@
 use super::{
     damage_tracker::DamageTracker,
     node::{Node, NodeView},
-    overlay_candidate::remove_occluded_presentation,
+    overlay_candidate::remove_occluded_presentation_in_viewport,
 };
 use crate::render::{
     output_render_context::OutputRenderContext,
     renderer::{BackdropPass, Color, Renderer},
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+/// Cloneable output damage owner, containing no scene nodes. The binding
+/// can settle a later frame event without retaining a borrowed Scene.
+#[derive(Clone)]
+pub struct SceneDamageHandle(Rc<RefCell<BTreeMap<String, DamageTracker>>>);
+
+impl SceneDamageHandle {
+    pub fn same_owner(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn accept_frame(&self, output_id: &str, token: u64) -> bool {
+        self.0
+            .borrow_mut()
+            .get_mut(output_id)
+            .is_some_and(|tracker| tracker.accept_output(token))
+    }
+    pub fn present_frame(&self, output_id: &str, token: u64) -> bool {
+        self.0
+            .borrow_mut()
+            .get_mut(output_id)
+            .is_some_and(|tracker| tracker.present_output(token))
+    }
+    pub fn discard_frame(&self, output_id: &str, token: u64) -> bool {
+        self.0
+            .borrow_mut()
+            .get_mut(output_id)
+            .is_some_and(|tracker| tracker.discard_output(token))
+    }
+    pub fn tracker_scope(&self, output_id: &str) -> Option<u64> {
+        self.0.borrow().get(output_id).map(DamageTracker::scope)
+    }
+    pub fn forget_output(&self, output_id: &str) {
+        self.0.borrow_mut().remove(output_id);
+    }
+    /// A retired binding must not delete a replacement binding's tracker
+    /// if a connector name was reused before the old owner was dropped.
+    pub fn forget_output_if_scope(&self, output_id: &str, scope: u64) -> bool {
+        let mut trackers = self.0.borrow_mut();
+        if trackers
+            .get(output_id)
+            .is_none_or(|tracker| tracker.scope() != scope)
+        {
+            return false;
+        }
+        trackers.remove(output_id);
+        true
+    }
+}
 
 pub struct Scene {
     root: Node,
     background: Color,
-    damage_trackers: RefCell<BTreeMap<String, DamageTracker>>,
+    damage_trackers: Rc<RefCell<BTreeMap<String, DamageTracker>>>,
 }
 
 impl Default for Scene {
@@ -25,7 +73,7 @@ impl Default for Scene {
         Self {
             root: Node::new("root"),
             background: Color::default(),
-            damage_trackers: RefCell::default(),
+            damage_trackers: Rc::default(),
         }
     }
 }
@@ -56,7 +104,7 @@ impl Scene {
 
     pub fn requires_full_repaint(&self, viewport: Rect) -> bool {
         fn visit(node: &NodeView, viewport: Rect) -> bool {
-            node.is_visible()
+            (node.is_visible() || node.paints_when_hidden())
                 && ((node.requires_full_repaint() && node.absolute_geometry().intersects(viewport))
                     || node
                         .children()
@@ -66,15 +114,21 @@ impl Scene {
         visit(&self.root, viewport)
     }
 
-    /// Original color-tag count short-circuit; include hidden nodes because
-    /// they can be revealed by capture/animation.
+    /// Color path for this display, not for ordinary hidden windows.
+    /// Snapshot-transforming ancestors may intentionally display hidden
+    /// descendants; keep those conservative while their effect is active.
     pub fn has_color_managed_content(&self, viewport: Rect) -> bool {
         fn visit(node: &NodeView, viewport: Rect, mut transformed: bool) -> bool {
-            if !node.subtree_has_color_tags() {
+            if !node.subtree_has_color_tags()
+                || (!transformed && !node.is_visible() && !node.paints_when_hidden())
+            {
                 return false;
             }
-            if !transformed && !viewport.is_empty() && node.paints_subtree() {
-                transformed = node.absolute_paint_bounds().intersects(viewport);
+            if !transformed && node.paints_subtree() {
+                if !viewport.is_empty() && !node.absolute_paint_bounds().intersects(viewport) {
+                    return false;
+                }
+                transformed = true;
             }
             (node.has_non_default_color_description()
                 && (transformed
@@ -98,13 +152,55 @@ impl Scene {
             .borrow()
             .get(&context.output_id)
             .is_none_or(|tracker| {
-                tracker.has_damage(
+                tracker.output_has_damage(
                     &self.root,
                     self.viewport_for(context),
                     context.scale,
                     context.transform,
                 )
             })
+    }
+
+    /// An accepted direct-scanout frame has no Scene::render call, but it
+    /// still observes and covers the output's scene damage. The host must
+    /// separately invalidate its EGL target when leaving direct scanout.
+    pub fn stage_scanout(&self, context: &OutputRenderContext) {
+        if context.frame == 0 {
+            return;
+        }
+        self.damage_trackers
+            .borrow_mut()
+            .entry(context.output_id.clone())
+            .or_default()
+            .stage_output(
+                context.frame,
+                &self.root,
+                self.viewport_for(context),
+                context.scale,
+                context.transform,
+            );
+    }
+
+    pub fn damage_handle(&self) -> SceneDamageHandle {
+        SceneDamageHandle(self.damage_trackers.clone())
+    }
+
+    /// Accepted (including DRM queued) is not the same as displayed.
+    pub fn accept_frame(&self, output_id: &str, token: u64) -> bool {
+        self.damage_handle().accept_frame(output_id, token)
+    }
+
+    pub fn present_frame(&self, output_id: &str, token: u64) -> bool {
+        self.damage_handle().present_frame(output_id, token)
+    }
+
+    pub fn discard_frame(&self, output_id: &str, token: u64) -> bool {
+        self.damage_handle().discard_frame(output_id, token)
+    }
+
+    /// Removed or reconnected output names must not inherit old tracker state.
+    pub fn forget_output(&self, output_id: &str) {
+        self.damage_handle().forget_output(output_id);
     }
 
     fn paint_tree(&self, renderer: &mut dyn Renderer) {
@@ -124,8 +220,9 @@ impl Scene {
 
     fn render_tree_and_finish(&self, renderer: &mut dyn Renderer) {
         self.paint_tree(renderer);
+        let viewport = self.viewport_for(renderer.state().output_context());
         if let Some(submission) = &mut renderer.state_mut().presentation_submission {
-            remove_occluded_presentation(&self.root, self.size(), submission);
+            remove_occluded_presentation_in_viewport(&self.root, viewport, submission);
         }
         if !renderer.state().capturing {
             self.root.collect_retired();
@@ -143,13 +240,19 @@ impl Scene {
         let (damage, samples, scope, kept) = {
             let mut trackers = self.damage_trackers.borrow_mut();
             let tracker = trackers.entry(context.output_id.clone()).or_default();
-            let damage = tracker.update(
-                &self.root,
-                self.viewport_for(&context),
-                context.scale,
-                context.transform,
-                None,
-            );
+            let viewport = self.viewport_for(&context);
+            let damage = if context.frame == 0 {
+                // Stand-alone renderer/tests have no display submission token.
+                tracker.update(&self.root, viewport, context.scale, context.transform, None)
+            } else {
+                tracker.stage_output(
+                    context.frame,
+                    &self.root,
+                    viewport,
+                    context.scale,
+                    context.transform,
+                )
+            };
             let scope = tracker.scope();
             let keeps = |owner| renderer.keeps_backdrop(scope, owner);
             (

@@ -868,6 +868,38 @@ impl WindowManager {
             self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
     }
+    /// The sole layer-shell owner recomputes its full per-output aggregate;
+    /// individual surfaces do not allocate competing legacy strut tokens.
+    pub fn set_layer_zones(
+        &self,
+        t: &mut SurfaceHierarchy,
+        zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
+    ) {
+        if self.zones.borrow_mut().set_layer_zones(zones) {
+            self.apply_exclusive_zones(t);
+            if self.display_manager().is_some() {
+                self.notify_work_area_changed(t);
+            }
+            self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
+        }
+    }
+    pub fn layer_base_work_area(&self, output: Rect) -> Rect {
+        if let Some(logical) = self.logical_for_output(output) {
+            return self.zones.borrow().apply_legacy_output(
+                logical.work_area,
+                &logical.wayland_name,
+                logical.primary,
+                false,
+            );
+        }
+        if self.display_manager().is_none() && output == self.output.get() {
+            return self
+                .zones
+                .borrow()
+                .apply_legacy_output(output, "", true, false);
+        }
+        Rect::default()
+    }
     pub fn clear_exclusive_zone(&self, t: &mut SurfaceHierarchy, token: u64) {
         if self.zones.borrow_mut().clear(token) {
             self.apply_exclusive_zones(t);
@@ -1304,7 +1336,7 @@ impl WindowManager {
     fn update_popup_keyboard(&self, t: &mut SurfaceHierarchy) {
         let root = self
             .popup_grab_root()
-            .filter(|w| w.focus_policy() == FocusPolicy::NoFocus);
+            .filter(|w| w.focus_policy() == FocusPolicy::NoFocus && w.role() != WindowRole::Layer);
         let anchor = if root.is_some() {
             self.popup_grabs()
                 .first()

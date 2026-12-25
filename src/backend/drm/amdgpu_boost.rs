@@ -1,6 +1,8 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
 use super::gpu_boost_policy::GpuBoostPolicy;
+#[path = "power_profile_monitor.rs"]
+mod profile;
 use crate::core::logging::{LogLevel, cf_drm};
 use lawn_toolkit::base::{event_loop::EventLoop, timer::Timer};
 use std::{
@@ -14,7 +16,7 @@ use std::{
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct WorkerState {
-    peak: bool,
+    peak_until: Option<Instant>,
     applied: bool,
     applying: bool,
     quit: bool,
@@ -30,7 +32,9 @@ pub struct AmdgpuBoost {
     performance: Cell<bool>,
     active: Cell<bool>,
     sleeping: Cell<bool>,
-    wanted: Cell<bool>,
+    blocked: Cell<bool>,
+    wanted: Cell<Option<Instant>>,
+    profile_monitor: RefCell<Option<profile::ProfileMonitor>>,
     release: Rc<Timer>,
     worker: Arc<Worker>,
     thread: Option<JoinHandle<()>>,
@@ -59,24 +63,30 @@ impl AmdgpuBoost {
             Self {
                 policy: RefCell::default(),
                 performance: false.into(),
-                active: true.into(),
+                active: false.into(),
                 sleeping: false.into(),
-                wanted: false.into(),
+                blocked: false.into(),
+                wanted: None.into(),
+                profile_monitor: Default::default(),
                 release,
                 worker,
                 thread: Some(thread),
             }
         }))
     }
-    pub fn compositor_frame(&self) {
+    pub fn observe_deadline_pressure(&self, output: u64, pressured: bool) {
         let now = Instant::now();
-        self.policy.borrow_mut().compositor_frame(now);
+        self.policy.borrow_mut().observe(output, now, pressured);
         self.update(now);
     }
-    pub fn expect_animation(&self) {
-        let now = Instant::now();
-        self.policy.borrow_mut().expect_animation(now);
-        self.update(now);
+    pub fn clear_pressure(&self) {
+        self.policy.borrow_mut().reset();
+        self.release.stop();
+        self.want(None);
+    }
+    pub fn set_blocked(&self, blocked: bool) {
+        self.blocked.set(blocked);
+        self.update_active();
     }
     pub fn set_active(&self, active: bool) {
         self.active.set(active);
@@ -101,81 +111,97 @@ impl AmdgpuBoost {
         }
     }
     pub fn set_performance_profile(&self, performance: bool) {
-        if performance == self.performance.replace(performance) {
-            return;
-        }
-        if performance {
-            self.update(Instant::now());
-        } else {
-            self.release.stop();
-            self.want(false);
+        if performance != self.performance.replace(performance) {
+            self.update_active();
         }
     }
     fn update_active(&self) {
-        let active = self.active.get() && !self.sleeping.get();
-        self.policy.borrow_mut().set_active(active);
-        if !active {
+        let eligible = self.active.get()
+            && !self.sleeping.get()
+            && !self.blocked.get()
+            && self.performance.get();
+        self.policy.borrow_mut().set_active(eligible);
+        if !eligible {
             self.release.stop();
-            self.want(false);
+            self.want(None);
         }
     }
     fn update(&self, now: Instant) {
-        let policy = self.policy.borrow();
-        if !self.performance.get() || !policy.holds(now) {
+        let until = {
+            let mut policy = self.policy.borrow_mut();
+            policy.expire(now);
+            policy.holds(now).then(|| policy.release_time()).flatten()
+        };
+        let Some(until) = until else {
+            self.release.stop();
+            self.want(None);
+            return;
+        };
+        // Never assert PEAK unless a release timer is independently armed.
+        // If the timer fails, the optional hint stays disabled.
+        if !self.release.is_active()
+            && self
+                .release
+                .start_with(until.saturating_duration_since(now))
+                .is_err()
+        {
+            self.clear_pressure();
             return;
         }
-        self.want(true);
-        if !self.release.is_active() {
-            if let Some(until) = policy.release_time() {
-                let _ = self
-                    .release
-                    .start_with(until.saturating_duration_since(now));
-            }
-        }
+        self.want(Some(until));
     }
     fn on_release_timeout(&self) {
-        let now = Instant::now();
-        let policy = self.policy.borrow();
-        if self.performance.get() && policy.holds(now) {
-            if let Some(until) = policy.release_time() {
-                let _ = self
-                    .release
-                    .start_with(until.saturating_duration_since(now));
-            }
-        } else {
-            self.want(false);
-        }
+        self.release.stop();
+        self.update(Instant::now());
     }
-    fn want(&self, peak: bool) {
-        if self.wanted.replace(peak) == peak {
+    fn want(&self, until: Option<Instant>) {
+        if self.wanted.replace(until) == until {
             return;
         }
-        self.worker.state.lock().unwrap().peak = peak;
+        self.worker.state.lock().unwrap().peak_until = until;
         self.worker.changed.notify_one();
     }
     fn run(worker: Arc<Worker>, mut set_peak: impl FnMut(bool)) {
         let mut state = worker.state.lock().unwrap();
         loop {
-            state = worker
-                .changed
-                .wait_while(state, |s| !s.quit && s.peak == s.applied)
-                .unwrap();
             if state.quit {
+                let applied = state.applied;
+                drop(state);
+                if applied {
+                    set_peak(false);
+                }
                 return;
             }
-            let peak = state.peak;
-            state.applying = true;
-            drop(state);
-            set_peak(peak);
-            state = worker.state.lock().unwrap();
-            state.applying = false;
-            state.applied = peak;
-            worker.settled.notify_all();
+            let now = Instant::now();
+            if state.peak_until.is_some_and(|until| now >= until) {
+                state.peak_until = None;
+            }
+            let peak = state.peak_until.is_some();
+            if peak != state.applied {
+                state.applying = true;
+                drop(state);
+                set_peak(peak);
+                state = worker.state.lock().unwrap();
+                state.applying = false;
+                state.applied = peak;
+                worker.settled.notify_all();
+            } else if let Some(until) = state.peak_until {
+                // Independent watchdog: a busy/stalled compositor event loop
+                // cannot prolong a forcing request beyond its last deadline.
+                state = worker
+                    .changed
+                    .wait_timeout(state, until.saturating_duration_since(now))
+                    .unwrap()
+                    .0;
+            } else {
+                state = worker.changed.wait(state).unwrap();
+            }
         }
     }
 }
 impl Drop for AmdgpuBoost {
     fn drop(&mut self) {
+        self.profile_monitor.get_mut().take();
         self.release.stop();
         self.worker.state.lock().unwrap().quit = true;
         self.worker.changed.notify_one();
@@ -192,8 +218,24 @@ impl AmdgpuBoost {
     /// allocation failure. The caller keeps ownership of its device; a
     /// duplicate fd safely extends that same open file description for the worker.
     pub fn create(ev: &Rc<EventLoop>, fd: std::os::fd::BorrowedFd<'_>) -> Option<Rc<Self>> {
-        let context = native::Context::create(fd)?;
-        Self::new(ev, move |peak| context.set_peak(peak)).ok()
+        let mut context = Some(native::Context::create(fd)?);
+        let boost = Self::new(ev, move |peak| {
+            // A failed release must not leave a live forcing context. Also
+            // stop attempting PEAK after a rejected native request.
+            if !context
+                .as_ref()
+                .is_some_and(|context| context.set_peak(peak))
+            {
+                context.take();
+            }
+        })
+        .ok()?;
+        // Asynchronous read-only profile observation only for a real AMDGPU
+        // context. Failure leaves the default false gate closed.
+        if let Ok(watch) = profile::ProfileMonitor::start(&boost, ev) {
+            boost.profile_monitor.replace(Some(watch));
+        }
+        Some(boost)
     }
 }
 #[allow(unsafe_code)]
@@ -297,15 +339,17 @@ mod native {
             let id = api.context_op(std::os::fd::AsFd::as_fd(&fd), ALLOC, 0, 0)?;
             Some(Self { api, fd, id })
         }
-        pub(super) fn set_peak(&self, peak: bool) {
-            // Another native context may hold a pstate: EBUSY is non-fatal,
-            // preserving the source's best-effort behavior.
-            let _ = self.api.context_op(
-                std::os::fd::AsFd::as_fd(&self.fd),
-                SET_STABLE_PSTATE,
-                self.id,
-                if peak { PEAK } else { NONE },
-            );
+        pub(super) fn set_peak(&self, peak: bool) -> bool {
+            // Another native context may hold a pstate: a rejected optional
+            // hint is not retried for the lifetime of this context.
+            self.api
+                .context_op(
+                    std::os::fd::AsFd::as_fd(&self.fd),
+                    SET_STABLE_PSTATE,
+                    self.id,
+                    if peak { PEAK } else { NONE },
+                )
+                .is_some()
         }
     }
     impl Drop for Context {

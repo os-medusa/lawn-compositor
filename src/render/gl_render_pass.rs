@@ -21,6 +21,9 @@ use super::{
     rounded_shape::RoundedShape,
     texture::{PixelFormat, Texture},
 };
+use crate::compositor::{
+    buffer::SampledBufferLease, dmabuf_buffer::capture_write_ready, surface::SurfaceBuffer,
+};
 use glow::HasContext;
 use lawn_toolkit::{
     base::geometry::{PointF, Rect, RectF, Size},
@@ -314,6 +317,42 @@ impl Drop for GlFramebuffer {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureWriteOutcome {
+    Complete,
+    Rejected,
+    Revoked,
+    Unproven,
+}
+
+/// GL owns an actual imported write target until positive completion. A
+/// failed context retains its native resources (and client buffer claim) in
+/// the same proof-tracked batches as sampled textures; its protocol event
+/// may not be emitted during uncertain GPU use.
+pub(super) struct CaptureWrite {
+    native: Option<CaptureWriteResources>,
+    lease: Option<SampledBufferLease>,
+    failed_after_proof: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+struct CaptureWriteResources {
+    _framebuffer: GlFramebuffer,
+    _target: GlTexture,
+    source: Box<GlTexture>,
+    _image: Rc<EglImage>,
+    _destination: Option<Rc<dyn SurfaceBuffer>>,
+}
+impl Drop for CaptureWrite {
+    fn drop(&mut self) {
+        self.native.take();
+        if let Some(lease) = self.lease.take() {
+            lease.complete(super::sync_fence::SyncFence::default());
+        }
+        if let Some(failed) = self.failed_after_proof.get_mut().take() {
+            failed();
+        }
+    }
+}
+
 fn allocate(
     context: &Rc<EglContext>,
     size: Size,
@@ -682,6 +721,9 @@ impl EglRenderer {
                         stride: bo.stride(),
                     }],
                 );
+                if !capture_write_ready(&attrs) {
+                    continue;
+                }
                 let Some(image) = self.importer.create_image(&attrs) else {
                     continue;
                 };
@@ -704,34 +746,111 @@ impl EglRenderer {
         }
         (formats, device)
     }
-    pub fn capture_to_dma_buf(
+    /// Ext-image-copy-capture has no explicit release fence event. Return a
+    /// terminal success/failure only when the client can actually reuse its
+    /// destination, independent of output presentation or a failed modeset.
+    pub(crate) fn capture_to_buffer(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        buffer: &Rc<dyn SurfaceBuffer>,
+        paint: impl FnOnce(&mut Self),
+        authorize_write: impl FnOnce() -> bool,
+        failed_after_proof: impl FnOnce() + 'static,
+    ) -> CaptureWriteOutcome {
+        let Some(attributes) = buffer.scanout_attributes() else {
+            return CaptureWriteOutcome::Rejected;
+        };
+        let Some(lease) = buffer.buffer().try_lease_capture_write() else {
+            return CaptureWriteOutcome::Rejected;
+        };
+        if !self.can_capture_to_dma_buf(size, attributes) {
+            lease.complete(super::sync_fence::SyncFence::default());
+            return CaptureWriteOutcome::Rejected;
+        }
+        let Some(image) = self.importer.create_image(attributes) else {
+            lease.complete(super::sync_fence::SyncFence::default());
+            return CaptureWriteOutcome::Rejected;
+        };
+        self.capture_to_owned_image(
+            output,
+            size,
+            Rc::new(image),
+            Some((buffer.clone(), lease)),
+            paint,
+            authorize_write,
+            failed_after_proof,
+            Self::finish_gpu_reads,
+        )
+    }
+    fn can_capture_to_dma_buf(&self, size: Size, attributes: &DmaBufAttributes) -> bool {
+        self.current.is_some()
+            && !self.frame_failed
+            && attributes.size() == size
+            && self
+                .capture_dma_buf_formats()
+                .get(&attributes.format())
+                .is_some_and(|modifiers| modifiers.contains(&attributes.modifier()))
+            && capture_write_ready(attributes)
+    }
+
+    // Only native test fixtures may supply attributes without a SurfaceBuffer
+    // storage claim. Production capture must go through capture_to_buffer.
+    #[cfg(test)]
+    fn capture_to_dma_buf(
         &mut self,
         output: &OutputRenderContext,
         size: Size,
         attributes: &DmaBufAttributes,
         paint: impl FnOnce(&mut Self),
     ) -> bool {
-        if self.current.is_none()
-            || attributes.size() != size
-            || !self
-                .capture_dma_buf_formats()
-                .get(&attributes.format())
-                .is_some_and(|modifiers| modifiers.contains(&attributes.modifier()))
-        {
+        if !self.can_capture_to_dma_buf(size, attributes) {
             return false;
         }
         let Some(image) = self.importer.create_image(attributes) else {
             return false;
         };
-        self.capture_to_image(output, size, &image, paint)
+        self.capture_to_image(output, size, &Rc::new(image), paint)
     }
+    #[cfg(test)]
     fn capture_to_image(
         &mut self,
         output: &OutputRenderContext,
         size: Size,
-        image: &EglImage,
+        image: &Rc<EglImage>,
         paint: impl FnOnce(&mut Self),
     ) -> bool {
+        self.capture_to_owned_image(
+            output,
+            size,
+            image.clone(),
+            None,
+            paint,
+            || true,
+            || {},
+            Self::finish_gpu_reads,
+        ) == CaptureWriteOutcome::Complete
+    }
+
+    fn capture_to_owned_image(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        image: Rc<EglImage>,
+        destination: Option<(Rc<dyn SurfaceBuffer>, SampledBufferLease)>,
+        paint: impl FnOnce(&mut Self),
+        authorize_write: impl FnOnce() -> bool,
+        failed_after_proof: impl FnOnce() + 'static,
+        finish: impl FnOnce(&EglContext) -> bool,
+    ) -> CaptureWriteOutcome {
+        // Before the first write command every error is safely rejectable.
+        // Return the reservation with no dependency on these preflight failures.
+        let (destination, lease) = destination.unzip();
+        let mut reservation = CaptureWrite {
+            native: None,
+            lease,
+            failed_after_proof: RefCell::default(),
+        };
         if self.current.is_none()
             || self.frame_failed
             || self
@@ -739,25 +858,34 @@ impl EglRenderer {
                 .proc_address("glEGLImageTargetTexture2DOES")
                 .is_none()
         {
-            return false;
+            return CaptureWriteOutcome::Rejected;
         }
         let context = self.context.clone();
         let Some(_state) = ScopedGlState::new(context.clone()) else {
-            return false;
+            return CaptureWriteOutcome::Rejected;
         };
         let mut guard = RendererStateGuard::new(self, true);
         let renderer = guard.renderer();
         let Some(texture) = capture_texture(renderer, &context, output, size, paint) else {
-            return false;
+            return CaptureWriteOutcome::Rejected;
         };
+        // Scene painting may invoke a callback that stops capture or changes
+        // the privacy epoch. The temporary texture is compositor-owned;
+        // never copy its pixels into a client destination after revocation.
+        if !authorize_write() {
+            return CaptureWriteOutcome::Revoked;
+        }
+        if renderer.frame_failed {
+            return CaptureWriteOutcome::Rejected;
+        }
         let Some(target) = image.bind_2d(&context, size, true) else {
-            return false;
+            return CaptureWriteOutcome::Rejected;
         };
         let Some(framebuffer) = GlFramebuffer::new(&context) else {
-            return false;
+            return CaptureWriteOutcome::Rejected;
         };
         if !framebuffer.attach(target.name()) {
-            return false;
+            return CaptureWriteOutcome::Rejected;
         }
         renderer.state.set_output_context(OutputRenderContext {
             output_id: output.output_id.clone(),
@@ -773,13 +901,50 @@ impl EglRenderer {
             gl.viewport(0, 0, size.width, size.height);
             gl.disable(glow::SCISSOR_TEST);
         }
-        // Capture is bottom-up. Sample it as top-down, replacing every
-        // pixel of the reused client buffer without CPU readback.
+        if unsafe { gl.get_error() } != glow::NO_ERROR {
+            return CaptureWriteOutcome::Rejected;
+        }
+        // Capture is bottom-up. Sample it as top-down, replacing every pixel
+        // of the reused client buffer without CPU readback. Register the
+        // exact native storage before submitting its first write.
         texture.properties().inverted.set(false);
-        renderer.draw_texture(texture.as_ref(), Rect::from(size), 1.);
-        unsafe {
-            gl.flush();
-            !renderer.frame_failed && gl.get_error() == glow::NO_ERROR
+        reservation.native = Some(CaptureWriteResources {
+            _framebuffer: framebuffer,
+            _target: target,
+            source: texture,
+            _image: image,
+            _destination: destination,
+        });
+        let reservation = Rc::new(reservation);
+        renderer.capture_writes.record(&reservation);
+        renderer.draw_texture(
+            reservation.native.as_ref().unwrap().source.as_ref(),
+            Rect::from(size),
+            1.,
+        );
+
+        // A protocol frame.ready/failed has no fence. A timestamp, glFlush
+        // or KMS acceptance cannot be used as a completion substitute.
+        // This intentional synchronous boundary is isolated to client DMA-BUF
+        // capture; ordinary compositing retains asynchronous sampled batches.
+        let draw_error = unsafe { gl.get_error() };
+        if finish(&context) {
+            renderer.gpu_reads.drain_proven();
+            renderer.capture_writes.drain_proven();
+            if !renderer.frame_failed && draw_error == glow::NO_ERROR {
+                CaptureWriteOutcome::Complete
+            } else {
+                CaptureWriteOutcome::Rejected
+            }
+        } else {
+            reservation
+                .failed_after_proof
+                .replace(Some(Box::new(failed_after_proof)));
+            renderer
+                .capture_writes
+                .seal(super::sync_fence::SyncFence::uncertain(), None);
+            renderer.frame_failed = true;
+            CaptureWriteOutcome::Unproven
         }
     }
     pub(super) fn render_shadow_native(
@@ -809,7 +974,7 @@ impl EglRenderer {
         }
         let context = self.context.clone();
         let _current = context.scoped_current().ok()?;
-        if !self.initialize_managed_color() {
+        if !self.recover_gpu_reads() || !self.initialize_managed_color() {
             return None;
         }
         let mut size = if output.native_content_rect.is_empty() {
@@ -838,6 +1003,7 @@ impl EglRenderer {
         }
         impl Drop for Anchor<'_> {
             fn drop(&mut self) {
+                self.renderer.seal_gpu_reads();
                 self.renderer.current = None;
                 if let Some(backdrop) = &self.renderer.backdrop {
                     backdrop.borrow_mut().set_drawing(false);
@@ -853,6 +1019,7 @@ impl EglRenderer {
         let mut guard = RendererStateGuard::new(anchor.renderer, true);
         let renderer = guard.renderer();
         let result = capture_texture(renderer, &context, &output, size, paint);
+        renderer.seal_gpu_reads();
         if renderer.frame_failed { None } else { result }
     }
     pub fn capture_frame(&mut self, paint: impl FnOnce(&mut Self)) -> Bitmap<'static> {
@@ -1310,8 +1477,9 @@ mod image_capture_tests {
                 PixelFormat::Rgba8888,
             )
             .unwrap();
-        let image =
-            EglImage::from_gl_texture(&context, &destination).expect("native GL-backed image");
+        let image = Rc::new(
+            EglImage::from_gl_texture(&context, &destination).expect("native GL-backed image"),
+        );
         let gl = context.gl().unwrap();
         let saved_framebuffer = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
         unsafe {
@@ -1433,6 +1601,139 @@ mod image_capture_tests {
         assert_eq!(pixel, [0, 0, 255, 255]);
         renderer.cancel_frame();
         assert!(!renderer.capture_to_image(&display, size, &image, |_| panic!("no active frame")));
+    }
+
+    #[test]
+    fn unfinished_capture_write_pins_egl_import_until_checked_finish() {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        if !context.supports("EGL_KHR_gl_texture_2D_image")
+            || !context.supports_gl("GL_OES_EGL_image")
+        {
+            return;
+        }
+        let size = Size::new(8, 8);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        let output = OutputRenderContext {
+            output_id: "display".into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        };
+        renderer.set_output_context(output.clone());
+        assert!(renderer.begin_frame(target));
+        let destination = renderer
+            .uploader()
+            .create(size, &vec![255; 8 * 8 * 4], 8 * 4, PixelFormat::Rgba8888)
+            .unwrap();
+        let image = Rc::new(EglImage::from_gl_texture(&context, &destination).unwrap());
+        let weak_image = Rc::downgrade(&image);
+        let notified = Rc::new(Cell::new(false));
+        let notify = notified.clone();
+        // Issue a real GL capture write, then inject failed proof. Neither
+        // the owning EGLImage nor the deferred failure may retire early.
+        let outcome = renderer.capture_to_owned_image(
+            &output,
+            size,
+            image,
+            None,
+            |r| {
+                r.clear(Color {
+                    r: 1.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                })
+            },
+            || true,
+            move || notify.set(true),
+            |_| false,
+        );
+        assert_eq!(outcome, CaptureWriteOutcome::Unproven);
+        assert_eq!(weak_image.strong_count(), 1);
+        assert!(!notified.get());
+        assert!(renderer.frame_failed());
+        assert!(renderer.capture_writes.has_unproven());
+        renderer.cancel_frame();
+        assert!(notified.get());
+        assert_eq!(weak_image.strong_count(), 0);
+        assert!(!renderer.capture_writes.has_unproven());
+    }
+
+    #[test]
+    fn capture_revoked_during_paint_never_writes_client_image() {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        if !context.supports("EGL_KHR_gl_texture_2D_image")
+            || !context.supports_gl("GL_OES_EGL_image")
+        {
+            return;
+        }
+        let size = Size::new(8, 8);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        let output = OutputRenderContext {
+            output_id: "display".into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        };
+        renderer.set_output_context(output.clone());
+        assert!(renderer.begin_frame(target));
+        let white = vec![255u8; 8 * 8 * 4];
+        let destination = renderer
+            .uploader()
+            .create(size, &white, 8 * 4, PixelFormat::Rgba8888)
+            .unwrap();
+        let image = Rc::new(EglImage::from_gl_texture(&context, &destination).unwrap());
+        let allowed = Cell::new(true);
+        let outcome = renderer.capture_to_owned_image(
+            &output,
+            size,
+            image,
+            None,
+            |r| {
+                r.clear(Color {
+                    r: 1.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                });
+                // Authorization is revoked only after private pixels exist.
+                allowed.set(false);
+            },
+            || allowed.get(),
+            || panic!("no client DMA write was submitted"),
+            |_| panic!("no client DMA completion is required"),
+        );
+        assert_eq!(outcome, CaptureWriteOutcome::Revoked);
+        assert!(!renderer.capture_writes.has_unproven());
+        assert!(!renderer.frame_failed());
+        {
+            let _restore = ScopedGlState::new(context.clone()).unwrap();
+            let framebuffer = GlFramebuffer::new(&context).unwrap();
+            assert!(framebuffer.attach(destination.name()));
+            let gl = context.gl().unwrap();
+            let mut pixels = vec![0; white.len()];
+            pack_alignment(gl, es3(&context));
+            unsafe {
+                gl.read_pixels(
+                    0,
+                    0,
+                    size.width,
+                    size.height,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut pixels)),
+                );
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            assert_eq!(pixels, white);
+        }
+        renderer.cancel_frame();
     }
 
     /// Source CaptureDmaBuf native hardware cases. Deliberately opt in; the

@@ -52,6 +52,9 @@ struct Pending {
     punctual: bool,
     full_repaint: bool,
     budget: Duration,
+    period: Duration,
+    known_vblank: bool,
+    compositor_work: bool,
     took: Option<Duration>,
 }
 
@@ -307,6 +310,12 @@ impl OutputScheduler {
         self.frame
     }
     pub fn submitted(&mut self, frame: u64) -> bool {
+        self.submitted_with_compositor_work(frame, false)
+    }
+    /// The output driver selects actual compositor-owned work. Frame identity
+    /// survives submission/queueing; a late completion cannot borrow a tag
+    /// from a newer scene or client frame.
+    pub fn submitted_with_compositor_work(&mut self, frame: u64, compositor_work: bool) -> bool {
         if frame == 0 || frame != self.frame || self.state != State::Rendering {
             return false;
         }
@@ -319,6 +328,9 @@ impl OutputScheduler {
             punctual: self.punctual,
             full_repaint: self.full_frame,
             budget: self.frame_budget,
+            period: self.period,
+            known_vblank: self.vblank.is_some(),
+            compositor_work,
             took: None,
         });
         self.frame = 0;
@@ -326,6 +338,41 @@ impl OutputScheduler {
         self.state = State::Idle;
         self.settle();
         true
+    }
+    /// Observe only a matching, punctual nonqueued compositor frame with
+    /// measured draw completion that was too late for its intended vblank,
+    /// plus an actual missed monotonic presentation. Direct scanout has
+    /// no draw timestamp; unknown clocks, late demand and queued backlog
+    /// cannot authorize PEAK.
+    pub fn compositor_deadline_pressure(&self, frame: u64, presented: Option<Time>) -> bool {
+        let Some(p) = self.pending.front().filter(|p| p.frame == frame) else {
+            return false;
+        };
+        if self.state == State::Suspended
+            || self.vblank.is_none()
+            || !p.known_vblank
+            || p.period != self.period
+            || !p.compositor_work
+            || !p.punctual
+            || p.queued
+        {
+            return false;
+        }
+        let Some(took) = p
+            .took
+            .filter(|took| *took >= (p.period / 2).max(p.budget.saturating_sub(K_LATCH_MARGIN)))
+        else {
+            return false;
+        };
+        let Some(done) = p.began.checked_add(took) else {
+            return false;
+        };
+        let Some(stamp) = presented.filter(|stamp| *stamp > 0 && *stamp <= (self.now)()) else {
+            return false;
+        };
+        done <= stamp
+            && done > p.aimed.saturating_sub(K_LATCH_MARGIN)
+            && stamp >= p.aimed.saturating_add(p.period / 2)
     }
     pub fn complete(&mut self, frame: u64, presented: Option<Time>) -> bool {
         if frame == 0

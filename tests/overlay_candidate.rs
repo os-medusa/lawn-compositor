@@ -20,9 +20,9 @@ use lawn_compositor::{
     scene::{
         node::{Node, NodeRef, NodeView},
         node_behavior::{ColorNode, NodeBehavior},
-        overlay_candidate::{OverlayPlan, propose_overlays},
+        overlay_candidate::{OverlayPlan, propose_overlays, propose_overlays_in_viewport},
         scene::Scene,
-        surface_node::{Blur, SubsurfaceBlur, SurfaceNode, SurfaceTexture},
+        surface_node::{Blur, SubsurfaceBlur, SurfaceNode},
     },
 };
 use lawn_toolkit::base::{
@@ -85,10 +85,9 @@ fn buffer(pixels: Size, invert: bool) -> Rc<DmaBufBuffer> {
 }
 fn install_buffer(node: &NodeView, pixels: Size, invert: bool) {
     let buffer = buffer(pixels, invert);
-    SurfaceNode::set_texture(node, Some(SurfaceTexture::Imported(buffer.texture())));
     node.behavior::<SurfaceNode>()
         .unwrap()
-        .set_scanout_buffer(Some(buffer));
+        .commit_buffer(Some(buffer));
 }
 fn add_surface(root: &NodeView, geometry: Rect, opaque: bool) -> NodeRef {
     let node = SurfaceNode::create("surface");
@@ -134,8 +133,14 @@ fn fullscreen_primary_holds_same_buffer_and_weak_node_and_duplicates_fence() {
     let original = surface
         .with(|n| {
             let s = n.behavior::<SurfaceNode>().unwrap();
-            s.set_acquire_fence(SyncFence::new(fd.into()));
-            (s.scanout_buffer().unwrap(), s.acquire_fence())
+            let buffer = s.scanout_buffer().unwrap();
+            buffer.buffer().set_acquire_fence(SyncFence::new(fd.into()));
+            s.commit_buffer(Some(buffer.clone()));
+            let view = s.scanout_view().unwrap();
+            // A subsequent attachment of the same wl_buffer must not retarget
+            // the first surface's candidate fence.
+            buffer.buffer().set_acquire_fence(SyncFence::default());
+            view
         })
         .unwrap();
     let plan = propose(&scene);
@@ -185,11 +190,7 @@ fn scaled_clipped_inverted_missing_hidden_and_shaped_buffers_reject() {
     change_buffer(&s, OUTPUT, true);
     assert!(propose(&scene).is_empty());
     change_buffer(&s, OUTPUT, false);
-    s.with(|n| {
-        n.behavior::<SurfaceNode>()
-            .unwrap()
-            .set_scanout_buffer(None)
-    });
+    s.with(|n| n.behavior::<SurfaceNode>().unwrap().commit_buffer(None));
     assert!(propose(&scene).is_empty());
     change_buffer(&s, OUTPUT, false);
     s.with(|n| n.set_visible(false));
@@ -589,12 +590,14 @@ fn source_display_runtime_scanout_eligibility_and_native_scene_plan() {
     let scene = scene();
     let node = add_surface(scene.root(), Rect::from(OUTPUT), true);
     let model = Output {
+        display_id: "one".into(),
         pixel_size: OUTPUT,
         ..Default::default()
     };
     let mut applied = AppliedConfiguration {
         logical_displays: vec![LogicalDisplay {
             destinations: vec![DisplayId::new("one")],
+            bounds: Rect::from(OUTPUT),
             ..Default::default()
         }],
         ..Default::default()
@@ -620,6 +623,12 @@ fn source_display_runtime_scanout_eligibility_and_native_scene_plan() {
     );
 
     let mut changed = model.clone();
+    changed.display_id = "removed-head".into();
+    assert!(plan(&changed, Some(&applied), color, false).is_empty());
+    changed = model.clone();
+    changed.native_content_rect = Rect::new(30, 0, 1800, 1080);
+    assert!(plan(&changed, Some(&applied), color, false).is_empty());
+    changed = model.clone();
     changed.position = Point::new(1, 0);
     assert!(!plan(&changed, Some(&applied), color, false).has_direct_scanout());
     changed = model.clone();
@@ -636,10 +645,26 @@ fn source_display_runtime_scanout_eligibility_and_native_scene_plan() {
     applied.logical_displays[0].destinations.pop();
     applied.logical_displays.push(LogicalDisplay {
         destinations: vec![DisplayId::new("two")],
+        bounds: Rect::new(OUTPUT.width, 0, OUTPUT.width, OUTPUT.height),
         ..Default::default()
     });
-    assert!(!plan(&model, Some(&applied), color, false).has_direct_scanout());
+    assert!(plan(&model, Some(&applied), color, false).has_direct_scanout());
+    // A second independent head can scan out its own fullscreen content.
+    let second = Output {
+        display_id: "two".into(),
+        position: Point::new(OUTPUT.width, 0),
+        ..model.clone()
+    };
+    let second_node = add_surface(scene.root(), second.logical_bounds(), true);
+    assert!(plan(&second, Some(&applied), color, false).has_direct_scanout());
+    // Ambiguous physical destination and mirrored routes remain invalid.
+    applied.logical_displays[1]
+        .destinations
+        .push(DisplayId::new("one"));
+    assert!(plan(&model, Some(&applied), color, false).is_empty());
+    assert!(plan(&second, Some(&applied), color, false).is_empty());
     applied.logical_displays.pop();
+    drop(second_node);
 
     node.with(|node| {
         SurfaceNode::set_color_description(
@@ -666,4 +691,145 @@ fn source_display_runtime_scanout_eligibility_and_native_scene_plan() {
     // Source color-management gate is experimental; a tagged node falls
     // back when it is active, even if the CRTC itself remains SDR.
     assert!(plan(&model, Some(&applied), color, false).has_direct_scanout());
+}
+
+#[test]
+fn unprepared_shm_occludes_and_null_attach_unblocks_without_upload() {
+    use lawn_compositor::{
+        compositor::{shm_pool::ShmPool, sub_surface::SurfaceHierarchy, surface::SurfaceBuffer},
+        render::texture::PixelFormat,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    let _lock = lock();
+    let scene = scene();
+    let primary = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    assert!(
+        primary
+            .with(|n| n.behavior::<SurfaceNode>().unwrap().texture().is_none())
+            .unwrap()
+    );
+    assert_eq!(propose(&scene).primary.unwrap().node, primary);
+    let mut hierarchy = SurfaceHierarchy::with_surface_container(scene.root());
+    let id = hierarchy.create_surface();
+    let file = std::fs::File::from(
+        rustix::fs::memfd_create("overlay-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.set_len(64 * 64 * 4).unwrap();
+    let pool = ShmPool::create(file.into(), 64 * 64 * 4).unwrap();
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+        pool.create_buffer(Size::new(64, 64), 0, 64 * 4, PixelFormat::Bgra8888)
+            .unwrap(),
+    );
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .attach(Some(&buffer), Point::default());
+    hierarchy.commit(id);
+    assert!(!propose(&scene).has_direct_scanout());
+    assert!(!buffer.buffer().is_released());
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .attach(None, Point::default());
+    hierarchy.commit(id);
+    assert!(buffer.buffer().is_released());
+    assert_eq!(propose(&scene).primary.unwrap().node, primary);
+}
+
+#[test]
+fn fullscreen_planes_cannot_bypass_their_own_shell_compositing_effects() {
+    let _lock = lock();
+    let scene = scene();
+    let s = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    s.with(|n| {
+        SurfaceNode::set_subsurface_blur(
+            n,
+            SubsurfaceBlur {
+                rect: r(4, 4, 60, 32),
+                radius: 12,
+                ..Default::default()
+            },
+        )
+    });
+    assert!(propose(&scene).is_empty());
+    s.with(|n| {
+        SurfaceNode::set_subsurface_blur(n, SubsurfaceBlur::default());
+        SurfaceNode::set_content_glass(
+            n,
+            &[BackdropItem {
+                rect: RectF::new(0., 0., 20., 20.),
+                ..Default::default()
+            }],
+            GlassParams::default(),
+        );
+    });
+    assert!(propose(&scene).is_empty());
+    s.with(|n| SurfaceNode::set_content_glass(n, &[], GlassParams::default()));
+    assert!(propose(&scene).has_direct_scanout());
+}
+
+#[test]
+fn independent_outputs_have_local_fullscreen_planes_and_local_animation_guards() {
+    let _lock = lock();
+    struct Anim;
+    impl NodeBehavior for Anim {
+        fn is_window_animation(&self) -> bool {
+            true
+        }
+        fn paints_subtree(&self) -> bool {
+            true
+        }
+        fn paints_when_hidden(&self) -> bool {
+            true
+        }
+    }
+    let scene = Scene::default();
+    scene.set_size(Size::new(3840, 1080));
+    let left = r(-1920, 0, 1920, 1080);
+    let right = r(0, 0, 1920, 1080);
+    let a = add_surface(scene.root(), left, true);
+    let b = add_surface(scene.root(), right, true);
+    let propose = |viewport| propose_overlays_in_viewport(scene.root(), viewport, OUTPUT, 2, 1.);
+    let pa = propose(left).primary.unwrap();
+    let pb = propose(right).primary.unwrap();
+    assert_eq!(pa.node, a);
+    assert_eq!(pb.node, b);
+    assert_eq!(pa.display_rect, Rect::from(OUTPUT));
+    assert_eq!(pb.display_rect, Rect::from(OUTPUT));
+    let anim = Node::with_behavior("other-output animation", Rc::new(Anim));
+    anim.set_geometry(r(-1800, 100, 400, 400));
+    anim.set_visible(false);
+    let anim = scene.root().add_child(anim).unwrap();
+    assert!(propose(left).is_empty());
+    assert_eq!(propose(right).primary.unwrap().node, b);
+    anim.with(|node| node.set_geometry(r(-200, 100, 400, 400)));
+    assert!(propose(right).is_empty()); // animation actually crosses heads
+}
+
+#[test]
+fn output_local_fractional_overlay_and_blur_preserve_native_coordinates() {
+    let _lock = lock();
+    let scene = Scene::default();
+    scene.set_size(Size::new(3200, 1440));
+    let view = r(1920, -90, 1280, 720);
+    let other = r(640, -90, 1280, 720);
+    let pixels = Size::new(1920, 1080);
+    color(scene.root(), view, 1.);
+    let video = add_surface(scene.root(), r(2020, -30, 400, 300), true);
+    change_buffer(&video, Size::new(600, 450), false);
+    // Blur on a different independent output never intersects this head.
+    let glass = add_surface(scene.root(), other, false);
+    blur(&glass, r(0, 0, 1280, 720), GlassParams::default());
+    let propose = || propose_overlays_in_viewport(scene.root(), view, pixels, 1, 1.5);
+    let plan = propose();
+    assert_eq!(plan.overlays.len(), 1);
+    assert_eq!(plan.overlays[0].node, video);
+    assert_eq!(plan.overlays[0].display_rect, r(150, 90, 600, 450));
+    assert_eq!(plan.overlays[0].source_rect, r(0, 0, 600, 450));
+    glass.with(|node| node.set_geometry(r(2200, 270, 300, 100)));
+    blur(&glass, r(0, 0, 300, 100), GlassParams::default());
+    assert!(propose().is_empty()); // same-output halo reaches the video
+    glass.with(|node| node.set_visible(false));
+    video.with(|node| node.set_geometry(r(1900, -30, 400, 300)));
+    assert!(propose().is_empty()); // clipped cross-output video cannot promote
 }

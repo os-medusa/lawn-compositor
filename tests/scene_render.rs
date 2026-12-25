@@ -573,3 +573,25 @@ fn renderer_original_grid_and_crossfade_fallback_draws() {
         ]
     );
 }
+
+#[test]
+fn hidden_unanimated_color_tags_do_not_choose_the_output_hdr_path() {
+    let scene = Scene::default();
+    scene.set_size(Size::new(300, 100));
+    let parent = Node::default();
+    parent.set_geometry(Rect::new(0, 0, 140, 100));
+    parent.set_visible(false);
+    let child = Node::default();
+    child.set_geometry(Rect::new(30, 20, 50, 60));
+    child.set_color_tagged(true);
+    let child = parent.add_child(child).unwrap();
+    let parent = scene.root().add_child(parent).unwrap();
+    let left = Rect::new(0, 0, 150, 100);
+    let right = Rect::new(150, 0, 150, 100);
+    assert!(!scene.has_color_managed_content(left));
+    parent.with(|node| node.set_visible(true));
+    assert!(scene.has_color_managed_content(left));
+    assert!(!scene.has_color_managed_content(right));
+    child.with(|node| node.set_visible(false));
+    assert!(!scene.has_color_managed_content(left));
+}

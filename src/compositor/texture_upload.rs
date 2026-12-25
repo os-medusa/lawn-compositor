@@ -8,7 +8,7 @@
 //! Original Surface::updateTexture, operating on the existing owned node and
 //! UploadBuffer claim. Native GPU upload is an injected concrete renderer;
 //! this module never substitutes a software renderer for it.
-use super::surface::TextureUpdate;
+use super::{dmabuf_buffer::PreparedSample, surface::TextureUpdate};
 use crate::{
     render::{renderer::TextureUploader, sync_fence::SyncFence, texture::labelled},
     scene::{
@@ -17,12 +17,6 @@ use crate::{
     },
 };
 use std::rc::Rc;
-
-fn clear_texture(node: &NodeView, behavior: &SurfaceNode) {
-    SurfaceNode::set_texture(node, None);
-    behavior.set_scanout_buffer(None);
-    behavior.set_acquire_fence(SyncFence::default());
-}
 
 #[allow(unsafe_code)]
 pub(super) fn apply_texture_update(
@@ -36,7 +30,7 @@ pub(super) fn apply_texture_update(
     let upload = match update {
         TextureUpdate::Unchanged => return false,
         TextureUpdate::Clear => {
-            clear_texture(node, &behavior);
+            SurfaceNode::set_texture(node, None);
             return false;
         }
         TextureUpdate::Upload(upload) => upload,
@@ -44,22 +38,23 @@ pub(super) fn apply_texture_update(
     // The guard owns the pending copy claim until this function exits.
     let buffer = upload.buffer();
     if buffer.size().is_empty() {
-        clear_texture(node, &behavior);
+        SurfaceNode::set_texture(node, None);
         return false;
     }
-    behavior.set_acquire_fence(buffer.buffer().acquire_fence().duplicate());
-    if let Some(imported) = buffer.imported_texture() {
-        SurfaceNode::set_texture(node, Some(SurfaceTexture::Imported(imported)));
-        // Aliased ownership: KMS may retain this entire buffer independently.
-        behavior.set_scanout_buffer(Some(buffer.clone()));
-        return true;
+    if buffer.scanout_buffer().is_some() {
+        let sample = behavior
+            .scanout_view()
+            .filter(|(current, _)| Rc::ptr_eq(current, buffer))
+            .and_then(|(current, acquire)| PreparedSample::new(&current, acquire));
+        let prepared = sample.is_some();
+        SurfaceNode::set_texture(node, sample.map(SurfaceTexture::Imported));
+        return prepared;
     }
-    behavior.set_scanout_buffer(None);
     if let Some(texture) = buffer.shared_texture() {
         SurfaceNode::set_texture(node, Some(SurfaceTexture::Texture(texture)));
         return true;
     }
-    let existing = behavior.texture();
+    let existing = behavior.reusable_copy();
     let size = buffer.size();
     let format = buffer.format();
     let stride = buffer.stride();
@@ -92,7 +87,7 @@ pub(super) fn apply_texture_update(
                 "surface",
             );
             uploaded = texture.is_some();
-            replacement = Some(texture.map(|texture| SurfaceTexture::Texture(Rc::from(texture))));
+            replacement = Some(texture.map(|texture| SurfaceTexture::Copied(Rc::from(texture))));
         }
     });
     if !accessed {
@@ -101,6 +96,8 @@ pub(super) fn apply_texture_update(
     }
     if let Some(replacement) = replacement {
         SurfaceNode::set_texture(node, replacement);
+    } else if uploaded {
+        SurfaceNode::set_texture(node, existing);
     }
     if ok != Some(true) {
         SurfaceNode::set_texture(node, None);

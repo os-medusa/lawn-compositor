@@ -74,6 +74,141 @@ enum Step {
     Blur { blurred: Rect, index: usize },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum FrameOutcome {
+    #[default]
+    Staged,
+    Accepted,
+    Discarded,
+}
+
+#[derive(Default)]
+struct DamageDebt {
+    damage: Region,
+    outcome: FrameOutcome,
+}
+
+/// Output-local display debt is independent of the scene observation history
+/// and EGL's buffer-age history. Every newer staged image covers all older
+/// unpaid changes, even when a scene mutation subsequently reverts itself.
+#[derive(Default)]
+struct DisplayDamageLedger {
+    frames: BTreeMap<u64, DamageDebt>,
+    presented: u64,
+}
+
+impl DisplayDamageLedger {
+    fn can_stage(&self, token: u64) -> bool {
+        token != 0
+            && token > self.presented
+            && self
+                .frames
+                .last_key_value()
+                .is_none_or(|(&latest, _)| token >= latest)
+            && self
+                .frames
+                .get(&token)
+                .is_none_or(|entry| entry.outcome == FrameOutcome::Staged)
+    }
+
+    fn stage(&mut self, token: u64, damage: Region) -> bool {
+        if !self.can_stage(token) {
+            return false;
+        }
+        let entry = self.frames.entry(token).or_default();
+        if entry.outcome != FrameOutcome::Staged {
+            return false;
+        }
+        entry.damage += damage;
+        true
+    }
+
+    fn accept(&mut self, token: u64) -> bool {
+        let Some(entry) = self.frames.get_mut(&token) else {
+            return false;
+        };
+        if entry.outcome == FrameOutcome::Discarded {
+            return false;
+        }
+        entry.outcome = FrameOutcome::Accepted;
+        true
+    }
+
+    fn present(&mut self, token: u64) -> bool {
+        if !self
+            .frames
+            .get(&token)
+            .is_some_and(|entry| entry.outcome == FrameOutcome::Accepted)
+        {
+            return false;
+        }
+        self.frames.retain(|&serial, _| serial > token);
+        self.presented = token;
+        true
+    }
+
+    fn discard(&mut self, token: u64) -> bool {
+        let Some(entry) = self.frames.get_mut(&token) else {
+            return false;
+        };
+        entry.outcome = FrameOutcome::Discarded;
+        // Compact terminally discarded frames towards the most recent debt
+        // identity. Moving older debt forward can over-repaint if an older
+        // accepted frame later presents, but never pays newer damage early.
+        let newest = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(_, entry)| entry.outcome == FrameOutcome::Discarded)
+            .map(|(&serial, _)| serial)
+            .expect("marked discarded");
+        let old: Vec<_> = self
+            .frames
+            .iter()
+            .filter(|(serial, entry)| {
+                **serial != newest && entry.outcome == FrameOutcome::Discarded
+            })
+            .map(|(&serial, _)| serial)
+            .collect();
+        let mut debt = Region::default();
+        for serial in old {
+            if let Some(entry) = self.frames.remove(&serial) {
+                debt += entry.damage;
+            }
+        }
+        self.frames
+            .get_mut(&newest)
+            .expect("newest retained")
+            .damage += debt;
+        true
+    }
+
+    fn debt_through(&self, token: u64) -> Region {
+        let mut debt = Region::default();
+        for (_, entry) in self.frames.range(..=token) {
+            debt += entry.damage.clone();
+        }
+        debt
+    }
+
+    fn has_uncovered_debt(&self, viewport: Rect) -> bool {
+        let latest_accepted = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(_, entry)| entry.outcome == FrameOutcome::Accepted)
+            .map_or(self.presented, |(&serial, _)| serial);
+        // Accepted queued/committed frames suppress redundant redraws, but
+        // do not retire debt until their actual page flip has been observed.
+        self.frames
+            .range((
+                std::ops::Bound::Excluded(latest_accepted),
+                std::ops::Bound::Unbounded,
+            ))
+            .any(|(_, entry)| entry.damage.intersects_rect(viewport))
+    }
+}
+
 /// History is stored relative to this output's logical origin, independently
 /// of other outputs and of look-ahead has_damage checks.
 pub struct DamageTracker {
@@ -87,6 +222,7 @@ pub struct DamageTracker {
     transform: u32,
     blurs: Vec<Blur>,
     cached: RefCell<Option<Cached>>,
+    display_damage: DisplayDamageLedger,
 }
 impl Default for DamageTracker {
     fn default() -> Self {
@@ -106,6 +242,7 @@ impl DamageTracker {
             transform: 0,
             blurs: Vec::new(),
             cached: RefCell::new(None),
+            display_damage: DisplayDamageLedger::default(),
         }
     }
     /// Source scopes are the stable address of a tracker in an output map;
@@ -156,6 +293,60 @@ impl DamageTracker {
         self.blurs = frame.blurs;
         frame.damage
     }
+    /// Stage a composited frame or direct-scanout image. The returned region
+    /// is what the image must cover, not what was observed only in this draw.
+    pub(crate) fn stage_output(
+        &mut self,
+        token: u64,
+        root: &NodeView,
+        viewport: Rect,
+        scale: f64,
+        transform: u32,
+    ) -> Region {
+        if !self.display_damage.can_stage(token) {
+            // Stale or already accepted token; never damage a new frame's
+            // credit. Conservative full redraw if a caller violates ordering.
+            return Region::from(viewport);
+        }
+        let old_debt = self.display_damage.debt_through(token);
+        let changed = self.update(root, viewport, scale, transform, None);
+        let staged = self.display_damage.stage(token, changed);
+        debug_assert!(staged);
+        // A failed attempt may not have actually updated retained blur
+        // textures. Re-read every sampled area touched by unpaid older debt.
+        for blur in &mut self.blurs {
+            if old_debt.intersects_rect(blur.sampled) {
+                blur.stale = true;
+            }
+        }
+        self.display_damage
+            .debt_through(token)
+            .intersected(&Region::from(viewport))
+    }
+
+    pub(crate) fn accept_output(&mut self, token: u64) -> bool {
+        self.display_damage.accept(token)
+    }
+
+    pub(crate) fn present_output(&mut self, token: u64) -> bool {
+        self.display_damage.present(token)
+    }
+
+    pub(crate) fn discard_output(&mut self, token: u64) -> bool {
+        self.display_damage.discard(token)
+    }
+
+    pub(crate) fn output_has_damage(
+        &self,
+        root: &NodeView,
+        viewport: Rect,
+        scale: f64,
+        transform: u32,
+    ) -> bool {
+        self.display_damage.has_uncovered_debt(viewport)
+            || self.has_damage(root, viewport, scale, transform)
+    }
+
     pub fn has_damage(&self, root: &NodeView, viewport: Rect, scale: f64, transform: u32) -> bool {
         let frame = self.collect(root, viewport, scale, transform, None);
         let damaged = !frame.damage.is_empty();

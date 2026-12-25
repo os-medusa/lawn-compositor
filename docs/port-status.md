@@ -3427,3 +3427,32 @@ Local software Mesa and synthetic KMS are useful executable evidence, not
 physical modesetting proof. Named Unix socket restrictions on the development
 executor block the positive entrypoint and live XWayland smoke locally; CI
 requires those positive tests and does not silently skip them.
+
+## Transactional core integration — output and storage checkpoint
+
+- Display debt is tracked per output and global frame token across render,
+  accepted queue, presentation and discard; buffer-age repair stays separate.
+- Early direct scanout uses applied surface metadata with validated storage
+  reservations before EGL. Independent outputs have local viewport/occlusion;
+  mirror, unsupported transformation, ambiguous route and capture fall back.
+- Fence failures remain explicit. Independent native dependencies must all
+  signal; client buffers used by EGL, scanout or capture remain retained until
+  proof. Unknown hardware completion is not treated as reusable storage.
+- wlr-layer-shell v1 is implemented as a permanent surface role with initial
+  configure and ack, named output identity, stacking bands, work areas,
+  exclusive keyboard handling and XDG popup adoption. External Dock/Panel
+  apps can use the same compositor-owned output/work-area policy; no claim of
+  protocol versions above v1.
+- EGL partial-update damage remains a conservative bounding write region
+  (required by the actual GL scissor); swap/repair debt preserves separate
+  rectangles. True multiple-scissor draw splitting is not claimed.
+- Software/native protocol tests and recording KMS fixtures are distinct from
+  physical device test results. No stable release or hardware parity claim.
+
+Energy policy: the native AMDGPU worker remains inactive by default. A live
+read-only power-profiles owner must explicitly report non-degraded
+Performance; consecutive measured GPU-induced deadline misses are required,
+and activation is time-bounded with worker-side watchdog/cooldown. Unknown,
+power-saver, balanced, inactive and blocked states do not request PEAK.
+Pure policy/scheduler and worker fixtures are distinct from actual PPD/driver
+and battery measurements on a physical system.

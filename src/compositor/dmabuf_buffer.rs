@@ -7,7 +7,10 @@
 
 //! Original retained-client GPU buffer lifetime, using Smithay-owned DMA-BUF
 //! attributes where representable and the existing original Buffer state.
-use super::{buffer::Buffer, surface::SurfaceBuffer};
+use super::{
+    buffer::{Buffer, SampledBufferLease},
+    surface::SurfaceBuffer,
+};
 use crate::render::{
     dmabuf::{DmaBufAttributes, DmaBufDevice},
     scanout::{ScanoutBuffer, ScanoutImports},
@@ -31,6 +34,40 @@ impl ImportedTexture {
     }
     pub fn attributes(&self) -> &DmaBufAttributes {
         &self.attributes
+    }
+}
+
+/// A drawable attachment, including the acquire for *this* use of the
+/// wl_buffer. Moving it to a snapshot/drag node does not lose the obligation.
+/// The renderer pins this same object until the GPU has finished reading it.
+pub struct PreparedSample {
+    imported: Rc<ImportedTexture>,
+    acquire: Rc<SyncFence>,
+    storage: Option<SampledBufferLease>,
+}
+impl PreparedSample {
+    pub fn new(buffer: &Rc<dyn SurfaceBuffer>, acquire: Rc<SyncFence>) -> Option<Rc<Self>> {
+        let imported = buffer.imported_texture()?;
+        Some(Rc::new(Self {
+            imported,
+            acquire,
+            storage: Some(buffer.buffer().lease_sampled()),
+        }))
+    }
+    pub fn texture(&self) -> &dyn Texture {
+        self.imported.texture()
+    }
+    pub fn acquire(&self) -> &SyncFence {
+        &self.acquire
+    }
+}
+impl Drop for PreparedSample {
+    fn drop(&mut self) {
+        // The last retained image is gone and every asynchronous EGL reader
+        // has released its independent reference *after* completion proof.
+        if let Some(storage) = self.storage.take() {
+            storage.complete(SyncFence::default());
+        }
     }
 }
 
@@ -143,6 +180,18 @@ impl ScanoutBuffer for DmaBufBuffer {
     }
 }
 
+/// Capture writes must wait for implicit readers as well as writers. A failed
+/// export is not an empty dependency; old kernels/drivers that cannot establish
+/// this precondition must use the SHM capture path instead.
+pub(crate) fn capture_write_ready(attributes: &DmaBufAttributes) -> bool {
+    let mut planes = attributes.planes().peekable();
+    planes.peek().is_some()
+        && planes.all(|plane| {
+            native::export_fence(plane.fd, native::DMA_BUF_SYNC_RW)
+                .is_some_and(|fence| fence.is_signaled())
+        })
+}
+
 #[allow(unsafe_code)]
 mod native {
     use super::SyncFence;
@@ -155,14 +204,16 @@ mod native {
     }
     const _: () = assert!(std::mem::size_of::<DmaBufExportSyncFile>() == 8);
     const DMA_BUF_SYNC_READ: u32 = 1;
+    pub(super) const DMA_BUF_SYNC_RW: u32 = 3;
     const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::Ioctl =
         libc::_IOWR::<DmaBufExportSyncFile>(b'b' as u32, 2);
 
     pub fn export_read_fence(fd: BorrowedFd<'_>) -> Option<SyncFence> {
-        let mut request = DmaBufExportSyncFile {
-            flags: DMA_BUF_SYNC_READ,
-            fd: -1,
-        };
+        export_fence(fd, DMA_BUF_SYNC_READ)
+    }
+
+    pub(super) fn export_fence(fd: BorrowedFd<'_>, flags: u32) -> Option<SyncFence> {
+        let mut request = DmaBufExportSyncFile { flags, fd: -1 };
         loop {
             // SAFETY: fd is borrowed from owned storage, and the request has
             // the exact Linux dma_buf_export_sync_file layout.

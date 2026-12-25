@@ -619,3 +619,24 @@ fn damage_from_earlier_commit_is_not_reannounced() {
     );
     assert!(!f.t.surface(f.parent).unwrap().damage_region().is_empty());
 }
+
+#[test]
+fn visible_null_buffer_commit_requests_repaint_but_unmapped_commit_stays_idle() {
+    let mut f = Fixture::new();
+    f.map();
+    assert!(f.t.effectively_visible(f.parent));
+    let repaints = Rc::new(Cell::new(0));
+    let count = repaints.clone();
+    let _subscription = f.t.repaint_needed.connect(move |decoration| {
+        assert!(!decoration);
+        count.set(count.get() + 1);
+    });
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .attach(None, Point::default());
+    f.t.commit(f.parent);
+    assert!(!f.t.effectively_visible(f.parent));
+    assert_eq!(repaints.get(), 1);
+    f.t.commit(f.parent);
+    assert_eq!(repaints.get(), 1);
+}

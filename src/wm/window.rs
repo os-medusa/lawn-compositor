@@ -121,7 +121,9 @@ fn animation_style(role: WindowRole) -> AnimationStyle {
     match role {
         WindowRole::Launchpad => AnimationStyle::Launchpad,
         WindowRole::Desktop | WindowRole::Osd | WindowRole::Picker => AnimationStyle::Fade,
-        WindowRole::Panel | WindowRole::Dock | WindowRole::Capture => AnimationStyle::None,
+        WindowRole::Panel | WindowRole::Dock | WindowRole::Capture | WindowRole::Layer => {
+            AnimationStyle::None
+        }
         _ => AnimationStyle::Window,
     }
 }
@@ -156,6 +158,7 @@ pub struct Window {
     icon_file: RefCell<String>,
     process_id: Cell<i64>,
     role: Cell<WindowRole>,
+    layer_band: Cell<super::layer_shell::LayerBand>,
     focus_policy: Cell<FocusPolicy>,
     panel_behavior: Cell<PanelBehavior>,
     client_position: Cell<Point>,
@@ -263,6 +266,7 @@ impl Window {
             icon_file: RefCell::default(),
             process_id: Cell::new(0),
             role: Cell::new(WindowRole::Normal),
+            layer_band: Cell::default(),
             focus_policy: Cell::new(FocusPolicy::Normal),
             panel_behavior: Cell::new(PanelBehavior::StayAbove),
             client_position: Cell::default(),
@@ -759,6 +763,16 @@ impl Window {
     }
     pub fn role(&self) -> WindowRole {
         self.role.get()
+    }
+    pub fn layer_band(&self) -> super::layer_shell::LayerBand {
+        self.layer_band.get()
+    }
+    pub fn set_layer_band(&self, tree: &mut SurfaceHierarchy, band: super::layer_shell::LayerBand) {
+        if self.layer_band.replace(band) != band {
+            if let Some(host) = self.host() {
+                host.on_window_stacking_changed(tree, self);
+            }
+        }
     }
     pub fn is_shell_window(&self) -> bool {
         self.role() != WindowRole::Normal

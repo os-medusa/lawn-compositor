@@ -88,7 +88,10 @@ struct RegistryState {
     color_feedback: Vec<(ObjectId, Weak<Feedback>)>,
 }
 #[derive(Clone, Default)]
-pub struct OutputRegistry(Rc<RefCell<RegistryState>>);
+pub struct OutputRegistry(
+    Rc<RefCell<RegistryState>>,
+    Rc<lawn_toolkit::base::signal::Signal<OutputId>>,
+);
 impl OutputRegistry {
     fn get(&self, id: OutputId) -> Option<Rc<OutputState>> {
         self.0.borrow().outputs.get(&id).cloned()
@@ -265,6 +268,7 @@ impl OutputRegistry {
             }
         }
         handle.disable_global::<ProtocolState>(output.global.clone());
+        self.1.emit(id);
         Ok(true)
     }
     pub(super) fn color_output_from_resource(
@@ -332,6 +336,27 @@ impl OutputRegistry {
             .get(&resource.id())
             .filter(|b| b.reference.identifies(resource))?;
         Some(output.capture.clone())
+    }
+    pub(super) fn active_id_from_resource(
+        &self,
+        resource: &wl_output::WlOutput,
+    ) -> Option<OutputId> {
+        let id = resource.data::<OutputData>()?.0;
+        self.output_name_from_resource(resource).map(|_| id)
+    }
+    pub(super) fn id_by_name(&self, name: &str) -> Option<OutputId> {
+        self.0
+            .borrow()
+            .outputs
+            .iter()
+            .find(|(_, output)| output.active.get() && output.metrics.borrow().name == name)
+            .map(|(id, _)| *id)
+    }
+    pub(super) fn on_removed(
+        &self,
+        f: impl Fn(OutputId) + 'static,
+    ) -> lawn_toolkit::base::signal::Subscription {
+        self.1.connect(f)
     }
     pub fn output_name_from_resource(&self, resource: &wl_output::WlOutput) -> Option<String> {
         let output = self.get(resource.data::<OutputData>()?.0)?;

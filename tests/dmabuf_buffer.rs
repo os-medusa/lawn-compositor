@@ -296,11 +296,14 @@ fn actual_scene_node_retains_smithay_imported_texture_storage() {
     let (attrs, mut peer) = make_attributes(Size::new(8, 8));
     let buffer = DmaBufBuffer::create(Some(&mut device), attrs).unwrap();
     assert!(buffer.attributes().as_smithay().is_some());
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(buffer);
+    let sample = lawn_compositor::compositor::dmabuf_buffer::PreparedSample::new(
+        &buffer,
+        buffer.buffer().acquire_fence(),
+    )
+    .unwrap();
     let scene_node = SurfaceNode::create("DMA-BUF");
-    SurfaceNode::set_texture(
-        &scene_node,
-        Some(SurfaceTexture::Imported(buffer.texture())),
-    );
+    SurfaceNode::set_texture(&scene_node, Some(SurfaceTexture::Imported(sample)));
     drop(buffer);
     assert_open(&mut peer);
     SurfaceNode::set_texture(&scene_node, None);
@@ -353,6 +356,10 @@ fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
         .unwrap()
         .attach(Some(&dyn_buffer), Point::default());
     hierarchy.commit(id);
+    let node = hierarchy.surface_node(id).unwrap();
+    let behavior = node.with(|n| n.behavior::<SurfaceNode>().unwrap()).unwrap();
+    assert!(behavior.texture().is_none());
+    assert!(Rc::ptr_eq(&behavior.scanout_buffer().unwrap(), &dyn_buffer));
     hierarchy.set_hidden(id, true);
     assert!(!hierarchy.can_defer_texture_upload(id));
     assert!(hierarchy.update_surface_texture(id, &mut RejectCpu));
@@ -378,12 +385,20 @@ fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
     assert!(!hierarchy.update_surface_texture(id, &mut RejectCpu));
     assert_eq!(device.imports, 1);
     assert!(!buffer.buffer().is_released());
+    let snapshot = behavior.texture().unwrap();
     hierarchy
         .surface_mut(id)
         .unwrap()
         .attach(None, Point::default());
     hierarchy.commit(id);
+    assert!(
+        !buffer.buffer().is_released(),
+        "detaching the original does not retire a retained snapshot"
+    );
+    drop(snapshot);
     assert!(buffer.buffer().is_released());
+    assert!(behavior.scanout_view().is_none());
+    assert!(behavior.texture().is_none());
     assert!(!hierarchy.update_surface_texture(id, &mut RejectCpu));
     assert!(behavior.texture().is_none());
     assert!(behavior.scanout_buffer().is_none());
@@ -482,11 +497,100 @@ fn scanout_cache_imports_drop_with_buffer_before_client_plane_descriptors() {
     let behavior = node
         .behavior::<lawn_compositor::scene::surface_node::SurfaceNode>()
         .unwrap();
-    behavior.set_scanout_buffer(Some(buffer.clone()));
+    behavior.commit_buffer(Some(buffer.clone()));
     drop(buffer);
     assert_eq!(drops.get(), 1);
     assert_open(&mut peer);
-    behavior.set_scanout_buffer(None);
+    behavior.commit_buffer(None);
     assert_eq!(drops.get(), 3);
     assert_closed(&mut peer);
+}
+
+/// Exercise the real EGL scene executor and its release callbacks. Only the
+/// wl_buffer import is injected: its real 2D GL texture is allocated by Mesa
+/// rather than a DMA-BUF-capable render node (no DRM/KMS hardware required).
+#[test]
+fn egl_sample_pins_storage_through_detach_and_cancel_or_swap() {
+    use lawn_compositor::{
+        compositor::sub_surface::SurfaceHierarchy,
+        render::{
+            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+            gl_texture::GlTextureUploader, output_render_context::OutputRenderContext,
+            renderer::Renderer,
+        },
+        scene::scene::Scene,
+    };
+    use lawn_toolkit::base::geometry::Rect;
+    use std::cell::RefCell;
+    struct GlFixture {
+        formats: DmaBufFormats,
+        texture: Option<Box<dyn Texture>>,
+    }
+    impl DmaBufDevice for GlFixture {
+        fn dma_buf_formats(&self) -> &DmaBufFormats {
+            &self.formats
+        }
+        fn dma_buf_main_device(&self) -> libc::dev_t {
+            0
+        }
+        fn import_dma_buf(&mut self, _: &DmaBufAttributes) -> Option<Box<dyn Texture>> {
+            self.texture.take()
+        }
+    }
+    for cancel in [true, false] {
+        let size = Size::new(4, 4);
+        let context = EglContext::create_surfaceless(8).unwrap();
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        renderer.set_output_context(OutputRenderContext {
+            native_target_size: size,
+            logical_viewport: Rect::from(size),
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        let pixels: Vec<_> = [255, 0, 0, 255].repeat(16);
+        let mut fixture = GlFixture {
+            formats: Default::default(),
+            texture: Some(
+                GlTextureUploader::new(context)
+                    .create(size, &pixels, 16, PixelFormat::Rgba8888)
+                    .unwrap(),
+            ),
+        };
+        let (attrs, _peer) = make_attributes(size);
+        let buffer: Rc<dyn SurfaceBuffer> =
+            Rc::new(DmaBufBuffer::create(Some(&mut fixture), attrs).unwrap());
+        let scene = Scene::default();
+        scene.set_size(size);
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let id = tree.create_surface();
+        tree.surface_mut(id)
+            .unwrap()
+            .attach(Some(&buffer), Point::default());
+        tree.commit(id);
+        assert!(tree.update_surface_texture(id, &mut renderer));
+        assert_eq!(
+            renderer.capture_frame(|r| scene.render(r)).pixel(1, 1),
+            0xffff0000
+        );
+        // Queue an actual onscreen GL draw after the synchronous readback.
+        scene.draw_tree(&mut renderer);
+        tree.surface_mut(id).unwrap().attach(None, Point::default());
+        tree.commit(id);
+        assert!(
+            !buffer.buffer().is_released(),
+            "queued GPU use outlives the surface attachment"
+        );
+        if cancel {
+            renderer.cancel_frame();
+        } else {
+            assert!(renderer.end_frame(&target));
+        }
+        // Export-capable drivers may still have pending fence watchers here.
+        // Renderer teardown must prove same-context completion before release.
+        drop(renderer);
+        assert!(buffer.buffer().is_released());
+    }
 }

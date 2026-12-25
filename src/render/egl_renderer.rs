@@ -248,6 +248,9 @@ pub struct EglRenderer {
     pub(super) uploader: GlTextureUploader,
     pub(super) fences: EglFence,
     timer: GpuTimer,
+    pub(super) gpu_reads:
+        super::gpu_reads::GpuReads<crate::compositor::dmabuf_buffer::PreparedSample>,
+    pub(super) capture_writes: super::gpu_reads::GpuReads<super::gl_render_pass::CaptureWrite>,
     pub(super) importer: EglDmaBufImporter,
     pub(super) capture_formats: OnceCell<(DmaBufFormats, libc::dev_t)>,
     pub(super) swap_state: EglSwapState,
@@ -261,6 +264,8 @@ impl EglRenderer {
             uploader: GlTextureUploader::new(context.clone()),
             fences: EglFence::new(context.clone()),
             timer: GpuTimer::new(context.clone()),
+            gpu_reads: Default::default(),
+            capture_writes: Default::default(),
             importer: EglDmaBufImporter::new(context.clone()),
             capture_formats: OnceCell::new(),
             context,
@@ -309,6 +314,33 @@ impl EglRenderer {
     }
     pub fn create_release_fence(&self) -> super::sync_fence::SyncFence {
         self.fences.release(self.current.is_some())
+    }
+    pub(super) fn finish_gpu_reads(context: &EglContext) -> bool {
+        let Some(gl) = context.gl() else { return false };
+        // The same issuing context must actually be current. Never interpret
+        // a missing context, timeout, reset/error or glFlush as completion.
+        if !context.finish() {
+            return false;
+        }
+        unsafe { gl.get_error() == glow::NO_ERROR }
+    }
+    pub(super) fn recover_gpu_reads(&mut self) -> bool {
+        let mut proof = None;
+        let context = &self.context;
+        let mut finish = || *proof.get_or_insert_with(|| Self::finish_gpu_reads(context));
+        self.gpu_reads.recover(&mut finish) && self.capture_writes.recover(finish)
+    }
+    pub(super) fn seal_gpu_reads(&mut self) {
+        if self.gpu_reads.needs_seal() || self.capture_writes.needs_seal() {
+            let fence = self.fences.release(self.in_frame());
+            let ev = crate::core::main_loop::main_loop()
+                .or_else(lawn_toolkit::base::event_loop::EventLoop::current);
+            self.gpu_reads.seal(fence.duplicate(), ev.clone());
+            self.capture_writes.seal(fence, ev);
+        }
+        if !self.recover_gpu_reads() {
+            self.frame_failed = true;
+        }
     }
     pub fn frame_failed(&self) -> bool {
         self.frame_failed
@@ -449,6 +481,10 @@ impl EglRenderer {
         };
         self.last_target = Some(Rc::downgrade(&target));
         self.current = Some(target);
+        if !self.recover_gpu_reads() {
+            self.cancel_frame();
+            return false;
+        }
         if let Some(backdrop) = &self.backdrop {
             backdrop.borrow_mut().set_drawing(true);
         }
@@ -646,6 +682,7 @@ impl EglRenderer {
         if !self.same_target(target) {
             return false;
         }
+        self.seal_gpu_reads();
         if self.frame_failed || !self.resolve_managed_frame() {
             self.cancel_frame();
             return false;
@@ -677,6 +714,7 @@ impl EglRenderer {
         if !self.same_target(target) {
             return (false, None);
         }
+        self.seal_gpu_reads();
         if self.frame_failed || !self.resolve_managed_frame() {
             self.cancel_frame();
             return (false, None);
@@ -691,6 +729,7 @@ impl EglRenderer {
         }
     }
     pub fn cancel_frame(&mut self) {
+        self.seal_gpu_reads();
         self.restore_framebuffer();
         if let Some(gl) = self.context.gl() {
             unsafe {
@@ -747,6 +786,14 @@ impl EglRenderer {
 impl Drop for EglRenderer {
     fn drop(&mut self) {
         self.cancel_frame();
+        if self.gpu_reads.has_unproven() || self.capture_writes.has_unproven() {
+            if let Ok(_current) = self.context.scoped_current() {
+                if Self::finish_gpu_reads(&self.context) {
+                    self.gpu_reads.drain_proven();
+                    self.capture_writes.drain_proven();
+                }
+            }
+        }
         self.state.clear_texture_cache();
         // Program/buffer RAII releases only in this renderer's actual context.
     }

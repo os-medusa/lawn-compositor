@@ -410,8 +410,17 @@ pub trait Renderer {
     ) {
     }
     /// Original bounded fallback; native GLES overrides with a GPU-side wait.
-    fn wait_fence(&mut self, fence: &SyncFence) {
-        fence.wait(500);
+    fn wait_fence(&mut self, fence: &SyncFence) -> bool {
+        fence.wait(500)
+    }
+
+    /// Synchronous recording/CPU renderers need no persistent read pin.
+    /// Native executors retain the image across every asynchronous sample.
+    fn retain_gpu_sample(
+        &mut self,
+        _: &Rc<crate::compositor::dmabuf_buffer::PreparedSample>,
+    ) -> bool {
+        true
     }
 
     fn record_presentation(&mut self, content: Option<&Rc<PresentationContent>>, rect: Rect) {

@@ -6,10 +6,13 @@
 //! the existing SyncFence type; EGL consumes only a successful duplicate.
 //! Missing native-fence support uses the original bounded CPU wait.
 #![allow(unsafe_code)]
-use super::{egl_context::EglContext, sync_fence::SyncFence};
+use super::{
+    egl_context::EglContext,
+    sync_fence::{FenceStatus, SyncFence},
+};
 use std::{
     ffi::c_void,
-    os::fd::{FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
     ptr::NonNull,
     rc::Rc,
 };
@@ -98,47 +101,53 @@ impl EglFence {
         self.functions.is_some()
     }
     pub fn wait(&self, fence: &SyncFence, in_frame: bool, timeout_ms: i32) -> FenceWait {
-        if !fence.is_valid() {
+        if fence.is_empty() {
             return FenceWait::NoFence;
+        }
+        if fence.status() == FenceStatus::Failed {
+            return FenceWait::Cpu(false);
         }
         if let Some(functions) = self
             .functions
             .filter(|_| in_frame && self.context.is_current())
         {
-            let mut duplicate = fence.duplicate();
-            if duplicate.is_valid() {
-                let attrs = [SYNC_NATIVE_FENCE_FD_ANDROID, duplicate.get(), EGL_NONE];
+            if let Ok(duplicate) = fence.try_clone_fd() {
+                let attrs = [
+                    SYNC_NATIVE_FENCE_FD_ANDROID,
+                    duplicate.as_raw_fd(),
+                    EGL_NONE,
+                ];
                 let display = self.context.native_display();
                 if let Some(sync) = ScopedEglSync::new(display, functions, &attrs) {
-                    // EGL owns the duplicate only after successful create.
-                    duplicate.release();
-                    unsafe {
-                        (functions.wait)(display, sync.sync.as_ptr(), 0);
+                    // EGL owns only this independent fd, after successful create.
+                    let _ = duplicate.into_raw_fd();
+                    let waited = unsafe { (functions.wait)(display, sync.sync.as_ptr(), 0) };
+                    if waited != 0 {
+                        return FenceWait::Server;
                     }
-                    return FenceWait::Server;
                 }
             }
         }
         FenceWait::Cpu(fence.wait(timeout_ms))
     }
     pub fn release(&self, in_frame: bool) -> SyncFence {
-        let Some(functions) = self
-            .functions
-            .filter(|_| in_frame && self.context.is_current())
-        else {
+        if !in_frame {
             return SyncFence::default();
+        }
+        let Some(functions) = self.functions.filter(|_| self.context.is_current()) else {
+            // No native proof. Do not silently complete outstanding GPU work.
+            return SyncFence::uncertain();
         };
         let display = self.context.native_display();
         let Some(sync) = ScopedEglSync::new(display, functions, &[EGL_NONE]) else {
-            return SyncFence::default();
+            return SyncFence::uncertain();
         };
-        // The native fence fd is available only once commands are flushed.
         if !self.context.flush() {
-            return SyncFence::default();
+            return SyncFence::uncertain();
         }
         let fd = unsafe { (functions.dup)(display, sync.sync.as_ptr()) };
         if fd < 0 {
-            return SyncFence::default();
+            return SyncFence::uncertain();
         }
         // SAFETY: successful EGL dup transfers a new owned Linux descriptor.
         SyncFence::new(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -155,6 +164,7 @@ mod tests {
     };
     thread_local! {
         static FAIL:Cell<bool>=const{Cell::new(false)};
+        static FAIL_WAIT:Cell<bool>=const{Cell::new(false)};
         static IMPORTS:Cell<u32>=const{Cell::new(0)};
         static WAITS:Cell<u32>=const{Cell::new(0)};
         static DESTROYED:Cell<u32>=const{Cell::new(0)};
@@ -185,7 +195,7 @@ mod tests {
     unsafe extern "system" fn wait(_: *mut c_void, _: *mut c_void, flags: i32) -> i32 {
         assert_eq!(flags, 0);
         WAITS.set(WAITS.get() + 1);
-        1
+        i32::from(!FAIL_WAIT.get())
     }
     unsafe extern "system" fn dup(_: *mut c_void, _: *mut c_void) -> i32 {
         unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }
@@ -224,7 +234,9 @@ mod tests {
         assert_eq!(fences.wait(&signal(), false, 0), FenceWait::Cpu(true));
         assert!(!fences.release(false).is_valid());
         if !fences.native_available() {
-            assert!(!fences.release(true).is_valid());
+            let release = fences.release(true);
+            assert!(!release.is_valid());
+            assert_eq!(release.status(), FenceStatus::Failed);
             assert_eq!(fences.wait(&pending, true, 0), FenceWait::Cpu(false));
             assert_eq!(fences.wait(&signal(), true, 0), FenceWait::Cpu(true));
         }
@@ -273,7 +285,23 @@ mod tests {
             libc::close(raw);
         }
         FAIL.set(true);
-        assert!(!fences.release(true).is_valid());
+        let release = fences.release(true);
+        assert!(!release.is_valid());
+        assert_eq!(release.status(), FenceStatus::Failed);
+        assert_eq!(DESTROYED.get(), 1);
+    }
+    #[test]
+    fn failed_native_wait_is_not_gpu_wait_completion() {
+        let fences = recording();
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let fence = SyncFence::new(reader.into());
+        FAIL_WAIT.set(true);
+        assert_eq!(fences.wait(&fence, true, 0), FenceWait::Cpu(false));
+        assert_eq!(
+            fences.wait(&SyncFence::uncertain(), true, 0),
+            FenceWait::Cpu(false)
+        );
+        assert_eq!(WAITS.get(), 1);
         assert_eq!(DESTROYED.get(), 1);
     }
 }

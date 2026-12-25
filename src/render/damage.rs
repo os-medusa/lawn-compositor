@@ -117,11 +117,16 @@ fn content_rect(context: &OutputRenderContext, target: Rect) -> Rect {
     }
 }
 
-pub fn physical_damage(damage: &Region, context: &OutputRenderContext, target_size: Size) -> Rect {
+/// Exact output pixel region; do not collapse separated logical damage.
+pub fn physical_damage_region(
+    damage: &Region,
+    context: &OutputRenderContext,
+    target_size: Size,
+) -> Region {
     let target = Rect::from(target_size);
     let content = content_rect(context, target);
-    if context.transform > 3 || context.scale <= 0.0 {
-        return target;
+    if context.transform > 3 || !context.scale.is_finite() || context.scale <= 0.0 {
+        return Region::from(target);
     }
     // Origin/size are rounded separately when a native-density texture is drawn.
     let overhang = if context.scale == context.scale.floor() {
@@ -170,7 +175,12 @@ pub fn physical_damage(damage: &Region, context: &OutputRenderContext, target_si
             .intersected(content);
         result = result.united(&Region::from(enclosed));
     }
-    result.bounding_rect().intersected(target)
+    result.intersected(&Region::from(target))
+}
+
+/// Compatibility boundary for renderers exposing a single physical scissor.
+pub fn physical_damage(damage: &Region, context: &OutputRenderContext, target_size: Size) -> Rect {
+    physical_damage_region(damage, context, target_size).bounding_rect()
 }
 
 /// Inverse coverage; flipped outputs use a full repaint.
@@ -179,7 +189,7 @@ pub fn logical_repaint(
     context: &OutputRenderContext,
     target_size: Size,
 ) -> Option<Rect> {
-    if context.transform > 3 || context.scale <= 0.0 {
+    if context.transform > 3 || !context.scale.is_finite() || context.scale <= 0.0 {
         return None;
     }
     let content = content_rect(context, Rect::from(target_size));
@@ -235,6 +245,40 @@ pub fn cover_samples(mut repaint: Rect, samples: &[Rect]) -> Rect {
     repaint
 }
 
+/// True region closure for a renderer that can clip to multiple rectangles.
+/// Nearby dependencies extend the repaint without spanning unrelated gaps.
+pub fn cover_samples_region(mut repaint: Region, samples: &[Rect]) -> Region {
+    let mut grown = true;
+    while grown && !repaint.is_empty() {
+        grown = false;
+        for sample in samples {
+            let region = Region::from(*sample);
+            if repaint.intersects_rect(*sample) && !region.subtracted(&repaint).is_empty() {
+                repaint += region;
+                grown = true;
+            }
+        }
+    }
+    repaint
+}
+
+pub fn cover_samples_physical_region(
+    repaint: Region,
+    samples: &[Rect],
+    context: &OutputRenderContext,
+    target_size: Size,
+) -> Region {
+    let physical: Vec<_> = samples
+        .iter()
+        .flat_map(|rect| {
+            physical_damage_region(&Region::from(*rect), context, target_size)
+                .rects()
+                .to_vec()
+        })
+        .collect();
+    cover_samples_region(repaint, &physical)
+}
+
 pub fn cover_samples_physical(
     repaint: Rect,
     samples: &[Rect],
@@ -250,26 +294,36 @@ pub fn cover_samples_physical(
 
 #[derive(Debug, Default)]
 pub struct BufferDamageHistory {
-    history: VecDeque<Rect>,
+    history: VecDeque<Region>,
 }
 
 impl BufferDamageHistory {
-    pub fn repair(&self, damage: Rect, age: i32, full: Rect) -> Rect {
+    pub fn repair_region(&self, damage: &Region, age: i32, full: Rect) -> Region {
+        let full = Region::from(full);
         if age <= 0 || (age - 1) as usize > self.history.len() {
             return full;
         }
-        let mut result = damage;
+        let mut result = damage.clone();
         for past in self.history.iter().take((age - 1) as usize) {
-            result = result.united(*past);
+            result += past.clone();
         }
-        result.intersected(full)
+        result.intersected(&full)
     }
 
-    pub fn presented(&mut self, damage: Rect) {
+    pub fn repair(&self, damage: Rect, age: i32, full: Rect) -> Rect {
+        self.repair_region(&Region::from(damage), age, full)
+            .bounding_rect()
+    }
+
+    pub fn presented_region(&mut self, damage: Region) {
         self.history.push_front(damage);
         if self.history.len() > 16 {
             self.history.pop_back();
         }
+    }
+
+    pub fn presented(&mut self, damage: Rect) {
+        self.presented_region(Region::from(damage));
     }
 
     pub fn reset(&mut self) {

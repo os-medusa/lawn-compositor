@@ -15,6 +15,7 @@ pub mod foreign_toplevel_list;
 pub mod gtk_shell;
 pub mod idle_notify;
 pub mod image_capture;
+pub mod layer_shell;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
 pub mod main_menu;
@@ -120,6 +121,9 @@ pub struct ProtocolState {
     next_shell_global: u64,
     shell_globals: HashMap<u64, cutefish_shell::ShellGlobal>,
     shell_surfaces: HashMap<ObjectId, Rc<cutefish_shell::ShellSurface>>,
+    next_layer_shell_global: u64,
+    layer_shell_globals: HashMap<u64, Rc<layer_shell::LayerRegistry>>,
+    layer_surfaces: HashMap<ObjectId, Rc<layer_shell::LayerSurface>>,
     surface_error: RefCell<Option<io::Error>>,
     seats: HashMap<wl_seat::SeatId, Rc<wl_seat::WaylandSeat>>,
     next_seat: u64,
@@ -235,6 +239,9 @@ impl ProtocolState {
             next_shell_global: 0,
             shell_globals: HashMap::new(),
             shell_surfaces: HashMap::new(),
+            next_layer_shell_global: 0,
+            layer_shell_globals: HashMap::new(),
+            layer_surfaces: HashMap::new(),
             surface_error: RefCell::default(),
             seats: HashMap::new(),
             next_seat: 0,

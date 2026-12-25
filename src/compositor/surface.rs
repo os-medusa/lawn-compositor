@@ -171,10 +171,19 @@ pub(super) struct CommitRequest {
 
 impl CommitRequest {
     pub(super) fn fences(&self) -> impl Iterator<Item = std::os::fd::BorrowedFd<'_>> {
-        self.fences.iter().filter_map(SyncFence::fd)
+        self.fences.iter().flat_map(SyncFence::watch_fds)
     }
 
     pub(super) fn is_ready(&mut self) -> bool {
+        if self
+            .fences
+            .iter()
+            .any(|fence| fence.status() == crate::render::sync_fence::FenceStatus::Failed)
+        {
+            // Dequeue for cancellation, never for application.
+            self.wait_failed = true;
+            return true;
+        }
         self.fences.retain(|fence| !fence.is_signaled());
         self.fences.is_empty()
     }
@@ -1027,20 +1036,25 @@ impl Surface {
                     request.fences.push(SyncFence::new(wait));
                 } else {
                     request.state.acquire_fence = timeline.export_fence(*point);
-                    request.wait_failed = !request.state.acquire_fence.is_valid();
+                    // No export is not a completed timeline wait.
+                    request.wait_failed = request.state.acquire_fence.is_empty();
                 }
             }
-            if request.state.acquire_fence.is_valid() {
-                let wait = request.state.acquire_fence.duplicate();
-                // A failed duplicate is not a completed acquire.
-                if !wait.is_valid() {
-                    request.wait_failed = true;
-                } else {
-                    request.fences.push(wait);
-                }
+            if !request.state.acquire_fence.is_empty() {
+                // A multi-fd dependency may not be exportable to a native API,
+                // but every member remains a real compositor-side acquire wait.
+                request.fences.push(request.state.acquire_fence.duplicate());
             } else if timeline.is_none() {
                 request.fences = buffer.implicit_fences();
             }
+            request.wait_failed |= request
+                .fences
+                .iter()
+                .any(|fence| fence.status() == crate::render::sync_fence::FenceStatus::Failed);
+            // An ext-image-copy destination may still be written by a lost
+            // GL context. Do not let a reattach bypass its independent
+            // capture completion claim, even with a new acquire point.
+            request.wait_failed |= buffer.buffer().capture_write_active();
         }
         request
     }
@@ -1051,7 +1065,9 @@ impl Surface {
                 break;
             }
             let mut request = self.held_commits.pop_front().expect("front was present");
-            self.apply_commit(&mut request);
+            if !request.wait_failed {
+                self.apply_commit(&mut request);
+            }
         }
     }
 

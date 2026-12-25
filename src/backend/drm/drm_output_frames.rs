@@ -101,11 +101,25 @@ pub trait OutputDrawHost {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFrameEvent {
-    Drawn { frame: u64, aimed_ns: u64 },
-    Discarded { frame: u64 },
-    ImagePresented { frame: u64, monotonic_ns: u64 },
-    Presented { frame: u64, time_ms: u32 },
+    Drawn {
+        frame: u64,
+        aimed_ns: u64,
+    },
+    Discarded {
+        frame: u64,
+    },
+    ImagePresented {
+        frame: u64,
+        monotonic_ns: u64,
+    },
+    Presented {
+        frame: u64,
+        time_ms: u32,
+    },
     CompositorFrameDrawn,
+    /// True only on a matching measured missed deadline; false withdraws
+    /// an earlier pressure streak. Ordinary frames emit no extra event.
+    DeadlinePressure(bool),
     HdrRenderFailed,
 }
 /// Source prepared configuration owns the exact native mode property blob
@@ -191,6 +205,7 @@ pub struct DrmOutputFrames {
     full_repaint_query: Option<Rc<dyn Fn() -> bool>>,
     retry_full_repaint: bool,
     compositor_change: bool,
+    last_deadline_pressure: bool,
     direct_scanout: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
@@ -220,11 +235,13 @@ impl DrmOutputFrames {
         .expect("positive mode period");
         scheduler.set_max_pending_frames(2);
         let inherited_hdr_reset = controller.needs_sdr_reset().then_some(0);
+        let (device, _, crtc, _) = controller.configuration_identity();
+        let frames = OutputFrames::for_route(device.device_id(), crtc);
         Self {
             controller,
             cursor: None,
             scheduler,
-            frames: OutputFrames::default(),
+            frames,
             source,
             incoming: Rc::default(),
             event_ready: None,
@@ -255,6 +272,7 @@ impl DrmOutputFrames {
             full_repaint_query: None,
             retry_full_repaint: false,
             compositor_change: false,
+            last_deadline_pressure: false,
             direct_scanout: true,
             secure_scanout: false,
             color_transform: ColorTransform::default(),
@@ -313,6 +331,29 @@ impl DrmOutputFrames {
     }
     pub fn set_event_ready(&mut self, ready: Option<Rc<dyn Fn()>>) {
         self.event_ready = ready;
+    }
+    fn retire_previous_tokens(&mut self, keep: Option<u64>) {
+        for (frame, token) in std::mem::take(&mut self.tokens) {
+            if keep == Some(frame) {
+                self.tokens.insert(frame, token);
+            } else {
+                self.source.retire(token);
+            }
+        }
+        self.incoming
+            .borrow_mut()
+            .retain(|(frame, event)| self.tokens.get(frame) == Some(&event.token));
+        self.frames.abandon_presentation();
+        if self.tokens.is_empty() {
+            self.timeout_deadline = None;
+            if let Some(cursor) = &self.cursor {
+                cursor.borrow_mut().set_flip_pending(false);
+            }
+        } else {
+            // The kept token belongs to the newly acknowledged replacement,
+            // not the already discarded frame's elapsed timeout.
+            self.timeout_deadline = Some((self.now)() + self.flip_timeout);
+        }
     }
     pub fn take_events(&mut self) -> Vec<OutputFrameEvent> {
         std::mem::take(&mut self.events)
@@ -453,6 +494,7 @@ impl DrmOutputFrames {
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });
         }
+        self.retire_previous_tokens(None);
         self.frames.release_scanout_buffers();
         self.destroy_mode_blob();
         let was_hdr = self.hdr_active();
@@ -483,6 +525,7 @@ impl DrmOutputFrames {
         if !self.enabled {
             self.controller.configuration_applied(None);
             self.frames.adopt_configured_scanout(None);
+            self.frames.confirm_route_dark();
             return;
         }
         self.native_mode = Some(item.reservation.mode);
@@ -794,13 +837,19 @@ impl DrmOutputFrames {
         if !(self.session_active)() || !self.create_mode_blob() {
             return false;
         }
-        if let Some(retained) = self.frames.retained_planes().map(<[PlaneContent]>::to_vec) {
+        // A VT loss invalidates secure presentation. Never reassert desktop
+        // scanout solely because an old client/composited frame was retained.
+        // In blocked mode, a fresh secure draw performs the blocking modeset.
+        if !self.secure_scanout
+            && let Some(retained) = self.frames.retained_planes().map(<[PlaneContent]>::to_vec)
+        {
             self.scheduler.resume();
             let frame = self.scheduler.begin();
             if frame == 0 || self.commit(&retained, true, frame).is_none() {
                 self.scheduler.suspend();
                 return false;
             }
+            self.retire_previous_tokens(Some(frame));
             self.frames.resumed_modeset(frame);
             self.route_proof = RouteProof::Configured;
             self.recovering_flip = false;
@@ -830,7 +879,15 @@ impl DrmOutputFrames {
         });
         true
     }
+    fn report_deadline_pressure(&mut self, pressured: bool) {
+        let previous = std::mem::replace(&mut self.last_deadline_pressure, pressured);
+        if pressured || previous {
+            self.events
+                .push(OutputFrameEvent::DeadlinePressure(pressured));
+        }
+    }
     fn discard(&mut self, frame: u64) {
+        self.report_deadline_pressure(false);
         self.outstanding.retain(|f| *f != frame);
         self.events.push(OutputFrameEvent::Discarded { frame });
     }
@@ -913,6 +970,7 @@ impl DrmOutputFrames {
                 self.scheduler.failed(stale);
             }
         } else if modeset {
+            self.retire_previous_tokens(Some(frame));
             self.frames.modeset_committed(submitted);
         } else {
             self.frames.committed(submitted, fence);
@@ -949,11 +1007,13 @@ impl DrmOutputFrames {
         }
         match plan {
             FramePlan::Idle => {
+                self.report_deadline_pressure(false);
                 self.scheduler.skipped(frame);
                 return;
             }
             FramePlan::CallbacksOnly if host.dispatch_callbacks_only(sample_time) => {
                 // No presentation event, GPU draw, or atomic submission.
+                self.report_deadline_pressure(false);
                 self.scheduler.skipped(frame);
                 return;
             }
@@ -962,7 +1022,8 @@ impl DrmOutputFrames {
         if self.render_frame(frame, false, host) {
             self.force_frame = false;
             self.retry_full_repaint = false;
-            self.scheduler.submitted(frame);
+            self.scheduler
+                .submitted_with_compositor_work(frame, compositor_change);
             self.events.push(OutputFrameEvent::Drawn {
                 frame,
                 aimed_ns: self.aimed_ns(),
@@ -1071,10 +1132,12 @@ impl DrmOutputFrames {
         if self.frames.advance_scanout(frame) {
             self.commit_queued();
         }
-        if self
+        let paced_stamp = if self.unsynced { None } else { presented };
+        let pressured = self
             .scheduler
-            .complete(frame, if self.unsynced { None } else { presented })
-        {
+            .compositor_deadline_pressure(frame, paced_stamp);
+        if self.scheduler.complete(frame, paced_stamp) {
+            self.report_deadline_pressure(pressured);
             self.outstanding.retain(|f| *f != frame);
             self.events.push(OutputFrameEvent::ImagePresented {
                 frame,
@@ -1097,6 +1160,7 @@ impl DrmOutputFrames {
             return;
         }
         if !self.recovering_flip {
+            self.report_deadline_pressure(false);
             self.recovering_flip = true;
             self.route_proof = RouteProof::Unknown;
             self.frames.withdraw_secure();
@@ -1134,9 +1198,7 @@ impl DrmOutputFrames {
             if let Some(frame) = self.frames.pending_frame() {
                 self.frames.advance_scanout(frame);
             }
-            for token in std::mem::take(&mut self.tokens).into_values() {
-                self.source.retire(token);
-            }
+            self.retire_previous_tokens(None);
             self.finish_recovery();
         } else {
             self.timeout_deadline = Some((self.now)() + self.flip_timeout);
@@ -1169,10 +1231,13 @@ impl DrmOutputFrames {
         if !(self.session_active)() {
             return false;
         }
+        // Preserving a route without an owner transfer is safe only if
+        // there is no compositor-owned scanout storage to return. A
+        // composited GBM front BO is also a live reader, not just a client FB.
         let preserve = keep_route
             && connector_exists
             && !self.hdr_active()
-            && !self.frames.shows_client_buffer();
+            && self.frames.retained_planes().is_none();
         if !preserve
             && !self
                 .controller
@@ -1180,7 +1245,7 @@ impl DrmOutputFrames {
         {
             return false;
         }
-        self.finish_reprobe_retirement();
+        self.finish_reprobe_retirement(!preserve);
         true
     }
     /// Source retireDevice: the card is confirmed absent in the primary
@@ -1192,9 +1257,9 @@ impl DrmOutputFrames {
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().abandon_removed_device();
         }
-        self.finish_reprobe_retirement();
+        self.finish_reprobe_retirement(true);
     }
-    fn finish_reprobe_retirement(&mut self) {
+    fn finish_reprobe_retirement(&mut self, dark_proven: bool) {
         self.enabled = false;
         self.route_proof = RouteProof::Unknown;
         self.recovering_flip = false;
@@ -1202,11 +1267,11 @@ impl DrmOutputFrames {
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });
         }
-        for token in std::mem::take(&mut self.tokens).into_values() {
-            self.source.retire(token);
-        }
-        self.incoming.borrow_mut().clear();
+        self.retire_previous_tokens(None);
         self.frames.release_scanout_buffers();
+        if dark_proven {
+            self.frames.confirm_route_dark();
+        }
         self.frames.withdraw_secure();
         self.destroy_mode_blob();
         self.hdr_metadata = None;
@@ -1216,6 +1281,7 @@ impl DrmOutputFrames {
         self.event_ready = None;
     }
     pub fn disable(&mut self) {
+        self.report_deadline_pressure(false);
         let session_active = (self.session_active)();
         self.timeout_deadline = None;
         self.scheduler.suspend();
@@ -1223,11 +1289,16 @@ impl DrmOutputFrames {
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });
         }
+        // Once an outstanding frame has been discarded for a seat/power
+        // transition, never publish its delayed presentation feedback.
+        self.frames.abandon_presentation();
         let needs_disable = self.enabled || self.frames.retained_planes().is_some();
         if needs_disable {
             self.route_proof = RouteProof::Unknown;
             if session_active && self.controller.disable(self.hdr_active().then_some(0)) {
+                self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
+                self.frames.confirm_route_dark();
                 self.hdr_metadata = None;
                 self.owned_hdr_blob = None;
                 self.route_proof = RouteProof::ConfirmedDark;
@@ -1246,6 +1317,7 @@ impl Drop for DrmOutputFrames {
         for token in std::mem::take(&mut self.tokens).into_values() {
             self.source.retire(token);
         }
-        // Frames are dropped after disable and event retirement, as the source.
+        // A failed/inactive disable leaves committed frames unproven.
+        // SubmittedFrame::drop quarantines those storage owners.
     }
 }

@@ -6,7 +6,7 @@
 //! and single-use GBM swap/lock ownership. Native EGL calls use khronos-egl.
 #![allow(unsafe_code)]
 use super::{
-    damage::{BufferDamageHistory, cover_samples_physical, physical_damage},
+    damage::{BufferDamageHistory, cover_samples_physical, physical_damage_region},
     egl_context::{EglContext, EglError, EglSurface},
     output_render_context::OutputRenderContext,
 };
@@ -40,7 +40,7 @@ impl EglSwapState {
 
 #[derive(Default)]
 struct TargetDamage {
-    frame_damage: Rect,
+    frame_damage: Region,
     prepared: bool,
     history: BufferDamageHistory,
     context: OutputRenderContext,
@@ -54,6 +54,22 @@ fn damage_rect(rect: Rect, size: Size) -> [i32; 4] {
         rect.height(),
     ]
 }
+/// Both EGL damage extensions interpret zero rectangles as full damage.
+/// Preserve a genuinely empty frame as a single zero-area rectangle. Bound
+/// pathological native rectangle counts conservatively without changing
+/// the scene ledger or buffer-age history.
+fn swap_damage_rects(region: &Region, size: Size) -> Vec<i32> {
+    const MAX_NATIVE_RECTS: usize = 512;
+    let rects = region.rects();
+    if rects.is_empty() {
+        return vec![0, 0, 0, 0];
+    }
+    if rects.len() > MAX_NATIVE_RECTS {
+        return damage_rect(region.bounding_rect(), size).to_vec();
+    }
+    rects.iter().flat_map(|&r| damage_rect(r, size)).collect()
+}
+
 impl TargetDamage {
     fn begin_frame(&mut self) {
         self.prepared = false;
@@ -86,23 +102,23 @@ impl TargetDamage {
             self.invalidate();
         }
         self.context = context.clone();
-        self.frame_damage = physical_damage(damage, context, size);
+        self.frame_damage = physical_damage_region(damage, context, size);
         if !self.valid {
             age = 0;
-            self.frame_damage = full;
+            self.frame_damage = Region::from(full);
         }
         // Repairing an old back buffer must not turn unchanged content into
         // future damage. The repaint and newly changed pixels stay separate.
-        let mut repaint = cover_samples_physical(
-            self.history.repair(self.frame_damage, age, full),
-            samples,
-            context,
-            size,
-        );
+        let repair = self.history.repair_region(&self.frame_damage, age, full);
+        // The current GLES executor uses one scissor; declaring a sparse
+        // partial-update region then drawing its bounding rectangle would
+        // violate EGL_KHR_partial_update. Expand only at that actual
+        // executor boundary, including every blur sample the scissor hits.
+        let mut repaint = cover_samples_physical(repair.bounding_rect(), samples, context, size);
         if let Some(set_region) = set_region {
             if !set_region(damage_rect(repaint, size)) {
                 repaint = full;
-                self.frame_damage = full;
+                self.frame_damage = Region::from(full);
             }
         }
         repaint
@@ -111,12 +127,12 @@ impl TargetDamage {
         &mut self,
         size: Size,
         state: &mut EglSwapState,
-        damage_swap: Option<impl FnOnce([i32; 4]) -> bool>,
+        damage_swap: Option<impl FnOnce(&[i32]) -> bool>,
         ordinary_swap: impl FnOnce() -> bool,
     ) -> bool {
         let ok = if let Some(swap) = damage_swap.filter(|_| self.prepared && state.damage_enabled())
         {
-            if swap(damage_rect(self.frame_damage, size)) {
+            if swap(&swap_damage_rects(&self.frame_damage, size)) {
                 true
             } else {
                 state.damage_failed();
@@ -126,10 +142,10 @@ impl TargetDamage {
             ordinary_swap()
         };
         if ok {
-            self.history.presented(if self.prepared {
-                self.frame_damage
+            self.history.presented_region(if self.prepared {
+                self.frame_damage.clone()
             } else {
-                Rect::from(size)
+                Region::from(Rect::from(size))
             });
             self.valid = true;
         } else {
@@ -243,14 +259,15 @@ impl EglRenderTarget {
             size,
             state,
             self.swap_with_damage.map(|swap| {
-                move |rect: [i32; 4]| {
-                    // SAFETY: live current EGL surface and one rectangle.
+                move |rects: &[i32]| {
+                    // SAFETY: live current EGL surface and exactly four
+                    // integers per rectangle, bounded by swap_damage_rects.
                     unsafe {
                         swap(
                             surface.display().as_ptr(),
                             surface.raw().as_ptr(),
-                            rect.as_ptr(),
-                            1,
+                            rects.as_ptr(),
+                            (rects.len() / 4) as i32,
                         ) == egl::TRUE
                     }
                 }
@@ -410,7 +427,7 @@ mod tests {
         )
     }
     fn presented(damage: &mut TargetDamage, state: &mut EglSwapState) {
-        assert!(damage.swap(SIZE, state, None::<fn([i32; 4]) -> bool>, || true));
+        assert!(damage.swap(SIZE, state, None::<fn(&[i32]) -> bool>, || true));
     }
     #[test]
     fn repair_history_does_not_promote_old_buffer_damage_to_new_damage() {
@@ -428,13 +445,13 @@ mod tests {
         assert_eq!(prepared(&mut damage, a, &ctx, 1), a);
         presented(&mut damage, &mut state);
         assert_eq!(prepared(&mut damage, b, &ctx, 2), a.united(b));
-        assert_eq!(damage.frame_damage, b);
+        assert_eq!(damage.frame_damage, Region::from(b));
         // The swap payload is only new damage, not the repair.
         assert!(damage.swap(
             SIZE,
             &mut state,
-            Some(|rect| {
-                assert_eq!(rect, [20, 73, 5, 6]);
+            Some(|rect: &[i32]| {
+                assert_eq!(rect, &[20, 73, 5, 6]);
                 true
             }),
             || panic!("damage swap works")
@@ -464,13 +481,13 @@ mod tests {
             }),
         );
         assert_eq!(repaint, a.united(sample));
-        assert_eq!(damage.frame_damage, a);
+        assert_eq!(damage.frame_damage, Region::from(a));
         damage.begin_frame();
         assert_eq!(
             damage.prepare(SIZE, &Region::from(a), &[], &ctx, 1, Some(|_| false)),
             Rect::from(SIZE)
         );
-        assert_eq!(damage.frame_damage, Rect::from(SIZE));
+        assert_eq!(damage.frame_damage, Region::from(Rect::from(SIZE)));
     }
     #[test]
     fn damage_swap_failure_disables_renderer_wide_extension_and_fallback_result_is_real() {
@@ -484,7 +501,7 @@ mod tests {
         assert!(a.swap(
             SIZE,
             &mut state,
-            Some(|_| {
+            Some(|_: &[i32]| {
                 calls.borrow_mut().push("damage");
                 false
             }),
@@ -498,7 +515,7 @@ mod tests {
         assert!(!b.swap(
             SIZE,
             &mut state,
-            Some(|_| panic!("disabled for all targets")),
+            Some(|_: &[i32]| panic!("disabled for all targets")),
             || {
                 calls.borrow_mut().push("failed");
                 false
@@ -507,6 +524,46 @@ mod tests {
         assert_eq!(*calls.borrow(), ["damage", "ordinary", "failed"]);
         assert_eq!(prepared(&mut b, rect, &ctx, 1), Rect::from(SIZE));
     }
+    #[test]
+    fn separate_swap_damage_rectangles_keep_exact_buffer_history_but_safe_scissor() {
+        let mut state = EglSwapState::default();
+        let mut damage = TargetDamage::default();
+        let ctx = context();
+        let a = Rect::new(2, 3, 4, 5);
+        let b = Rect::new(90, 90, 3, 4);
+        prepared(&mut damage, a, &ctx, 1);
+        presented(&mut damage, &mut state);
+        let exact = Region::from(a).united(&Region::from(b));
+        damage.begin_frame();
+        assert_eq!(
+            damage.prepare(SIZE, &exact, &[], &ctx, 1, None::<fn([i32; 4]) -> bool>),
+            exact.bounding_rect()
+        );
+        assert_eq!(damage.frame_damage, exact);
+        assert!(damage.swap(
+            SIZE,
+            &mut state,
+            Some(|rects: &[i32]| {
+                let chunks: Vec<_> = rects.chunks_exact(4).collect();
+                assert_eq!(chunks.len(), 2);
+                assert!(chunks.contains(&&damage_rect(a, SIZE)[..]));
+                assert!(chunks.contains(&&damage_rect(b, SIZE)[..]));
+                true
+            }),
+            || panic!("damage swap supported")
+        ));
+        assert_eq!(
+            damage
+                .history
+                .repair_region(&Region::default(), 2, Rect::from(SIZE)),
+            exact
+        );
+        assert_eq!(
+            swap_damage_rects(&Region::default(), SIZE),
+            vec![0, 0, 0, 0]
+        );
+    }
+
     #[test]
     fn target_context_invalidation_ignores_output_id_and_frame_but_resets_color_transform() {
         let mut state = EglSwapState::default();

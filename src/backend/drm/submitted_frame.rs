@@ -12,13 +12,91 @@ use super::{
 use crate::render::{
     gpu_timer::GpuMark,
     presentation::{PresentationOutput, PresentationSubmission},
+    scanout::ScanoutDeviceId,
     sync_fence::SyncFence,
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 /// The source's CompositedBuffer is owned until the frame is retired.
 /// The real GBM/dumb implementation will supply this storage guard.
 pub trait CompositedFrameStorage {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RouteKey(ScanoutDeviceId, u32);
+
+/// An unacknowledged KMS reader must keep its actual storage alive even when
+/// an output owner is destroyed. This is a last-resort quarantine, not a
+/// successful retirement. A later confirmed dark state of the same DRM
+/// importer/CRTC can reclaim it; otherwise it is held until thread teardown.
+struct QuarantinedRead {
+    route: Option<RouteKey>,
+    planes: Vec<PlaneContent>,
+    composited: Option<Box<dyn CompositedFrameStorage>>,
+}
+impl QuarantinedRead {
+    fn release(&mut self, fence: &SyncFence) {
+        let planes = std::mem::take(&mut self.planes);
+        for content in &planes {
+            if let Some(buffer) = content.buffer.as_ref().and_then(|b| b.scanout_buffer()) {
+                buffer.on_scanout_released(fence.duplicate());
+            }
+        }
+        drop(self.composited.take());
+        drop(planes);
+    }
+    fn retire(mut self) {
+        self.release(&SyncFence::default());
+    }
+}
+impl Drop for QuarantinedRead {
+    fn drop(&mut self) {
+        // At compositor-thread teardown, no GPU storage is reused by it.
+        // Client release points still must not manufacture successful proof.
+        self.release(&SyncFence::uncertain());
+    }
+}
+thread_local! {
+    static UNKNOWN_KMS_READS: RefCell<Vec<QuarantinedRead>> = const { RefCell::new(Vec::new()) };
+}
+fn quarantine(read: QuarantinedRead) {
+    let mut pending = Some(read);
+    let _ = UNKNOWN_KMS_READS.try_with(|reads| {
+        if let Ok(mut reads) = reads.try_borrow_mut() {
+            reads.push(pending.take().expect("one quarantine owner"));
+        }
+    });
+    if let Some(read) = pending {
+        // Reentrant/TLS teardown cannot prove native retirement. Retain
+        // ownership rather than returning a possibly displayed GBM BO.
+        std::mem::forget(read);
+    }
+}
+fn retire_quarantined(route: Option<RouteKey>) {
+    let Some(route) = route else {
+        return;
+    };
+    let retired = UNKNOWN_KMS_READS
+        .try_with(|reads| {
+            let Ok(mut reads) = reads.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let mut retired = Vec::new();
+            let mut index = 0;
+            while index < reads.len() {
+                if reads[index].route == Some(route) {
+                    retired.push(reads.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            retired
+        })
+        .unwrap_or_default();
+    // Release outside TLS borrow; client/frame destruction can re-enter.
+    for read in retired {
+        read.retire();
+    }
+}
 
 pub struct SubmittedFrame {
     pub frame: u64,
@@ -30,21 +108,26 @@ pub struct SubmittedFrame {
     drawn_mark: GpuMark,
     drawn_fence: SyncFence,
     pub secure: bool,
+    committed: bool,
+    route: Option<RouteKey>,
 }
 impl SubmittedFrame {
     /// Construct only after a successful commit or when the drawn frame is
     /// accepted into the queued slot (the source acquires on both paths).
     pub fn accepted(
         frame: u64,
-        planes: Vec<PlaneContent>,
+        mut planes: Vec<PlaneContent>,
         presentation: PresentationSubmission,
         composited: Option<Box<dyn CompositedFrameStorage>>,
         secure: bool,
     ) -> Self {
-        for content in &planes {
+        for content in &mut planes {
             if let Some(buffer) = content.buffer.as_ref().and_then(|b| b.scanout_buffer()) {
+                // No gap if the surface detached while validation or submission
+                // callbacks ran. Actual scanout now owns its own claim.
                 buffer.on_scanout_acquired();
             }
+            content.reservation.take();
         }
         Self {
             frame,
@@ -56,6 +139,8 @@ impl SubmittedFrame {
             drawn_mark: GpuMark::default(),
             drawn_fence: SyncFence::default(),
             secure,
+            committed: false,
+            route: None,
         }
     }
     pub fn planes(&self) -> &[PlaneContent] {
@@ -83,6 +168,7 @@ impl SubmittedFrame {
         done
     }
     fn release(&mut self, fence: &SyncFence) {
+        self.committed = false;
         let planes = std::mem::take(&mut self.planes);
         for content in &planes {
             if let Some(buffer) = content.buffer.as_ref().and_then(|b| b.scanout_buffer()) {
@@ -100,14 +186,28 @@ impl SubmittedFrame {
 }
 impl Drop for SubmittedFrame {
     fn drop(&mut self) {
-        self.release(&SyncFence::default());
+        if self.committed {
+            // Drop is not a KMS retirement event. Do not decrement the
+            // client reader or unlock a native front BO without proof.
+            if !self.planes.is_empty() || self.composited.is_some() {
+                eprintln!("KMS scanout retirement unproven; retaining storage in quarantine");
+                quarantine(QuarantinedRead {
+                    route: self.route,
+                    planes: std::mem::take(&mut self.planes),
+                    composited: self.composited.take(),
+                });
+            }
+        } else {
+            // Queue/draw reservations that never reached KMS may retire.
+            self.release(&SyncFence::default());
+        }
     }
 }
 
 /// Holds the unique scanout/pending/queued frame owners. Do not release a
 /// committed frame merely because its session becomes inactive; only a
-/// corresponding completion, successful modeset/disable or destruction
-/// can release it.
+/// corresponding completion or successful modeset/disable can release it.
+/// Destruction without that evidence quarantines committed storage.
 #[derive(Default)]
 pub struct OutputFrames {
     scanout: Option<SubmittedFrame>,
@@ -115,8 +215,19 @@ pub struct OutputFrames {
     queued: Option<SubmittedFrame>,
     presentations: PresentationTracker,
     last_presented_secure: bool,
+    route: Option<RouteKey>,
 }
 impl OutputFrames {
+    pub(crate) fn for_route(device: ScanoutDeviceId, crtc: u32) -> Self {
+        Self {
+            route: Some(RouteKey(device, crtc)),
+            ..Default::default()
+        }
+    }
+    fn mark_committed(&self, frame: &mut SubmittedFrame) {
+        frame.committed = true;
+        frame.route = self.route;
+    }
     /// An old client buffer must never remain on a route while its owner
     /// is retired, including a prepared queued frame.
     pub fn shows_client_buffer(&self) -> bool {
@@ -152,6 +263,7 @@ impl OutputFrames {
     }
     /// After a successful nonblocking commit (including commitQueued).
     pub fn committed(&mut self, mut frame: SubmittedFrame, release_fence: SyncFence) {
+        self.mark_committed(&mut frame);
         self.presentations
             .submitted(frame.frame, frame.presentation.clone());
         frame.release_fence = release_fence;
@@ -159,7 +271,8 @@ impl OutputFrames {
     }
     /// Blocking modeset already took effect. Preserve outstanding
     /// presentation tokens, but the previous buffer owners are no longer read.
-    pub fn modeset_committed(&mut self, frame: SubmittedFrame) {
+    pub fn modeset_committed(&mut self, mut frame: SubmittedFrame) {
+        self.mark_committed(&mut frame);
         self.presentations.discontinuity();
         self.presentations
             .submitted(frame.frame, frame.presentation.clone());
@@ -196,7 +309,10 @@ impl OutputFrames {
     /// acquiring client storage a second time.
     /// Source tokenless blocking configuration replaces the scanout owner
     /// without inventing a page-flip presentation record.
-    pub(crate) fn adopt_configured_scanout(&mut self, frame: Option<SubmittedFrame>) {
+    pub(crate) fn adopt_configured_scanout(&mut self, mut frame: Option<SubmittedFrame>) {
+        if let Some(frame) = frame.as_mut() {
+            self.mark_committed(frame);
+        }
         self.release_scanout_buffers();
         self.last_presented_secure = frame.as_ref().is_some_and(|frame| frame.secure);
         self.scanout = frame;
@@ -214,6 +330,9 @@ impl OutputFrames {
         self.presentations
             .submitted(frame, retained.presentation.clone());
         if self.pending.as_ref().is_some_and(|p| !p.planes.is_empty()) {
+            if let Some(old) = self.scanout.take() {
+                old.retire(&SyncFence::default());
+            }
             self.scanout = self.pending.take();
         }
         true
@@ -296,10 +415,69 @@ impl OutputFrames {
     /// and failed disable keep scanout/pending references.
     pub fn release_scanout_buffers(&mut self) {
         drop(self.queued.take());
-        drop(self.pending.take());
-        drop(self.scanout.take());
+        if let Some(frame) = self.pending.take() {
+            frame.retire(&SyncFence::default());
+        }
+        if let Some(frame) = self.scanout.take() {
+            frame.retire(&SyncFence::default());
+        }
+    }
+    /// A different controller can reuse a CRTC with different plane
+    /// assignments. Its mere successful modeset/flip does not certify all
+    /// orphaned planes. Only confirmed CRTC disable/removal drains the
+    /// cross-owner quarantine on that physical route.
+    pub(crate) fn confirm_route_dark(&mut self) {
+        retire_quarantined(self.route);
     }
     pub fn abandon_presentation(&mut self) {
         self.presentations.abandon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Storage(Rc<Cell<u32>>);
+    impl CompositedFrameStorage for Storage {}
+    impl Drop for Storage {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn dropped_committed_storage_recovers_only_on_exact_confirmed_dark_route() {
+        let device = ScanoutDeviceId::new();
+        let drops = Rc::new(Cell::new(0));
+        let frame = |id, counter: &Rc<Cell<u32>>| {
+            SubmittedFrame::accepted(
+                id,
+                vec![PlaneContent::default()],
+                PresentationSubmission::default(),
+                Some(Box::new(Storage(counter.clone()))),
+                false,
+            )
+        };
+        {
+            let mut current = OutputFrames::for_route(device, 7);
+            current.modeset_committed(frame(1, &drops));
+            current.committed(frame(2, &drops), SyncFence::default());
+            current.queue(frame(3, &drops));
+        }
+        // Only the never-submitted queue is known idle.
+        assert_eq!(drops.get(), 1);
+        let mut unrelated = OutputFrames::for_route(device, 8);
+        unrelated.confirm_route_dark();
+        assert_eq!(drops.get(), 1);
+        let mut replacement = OutputFrames::for_route(device, 7);
+        replacement.modeset_committed(frame(4, &drops));
+        // The new controller may have adopted a different plane assignment.
+        assert_eq!(drops.get(), 1);
+        replacement.release_scanout_buffers();
+        assert_eq!(drops.get(), 2);
+        replacement.confirm_route_dark();
+        assert_eq!(drops.get(), 4);
     }
 }

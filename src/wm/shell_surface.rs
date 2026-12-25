@@ -41,6 +41,7 @@ pub enum Role {
     None,
     Toplevel,
     Popup,
+    LayerHost,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DecorationMode {
@@ -51,6 +52,7 @@ pub enum DecorationMode {
 type Callback = Rc<dyn Fn()>;
 type ConfigureCallback = Rc<dyn Fn(ConfigureState) -> u32>;
 type PopupConfigureCallback = Rc<dyn Fn(Rect) -> u32>;
+type LayerPopupPlacement = Rc<dyn Fn(&ShellSurface, &WindowManager) -> Rect>;
 /// Source grab client identity. Shell's own menus carry a null client;
 /// Wayland clients use backend identity, never uid or wire object number.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -112,6 +114,8 @@ pub struct ShellSurface {
     popup_anchor: Cell<Option<SurfaceId>>,
     popup_mapped: Cell<bool>,
     popup_dismissed: Cell<bool>,
+    layer_popup_initial_commit: Cell<bool>,
+    deferred_layer_popup: RefCell<Option<LayerPopupPlacement>>,
 }
 impl ShellSurface {
     pub fn new(
@@ -174,6 +178,8 @@ impl ShellSurface {
             popup_anchor: Cell::new(None),
             popup_mapped: Cell::new(false),
             popup_dismissed: Cell::new(false),
+            layer_popup_initial_commit: Cell::new(false),
+            deferred_layer_popup: RefCell::new(None),
         });
         this.content_await_timer.set_single_shot(true);
         this.content_await_timer
@@ -225,6 +231,82 @@ impl ShellSurface {
         self.role.set(Role::Toplevel);
         true
     }
+    /// A layer-shell role owns its own configure/commit machine. This host
+    /// only gives existing XDG popup placement a lifetime-safe parent window.
+    pub fn set_layer_host(&self, t: &mut SurfaceHierarchy) -> bool {
+        if self.has_role() || self.retired.get() {
+            return false;
+        }
+        let Some(root) = self.root_surface() else {
+            return false;
+        };
+        if !t.claim_layer_role(root) {
+            return false;
+        }
+        self.role.set(Role::LayerHost);
+        t.set_hidden(root, true);
+        true
+    }
+    pub fn attach_layer_window(&self, t: &mut SurfaceHierarchy, w: &Rc<Window>) -> bool {
+        if self.role() != Role::LayerHost
+            || self.window().is_some()
+            || self.root_surface() != w.root_surface()
+        {
+            return false;
+        }
+        self.window.replace(w.reference());
+        if let Some(this) = self.this.upgrade() {
+            let erased: Rc<dyn WindowObserver> = this;
+            self.window_observer.set(Some(w.add_observer(&erased)));
+        }
+        if let Some(root) = self.root_surface() {
+            t.set_hidden(root, false);
+        }
+        true
+    }
+    /// Complete deferred child configuration only after the layer's actual
+    /// geometry and its output's final work area are installed.
+    pub fn configure_ready_layer_popups(&self, t: &mut SurfaceHierarchy) {
+        if self.role() == Role::LayerHost && self.window().is_some() {
+            for child in self.child_popups() {
+                child.try_configure_layer_popup(t);
+            }
+        }
+    }
+    pub fn defer_layer_popup_configure(&self, placement: LayerPopupPlacement) {
+        self.layer_popup_initial_commit.set(false);
+        self.deferred_layer_popup.replace(Some(placement));
+    }
+    fn try_configure_layer_popup(&self, t: &mut SurfaceHierarchy) {
+        if !self.layer_popup_initial_commit.get() || self.popup_dismissed.get() {
+            return;
+        }
+        let Some(parent) = self
+            .popup_parent()
+            .filter(|p| p.role() == Role::LayerHost && p.window().is_some())
+        else {
+            return;
+        };
+        let Some(manager) = self.manager() else {
+            return;
+        };
+        let placement = self.deferred_layer_popup.borrow_mut().take();
+        if let Some(placement) = placement {
+            self.popup_bounds.set(placement(&parent, &manager));
+            self.configure_popup(t);
+        }
+    }
+    pub fn unmap_layer_host(&self, t: &mut SurfaceHierarchy) {
+        if self.role() == Role::LayerHost {
+            for child in self.child_popups() {
+                child.dismiss_popup(t);
+            }
+            self.unmap_toplevel(t);
+            if let Some(root) = self.root_surface() {
+                t.set_hidden(root, true);
+            }
+        }
+    }
     pub fn clear_role(&self, t: &mut SurfaceHierarchy) {
         if !self.has_role() {
             return;
@@ -236,15 +318,22 @@ impl ShellSurface {
             self.detach_popup_parent();
             self.popup_bounds.set(Rect::default());
             self.popup_anchor.set(None);
+            self.layer_popup_initial_commit.set(false);
+            self.deferred_layer_popup.borrow_mut().take();
         } else {
             if self.window().is_some() {
                 self.unmap_toplevel(t);
             }
             self.detach_transient_relationships(t);
         }
-        self.role.set(Role::None);
+        let role = self.role.replace(Role::None);
         if let Some(id) = self.root_surface() {
-            t.set_has_other_role(id, false);
+            if role == Role::LayerHost {
+                t.release_layer_role(id);
+                t.set_hidden(id, true);
+            } else {
+                t.set_has_other_role(id, false);
+            }
         }
         self.has_decoration.set(false);
         self.queue.borrow_mut().decoration_removal = false;
@@ -570,6 +659,8 @@ impl ShellSurface {
         }
         self.role.set(Role::Popup);
         self.popup_dismissed.set(false);
+        self.layer_popup_initial_commit.set(false);
+        self.deferred_layer_popup.borrow_mut().take();
         self.popup_parent.replace(Rc::downgrade(parent));
         if !parent
             .child_popups
@@ -1314,7 +1405,11 @@ impl SurfaceObserver for ShellSurface {
         _: &mut SurfaceHierarchy,
         id: SurfaceId,
     ) -> Option<InstallRoleState> {
-        if self.root_surface() != Some(id) || !self.has_role() || self.retired.get() {
+        if self.root_surface() != Some(id)
+            || !self.has_role()
+            || self.role() == Role::LayerHost
+            || self.retired.get()
+        {
             return None;
         }
         let state = self.queue.borrow_mut().snapshot_commit();
@@ -1338,7 +1433,7 @@ impl SurfaceObserver for ShellSurface {
             }
             return;
         }
-        if !self.has_role() || self.retired.get() {
+        if !self.has_role() || self.role() == Role::LayerHost || self.retired.get() {
             return;
         }
         let Some(committed) = self.committed.take() else {
@@ -1361,7 +1456,15 @@ impl SurfaceObserver for ShellSurface {
                     self.unmap_popup(t);
                     self.reset_configure_state(t);
                 } else if !has && !self.initial_configure_sent.get() {
-                    self.configure_popup(t);
+                    if self.deferred_layer_popup.borrow().is_some() {
+                        // A layer popup may establish its parent before either
+                        // surface maps. Configure after both its initial commit
+                        // and the parent's actual placement, never before them.
+                        self.layer_popup_initial_commit.set(true);
+                        self.try_configure_layer_popup(t);
+                    } else {
+                        self.configure_popup(t);
+                    }
                 } else if has && !self.popup_mapped.get() {
                     self.map_popup(t);
                 } else if self.popup_mapped.get() {
@@ -1414,6 +1517,10 @@ impl SurfaceObserver for ShellSurface {
 impl WindowObserver for ShellSurface {
     fn on_window_bounds_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: Rect) {
         if self.window().is_none_or(|x| x.id() != w.id()) {
+            return;
+        }
+        if self.role() == Role::LayerHost {
+            self.update_child_popup_positions(t);
             return;
         }
         if self.role() == Role::Popup {
@@ -1555,7 +1662,10 @@ impl Drop for ShellSurface {
                 if let Some(o) = observer {
                     t.remove_surface_observer(id, o);
                 }
-                if role != Role::None {
+                if role == Role::LayerHost {
+                    t.release_layer_role(id);
+                    t.set_hidden(id, true);
+                } else if role != Role::None {
                     t.set_has_other_role(id, false);
                 }
             }

@@ -18,10 +18,9 @@ use crate::{
         renderer::Renderer,
     },
     scene::{
-        node::{DamageId, NodeRef},
+        node::{DamageId, Node, NodeRef},
         overlay_candidate::OverlayPlan,
         scene::Scene,
-        surface_node::SurfaceNode,
     },
 };
 use lawn_toolkit::base::{
@@ -113,6 +112,8 @@ pub struct SceneOutputDrawHost {
     composited_overlays: Vec<(DamageId, Rect)>,
     promoted: Vec<NodeRef>,
     composited_swapped: bool,
+    early_scanout_prepared: Option<u64>,
+    force_full_after_direct: bool,
 }
 impl SceneOutputDrawHost {
     pub fn new<T: CompositedTarget + 'static>(
@@ -133,6 +134,8 @@ impl SceneOutputDrawHost {
             composited_overlays: vec![],
             promoted: vec![],
             composited_swapped: false,
+            early_scanout_prepared: None,
+            force_full_after_direct: false,
         }
     }
     fn clear_promotions(&mut self) {
@@ -181,16 +184,82 @@ impl OutputDrawHost for SceneOutputDrawHost {
         self.composited_swapped = false;
         let binding = self.binding.borrow().clone()?;
         let model = binding.model();
-        let renderer = self.renderer.clone();
-        let mut renderer = renderer.try_borrow_mut().ok()?;
         let mut color = self.settings.color.get();
         color.hdr_active = req.hdr_active;
+        let sample_ms = req.sample_time as f64 / 1_000_000.;
+        let producer_idle = self
+            .callbacks
+            .producer_pending
+            .as_ref()
+            .map_or(self.callbacks.produce_content.is_none(), |pending| {
+                !pending(model.logical_bounds())
+            });
+        let capture_idle = self
+            .callbacks
+            .capture_pending
+            .as_ref()
+            .map_or(self.callbacks.output_rendered.is_none(), |pending| {
+                !pending(&model.name)
+            });
+        // Plane metadata belongs to the applied surface transaction, not
+        // to EGL texture preparation. Try pure scanout before acquiring
+        // the renderer or target; TEST_ONLY/commit remain authoritative.
+        // When content production/capture is pending, fall back below.
+        if !*prepared
+            && req.allow_promotion
+            && !req.modeset
+            && !req.retry
+            && !color.hdr_active
+            && req.software_tint.is_identity()
+            && producer_idle
+            && capture_idle
+        {
+            if let Some(planner) = &self.callbacks.scanout_planner {
+                let scene_epoch = Node::mutations();
+                let candidate = planner(model.pixel_size, 0, color);
+                let planes =
+                    controller.validate(&candidate, &req.previous_composited, req.mode_blob);
+                if planes
+                    .first()
+                    .is_some_and(|plane| plane.is_direct_scanout())
+                {
+                    let mut submission = PresentationSubmission::default();
+                    for plane in &planes {
+                        submission.add(plane.prepared_presentation().as_ref(), true);
+                    }
+                    if let Some(cursor) = &self.callbacks.cursor_tint {
+                        cursor(ColorTransform::default());
+                    }
+                    // Validation and the cursor hook must refer to the same
+                    // applied scene. Never credit a newer scene to old planes.
+                    if Node::mutations() == scene_epoch {
+                        binding.submit_direct_frame(&self.scene, req.frame).ok()?;
+                        *prepared = true;
+                        self.early_scanout_prepared = Some(req.frame);
+                        self.composited_overlays.clear();
+                        self.force_full_after_direct = true;
+                        return Some(PreparedFrame {
+                            planes,
+                            presentation: submission,
+                            composited: None,
+                            drawn_at: None,
+                            drawn_mark: Default::default(),
+                            drawn_fence: Default::default(),
+                            secure_content: false, // direct clients cannot certify secure scanout
+                        });
+                    }
+                }
+            }
+        }
+        let needs_renderer_prepare = !*prepared || self.early_scanout_prepared == Some(req.frame);
+        let renderer = self.renderer.clone();
+        let mut renderer = renderer.try_borrow_mut().ok()?;
         let mode = if color.hdr_active {
             OutputColorMode::HdrPq
         } else {
             OutputColorMode::Sdr
         };
-        if !*prepared {
+        if needs_renderer_prepare {
             let mut context = OutputRenderContext {
                 output_id: model.name.clone(),
                 logical_viewport: Rect::from(model.pixel_size),
@@ -208,12 +277,11 @@ impl OutputDrawHost for SceneOutputDrawHost {
         if !self.target.begin(&mut renderer) {
             return None;
         }
-        let sample_ms = req.sample_time as f64 / 1_000_000.;
         renderer.state_mut().frame_time = sample_ms;
         renderer.state_mut().frame_period = req.period as f64 / 1_000_000.;
         renderer.state_mut().presentation_submission = Some(PresentationSubmission::default());
         let result = (|| {
-            if !*prepared {
+            if needs_renderer_prepare {
                 binding
                     .prepare_renderer_with_content(
                         req.frame,
@@ -229,6 +297,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
                     )
                     .ok()?;
                 *prepared = true;
+                self.early_scanout_prepared = None;
             }
             if renderer.state().output_context().color_mode != mode || renderer.frame_failed() {
                 return None;
@@ -243,10 +312,25 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 });
             }
             let mut planes = Vec::new();
-            if req.allow_promotion && !color.hdr_active && !blended && !req.modeset {
+            // Recheck after the producer and texture upload; capture demand
+            // can appear during preparation. It must never starve behind
+            // an output that would otherwise use only hardware planes.
+            let capture_idle = self
+                .callbacks
+                .capture_pending
+                .as_ref()
+                .map_or(self.callbacks.output_rendered.is_none(), |pending| {
+                    !pending(&model.name)
+                });
+            if req.allow_promotion && !color.hdr_active && !blended && !req.modeset && capture_idle
+            {
                 if let Some(planner) = &self.callbacks.scanout_planner {
+                    let epoch = Node::mutations();
                     let plan = planner(model.pixel_size, controller.max_overlays(), color);
                     planes = controller.validate(&plan, &req.previous_composited, req.mode_blob);
+                    if Node::mutations() != epoch {
+                        planes.clear();
+                    }
                 }
             }
             let direct = planes
@@ -254,16 +338,10 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 .is_some_and(|plane| plane.is_direct_scanout());
             for plane in &planes {
                 if let Some(node) = &plane.node {
-                    node.with(|node| {
-                        node.set_promoted_to_overlay(true);
-                        let content = node
-                            .behavior::<SurfaceNode>()
-                            .and_then(|surface| surface.presentation_content());
-                        if let Some(submission) = &mut renderer.state_mut().presentation_submission
-                        {
-                            submission.add(content.as_ref(), true);
-                        }
-                    });
+                    node.with(|node| node.set_promoted_to_overlay(true));
+                    if let Some(submission) = &mut renderer.state_mut().presentation_submission {
+                        submission.add(plane.prepared_presentation().as_ref(), true);
+                    }
                     self.promoted.push(node.clone());
                 }
             }
@@ -271,8 +349,10 @@ impl OutputDrawHost for SceneOutputDrawHost {
             let mut drawn_mark = Default::default();
             let mut drawn_fence = Default::default();
             if direct {
+                binding.stage_direct_scanout(&self.scene, renderer.state().output_context());
                 renderer.cancel_frame();
                 self.composited_overlays.clear();
+                self.force_full_after_direct = true;
             } else {
                 let overlays: Vec<_> = planes
                     .iter()
@@ -295,7 +375,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
                         &[],
                     );
                 }
-                if req.force_full_repaint || blended {
+                if req.force_full_repaint || blended || self.force_full_after_direct {
                     renderer.invalidate_frame();
                 }
                 binding.render_scene(&self.scene, &mut *renderer);
@@ -314,6 +394,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 self.composited_swapped = swapped;
                 if swapped {
                     self.composited_overlays = overlays;
+                    self.force_full_after_direct = false;
                 }
                 let acquired = acquired?;
                 let mut primary = acquired.primary;
@@ -365,6 +446,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
     fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
         self.target = target;
         self.composited_overlays.clear();
+        self.force_full_after_direct = true;
     }
     fn set_reference_white(&mut self, reference_white: i32) {
         let mut color = self.settings.color.get();

@@ -1148,9 +1148,22 @@ impl ProtocolState {
             }
         }
         p.pending_seat.replace(None);
-        // Existing custom parentless popup adoption is the protocol-specific initial handshake.
-        x.initial_commit_received.set(true);
-        self.mutate_surfaces(|t| x.shell.configure_popup(t));
+        if parent.role() == Role::LayerHost {
+            // Unlike the private status-item protocol, standard layer-shell
+            // may assign a popup parent before the layer is mapped. Retain
+            // the complete positioner and defer the initial configure until
+            // the popup has committed and the actual layer is placed.
+            x.shell
+                .defer_layer_popup_configure(Rc::new(move |parent, manager| {
+                    positioner
+                        .calculate_bounds_offset(popup_work_area(parent, manager), offset)
+                        .to_rect()
+                }));
+        } else {
+            // Existing private status-item adoption owns its source handshake.
+            x.initial_commit_received.set(true);
+            self.mutate_surfaces(|t| x.shell.configure_popup(t));
+        }
         ParentlessPopupResult::Adopted
     }
 }

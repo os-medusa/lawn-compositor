@@ -141,7 +141,10 @@ impl NativeSessionRuntime {
     /// Source bindFrames subscriptions track the actual head lifetime.
     pub fn rebind_head_subscriptions(self: &Rc<Self>) {
         self.head_subscriptions.borrow_mut().clear();
-        for head in self.outputs.heads() {
+        if let Some(boost) = self.boost.upgrade() {
+            boost.clear_pressure();
+        }
+        for (source, head) in self.outputs.heads().into_iter().enumerate() {
             let weak = Rc::downgrade(self);
             let secure = head
                 .output
@@ -159,10 +162,10 @@ impl NativeSessionRuntime {
                 });
             let weak = Rc::downgrade(self);
             let boost = head.output.runtime.events().connect(move |event| {
-                if matches!(event, OutputFrameEvent::CompositorFrameDrawn) {
-                    if let Some(boost) = weak.upgrade().and_then(|this| this.boost.upgrade()) {
-                        boost.compositor_frame();
-                    }
+                if let OutputFrameEvent::DeadlinePressure(pressured) = event
+                    && let Some(boost) = weak.upgrade().and_then(|this| this.boost.upgrade())
+                {
+                    boost.observe_deadline_pressure(source as u64, pressured);
                 }
             });
             self.head_subscriptions.borrow_mut().extend([secure, boost]);
@@ -231,6 +234,9 @@ impl NativeSessionRuntime {
         self.topology_epoch.get()
     }
     pub fn invalidate_outputs(&self) {
+        if let Some(boost) = self.boost.upgrade() {
+            boost.clear_pressure();
+        }
         self.topology_epoch
             .set(self.topology_epoch.get().wrapping_add(1));
         self.outputs_invalidated.emit(());

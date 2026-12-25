@@ -136,7 +136,7 @@ impl WindowState {
         let Some(w) = self.window.upgrade() else {
             return;
         };
-        if w.is_popup() || w.is_retired() {
+        if w.is_popup() || w.is_retired() || w.role() == super::types::WindowRole::Layer {
             return;
         }
         let next = match event {

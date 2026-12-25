@@ -41,16 +41,24 @@ fresh real frame. Failed render/commit preserves output damage debt.
   readiness, real output selection and status item bounds.
 * Separate callback-only frame plan and physical presentation; uncertain KMS
   route evidence and forced repaint on nonpresented failure.
-* Further unified frame/resource planning must separate committed scanout
-  metadata from sampled textures, record GPU/KMS/capture use by generations,
-  and prove fence completion. No universal multi-monitor promotions without
-  per-CRTC/device plane constraints or atomic fallback; retain EGL/GLES and
-  existing safe primitives.
-* Layer shell, native authenticated lock/login, physical scans, capture
-  completion, production shell policy and packaging require their complete
-  ownership contracts. Unsupported global capabilities remain unavailable.
-  Existing shell runtime is not a second authoritative owner of external panel
-  or dock work areas.
+* The output damage ledger stages damage by global submission token. An
+  accepted queue reservation is not a presentation; lost/discarded frames
+  retain unpaid damage. Renderer repair history is separate from display debt.
+* Candidate geometry and acquire dependencies come from committed surface
+  state, independent of sampled textures. Eligible direct scanout is attempted
+  before EGL acquisition; independent nonmirrored outputs use their own
+  viewport, and native atomic test/commit remains authoritative.
+* GPU sampled resources and validated plane reservations retain client storage
+  through handoff. Unknown/failed fence proof never becomes an implicit
+  completion. A dropped committed KMS route quarantines storage; cross-owner
+  reclamation requires a confirmed dark route, not a new flip alone.
+  Client capture writes have a separate exclusive destination
+  claim; unproven completion does not permit reuse.
+* The native layer-shell v1 role uses the same WM stacking/work-area and
+  input owners. External panel/dock reservations are not a second WM.
+  Native authenticated lock/login, physical scans, production shell policy
+  and packaging still require their own validation. Unsupported global
+  capabilities remain unavailable.
 
 ## Verification
 
@@ -60,3 +68,10 @@ fixtures. Run targeted tests during parallel implementation, integrated
 Native hardware absence is not a coding blocker, but it does not qualify a
 stable physical desktop release. Do not advertise production readiness just because a synthetic check passes.
 See [validation](../validation.md) for executable, package and hardware gates.
+
+Native authenticated locking remains deliberately unavailable until a real
+trusted UI/auth owner is connected. In particular, a blocked transition must
+not reassert prior client planes during lost-flip recovery: before enabling
+production lock, implement and test a fresh secure image or positively dark
+CRTC route with real replacement proof. The current recovery never reports
+an unproven secure presentation.

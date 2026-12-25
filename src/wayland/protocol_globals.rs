@@ -12,6 +12,7 @@ use super::{
         ext_background_effect::create_background_effect_global,
         gtk_shell::create_gtk_shell_global,
         idle_notify::create_idle_globals,
+        layer_shell::create_layer_shell_global,
         main_menu::create_main_menu_global,
         primary_selection::create_primary_selection_global,
         status_item::create_status_item_global,
@@ -50,7 +51,8 @@ pub struct CoreGlobals {
     pub idle_inhibition: Rc<IdleInhibition>,
     pub xdg_activation: Rc<XdgActivation>,
 }
-/// Register exactly the source unconditional core globals in the source order.
+/// Register the source unconditional core globals in source order, with the
+/// external shell surface role inserted after XDG shell.
 /// The host supplies a fresh server and the already existing compositor/seat/WM;
 /// on an error startup must stop before it accepts clients.
 pub fn register_core_globals(
@@ -82,6 +84,7 @@ pub fn register_core_globals(
     globals.push(activation);
     globals.extend([
         create_xdg_shell_global(server, manager, Duration::from_millis(5000))?,
+        create_layer_shell_global(server, manager)?,
         create_xdg_decoration_global(&display),
         create_xdg_dialog_global(&display),
         create_xdg_exporter_global(&display),

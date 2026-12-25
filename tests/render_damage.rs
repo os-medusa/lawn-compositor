@@ -380,3 +380,30 @@ fn backdrop_formulas_match_original_cpp_oracle() {
     }
     assert_eq!(count, 140);
 }
+
+#[test]
+fn separated_physical_damage_and_history_do_not_create_a_bridge() {
+    use lawn_compositor::render::damage::{cover_samples_region, physical_damage_region};
+    let size = Size::new(400, 300);
+    let context = OutputRenderContext {
+        logical_viewport: Rect::new(100, 200, 200, 150),
+        native_target_size: size,
+        scale: 2.0,
+        ..Default::default()
+    };
+    let a = Rect::new(110, 210, 2, 3);
+    let b = Rect::new(290, 340, 2, 3);
+    let exact = Region::from(a).united(&Region::from(b));
+    let physical = physical_damage_region(&exact, &context, size);
+    let ap = Rect::new(20, 20, 4, 6);
+    let bp = Rect::new(380, 280, 4, 6);
+    assert_eq!(physical, Region::from(ap).united(&Region::from(bp)));
+    let gap = Rect::new(150, 100, 40, 20);
+    assert!(!physical.intersects_rect(gap));
+    assert_eq!(cover_samples_region(physical.clone(), &[gap]), physical);
+    let mut history = BufferDamageHistory::default();
+    history.presented_region(Region::from(ap));
+    let repaired = history.repair_region(&Region::from(bp), 2, Rect::from(size));
+    assert_eq!(repaired, physical);
+    assert!(!repaired.intersects_rect(gap));
+}
