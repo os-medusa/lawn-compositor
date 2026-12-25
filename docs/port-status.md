@@ -1748,3 +1748,15 @@ callbacks in a running desktop remain dependent on the production host.
 
 Globals are registered explicitly in native fixtures; production registration
 and desktop menu renderer remain separate.
+
+## Stage 119 — Native status items and actual bar subsurfaces
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wm/status_items.cpp/.h | src/wm/status_items.rs; window_manager.rs | Source manager-owned item registry, newest-first/remembered executable+identifier position, configure serial deque, width and visibility constraints, appearance and explicit/grabbing-popup highlight, changed/committed signals, exact global placed geometry, real synchronized subsurface placement and cached-content size, permanent source item role, safe bar/registry/role destruction and weak observer lifetime. Actual ShellSurface anchor adoption and popup close release, manager popup-grab observation and borrowed focus use the existing scene and Seat. |
+| protocols/cutefish-status-item-v1.xml; src/wayland/protocols/status_item.cpp/.h | protocols/cutefish-status-item-v1.xml; src/wayland/protocols/status_item.rs | Exact source XML and generated native manager/item v1, source native serial and appearance/highlight/placed callbacks, executable identity from native client credentials (metadata only), first configure/ack/commit validation, role/serial/highlight/popup errors, parentless popup adapter and actual source lifecycle. |
+| tests/status_item_protocol_test.cpp | tests/xdg_shell_protocol.rs | Five additional native socketpair test groups: bar-late configure and real SHM commit, synchronized cached resize and bar commit, source logical placement, pointer hit test reaches actual item, appearance/limits, anchored popup relative configure/grab/focus/highlight and destruction, unplaced/parented popup handling plus five wire errors, newest-first/remembered order, role permanence, explicit highlight and bar teardown/reappearance. Source outside-bar press/release routing and production bar widget layout remain separate. |
+
+Fixtures use a real internal panel ShellSurface with source-style bar layout
+and actual shared-memory buffers; the production menu-bar host and native
+global registration are not yet ported.

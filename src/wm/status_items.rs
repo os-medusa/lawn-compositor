@@ -1,0 +1,665 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+use super::{
+    shell_surface::ShellSurface,
+    window_manager::{ManagerObserverId, WindowManager},
+    window_manager_observer::WindowManagerObserver,
+};
+use crate::compositor::{
+    fence_watch::SurfaceDispatcher,
+    sub_surface::{SubSurfaceId, SurfaceHierarchy, SurfaceId},
+    surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+};
+use lawn_toolkit::base::{
+    geometry::{Point, Rect},
+    signal::Signal,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, VecDeque},
+    rc::{Rc, Weak},
+};
+#[derive(Default)]
+pub struct StatusItemClient {
+    pub configure: Option<Rc<dyn Fn(i32, i32) -> u32>>,
+    pub appearance: Option<Rc<dyn Fn(bool, u32)>>,
+    pub highlight: Option<Rc<dyn Fn(bool)>>,
+    pub placed: Option<Rc<dyn Fn(Rect)>>,
+    pub unconfigured_buffer: Option<Rc<dyn Fn()>>,
+}
+pub struct StatusItem {
+    this: Weak<Self>,
+    items: RefCell<Weak<StatusItems>>,
+    dispatcher: SurfaceDispatcher,
+    surface: Cell<Option<SurfaceId>>,
+    observer: Cell<Option<ObserverId>>,
+    owner: String,
+    client: StatusItemClient,
+    identifier: RefCell<String>,
+    subsurface: Cell<Option<SubSurfaceId>>,
+    position: Cell<Point>,
+    serials: RefCell<VecDeque<u32>>,
+    configured: Cell<bool>,
+    width: Cell<i32>,
+    highlight_requested: Cell<bool>,
+    highlighted: Cell<bool>,
+    highlight_sent: Cell<bool>,
+    sent_rect: Cell<Option<Rect>>,
+    retired: Cell<bool>,
+}
+impl StatusItem {
+    pub fn new(
+        t: &mut SurfaceHierarchy,
+        items: &Rc<StatusItems>,
+        surface: SurfaceId,
+        owner: String,
+        client: StatusItemClient,
+    ) -> Option<Rc<Self>> {
+        if items.retired.get() || t.surface(surface).is_none() || t.has_role(surface) {
+            return None;
+        }
+        let this = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
+            items: RefCell::new(Rc::downgrade(items)),
+            dispatcher: items.dispatcher.clone(),
+            surface: Cell::new(Some(surface)),
+            observer: Cell::new(None),
+            owner,
+            client,
+            identifier: RefCell::default(),
+            subsurface: Cell::new(None),
+            position: Cell::default(),
+            serials: RefCell::default(),
+            configured: Cell::new(false),
+            width: Cell::new(0),
+            highlight_requested: Cell::new(false),
+            highlighted: Cell::new(false),
+            highlight_sent: Cell::new(false),
+            sent_rect: Cell::new(None),
+            retired: Cell::new(false),
+        });
+        t.set_has_other_role(surface, true);
+        let observer: Rc<dyn SurfaceObserver> = this.clone();
+        this.observer
+            .set(t.add_surface_observer(surface, &observer));
+        items.add(&this);
+        if items.bar_surface().is_some() {
+            this.send_appearance();
+            this.update_highlight();
+            this.configure();
+        }
+        Some(this)
+    }
+    fn registry(&self) -> Option<Rc<StatusItems>> {
+        self.items.borrow().upgrade()
+    }
+    pub fn surface(&self) -> Option<SurfaceId> {
+        self.surface.get()
+    }
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn identifier(&self) -> String {
+        self.identifier.borrow().clone()
+    }
+    pub fn set_identifier(&self, value: String) {
+        if *self.identifier.borrow() == value {
+            return;
+        }
+        self.identifier.replace(value);
+        if let Some(items) = self.registry() {
+            items.identifier_set(self);
+        }
+    }
+    pub fn set_highlight_requested(&self, value: bool) {
+        if self.highlight_requested.replace(value) != value {
+            self.update_highlight();
+        }
+    }
+    pub fn is_highlighted(&self) -> bool {
+        self.highlighted.get()
+    }
+    pub fn update_highlight(&self) {
+        let Some(items) = self.registry() else {
+            return;
+        };
+        let popup_open = self.surface().is_some_and(|surface| {
+            items.manager().is_some_and(|manager| {
+                manager
+                    .popup_grabs()
+                    .iter()
+                    .any(|p| p.popup_anchor_surface() == Some(surface))
+            })
+        });
+        let highlighted = self.highlight_requested.get() || popup_open;
+        if highlighted == self.highlighted.get() && self.highlight_sent.get() {
+            return;
+        }
+        let changed = self.highlighted.replace(highlighted) != highlighted;
+        self.highlight_sent.set(true);
+        if let Some(callback) = &self.client.highlight {
+            callback(highlighted);
+        }
+        if changed {
+            items.item_changed();
+        }
+    }
+    pub fn send_appearance(&self) {
+        if let Some((items, callback)) = self.registry().zip(self.client.appearance.as_ref()) {
+            callback(items.dark_appearance(), items.foreground());
+        }
+    }
+    pub fn configure(&self) {
+        let Some(items) = self.registry() else {
+            return;
+        };
+        if self.surface().is_none() || items.height() <= 0 {
+            return;
+        }
+        if let Some(callback) = &self.client.configure {
+            let serial = callback(items.height(), items.max_width());
+            if serial != 0 {
+                self.serials.borrow_mut().push_back(serial);
+            }
+        }
+    }
+    pub fn acknowledge_configure(&self, serial: u32) -> bool {
+        let mut serials = self.serials.borrow_mut();
+        let Some(index) = serials.iter().position(|s| *s == serial) else {
+            return false;
+        };
+        serials.drain(..=index);
+        self.configured.set(true);
+        true
+    }
+    pub fn is_configured(&self) -> bool {
+        self.configured.get()
+    }
+    pub fn width(&self) -> i32 {
+        self.width.get()
+    }
+    pub fn is_shown(&self) -> bool {
+        self.registry().is_some_and(|items| {
+            self.surface().is_some()
+                && self.is_configured()
+                && self.width() > 0
+                && (items.max_width() <= 0 || self.width() <= items.max_width())
+        })
+    }
+    pub fn popup_parent(&self) -> Option<Rc<ShellSurface>> {
+        self.registry()?.bar_shell_surface()
+    }
+    pub fn adopt_popup(
+        &self,
+        t: &mut SurfaceHierarchy,
+        popup: &Rc<ShellSurface>,
+        bounds: Rect,
+    ) -> bool {
+        let Some((surface, parent)) = self.surface().zip(self.popup_parent()) else {
+            return false;
+        };
+        if !self.is_placed() || !popup.set_popup(t, &parent, bounds) {
+            return false;
+        }
+        popup.set_popup_anchor_surface(Some(surface));
+        true
+    }
+    pub fn is_placed(&self) -> bool {
+        self.subsurface.get().is_some()
+    }
+    pub fn position(&self) -> Point {
+        self.position.get()
+    }
+    pub fn screen_rect(&self) -> Rect {
+        let Some(items) = self
+            .registry()
+            .filter(|_| self.is_placed() && self.surface().is_some())
+        else {
+            return Rect::default();
+        };
+        let p = items.bar_origin() + self.position();
+        Rect::new(p.x, p.y, self.width(), items.height())
+    }
+    pub fn send_placed(&self) {
+        let rect = self.screen_rect();
+        if self.sent_rect.replace(Some(rect)) == Some(rect) {
+            return;
+        }
+        if let Some(callback) = &self.client.placed {
+            callback(rect);
+        }
+    }
+    pub fn place(&self, t: &mut SurfaceHierarchy, position: Point) {
+        let Some((surface, bar)) = self
+            .surface()
+            .zip(self.registry().and_then(|items| items.bar_surface()))
+        else {
+            return;
+        };
+        if let Some(role) = self.subsurface.get() {
+            if t.role_parent(role) != Some(bar) {
+                self.subsurface.set(None);
+                t.destroy_subsurface(role);
+            }
+        }
+        if self.subsurface.get().is_none() {
+            t.set_has_other_role(surface, false);
+            let Some(role) = t.create_subsurface(surface, bar) else {
+                t.set_has_other_role(surface, true);
+                return;
+            };
+            t.set_commit_behavior(role, true);
+            self.subsurface.set(Some(role));
+            self.position.set(Point::default());
+        }
+        if self.position.replace(position) != position {
+            t.set_position(self.subsurface.get().unwrap(), position);
+        }
+        self.send_placed();
+    }
+    pub fn unplace(&self, t: &mut SurfaceHierarchy) {
+        let Some(role) = self.subsurface.get() else {
+            return;
+        };
+        self.dismiss_popups(self.popup_parent());
+        // The callback can have destroyed the item; only the live role is removed.
+        if self.subsurface.get() == Some(role) {
+            self.subsurface.set(None);
+            t.destroy_subsurface(role);
+        } else {
+            return;
+        }
+        if let Some(surface) = self.surface() {
+            t.set_has_other_role(surface, true);
+        }
+        self.send_placed();
+    }
+    fn dismiss_popups(&self, parent: Option<Rc<ShellSurface>>) {
+        if let Some((parent, surface)) = parent.zip(self.surface()) {
+            dismiss_anchored_popups(&parent, surface);
+        }
+    }
+    fn release_surface(&self, t: &mut SurfaceHierarchy, parent: Option<Rc<ShellSurface>>) {
+        let Some(surface) = self.surface() else {
+            return;
+        };
+        self.dismiss_popups(parent);
+        if let Some(role) = self.subsurface.take() {
+            t.destroy_subsurface(role);
+        }
+        // Source status role is permanent, even after destroying the item.
+        t.set_has_other_role(surface, true);
+        if let Some(id) = self.observer.take() {
+            t.remove_surface_observer(surface, id);
+        }
+        self.surface.set(None);
+    }
+    fn registry_gone(&self, t: &mut SurfaceHierarchy, parent: Option<Rc<ShellSurface>>) {
+        self.release_surface(t, parent);
+        self.items.replace(Weak::new());
+    }
+    pub fn shutdown(&self, t: &mut SurfaceHierarchy) {
+        if self.retired.replace(true) {
+            return;
+        }
+        self.release_surface(t, self.popup_parent());
+        if let Some(items) = self.registry() {
+            items.remove_identity(&self.this, &self.owner, &self.identifier());
+        }
+        self.items.replace(Weak::new());
+    }
+}
+fn dismiss_anchored_popups(parent: &ShellSurface, surface: SurfaceId) {
+    let popups: Vec<_> = parent
+        .child_popups()
+        .into_iter()
+        .filter(|p| p.popup_anchor_surface() == Some(surface))
+        .collect();
+    for p in &popups {
+        p.set_popup_anchor_surface(None);
+    }
+    for p in popups {
+        if parent.child_popups().iter().any(|x| Rc::ptr_eq(x, &p)) {
+            p.close();
+        }
+    }
+}
+impl SurfaceObserver for StatusItem {
+    fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if self.surface() != Some(surface) {
+            return;
+        }
+        self.dismiss_popups(self.popup_parent());
+        if let Some(role) = self.subsurface.take() {
+            t.destroy_subsurface(role);
+        }
+        if let Some(id) = self.observer.take() {
+            t.remove_surface_observer(surface, id);
+        }
+        self.surface.set(None);
+        if let Some(items) = self.registry() {
+            items.item_changed();
+        }
+    }
+    fn on_surface_commit_requested(
+        &self,
+        t: &mut SurfaceHierarchy,
+        surface: SurfaceId,
+    ) -> Option<InstallRoleState> {
+        if self.surface() == Some(surface)
+            && !self.is_configured()
+            && t.surface(surface)
+                .is_some_and(|s| s.last_commit_attached_buffer())
+        {
+            if let Some(callback) = &self.client.unconfigured_buffer {
+                callback();
+            }
+        }
+        None
+    }
+    fn on_surface_commit(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if self.surface() != Some(surface) {
+            return;
+        }
+        let Some(s) = t.surface(surface) else {
+            return;
+        };
+        let size = if self.is_placed() {
+            s.cached_content_size()
+        } else {
+            s.content_size()
+        };
+        let width = if size.is_empty() { 0 } else { size.width };
+        if self.width.replace(width) != width {
+            if let Some(items) = self.registry() {
+                items.item_changed();
+            }
+            self.send_placed();
+        }
+        if self.is_placed() {
+            if let Some(items) = self.registry() {
+                items.content_committed();
+            }
+        }
+    }
+}
+impl Drop for StatusItem {
+    fn drop(&mut self) {
+        if self.retired.get() {
+            return;
+        }
+        let items = self.items.get_mut().clone();
+        let surface = self.surface.take();
+        let observer = self.observer.take();
+        let role = self.subsurface.take();
+        let identity = self.this.clone();
+        let owner = self.owner.clone();
+        let identifier = self.identifier.get_mut().clone();
+        self.dispatcher.mutate_when_idle(move |t| {
+            if let Some(surface) = surface {
+                if let Some(parent) = items.upgrade().and_then(|r| r.bar_shell_surface()) {
+                    dismiss_anchored_popups(&parent, surface);
+                }
+                if let Some(role) = role {
+                    t.destroy_subsurface(role);
+                }
+                t.set_has_other_role(surface, true);
+                if let Some(id) = observer {
+                    t.remove_surface_observer(surface, id);
+                }
+            }
+            if let Some(items) = items.upgrade() {
+                items.remove_identity(&identity, &owner, &identifier);
+            }
+        });
+    }
+}
+pub struct StatusItems {
+    this: Weak<Self>,
+    manager: Weak<WindowManager>,
+    dispatcher: SurfaceDispatcher,
+    manager_observer: Cell<Option<ManagerObserverId>>,
+    bar_observer: Cell<Option<ObserverId>>,
+    items: RefCell<Vec<Weak<StatusItem>>>,
+    remembered_places: RefCell<BTreeMap<String, usize>>,
+    bar_surface: Cell<Option<SurfaceId>>,
+    bar_shell: RefCell<Weak<ShellSurface>>,
+    bar_origin: Cell<Point>,
+    height: Cell<i32>,
+    max_width: Cell<i32>,
+    dark: Cell<bool>,
+    foreground: Cell<u32>,
+    retired: Cell<bool>,
+    pub changed: Signal<()>,
+    pub committed: Signal<()>,
+}
+impl StatusItems {
+    pub fn new(manager: &Rc<WindowManager>) -> Rc<Self> {
+        let this = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
+            manager: Rc::downgrade(manager),
+            dispatcher: manager.surface_dispatcher(),
+            manager_observer: Cell::new(None),
+            bar_observer: Cell::new(None),
+            items: RefCell::default(),
+            remembered_places: RefCell::default(),
+            bar_surface: Cell::new(None),
+            bar_shell: RefCell::default(),
+            bar_origin: Cell::default(),
+            height: Cell::new(0),
+            max_width: Cell::new(0),
+            dark: Cell::new(false),
+            foreground: Cell::new(0xd9000000),
+            retired: Cell::new(false),
+            changed: Signal::default(),
+            committed: Signal::default(),
+        });
+        let observer: Rc<dyn WindowManagerObserver> = this.clone();
+        this.manager_observer
+            .set(Some(manager.add_observer(&observer)));
+        this
+    }
+    pub fn manager(&self) -> Option<Rc<WindowManager>> {
+        self.manager.upgrade()
+    }
+    pub fn items(&self) -> Vec<Rc<StatusItem>> {
+        self.items
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+    fn add(&self, item: &Rc<StatusItem>) {
+        self.items.borrow_mut().insert(0, Rc::downgrade(item));
+        self.item_changed();
+    }
+    fn place_key(owner: &str, identifier: &str) -> String {
+        format!("{owner}\n{identifier}")
+    }
+    fn remove_identity(&self, item: &Weak<StatusItem>, owner: &str, identifier: &str) {
+        let mut items = self.items.borrow_mut();
+        let Some(index) = items.iter().position(|i| i.ptr_eq(item)) else {
+            return;
+        };
+        if !identifier.is_empty() {
+            self.remembered_places
+                .borrow_mut()
+                .insert(Self::place_key(owner, identifier), items.len() - index - 1);
+        }
+        items.remove(index);
+        drop(items);
+        self.item_changed();
+    }
+    fn identifier_set(&self, item: &StatusItem) {
+        let identifier = item.identifier();
+        if identifier.is_empty() {
+            return;
+        }
+        let Some(from_right) = self
+            .remembered_places
+            .borrow()
+            .get(&Self::place_key(item.owner(), &identifier))
+            .copied()
+        else {
+            return;
+        };
+        let mut items = self.items.borrow_mut();
+        let Some(index) = items.iter().position(|i| i.ptr_eq(&item.this)) else {
+            return;
+        };
+        let item = items.remove(index);
+        let index = items.len() - from_right.min(items.len());
+        items.insert(index, item);
+        drop(items);
+        self.item_changed();
+    }
+    pub fn item_changed(&self) {
+        self.changed.emit(());
+    }
+    pub fn content_committed(&self) {
+        self.committed.emit(());
+    }
+    pub fn bar_surface(&self) -> Option<SurfaceId> {
+        self.bar_surface.get()
+    }
+    pub fn bar_shell_surface(&self) -> Option<Rc<ShellSurface>> {
+        self.bar_shell.borrow().upgrade()
+    }
+    pub fn set_bar(
+        &self,
+        t: &mut SurfaceHierarchy,
+        surface: Option<SurfaceId>,
+        shell: Option<&Rc<ShellSurface>>,
+    ) {
+        let next = shell.map(Rc::downgrade).unwrap_or_default();
+        if surface == self.bar_surface() && self.bar_shell.borrow().ptr_eq(&next) {
+            return;
+        }
+        for item in self.items() {
+            item.unplace(t);
+        }
+        if let Some((old, observer)) = self.bar_surface().zip(self.bar_observer.take()) {
+            t.remove_surface_observer(old, observer);
+        }
+        let configure = self.bar_surface().is_none() && surface.is_some();
+        self.bar_surface.set(surface);
+        self.bar_shell.replace(next);
+        if let Some((surface, this)) = surface.zip(self.this.upgrade()) {
+            let observer: Rc<dyn SurfaceObserver> = this;
+            self.bar_observer
+                .set(t.add_surface_observer(surface, &observer));
+        }
+        if configure {
+            for item in self.items() {
+                item.send_appearance();
+                item.update_highlight();
+                item.configure();
+            }
+        }
+        self.item_changed();
+    }
+    pub fn bar_origin(&self) -> Point {
+        self.bar_origin.get()
+    }
+    pub fn set_bar_origin(&self, origin: Point) {
+        if self.bar_origin.replace(origin) != origin {
+            for item in self.items() {
+                item.send_placed();
+            }
+        }
+    }
+    pub fn height(&self) -> i32 {
+        self.height.get()
+    }
+    pub fn max_width(&self) -> i32 {
+        self.max_width.get()
+    }
+    pub fn set_limits(&self, height: i32, max_width: i32) {
+        let changed = self.height.replace(height) != height;
+        let changed = self.max_width.replace(max_width) != max_width || changed;
+        if !changed || self.bar_surface().is_none() {
+            return;
+        }
+        for item in self.items() {
+            item.configure();
+        }
+        self.item_changed();
+    }
+    pub fn dark_appearance(&self) -> bool {
+        self.dark.get()
+    }
+    pub fn foreground(&self) -> u32 {
+        self.foreground.get()
+    }
+    pub fn set_appearance(&self, dark: bool, foreground: u32) {
+        let changed = self.dark.replace(dark) != dark;
+        let changed = self.foreground.replace(foreground) != foreground || changed;
+        if changed && self.bar_surface().is_some() {
+            for item in self.items() {
+                item.send_appearance();
+            }
+        }
+    }
+    pub fn shutdown(&self, t: &mut SurfaceHierarchy) {
+        if self.retired.replace(true) {
+            return;
+        }
+        let parent = self.bar_shell_surface();
+        for item in self.items() {
+            item.registry_gone(t, parent.clone());
+        }
+        self.items.borrow_mut().clear();
+        if let Some((surface, id)) = self.bar_surface.take().zip(self.bar_observer.take()) {
+            t.remove_surface_observer(surface, id);
+        }
+        self.bar_shell.replace(Weak::new());
+        if let Some((manager, id)) = self.manager().zip(self.manager_observer.take()) {
+            manager.remove_observer(id);
+        }
+    }
+}
+impl WindowManagerObserver for StatusItems {
+    fn on_popup_grabs_changed(&self, _: &mut SurfaceHierarchy) {
+        for item in self.items() {
+            item.update_highlight();
+        }
+    }
+}
+impl SurfaceObserver for StatusItems {
+    fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if self.bar_surface() == Some(surface) {
+            self.set_bar(t, None, None);
+        }
+    }
+}
+impl Drop for StatusItems {
+    fn drop(&mut self) {
+        if self.retired.get() {
+            return;
+        }
+        let items: Vec<_> = self
+            .items
+            .get_mut()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let bar = self.bar_surface.take();
+        let observer = self.bar_observer.take();
+        let shell = self.bar_shell.get_mut().clone();
+        let manager = self.manager.clone();
+        let mid = self.manager_observer.take();
+        self.dispatcher.mutate_when_idle(move |t| {
+            let parent = shell.upgrade();
+            for item in items {
+                item.registry_gone(t, parent.clone());
+            }
+            if let Some((surface, observer)) = bar.zip(observer) {
+                t.remove_surface_observer(surface, observer);
+            }
+            if let Some((manager, id)) = manager.upgrade().zip(mid) {
+                manager.remove_observer(id);
+            }
+        });
+    }
+}

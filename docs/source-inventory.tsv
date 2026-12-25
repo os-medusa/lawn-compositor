@@ -3,7 +3,7 @@ protocols/appmenu.xml	implemented	protocols/appmenu.xml exact source XML, genera
 protocols/cutefish-computer-control-v1.xml	pending	-
 protocols/cutefish-main-menu-v1.xml	pending	-
 protocols/cutefish-shell-v1.xml	implemented	protocols/cutefish-shell-v1.xml — exact source XML, generated native protocol
-protocols/cutefish-status-item-v1.xml	pending	-
+protocols/cutefish-status-item-v1.xml	implemented	protocols/cutefish-status-item-v1.xml exact source XML, generated native v1
 protocols/cutefish-surface-blur-v1.xml	ported	protocols/cutefish-surface-blur-v1.xml — exact source XML, native pinned scanner
 protocols/cutefish-window-hints-v1.xml	implemented	protocols/cutefish-window-hints-v1.xml — exact original XML and generated native protocol
 protocols/cutefish-window-placement-v1.xml	implemented	protocols/cutefish-window-placement-v1.xml — exact source XML, generated native transport
@@ -707,8 +707,8 @@ src/wayland/protocols/main_menu.cpp	pending	-
 src/wayland/protocols/main_menu.h	pending	-
 src/wayland/protocols/primary_selection.cpp	ported	src/wayland/protocols/primary_selection.rs — real generated native manager, source/device/offer, actual selection focus/generation and regular authorization ledger, owned fd transfer
 src/wayland/protocols/primary_selection.h	ported	src/wayland/protocols/primary_selection.rs — real generated native manager, source/device/offer, actual selection focus/generation and regular authorization ledger, owned fd transfer
-src/wayland/protocols/status_item.cpp	pending	-
-src/wayland/protocols/status_item.h	pending	-
+src/wayland/protocols/status_item.cpp	implemented	src/wayland/protocols/status_item.rs — native v1 source item resource and callbacks, errors and parentless popup; production registration pending
+src/wayland/protocols/status_item.h	implemented	src/wayland/protocols/status_item.rs — native v1 source item resource and callbacks, errors and parentless popup; production registration pending
 src/wayland/protocols/surface_blur.cpp	ported	src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs — native v1 original logical geometry, pending GlassParams and independent subsurface shape/fill, original shape element rules and validation
 src/wayland/protocols/surface_blur.h	ported	src/wayland/protocols/surface_blur.rs; surface_blur/path_builder.rs — native v1 original logical geometry, pending GlassParams and independent subsurface shape/fill, original shape element rules and validation
 src/wayland/protocols/text_input.h	pending	-
@@ -828,8 +828,8 @@ src/wm/snap_drag_controller.cpp	implemented	src/wm/snap_drag_controller.rs — a
 src/wm/snap_drag_controller.h	implemented	src/wm/snap_drag_controller.rs — actual Window snap policy/native dwell and scene preview
 src/wm/stacking.cpp	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
 src/wm/stacking.h	implemented	src/wm/stacking.rs — exact source static role/cover and Window transient layer rules
-src/wm/status_items.cpp	pending	-
-src/wm/status_items.h	pending	-
+src/wm/status_items.cpp	implemented	src/wm/status_items.rs — source manager registry/order/configure/width/placement, actual synchronized subsurface and popup/highlight lifetime; production bar widget pending
+src/wm/status_items.h	implemented	src/wm/status_items.rs — source manager registry/order/configure/width/placement, actual synchronized subsurface and popup/highlight lifetime; production bar widget pending
 src/wm/toplevel_drag.cpp	implemented	src/wm/toplevel_drag.rs — source actual window and surface observers, move/preview/opacity/settle/target/drop/cancel/reattach; production compositor and frame host pending
 src/wm/toplevel_drag.h	implemented	src/wm/toplevel_drag.rs — source actual window and surface observers, move/preview/opacity/settle/target/drop/cancel/reattach; production compositor and frame host pending
 src/wm/toplevel_event_handler.cpp	partial	src/wm/toplevel_event_handler.rs — original actual manager drag lifecycle/seat/animation/resize frame hook and timer; native compositor frame and input routing pending
@@ -1082,7 +1082,7 @@ tests/shm_pool_test.cpp	ported	tests/shm_pool.rs — real Linux memfd and mappin
 tests/shm_test_util.h	ported	tests/shm_pool.rs — native memfd helper and pool fixtures
 tests/show_desktop_test.cpp	pending	-
 tests/sleep_lock_test.cpp	pending	-
-tests/status_item_protocol_test.cpp	pending	-
+tests/status_item_protocol_test.cpp	partial	tests/xdg_shell_protocol.rs — native socketpair actual bar/SHM/Seat, configure/placement/lifetime/order/highlight/popup and errors; outside press routing pending
 tests/sub_surface_test.cpp	partial	tests/sub_surface.rs; tests/surface_scene.rs — role/layout/hierarchy, real scene node ownership and visibility, SHM fixtures; live rendering pending
 tests/subsurface_output_protocol_test.cpp	partial	tests/wl_shm_protocol.rs — original native sync/desync/position/stack/inert roles and all eight invalid relationship errors; native core output metrics/version/membership/withdrawal wired Stage 89; xdg-output wired Stage 90; rendered presentation pending
 tests/surface_blur_protocol_test.cpp	ported	tests/surface_blur_protocol.rs — original pending/commit, clipping/glass, element rules, independent subsurface blur/fill and every error class, native exact object/interface/code; parser 4096 limit

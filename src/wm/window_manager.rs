@@ -130,6 +130,7 @@ pub struct WindowManager {
     modality: OnceCell<WindowModalityController>,
     mru: OnceCell<Rc<MruWindowTracker>>,
     event_handler: OnceCell<Rc<ToplevelEventHandler>>,
+    status_items: OnceCell<Rc<super::status_items::StatusItems>>,
     owned: RefCell<Vec<Rc<Window>>>,
     stacking: WindowStacking,
     frame_provider: RefCell<Option<Rc<dyn FrameProvider>>>,
@@ -171,6 +172,7 @@ impl WindowManager {
             modality: OnceCell::new(),
             mru: OnceCell::new(),
             event_handler: OnceCell::new(),
+            status_items: OnceCell::new(),
             owned: RefCell::default(),
             stacking: WindowStacking::new(),
             frame_provider: RefCell::default(),
@@ -214,7 +216,16 @@ impl WindowManager {
                 .set(ToplevelEventHandler::new(&manager))
                 .is_ok()
         );
+        assert!(
+            manager
+                .status_items
+                .set(super::status_items::StatusItems::new(&manager))
+                .is_ok()
+        );
         manager
+    }
+    pub fn status_items(&self) -> &Rc<super::status_items::StatusItems> {
+        self.status_items.get().unwrap()
     }
     pub fn add_observer(&self, observer: &Rc<dyn WindowManagerObserver>) -> ManagerObserverId {
         let weak = Rc::downgrade(observer);
@@ -1038,6 +1049,7 @@ impl WindowManager {
         owned.shutdown(t);
     }
     pub fn shutdown(&self, t: &mut SurfaceHierarchy) {
+        self.status_items().shutdown(t);
         while let Some(w) = self.windows().last().cloned() {
             self.destroy_window(t, &w);
         }

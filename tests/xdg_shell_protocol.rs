@@ -14,6 +14,7 @@ use lawn_compositor::{
     wayland::{
         protocols::{
             ProtocolState,
+            status_item::create_status_item_global,
             wl_compositor::create_compositor_global,
             wl_data_device_manager::create_data_device_manager_global,
             wl_seat::create_seat_global,
@@ -38,7 +39,7 @@ use lawn_compositor::{
         window_modality_controller::modal_transient,
     },
 };
-use lawn_toolkit::base::geometry::{PointF, Rect, Size};
+use lawn_toolkit::base::geometry::{Point, PointF, Rect, Size};
 use std::{
     fs::File,
     os::{fd::AsFd, unix::net::UnixStream},
@@ -113,6 +114,68 @@ impl Dispatch<placement_wire::cutefish_window_placement_v1::CutefishWindowPlacem
             .push(Event::Placement(surface.id().protocol_id(), x, y));
     }
 }
+mod status_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    use wayland_protocols::xdg::shell::client::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        use wayland_protocols::xdg::shell::client::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/cutefish-status-item-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/cutefish-status-item-v1.xml");
+}
+use status_wire::{
+    cutefish_status_item_manager_v1 as status_manager, cutefish_status_item_v1 as status,
+};
+impl Dispatch<status::CutefishStatusItemV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &status::CutefishStatusItemV1,
+        e: status::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = r.id().protocol_id();
+        match e {
+            status::Event::Configure {
+                serial,
+                height,
+                max_width,
+            } => s
+                .events
+                .push(Event::StatusConfigure(id, serial, height, max_width)),
+            status::Event::Appearance {
+                appearance,
+                foreground,
+            } => s
+                .events
+                .push(Event::StatusAppearance(id, appearance.into(), foreground)),
+            status::Event::Highlight { highlighted } => {
+                s.events.push(Event::StatusHighlight(id, highlighted))
+            }
+            status::Event::Placed {
+                x,
+                y,
+                width,
+                height,
+            } => s.events.push(Event::StatusPlaced(id, x, y, width, height)),
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
     Ping(u32),
@@ -137,6 +200,10 @@ enum Event {
     DndPerformed,
     DndCancelled,
     DndFinished,
+    StatusConfigure(u32, u32, i32, i32),
+    StatusAppearance(u32, u32, u32),
+    StatusHighlight(u32, u32),
+    StatusPlaced(u32, i32, i32, i32, i32),
 }
 #[derive(Default)]
 struct State {
@@ -181,6 +248,7 @@ no_events!(wl_data_device_manager, WlDataDeviceManager);
 no_events!(wl_data_offer, WlDataOffer);
 no_events!(td_manager, XdgToplevelDragManagerV1);
 no_events!(td, XdgToplevelDragV1);
+no_events!(status_manager, CutefishStatusItemManagerV1);
 impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
     fn event(
         s: &mut Self,
@@ -423,6 +491,7 @@ struct Client {
     importer: foreign_importer::ZxdgImporterV2,
     drag_manager: td_manager::XdgToplevelDragManagerV1,
     data_manager: wl_data_device_manager::WlDataDeviceManager,
+    status_manager: status_manager::CutefishStatusItemManagerV1,
 }
 struct Top {
     surface: wl_surface::WlSurface,
@@ -449,6 +518,7 @@ impl Client {
             importer: g.bind(&qh, 1..=1, ()).unwrap(),
             drag_manager: g.bind(&qh, 1..=1, ()).unwrap(),
             data_manager: g.bind(&qh, 3..=3, ()).unwrap(),
+            status_manager: g.bind(&qh, 1..=1, ()).unwrap(),
             globals: g,
         }
     }
@@ -576,6 +646,18 @@ impl Client {
             })
             .unwrap()
     }
+    fn status_serial(&self, item: &status::CutefishStatusItemV1) -> u32 {
+        let id = item.id().protocol_id();
+        self.state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::StatusConfigure(i, s, ..) if *i == id => Some(*s),
+                _ => None,
+            })
+            .unwrap()
+    }
     fn checkpoint(&mut self, tx: &Sender<()>, go: &Receiver<()>) {
         self.sync();
         tx.send(()).unwrap();
@@ -622,6 +704,7 @@ impl Fixture {
         create_seat_global(&server, seat.clone()).unwrap();
         create_data_device_manager_global(&server, &seat).unwrap();
         create_xdg_toplevel_drag_global(&server, &manager).unwrap();
+        create_status_item_global(&server, manager.status_items()).unwrap();
         create_xdg_shell_global(&server, &manager, Duration::from_millis(30)).unwrap();
         create_xdg_decoration_global(&server.handle());
         create_xdg_dialog_global(&server.handle());
@@ -3312,4 +3395,543 @@ fn native_self_drop_destination_event_precedes_source_completion() {
     f.recv(&rx);
     client.join().unwrap();
     f.drain();
+}
+
+struct NativeStatusBar {
+    shell: Rc<lawn_compositor::wm::shell_surface::ShellSurface>,
+    root: lawn_compositor::compositor::sub_surface::SurfaceId,
+    _buffer: Rc<dyn lawn_compositor::compositor::surface::SurfaceBuffer>,
+}
+fn show_status_bar(f: &Fixture) -> NativeStatusBar {
+    use lawn_compositor::{
+        compositor::{shm_pool::ShmPool, surface::SurfaceBuffer},
+        render::texture::PixelFormat,
+        wm::{
+            shell_surface::ShellSurface,
+            types::{FocusPolicy, WindowRole},
+            window_manager::ShellWindowMetadata,
+        },
+    };
+    let fd = rustix::fs::memfd_create("status-bar", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    let file = File::from(fd);
+    let size = Size::new(1280, 32);
+    let bytes = size.width * size.height * 4;
+    file.set_len(bytes as u64).unwrap();
+    let pool = ShmPool::create(file.into(), bytes).unwrap();
+    let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+        pool.create_buffer(size, 0, size.width * 4, PixelFormat::Bgra8888)
+            .unwrap(),
+    );
+    let (shell, root) = f
+        .dispatcher
+        .mutate(|t| {
+            let root = t.create_surface();
+            let shell = ShellSurface::new(t, f.dispatcher.clone(), &f.manager, root).unwrap();
+            f.manager.set_shell_metadata(
+                t,
+                root,
+                ShellWindowMetadata {
+                    role: WindowRole::Panel,
+                    focus_policy: FocusPolicy::NoFocus,
+                    ..Default::default()
+                },
+            );
+            assert!(shell.set_toplevel(t));
+            t.surface_mut(root)
+                .unwrap()
+                .attach(Some(&buffer), Point::default());
+            t.commit(root);
+            let w = shell.window().unwrap();
+            w.set_bounds(t, Rect::new(0, 0, 1280, 32));
+            let items = f.manager.status_items();
+            items.set_bar_origin(Point::default());
+            items.set_limits(32, 300);
+            items.set_appearance(true, 0xffffffff);
+            items.set_bar(t, Some(root), Some(&shell));
+            (shell, root)
+        })
+        .unwrap();
+    NativeStatusBar {
+        shell,
+        root,
+        _buffer: buffer,
+    }
+}
+fn layout_status_bar(f: &Fixture, bar: &NativeStatusBar) {
+    f.dispatcher
+        .mutate(|t| {
+            let items = f.manager.status_items();
+            let mut x = 700;
+            for item in items.items().into_iter().rev() {
+                if item.is_shown() {
+                    x -= item.width() + 6;
+                    item.place(t, Point::new(x + 3, 0));
+                } else {
+                    item.unplace(t);
+                }
+            }
+            t.commit(bar.root);
+        })
+        .unwrap();
+}
+fn hide_status_bar(f: &Fixture, bar: NativeStatusBar) {
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.status_items().set_bar(t, None, None);
+            bar.shell.shutdown(t);
+            t.destroy_surface(bar.root);
+        })
+        .unwrap();
+}
+#[test]
+fn native_status_item_configure_place_pointer_sync_and_appearance() {
+    let f = Fixture::with_scene(true);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _pointer = c.seat.get_pointer(&c.q.handle(), ());
+        let s = c.co.create_surface(&c.q.handle(), ());
+        let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+        let id = item.id().protocol_id();
+        c.checkpoint(&tx, &permit);
+        assert!(
+            !c.state
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::StatusConfigure(..)))
+        );
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::StatusAppearance(id, 1, 0xffffffff))
+        );
+        assert!(c.state.events.contains(&Event::StatusHighlight(id, 0)));
+        let serial = c.status_serial(&item);
+        item.ack_configure(serial);
+        let b = c.buffer(40, 32);
+        s.attach(Some(&b), 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::StatusPlaced(id, 657, 0, 40, 32))
+        );
+        assert!(c.state.events.iter().any(|e| matches!(e, Event::Press(_))));
+        c.sync();
+        let serial = c.status_serial(&item);
+        item.ack_configure(serial);
+        let b = c.buffer(60, 32);
+        s.attach(Some(&b), 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::StatusPlaced(id, 637, 0, 60, 28))
+        );
+        assert!(
+            c.state
+                .events
+                .contains(&Event::StatusAppearance(id, 0, 0xd9000000))
+        );
+        assert!(
+            c.state
+                .events
+                .iter()
+                .any(|e| matches!(e,Event::StatusConfigure(i,_,28,300) if *i==id))
+        );
+        item.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let items = f.manager.status_items();
+    assert_eq!(items.items().len(), 1);
+    assert!(!items.items()[0].is_shown());
+    let bar = show_status_bar(&f);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!items.items()[0].is_shown());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let item = items.items()[0].clone();
+    assert!(item.is_shown());
+    assert_eq!(item.width(), 40);
+    layout_status_bar(&f, &bar);
+    assert_eq!(item.screen_rect(), Rect::new(657, 0, 40, 32));
+    assert_eq!(
+        f.dispatcher
+            .read(|t| t.parent_surface(item.surface().unwrap())),
+        Some(bar.root)
+    );
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(670., 10.), None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, PointF::new(670., 10.), ev::BTN_LEFT, true);
+            f.seat
+                .on_pointer_button(t, 3_000_000, PointF::new(670., 10.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    assert_eq!(f.seat.pointer_focus(), item.surface());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    items.set_appearance(false, 0xd9000000);
+    items.set_limits(28, 300);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(item.width(), 60);
+    let root = item.surface().unwrap();
+    assert_eq!(
+        f.dispatcher
+            .read(|t| t.surface(root).unwrap().content_size()),
+        Size::new(40, 32)
+    );
+    layout_status_bar(&f, &bar);
+    assert_eq!(
+        f.dispatcher
+            .read(|t| t.surface(root).unwrap().content_size()),
+        Size::new(60, 32)
+    );
+    assert_eq!(item.screen_rect(), Rect::new(637, 0, 60, 28));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(items.items().is_empty());
+    hide_status_bar(&f, bar);
+}
+
+#[test]
+fn native_status_item_popup_uses_anchor_serial_focus_highlight_and_destroy() {
+    let f = Fixture::with_scene(true);
+    let bar = show_status_bar(&f);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _p = c.seat.get_pointer(&c.q.handle(), ());
+        let s = c.co.create_surface(&c.q.handle(), ());
+        let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+        let id = item.id().protocol_id();
+        c.sync();
+        item.ack_configure(c.status_serial(&item));
+        let b = c.buffer(40, 32);
+        s.attach(Some(&b), 0, 0);
+        s.commit();
+        c.checkpoint(&tx, &permit);
+        c.sync();
+        let (ps, px) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(100, 60);
+        p.set_anchor_rect(0, 0, 40, 32);
+        p.set_anchor(pos::Anchor::Bottom);
+        p.set_gravity(pos::Gravity::Bottom);
+        let popup = px.get_popup(None, &p, &c.q.handle(), ());
+        let pid = popup.id().protocol_id();
+        popup.grab(&c.seat, c.press_serial());
+        item.get_popup(&popup);
+        p.destroy();
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::Popup(pid, 627, 32, 100, 60))
+        );
+        c.ack_attach(&ps, &px, 100, 60);
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::StatusHighlight(id, 1)));
+        item.destroy();
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::Done(pid)));
+        popup.destroy();
+        px.destroy();
+        ps.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    layout_status_bar(&f, &bar);
+    let items = f.manager.status_items();
+    let item = items.items()[0].clone();
+    f.dispatcher
+        .mutate(|t| {
+            f.seat
+                .on_pointer_motion(t, 1_000_000, PointF::new(670., 10.), None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, PointF::new(670., 10.), ev::BTN_LEFT, true);
+            f.seat
+                .on_pointer_button(t, 3_000_000, PointF::new(670., 10.), ev::BTN_LEFT, false);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let grabs = f.manager.popup_grabs();
+    assert_eq!(grabs.len(), 1);
+    assert!(Rc::ptr_eq(&grabs[0].popup_parent().unwrap(), &bar.shell));
+    assert_eq!(
+        grabs[0].window().unwrap().bounds(),
+        Rect::new(627, 32, 100, 60)
+    );
+    assert!(item.is_highlighted());
+    assert_eq!(f.seat.focused_surface(), item.surface());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(items.items().is_empty());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(f.manager.popup_grabs().is_empty());
+    hide_status_bar(&f, bar);
+}
+
+#[test]
+fn native_status_item_protocol_errors_and_unplaced_popup() {
+    for (case, code) in [
+        (0, status::Error::UnconfiguredBuffer as u32),
+        (1, status_manager::Error::Role as u32),
+        (2, status::Error::InvalidSerial as u32),
+        (3, status::Error::InvalidValue as u32),
+        (4, status::Error::InvalidPopup as u32),
+    ] {
+        let f = Fixture::with_scene(true);
+        let bar = if case >= 2 {
+            Some(show_status_bar(&f))
+        } else {
+            None
+        };
+        let peer = f.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let mut c = Client::new(peer);
+            if case == 1 {
+                let t = c.top();
+                let _item = c
+                    .status_manager
+                    .get_status_item(&t.surface, &c.q.handle(), ());
+            } else {
+                let s = c.co.create_surface(&c.q.handle(), ());
+                let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+                match case {
+                    0 => {
+                        let b = c.buffer(20, 20);
+                        s.attach(Some(&b), 0, 0);
+                        s.commit();
+                    }
+                    2 => {
+                        c.sync();
+                        item.ack_configure(c.status_serial(&item) + 12345);
+                    }
+                    3 => item.set_highlight(2),
+                    4 => {
+                        let t = c.map(300, 200);
+                        let (_s, x) = c.make_surface();
+                        let p = c.base.create_positioner(&c.q.handle(), ());
+                        p.set_size(100, 60);
+                        p.set_anchor_rect(0, 0, 10, 10);
+                        let popup = x.get_popup(Some(&t.x), &p, &c.q.handle(), ());
+                        item.get_popup(&popup);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            tx.send(c.error()).unwrap();
+        });
+        assert_eq!(f.recv(&rx), code);
+        client.join().unwrap();
+        f.drain();
+        assert!(f.manager.status_items().items().is_empty());
+        if let Some(bar) = bar {
+            hide_status_bar(&f, bar);
+        }
+    }
+    let f = Fixture::new();
+    let bar = show_status_bar(&f);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let s = c.co.create_surface(&c.q.handle(), ());
+        let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+        let (ps, px) = c.make_surface();
+        let p = c.base.create_positioner(&c.q.handle(), ());
+        p.set_size(100, 60);
+        p.set_anchor_rect(0, 0, 40, 32);
+        let popup = px.get_popup(None, &p, &c.q.handle(), ());
+        let id = popup.id().protocol_id();
+        item.get_popup(&popup);
+        c.sync();
+        assert!(c.state.events.contains(&Event::Done(id)));
+        assert!(
+            !c.state
+                .events
+                .iter()
+                .any(|e| matches!(e,Event::Popup(i,..) if *i==id))
+        );
+        popup.destroy();
+        px.destroy();
+        ps.destroy();
+        item.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    hide_status_bar(&f, bar);
+}
+
+#[test]
+fn native_status_item_remembered_identifier_order_and_permanent_role() {
+    let f = Fixture::new();
+    let bar = show_status_bar(&f);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let add = |c: &mut Client, name: &str, width: i32| {
+            let s = c.co.create_surface(&c.q.handle(), ());
+            let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+            item.set_identifier(name.into());
+            c.sync();
+            item.ack_configure(c.status_serial(&item));
+            let b = c.buffer(width, 32);
+            s.attach(Some(&b), 0, 0);
+            s.commit();
+            c.sync();
+            (s, item)
+        };
+        let (_first, first) = add(&mut c, "first", 10);
+        let (middle, second) = add(&mut c, "second", 20);
+        let (_third, third) = add(&mut c, "third", 30);
+        c.checkpoint(&tx, &permit);
+        second.destroy();
+        c.checkpoint(&tx, &permit);
+        let (_fourth, again) = add(&mut c, "second", 21);
+        c.checkpoint(&tx, &permit);
+        first.destroy();
+        third.destroy();
+        again.destroy();
+        c.sync();
+        let _invalid = c.base.get_xdg_surface(&middle, &c.q.handle(), ());
+        assert_eq!(c.error(), base::Error::Role as u32);
+        tx.send(()).unwrap();
+    });
+    let widths = || {
+        f.manager
+            .status_items()
+            .items()
+            .iter()
+            .map(|i| i.width())
+            .collect::<Vec<_>>()
+    };
+    f.recv(&rx);
+    assert_eq!(widths(), vec![30, 20, 10]);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(widths(), vec![30, 10]);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert_eq!(widths(), vec![30, 21, 10]);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    assert!(f.manager.status_items().items().is_empty());
+    hide_status_bar(&f, bar);
+}
+#[test]
+fn native_status_item_explicit_highlight_and_bar_lifetime() {
+    let f = Fixture::new();
+    let bar = show_status_bar(&f);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let s = c.co.create_surface(&c.q.handle(), ());
+        let item = c.status_manager.get_status_item(&s, &c.q.handle(), ());
+        let id = item.id().protocol_id();
+        c.status_manager.destroy();
+        c.sync();
+        item.ack_configure(c.status_serial(&item));
+        let b = c.buffer(40, 32);
+        s.attach(Some(&b), 0, 0);
+        s.commit();
+        item.set_highlight(1);
+        c.checkpoint(&tx, &permit);
+        assert!(c.state.events.contains(&Event::StatusHighlight(id, 1)));
+        item.set_highlight(0);
+        c.checkpoint(&tx, &permit);
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .rev()
+                .find(|e| matches!(e, Event::StatusHighlight(..))),
+            Some(&Event::StatusHighlight(id, 0))
+        );
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .contains(&Event::StatusPlaced(id, 0, 0, 0, 0))
+        );
+        let configs = c
+            .state
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::StatusConfigure(..)))
+            .count();
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::StatusConfigure(..)))
+                .count()
+                > configs
+        );
+        item.destroy();
+        s.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    let item = f.manager.status_items().items()[0].clone();
+    assert!(item.is_highlighted());
+    layout_status_bar(&f, &bar);
+    assert!(item.is_placed());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(!item.is_highlighted());
+    hide_status_bar(&f, bar);
+    assert!(!item.is_placed());
+    assert!(f.dispatcher.read(|t| t.has_role(item.surface().unwrap())));
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let bar = show_status_bar(&f);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(item.is_shown());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    hide_status_bar(&f, bar);
 }

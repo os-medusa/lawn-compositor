@@ -12,6 +12,7 @@ pub mod gtk_shell;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
 pub mod primary_selection;
+pub mod status_item;
 pub mod surface_blur;
 mod wayland_keyboard_delegate;
 mod wayland_pointer_delegate;
@@ -75,6 +76,9 @@ pub struct ProtocolState {
     xdg_foreign_handles: HashMap<String, ObjectId>,
     xdg_foreign_exports: HashMap<ObjectId, xdg_foreign::Exported>,
     xdg_foreign_imports: HashMap<ObjectId, xdg_foreign::Imported>,
+    next_status_item_global: u64,
+    status_item_globals: HashMap<u64, Weak<crate::wm::status_items::StatusItems>>,
+    status_item_bindings: HashMap<ObjectId, Rc<crate::wm::status_items::StatusItem>>,
     next_toplevel_drag_global: u64,
     toplevel_drag_globals: HashMap<u64, Weak<crate::wm::window_manager::WindowManager>>,
     toplevel_drags: HashMap<ObjectId, Rc<crate::wm::toplevel_drag::ToplevelDrag>>,
@@ -148,6 +152,9 @@ impl ProtocolState {
             xdg_foreign_handles: HashMap::new(),
             xdg_foreign_exports: HashMap::new(),
             xdg_foreign_imports: HashMap::new(),
+            next_status_item_global: 0,
+            status_item_globals: HashMap::new(),
+            status_item_bindings: HashMap::new(),
             next_toplevel_drag_global: 0,
             toplevel_drag_globals: HashMap::new(),
             toplevel_drags: HashMap::new(),
