@@ -171,14 +171,17 @@ pub fn create_text_input_v1_global(
 }
 impl GlobalDispatch<manager::ZwpTextInputManagerV1, ManagerData> for ProtocolState {
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         r: New<manager::ZwpTextInputManagerV1>,
         data: &ManagerData,
         init: &mut DataInit<'_, Self>,
     ) {
-        init.init(r, *data);
+        let r = init.init(r, *data);
+        if let Some(relay) = state.text_input_managers.get(&data.0) {
+            relay.register_resource(&r);
+        }
     }
 }
 impl Dispatch<manager::ZwpTextInputManagerV1, ManagerData> for ProtocolState {
@@ -196,6 +199,7 @@ impl Dispatch<manager::ZwpTextInputManagerV1, ManagerData> for ProtocolState {
                 return;
             };
             let r = init.init(id, *data);
+            relay.register_resource(&r);
             let object = Rc::new_cyclic(|weak| NativeTextInputV1 {
                 this: weak.clone(),
                 resource: r.downgrade(),
@@ -209,6 +213,17 @@ impl Dispatch<manager::ZwpTextInputManagerV1, ManagerData> for ProtocolState {
             relay.add(&text);
             state.native_text_input_v1.insert(r.id(), object);
         }
+    }
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        r: &manager::ZwpTextInputManagerV1,
+        data: &ManagerData,
+    ) {
+        if let Some(relay) = state.text_input_managers.get(&data.0) {
+            relay.forget_resource(&r.id());
+        }
+        state.prune_retired_text_input_managers();
     }
 }
 impl Dispatch<text::ZwpTextInputV1, ManagerData> for ProtocolState {
@@ -289,7 +304,9 @@ impl Dispatch<text::ZwpTextInputV1, ManagerData> for ProtocolState {
             state.mutate_surfaces(|tree| object.deactivate(tree));
             if let Some(relay) = object.manager.upgrade() {
                 relay.remove(object.as_ref());
+                relay.forget_resource(&r.id());
             }
         }
+        state.prune_retired_text_input_managers();
     }
 }

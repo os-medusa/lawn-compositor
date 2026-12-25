@@ -667,8 +667,8 @@ src/wayland/input_method_launcher.cpp	ported	src/wayland/input_method_launcher.r
 src/wayland/input_method_launcher.h	ported	src/wayland/input_method_launcher.rs — native adopted private client, exact gate, Toolkit Process and Timer, retry/running/termination/restart; protocol registration separate
 src/wayland/privileged_client.cpp	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
 src/wayland/privileged_client.h	implemented	src/wayland/privileged_client.rs — native source shell/capture socketpair identity, lifetime and existing per-global native authorization
-src/wayland/protocol_globals.cpp	pending	-
-src/wayland/protocol_globals.h	pending	-
+src/wayland/protocol_globals.cpp	partial	src/wayland/input_method_globals.rs — source IME registration/launcher identity/settings/environment/X11 restart/scene/shutdown; other global groups and full host pending
+src/wayland/protocol_globals.h	partial	src/wayland/input_method_globals.rs — IME portion of native global owner, source responsibilities; full protocol orchestration pending
 src/wayland/protocols/application_menu.cpp	implemented	src/wayland/protocols/application_menu.rs — native KDE v1/v2 per-surface menu metadata and fallback/lifetime; production registration pending where applicable
 src/wayland/protocols/application_menu.h	implemented	src/wayland/protocols/application_menu.rs — native KDE v1/v2 per-surface menu metadata and fallback/lifetime; production registration pending where applicable
 src/wayland/protocols/color_management.cpp	pending	-
@@ -697,8 +697,8 @@ src/wayland/protocols/idle_notify.cpp	implemented	src/wayland/protocols/idle_not
 src/wayland/protocols/idle_notify.h	implemented	src/wayland/protocols/idle_notify.rs — generated native v1 resource timers, actual InputManager activity/inhibition, monotonic deadlines and manager/seat lifetime; production registration pending
 src/wayland/protocols/image_capture.cpp	pending	-
 src/wayland/protocols/image_capture.h	pending	-
-src/wayland/protocols/input_method.cpp	partial	src/wayland/protocols/input_method.rs; input_method_relay.rs; native_input_method_v2.rs; input_method_popup.rs; keyboard_grab.rs; forwarded_keys.rs; virtual_keyboard.rs — actual native relay, method, popup role/scene, grab, forwarded key and typist policy; host registration, scene change integration, shell input and full session pending
-src/wayland/protocols/input_method.h	partial	src/wayland/protocols/input_method.rs; input_method_relay.rs; native_input_method_v2.rs; virtual_keyboard.rs — source method/relay APIs, native dispatch and popup/keyboard; full host setup/shutdown and shell pending
+src/wayland/protocols/input_method.cpp	partial	src/wayland/protocols/input_method.rs; input_method_relay.rs; native_input_method_v2.rs; input_method_popup.rs; keyboard_grab.rs; forwarded_keys.rs; virtual_keyboard.rs — native relay, method/popup/grab/virtual keyboard and complete resource shutdown; full shell and desktop host pending
+src/wayland/protocols/input_method.h	partial	src/wayland/protocols/input_method.rs; input_method_relay.rs; native_input_method_v2.rs; virtual_keyboard.rs — native dispatch, method/relay and placement, resource shutdown; full shell/desktop host pending
 src/wayland/protocols/linux_dmabuf.cpp	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
 src/wayland/protocols/linux_dmabuf.h	ported	src/wayland/protocols/linux_dmabuf.rs — generated native v1–4, original validation, immediate/async import, actual existing Smithay DmaBufAttributes/Buffer and device, native release/withdrawal
 src/wayland/protocols/linux_drm_syncobj.cpp	ported	src/wayland/protocols/linux_drm_syncobj.rs; compositor/surface.rs — generated native v1, actual pending/held timeline acquire, exactly-once release and validation, source probe and resource lifetime
@@ -971,8 +971,8 @@ tests/heic_fixtures/warm.jpg	pending	-
 tests/hot_corner_test.cpp	pending	-
 tests/idle_notify_protocol_test.cpp	ported	tests/xdg_shell_protocol.rs — five socketpair groups covering six source cases, real physical activity, timers, shared/ignored count, mapped/hidden/ancestor/WM visibility and resource lifetime
 tests/image_capture_test.cpp	pending	-
-tests/input_method/launched_client.cpp	partial	tests/input_method_launcher.rs — actual child and socketpair fixtures for launch/authorization/retry/environment/failure/exit; wire registry visibility pending input method protocol
-tests/input_method_launcher_test.cpp	partial	tests/input_method_launcher.rs — actual child and socketpair fixtures for launch/authorization/retry/environment/failure/exit; wire registry visibility pending input method protocol
+tests/input_method/launched_client.cpp	ported	tests/input_method_native.rs launched_registry_helper — actual isolated helper binds privileged native globals using inherited Wayland FD, records environment and waits
+tests/input_method_launcher_test.cpp	ported	tests/input_method_launcher.rs; tests/input_method_native.rs — native private child FD, source launch/restart/env/failure/stop, actual authorized registry and blocked ordinary client
 tests/input_method_protocol_test.cpp	partial	tests/input_method_protocol_state.rs; tests/text_input_native.rs; tests/input_method_native.rs; forwarded_keys.rs — actual native v1/v3/v2 requests, Unicode/stale/duplicate/reconnect, popup shape/visibility, grab/repeat/keymap, forwarding/disable/typist/restriction; full host scenario pending
 tests/input_method_settings_test.cpp	partial	tests/input_method_settings.rs — first three source groups plus preferences and notification checks; native D-Bus test pending
 tests/input_test.cpp	partial	tests/input_manager.rs; tests/seat_keyboard.rs; tests/seat_pointer.rs; tests/input_hit_test.rs — source physical topology/pointer/keyboard/gesture/secure gate, focus and paired ownership; production hardware backend pending

@@ -47,14 +47,17 @@ impl GlobalDispatch<manager::ZwpInputMethodManagerV2, ManagerData> for ProtocolS
         (data.authorize)(&client)
     }
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         display: &DisplayHandle,
         client: &Client,
         r: New<manager::ZwpInputMethodManagerV2>,
         data: &ManagerData,
         init: &mut DataInit<'_, Self>,
     ) {
-        init.init(r, data.clone());
+        let r = init.init(r, data.clone());
+        if let Some(relay) = state.text_input_managers.get(&data.id) {
+            relay.register_resource(&r);
+        }
         if !(data.authorize)(client) {
             client.kill(
                 display,
@@ -94,10 +97,22 @@ impl Dispatch<manager::ZwpInputMethodManagerV2, ManagerData> for ProtocolState {
                 return;
             }
             let native = init.init(input_method, data.clone());
+            relay.register_resource(&native);
             let method = NativeMethod::new(&native);
             relay.attach_method(method.clone());
             state.native_input_methods.insert(native.id(), method);
         }
+    }
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        r: &manager::ZwpInputMethodManagerV2,
+        data: &ManagerData,
+    ) {
+        if let Some(relay) = state.text_input_managers.get(&data.id) {
+            relay.forget_resource(&r.id());
+        }
+        state.prune_retired_text_input_managers();
     }
 }
 impl Dispatch<method::ZwpInputMethodV2, ManagerData> for ProtocolState {
@@ -148,6 +163,7 @@ impl Dispatch<method::ZwpInputMethodV2, ManagerData> for ProtocolState {
                     return;
                 }
                 let native = init.init(id, data.clone());
+                relay.register_resource(&native);
                 let p = state
                     .mutate_surfaces(|tree| Popup::new(&relay, &native, tree, surface_id, &method))
                     .flatten();
@@ -159,6 +175,7 @@ impl Dispatch<method::ZwpInputMethodV2, ManagerData> for ProtocolState {
             }
             method::Request::GrabKeyboard { keyboard } => {
                 let native = init.init(keyboard, data.clone());
+                relay.register_resource(&native);
                 relay.grab_keyboard(&method, &native, r);
             }
             _ => {}
@@ -172,6 +189,7 @@ impl Dispatch<method::ZwpInputMethodV2, ManagerData> for ProtocolState {
                     ids.push(grab);
                 }
                 relay.remove_method(&method);
+                relay.forget_resource(&r.id());
                 if let Some(handle) = r.handle().upgrade() {
                     for id in ids {
                         let _ = handle.destroy_object::<ProtocolState>(&id);
@@ -179,6 +197,7 @@ impl Dispatch<method::ZwpInputMethodV2, ManagerData> for ProtocolState {
                 }
             }
         }
+        state.prune_retired_text_input_managers();
     }
 }
 impl Dispatch<popup::ZwpInputPopupSurfaceV2, ManagerData> for ProtocolState {
@@ -201,9 +220,11 @@ impl Dispatch<popup::ZwpInputPopupSurfaceV2, ManagerData> for ProtocolState {
         if let Some(popup) = state.native_input_popups.remove(&r.id()) {
             if let Some(relay) = state.text_input_managers.get(&data.id) {
                 relay.remove_popup(&popup);
+                relay.forget_resource(&r.id());
             }
             state.mutate_surfaces(|tree| popup.cleanup(tree));
         }
+        state.prune_retired_text_input_managers();
     }
 }
 impl Dispatch<grab::ZwpInputMethodKeyboardGrabV2, ManagerData> for ProtocolState {
@@ -225,6 +246,8 @@ impl Dispatch<grab::ZwpInputMethodKeyboardGrabV2, ManagerData> for ProtocolState
     ) {
         if let Some(relay) = state.text_input_managers.get(&data.id) {
             relay.remove_grab(r);
+            relay.forget_resource(&r.id());
         }
+        state.prune_retired_text_input_managers();
     }
 }

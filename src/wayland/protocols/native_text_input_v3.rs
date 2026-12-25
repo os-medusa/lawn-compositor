@@ -138,14 +138,17 @@ pub fn create_text_input_v3_global(
 }
 impl GlobalDispatch<manager::ZwpTextInputManagerV3, ManagerData> for ProtocolState {
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         resource: New<manager::ZwpTextInputManagerV3>,
         data: &ManagerData,
         init: &mut DataInit<'_, Self>,
     ) {
-        init.init(resource, *data);
+        let resource = init.init(resource, *data);
+        if let Some(relay) = state.text_input_managers.get(&data.0) {
+            relay.register_resource(&resource);
+        }
     }
 }
 impl Dispatch<manager::ZwpTextInputManagerV3, ManagerData> for ProtocolState {
@@ -171,6 +174,7 @@ impl Dispatch<manager::ZwpTextInputManagerV3, ManagerData> for ProtocolState {
                 return;
             }
             let r = init.init(id, *data);
+            relay.register_resource(&r);
             let object = Rc::new(NativeTextInputV3 {
                 resource: r.downgrade(),
                 manager: Rc::downgrade(&relay),
@@ -181,6 +185,17 @@ impl Dispatch<manager::ZwpTextInputManagerV3, ManagerData> for ProtocolState {
             object.enter();
             state.native_text_input_v3.insert(r.id(), object);
         }
+    }
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        r: &manager::ZwpTextInputManagerV3,
+        data: &ManagerData,
+    ) {
+        if let Some(relay) = state.text_input_managers.get(&data.0) {
+            relay.forget_resource(&r.id());
+        }
+        state.prune_retired_text_input_managers();
     }
 }
 impl Dispatch<text::ZwpTextInputV3, ManagerData> for ProtocolState {
@@ -237,7 +252,9 @@ impl Dispatch<text::ZwpTextInputV3, ManagerData> for ProtocolState {
         if let Some(object) = state.native_text_input_v3.remove(&r.id()) {
             if let Some(relay) = object.manager.upgrade() {
                 relay.remove(object.as_ref());
+                relay.forget_resource(&r.id());
             }
         }
+        state.prune_retired_text_input_managers();
     }
 }

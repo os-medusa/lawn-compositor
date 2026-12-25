@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wayland_client::{
-    Connection, QueueHandle, WEnum,
+    Connection, Proxy, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
@@ -90,6 +90,7 @@ struct Events {
     leave: u32,
     done: u32,
     text_serial: u32,
+    text_id: u32,
     preedit: Option<String>,
     commit: Option<String>,
     deletion: Option<(u32, u32)>,
@@ -305,6 +306,7 @@ fn app_worker(socket: UnixStream, recv: mpsc::Receiver<AppCommand>, answer: mpsc
     let _key = seat.get_keyboard(&qh, ());
     let _surface = compositor.create_surface(&qh, ());
     let text = tm.get_text_input(&seat, &qh, ());
+    events.text_id = text.id().protocol_id();
     text.enable();
     text.commit();
     queue.roundtrip(&mut events).unwrap();
@@ -781,4 +783,186 @@ fn native_virtual_typist_visibility_key_convention_restriction_and_release() {
     at.send(AppCommand::Exit).unwrap();
     typist_thread.join().unwrap();
     app_thread.join().unwrap();
+}
+
+// The test executable acts as the source launched-client test helper when
+// explicitly selected by the host fixture. No actual desktop IME is used.
+#[test]
+fn launched_registry_helper() {
+    if std::env::var_os("LAWN_IME_FIXTURE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let log = std::env::var_os("LAWN_IME_LOG").expect("fixture output");
+    let conn = Connection::connect_to_env().unwrap();
+    let (globals, mut queue) = registry_queue_init::<Events>(&conn).unwrap();
+    let qh = queue.handle();
+    let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ()).unwrap();
+    let mm: method_manager::ZwpInputMethodManagerV2 = globals.bind(&qh, 1..=1, ()).unwrap();
+    let _method = mm.get_input_method(&seat, &qh, ());
+    let _km: keyboard_manager::ZwpVirtualKeyboardManagerV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+    let mut events = Events::default();
+    queue.roundtrip(&mut events).unwrap();
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    writeln!(
+        f,
+        "ime:{}:{}",
+        std::env::var("DISPLAY").unwrap_or_else(|_| "-".into()),
+        std::env::var("XAUTHORITY").unwrap_or_else(|_| "-".into())
+    )
+    .unwrap();
+    while queue.blocking_dispatch(&mut events).is_ok() {}
+}
+#[test]
+fn native_protocol_globals_launched_identity_settings_restart_and_shutdown() {
+    use lawn_compositor::{
+        input::input_method_settings::InputMethodSettings,
+        wayland::input_method_globals::InputMethodGlobals,
+    };
+    use std::{cell::Cell, ffi::OsStr, fs, path::PathBuf};
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory =
+        TempDir(std::env::temp_dir().join(format!("lawn-ime-globals-{}", std::process::id())));
+    fs::create_dir(&directory.0).unwrap();
+    let apps = directory.0.join("apps");
+    fs::create_dir(&apps).unwrap();
+    let log = directory.0.join("log");
+    // The fixture paths are /tmp and the cargo test executable, and contain
+    // no shell metacharacters. Quote paths inside the source desktop Exec
+    // double-quoted argument using single-quotes only for /bin/sh.
+    let executable = std::env::current_exe().unwrap();
+    let command = format!(
+        "/bin/sh -c \"LAWN_IME_FIXTURE=1 LAWN_IME_LOG='{}' exec '{}' --exact launched_registry_helper --nocapture\"",
+        log.display(),
+        executable.display()
+    );
+    fs::write(apps.join("ime.desktop"),format!("[Desktop Entry]\nType=Application\nX-KDE-Wayland-VirtualKeyboard=true\nExec={command}\n")).unwrap();
+    let settings = Rc::new(InputMethodSettings::new(
+        Some(directory.0.join("compositor.conf")),
+        vec![apps],
+    ));
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let popup = scene.root().add_child(Node::new("ime popup")).unwrap();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_compositor_global(&server.handle());
+    server.start_on(main.event_loop()).unwrap();
+    let globals = InputMethodGlobals::register(
+        &server,
+        seat,
+        popup,
+        None,
+        Arc::new(|_| false),
+        settings.clone(),
+        true,
+        "ime.desktop".into(),
+    )
+    .unwrap();
+    let changes = Rc::new(Cell::new(0));
+    let _subscription = settings.running_changed.connect({
+        let c = changes.clone();
+        move |_| c.set(c.get() + 1)
+    });
+    let lines = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let until = |condition: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            main.event_loop().dispatch().unwrap();
+            if condition() {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "IME host launch deadline: {:?}",
+                lines()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(!settings.running());
+    assert!(settings.input_method().is_empty());
+    globals.start_input_method();
+    globals.start_input_method();
+    until(&|| lines() == ["ime:-:-"]);
+    assert!(settings.running());
+    assert_eq!(settings.input_method(), "ime.desktop");
+    assert_eq!(changes.get(), 1);
+    assert!(globals.launcher().process_id() > 0);
+    globals.set_input_method_x11_display(OsStr::new(":7"), OsStr::new("/tmp/fixture-auth"));
+    until(&|| lines() == ["ime:-:-", "ime::7:/tmp/fixture-auth"]);
+    assert!(settings.running());
+    assert_eq!(changes.get(), 3);
+    // Ordinary clients never see the privileged globals, though text-input
+    // itself is available.
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let app = server.insert_client(stream).unwrap();
+    let (at, ar) = mpsc::channel();
+    let (aout, ain) = mpsc::channel();
+    let app_thread = thread::spawn(move || app_worker(peer, ar, aout));
+    let a = wait(&main, &ain);
+    assert!(!a.saw_method && !a.saw_virtual);
+    let text_id = a.text_id;
+    let interface=wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::ZwpTextInputV3::interface();
+    let backend = server.handle().backend_handle().clone();
+    assert!(
+        backend
+            .object_for_protocol_id(app.id(), interface, text_id)
+            .is_ok()
+    );
+    // Change the persisted selection, which stops the launched child.
+    assert!(settings.set_input_method(""));
+    until(&|| !settings.running());
+    assert_eq!(changes.get(), 4);
+    globals.shutdown();
+    globals.shutdown();
+    until(&|| {
+        backend
+            .object_for_protocol_id(app.id(), interface, text_id)
+            .is_err()
+    });
+    // A native client may still be connected, but its IME resources are
+    // retired and future globals no longer advertised.
+    at.send(AppCommand::Exit).unwrap();
+    app_thread.join().unwrap();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    server.insert_client(stream).unwrap();
+    let (answer, read) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, queue) = registry_queue_init::<Events>(&conn).unwrap();
+        let qh = queue.handle();
+        let visible = globals
+            .bind::<text_manager::ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+            .is_ok();
+        answer.send(visible).unwrap();
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    let visible = loop {
+        if let Ok(v) = read.try_recv() {
+            break v;
+        }
+        assert!(Instant::now() < until);
+        main.event_loop().dispatch().unwrap();
+    };
+    assert!(!visible);
+    worker.join().unwrap();
 }

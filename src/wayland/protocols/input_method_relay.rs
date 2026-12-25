@@ -24,11 +24,11 @@ use crate::{
     },
     render::output_scheduler::monotonic_now,
     scene::node::NodeRef,
-    wayland::server::Server,
+    wayland::{resource_reference::ResourceReference, server::Server},
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     rc::{Rc, Weak},
 };
@@ -112,6 +112,8 @@ pub trait TextInput {
 pub struct InputMethodManager {
     this: Weak<Self>,
     server: Weak<Server<ProtocolState>>,
+    closed: Cell<bool>,
+    resources: RefCell<HashMap<ObjectId, ResourceReference>>,
     dispatcher: SurfaceDispatcher,
     popup_layer: RefCell<Option<NodeRef>>,
     placement_area: RefCell<Option<Rc<dyn Fn(Rect) -> Rect>>>,
@@ -140,6 +142,8 @@ impl InputMethodManager {
         let manager = Rc::new_cyclic(|weak| Self {
             this: weak.clone(),
             server: Rc::downgrade(server),
+            closed: Cell::new(false),
+            resources: RefCell::default(),
             dispatcher,
             popup_layer: RefCell::default(),
             placement_area: RefCell::default(),
@@ -171,6 +175,54 @@ impl InputMethodManager {
             })));
         Ok(manager)
     }
+    pub(super) fn register_resource<R: Resource>(&self, resource: &R) {
+        self.resources
+            .borrow_mut()
+            .insert(resource.id(), ResourceReference::new(resource));
+    }
+    pub(super) fn forget_resource(&self, id: &ObjectId) {
+        self.resources.borrow_mut().remove(id);
+    }
+    pub(super) fn retired(&self) -> bool {
+        self.closed.get() && self.resources.borrow().is_empty()
+    }
+    pub fn shutdown(&self) {
+        let was_usable = self.usable();
+        if self.closed.replace(true) {
+            return;
+        }
+        // Source disables the filter and detaches seat observers before
+        // destroying any native resources. Do not deliver input into an
+        // already stopped shell.
+        self.seat.set_input_method_filter(None);
+        if let Some(id) = self.observer.take() {
+            self.seat.remove_observer(id);
+        }
+        self.active.borrow_mut().take();
+        let down = self.forwarded.borrow_mut().reset_context();
+        if was_usable {
+            for key in down {
+                self.seat
+                    .dispatch_key_to_clients(monotonic_now(), key, false);
+            }
+        }
+        let snapshot = self
+            .resources
+            .borrow()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for reference in snapshot {
+            if let (Some(id), Some(backend)) = (reference.get(), reference.backend()) {
+                let _ = backend.destroy_object::<ProtocolState>(&id);
+            }
+        }
+        // Native destroyed callbacks remove their own resources. A relay
+        // with no bound clients can retire immediately.
+        if let Some(server) = self.server.upgrade() {
+            let _ = server.with_state_mut(|state| state.prune_retired_text_input_managers());
+        }
+    }
     pub fn seat(&self) -> &Rc<Seat> {
         &self.seat
     }
@@ -181,7 +233,8 @@ impl InputMethodManager {
         self.surfaces.resource_for_surface(id)
     }
     pub(super) fn usable(&self) -> bool {
-        !self.seat.was_shutdown()
+        !self.closed.get()
+            && !self.seat.was_shutdown()
             && self.seat.focused_surface().is_some()
             && !self
                 .seat
@@ -606,9 +659,11 @@ impl SeatObserver for InputMethodManager {
 }
 impl Drop for InputMethodManager {
     fn drop(&mut self) {
-        self.seat.set_input_method_filter(None);
-        if let Some(id) = self.observer.take() {
-            self.seat.remove_observer(id);
-        }
+        self.shutdown();
+    }
+}
+impl ProtocolState {
+    pub(super) fn prune_retired_text_input_managers(&mut self) {
+        self.text_input_managers.retain(|_, relay| !relay.retired());
     }
 }

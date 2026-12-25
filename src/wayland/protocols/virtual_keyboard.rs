@@ -169,14 +169,17 @@ impl GlobalDispatch<manager::ZwpVirtualKeyboardManagerV1, ManagerData> for Proto
         (data.authorize)(&client) || (data.typists)(&client)
     }
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         display: &DisplayHandle,
         client: &Client,
         r: New<manager::ZwpVirtualKeyboardManagerV1>,
         data: &ManagerData,
         init: &mut DataInit<'_, Self>,
     ) {
-        init.init(r, data.clone());
+        let r = init.init(r, data.clone());
+        if let Some(relay) = state.text_input_managers.get(&data.id) {
+            relay.register_resource(&r);
+        }
         if !(data.authorize)(client) && !(data.typists)(client) {
             client.kill(
                 display,
@@ -221,10 +224,22 @@ impl Dispatch<manager::ZwpVirtualKeyboardManagerV1, ManagerData> for ProtocolSta
             return;
         }
         let native = init.init(id, data.clone());
+        relay.register_resource(&native);
         state.native_virtual_keyboards.insert(
             native.id(),
             Rc::new(RefCell::new(VirtualKeyboard::new(typist))),
         );
+    }
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        r: &manager::ZwpVirtualKeyboardManagerV1,
+        data: &ManagerData,
+    ) {
+        if let Some(relay) = state.text_input_managers.get(&data.id) {
+            relay.forget_resource(&r.id());
+        }
+        state.prune_retired_text_input_managers();
     }
 }
 impl Dispatch<keyboard::ZwpVirtualKeyboardV1, ManagerData> for ProtocolState {
@@ -283,7 +298,9 @@ impl Dispatch<keyboard::ZwpVirtualKeyboardV1, ManagerData> for ProtocolState {
         if let Some(v) = state.native_virtual_keyboards.remove(&r.id()) {
             if let Some(relay) = state.text_input_managers.get(&data.id) {
                 v.borrow_mut().release(relay.seat(), monotonic_now());
+                relay.forget_resource(&r.id());
             }
         }
+        state.prune_retired_text_input_managers();
     }
 }

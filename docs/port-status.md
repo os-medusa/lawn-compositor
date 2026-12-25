@@ -1962,3 +1962,17 @@ explicitly registered in tests with native client identities. Actual
 production ProtocolGlobals registration and session/launcher policy wiring,
 shell text input/embedded GPUI host, and real desktop IME validation remain
 separate; no real IME processes were launched.
+
+## Stage 136 — InputMethod ProtocolGlobals ownership and launcher wiring
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocol_globals.cpp/.h (input-method registration, start, X11 display, scene change and shutdown) | src/wayland/input_method_globals.rs | Source registration of all four native globals, launcher gate identity as the privileged authorizer and supplied security typist policy, actual popup layer/placement callback, settings running and command signals, optional initial override, process environment scrub, start-once, X11 restart guard, scene-change forwarding and orderly shutdown. Reuses existing Toolkit Process, timers, signal and Settings, no additional backend. |
+| src/wayland/protocols/input_method.cpp/.h (native resource retirement) | src/wayland/protocols/input_method_relay.rs and native dispatch adapters | Complete per-relay native manager/text/method/popup/grab/keyboard resource tracking, remove on native destruction, disable Seat filter and observer, release held forwarded keys and retire all remaining native resources on shutdown; closed relay entries pruned after last actual resource destruction. |
+| tests/input_method_launcher_test.cpp; tests/input_method_protocol_test.cpp | tests/input_method_native.rs | Isolated actual launched test executable obtains its two privileged native globals through the private inherited Wayland connection, reports native registry access, settings running signal and override, current X11 environment restart, untrusted ordinary app cannot see privileged globals, persisted selection stops process, shutdown retires actual bound native text resource and removes globals. |
+
+Session D-Bus settings export remains pending the unavailable pinned
+Toolkit D-Bus dependencies. The input-method portion of ProtocolGlobals is
+ready for the future full production compositor host registration; other
+ProtocolGlobals responsibilities and the embedded shell text bridge are
+separate. No real IME, X11 server or desktop session is touched in tests.
