@@ -2806,3 +2806,14 @@ separate runtime integration work.
 This covers wire behavior, not a completed compositor executable. The
 fixture intentionally creates existing production modules, without a
 public listening socket, desktop shell or physical DRM.
+
+## Stage 205 — Virtual DisplayRuntime discovery and initialization
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (discover, initialize: no DRM branch) | src/display/display_runtime.rs | Native model discovery preserves virtual port and persistent identity, connector topology, preferred/current/native modes, alternatives and timing keys, source capabilities, 1-based initial generation and revision, logical layout with rightward placements. Existing DisplayIdentity, DisplayManager and InputManager handle identity assignment, publication and pointer topology. |
+| Source virtual display model and initial applied topology | tests/display_runtime.rs | Exact virtual IDs/keys, current and alternative mode metadata, identity reuse under reordered output models and resolution change, 1.5× two-output logical topology and pointer bounds, consistent manager/SurfaceHierarchy views. |
+
+This ports only the virtual discovery/initialization branch. Native DRM
+discovery, the full source DisplayRuntime transaction orchestrator and
+CompositorShell startup remain separate work.

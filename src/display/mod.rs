@@ -7,6 +7,7 @@ pub mod display_identity;
 pub mod display_layout;
 pub mod display_manager;
 pub mod display_preferences;
+pub mod display_runtime;
 pub mod display_topology_coordinator;
 pub mod display_transform;
 pub mod display_types;
