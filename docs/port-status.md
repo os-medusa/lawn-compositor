@@ -3164,3 +3164,14 @@ activation/reprobe remain pending.
 The runtime policy is ready to be attached to the higher-level display delegate;
 native output/global publication, fallback recovery and Night Light owner
 remain pending.
+
+## Stage 237 — Source applied native output publication
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_runtime.cpp (publish, updateLitViews, updateOutputColorModes) | src/display/native_output_publisher.rs | Apply physical current modes and source logical/native geometry/scale/rotation, source primary single-route direct scanout flag, output color from actual effective HDR and common encoding for clones, unlit logical views from power policy. Reuse native output globals, only publish first destination per logical clone, remove disabled globals except recovery baseline/unpublished state; preserve stable existing globals. |
+| Source publication callbacks to runtime | src/display/native_output_publisher.rs; src/core/native_session_runtime.rs | Source actual manager publisher, scene/WM/input topology, cursor routing, surface membership and existing SceneSync; secure session output list updates on applied display state. No publication before successful native configuration; transient Rust borrow retries outside current callback. |
+| Native publication regression | tests/drm_framebuffer.rs | Actual Mesa shared renderer/controlled native KMS, adopted Wayland registry reports two wl_output globals after grouped modeset, disabled/re-enabled output global lifecycle and retained first identity, source HDR encoding, mixed-scale and empty/unpublished baseline retains global IDs while clearing desktop. |
+
+Source rotation/startup transition capture, topology reprobe and complete
+shell runtime owner remain pending.

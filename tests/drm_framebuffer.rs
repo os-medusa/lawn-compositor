@@ -4419,10 +4419,12 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                 NativeConfigurationOptions, NativeModeChange, PreparedNativeMode,
                 configure_output_targets,
             },
+            native_exact_configuration::NativeColorPowerPolicy,
             native_initial_outputs::{
                 NativeInitialDependencies, NativeOutputDevice, PreparedNativeHead,
                 bind_initial_native_outputs,
             },
+            native_output_publisher::{NativeOutputPublisher, NativePublisherContext},
             native_scene_output::{PreparedNativeSceneOutput, SceneOutputContext},
             output_frame_binding::FrameTokens,
         },
@@ -4436,6 +4438,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         },
         scene::scene::Scene,
         session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::ProtocolState,
         wm::window_manager::WindowManager,
     };
     use lawn_toolkit::base::geometry::{Point, PointF};
@@ -4722,12 +4725,94 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             }
         }
     }
+    // Source wl_output publication is a separate phase after native
+    // configuration. Actual registry entries survive unchanged output IDs.
+    let server = ProtocolState::create_server(compositor.clone(), false).unwrap();
+    let sync = lawn_compositor::core::scene_sync::SceneSync::new(
+        compositor.clone(),
+        &server,
+        main.event_loop(),
+    );
+    let policy = Rc::new(RefCell::new(NativeColorPowerPolicy::default()));
+    let publisher = NativeOutputPublisher::new(NativePublisherContext {
+        outputs: bound.clone(),
+        manager: manager.clone(),
+        policy: policy.clone(),
+        compositor: compositor.clone(),
+        scene: scene.clone(),
+        input: input.clone(),
+        windows: windows.clone(),
+        cursor: cursor.clone(),
+        scene_sync: sync,
+        event_loop: main.event_loop().clone(),
+        server: server.clone(),
+    });
+    assert_eq!(publisher.globals(), [None, None]);
+    publisher.publish().unwrap();
+    let original_globals = publisher.globals();
+    assert!(original_globals.iter().all(Option::is_some));
+    let registry = server.with_state(|s| s.outputs.clone()).unwrap();
+    assert_eq!(
+        registry
+            .metrics(original_globals[0].unwrap())
+            .unwrap()
+            .display_id,
+        models[0].display_id
+    );
+    assert_eq!(publisher.output_global(), original_globals[0]);
+    struct RegistryState;
+    impl
+        wayland_client::Dispatch<
+            wayland_client::protocol::wl_registry::WlRegistry,
+            wayland_client::globals::GlobalListContents,
+        > for RegistryState
+    {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_registry::WlRegistry,
+            _: wayland_client::protocol::wl_registry::Event,
+            _: &wayland_client::globals::GlobalListContents,
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+    let (s, c) = UnixStream::pair().unwrap();
+    server.insert_client(s).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let connection = wayland_client::Connection::from_socket(c).unwrap();
+        let (globals, _) =
+            wayland_client::globals::registry_queue_init::<RegistryState>(&connection).unwrap();
+        tx.send(
+            globals
+                .contents()
+                .clone_list()
+                .iter()
+                .filter(|global| global.interface == "wl_output")
+                .count(),
+        )
+        .unwrap();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let advertised = loop {
+        if let Ok(count) = rx.try_recv() {
+            break count;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        server.dispatch(std::time::Duration::ZERO).unwrap();
+        server.flush().unwrap();
+        std::thread::yield_now();
+    };
+    peer.join().unwrap();
+    assert_eq!(advertised, 2);
     assert!(native_scanout_formats(&manager, &bound).is_empty());
     let mut single = applied.clone();
     single.revision += 1;
     single.logical_displays.truncate(1);
     single.placements.clear();
     assert!(manager.install_applied(single.clone(), None));
+    assert_eq!(publisher.globals(), [original_globals[0], None]);
     assert_eq!(
         native_scanout_formats(&manager, &bound),
         bound.heads[0].config.borrow().scanout.planes[0].formats
@@ -4738,6 +4823,11 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         .update(|d| d.set_hdr_metadata(Some(9)))
         .unwrap();
     assert!(native_scanout_formats(&manager, &bound).is_empty());
+    publisher.publish().unwrap();
+    assert_eq!(
+        bound.models()[0].color_description.transfer,
+        lawn_compositor::render::color_description::ColorTransfer::Pq
+    );
     bound.heads[0]
         .output
         .runtime
@@ -4746,6 +4836,13 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     let mut applied = applied;
     applied.revision = single.revision + 1;
     assert!(manager.install_applied(applied.clone(), None));
+    let restored_globals = publisher.globals();
+    assert_eq!(restored_globals[0], original_globals[0]);
+    assert_ne!(restored_globals[1], original_globals[1]);
+    assert_eq!(
+        bound.models()[0].color_description.transfer,
+        lawn_compositor::render::color_description::ColorTransfer::Srgb
+    );
     // Source router maps the second head's logical position to native pixels,
     // and the first head is hidden while the second receives the image.
     bound
@@ -4766,6 +4863,18 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(manager.install_applied(mixed, None));
     assert!(!bound.update_cursor_targets(&manager, &cursor));
     assert!(!cursor.is_hardware());
+    let mut baseline = manager.applied().unwrap();
+    baseline.revision += 1;
+    baseline.logical_displays.clear();
+    baseline.placements.clear();
+    assert!(manager.install_applied(baseline, None));
+    assert_eq!(publisher.globals(), restored_globals);
+    manager.clear_applied(manager.hardware().unwrap().topology_generation);
+    assert_eq!(publisher.globals(), restored_globals);
+    assert_eq!(publisher.output_global(), None);
+    assert!(input.topology().is_empty());
+    assert_eq!(scene.size(), Size::default());
+    assert!(publisher.take_error().is_none());
     // Source scene callbacks schedule every output; seat disable first
     // stops native outputs before the provider acknowledgement.
     let requests = bound

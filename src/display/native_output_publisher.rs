@@ -1,0 +1,348 @@
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+//! Source DisplayRuntime::publish, updateLitViews and updateOutputColorModes.
+//! Wayland output globals follow the applied native result, retaining each
+//! native global through an unpublished/empty recovery baseline.
+use super::{
+    display_manager::DisplayManager,
+    display_types::{DisplayId, DisplayRotation},
+    native_exact_configuration::NativeColorPowerPolicy,
+    native_initial_outputs::NativeInitialOutputs,
+};
+use crate::{
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        output::{OutputTransform, OutputView},
+    },
+    core::scene_sync::SceneSync,
+    cursor::cursor::Cursor,
+    input::input_manager::InputManager,
+    render::color_description::{
+        ColorDescription, ColorPrimaries, ColorTransfer, common_output_encoding,
+    },
+    scene::scene::Scene,
+    wayland::{
+        protocols::{ProtocolState, wl_output::OutputId},
+        server::Server,
+    },
+    wm::window_manager::WindowManager,
+};
+use lawn_toolkit::base::{
+    auto_reset::ScopeGuard,
+    event_loop::EventLoop,
+    geometry::{Rect, Size},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    io,
+    rc::{Rc, Weak},
+};
+
+pub struct NativePublisherContext {
+    pub outputs: Rc<NativeInitialOutputs>,
+    pub manager: Rc<DisplayManager>,
+    pub policy: Rc<RefCell<NativeColorPowerPolicy>>,
+    pub compositor: SurfaceDispatcher,
+    pub scene: Rc<Scene>,
+    pub input: Rc<InputManager>,
+    pub windows: Rc<WindowManager>,
+    pub cursor: Rc<Cursor>,
+    pub scene_sync: Rc<SceneSync>,
+    pub event_loop: Rc<EventLoop>,
+    pub server: Rc<Server<ProtocolState>>,
+}
+pub struct NativeOutputPublisher {
+    this: Weak<Self>,
+    outputs: Rc<NativeInitialOutputs>,
+    manager: Rc<DisplayManager>,
+    policy: Rc<RefCell<NativeColorPowerPolicy>>,
+    compositor: SurfaceDispatcher,
+    scene: Rc<Scene>,
+    input: Rc<InputManager>,
+    windows: Rc<WindowManager>,
+    cursor: Rc<Cursor>,
+    scene_sync: Rc<SceneSync>,
+    event_loop: Rc<EventLoop>,
+    server: Weak<Server<ProtocolState>>,
+    globals: RefCell<Vec<Option<OutputId>>>,
+    primary_global: Cell<Option<OutputId>>,
+    pending: Cell<bool>,
+    last_error: RefCell<Option<io::Error>>,
+}
+impl NativeOutputPublisher {
+    /// Install after native heads exist; caller publishes the first successful
+    /// applied KMS configuration, not uninitialized output targets.
+    pub fn new(d: NativePublisherContext) -> Rc<Self> {
+        let count = d.outputs.heads.len();
+        let this = Rc::new_cyclic(|weak| Self {
+            this: weak.clone(),
+            outputs: d.outputs,
+            manager: d.manager,
+            policy: d.policy,
+            compositor: d.compositor,
+            scene: d.scene,
+            input: d.input,
+            windows: d.windows,
+            cursor: d.cursor,
+            scene_sync: d.scene_sync,
+            event_loop: d.event_loop,
+            server: Rc::downgrade(&d.server),
+            globals: RefCell::new(vec![None; count]),
+            primary_global: Cell::new(None),
+            pending: Cell::new(false),
+            last_error: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&this);
+        this.manager.set_publisher(Some(Rc::new(move || {
+            if let Some(this) = weak.upgrade() {
+                this.request_publish();
+            }
+        })));
+        this
+    }
+    pub fn globals(&self) -> Vec<Option<OutputId>> {
+        self.globals.borrow().clone()
+    }
+    pub fn output_global(&self) -> Option<OutputId> {
+        self.primary_global.get()
+    }
+    pub fn take_error(&self) -> Option<io::Error> {
+        self.last_error.borrow_mut().take()
+    }
+    fn request_publish(&self) {
+        match self.publish() {
+            Ok(()) => {
+                self.last_error.replace(None);
+            }
+            Err(error) => {
+                let retry = error.kind() == io::ErrorKind::WouldBlock;
+                self.last_error.replace(Some(error));
+                if retry && !self.pending.replace(true) {
+                    let weak = self.this.clone();
+                    self.event_loop.post(move |_| {
+                        if let Some(this) = weak.upgrade() {
+                            this.pending.set(false);
+                            this.request_publish();
+                        }
+                    });
+                }
+            }
+        }
+    }
+    pub fn publish(&self) -> io::Result<()> {
+        let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+        if !self.compositor.can_mutate_now() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let (registry, resources) =
+            server.with_state(|state| (state.outputs.clone(), state.surface_resources.clone()))?;
+        let applied = self.manager.applied();
+        let policy = self
+            .policy
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let unlit = applied.as_ref().map_or_else(Vec::new, |applied| {
+            applied
+                .logical_displays
+                .iter()
+                .filter(|logical| {
+                    logical
+                        .destinations
+                        .iter()
+                        .all(|id| policy.powered_off.contains(id))
+                })
+                .map(|logical| logical.id.value().to_owned())
+                .collect()
+        });
+        drop(policy);
+        let mut models = self.outputs.models();
+        let colors = self
+            .outputs
+            .heads
+            .iter()
+            .map(|head| {
+                head.output.runtime.inspect(|driver| {
+                    if applied.is_some() && driver.hdr_active() {
+                        let peak = head
+                            .output
+                            .native_hdr
+                            .as_ref()
+                            .map_or(1000., |hdr| hdr.peak_luminance);
+                        ColorDescription {
+                            primaries: ColorPrimaries::Bt2020,
+                            transfer: ColorTransfer::Pq,
+                            mastering_max: peak as u32,
+                            reference_white: (driver.requested_reference_white() as f32).min(peak)
+                                as u32,
+                            ..Default::default()
+                        }
+                    } else {
+                        ColorDescription::default()
+                    }
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.compositor.mutate(|tree| tree.set_unlit_views(unlit))?;
+        self.scene_sync.set_updating_output(true);
+        let _publishing = ScopeGuard::new(|| self.scene_sync.set_updating_output(false));
+        // Source updateOutputColorModes precedes layout changes. The one
+        // cloned logical global reports the encoding common to all heads.
+        for index in 0..models.len() {
+            let mut color = colors[index];
+            if let Some(applied) = &applied {
+                if let Some(logical) = applied.logical_displays.iter().find(|logical| {
+                    logical.destinations.len() > 1
+                        && logical.destinations[0].value() == models[index].display_id
+                }) {
+                    for id in &logical.destinations {
+                        let next = models
+                            .iter()
+                            .position(|m| m.display_id == id.value())
+                            .map_or(ColorDescription::default(), |i| colors[i]);
+                        color = common_output_encoding(color, next);
+                    }
+                }
+            }
+            if models[index].color_description != color {
+                models[index].color_description = color;
+                self.outputs.heads[index]
+                    .output
+                    .binding
+                    .replace_model(models[index].clone())?;
+                if let Some(global) = self.globals.borrow()[index] {
+                    registry.update(&server, global, models[index].clone());
+                }
+            }
+        }
+        let Some(applied) = applied else {
+            // Source unpublished is not removed: keep native globals until
+            // reprobe replaces them, but the desktop and cursor go dark.
+            self.primary_global.set(None);
+            self.compositor.mutate(|tree| {
+                tree.set_output_views(Vec::new());
+                self.input.set_topology(tree, &[], Rect::default());
+                self.windows.set_output_bounds(tree, Rect::default());
+            })?;
+            self.scene.set_size(Size::default());
+            self.cursor.set_sink(None);
+            self.outputs.cursor_router.set_targets(Vec::new());
+            return Ok(());
+        };
+        let baseline = applied.logical_displays.is_empty();
+        let mut views = Vec::new();
+        let mut topology = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut desktop = Rect::default();
+        let mut globals = self.globals.borrow().clone();
+        for (index, model) in models.iter_mut().enumerate() {
+            let destination = DisplayId::new(&model.display_id);
+            if let Some(mode) = applied
+                .physical_displays
+                .iter()
+                .find(|p| p.session_id == destination)
+                .and_then(|p| p.current_mode.as_ref())
+            {
+                model.pixel_size = mode.pixel_size;
+                model.refresh_milli_hz = mode.refresh_millihz;
+                model.preferred = mode.preferred;
+            }
+            let logical = applied
+                .logical_displays
+                .iter()
+                .find(|l| l.has_destination(&destination));
+            let published = logical.is_some_and(|l| l.destinations.first() == Some(&destination));
+            let direct = logical.is_some_and(|l| {
+                published
+                    && l.primary
+                    && applied.logical_displays.len() == 1
+                    && l.destinations.len() == 1
+            });
+            self.outputs.heads[index]
+                .output
+                .runtime
+                .update(|driver| driver.set_direct_scanout(direct))?;
+            if !published && !baseline {
+                if let Some(global) = globals[index].take() {
+                    registry.remove(&server.handle(), global)?;
+                    self.globals.borrow_mut()[index] = None;
+                }
+            }
+            if let Some(logical) = logical {
+                model.logical_extent = logical.bounds.size();
+                model.position = logical.bounds.top_left();
+                model.scale = logical.scale;
+                model.transform = match logical.rotation {
+                    DisplayRotation::Rotate90 => OutputTransform::Rotate90,
+                    DisplayRotation::Rotate180 => OutputTransform::Rotate180,
+                    DisplayRotation::Rotate270 => OutputTransform::Rotate270,
+                    _ => OutputTransform::Normal,
+                };
+                let mapping = self.manager.mapping_for(&destination).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing native output mapping")
+                })?;
+                model.render_scale = mapping.render_scale;
+                model.native_content_rect = mapping.native_content;
+                if seen.insert(logical.id.clone()) {
+                    views.push(OutputView {
+                        id: logical.id.value().into(),
+                        bounds: logical.bounds,
+                        scale: logical.scale,
+                        wayland_name: model.name.clone(),
+                    });
+                    topology.push(logical.bounds);
+                }
+                desktop = desktop.united(logical.bounds);
+                if published {
+                    let global = *globals[index].get_or_insert_with(|| {
+                        registry.create(&server.handle(), model.clone(), &self.event_loop)
+                    });
+                    self.globals.borrow_mut()[index] = Some(global);
+                    registry.update(&server, global, model.clone());
+                }
+            }
+            self.outputs.heads[index]
+                .output
+                .binding
+                .replace_model(model.clone())?;
+        }
+        self.primary_global
+            .set(globals.iter().flatten().next().copied());
+        self.globals.replace(globals.clone());
+        let primary = applied
+            .logical_displays
+            .iter()
+            .find(|l| l.primary)
+            .map_or(Rect::default(), |l| l.bounds);
+        self.compositor.mutate(|tree| {
+            tree.set_output_views(views);
+            self.input.set_topology(tree, &topology, primary);
+            self.windows.set_output_bounds(tree, desktop);
+        })?;
+        self.scene.set_size(desktop.size());
+        self.outputs
+            .update_cursor_targets(&self.manager, &self.cursor);
+        self.scene_sync
+            .set_output_globals(globals.iter().flatten().copied().collect());
+        self.scene_sync.set_updating_output(false);
+        for global in globals.into_iter().flatten() {
+            registry.update_membership(global, &self.compositor, &resources);
+        }
+        Ok(())
+    }
+}
+impl Drop for NativeOutputPublisher {
+    fn drop(&mut self) {
+        self.manager.set_publisher(None);
+        self.cursor.set_sink(None);
+        self.outputs.cursor_router.set_targets(Vec::new());
+        self.scene_sync.set_output_globals(Vec::new());
+        if let Some(server) = self.server.upgrade() {
+            if let Ok(registry) = server.with_state(|s| s.outputs.clone()) {
+                for global in self.globals.get_mut().drain(..).flatten() {
+                    let _ = registry.remove(&server.handle(), global);
+                }
+            }
+        }
+    }
+}

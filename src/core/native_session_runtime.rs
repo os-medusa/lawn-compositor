@@ -101,6 +101,22 @@ impl NativeSessionRuntime {
             }
         });
         this.subscriptions.borrow_mut().push(seat_change);
+        let weak = Rc::downgrade(&this);
+        let secure_outputs = this.context.manager.displays_changed.connect(move |_| {
+            if let Some(this) = weak.upgrade() {
+                let session = this.context.session.clone();
+                let applied = this.context.manager.applied();
+                this.context.compositor.mutate_when_idle(move |tree| {
+                    if let Some(applied) = applied {
+                        session.set_display_configuration_in_tree(tree, &applied);
+                    } else {
+                        session.set_outputs_in_tree(tree, Vec::new());
+                    }
+                });
+            }
+        });
+        this.subscriptions.borrow_mut().push(secure_outputs);
+
         for head in &this.outputs.heads {
             let weak = Rc::downgrade(&this);
             let secure = head
