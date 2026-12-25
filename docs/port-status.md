@@ -2152,3 +2152,14 @@ trash or performs a destructive operation.
 
 The runtime consumers DockModel, task manager and native views remain
 separate; tests exercise the actual manager and hierarchy without a desktop.
+
+## Stage 153 — Source RegistryApplications and process info
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/common/applications.cpp/.h | src/shell/common/applications.rs | Original application source interface, actual Toolkit ApplicationRegistry and icon cache, locale-sorted no-runner installed bundle inclusion, native icon watches to depth three, 200ms reload debounce and weak subscriptions. The existing registry handles desktop entries and bundle resolution. |
+| src/shell/common/process_info.cpp/.h | src/shell/common/process_info.rs | Original procfs argv script-interpreter selection (including -c/-e/-m exclusion), executable basename, last closing-parenthesis parent PID parse and missing process defaults. Converts non-UTF8 argv to lossy text at the text-only interface. |
+| tests/shell/shell_common_test.cpp (RegistryApplications case), source process helpers | tests/registry_applications.rs; tests/process_info.rs | Original installed bundles without runner and with runner without duplication, genuine nested icon watcher/reload, script and parent PID parsing with isolated synthetic procfs files. |
+
+TaskManager grouping is a separate integration. The tests use temporary
+registry entries, icon trees and synthetic process data.

@@ -407,8 +407,8 @@ src/shell/common/app_launcher.cpp	pending	-
 src/shell/common/app_launcher.h	pending	-
 src/shell/common/application_badges.cpp	pending	-
 src/shell/common/application_badges.h	pending	-
-src/shell/common/applications.cpp	pending	-
-src/shell/common/applications.h	pending	-
+src/shell/common/applications.cpp	ported	src/shell/common/applications.rs — actual Toolkit registry wrapper, no-runner bundles and icon watches
+src/shell/common/applications.h	ported	src/shell/common/applications.rs — actual Toolkit registry wrapper, no-runner bundles and icon watches
 src/shell/common/count_badge.cpp	pending	-
 src/shell/common/count_badge.h	pending	-
 src/shell/common/file_theme_icon.cpp	pending	-
@@ -419,8 +419,8 @@ src/shell/common/list_model.h	pending	-
 src/shell/common/mime_icons.cpp	pending	-
 src/shell/common/mime_icons.h	pending	-
 src/shell/common/pending_calls.h	pending	-
-src/shell/common/process_info.cpp	pending	-
-src/shell/common/process_info.h	pending	-
+src/shell/common/process_info.cpp	ported	src/shell/common/process_info.rs — source procfs command and parent process extraction
+src/shell/common/process_info.h	ported	src/shell/common/process_info.rs — source procfs command and parent process extraction
 src/shell/common/running_applications.cpp	pending	-
 src/shell/common/running_applications.h	pending	-
 src/shell/common/sender_filter.h	pending	-
@@ -1063,7 +1063,7 @@ tests/shell/notification_service_test.cpp	pending	-
 tests/shell/notification_view_test.cpp	pending	-
 tests/shell/screenshot_test.cpp	pending	-
 tests/shell/secret_prompts_test.cpp	pending	-
-tests/shell/shell_common_test.cpp	pending	-
+tests/shell/shell_common_test.cpp	partial	tests/registry_applications.rs — original no-runner bundle case; other common services pending
 tests/shell/shell_components_test.cpp	partial	tests/dock_presentation.rs — source standalone leaving-icon, final removal notification and new reveal timing, actual frame registry drag/resize; concrete shell component view integration pending
 tests/shell/shell_style_components_test.cpp	partial	tests/dock_material.rs — Dock Look and classic material subset; other component views pending
 tests/shell/shell_style_test.cpp	ported	tests/shell_style.rs — all seven original source test cases and additional exact quantization/media/path/generation
