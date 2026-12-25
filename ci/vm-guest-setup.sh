@@ -6,7 +6,7 @@ fail() {
     code=$?
     trap - ERR
     echo "LAWN_VM_FAIL setup exit=$code"
-    journalctl -u lawn-vm-probe.service --no-pager || true
+    journalctl -u lawn-vm-probe.service --no-pager -o cat || true
     systemctl poweroff --no-block || true
     exit "$code"
 }
@@ -35,10 +35,10 @@ systemctl stop getty@tty1.service || true
 chvt 1
 systemctl daemon-reload
 if systemctl start lawn-vm-probe.service; then
-    journalctl -u lawn-vm-probe.service --no-pager
+    journalctl -u lawn-vm-probe.service --no-pager -o cat
     echo LAWN_VM_PASS
 else
-    journalctl -u lawn-vm-probe.service --no-pager
+    journalctl -u lawn-vm-probe.service --no-pager -o cat
     echo LAWN_VM_FAIL
 fi
 systemctl poweroff --no-block

@@ -58,6 +58,8 @@ Environment=HOME=/home/lawn-smoke
 Environment=LIBSEAT_BACKEND=seatd
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 StandardInput=tty-force
+StandardOutput=journal
+StandardError=journal
 TTYPath=/dev/tty1
 TTYReset=yes
 TimeoutStartSec=120
@@ -83,6 +85,7 @@ data = {
     "write_files": [
         file("/usr/local/bin/lawn-vm-setup", (root / "ci/vm-guest-setup.sh").read_text(), "0755"),
         file("/usr/local/bin/lawn-vm-probe", (root / "ci/vm-guest-probe.sh").read_text(), "0755"),
+        file("/usr/local/bin/lawn-vm-client-trace", (root / "ci/vm-client-trace.py").read_text(), "0755"),
         file("/etc/systemd/system/lawn-vm-probe.service", unit, "0644"),
     ],
     "runcmd": [["/usr/local/bin/lawn-vm-setup"]],

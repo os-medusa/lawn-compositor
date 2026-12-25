@@ -23,6 +23,7 @@ report() { local name=$1; shift; "$@" 2>&1 | tee "$LAWN_EVIDENCE_DIR/$name.log";
     git -C "$LAWN_TOOLKIT_CHECKOUT" rev-parse "${LAWN_TOOLKIT_REV:-6e6d8d84eb244cd2f2b67abc627f556a378a10b1}^{tree}"
     dpkg-query -W
 } > "$LAWN_EVIDENCE_DIR/build-inputs.txt"
+report vm-trace-parser python3 ci/vm-client-trace.py --self-test
 report format cargo fmt --check
 report check cargo_run check --locked --all-targets
 report tests cargo_run test --locked --all-targets --no-fail-fast
