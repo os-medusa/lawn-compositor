@@ -2521,3 +2521,14 @@ The native hardware display manager, layout/validation/configuration
 coordinator, IPC and actual DRM multi-output/mirror presentation are not
 implemented by these source types. The compositor startup and authenticated
 session remain incomplete.
+
+## Stage 183 — DisplayLayout and extended configuration validation
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/display_layout.h/.cpp | src/display/display_layout.rs | Same placement adjacency graph, normalized shared-edge offsets, breadth-first primary reroot, negative coordinates, count/range/disconnect/overlap errors and affected IDs. Intermediate coordinates are widened before the original range check to avoid overflow on oversized modes. |
+| src/display/display_configuration_validator.h/.cpp | src/display/display_configuration_validator.rs | Original snapshot and revision gates, valid mode timing identity, scale/rotation capability, reference white range, enabled primary, distinct supported mirror members, per-source logical rotated pixels with existing OutputScale, original layout resolver. Unknown enum integers cannot construct Rust typed requests; IPC must map rejected raw rotation/edge to the source error code. |
+| tests/display_layout_test.cpp, tests/display_configuration_validator_test.cpp | tests/display_layout.rs; tests/display_configuration_validator.rs | All source scenarios, plus bounded extreme geometry, capability/color validation and primary mirror destination rejection. |
+
+The configuration controller and hardware test/commit/rollback remain
+separate source modules. No live physical display changes have been made.

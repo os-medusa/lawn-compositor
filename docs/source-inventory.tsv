@@ -184,14 +184,14 @@ src/display/callback_native_display_delegate.cpp	pending	-
 src/display/callback_native_display_delegate.h	pending	-
 src/display/display_configuration_controller.cpp	pending	-
 src/display/display_configuration_controller.h	pending	-
-src/display/display_configuration_validator.cpp	pending	-
-src/display/display_configuration_validator.h	pending	-
+src/display/display_configuration_validator.cpp	ported	src/display/display_configuration_validator.rs — hardware/revision, modes, source scale/rotation/color/mirror and layout validation; typed enums reject invalid raw discriminants before creation, IPC boundary pending
+src/display/display_configuration_validator.h	ported	src/display/display_configuration_validator.rs — hardware/revision, modes, source scale/rotation/color/mirror and layout validation; typed enums reject invalid raw discriminants before creation, IPC boundary pending
 src/display/display_configurator.cpp	pending	-
 src/display/display_configurator.h	pending	-
 src/display/display_identity.cpp	pending	-
 src/display/display_identity.h	pending	-
-src/display/display_layout.cpp	pending	-
-src/display/display_layout.h	pending	-
+src/display/display_layout.cpp	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
+src/display/display_layout.h	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
 src/display/display_manager.cpp	pending	-
 src/display/display_manager.h	pending	-
 src/display/display_preferences.cpp	pending	-
@@ -918,8 +918,8 @@ tests/desk_switch_pixel_test.cpp	pending	-
 tests/desks_test.cpp	partial	tests/wm_activation.rs — inactive-desk activation eligibility and MRU deprioritization; actual desktop manager pending
 tests/display_config_service_test.cpp	pending	-
 tests/display_configuration_controller_test.cpp	pending	-
-tests/display_configuration_validator_test.cpp	pending	-
-tests/display_layout_test.cpp	pending	-
+tests/display_configuration_validator_test.cpp	ported	tests/display_configuration_validator.rs — mixed scale/rotation, stale/unknown/mode/disabled, raw enum rejection, different-mode mirror and property validation
+tests/display_layout_test.cpp	ported	tests/display_layout.rs — original negative coordinates/clamping, reroot, cycles/missing/overlap, single output and oversized safe rejection
 tests/display_manager_test.cpp	pending	-
 tests/display_preferences_test.cpp	pending	-
 tests/display_runtime_test.cpp	pending	-
