@@ -3291,3 +3291,23 @@ addition/removal of DRM devices are next. Physical GPU remains unverified.
 Native current-device connector changes are integrated; auto addition and
 removal of separate DRM devices, further route alternatives, full desktop
 startup, and physical GPU test remain pending.
+
+## Stage 256 — First parallel source module integration
+
+Six independently developed source-faithful slices (Astra workers), merged
+into the same pinned Rust checkout and checked together before publication.
+
+| Source | Rust | Status / tested boundary |
+|---|---|---|
+| src/accelerators, input/keyboard_settings | src/accelerators; src/input/keyboard_settings.rs | Original XKB positional identity, manager priority, tables, configuration/history, menu shortcuts, hot corners and keyboard settings D-Bus; 50 targeted tests. Production controller, physical filter and owner installation remain separate. |
+| src/wm/desks, scene/desk_switch_node | src/wm/desks; src/scene/desk_switch_node.rs | Source desk identities, transient-root/window ordering and activation, preferences, swipe/snapshot animations; 19 desk + 16 animation tests (actual Mesa GLES pixels). Overview/controller/gesture installation pending. |
+| src/auth | src/auth | Move-only zeroed secret, source AuthController/status/view state, login sessions, framed greetd transport on synthetic Unix socketpair and PAM mock boundary; 19 tests, no actual PAM/greetd invocation or production auth. |
+| src/session | src/session | Source ScreenSaver1, SleepLock, PowerButton, Applications1, WindowDebug1; isolated peer D-Bus, actual delay FD and output barrier, cookie owner and reply ordering. No actual privileged/system power actions or live graphical session. |
+| src/shell/clipboard; shell/common/mime_icons | src/shell/clipboard; src/shell/common/mime_icons.rs | Source MIME/text/password filters, atomic storage, clear-generation async race, native selection pipes/history, D-Bus toggle, pinned Toolkit ICU localization; 9 integrated tests. Picker rendering and live shell owner pending. |
+| src/xwayland | src/xwayland; native ProtocolState shell registry | Source runtime directory/flock, 64-bit associations, private xwayland-shell-v1, server displayfd/Xauthority/restart, selection MIME/INCR/FD lifetime, _NET_WM_ICON, FdWatch, real x11rb XFixes wire peer. 24 source unit + 4 isolated wire tests. No full XWM or actual X server launch. |
+
+The first six slices and Xwayland outgoing selection delta passed all-target
+checking and 152 combined targeted tests, before a session peer-ordering
+regression delta (verified separately on its own checkout). Full suite is
+the publication gate. Source module owners and full graphical desktop
+remain incomplete; no hardware DRM/live XWayland/real auth claim.

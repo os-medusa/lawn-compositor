@@ -21,3 +21,5 @@ pub mod shell_cursor;
 pub mod menubar;
 
 pub mod wallpaper;
+
+pub mod clipboard;

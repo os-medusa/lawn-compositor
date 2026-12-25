@@ -15,7 +15,7 @@ use zbus::object_server::Interface;
 /// Source's shared session-bus export: publish object, acquire service name,
 /// release the acquired name and object at teardown. Typed Toolkit/zbus
 /// interface handles the actual vtable, signatures and introspection.
-pub(super) struct DBusExport<I: Interface, T: 'static> {
+pub(crate) struct DBusExport<I: Interface, T: 'static> {
     connection: Connection,
     service: &'static str,
     path: &'static str,
@@ -23,7 +23,7 @@ pub(super) struct DBusExport<I: Interface, T: 'static> {
     _endpoint: LocalEndpoint<T>,
 }
 impl<I: Interface, T: 'static> DBusExport<I, T> {
-    pub(super) fn publish(
+    pub(crate) fn publish(
         state: &Rc<T>,
         ev: &Rc<EventLoop>,
         connection: Connection,
@@ -54,7 +54,7 @@ impl<I: Interface, T: 'static> DBusExport<I, T> {
             _endpoint: endpoint,
         })
     }
-    pub(super) fn emit_signal(&self, member: &str) {
+    pub(crate) fn emit_signal(&self, member: &str) {
         let _ =
             async_io::block_on(
                 self.connection
@@ -70,7 +70,7 @@ impl<I: Interface, T: 'static> Drop for DBusExport<I, T> {
         }
     }
 }
-pub(super) async fn local<T: 'static, R: Send + 'static>(
+pub(crate) async fn local<T: 'static, R: Send + 'static>(
     proxy: &LocalProxy<T>,
     action: impl FnOnce(Rc<T>) -> R + Send + 'static,
 ) -> zbus::fdo::Result<R> {
@@ -79,12 +79,12 @@ pub(super) async fn local<T: 'static, R: Send + 'static>(
         .await
         .ok_or_else(|| zbus::fdo::Error::Failed("Settings service is no longer available".into()))
 }
-pub(super) fn warn(message: impl AsRef<str>) {
+pub(crate) fn warn(message: impl AsRef<str>) {
     cf_input().log(LogLevel::Warning, |log| {
         log.append(message.as_ref());
     });
 }
-pub(super) fn persist(
+pub(crate) fn persist(
     settings: &RefCell<Settings>,
     what: &str,
     update: impl FnOnce(&mut Settings),

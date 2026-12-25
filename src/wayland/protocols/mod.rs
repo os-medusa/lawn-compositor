@@ -65,6 +65,7 @@ struct BufferBinding {
     buffer: Rc<dyn SurfaceBuffer>,
 }
 pub struct ProtocolState {
+    pub(crate) xwayland_shells: Vec<Weak<crate::xwayland::xwayland_shell::XwaylandShell>>,
     native_virtual_keyboards: HashMap<ObjectId, Rc<RefCell<virtual_keyboard::VirtualKeyboard>>>,
     native_input_methods: HashMap<ObjectId, Rc<input_method_relay::NativeMethod>>,
     native_input_popups: HashMap<ObjectId, Rc<input_method_popup::Popup>>,
@@ -172,6 +173,7 @@ impl ProtocolState {
     ) -> io::Result<Rc<Server<Self>>> {
         let guard_surfaces = surfaces.clone();
         let server = Server::new(Self {
+            xwayland_shells: Vec::new(),
             native_virtual_keyboards: HashMap::new(),
             native_input_methods: HashMap::new(),
             native_input_popups: HashMap::new(),

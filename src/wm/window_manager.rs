@@ -136,6 +136,7 @@ pub struct WindowManager {
     event_handler: OnceCell<Rc<ToplevelEventHandler>>,
     status_items: OnceCell<Rc<super::status_items::StatusItems>>,
     show_desktop: OnceCell<Rc<super::show_desktop_controller::ShowDesktopController>>,
+    desks: OnceCell<Rc<super::desks::DesksController>>,
     owned: RefCell<Vec<Rc<Window>>>,
     stacking: WindowStacking,
     frame_provider: RefCell<Option<Rc<dyn FrameProvider>>>,
@@ -191,6 +192,7 @@ impl WindowManager {
             event_handler: OnceCell::new(),
             status_items: OnceCell::new(),
             show_desktop: OnceCell::new(),
+            desks: OnceCell::new(),
             owned: RefCell::default(),
             stacking: WindowStacking::new(),
             frame_provider: RefCell::default(),
@@ -260,7 +262,16 @@ impl WindowManager {
                 ))
                 .is_ok()
         );
+        assert!(
+            manager
+                .desks
+                .set(super::desks::DesksController::new(&manager))
+                .is_ok()
+        );
         manager
+    }
+    pub fn desks(&self) -> &Rc<super::desks::DesksController> {
+        self.desks.get().unwrap()
     }
     pub fn show_desktop(&self) -> &Rc<super::show_desktop_controller::ShowDesktopController> {
         self.show_desktop.get().unwrap()
@@ -1416,6 +1427,7 @@ impl WindowManager {
                 w.set_bounds(t, bounds);
             }
         }
+        self.desks().on_window_added(t, &w);
         self.restack_scene(t);
         self.notify(t, |o, t| o.on_window_added(t, &w));
         Some(w)
@@ -1431,6 +1443,7 @@ impl WindowManager {
         self.remember_placement(t, w);
         self.stacking.remove(w);
         self.event_handler().on_window_removing(t, w);
+        self.desks().on_window_removing(t, w);
         self.clear_window_input(w);
         self.hidden_docks.borrow_mut().remove(&w.id());
         self.clear_window_output(w);
@@ -1610,6 +1623,7 @@ impl WindowHost for WindowManager {
     }
     fn on_window_stacking_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         if self.has_window(w) {
+            self.desks().update_window(t, w);
             self.stacking.insert_into_stacking_order(w, false);
             self.restack_scene(t);
             self.schedule_repaint();

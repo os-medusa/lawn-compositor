@@ -49,7 +49,7 @@ The Linux native dependencies include DRM/GBM, EGL/GLES, Wayland, xkbcommon,
 udev, libseat, libinput and fontconfig. Install the corresponding development packages
 for your distribution (for Debian, libdrm-dev, libgbm-dev, libegl-dev,
 libgles-dev, libwayland-dev, libxkbcommon-dev, libudev-dev, libseat-dev, libinput-dev,
-and libfontconfig1-dev). The libseat descriptor tests select the noop backend
+and libfontconfig1-dev and libicu-dev for the pinned Toolkit native locale). The libseat descriptor tests select the noop backend
 in an isolated subprocess, not the user's graphical seat.
 
 ```sh

@@ -12,53 +12,53 @@ protocols/gtk-shell.xml	implemented	protocols/gtk-shell.xml exact source, gtk-sh
 protocols/input-method-unstable-v2.xml	ported	protocols/input-method-unstable-v2.xml — exact source XML and generated native method, popup and grab dispatch
 protocols/virtual-keyboard-unstable-v1.xml	ported	protocols/virtual-keyboard-unstable-v1.xml — exact source XML and generated native transport
 protocols/wlr-data-control-unstable-v1.xml	implemented	protocols/wlr-data-control-unstable-v1.xml — exact original v1/v2 native scanner XML and notices
-src/accelerators/accelerator.cpp	pending	-
-src/accelerators/accelerator.h	pending	-
-src/accelerators/accelerator_actions.cpp	pending	-
-src/accelerators/accelerator_actions.h	pending	-
+src/accelerators/accelerator.cpp	partial	src/accelerators/accelerator.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator.h	partial	src/accelerators/accelerator.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_actions.cpp	partial	src/accelerators/actions.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_actions.h	partial	src/accelerators/actions.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_commands.cpp	pending	-
 src/accelerators/accelerator_commands.h	pending	-
-src/accelerators/accelerator_configuration.cpp	pending	-
-src/accelerators/accelerator_configuration.h	pending	-
+src/accelerators/accelerator_configuration.cpp	partial	src/accelerators/configuration.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_configuration.h	partial	src/accelerators/configuration.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_controller.cpp	pending	-
 src/accelerators/accelerator_controller.h	pending	-
 src/accelerators/accelerator_delegate.cpp	pending	-
 src/accelerators/accelerator_delegate.h	pending	-
 src/accelerators/accelerator_filter.cpp	pending	-
 src/accelerators/accelerator_filter.h	pending	-
-src/accelerators/accelerator_history.cpp	pending	-
-src/accelerators/accelerator_history.h	pending	-
-src/accelerators/accelerator_launchpad_state_machine.cpp	pending	-
-src/accelerators/accelerator_launchpad_state_machine.h	pending	-
-src/accelerators/accelerator_manager.cpp	pending	-
-src/accelerators/accelerator_manager.h	pending	-
-src/accelerators/accelerator_map.h	pending	-
+src/accelerators/accelerator_history.cpp	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_history.h	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_launchpad_state_machine.cpp	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_launchpad_state_machine.h	partial	src/accelerators/history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_manager.cpp	partial	src/accelerators/manager.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_manager.h	partial	src/accelerators/manager.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/accelerator_map.h	partial	src/accelerators/manager.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/accelerators/accelerator_service.cpp	pending	-
 src/accelerators/accelerator_service.h	pending	-
-src/accelerators/accelerator_table.h	pending	-
-src/accelerators/hot_corner_controller.cpp	pending	-
-src/accelerators/hot_corner_controller.h	pending	-
-src/accelerators/hot_corner_settings.cpp	pending	-
-src/accelerators/hot_corner_settings.h	pending	-
-src/accelerators/menu_shortcut.cpp	pending	-
-src/accelerators/menu_shortcut.h	pending	-
-src/auth/auth_backend.h	pending	-
-src/auth/auth_controller.cpp	pending	-
-src/auth/auth_controller.h	pending	-
+src/accelerators/accelerator_table.h	partial	src/accelerators/table.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/hot_corner_controller.cpp	partial	src/accelerators/hot_corner.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/hot_corner_controller.h	partial	src/accelerators/hot_corner.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/hot_corner_settings.cpp	partial	src/accelerators/hot_corner_settings.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/hot_corner_settings.h	partial	src/accelerators/hot_corner_settings.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/menu_shortcut.cpp	partial	src/accelerators/menu_shortcut.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/accelerators/menu_shortcut.h	partial	src/accelerators/menu_shortcut.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_backend.h	partial	src/auth/auth_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_controller.cpp	partial	src/auth/auth_controller.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_controller.h	partial	src/auth/auth_controller.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/auth/auth_helper.cpp	pending	-
-src/auth/auth_status.cpp	pending	-
-src/auth/auth_status.h	pending	-
-src/auth/auth_ui.cpp	pending	-
-src/auth/auth_ui.h	pending	-
-src/auth/auth_view.cpp	pending	-
-src/auth/auth_view.h	pending	-
-src/auth/greetd_backend.cpp	pending	-
-src/auth/greetd_backend.h	pending	-
-src/auth/login_sessions.cpp	pending	-
-src/auth/login_sessions.h	pending	-
-src/auth/pam_backend.cpp	pending	-
-src/auth/pam_backend.h	pending	-
-src/auth/secret.h	pending	-
+src/auth/auth_status.cpp	partial	src/auth/auth_status.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_status.h	partial	src/auth/auth_status.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_ui.cpp	partial	src/auth/auth_ui.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_ui.h	partial	src/auth/auth_ui.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_view.cpp	partial	src/auth/auth_view.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/auth_view.h	partial	src/auth/auth_view.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/greetd_backend.cpp	partial	src/auth/greetd_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/greetd_backend.h	partial	src/auth/greetd_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/login_sessions.cpp	partial	src/auth/login_sessions.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/login_sessions.h	partial	src/auth/login_sessions.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/pam_backend.cpp	partial	src/auth/pam_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/pam_backend.h	partial	src/auth/pam_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/auth/secret.h	partial	src/auth/secret.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/backend/drm/amdgpu_boost.cpp	ported	src/backend/drm/amdgpu_boost.rs — source Performance/session/sleep gates, native Toolkit timer, blocking worker, libdrm AMDGPU context and fan-family exclusion; runtime wiring and physical GPU unverified
 src/backend/drm/amdgpu_boost.h	ported	src/backend/drm/amdgpu_boost.rs — source Performance/session/sleep gates, native Toolkit timer, blocking worker, libdrm AMDGPU context and fan-family exclusion; runtime wiring and physical GPU unverified
 src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, token-preserving pageflip and queryOutputs native resource discovery; native_backend_device.rs — source seat file open/close, atomic capability selection, shared GBM/importer/event source, native discovery; native_renderer_outputs.rs — source primary renderer and all target initialization, managed-to-SDR fallback; native_backend_startup.rs initial primary and secondary source device assembly, shared renderer and native output order; native_session_runtime.rs session active/scene/secure callbacks; runtime hotplug/reprobe pending
@@ -234,8 +234,8 @@ src/input/keyboard.h	implemented	src/input/keyboard.rs; src/input/keyboard_deleg
 src/input/keyboard_delegate.h	implemented	src/input/keyboard.rs; src/input/keyboard_delegate.rs; src/input/seat_observer.rs — original per-client keyboard enter/leave/held and borrowed focus, repeat/observable native modifiers
 src/input/keyboard_modifier_layout.cpp	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
 src/input/keyboard_modifier_layout.h	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
-src/input/keyboard_settings.cpp	pending	-
-src/input/keyboard_settings.h	pending	-
+src/input/keyboard_settings.cpp	partial	src/input/keyboard_settings.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/input/keyboard_settings.h	partial	src/input/keyboard_settings.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/input/mouse_settings.cpp	ported	src/input/mouse_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
 src/input/mouse_settings.h	ported	src/input/mouse_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
 src/input/pointer.cpp	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
@@ -340,8 +340,8 @@ src/render/sync_fence.h	partial	src/render/sync_fence.rs — native sync_file UA
 src/render/texture.h	ported	src/render/texture.rs — PixelFormat, virtual size/format, content opacity, debug label and labelled helper; concrete implementation separate
 src/scene/animation_types.h	implemented	src/scene/animation_types.rs — exact source minimize effect enum
 src/scene/damage_tracker.h	ported	src/scene/damage_tracker.rs — original output-local history, cached peek, blur/sample/retention and texture expansion
-src/scene/desk_switch_node.cpp	pending	-
-src/scene/desk_switch_node.h	pending	-
+src/scene/desk_switch_node.cpp	partial	src/scene/desk_switch_node.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/scene/desk_switch_node.h	partial	src/scene/desk_switch_node.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/scene/finger_track.cpp	implemented	src/scene/finger_track.rs — original bounded finger samples, prediction and release velocity
 src/scene/finger_track.h	implemented	src/scene/finger_track.rs — original bounded finger samples, prediction and release velocity
 src/scene/genie.cpp	implemented	src/scene/genie.rs — canonical dock mesh/rise/funnel/squeeze/envelope and reversal
@@ -373,12 +373,12 @@ src/scene/window_animation.h	implemented	src/scene/window_animation.rs — sourc
 src/scene/window_animation_render.cpp	implemented	src/scene/window_animation.rs — native nested snapshots, damage/reuse, underlay, presented blurs, morph, occlusion and retirement; local whole-pixel rebase matches source test
 src/scene/window_visual_node.cpp	implemented	src/scene/window_visual_node.rs — source clip, snap, dim animation, physical window/shaped outline and cache
 src/scene/window_visual_node.h	implemented	src/scene/window_visual_node.rs — source WindowVisualState and node behavior
-src/session/applications_service.cpp	pending	-
-src/session/applications_service.h	pending	-
-src/session/power_button.cpp	pending	-
-src/session/power_button.h	pending	-
-src/session/screen_saver_service.cpp	pending	-
-src/session/screen_saver_service.h	pending	-
+src/session/applications_service.cpp	partial	src/session/applications_service.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/applications_service.h	partial	src/session/applications_service.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/power_button.cpp	partial	src/session/power_button.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/power_button.h	partial	src/session/power_button.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/screen_saver_service.cpp	partial	src/session/screen_saver_service.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/screen_saver_service.h	partial	src/session/screen_saver_service.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/session/secure_container.cpp	partial	src/session/secure_container.rs — native shield/auth scene, wallpaper loading/shared cache GPU texture, settings watcher, crossfade and frame-clock animation; native SessionController state/barrier integration; actual compositor presentation, secure auth and rendering integration pending
 src/session/secure_container.h	partial	src/session/secure_container.rs — native shield/auth scene, wallpaper loading/shared cache GPU texture, settings watcher, crossfade and frame-clock animation; native SessionController state/barrier integration; actual compositor presentation, secure auth and rendering integration pending
 src/session/session_controller.cpp	partial	src/session/session_controller.rs — original state transitions and output presentation barrier, SessionGate policy and observers/delegate, actual shared Wallpaper followSession; source SessionTeardown delegate integrated; applied mirror configuration mapping integrated; live DisplayManager/compositor/auth/presentation wiring pending
@@ -386,22 +386,22 @@ src/session/session_controller.h	partial	src/session/session_controller.rs — o
 src/session/session_state.h	ported	src/session/session_state.rs — original states, blocked policy, names and observer interface
 src/session/session_teardown.cpp	ported	src/session/session_teardown.rs — source touch/popup/drag/interaction/focus/cursor teardown, held physical keys, both selection isolation/restoration, capture/cursor callbacks, active-window/keyboard-grab recovery and visible-desk fallback; actual compositor capture/DRM callbacks pending
 src/session/session_teardown.h	ported	src/session/session_teardown.rs — source touch/popup/drag/interaction/focus/cursor teardown, held physical keys, both selection isolation/restoration, capture/cursor callbacks, active-window/keyboard-grab recovery and visible-desk fallback; actual compositor capture/DRM callbacks pending
-src/session/sleep_lock.cpp	pending	-
-src/session/sleep_lock.h	pending	-
-src/session/window_debug_service.cpp	pending	-
-src/session/window_debug_service.h	pending	-
+src/session/sleep_lock.cpp	partial	src/session/sleep_lock.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/sleep_lock.h	partial	src/session/sleep_lock.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/window_debug_service.cpp	partial	src/session/window_debug_service.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/session/window_debug_service.h	partial	src/session/window_debug_service.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/shell/backends.cmake	pending	-
 src/shell/clipboard/CMakeLists.txt	pending	-
-src/shell/clipboard/clipboard_history.cpp	pending	-
-src/shell/clipboard/clipboard_history.h	pending	-
-src/shell/clipboard/clipboard_monitor.cpp	pending	-
-src/shell/clipboard/clipboard_monitor.h	pending	-
+src/shell/clipboard/clipboard_history.cpp	partial	src/shell/clipboard/clipboard_history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/shell/clipboard/clipboard_history.h	partial	src/shell/clipboard/clipboard_history.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/shell/clipboard/clipboard_monitor.cpp	partial	src/shell/clipboard/clipboard_monitor.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/shell/clipboard/clipboard_monitor.h	partial	src/shell/clipboard/clipboard_monitor.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/shell/clipboard/clipboard_picker.cpp	pending	-
 src/shell/clipboard/clipboard_picker.h	pending	-
 src/shell/clipboard/clipboard_picker_view.cpp	pending	-
 src/shell/clipboard/clipboard_picker_view.h	pending	-
-src/shell/clipboard/clipboard_store.cpp	pending	-
-src/shell/clipboard/clipboard_store.h	pending	-
+src/shell/clipboard/clipboard_store.cpp	partial	src/shell/clipboard/clipboard_store.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/shell/clipboard/clipboard_store.h	partial	src/shell/clipboard/clipboard_store.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/shell/common/CMakeLists.txt	pending	-
 src/shell/common/app_launcher.cpp	partial	src/shell/common/app_launcher.rs — source direct launch/fallback, actual Toolkit Process/MIME, activation token; AppRuntime D-Bus transport pending
 src/shell/common/app_launcher.h	partial	src/shell/common/app_launcher.rs — source direct launch/fallback, actual Toolkit Process/MIME, activation token; AppRuntime D-Bus transport pending
@@ -416,8 +416,8 @@ src/shell/common/file_theme_icon.h	pending	-
 src/shell/common/file_thread.cpp	ported	src/shell/common/file_thread.rs — original serial worker using Toolkit ThreadPool, wait barrier and shared settings writes
 src/shell/common/file_thread.h	ported	src/shell/common/file_thread.rs — source worker/run/barrier/write APIs
 src/shell/common/list_model.h	ported	src/shell/common/list_model.rs — source post-mutation model signals
-src/shell/common/mime_icons.cpp	pending	-
-src/shell/common/mime_icons.h	pending	-
+src/shell/common/mime_icons.cpp	partial	src/shell/common/mime_icons.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/shell/common/mime_icons.h	partial	src/shell/common/mime_icons.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/shell/common/pending_calls.h	pending	-
 src/shell/common/process_info.cpp	ported	src/shell/common/process_info.rs — source procfs command and parent process extraction
 src/shell/common/process_info.h	ported	src/shell/common/process_info.rs — source procfs command and parent process extraction
@@ -784,14 +784,14 @@ src/wm/anchored_placement.cpp	implemented	src/wm/anchored_placement.rs — exact
 src/wm/anchored_placement.h	implemented	src/wm/anchored_placement.rs — exact per-axis flip/slide/size; Surface PlacementAnchor
 src/wm/demo_controller.cpp	pending	-
 src/wm/demo_controller.h	pending	-
-src/wm/desks/desk.cpp	pending	-
-src/wm/desks/desk.h	pending	-
-src/wm/desks/desk_animation.cpp	pending	-
-src/wm/desks/desk_animation.h	pending	-
-src/wm/desks/desk_preferences.cpp	pending	-
-src/wm/desks/desk_preferences.h	pending	-
-src/wm/desks/desks_controller.cpp	pending	-
-src/wm/desks/desks_controller.h	pending	-
+src/wm/desks/desk.cpp	partial	src/wm/desks/desk.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desk.h	partial	src/wm/desks/desk.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desk_animation.cpp	partial	src/wm/desks/desk_animation.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desk_animation.h	partial	src/wm/desks/desk_animation.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desk_preferences.cpp	partial	src/wm/desks/desk_preferences.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desk_preferences.h	partial	src/wm/desks/desk_preferences.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desks_controller.cpp	partial	src/wm/desks/desks_controller.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/wm/desks/desks_controller.h	partial	src/wm/desks/desks_controller.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/wm/dock_layout_manager.cpp	pending	-
 src/wm/dock_layout_manager.h	pending	-
 src/wm/dock_preferences.cpp	pending	-
@@ -867,22 +867,22 @@ src/wm/work_area.cpp	implemented	src/wm/work_area.rs — source exclusive zones 
 src/wm/work_area.h	implemented	src/wm/work_area.rs — source exclusive zones and output/maximized rules, safe opaque tokens
 src/xwayland/dnd_bridge.cpp	pending	-
 src/xwayland/dnd_bridge.h	pending	-
-src/xwayland/fd_watch.h	pending	-
+src/xwayland/fd_watch.h	partial	src/xwayland/fd_watch.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/root_cursor.cpp	pending	-
-src/xwayland/runtime_directory.cpp	pending	-
-src/xwayland/runtime_directory.h	pending	-
-src/xwayland/selection_bridge.cpp	pending	-
-src/xwayland/selection_bridge.h	pending	-
-src/xwayland/surface_association.cpp	pending	-
-src/xwayland/surface_association.h	pending	-
-src/xwayland/window_icon.cpp	pending	-
-src/xwayland/window_icon.h	pending	-
+src/xwayland/runtime_directory.cpp	partial	src/xwayland/runtime_directory.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/runtime_directory.h	partial	src/xwayland/runtime_directory.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/selection_bridge.cpp	partial	src/xwayland/selection_bridge.rs, selection_export.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/selection_bridge.h	partial	src/xwayland/selection_bridge.rs, selection_export.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/surface_association.cpp	partial	src/xwayland/surface_association.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/surface_association.h	partial	src/xwayland/surface_association.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/window_icon.cpp	partial	src/xwayland/window_icon.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/window_icon.h	partial	src/xwayland/window_icon.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/xwayland_keyboard_grab.cpp	pending	-
 src/xwayland/xwayland_keyboard_grab.h	pending	-
-src/xwayland/xwayland_server.cpp	pending	-
-src/xwayland/xwayland_server.h	pending	-
-src/xwayland/xwayland_shell.cpp	pending	-
-src/xwayland/xwayland_shell.h	pending	-
+src/xwayland/xwayland_server.cpp	partial	src/xwayland/xwayland_server.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/xwayland_server.h	partial	src/xwayland/xwayland_server.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/xwayland_shell.cpp	partial	src/xwayland/xwayland_shell.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
+src/xwayland/xwayland_shell.h	partial	src/xwayland/xwayland_shell.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/xwayland/xwm.cpp	pending	-
 src/xwayland/xwm.h	pending	-
 tests/CMakeLists.txt	pending	-
