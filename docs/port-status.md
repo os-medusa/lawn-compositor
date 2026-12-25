@@ -2070,3 +2070,13 @@ remain separate. Tests use only temporary settings files.
 Concrete DockWindow and scene/GPUI view integration remain separate; no
 live Dock visual is asserted.
 
+## Stage 145 — Source Dock window geometry, fitting and rounded region
+
+| Source | Rust | Status |
+|---|---|---|
+| src/shell/dock/dock_window.cpp/.h (geometry and input helpers) | src/shell/dock/dock_window_layout.rs | Original output/work-area geometry, floating and docked edge gaps, fractional-scale device steps, animated from-icon thickness, independent magnified reach, rounded pixel input region using actual Toolkit Region. |
+| src/shell/dock/dock_window_layout.cpp (fitting helpers) | src/shell/dock/dock_window_layout.rs | Original metric fit loop retaining 0.8-slot end room and separate section count, aspect-fit thumbnail alignment and pixel placement relative to settled geometry. Uses actual asynchronous DockSettings and existing DockMetrics. |
+| tests/shell/shell_components_test.cpp (geometry subsets) | tests/dock_window_layout.rs | Docked flush on all three edges, floating fractional-scale and no-output geometry, crowded fit and magnification independence, input-region shape and thumbnail rounding. |
+
+Stateful item presentation/placement, strut/scene synchronization and the
+concrete native DockWindow remain separate. Tests do not claim a live view.

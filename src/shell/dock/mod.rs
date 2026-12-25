@@ -5,3 +5,5 @@ pub mod dock_presentation;
 pub mod dock_settings;
 
 pub mod dock_material;
+
+pub mod dock_window_layout;
