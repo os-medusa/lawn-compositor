@@ -99,8 +99,8 @@ src/backend/headless/headless_backend.cpp	pending	-
 src/backend/headless/headless_backend.h	pending	-
 src/backend/input/libinput_backend.cpp	pending	-
 src/backend/input/libinput_backend.h	pending	-
-src/backend/input/touchpad_contacts.cpp	pending	-
-src/backend/input/touchpad_contacts.h	pending	-
+src/backend/input/touchpad_contacts.cpp	ported	src/backend/input/touchpad_contacts.rs — source native evdev MT slot snapshot, tracking origin and timestamps, palm and physical click state, bounded ioctl reads on already-open fd; libinput integration pending
+src/backend/input/touchpad_contacts.h	ported	src/backend/input/touchpad_contacts.rs — source native evdev MT slot snapshot, tracking origin and timestamps, palm and physical click state, bounded ioctl reads on already-open fd; libinput integration pending
 src/backend/session/libseat_session.cpp	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
 src/backend/session/libseat_session.h	ported	src/backend/session/libseat_session.rs — native libseat, initial wait, source active signal before pause ack, EventLoop watch, owned device descriptor and native token lifetime; live session not tested
 src/backend/session/session.h	ported	src/backend/session/session.rs — original backend seat contract with opaque safe device token and scoped fd access

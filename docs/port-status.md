@@ -2727,3 +2727,17 @@ notification-before-ack contract. The test environment links official
 Debian libseat runtime/development files extracted into the isolated workspace,
 not installed on or connected to the user's session. Actual logind/seatd,
 VT switching, real device acquisition and hardware pause/resume are not verified.
+
+## Stage 199 — Touchpad kernel contact snapshots
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/input/touchpad_contacts.h/.cpp | src/backend/input/touchpad_contacts.rs | Source raw MT slot capability/resolution, millimetre coordinates, tracked contact origin and down time, palm filtering, actual global BTN_LEFT rather than tap, revoked-device handling. Bounded variable-length kernel read requests via existing rustix opcode helpers; guarded native read-only ioctl boundary, safe same-file-description descriptor ownership. |
+| source contact and click contracts | src/backend/input/touchpad_contacts.rs tests | Required axis/resolution/slot bounds, native non-evdev refusal, two-contact origin/timestamp and ID replacement, palm and revoked/partial query handling, actual key-state decision. |
+
+The generic evdev crate was inspected; its public API does not include
+EVIOCGMTSLOTS, and constructing RawDevice would query additional device
+state. The source reads current slots on the fd already held by libinput,
+so its exact bounded query is kept, without reading or consuming its event
+stream. Hardware contact acquisition and native libinput backend wiring remain
+pending; tests neither read a real user's input device nor change its settings.
