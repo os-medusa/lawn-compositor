@@ -180,14 +180,14 @@ src/decoration/theme_preferences.cpp	pending	-
 src/decoration/theme_preferences.h	pending	-
 src/decoration/window_visual_style.cpp	implemented	src/decoration/window_visual_style.rs — source light/dark window, dock, shell and accent/snap palette, radius clamp
 src/decoration/window_visual_style.h	implemented	src/decoration/window_visual_style.rs
-src/display/callback_native_display_delegate.cpp	pending	-
-src/display/callback_native_display_delegate.h	pending	-
+src/display/callback_native_display_delegate.cpp	ported	src/display/callback_native_display_delegate.rs — original asynchronous event-loop backend handler/epoch invalidation, control/query/power and weak lifetime; actual DRM runtime handler pending
+src/display/callback_native_display_delegate.h	ported	src/display/callback_native_display_delegate.rs — original asynchronous event-loop backend handler/epoch invalidation, control/query/power and weak lifetime; actual DRM runtime handler pending
 src/display/display_configuration_controller.cpp	pending	-
 src/display/display_configuration_controller.h	pending	-
 src/display/display_configuration_validator.cpp	ported	src/display/display_configuration_validator.rs — hardware/revision, modes, source scale/rotation/color/mirror and layout validation; typed enums reject invalid raw discriminants before creation, IPC boundary pending
 src/display/display_configuration_validator.h	ported	src/display/display_configuration_validator.rs — hardware/revision, modes, source scale/rotation/color/mirror and layout validation; typed enums reject invalid raw discriminants before creation, IPC boundary pending
-src/display/display_configurator.cpp	pending	-
-src/display/display_configurator.h	pending	-
+src/display/display_configurator.cpp	ported	src/display/display_configurator.rs — source validation, Busy guard, test-only then commit and selected fallback revalidation, topology invalidation and weak completion lifetime
+src/display/display_configurator.h	ported	src/display/display_configurator.rs — source validation, Busy guard, test-only then commit and selected fallback revalidation, topology invalidation and weak completion lifetime
 src/display/display_identity.cpp	ported	src/display/display_identity.rs — source stable IDs, duplicate EDID ambiguity, persistent port/virtual keys and remembered migration, existing Toolkit UUID
 src/display/display_identity.h	ported	src/display/display_identity.rs — source stable IDs, duplicate EDID ambiguity, persistent port/virtual keys and remembered migration, existing Toolkit UUID
 src/display/display_layout.cpp	ported	src/display/display_layout.rs — source undirected placement graph, shared-edge clamping, primary reroot, range/overlap validation; wider intermediate arithmetic before bounds check
@@ -209,7 +209,7 @@ src/display/edid.h	pending	-
 src/display/hdr_state.h	pending	-
 src/display/mirror_transform.cpp	pending	-
 src/display/mirror_transform.h	pending	-
-src/display/native_display_delegate.h	pending	-
+src/display/native_display_delegate.h	ported	src/display/native_display_delegate.rs — original control/query/configure/power callback and invalidation interface
 src/display/night_light.cpp	pending	-
 src/display/night_light.h	pending	-
 src/display/recommended_scale.cpp	ported	src/display/recommended_scale.rs — original internal/external DPI tables, native mode and invalid/virtual physical-size fallback
@@ -917,12 +917,12 @@ tests/desk_switch_node_test.cpp	pending	-
 tests/desk_switch_pixel_test.cpp	pending	-
 tests/desks_test.cpp	partial	tests/wm_activation.rs — inactive-desk activation eligibility and MRU deprioritization; actual desktop manager pending
 tests/display_config_service_test.cpp	pending	-
-tests/display_configuration_controller_test.cpp	pending	-
+tests/display_configuration_controller_test.cpp	partial	tests/display_configurator.rs — source invalidation during test/commit and busy/fallback; preview/confirmation/controller policy pending
 tests/display_configuration_validator_test.cpp	ported	tests/display_configuration_validator.rs — mixed scale/rotation, stale/unknown/mode/disabled, raw enum rejection, different-mode mirror and property validation
 tests/display_layout_test.cpp	ported	tests/display_layout.rs — original negative coordinates/clamping, reroot, cycles/missing/overlap, single output and oversized safe rejection
 tests/display_manager_test.cpp	pending	-
 tests/display_preferences_test.cpp	ported	tests/display_preferences.rs — exact source JSON bytes, restore/fractional numbers/color inheritance, invalid color, legacy aliases and bounded schema failures
-tests/display_runtime_test.cpp	partial	tests/display_identity.rs — source DisplayIdentity duplicate/reorder/port migration/missing EDID/virtual behavior; runtime/physical configuration tests pending
+tests/display_runtime_test.cpp	partial	tests/display_identity.rs; tests/display_configurator.rs — source identities, native callback/epoch barrier and recovery fallback; runtime/physical configuration tests pending
 tests/display_transform_test.cpp	pending	-
 tests/display_types_test.cpp	ported	tests/display_types.rs — actual original mode timing identity, snapshot identity uniqueness, mode list membership and applied pixel/rotation/flags regression
 tests/displayctl_pty.py	pending	-

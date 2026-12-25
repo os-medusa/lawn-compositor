@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
+pub mod callback_native_display_delegate;
 pub mod display_configuration_validator;
+pub mod display_configurator;
 pub mod display_identity;
 pub mod display_layout;
 pub mod display_preferences;
 pub mod display_types;
+pub mod native_display_delegate;
 pub mod recommended_scale;

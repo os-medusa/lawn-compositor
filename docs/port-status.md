@@ -2545,3 +2545,16 @@ separate source modules. No live physical display changes have been made.
 Tests use isolated synthetic files only. Actual hardware snapshot population,
 configuration manager, backend test/commit and persistence invocation are
 separate source runtime modules. No user's real display settings were edited.
+
+## Stage 185 — NativeDisplayDelegate and two-phase DisplayConfigurator
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/display/native_display_delegate.h, callback_native_display_delegate.h/.cpp | src/display/native_display_delegate.rs; callback_native_display_delegate.rs | Original control/query, test/commit and power handler interface; Toolkit EventLoop posts native results, epoch change invalidates queued work before it reaches the handler, weak lifetime drops completions after owner destruction. |
+| src/display/display_configurator.h/.cpp | src/display/display_configurator.rs | Source validation, Busy and topology guards, always test before commit, revalidate selected fallback and allow only explicitly authorized internal recovery, strip fallback permission at commit, propagate degraded/selected result, stale invalidation during test or commit. |
+| tests/display_configuration_controller_test.cpp and tests/display_runtime_test.cpp (test/commit/recovery cases) | tests/display_configurator.rs | Actual loop and delegate callbacks; busy rejection, successful phases, both invalidation points and queued callback suppression, unauthorized or invalid fallback rejection, authorized selected mode result, power handling and native/configurator lifetime. |
+
+This is the original configuration transaction coordinator and injectable
+native delegate. Actual hardware backend callbacks, preview/confirmation/
+rollback controller, topology runtime and IPC are still pending. Tests do not
+change physical modes or power.
