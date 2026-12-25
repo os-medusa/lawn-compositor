@@ -65,6 +65,9 @@ struct BufferBinding {
     buffer: Rc<dyn SurfaceBuffer>,
 }
 pub struct ProtocolState {
+    native_virtual_keyboards: HashMap<ObjectId, Rc<RefCell<virtual_keyboard::VirtualKeyboard>>>,
+    native_input_methods: HashMap<ObjectId, Rc<input_method_relay::NativeMethod>>,
+    native_input_popups: HashMap<ObjectId, Rc<input_method_popup::Popup>>,
     next_text_input_manager: u64,
     text_input_managers: HashMap<u64, Rc<input_method_relay::InputMethodManager>>,
     native_text_input_v3: HashMap<ObjectId, Rc<native_text_input_v3::NativeTextInputV3>>,
@@ -156,6 +159,9 @@ impl ProtocolState {
     ) -> io::Result<Rc<Server<Self>>> {
         let guard_surfaces = surfaces.clone();
         let server = Server::new(Self {
+            native_virtual_keyboards: HashMap::new(),
+            native_input_methods: HashMap::new(),
+            native_input_popups: HashMap::new(),
             next_text_input_manager: 0,
             text_input_managers: HashMap::new(),
             native_text_input_v3: HashMap::new(),
@@ -329,3 +335,10 @@ pub mod zwp_text_input_v1;
 pub mod input_method_relay;
 pub mod native_text_input_v1;
 pub mod native_text_input_v3;
+
+mod forwarded_keys;
+mod input_method_popup;
+mod keyboard_grab;
+pub mod native_input_method_v2;
+
+pub mod virtual_keyboard;

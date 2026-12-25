@@ -1948,3 +1948,17 @@ Native input-method-v2 bind and requests, popup scene roles and grab/virtual
 keyboard forwarding, host global registration and shell text inputs remain
 pending. Only native text-input interfaces are explicitly registered in
 the fixture; the incomplete privileged method global is not advertised.
+
+## Stage 135 — Native input method v2, popup and virtual keyboard
+
+| Source | Rust | Status |
+|---|---|---|
+| protocols/virtual-keyboard-unstable-v1.xml | protocols/virtual-keyboard-unstable-v1.xml | Exact source XML and native generated resource events/requests. |
+| src/wayland/protocols/input_method.cpp/.h | src/wayland/protocols/native_input_method_v2.rs; input_method_relay.rs; input_method_popup.rs; keyboard_grab.rs; forwarded_keys.rs; virtual_keyboard.rs | Native per-seat method manager authorization/registry filter and exact seat checks, current/duplicate method state and invalid native request errors, actual v2 edit transactions; private input popup permanent surface role, native SurfaceObserver/scene reparent, visibility and relative rectangle; native keyboard grab keymap memfd, repeat/modifiers, current-generation Seat filter, bounded acknowledgment/held-repeat and paired-release policy; native virtual keyboard authorization/typist distinction, bounded exact current/recent keymap matching, actual Seat routing and release cleanup. |
+| tests/input_method_protocol_test.cpp | tests/input_method_native.rs; forwarded_keys.rs | Real isolated native socketpair application + authorized method and separate typist. Source late/duplicate/reconnect, Unicode/stale commits, popup placement/visibility/role, keymap and repeat updates, previous keymap acceptance, native key grab and held-repeat forwarding, disable release pairing, restricted session, typist own key convention and held release; three bounded forwarding state unit tests. |
+
+Privileged globals now have complete native request dispatch and are
+explicitly registered in tests with native client identities. Actual
+production ProtocolGlobals registration and session/launcher policy wiring,
+shell text input/embedded GPUI host, and real desktop IME validation remain
+separate; no real IME processes were launched.

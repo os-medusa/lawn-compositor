@@ -3,22 +3,32 @@
 // found in the LICENSE file.
 use super::{
     ProtocolState,
+    forwarded_keys::ForwardedKeys,
     input_method::EditError,
     input_method::MethodState,
+    input_method_popup::Popup,
+    keyboard_grab::KeyboardGrab,
     text_input::{TextInputEdit, TextInputState},
     wl_compositor::SurfaceResources,
 };
 use crate::{
-    compositor::sub_surface::{SurfaceHierarchy, SurfaceId},
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        sub_surface::{SurfaceHierarchy, SurfaceId},
+    },
     core::main_loop::main_loop,
     input::{
         seat::Seat,
         seat_observer::{SeatObserver, SeatObserverId},
+        types::Timestamp,
     },
+    render::output_scheduler::monotonic_now,
+    scene::node::NodeRef,
     wayland::server::Server,
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     io,
     rc::{Rc, Weak},
 };
@@ -51,8 +61,11 @@ pub mod protocol {
     use self::__interfaces::*;
     wayland_scanner::generate_server_code!("protocols/input-method-unstable-v2.xml");
 }
-use lawn_toolkit::base::event_loop::EventLoop;
-use protocol::zwp_input_method_v2::{Event, ZwpInputMethodV2};
+use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect};
+use protocol::{
+    zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+    zwp_input_method_v2::{Event, ZwpInputMethodV2},
+};
 pub struct NativeMethod {
     resource: WlWeak<ZwpInputMethodV2>,
     state: RefCell<MethodState>,
@@ -98,6 +111,16 @@ pub trait TextInput {
 }
 pub struct InputMethodManager {
     this: Weak<Self>,
+    server: Weak<Server<ProtocolState>>,
+    dispatcher: SurfaceDispatcher,
+    popup_layer: RefCell<Option<NodeRef>>,
+    placement_area: RefCell<Option<Rc<dyn Fn(Rect) -> Rect>>>,
+    popups: RefCell<Vec<Weak<Popup>>>,
+    popup_sync: Cell<bool>,
+    grab: RefCell<Option<KeyboardGrab>>,
+    forwarded: RefCell<ForwardedKeys>,
+    recent_keymaps: RefCell<VecDeque<String>>,
+
     event_loop: Rc<EventLoop>,
     idle: Cell<bool>,
     seat: Rc<Seat>,
@@ -111,10 +134,21 @@ pub struct InputMethodManager {
 }
 impl InputMethodManager {
     pub fn new(server: &Rc<Server<ProtocolState>>, seat: Rc<Seat>) -> io::Result<Rc<Self>> {
-        let surfaces = server.with_state(|s| s.surface_resources.clone())?;
+        let (surfaces, dispatcher) =
+            server.with_state(|s| (s.surface_resources.clone(), s.surfaces.clone()))?;
         let event_loop = main_loop().ok_or(io::ErrorKind::NotConnected)?;
         let manager = Rc::new_cyclic(|weak| Self {
             this: weak.clone(),
+            server: Rc::downgrade(server),
+            dispatcher,
+            popup_layer: RefCell::default(),
+            placement_area: RefCell::default(),
+            popups: RefCell::default(),
+            popup_sync: Cell::new(false),
+            grab: RefCell::default(),
+            forwarded: RefCell::default(),
+            recent_keymaps: RefCell::default(),
+
             event_loop,
             idle: Cell::new(false),
             seat,
@@ -128,6 +162,13 @@ impl InputMethodManager {
         manager
             .observer
             .set(Some(manager.seat.add_observer(&observer)));
+        let weak = Rc::downgrade(&manager);
+        manager
+            .seat
+            .set_input_method_filter(Some(Rc::new(move |timestamp, key, pressed| {
+                weak.upgrade()
+                    .is_some_and(|m| m.filter_key(timestamp, key, pressed))
+            })));
         Ok(manager)
     }
     pub fn seat(&self) -> &Rc<Seat> {
@@ -139,7 +180,7 @@ impl InputMethodManager {
     pub fn surface_resource(&self, id: SurfaceId) -> Option<WlSurface> {
         self.surfaces.resource_for_surface(id)
     }
-    fn usable(&self) -> bool {
+    pub(super) fn usable(&self) -> bool {
         !self.seat.was_shutdown()
             && self.seat.focused_surface().is_some()
             && !self
@@ -192,7 +233,7 @@ impl InputMethodManager {
     pub fn activate(&self, tree: &mut SurfaceHierarchy, t: &Rc<dyn TextInput>, mut restart: bool) {
         if let Some(previous) = self.active() {
             if previous.id() != t.id() {
-                self.deactivate_method();
+                self.deactivate_method(false);
                 previous.detached(tree);
                 restart = true;
             }
@@ -204,13 +245,14 @@ impl InputMethodManager {
     }
     pub fn deactivate(&self, t: &dyn TextInput) {
         if self.active().is_some_and(|active| active.id() == t.id()) {
-            self.deactivate_method();
+            self.deactivate_method(false);
         }
     }
-    fn deactivate_method(&self) {
+    fn deactivate_method(&self, focus_changed: bool) {
         if self.active.borrow_mut().take().is_none() {
             return;
         }
+        self.reset_forwarded(!focus_changed);
         if let Some(method) = self.method.borrow().as_ref() {
             let mut state = method.state.borrow_mut();
             state.deactivate();
@@ -220,6 +262,7 @@ impl InputMethodManager {
                 r.done();
             }
         }
+        self.request_popup_update();
     }
     pub fn attach_method(&self, method: Rc<NativeMethod>) -> bool {
         if self.method.borrow().is_some() {
@@ -240,7 +283,14 @@ impl InputMethodManager {
             .is_some_and(|m| m.id() == method.id())
         {
             self.method.borrow_mut().take();
+            self.grab.borrow_mut().take();
+            self.release_forwarded(true);
+            self.forwarded.borrow_mut().clear_forwarded();
+            self.forwarded.borrow_mut().clear_grabbed();
+            // Child native resources are destroyed by the protocol
+            // resource retirement path, before the next method binds.
         }
+        self.request_popup_update();
     }
     pub fn commit_method(&self, method: &NativeMethod, serial: u32) {
         let active = self.active();
@@ -275,6 +325,209 @@ impl InputMethodManager {
             }
         });
     }
+    pub fn set_popup_layer(&self, layer: NodeRef) {
+        self.popup_layer.replace(Some(layer));
+        self.request_popup_update();
+    }
+    pub fn set_placement_area(&self, area: Rc<dyn Fn(Rect) -> Rect>) {
+        self.placement_area.replace(Some(area));
+        self.request_popup_update();
+    }
+    pub fn scene_changed(&self) {
+        if self.popups.borrow().is_empty() || self.popup_sync.replace(true) {
+            return;
+        }
+        let weak = self.this.clone();
+        self.event_loop.post(move |_| {
+            if let Some(relay) = weak.upgrade() {
+                if relay.popup_sync.replace(false) {
+                    relay.request_popup_update();
+                }
+            }
+        });
+    }
+    pub(super) fn add_popup(&self, p: &Rc<Popup>) {
+        self.popups.borrow_mut().push(Rc::downgrade(p));
+    }
+    pub(super) fn remove_popup(&self, p: &Popup) {
+        self.popups
+            .borrow_mut()
+            .retain(|w| w.upgrade().is_some_and(|other| other.id() != p.id()));
+    }
+    fn request_popup_update(&self) {
+        if self.popups.borrow().is_empty() {
+            return;
+        }
+        let weak = self.this.clone();
+        self.dispatcher.mutate_when_idle(move |tree| {
+            if let Some(relay) = weak.upgrade() {
+                relay.update_popups(tree);
+            }
+        });
+    }
+    pub(super) fn update_popups(&self, tree: &mut SurfaceHierarchy) {
+        self.popup_sync.set(false);
+        let active = self.active_state();
+        let method = self.method.borrow().as_ref().map(|m| m.id());
+        let target = self.focused_surface();
+        let layer = self.popup_layer.borrow().clone();
+        let placement = self.placement_area.borrow().clone();
+        let snapshot = self.popups.borrow().clone();
+        for weak in snapshot {
+            if let Some(p) = weak.upgrade() {
+                if !self.popups.borrow().iter().any(|w| w.ptr_eq(&weak)) {
+                    continue;
+                }
+                let visible = active.is_some() && method.as_ref() == Some(p.method());
+                p.update(
+                    tree,
+                    visible,
+                    layer.as_ref(),
+                    active.as_ref().and_then(|s| s.rectangle),
+                    if visible { target } else { None },
+                    |caret| placement.as_ref().map(|f| f(caret)).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    pub(super) fn method_popup_ids(&self, method: &ObjectId) -> Vec<ObjectId> {
+        self.popups
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| p.method() == method)
+            .map(|p| p.id())
+            .collect()
+    }
+    pub(super) fn current_method_id(&self) -> Option<ObjectId> {
+        self.method.borrow().as_ref().map(|m| m.id())
+    }
+    pub(super) fn method_grab_id(&self, method: &ObjectId) -> Option<ObjectId> {
+        if self.current_method_id().as_ref() != Some(method) {
+            return None;
+        }
+        self.grab.borrow().as_ref().map(|g| g.resource.id())
+    }
+    fn release_forwarded(&self, dispatch: bool) {
+        let down = self.forwarded.borrow_mut().release_forwarded();
+        if dispatch && self.usable() {
+            for key in down {
+                self.seat
+                    .dispatch_key_to_clients(monotonic_now(), key, false);
+            }
+        }
+    }
+    fn reset_forwarded(&self, dispatch: bool) {
+        let down = self.forwarded.borrow_mut().reset_context();
+        if dispatch && self.usable() {
+            for key in down {
+                self.seat
+                    .dispatch_key_to_clients(monotonic_now(), key, false);
+            }
+        }
+    }
+    pub(super) fn grab_keyboard(
+        &self,
+        method: &NativeMethod,
+        resource: &ZwpInputMethodKeyboardGrabV2,
+        request: &ZwpInputMethodV2,
+    ) {
+        if self.current_method_id() != Some(method.id()) {
+            return;
+        }
+        if self.grab.borrow().is_some() {
+            request.post_error(0u32, "Keyboard already grabbed");
+            return;
+        }
+        let grab = KeyboardGrab::new(resource, self.forwarded.borrow().generation());
+        if grab.send_keymap(&self.seat, &self.recent_keymaps).is_err() {
+            request.post_error(0u32, "Cannot send input-method keymap");
+            return;
+        }
+        grab.send_repeat(self.seat.key_repeat_settings());
+        if let Some(server) = self.server.upgrade() {
+            if self.active_state().is_some() {
+                grab.send_modifiers(&self.seat, server.serial_tracker());
+            }
+        }
+        self.grab.replace(Some(grab));
+    }
+    pub(super) fn remove_grab(&self, resource: &ZwpInputMethodKeyboardGrabV2) {
+        if self
+            .grab
+            .borrow()
+            .as_ref()
+            .is_some_and(|g| g.resource.id() == resource.id())
+        {
+            self.grab.borrow_mut().take();
+            self.release_forwarded(true);
+            self.forwarded.borrow_mut().clear_grabbed();
+        }
+    }
+    fn filter_key(&self, timestamp: Timestamp, key: u32, pressed: bool) -> bool {
+        if self.active_state().is_none() || self.current_method_id().is_none() {
+            return false;
+        }
+        let Some(server) = self.server.upgrade() else {
+            return false;
+        };
+        let grab = self.grab.borrow();
+        let Some(grab) = grab.as_ref() else {
+            return false;
+        };
+        let mut keys = self.forwarded.borrow_mut();
+        if grab.generation != keys.generation() {
+            return false;
+        }
+        grab.send_key(server.serial_tracker(), &mut keys, timestamp, key, pressed)
+    }
+    pub fn grabs_keyboard(&self) -> bool {
+        self.active_state().is_some()
+            && self.current_method_id().is_some()
+            && self
+                .grab
+                .borrow()
+                .as_ref()
+                .is_some_and(|g| g.generation == self.forwarded.borrow().generation())
+    }
+    pub(super) fn forward_key(&self, client: ClientId, time: u32, key: u32, pressed: bool) -> bool {
+        if self.active_state().is_none()
+            || !self
+                .method
+                .borrow()
+                .as_ref()
+                .and_then(|m| m.resource.upgrade().ok())
+                .and_then(|r| r.client())
+                .is_some_and(|c| c.id() == client)
+        {
+            return false;
+        }
+        if !self
+            .forwarded
+            .borrow_mut()
+            .accept_forward(time, key, pressed)
+        {
+            return false;
+        }
+        self.seat
+            .dispatch_key_to_clients(i64::from(time) * 1_000_000, key, pressed);
+        true
+    }
+    pub(super) fn recent_keymaps(&self) -> VecDeque<String> {
+        self.recent_keymaps.borrow().clone()
+    }
+    pub fn commit_text(&self, text: String) -> bool {
+        if !super::text_input::valid_ime_text(&text) {
+            return false;
+        }
+        let Some(active) = self.active().filter(|t| self.eligible(t.as_ref())) else {
+            return false;
+        };
+        let mut edit = self.current_preedit(active.as_ref());
+        edit.commit = Some(text);
+        active.send_edit(&edit);
+        true
+    }
     fn send_state(&self, restart: bool) {
         let Some(s) = self.active_state() else {
             return;
@@ -287,6 +540,7 @@ impl InputMethodManager {
         };
         let mut state = method.state.borrow_mut();
         if restart {
+            self.reset_forwarded(true);
             state.activate();
             r.activate();
         }
@@ -305,9 +559,33 @@ impl InputMethodManager {
         }
         state.done();
         r.done();
+        drop(state);
+        self.request_popup_update();
     }
 }
 impl SeatObserver for InputMethodManager {
+    fn on_keyboard_layout_updated(&self, _: &Seat) {
+        let grab = self.grab.borrow();
+        if let Some(grab) = grab.as_ref() {
+            let _ = grab.send_keymap(&self.seat, &self.recent_keymaps);
+        }
+        drop(grab);
+        self.on_keyboard_modifier_updated(&self.seat);
+    }
+    fn on_key_repeat_settings_changed(&self, _: &Seat) {
+        if let Some(grab) = self.grab.borrow().as_ref() {
+            grab.send_repeat(self.seat.key_repeat_settings());
+        }
+    }
+    fn on_keyboard_modifier_updated(&self, _: &Seat) {
+        if !self.grabs_keyboard() {
+            return;
+        }
+        if let (Some(server), Some(grab)) = (self.server.upgrade(), self.grab.borrow().as_ref()) {
+            grab.send_modifiers(&self.seat, server.serial_tracker());
+        }
+    }
+
     fn on_surface_focused(
         &self,
         _: &Seat,
@@ -315,7 +593,7 @@ impl SeatObserver for InputMethodManager {
         gained: Option<SurfaceId>,
         lost: Option<SurfaceId>,
     ) {
-        self.deactivate_method();
+        self.deactivate_method(true);
         let snapshot = self.texts.borrow().clone();
         for weak in snapshot {
             if let Some(text) = weak.upgrade() {
@@ -328,6 +606,7 @@ impl SeatObserver for InputMethodManager {
 }
 impl Drop for InputMethodManager {
     fn drop(&mut self) {
+        self.seat.set_input_method_filter(None);
         if let Some(id) = self.observer.take() {
             self.seat.remove_observer(id);
         }
