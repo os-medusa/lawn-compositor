@@ -13,7 +13,7 @@ use super::{
     wl_compositor::SurfaceResources,
 };
 use crate::{
-    compositor::sub_surface::{SurfaceHierarchy, SurfaceId},
+    compositor::sub_surface::{AuxiliaryRoleKind, SurfaceHierarchy, SurfaceId},
     input::{
         keyboard::Keyboard,
         pointer::Pointer,
@@ -370,9 +370,14 @@ impl Dispatch<wl_pointer::WlPointer, SeatData> for ProtocolState {
                 .map(|s| s.cursor_scale(&client.id()))
                 .unwrap_or(1.);
             state.mutate_surfaces(|tree| {
-                if let Some(id) = surface
-                    .filter(|id| !tree.has_role(*id) || pointer.cursor_surface() == Some(*id))
-                {
+                if let Some(id) = surface {
+                    if !tree.can_assign_auxiliary_role(id, AuxiliaryRoleKind::Cursor) {
+                        resource.post_error(
+                            wl_pointer::Error::Role,
+                            "surface already has another role",
+                        );
+                        return;
+                    }
                     if let Some(surface) = tree.surface_mut(id) {
                         surface.set_client_scale(scale);
                     }

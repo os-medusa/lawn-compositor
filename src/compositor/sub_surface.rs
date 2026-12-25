@@ -45,6 +45,14 @@ pub enum XdgRoleKind {
     Popup,
 }
 
+/// Cursor and drag-icon roles survive the end of their active use. They may
+/// be assigned again only as that same role, just like XDG/subsurface roles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuxiliaryRoleKind {
+    Cursor,
+    DragIcon,
+}
+
 struct SubSurface {
     surface: Option<SurfaceId>,
     parent: Option<SurfaceId>,
@@ -90,6 +98,8 @@ struct HierarchySurface {
     xdg_role: Option<XdgRoleKind>,
     had_layer_role: bool,
     layer_role_active: bool,
+    auxiliary_role: Option<AuxiliaryRoleKind>,
+    auxiliary_users: usize,
     xdg_surface_reserved: bool,
     has_other_role: bool,
     pending_layout: Vec<SubSurfaceEntry>,
@@ -119,6 +129,8 @@ impl HierarchySurface {
             xdg_role: None,
             had_layer_role: false,
             layer_role_active: false,
+            auxiliary_role: None,
+            auxiliary_users: 0,
             xdg_surface_reserved: false,
             has_other_role: false,
             pending_layout: layout.clone(),
@@ -721,6 +733,7 @@ impl SurfaceHierarchy {
                 || s.had_subsurface_role
                 || s.xdg_role.is_some()
                 || s.had_layer_role
+                || s.auxiliary_role.is_some()
                 || s.xdg_surface_reserved
         })
     }
@@ -746,6 +759,7 @@ impl SurfaceHierarchy {
         };
         if s.had_subsurface_role
             || s.had_layer_role
+            || s.auxiliary_role.is_some()
             || s.has_other_role
             || s.xdg_role.is_some_and(|old| old != kind)
         {
@@ -763,6 +777,7 @@ impl SurfaceHierarchy {
         if s.had_subsurface_role
             || s.xdg_role.is_some()
             || s.xdg_surface_reserved
+            || s.auxiliary_role.is_some()
             || s.has_other_role
             || s.layer_role_active
         {
@@ -781,6 +796,48 @@ impl SurfaceHierarchy {
             }
         }
     }
+    pub fn can_assign_auxiliary_role(&self, id: SurfaceId, kind: AuxiliaryRoleKind) -> bool {
+        self.surfaces
+            .get(&id)
+            .is_some_and(|s| match s.auxiliary_role {
+                Some(existing) => {
+                    existing == kind
+                        && (kind == AuxiliaryRoleKind::Cursor || s.auxiliary_users == 0)
+                }
+                None => !self.has_role(id),
+            })
+    }
+    pub fn assign_auxiliary_role(&mut self, id: SurfaceId, kind: AuxiliaryRoleKind) -> bool {
+        if !self.can_assign_auxiliary_role(id, kind) {
+            return false;
+        }
+        let s = self.surfaces.get_mut(&id).expect("live surface");
+        s.auxiliary_role = Some(kind);
+        s.auxiliary_users += 1;
+        s.has_other_role = true;
+        true
+    }
+    /// Return true only when the final active user detached. The permanent
+    /// role remains; another pointer may still be using this cursor surface.
+    pub fn release_auxiliary_role(&mut self, id: SurfaceId, kind: AuxiliaryRoleKind) -> bool {
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        if s.auxiliary_role != Some(kind) || s.auxiliary_users == 0 {
+            return false;
+        }
+        s.auxiliary_users -= 1;
+        if s.auxiliary_users != 0 {
+            return false;
+        }
+        s.has_other_role = false;
+        true
+    }
+    pub fn auxiliary_role_active(&self, id: SurfaceId, kind: AuxiliaryRoleKind) -> bool {
+        self.surfaces
+            .get(&id)
+            .is_some_and(|s| s.auxiliary_role == Some(kind) && s.auxiliary_users != 0)
+    }
     pub fn set_has_other_role(&mut self, id: SurfaceId, value: bool) {
         if let Some(s) = self.surfaces.get_mut(&id) {
             s.has_other_role = value;
@@ -798,6 +855,7 @@ impl SurfaceHierarchy {
                     || s.has_other_role
                     || s.xdg_role.is_some()
                     || s.had_layer_role
+                    || s.auxiliary_role.is_some()
                     || s.xdg_surface_reserved
             })
         {

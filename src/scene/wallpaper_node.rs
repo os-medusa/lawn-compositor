@@ -174,6 +174,9 @@ impl WallpaperNode {
     }
 }
 impl NodeBehavior for WallpaperNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn content(&self) -> Content {
         Content::Opaque
     }

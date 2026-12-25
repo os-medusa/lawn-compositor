@@ -1,17 +1,24 @@
 path_or_install_contract	source_owner	status	required_for_release
-usr/bin/lawn-compositor	Cargo default-run	build-target	Native owner wired; separate selectable session; no silent headless fallback
-usr/bin/cutefish-displayctl	Cargo src/bin/cutefish-displayctl.rs	build-target	Real isolated DisplayConfig service; package conflicts/compatibility resolved
-usr/bin/cutefish-screenshot	Cargo src/bin/cutefish-screenshot.rs (stage 270)	build-target	Verify real capture D-Bus owner and actual screenshot selection/file output; installed desktop command
-usr/libexec/cutefish-auth-helper	Pinned C++ compositor PAM helper	missing	Native helper and package owner; deny closed on missing helper
-etc/pam.d/cutefish-auth	Pinned C++ data/cutefish-auth and distribution variant	missing	Distribution-specific PAM config; no unrequested host file writes
-etc/pam.d/cutefish-auth-fingerprint	Pinned C++ data/cutefish-auth-fingerprint and distribution variant	missing	Fingerprint implementation and package owner
-usr/share/cutefish-compositor/shell/**	Pinned C++ data/shell	missing	Exact artwork or documented compatible shared package; no duplication
-usr/share/locale/*/LC_MESSAGES/cutefish-compositor.mo	Pinned C++ po/*.po	missing	23 catalogs and template, preserve provenance; Russian smoke check
-usr/share/applications/cutefish-screenshot.desktop	Pinned C++ data/cutefish-screenshot.desktop	missing	Screenshot executable contract and translations
-usr/share/applications/cutefish-overview.desktop	Pinned C++ data/cutefish-overview.desktop	missing	Real overview launch contract and translations
-usr/share/dbus-1/interfaces/org.cutefish.DisplayConfig.xml	Pinned display interface (external owner must be verified)	missing	Expose original wire ABI, not a synthesized XML
-usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	available-in-source	All eight license files; transitive dependency notices plus APSL covered-source obligations
-usr/share/licenses/lawn-compositor/{input-method-unstable-v2,virtual-keyboard-unstable-v1,ext-background-effect-v1}.xml	Repository protocols/	available-in-source	Preserve notices; include exact xwayland-shell-v1 XML if feature built
-usr/share/wayland-sessions/lawn.desktop	Session/package owner	decision-required	Separate test login session; existing Cutefish unaffected; desktop ID verified
+usr/bin/lawn-compositor	Cargo default-run	staged-target	Native owner and release build paths; no headless fallback
+usr/bin/lawn-session	Cargo src/bin/lawn-session.rs	staged-target	Selectable native session, readiness and bounded teardown
+usr/bin/lawn-displayctl -> ../lib/lawn-compositor/bin/cutefish-displayctl	Cargo compatibility CLI	staged-target	Real DisplayConfig service; preserves existing Cutefish executable
+usr/bin/lawn-screenshot -> ../lib/lawn-compositor/bin/cutefish-screenshot	Cargo screenshot CLI	staged-target	Actual capture D-Bus owner; verify screenshot selection/file output
+usr/lib/lawn-compositor/bin/cutefish-displayctl	Cargo src/bin/cutefish-displayctl.rs	staged-target	Private compatibility command in Lawn session PATH
+usr/lib/lawn-compositor/bin/cutefish-screenshot	Cargo src/bin/cutefish-screenshot.rs	staged-target	Private compatibility command, not overwriting Cutefish
+usr/libexec/lawn-compositor/cutefish-auth-helper	Cargo src/bin/cutefish-auth-helper.rs	staged-target	Fixed compile-time path/service and ordinary executable; no setuid; real lock UI and account policy separately verified
+etc/pam.d/lawn-auth	Pinned C++ data/cutefish-auth or cutefish-auth-fedora	staged-data	Exact chosen distribution stack; ordinary helper delegates PAM policy; no other PAM files modified
+etc/pam.d/lawn-auth-fingerprint	Original fingerprint assets source-only	not-installed	Fingerprint verifier/UI not supported by this password helper; no fake support
+usr/share/lawn-compositor/shell/**	Pinned C++ data/shell	staged-data	Exact 186 shell asset paths incl scoped links; release compile-time data path
+usr/share/lawn-compositor/locale/*/LC_MESSAGES/cutefish-compositor.mo	Pinned C++ po/*.po	staged-data	All 23 catalogs compiled; same gettext domain with isolated locale prefix
+usr/share/lawn-compositor/applications/cutefish-screenshot.desktop	Pinned C++ data/cutefish-screenshot.desktop	staged-data	Translated original desktop ID with actual screenshot D-Bus command; private XDG_DATA_DIRS
+usr/share/lawn-compositor/applications/cutefish-overview.desktop	Pinned C++ data/cutefish-overview.desktop	staged-data	Translated original desktop ID with actual shortcuts D-Bus command; private XDG_DATA_DIRS
+usr/share/dbus-1/interfaces/org.cutefish.DisplayConfig.xml	Pinned original CMake referenced undefined DISPLAY_CONFIG_XML; no source XML found	runtime-introspection	Native service exposes wire ABI; no fabricated standalone source XML or global conflicting file
+usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	staged-data	All eight license files; transitive dependency/covered-source obligations before distribution
+usr/share/licenses/lawn-compositor/*.xml (vendored protocols)	Repository protocols/*.xml	staged-data	All exact vendored source notices including wlr-layer-shell and wlr-data-control
+usr/share/licenses/lawn-compositor/xwayland-shell-v1.xml	Locked crate wayland-protocols 0.32.8/staging	xwayland-source	Exact protocol XML/license used by Rust scanner
+usr/share/wayland-sessions/lawn.desktop	Packaging/lawn.desktop	staged-data	Separate native Wayland session; no overriding existing Cutefish session
+usr/share/lawn-compositor/{reference-assets.tsv,install-manifest.tsv,package-files.sha256}	Packaging stage provenance	staged-data	Audit every source asset and staged regular file
+usr/bin/cutefish-{services,appruntime,polkit-agent}	Cutefish core	external	Optional compatible session daemons; no fake service binaries
 usr/libexec/xdg-desktop-portal-cutefish	External portal service owner	external	Compatible trusted executable path/permissions and real isolated capture lifecycle
-usr/libexec/cutefish-screenrecorder	External recorder owner	external	Compatible trusted executable path/permissions
+usr/libexec/cutefish-screenrecorder	External recorder owner	external	Compatible trusted executable path/permissions and real recording runtime
+usr/share/backgrounds/cutefishos/default.jpg	External cutefish-wallpapers	external	Use real installed wallpaper or approved renderer fallback; no fabricated original artwork

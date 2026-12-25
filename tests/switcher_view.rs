@@ -456,3 +456,119 @@ fn native_shadow_role_resize_preload_and_cleanup() {
     assert!(f.container.with(|p| p.children().is_empty()).unwrap());
     f._scene.root().release_render_resources();
 }
+
+#[test]
+fn native_switcher_content_loads_actual_icons_and_uploads_selected_label() {
+    use glow::HasContext;
+    use lawn_compositor::{
+        render::{
+            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+            output_render_context::OutputRenderContext, renderer::Color,
+        },
+        switcher::native_content::NativeSwitcherContent,
+    };
+    let size = Size::new(640, 480);
+    let f = Fixture::new(size);
+    let red = f.tmp.path().join("red.svg");
+    let green = f.tmp.path().join("green.svg");
+    for (path, fill) in [(&red, "#ff0000"), (&green, "#00ff00")] {
+        fs::write(path, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><rect width="64" height="64" fill="{fill}"/></svg>"#)).unwrap();
+    }
+    let one = f.window("one", "One");
+    let two = f.window("two", "Two");
+    let id_one = one.id();
+    let host = NativeSwitcherContent::new(f.main.event_loop());
+    let view = f.view(
+        Some(host.clone()),
+        Some(Rc::new(move |id| {
+            Some(if id == id_one {
+                ApplicationInfo {
+                    name: "First application".into(),
+                    icon: red.to_string_lossy().into(),
+                }
+            } else {
+                ApplicationInfo {
+                    name: "Second application".into(),
+                    icon: green.to_string_lossy().into(),
+                }
+            })
+        })),
+    );
+    let completed = Rc::new(Cell::new(false));
+    host.set_changed(Some(Rc::new({
+        let weak = Rc::downgrade(&view);
+        let completed = completed.clone();
+        move || {
+            completed.set(true);
+            if let Some(view) = weak.upgrade() {
+                view.mark_dirty();
+            }
+        }
+    })));
+    view.show_window_cycle(&[one, two], 0, "");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !completed.get() {
+        f.main.event_loop().dispatch().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "native icons did not finish rasterizing"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let m = view.metrics();
+    let center = |index| {
+        let r = m.icon_rect(index);
+        PointF::new(r.x() + r.width() / 2., r.y() + r.height() / 2.)
+    };
+    let p = center(0);
+    let q = center(1);
+    let image = view.render_image();
+    assert_eq!(image.pixel(p.x as i32, p.y as i32), 0xffff0000);
+    assert_eq!(image.pixel(q.x as i32, q.y as i32), 0xff00ff00);
+    // Actual Mesa texture upload and native scene glass/selection compositing.
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&egl, size).unwrap(),
+    ));
+    let mut renderer = EglRenderer::new(egl.clone());
+    renderer.set_output_context(OutputRenderContext {
+        output_id: "native-switcher-test".into(),
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(Color {
+        a: 1.,
+        ..Default::default()
+    });
+    f.container.with(|n| n.render(&mut renderer));
+    let mut pixel = [0u8; 4];
+    #[allow(unsafe_code)]
+    // SAFETY: read the exact pixel from the current fixture target into 4 bytes.
+    unsafe {
+        egl.gl().unwrap().read_pixels(
+            m.bounds.x() + p.x as i32,
+            size.height - m.bounds.y() - p.y as i32 - 1,
+            1,
+            1,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut pixel)),
+        );
+    }
+    assert!(
+        pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15,
+        "{pixel:?}"
+    );
+    assert!(renderer.end_frame(&target));
+    view.select_window_cycle_entry(1);
+    let selected = view.render_image();
+    assert_ne!(
+        image.bits(),
+        selected.bits(),
+        "selected application label must actually change"
+    );
+    view.hide_window_cycle();
+    assert!(view.render_image().is_null());
+}

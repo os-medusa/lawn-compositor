@@ -185,6 +185,9 @@ impl ImageNode {
     }
 }
 impl NodeBehavior for ImageNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn content(&self) -> Content {
         if self.state.borrow().frames.is_empty() {
             Content::None

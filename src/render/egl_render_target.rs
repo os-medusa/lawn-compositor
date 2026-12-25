@@ -78,15 +78,43 @@ impl TargetDamage {
         self.history.reset();
         self.valid = false;
     }
+    #[cfg(test)]
     fn prepare(
         &mut self,
         size: Size,
         damage: &Region,
         samples: &[Rect],
         context: &OutputRenderContext,
-        mut age: i32,
+        age: i32,
         set_region: Option<impl FnOnce([i32; 4]) -> bool>,
     ) -> Rect {
+        self.prepare_region(
+            size,
+            damage,
+            samples,
+            context,
+            age,
+            false,
+            set_region.map(|set| {
+                move |rects: &[i32]| {
+                    set(rects
+                        .try_into()
+                        .expect("single conservative EGL damage rectangle"))
+                }
+            }),
+        )
+        .bounding_rect()
+    }
+    fn prepare_region(
+        &mut self,
+        size: Size,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+        mut age: i32,
+        allow_sparse: bool,
+        set_region: Option<impl FnOnce(&[i32]) -> bool>,
+    ) -> Region {
         self.prepared = true;
         let full = Rect::from(size);
         let old = &self.context;
@@ -110,14 +138,24 @@ impl TargetDamage {
         // Repairing an old back buffer must not turn unchanged content into
         // future damage. The repaint and newly changed pixels stay separate.
         let repair = self.history.repair_region(&self.frame_damage, age, full);
-        // The current GLES executor uses one scissor; declaring a sparse
-        // partial-update region then drawing its bounding rectangle would
-        // violate EGL_KHR_partial_update. Expand only at that actual
-        // executor boundary, including every blur sample the scissor hits.
-        let mut repaint = cover_samples_physical(repair.bounding_rect(), samples, context, size);
+        // Only ordinary independent draws opt into sparse scissors. Blur,
+        // managed color and expensive fragmented repairs use the existing
+        // conservative single rectangle (including every sampled pixel).
+        const MAX_SCISSORS: usize = 4;
+        let bounds = repair.bounding_rect();
+        let area = |r: Rect| i64::from(r.width()) * i64::from(r.height());
+        let sparse = allow_sparse
+            && samples.is_empty()
+            && (2..=MAX_SCISSORS).contains(&repair.rects().len())
+            && repair.rects().iter().copied().map(area).sum::<i64>() < area(bounds) / 2;
+        let mut repaint = if sparse {
+            repair
+        } else {
+            Region::from(cover_samples_physical(bounds, samples, context, size))
+        };
         if let Some(set_region) = set_region {
-            if !set_region(damage_rect(repaint, size)) {
-                repaint = full;
+            if !set_region(&swap_damage_rects(&repaint, size)) {
+                repaint = Region::from(full);
                 self.frame_damage = Region::from(full);
             }
         }
@@ -217,6 +255,16 @@ impl EglRenderTarget {
         samples: &[Rect],
         context: &OutputRenderContext,
     ) -> Rect {
+        self.prepare_damage_region(damage, samples, context, false)
+            .bounding_rect()
+    }
+    pub(super) fn prepare_damage_region(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+        allow_sparse: bool,
+    ) -> Region {
         let size = self.size();
         let surface = &self.surface;
         let age = if self.buffer_age {
@@ -227,21 +275,23 @@ impl EglRenderTarget {
         } else {
             0
         };
-        self.damage.prepare(
+        self.damage.prepare_region(
             size,
             damage,
             samples,
             context,
             age,
+            allow_sparse,
             self.set_damage_region.map(|set| {
-                move |rect: [i32; 4]| {
-                    // SAFETY: native surface is alive, four exact EGL integer coordinates.
+                move |rects: &[i32]| {
+                    // SAFETY: native surface is alive and every four EGL coordinates
+                    // describe one rectangle in the exact output write region.
                     unsafe {
                         set(
                             surface.display().as_ptr(),
                             surface.raw().as_ptr(),
-                            rect.as_ptr(),
-                            1,
+                            rects.as_ptr(),
+                            (rects.len() / 4) as i32,
                         ) == egl::TRUE
                     }
                 }
@@ -262,21 +312,27 @@ impl EglRenderTarget {
                 move |rects: &[i32]| {
                     // SAFETY: live current EGL surface and exactly four
                     // integers per rectangle, bounded by swap_damage_rects.
-                    unsafe {
+                    let ok = unsafe {
                         swap(
                             surface.display().as_ptr(),
                             surface.raw().as_ptr(),
                             rects.as_ptr(),
                             (rects.len() / 4) as i32,
                         ) == egl::TRUE
+                    };
+                    if !ok {
+                        context.observe_egl_error();
                     }
+                    ok
                 }
             }),
             || {
-                surface
-                    .api()
-                    .swap_buffers(surface.display(), surface.raw())
-                    .is_ok()
+                !context.observed_loss()
+                    && context
+                        .observe_egl_result(
+                            surface.api().swap_buffers(surface.display(), surface.raw()),
+                        )
+                        .is_ok()
             },
         )
     }
@@ -333,6 +389,16 @@ impl<D: AsFd + 'static> EglGbmTarget<D> {
     ) -> Rect {
         self.target.prepare_damage(damage, samples, context)
     }
+    pub(super) fn prepare_damage_region(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+        allow_sparse: bool,
+    ) -> Region {
+        self.target
+            .prepare_damage_region(damage, samples, context, allow_sparse)
+    }
     pub fn invalidate(&mut self) {
         self.target.invalidate();
     }
@@ -378,9 +444,7 @@ impl<D: AsFd + 'static> SwappedGbmFrame<'_, D> {
         let result = unsafe {
             self.target
                 .gbm
-                .acquire_after_swap(importer, primary_plane, state, || {
-                    self.context.finish();
-                })
+                .acquire_after_swap(importer, primary_plane, state, || self.context.finish())
         };
         self.target.swap_pending = false;
         result
@@ -523,6 +587,71 @@ mod tests {
         ));
         assert_eq!(*calls.borrow(), ["damage", "ordinary", "failed"]);
         assert_eq!(prepared(&mut b, rect, &ctx, 1), Rect::from(SIZE));
+    }
+    #[test]
+    fn sparse_output_declares_actual_disjoint_scissors_and_preserves_debt() {
+        let mut state = EglSwapState::default();
+        let mut damage = TargetDamage::default();
+        let ctx = context();
+        let a = Rect::new(2, 3, 4, 5);
+        let b = Rect::new(90, 90, 3, 4);
+        let exact = Region::from(a).united(&Region::from(b));
+        prepared(&mut damage, a, &ctx, 1);
+        presented(&mut damage, &mut state);
+        damage.begin_frame();
+        let repaint = damage.prepare_region(
+            SIZE,
+            &exact,
+            &[],
+            &ctx,
+            1,
+            true,
+            Some(|native: &[i32]| {
+                assert_eq!(native, &[2, 92, 4, 5, 90, 6, 3, 4]);
+                true
+            }),
+        );
+        assert_eq!(repaint, exact);
+        assert_eq!(damage.frame_damage, exact);
+        presented(&mut damage, &mut state);
+        // Age two includes both older rectangles without charging the repair
+        // debt to the latest frame's swap payload.
+        damage.begin_frame();
+        assert_eq!(
+            damage.prepare_region(
+                SIZE,
+                &Region::from(a),
+                &[],
+                &ctx,
+                2,
+                true,
+                None::<fn(&[i32]) -> bool>
+            ),
+            exact
+        );
+        assert_eq!(damage.frame_damage, Region::from(a));
+        // One sampled backdrop means the actual write declaration is the
+        // conservative single scissor, even for far-apart source damage.
+        damage.begin_frame();
+        let sample = Rect::new(1, 1, 7, 9);
+        let repaint = damage.prepare_region(
+            SIZE,
+            &exact,
+            &[sample],
+            &ctx,
+            1,
+            true,
+            Some(|native: &[i32]| {
+                assert_eq!(native.len(), 4);
+                true
+            }),
+        );
+        assert_eq!(repaint, Region::from(exact.bounding_rect().united(sample)));
+        damage.begin_frame();
+        assert_eq!(
+            damage.prepare_region(SIZE, &exact, &[], &ctx, 1, true, Some(|_: &[i32]| false)),
+            Region::from(Rect::from(SIZE))
+        );
     }
     #[test]
     fn separate_swap_damage_rectangles_keep_exact_buffer_history_but_safe_scissor() {

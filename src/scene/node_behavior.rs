@@ -41,6 +41,11 @@ pub trait NodeBehavior: Downcast {
     fn requires_full_repaint(&self) -> bool {
         self.paints_subtree()
     }
+    /// Opt-in only for behaviors whose output writes are ordinary paints,
+    /// not framebuffer reads/effects with cross-pixel dependencies.
+    fn sparse_repaint_safe(&self) -> bool {
+        false
+    }
     fn paints_when_hidden(&self) -> bool {
         false
     }
@@ -85,7 +90,11 @@ pub trait NodeBehavior: Downcast {
 impl_downcast!(NodeBehavior);
 
 pub(super) struct PlainNode;
-impl NodeBehavior for PlainNode {}
+impl NodeBehavior for PlainNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
+}
 
 pub struct ColorNode {
     color: Cell<Color>,
@@ -115,6 +124,9 @@ impl ColorNode {
     }
 }
 impl NodeBehavior for ColorNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn content(&self) -> Content {
         let alpha = self.color.get().a;
         if alpha <= 0.0 {
@@ -185,6 +197,9 @@ impl TextureNode {
     }
 }
 impl NodeBehavior for TextureNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn content(&self) -> Content {
         if self.texture().is_some() {
             Content::Translucent

@@ -331,6 +331,18 @@ impl DrmOutputRuntime {
             .try_borrow()
             .is_ok_and(|driver| driver.last_presented_secure())
     }
+    pub fn last_presented_visible_secure(&self) -> bool {
+        if !self.0.secure_changes.borrow().is_empty() {
+            return false;
+        }
+        self.0.driver.try_borrow().is_ok_and(|driver| {
+            driver.enabled()
+                && !driver.blanked()
+                && driver.route_proof()
+                    == crate::backend::drm::drm_output_frames::RouteProof::Configured
+                && driver.last_presented_secure()
+        })
+    }
     pub fn retire_removed_device(&self) -> io::Result<()> {
         self.update(|driver| driver.retire_removed_device())
     }

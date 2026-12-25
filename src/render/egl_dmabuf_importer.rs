@@ -317,7 +317,7 @@ impl EglImage {
             }
             bind(glow::TEXTURE_2D, self.raw());
             gl.bind_texture(glow::TEXTURE_2D, None);
-            if gl.get_error() != glow::NO_ERROR {
+            if context.checked_gl_error() != glow::NO_ERROR {
                 return None;
             }
         }
@@ -397,7 +397,7 @@ fn bind_external(
             glow::CLAMP_TO_EDGE as i32,
         );
         bind(TEXTURE_EXTERNAL_OES, image.raw());
-        let error = gl.get_error();
+        let error = context.checked_gl_error();
         gl.bind_texture(TEXTURE_EXTERNAL_OES, None);
         error
     };

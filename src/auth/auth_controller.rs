@@ -329,7 +329,10 @@ impl AuthController {
                 self.start_fingerprint();
             }
             BackendEvent::Succeeded => {
-                if self.accepted.get() || !self.busy() || self.sleeping.get() {
+                if self.accepted.get()
+                    || !self.busy()
+                    || (self.mode == Mode::Lock && self.sleeping.get())
+                {
                     return;
                 }
                 self.accepted.set(true);
@@ -464,7 +467,9 @@ impl AuthController {
         }
     }
     pub fn authenticate(&self, password: String) {
-        let mut secret = Secret::take(password);
+        self.authenticate_secret(Secret::take(password));
+    }
+    pub(super) fn authenticate_secret(&self, mut secret: Secret) {
         if !self.password_required() || self.succeeded() || self.sleeping.get() {
             return;
         }

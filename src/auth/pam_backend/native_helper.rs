@@ -11,30 +11,84 @@ use lawn_toolkit::base::file::write_without_sigpipe;
 use std::{
     ffi::{CStr, OsStr},
     io,
-    os::unix::process::ExitStatusExt,
-    path::Path,
+    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
 #[derive(Default)]
 pub struct NativePasswordHelper;
+impl NativePasswordHelper {
+    pub fn verified() -> io::Result<Self> {
+        trusted_helper()?;
+        if current_real_login().is_none_or(|name| name.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Current real UID has no login",
+            ));
+        }
+        Ok(Self)
+    }
+}
+/// Root-controlled fixed executable and service policy. A user-writable
+/// directory would allow replacing the verifier between checking and exec.
+fn protected_file(path: &Path, executable: bool) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let canonical = std::fs::canonicalize(path)?;
+    let metadata = std::fs::metadata(&canonical)?;
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || (executable && metadata.mode() & 0o111 == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Untrusted auth dependency",
+        ));
+    }
+    // Check both the original path and the canonical target's parent chain.
+    for name in [path, canonical.as_path()] {
+        for parent in name.ancestors().skip(1) {
+            let metadata = std::fs::metadata(parent)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Untrusted auth directory",
+                ));
+            }
+        }
+    }
+    Ok(canonical)
+}
+fn trusted_helper() -> io::Result<PathBuf> {
+    let path = Path::new(
+        option_env!("CUTEFISH_AUTH_HELPER").unwrap_or("/usr/libexec/cutefish-auth-helper"),
+    );
+    if path.file_name() != Some(OsStr::new("cutefish-auth-helper")) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let service = option_env!("LAWN_PAM_SERVICE").unwrap_or("cutefish-auth");
+    let policy = match service {
+        "cutefish-auth" => "/etc/pam.d/cutefish-auth",
+        "lawn-auth" => "/etc/pam.d/lawn-auth",
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    protected_file(Path::new(policy), false)?;
+    protected_file(path, true)
+}
 impl PamHelper for NativePasswordHelper {
     fn current_user(&self) -> String {
         current_real_login().unwrap_or_default()
     }
     fn password(&self, input: Secret) -> io::Result<Box<dyn PasswordAttempt>> {
-        let path = Path::new(
-            option_env!("CUTEFISH_AUTH_HELPER").unwrap_or("/usr/libexec/cutefish-auth-helper"),
-        );
-        if !path.is_absolute() || path.file_name() != Some(OsStr::new("cutefish-auth-helper")) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        start_helper(path, input)
+        start_helper(&trusted_helper()?, input)
     }
 }
 /// NSS public account-name lookup only. Never opens shadow or reads pw_passwd.
 #[allow(unsafe_code)]
-fn current_real_login() -> Option<String> {
+pub(super) fn current_real_login() -> Option<String> {
     let uid = rustix::process::getuid().as_raw();
     let mut buffer = vec![0u8; 1024];
     loop {
@@ -112,6 +166,10 @@ fn start_helper(path: &Path, input: Secret) -> io::Result<Box<dyn PasswordAttemp
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut child = Command::new(path)
+        // No inherited loader overrides, fake PAM configuration, or user
+        // command path can change the trusted verifier.
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

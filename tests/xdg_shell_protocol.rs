@@ -6471,3 +6471,72 @@ fn native_foreign_toplevel_revoked_or_blocked_binding_discloses_no_new_metadata(
         reg.shutdown();
     }
 }
+
+#[test]
+fn native_activation_revokes_pending_and_unspent_shell_tokens_across_session_sleep() {
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    let f = Fixture::new();
+    let session = SessionController::new(None, None, SessionState::Active);
+    f.activation.observe_session(&session);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (tokens, next) = mpsc::channel::<String>();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let source = c.map(200, 150);
+        source.t.set_title("activation-source".into());
+        c.sync();
+        tx.send(0).unwrap();
+        let target = c.top();
+        target.t.set_title("activation-target".into());
+        target.t.set_minimized();
+        // Two valid activations of the same unmapped target use one pending
+        // registration, which must be invalidated before the eventual map.
+        c.activation.activate(next.recv().unwrap(), &target.surface);
+        c.activation.activate(next.recv().unwrap(), &target.surface);
+        c.sync();
+        tx.send(1).unwrap();
+        let unused = next.recv().unwrap();
+        target.surface.commit();
+        c.sync();
+        c.ack_attach(&target.surface, &target.x, 200, 150);
+        c.activation.activate(unused, &target.surface);
+        c.sync();
+        tx.send(2).unwrap();
+        c.activation.activate(next.recv().unwrap(), &target.surface);
+        c.sync();
+        tx.send(3).unwrap();
+        next.recv().unwrap();
+    });
+    assert_eq!(f.recv(&rx), 0);
+    let mint = || {
+        f.dispatcher
+            .mutate(|t| f.activation.create_shell_token(t))
+            .unwrap()
+    };
+    tokens.send(mint()).unwrap();
+    tokens.send(mint()).unwrap();
+    assert_eq!(f.recv(&rx), 1);
+    let unused = mint();
+    session.set_sleeping(true);
+    session.set_sleeping(false);
+    tokens.send(unused).unwrap();
+    assert_eq!(f.recv(&rx), 2);
+    let target = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "activation-target")
+        .unwrap();
+    assert!(target.state().is_minimized());
+    assert!(!target.is_active());
+    tokens.send(mint()).unwrap();
+    assert_eq!(f.recv(&rx), 3);
+    assert!(!target.state().is_minimized());
+    assert!(target.is_active());
+    tokens.send(String::new()).unwrap();
+    client.join().unwrap();
+    f.drain();
+}

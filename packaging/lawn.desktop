@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Lawn (Wayland)
+Name[ru]=Lawn (Wayland)
+Comment=Lawn desktop session with native Wayland compositor
+Comment[ru]=Сеанс Lawn с нативным композитором Wayland
+Exec=/usr/bin/lawn-session
+TryExec=/usr/bin/lawn-session
+Type=Application
+DesktopNames=Lawn;Cutefish;

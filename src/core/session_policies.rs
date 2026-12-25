@@ -53,7 +53,19 @@ impl SessionObserver for SecureScanoutPolicy {
             runtime.set_secure_scanout(state.is_blocked());
             // Locking and Unlocking are distinct secure phases. A frame
             // drawn for the prior phase must not end this transition.
-            if matches!(state, SessionState::Locking | SessionState::Unlocking) {
+            if matches!(
+                state,
+                SessionState::Locking | SessionState::Locked | SessionState::Unlocking
+            ) {
+                runtime.withdraw_secure_presentation();
+            }
+        }
+    }
+    fn on_auth_ui_presentation_changed(&self, presented: bool) {
+        if !presented && self.blocked.get() {
+            if let Some(runtime) = self.runtime.borrow().as_ref().and_then(Weak::upgrade) {
+                // An old prompt/identity's pending flip cannot reopen the
+                // credential gate; force a newly rendered secure image.
                 runtime.withdraw_secure_presentation();
             }
         }

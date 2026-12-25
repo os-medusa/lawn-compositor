@@ -167,6 +167,10 @@ impl NativeShell {
             &capture,
             |_| SceneDrawCallbacks::default(),
         )?);
+        common.attach_native_auth(backend.runtime.has_native_input())?;
+        common
+            .services
+            .set_native_output_stats(&backend.runtime.outputs);
         let controller = NativeDisplayController::new(
             backend.clone(),
             common.session.clone(),
@@ -195,7 +199,11 @@ impl NativeShell {
             _idle_policy: idle_policy,
             started: Cell::new(false),
             stopped: Cell::new(false),
-            service_bus: RefCell::new(d.appearance_bus),
+            service_bus: RefCell::new(if d.options.login {
+                None
+            } else {
+                d.appearance_bus
+            }),
         })
     }
     pub fn listen_and_start(&self) -> io::Result<()> {
@@ -230,6 +238,13 @@ impl NativeShell {
             return Err(error);
         }
         self.controller.publisher.publish()?;
+        if self.common.options().login && self.controller.backend.runtime.outputs.heads().is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Native login requires a configured display",
+            ));
+        }
         self.common.cursor.set_held(false);
         self.common.listen_and_start()?;
         if !self.common.options().display_config_service.is_empty()
@@ -254,6 +269,9 @@ impl NativeShell {
         // Stop capture and native output work before destroying Wayland state.
         let detach = self.controller.backend.runtime.attach_capture_owner(None);
         self.capture.shutdown();
+        if let Some(wallpaper) = &self.common.wallpaper {
+            wallpaper.shutdown();
+        }
         self.controller.backend.runtime.stop();
         detach.and(self.common.shutdown())
     }

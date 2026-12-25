@@ -464,6 +464,11 @@ impl Drop for RestoreSourceColor<'_> {
 }
 
 impl NodeBehavior for SurfaceNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        // Opaque-backdrop substitution can still enter the blur drawing
+        // path although its dependency tracker reports no sampled pixels.
+        !self.has_background_blur() && !self.has_subsurface_blur() && !self.reads_content_glass()
+    }
     fn content(&self) -> Content {
         self.classify_content(self.texture().is_some())
     }

@@ -358,7 +358,7 @@ fn source_session_teardown_native_focus_touch_selections_and_cursor_restore() {
             ));
             assert_eq!(cursor_calls.get(), 2);
             assert!(seat.update_key_state(KEY_A, false));
-            // Actual pointer drag and icon role must retire before the lock
+            // Actual pointer drag and active icon use must retire before the lock
             // can be presented, and a new ordinary drag must be refused.
             let icon = t.create_surface();
             let mut icon_image = Bitmap::new(12, 12, Format::Argb32Premultiplied);
@@ -378,7 +378,11 @@ fn source_session_teardown_native_focus_touch_selections_and_cursor_restore() {
             );
             assert!(seat.drag().active() && t.has_role(icon));
             assert!(session.request_lock_in_tree(t));
-            assert!(!seat.drag().busy() && !t.has_role(icon) && !drag_source.alive());
+            assert!(!seat.drag().busy() && t.has_role(icon) && !drag_source.alive());
+            assert!(!t.auxiliary_role_active(
+                icon,
+                lawn_compositor::compositor::sub_surface::AuxiliaryRoleKind::DragIcon
+            ));
             assert!(icon_layer.with(|n| n.children().is_empty()).unwrap());
             let refused = DataSource::new(Rc::new(Source));
             assert!(

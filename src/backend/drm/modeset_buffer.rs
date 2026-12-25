@@ -2,16 +2,21 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Original DrmOutput::fillModesetBuffer: independent target rendering before
 //! a native configuration transaction, including secure blackout and carry.
-use super::{composited_buffer::CompositedBuffer, scene_output_host::CompositedTarget};
+use super::{
+    composited_buffer::CompositedBuffer, scene_output_host::CompositedTarget,
+    submitted_frame::CompositedFrameStorage,
+};
 use crate::render::{
     color_description::OutputColorMode,
     dmabuf::{DmaBufAttributes, DmaBufDevice},
+    egl_context::EglContext,
     egl_renderer::EglRenderer,
     output_render_context::OutputRenderContext,
     renderer::{Color, Renderer},
     texture::Texture,
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HdrModesetColor {
@@ -31,6 +36,13 @@ pub struct ModesetBuffer {
     pub buffer: CompositedBuffer,
     pub carried_frame: Option<Box<dyn Texture>>,
 }
+/// A DMA-BUF fd/export does not certify a previous GBM front-buffer lock.
+/// A carry source must own a real independent scanout-storage lease until
+/// any native GPU read of its imported pixels has been proved complete.
+pub(crate) struct ModesetCarrySource {
+    pub(crate) attributes: DmaBufAttributes,
+    pub(crate) _storage: Rc<dyn CompositedFrameStorage>,
+}
 /// Source only carries an owned compatible SDR frame into a real unblanked
 /// configuration; inherited/HDR signaling and TEST_ONLY always draw black.
 pub fn copy_sdr_scanout(
@@ -42,22 +54,37 @@ pub fn copy_sdr_scanout(
     !test_only && !blanked && !old_hdr && !inherited_hdr
 }
 
-pub fn fill_modeset_buffer(
+/// Prepare a fresh modeset target without reading any previous scanout.
+pub fn fill_black_modeset_buffer(
     renderer: &mut EglRenderer,
     target: &mut impl CompositedTarget,
     options: ModesetBufferOptions<'_>,
-    export: impl FnOnce() -> Option<DmaBufAttributes>,
 ) -> Option<ModesetBuffer> {
-    fill_with(renderer, target, options, export, |renderer, attrs| {
-        renderer.import_dma_buf(attrs)
-    })
+    fill_modeset_buffer(renderer, target, options, || None)
+}
+
+pub(crate) fn fill_modeset_buffer(
+    renderer: &mut EglRenderer,
+    target: &mut impl CompositedTarget,
+    options: ModesetBufferOptions<'_>,
+    export: impl FnOnce() -> Option<ModesetCarrySource>,
+) -> Option<ModesetBuffer> {
+    fill_with(
+        renderer,
+        target,
+        options,
+        export,
+        |renderer, attrs| renderer.import_dma_buf(attrs),
+        EglContext::finish,
+    )
 }
 fn fill_with(
     renderer: &mut EglRenderer,
     target: &mut impl CompositedTarget,
     options: ModesetBufferOptions<'_>,
-    export: impl FnOnce() -> Option<DmaBufAttributes>,
+    export: impl FnOnce() -> Option<ModesetCarrySource>,
     import: impl FnOnce(&mut EglRenderer, &DmaBufAttributes) -> Option<Box<dyn Texture>>,
+    finish_copy: impl FnOnce(&EglContext) -> bool,
 ) -> Option<ModesetBuffer> {
     if options.size.is_empty() || (options.hdr.is_some() && !target.supports_hdr_output(renderer)) {
         return None;
@@ -76,9 +103,9 @@ fn fill_with(
         context.reference_white = hdr.reference_white.min(hdr.peak_luminance);
     }
     renderer.set_output_context(context);
-    let copy =
+    let mut copy =
         if options.copy_scanout && (!options.secure_scanout || options.carry_over_while_secure) {
-            export().filter(|attrs| attrs.size() == options.size)
+            export().filter(|source| source.attributes.size() == options.size)
         } else {
             None
         };
@@ -92,21 +119,34 @@ fn fill_with(
             b: 0.,
             a: 1.,
         });
-        let texture = copy.as_ref().and_then(|attrs| import(renderer, attrs));
+        let texture = copy
+            .as_ref()
+            .and_then(|source| import(renderer, &source.attributes));
         let mut carried_frame = None;
         if let Some(texture) = texture.as_deref() {
             if options.keep_carried_frame {
                 // The source copies into our texture, not a borrowed
                 // scanout from a former master that can still be modified.
-                Renderer::render_to_texture(
+                if !Renderer::render_to_texture(
                     renderer,
                     &mut carried_frame,
                     viewport,
                     viewport,
                     &mut |renderer| renderer.draw_texture(texture, viewport, 1.),
-                );
+                ) {
+                    carried_frame = None;
+                }
             }
             renderer.draw_texture(texture, viewport, 1.);
+        }
+        // Swap or a modeset is not a proof that asynchronous GL reads of the
+        // previous CRTC buffer have completed. This rare transition may
+        // synchronously finish; never let a failed finish retire the source
+        // lock or return the partially prepared route to the transaction.
+        if texture.is_some() && !finish_copy(renderer.context()) {
+            eprintln!("Unproved modeset carry read; quarantining source storage");
+            std::mem::forget((copy.take(), texture, carried_frame));
+            return None;
         }
         let (_, buffer) = target.finish(renderer);
         // Keep the actual imported texture and GEM fd owners alive until
@@ -222,19 +262,22 @@ mod tests {
             hdr: None,
         }
     }
-    fn attrs(size: Size) -> DmaBufAttributes {
+    fn attrs(size: Size) -> ModesetCarrySource {
         let fd = UnixStream::pair().unwrap().0.into();
-        DmaBufAttributes::new(
-            size,
-            Fourcc::Xrgb8888 as u32,
-            u64::from(Modifier::Invalid),
-            false,
-            vec![DmaBufPlane {
-                fd,
-                offset: 0,
-                stride: size.width as u32 * 4,
-            }],
-        )
+        ModesetCarrySource {
+            attributes: DmaBufAttributes::new(
+                size,
+                Fourcc::Xrgb8888 as u32,
+                u64::from(Modifier::Invalid),
+                false,
+                vec![DmaBufPlane {
+                    fd,
+                    offset: 0,
+                    stride: size.width as u32 * 4,
+                }],
+            ),
+            _storage: Rc::new(Storage),
+        }
     }
 
     #[test]
@@ -278,11 +321,51 @@ mod tests {
                     PixelFormat::Bgra8888,
                 )
             },
+            EglContext::finish,
         )
         .unwrap();
         assert_eq!(target.pixel.get(), [255, 0, 0, 255]);
         assert_eq!(result.carried_frame.as_ref().unwrap().size(), SIZE);
         assert_eq!(renderer.state().output_context(), &previous);
+    }
+
+    #[test]
+    fn modeset_without_a_storage_lease_uses_black_and_failed_carry_never_adopts() {
+        let (mut renderer, mut target, _) = setup();
+        let black = fill_with(
+            &mut renderer,
+            &mut target,
+            options(),
+            || None,
+            |_, _| panic!("no independent previous storage owner"),
+            |_| panic!("there was no borrowed scanout read"),
+        )
+        .unwrap();
+        assert_eq!(target.pixel.get(), [0, 0, 0, 255]);
+        assert!(black.carried_frame.is_none());
+        let storage: Rc<dyn CompositedFrameStorage> = Rc::new(Storage);
+        let alive = Rc::downgrade(&storage);
+        let mut source = attrs(SIZE);
+        source._storage = storage;
+        let failed = fill_with(
+            &mut renderer,
+            &mut target,
+            options(),
+            || Some(source),
+            |renderer, _| {
+                renderer.create_owned_texture(
+                    SIZE,
+                    &[0u8, 0, 255, 255].repeat(64),
+                    32,
+                    PixelFormat::Bgra8888,
+                )
+            },
+            |_| false, // an actual GL read with its completion proof deliberately withheld
+        );
+        assert!(failed.is_none());
+        assert_eq!(target.swaps.get(), 1);
+        assert_eq!(alive.strong_count(), 1, "unproved read pins old storage");
+        assert!(!renderer.in_frame());
     }
 
     #[test]
@@ -294,6 +377,7 @@ mod tests {
             options(),
             || Some(attrs(Size::new(4, 4))),
             |_, _| panic!("incompatible source size"),
+            EglContext::finish,
         )
         .unwrap();
         assert_eq!(target.pixel.get(), [0, 0, 0, 255]);

@@ -185,8 +185,8 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
         // SAFETY: the caller guarantees the exact successful swap pairing.
         drop(unsafe { self.lock_after_swap() });
     }
-    /// Source DrmOutput::acquireComposited. The finish callback must invoke
-    /// the current EGL renderer's GPU finish before any fallback CPU read.
+    /// Source DrmOutput::acquireComposited. The finish callback must prove
+    /// current-context GPU completion before any fallback CPU read.
     ///
     /// # Safety
     /// Same exact successful swap/lock pairing as lock_after_swap. The
@@ -197,26 +197,50 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
         importer: &DrmFramebufferImporter,
         primary_plane: u32,
         transfer: &mut CompositedTransferState,
-        finish_gpu: impl FnOnce(),
+        finish_gpu: impl FnOnce() -> bool,
     ) -> Option<CompositedBuffer> {
         transfer.begin_acquisition();
         // SAFETY: caller guarantees the swap/lock pairing.
         let mut buffer = unsafe { self.lock_after_swap() }.ok()?;
+        let mut unproven = false;
         let primary = transfer.transfer(
             &mut buffer.bo,
             importer,
             primary_plane,
             self.foreign_renderer,
             |bo, importer| {
-                finish_gpu();
-                copy_mapped_gbm(bo, importer)
+                copy_after_finish(
+                    || {
+                        let ready = finish_gpu();
+                        unproven = !ready;
+                        ready
+                    },
+                    || copy_mapped_gbm(bo, importer),
+                )
             },
-        )?;
+        );
+        if unproven {
+            // An unproved GPU writer must not return this GBM lock to the
+            // pool, even though no CPU mapping or KMS commit occurred.
+            eprintln!("Unproved GPU completion before CPU transfer; quarantining GBM front buffer");
+            std::mem::forget(buffer);
+            return None;
+        }
         Some(CompositedBuffer {
-            primary,
+            primary: primary?,
             storage: Box::new(buffer),
         })
     }
+}
+
+fn copy_after_finish<T>(
+    finish_gpu: impl FnOnce() -> bool,
+    copy: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !finish_gpu() {
+        return None;
+    }
+    copy()
 }
 
 pub(crate) struct GbmWindowLease<D: AsFd + 'static>(Rc<DrmGbmSurface<D>>);
@@ -237,6 +261,18 @@ impl<D: AsFd + 'static> CompositedFrameStorage for LockedGbmBuffer<D> {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn foreign_cpu_copy_never_maps_until_current_context_completion() {
+        assert_eq!(
+            copy_after_finish(
+                || false,
+                || -> Option<u32> { panic!("unproven GPU writes must not be read by CPU") }
+            ),
+            None
+        );
+        assert_eq!(copy_after_finish(|| true, || Some(42)), Some(42));
+    }
+
     use super::*;
     fn attempts(
         options: GbmSurfaceOptions,

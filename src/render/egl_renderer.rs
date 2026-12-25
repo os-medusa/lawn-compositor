@@ -56,6 +56,16 @@ pub trait SceneRenderTarget {
         samples: &[Rect],
         context: &OutputRenderContext,
     ) -> Rect;
+    /// Legacy/custom targets may retain their single-scissor contract.
+    fn prepare_damage_region(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+        _: bool,
+    ) -> Region {
+        Region::from(self.prepare_damage(damage, samples, context))
+    }
     fn invalidate(&mut self);
 }
 impl SceneRenderTarget for EglRenderTarget {
@@ -78,6 +88,15 @@ impl SceneRenderTarget for EglRenderTarget {
         context: &OutputRenderContext,
     ) -> Rect {
         self.prepare_damage(damage, samples, context)
+    }
+    fn prepare_damage_region(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+        allow_sparse: bool,
+    ) -> Region {
+        self.prepare_damage_region(damage, samples, context, allow_sparse)
     }
     fn invalidate(&mut self) {
         self.invalidate();
@@ -103,6 +122,15 @@ impl<D: AsFd + 'static> SceneRenderTarget for EglGbmTarget<D> {
         context: &OutputRenderContext,
     ) -> Rect {
         self.prepare_damage(damage, samples, context)
+    }
+    fn prepare_damage_region(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        context: &OutputRenderContext,
+        allow_sparse: bool,
+    ) -> Region {
+        self.prepare_damage_region(damage, samples, context, allow_sparse)
     }
     fn invalidate(&mut self) {
         self.invalidate();
@@ -241,6 +269,7 @@ pub struct EglRenderer {
     managed_frame: bool,
     managed_tint: ColorTransform,
     pub(super) repaint: Option<Rect>,
+    sparse_scissors: Vec<[i32; 4]>,
     pub(super) outline_shape: RoundedShape,
     pub(super) outline_width: f64,
     pub(super) clip_uniforms: RefCell<BTreeMap<glow::Program, ClipState>>,
@@ -283,6 +312,7 @@ impl EglRenderer {
             managed_frame: false,
             managed_tint: ColorTransform::default(),
             repaint: None,
+            sparse_scissors: Vec::new(),
             outline_shape: RoundedShape::default(),
             outline_width: 0.,
             clip_uniforms: RefCell::default(),
@@ -316,13 +346,9 @@ impl EglRenderer {
         self.fences.release(self.current.is_some())
     }
     pub(super) fn finish_gpu_reads(context: &EglContext) -> bool {
-        let Some(gl) = context.gl() else { return false };
-        // The same issuing context must actually be current. Never interpret
-        // a missing context, timeout, reset/error or glFlush as completion.
-        if !context.finish() {
-            return false;
-        }
-        unsafe { gl.get_error() == glow::NO_ERROR }
+        // Only the same issuing context with checked completion/reset status
+        // may retire renderer-owned native resources.
+        context.finish()
     }
     pub(super) fn recover_gpu_reads(&mut self) -> bool {
         let mut proof = None;
@@ -489,6 +515,7 @@ impl EglRenderer {
             backdrop.borrow_mut().set_drawing(true);
         }
         self.frame_failed = false;
+        self.state.auth_ui_painted = false;
         self.managed_tint = ColorTransform::default();
         if !self.ensure_programs() {
             self.cancel_frame();
@@ -556,10 +583,12 @@ impl EglRenderer {
             gl.disable(glow::SCISSOR_TEST);
         }
         self.repaint = None;
+        self.sparse_scissors.clear();
         self.state.paint_clip = None;
         true
     }
     pub fn apply_repaint(&mut self, repaint: Rect) {
+        self.sparse_scissors.clear();
         let Some(target) = &self.current else {
             return;
         };
@@ -575,6 +604,69 @@ impl EglRenderer {
                     repaint.width(),
                     repaint.height(),
                 );
+            }
+        }
+    }
+    fn apply_repaint_region(&mut self, repaint: &Region) {
+        self.apply_repaint(repaint.bounding_rect());
+        if repaint.rects().len() <= 1 {
+            return;
+        }
+        let Some(target) = &self.current else { return };
+        let size = target.borrow().size();
+        self.sparse_scissors = repaint
+            .rects()
+            .iter()
+            .map(|rect| {
+                [
+                    rect.x(),
+                    size.height - rect.y() - rect.height(),
+                    rect.width(),
+                    rect.height(),
+                ]
+            })
+            .collect();
+    }
+    pub(super) fn sparse_output_repaint(&self) -> bool {
+        !self.sparse_scissors.is_empty() && !self.state.capturing
+    }
+    /// One scene traversal, one VBO upload per draw. Issue each primitive
+    /// into non-overlapping physical scissor boxes instead of repainting
+    /// the bounding gap or replaying stateful scene node behaviors.
+    pub(super) fn with_output_scissors(&self, gl: &glow::Context, mut draw: impl FnMut()) {
+        if !self.sparse_output_repaint() || !self.pass.is_output_pass() {
+            draw();
+            return;
+        }
+        // Only audited top-level ordinary paint calls are admitted. Save
+        // the actual GL clip too, so a constrained primitive never expands
+        // its write region beyond either clip.
+        let mut saved = [0; 4];
+        let enabled = unsafe {
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut saved);
+            gl.is_enabled(glow::SCISSOR_TEST)
+        };
+        let clip = Rect::new(saved[0], saved[1], saved[2], saved[3]);
+        unsafe {
+            gl.enable(glow::SCISSOR_TEST);
+        }
+        for &[x, y, w, h] in &self.sparse_scissors {
+            let mut rect = Rect::new(x, y, w, h);
+            if enabled {
+                rect = rect.intersected(clip);
+            }
+            if rect.is_empty() {
+                continue;
+            }
+            unsafe {
+                gl.scissor(rect.x(), rect.y(), rect.width(), rect.height());
+            }
+            draw();
+        }
+        unsafe {
+            gl.scissor(saved[0], saved[1], saved[2], saved[3]);
+            if !enabled {
+                gl.disable(glow::SCISSOR_TEST);
             }
         }
     }
@@ -653,7 +745,7 @@ impl EglRenderer {
             if scissored {
                 gl.enable(glow::SCISSOR_TEST);
             }
-            gl.get_error() == glow::NO_ERROR
+            self.context.checked_gl_error() == glow::NO_ERROR
         }
     }
     pub fn tint_frame(&mut self, transform: ColorTransform) {
@@ -675,6 +767,7 @@ impl EglRenderer {
             BackdropFilter::schedule_release(backdrop);
         }
         self.repaint = None;
+        self.sparse_scissors.clear();
         self.state.paint_clip = None;
         self.current = None;
     }
@@ -737,6 +830,7 @@ impl EglRenderer {
             }
         }
         self.repaint = None;
+        self.sparse_scissors.clear();
         self.state.paint_clip = None;
         if let Some(backdrop) = &self.backdrop {
             backdrop.borrow_mut().set_drawing(false);
@@ -753,7 +847,12 @@ impl EglRenderer {
             }
         }
     }
-    pub(super) fn prepare_frame_damage(&mut self, damage: &Region, samples: &[Rect]) {
+    pub(super) fn prepare_frame_damage(
+        &mut self,
+        damage: &Region,
+        samples: &[Rect],
+        allow_sparse: bool,
+    ) {
         if self.state.capturing {
             return;
         }
@@ -765,9 +864,14 @@ impl EglRenderer {
             if guard.damage_prepared() {
                 return;
             }
-            guard.prepare_damage(damage, samples, self.state.output_context())
+            guard.prepare_damage_region(
+                damage,
+                samples,
+                self.state.output_context(),
+                allow_sparse && !self.state.color_managed() && samples.is_empty(),
+            )
         };
-        self.apply_repaint(repaint);
+        self.apply_repaint_region(&repaint);
     }
     pub(super) fn frame_repaints(&self, logical: Rect) -> bool {
         if self.state.capturing {

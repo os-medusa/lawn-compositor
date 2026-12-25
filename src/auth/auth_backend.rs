@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FingerprintAttempt(u64);
 impl FingerprintAttempt {
+    #[allow(deprecated)] // Keep the source-compatible atomic API on older supported Rust.
     pub(super) fn fresh() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(

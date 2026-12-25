@@ -17,7 +17,7 @@ use crate::{
     display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
     input::input_manager::InputManager,
     scene::scene::Scene,
-    session::session_controller::SessionController,
+    session::{session_controller::SessionController, session_state::SessionState},
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::base::signal::{Signal, Subscription};
@@ -140,12 +140,14 @@ impl NativeSessionRuntime {
     }
     /// Source bindFrames subscriptions track the actual head lifetime.
     pub fn rebind_head_subscriptions(self: &Rc<Self>) {
+        self.context.session.withdraw_route_presentations();
         self.head_subscriptions.borrow_mut().clear();
         if let Some(boost) = self.boost.upgrade() {
             boost.clear_pressure();
         }
         for (source, head) in self.outputs.heads().into_iter().enumerate() {
             let weak = Rc::downgrade(self);
+            let route = head.output.runtime.downgrade();
             let secure = head
                 .output
                 .binding
@@ -155,20 +157,66 @@ impl NativeSessionRuntime {
                         let session = this.context.session.clone();
                         let output = output.clone();
                         let epoch = session.transition_epoch();
+                        let topology = this.topology_epoch.get();
+                        let weak = Rc::downgrade(&this);
+                        let route = route.clone();
                         this.context.compositor.mutate_when_idle(move |tree| {
-                            session.notify_output_presented_for_epoch_in_tree(tree, &output, epoch)
+                            let Some(this) = weak.upgrade() else {
+                                return;
+                            };
+                            if topology != this.topology_epoch.get()
+                                || epoch != session.transition_epoch()
+                                || !this.context.seat.is_active()
+                            {
+                                return;
+                            }
+                            // Real secure page-flip publication, never the
+                            // separate positively dark route acknowledgement.
+                            let configured = route
+                                .upgrade()
+                                .is_some_and(|runtime| runtime.last_presented_visible_secure());
+                            if configured {
+                                session.notify_output_presented_for_epoch_in_tree(
+                                    tree, &output, epoch,
+                                );
+                                // The privacy barrier may just have advanced
+                                // Locking -> Locked, invalidating this frame.
+                                // Await a fresh credential image in that phase.
+                                if epoch == session.transition_epoch() {
+                                    session.set_auth_ui_presented(true);
+                                }
+                            }
                         });
                     }
                 });
             let weak = Rc::downgrade(self);
             let boost = head.output.runtime.events().connect(move |event| {
-                if let OutputFrameEvent::DeadlinePressure(pressured) = event
-                    && let Some(boost) = weak.upgrade().and_then(|this| this.boost.upgrade())
-                {
-                    boost.observe_deadline_pressure(source as u64, pressured);
+                let Some(this) = weak.upgrade() else { return };
+                match event {
+                    OutputFrameEvent::DeadlinePressure(pressured) => {
+                        if let Some(boost) = this.boost.upgrade() {
+                            boost.observe_deadline_pressure(source as u64, pressured);
+                        }
+                    }
+                    OutputFrameEvent::Discarded { .. }
+                        if this.context.session.auth_ui_presented()
+                            && !this.outputs.heads().iter().any(|head| {
+                                head.output.runtime.last_presented_visible_secure()
+                            }) =>
+                    {
+                        // A lost flip can make the previously lit secure
+                        // route unknown/dark. Do not keep accepting secrets.
+                        this.context.session.invalidate_auth_ui();
+                    }
+                    _ => {}
                 }
             });
             self.head_subscriptions.borrow_mut().extend([secure, boost]);
+        }
+        if self.context.session.is_blocked() {
+            // Rebinding discards old route credits. Retained heads must also
+            // produce a fresh secure frame after the new subscription exists.
+            self.outputs.withdraw_secure_presentation();
         }
         if let Some(owner) = self
             .capture_owner
@@ -234,12 +282,16 @@ impl NativeSessionRuntime {
         self.topology_epoch.get()
     }
     pub fn invalidate_outputs(&self) {
+        self.context.session.withdraw_route_presentations();
         if let Some(boost) = self.boost.upgrade() {
             boost.clear_pressure();
         }
         self.topology_epoch
             .set(self.topology_epoch.get().wrapping_add(1));
         self.outputs_invalidated.emit(());
+    }
+    pub fn has_native_input(&self) -> bool {
+        self.context.input_backend.is_some()
     }
     pub fn session_blocked(&self) -> bool {
         self.context.session.is_blocked()
@@ -308,6 +360,7 @@ impl NativeSessionRuntime {
             // Source output reprobe/transaction listener handles re-enable.
             self.invalidate_outputs();
         } else {
+            self.context.session.withdraw_route_presentations();
             for head in self.outputs.heads() {
                 head.output.runtime.disable();
             }
@@ -387,8 +440,16 @@ impl NativeBackendSession {
             .session
             .secure_container()
             .map(|container| Rc::downgrade(&container));
+        let session = Rc::downgrade(&d.session);
         let mut callbacks: NativeDrawCallbacks = Box::new(move |model| {
             let mut callbacks = callbacks(model);
+            let ui_session = session.clone();
+            callbacks.auth_ui_required = Some(Rc::new(move || {
+                ui_session.upgrade().is_some_and(|session| {
+                    matches!(session.state(), SessionState::Login | SessionState::Locked)
+                        && !session.is_sleeping()
+                })
+            }));
             let secure = secure.clone();
             callbacks.secure_content_settled = Some(Rc::new(move |time| {
                 secure

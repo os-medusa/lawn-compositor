@@ -1893,6 +1893,9 @@ impl WindowAnimation {
     }
 }
 impl NodeBehavior for WindowAnimation {
+    fn sparse_repaint_safe(&self) -> bool {
+        self.timing.get().settled()
+    }
     fn content(&self) -> Content {
         Content::Translucent
     }

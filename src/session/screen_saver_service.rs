@@ -103,7 +103,20 @@ impl ScreenSaverService {
         true
     }
     pub fn set_inhibition(&self, acquire: Option<Hook>, release: Option<Hook>) {
+        self.clear_inhibition();
         self.inhibition.replace((acquire, release));
+    }
+    /// Release every cookie on the original counter before dropping its
+    /// owner. Removing the hooks alone would strand shared inhibition.
+    pub fn clear_inhibition(&self) {
+        let (_, release) = self.inhibition.take();
+        self.owners.take();
+        let count = self.cookies.take().len();
+        if let Some(release) = release {
+            for _ in 0..count {
+                release();
+            }
+        }
     }
     pub fn lock(&self) {
         let _ = self.lock_request(None);
@@ -228,6 +241,7 @@ impl SessionObserver for ScreenSaverService {
 }
 impl Drop for ScreenSaverService {
     fn drop(&mut self) {
+        self.clear_inhibition();
         if let Some(id) = self.observer.take() {
             self.session.remove_observer(id);
         }

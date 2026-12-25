@@ -302,7 +302,11 @@ fn original_client_cursor_role_hotspot_surface_detach_and_explicit_hide() {
     assert!(pointer.has_cursor_request());
     assert!(f.seat.has_client_cursor_request());
     assert!(!f.seat.has_client_cursor());
-    assert!(!f.tree.has_role(image));
+    assert!(f.tree.has_role(image));
+    assert!(!f.tree.auxiliary_role_active(
+        image,
+        lawn_compositor::compositor::sub_surface::AuxiliaryRoleKind::Cursor
+    ));
     assert_eq!(node.with(NodeView::parent), Some(None));
     assert!(node.is_alive());
     pointer.set_cursor_shape(&mut f.tree, CursorShape::Text);

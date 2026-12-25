@@ -114,6 +114,9 @@ impl GlRenderPass {
     pub fn viewport(&self) -> Size {
         self.viewport
     }
+    pub(super) fn is_output_pass(&self) -> bool {
+        self.sources.is_empty() && self.target_texture.is_none()
+    }
     pub fn offset(&self) -> PointF {
         self.offset
     }
@@ -577,7 +580,7 @@ fn read_image(context: &EglContext, size: Size) -> Bitmap<'static> {
             glow::UNSIGNED_BYTE,
             glow::PixelPackData::Slice(Some(bitmap.bits_mut())),
         );
-        if gl.get_error() != glow::NO_ERROR {
+        if context.checked_gl_error() != glow::NO_ERROR {
             return Bitmap::default();
         }
     }
@@ -734,8 +737,7 @@ impl EglRenderer {
                     continue;
                 };
                 let complete = framebuffer.attach(texture.name());
-                let gl = context.gl().expect("current probe context");
-                let error = unsafe { gl.get_error() };
+                let error = context.checked_gl_error();
                 if complete && error == glow::NO_ERROR {
                     modifiers.push(modifier);
                 }
@@ -901,7 +903,7 @@ impl EglRenderer {
             gl.viewport(0, 0, size.width, size.height);
             gl.disable(glow::SCISSOR_TEST);
         }
-        if unsafe { gl.get_error() } != glow::NO_ERROR {
+        if context.checked_gl_error() != glow::NO_ERROR {
             return CaptureWriteOutcome::Rejected;
         }
         // Capture is bottom-up. Sample it as top-down, replacing every pixel
@@ -927,7 +929,7 @@ impl EglRenderer {
         // or KMS acceptance cannot be used as a completion substitute.
         // This intentional synchronous boundary is isolated to client DMA-BUF
         // capture; ordinary compositing retains asynchronous sampled batches.
-        let draw_error = unsafe { gl.get_error() };
+        let draw_error = context.checked_gl_error();
         if finish(&context) {
             renderer.gpu_reads.drain_proven();
             renderer.capture_writes.drain_proven();
@@ -1143,7 +1145,7 @@ impl EglRenderer {
                 glow::PixelPackData::BufferOffset(0),
             );
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-            if gl.get_error() != glow::NO_ERROR {
+            if context.checked_gl_error() != glow::NO_ERROR {
                 return None;
             }
         }
@@ -1395,7 +1397,7 @@ impl EglRenderer {
                 glow::TEXTURE_MIN_FILTER,
                 glow::LINEAR_MIPMAP_LINEAR as i32,
             );
-            let ok = gl.get_error() == glow::NO_ERROR;
+            let ok = self.context.checked_gl_error() == glow::NO_ERROR;
             t.properties().mipmapped.set(ok);
             if !ok {
                 gl.tex_parameter_i32(

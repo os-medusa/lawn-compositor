@@ -35,15 +35,20 @@ struct Observer {
     id: SessionObserverId,
     observer: Weak<dyn SessionObserver>,
 }
+/// Unforgeable owner identity within the native compositor. The protocol
+/// session gate never receives this capability.
+pub(crate) struct AuthAuthority(Rc<()>);
 pub struct SessionController {
     secure: Option<Rc<SecureContainer>>,
     delegate: Option<Rc<dyn SessionDelegate>>,
     auth_input: RefCell<Option<Weak<dyn EventSink>>>,
+    auth_authority: RefCell<Option<Weak<()>>>,
     observers: RefCell<Vec<Observer>>,
     next_observer: Cell<u64>,
     presented: RefCell<BTreeSet<String>>,
     transition_epoch: Cell<u64>,
     lock_available: Cell<bool>,
+    auth_ui_presented: Cell<bool>,
     state: Cell<SessionState>,
     unlocking_from: Cell<SessionState>,
     sleeping: Cell<bool>,
@@ -58,11 +63,13 @@ impl SessionController {
             secure,
             delegate,
             auth_input: RefCell::default(),
+            auth_authority: RefCell::default(),
             observers: RefCell::default(),
             next_observer: Cell::new(1),
             presented: RefCell::default(),
             transition_epoch: Cell::new(0),
             lock_available: Cell::new(true),
+            auth_ui_presented: Cell::new(false),
             state: Cell::new(initial),
             unlocking_from: Cell::new(SessionState::Locked),
             sleeping: Cell::new(false),
@@ -86,6 +93,49 @@ impl SessionController {
     }
     pub fn lock_available(&self) -> bool {
         self.lock_available.get()
+    }
+    /// Physical privacy (including a confirmed-dark output) is distinct
+    /// from actually showing a credential UI. Only the current native
+    /// output owner may establish the latter after a qualified page flip.
+    pub fn set_auth_ui_presented(&self, presented: bool) {
+        let presented = presented
+            && matches!(self.state(), SessionState::Login | SessionState::Locked)
+            && !self.is_sleeping();
+        if self.auth_ui_presented.replace(presented) != presented {
+            for observer in self.observers() {
+                observer.on_auth_ui_presentation_changed(presented);
+            }
+        }
+    }
+    pub fn auth_ui_presented(&self) -> bool {
+        self.auth_ui_presented.get()
+            && matches!(self.state(), SessionState::Login | SessionState::Locked)
+            && !self.is_sleeping()
+    }
+    /// Prompt, identity, or selected session changed. Discard any previously
+    /// queued proof even if the gate was already closed.
+    pub fn invalidate_auth_ui(&self) {
+        if matches!(self.state(), SessionState::Login | SessionState::Locked) {
+            self.advance_transition_epoch();
+            self.clear_auth_ui_proof(true);
+        }
+    }
+    fn clear_auth_ui_proof(&self, force: bool) {
+        if self.auth_ui_presented.replace(false) || force {
+            for observer in self.observers() {
+                observer.on_auth_ui_presentation_changed(false);
+            }
+        }
+    }
+    /// Seat/route ownership can change without changing logical output
+    /// geometry or display IDs. Withdraw all earlier physical proof.
+    pub fn withdraw_route_presentations(&self) {
+        self.advance_transition_epoch();
+        self.presented.borrow_mut().clear();
+        self.clear_auth_ui_proof(matches!(
+            self.state(),
+            SessionState::Login | SessionState::Locked
+        ));
     }
     pub fn transition_epoch(&self) -> u64 {
         self.transition_epoch.get()
@@ -125,6 +175,7 @@ impl SessionController {
         }
         self.advance_transition_epoch();
         self.presented.borrow_mut().clear();
+        self.set_auth_ui_presented(false);
         let blocked = state.is_blocked();
         if let Some(secure) = &self.secure {
             secure.set_blocked(blocked);
@@ -152,6 +203,7 @@ impl SessionController {
     }
     pub fn set_sleeping(&self, sleeping: bool) {
         if self.sleeping.replace(sleeping) != sleeping {
+            self.invalidate_auth_ui();
             for observer in self.observers() {
                 observer.on_session_sleeping_changed(sleeping);
             }
@@ -227,6 +279,10 @@ impl SessionController {
             let old = secure.outputs();
             if old != outputs {
                 self.advance_transition_epoch();
+                self.clear_auth_ui_proof(matches!(
+                    self.state(),
+                    SessionState::Login | SessionState::Locked
+                ));
                 {
                     let mut presented = self.presented.borrow_mut();
                     for old in old.iter().filter(|old| !outputs.contains(old)) {
@@ -317,11 +373,51 @@ impl SessionController {
         }
         self.finish_transition(tree);
     }
+    /// Fixture/model owners without a native authentication authority.
     pub fn request_unlock(&self) -> bool {
-        self.request_unlock_with(None)
+        self.auth_authority.borrow().is_none() && self.request_unlock_with(None)
     }
     pub fn request_unlock_in_tree(&self, tree: &mut SurfaceHierarchy) -> bool {
-        self.request_unlock_with(Some(tree))
+        self.auth_authority.borrow().is_none() && self.request_unlock_with(Some(tree))
+    }
+    pub(crate) fn install_auth_owner(
+        &self,
+        input: &Rc<dyn EventSink>,
+        lock_ready: bool,
+    ) -> std::io::Result<AuthAuthority> {
+        if self.auth_authority.borrow().is_some() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let authority = AuthAuthority(Rc::new(()));
+        self.auth_authority
+            .replace(Some(Rc::downgrade(&authority.0)));
+        self.auth_input.replace(Some(Rc::downgrade(input)));
+        self.set_lock_available(lock_ready);
+        Ok(authority)
+    }
+    fn owns_auth(&self, authority: &AuthAuthority) -> bool {
+        self.auth_authority
+            .borrow()
+            .as_ref()
+            .is_some_and(|key| key.ptr_eq(&Rc::downgrade(&authority.0)))
+    }
+    pub(crate) fn authenticated_unlock_in_tree(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        authority: &AuthAuthority,
+    ) -> bool {
+        self.owns_auth(authority)
+            && self.state() == SessionState::Locked
+            && !self.is_sleeping()
+            && self.request_unlock_with(Some(tree))
+    }
+    pub(crate) fn uninstall_auth_owner(&self, authority: &AuthAuthority) {
+        if self.owns_auth(authority) {
+            self.set_lock_available(false);
+            self.auth_input.take();
+            // Keep the closed capability slot occupied. No later model or
+            // untrusted path can unlock a live session after owner teardown.
+        }
     }
     fn request_unlock_with(&self, tree: Option<&mut SurfaceHierarchy>) -> bool {
         if !self.lock_available()
@@ -358,7 +454,9 @@ impl SessionController {
         !self.is_blocked()
     }
     pub fn set_auth_input(&self, input: Option<&Rc<dyn EventSink>>) {
-        self.auth_input.replace(input.map(Rc::downgrade));
+        if self.auth_authority.borrow().is_none() {
+            self.auth_input.replace(input.map(Rc::downgrade));
+        }
     }
 }
 impl SessionGate for SessionController {

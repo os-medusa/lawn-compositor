@@ -1,0 +1,54 @@
+# Maintainer: os-medusa maintainers
+# Build from this recipe with LAWN_SOURCE_COMMIT set to the verified compositor
+# commit. This package intentionally does not replace Cutefish.
+pkgname=lawn-compositor
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lawn native Wayland compositor and selectable desktop session"
+arch=('x86_64')
+url="https://github.com/os-medusa/lawn-compositor"
+license=('BSD-3-Clause' 'APSL-2.0' 'MIT')
+depends=('libdrm' 'mesa' 'libglvnd' 'wayland' 'libxkbcommon' 'libinput' 'seatd'
+         'libxcb' 'icu' 'fontconfig' 'freetype2' 'harfbuzz' 'pam' 'systemd-libs'
+         'xorg-xwayland' 'xorg-xauth' 'dbus' 'noto-fonts' 'noto-fonts-cjk' 'noto-fonts-emoji')
+makedepends=('rust>=1.101' 'git' 'pkgconf' 'gettext' 'desktop-file-utils' 'wayland-protocols' 'python')
+optdepends=('cutefish-core: existing shared system appearance, AppRuntime, policy agent and recorder'
+            'xdg-desktop-portal-cutefish: existing capture portal'
+            'cutefish-icon-theme: original desktop icons'
+            'cutefish-wallpapers: default wallpaper'
+            'cutefish-qt-plugins: compatible Qt appearance'
+            'cutefish-filemanager: external native desktop/file manager')
+backup=('etc/pam.d/lawn-auth')
+# Fail early: no mutable branch-based "release" source.
+: "${LAWN_SOURCE_COMMIT:?Set LAWN_SOURCE_COMMIT to the exact approved source commit}"
+[[ $LAWN_SOURCE_COMMIT =~ ^[0-9a-f]{40}$ ]] || return 1
+source=("lawn-compositor::git+https://github.com/os-medusa/lawn-compositor.git#commit=${LAWN_SOURCE_COMMIT}")
+sha256sums=('SKIP') # Git commit object is the pinned source identity.
+
+pkgver() {
+  cd "$srcdir/lawn-compositor"
+  printf '0.1.0.r%s' "$(git rev-parse --short=12 HEAD)"
+}
+prepare() {
+  cd "$srcdir/lawn-compositor"
+  test "$(git rev-parse HEAD)" = "$LAWN_SOURCE_COMMIT"
+  python3 packaging/verify-source-assets.py
+}
+build() {
+  cd "$srcdir/lawn-compositor"
+  source packaging/build-env.sh
+  cargo build --locked --release --bins
+}
+check() {
+  cd "$srcdir/lawn-compositor"
+  source packaging/build-env.sh
+  export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless RUST_TEST_THREADS=2
+  cargo fmt --check
+  cargo check --locked --all-targets
+  cargo test --locked --all-targets --no-fail-fast
+}
+package() {
+  cd "$srcdir/lawn-compositor"
+  bash packaging/stage-package.sh "$pkgdir" target/release arch
+  bash packaging/verify-stage.sh "$pkgdir"
+}

@@ -32,6 +32,7 @@ use crate::{
         session_state::{SessionObserver, SessionState},
     },
     wm::{
+        types::WindowRole,
         window::Window,
         window_manager::{ManagerObserverId, WindowManager},
         window_manager_observer::WindowManagerObserver,
@@ -185,6 +186,13 @@ impl DesktopCaptureNode {
         )
     }
 }
+fn desktop_capturable(node: &NodeView) -> bool {
+    !node.is_excluded_from_capture()
+        && node
+            .children()
+            .iter()
+            .all(|child| child.with(desktop_capturable).unwrap_or(false))
+}
 impl NodeBehavior for DesktopCaptureNode {
     fn render(&self, _: &NodeView, renderer: &mut dyn Renderer) {
         self.wallpaper.with(|node| node.render(renderer));
@@ -192,7 +200,11 @@ impl NodeBehavior for DesktopCaptureNode {
             .manager
             .upgrade()
             .and_then(|manager| manager.window_by_id(self.desktop.get()))
+            .filter(|window| {
+                window.role() == WindowRole::Desktop && !window.is_retired() && window.is_visible()
+            })
             .and_then(|window| window.node())
+            .filter(|node| node.with(desktop_capturable).unwrap_or(false))
         {
             node.with(|node| node.render(renderer));
         }
@@ -337,6 +349,8 @@ pub struct Wallpaper {
     judged: Cell<bool>,
     style: Cell<Style>,
     gradient_suppressed: Cell<bool>,
+    maximized_gradient_suppressed: Cell<bool>,
+    stopped: Cell<bool>,
     pub background_changed: Signal<()>,
     pub shared_picture_changed: Signal<PathBuf>,
     pub judgement_changed: Signal<()>,
@@ -412,6 +426,8 @@ impl Wallpaper {
             judged: Cell::new(false),
             style: Cell::new(Style::default()),
             gradient_suppressed: Cell::new(false),
+            maximized_gradient_suppressed: Cell::new(false),
+            stopped: Cell::new(false),
             background_changed: Signal::default(),
             shared_picture_changed: Signal::default(),
             judgement_changed: Signal::default(),
@@ -514,6 +530,9 @@ impl Wallpaper {
     /// Null detaches the owner without reading an ambient session or setting.
     pub fn follow_appearance(&self, bus: Option<Connection>) {
         self.appearance.borrow_mut().take();
+        if self.stopped.get() {
+            return;
+        }
         if let Some(bus) = bus {
             self.appearance.replace(Some(AppearanceTransport::new(
                 self.this.clone(),
@@ -525,7 +544,10 @@ impl Wallpaper {
     /// Source appearance unavailable: before any background, use its settings file.
     /// A later service outage never replaces what is showing.
     pub fn appearance_unavailable(&self) {
-        if self.background.borrow().is_some() || self.settings_job.borrow().is_pending() {
+        if self.stopped.get()
+            || self.background.borrow().is_some()
+            || self.settings_job.borrow().is_pending()
+        {
             return;
         }
         let weak = self.this.clone();
@@ -555,6 +577,9 @@ impl Wallpaper {
         desktop: Option<&Window>,
         output: &str,
     ) -> Option<Rc<CaptureSource>> {
+        if self.stopped.get() {
+            return None;
+        }
         let screen = self
             .screens
             .borrow()
@@ -562,9 +587,14 @@ impl Wallpaper {
             .find(|s| s.borrow().output.name == output)
             .cloned()?;
         let mut screen = screen.borrow_mut();
-        if let Some(node) = screen.capture_node.behavior::<DesktopCaptureNode>() {
-            node.desktop.set(desktop.map_or(0, Window::id));
-        }
+        let desktop = desktop
+            .filter(|w| w.role() == WindowRole::Desktop && !w.is_retired() && w.is_visible());
+        let desktop_changed = screen
+            .capture_node
+            .behavior::<DesktopCaptureNode>()
+            .is_some_and(|node| {
+                node.desktop.replace(desktop.map_or(0, Window::id)) != desktop.map_or(0, Window::id)
+            });
         let reference = screen.capture_node.reference();
         let source = screen
             .capture_source
@@ -576,8 +606,8 @@ impl Wallpaper {
                 })
             })
             .clone();
-        source.bounds.set(screen.output.bounds);
-        source.scale.set(screen.output.scale);
+        let changed = source.bounds.replace(screen.output.bounds) != screen.output.bounds;
+        let scale_changed = source.scale.replace(screen.output.scale) != screen.output.scale;
         let name = t
             .output_views()
             .iter()
@@ -594,11 +624,31 @@ impl Wallpaper {
                 }
             })
             .unwrap_or_else(|| screen.output.name.clone());
+        let name_changed = *source.output_name.borrow() != name;
         source.output_name.replace(name);
+        drop(screen);
+        if changed || scale_changed || name_changed || desktop_changed {
+            source.changed.emit(());
+        }
         Some(source)
     }
+    /// Invalidate previously granted internal desktop sources on lock,
+    /// sleep, or runtime shutdown; a future request receives a fresh source.
+    pub fn invalidate_desktop_capture_sources(&self) {
+        let sources: Vec<_> = self
+            .screens
+            .borrow()
+            .iter()
+            .filter_map(|screen| screen.borrow_mut().capture_source.take())
+            .collect();
+        for source in sources {
+            source.node.replace(None);
+            source.active.set(false);
+            source.changed.emit(());
+        }
+    }
     pub fn set_background(&self, background: Background) {
-        if self.selection.borrow().as_ref() == Some(&background) {
+        if self.stopped.get() || self.selection.borrow().as_ref() == Some(&background) {
             return;
         }
         self.selection.replace(Some(background.clone()));
@@ -659,7 +709,7 @@ impl Wallpaper {
         self.apply_phase(background, true);
     }
     fn refresh_phase(&self, force: bool) {
-        if self.sleeping.get() && !force {
+        if self.stopped.get() || (self.sleeping.get() && !force) {
             return;
         }
         let phase = {
@@ -747,7 +797,10 @@ impl Wallpaper {
         }
     }
     pub fn set_theme(&self, theme: &Theme) {
-        self.dark.set(theme.dark_mode);
+        self.set_dark_mode(theme.dark_mode);
+    }
+    pub fn set_dark_mode(&self, dark: bool) {
+        self.dark.set(dark);
         self.theme_changed();
     }
     fn apply_phase(&self, background: Background, force: bool) {
@@ -780,6 +833,9 @@ impl Wallpaper {
         t: &mut SurfaceHierarchy,
         configuration: Option<&AppliedConfiguration>,
     ) {
+        if self.stopped.get() {
+            return;
+        }
         let mut outputs: Vec<_> = configuration
             .into_iter()
             .flat_map(|c| {
@@ -821,6 +877,9 @@ impl Wallpaper {
         self.update_outputs(t, outputs);
     }
     pub fn set_native_outputs(&self, t: &mut SurfaceHierarchy, outputs: &[(Output, bool)]) {
+        if self.stopped.get() {
+            return;
+        }
         if outputs.is_empty() {
             self.explicit_outputs.set(false);
             self.update_fallback_outputs(t);
@@ -842,19 +901,24 @@ impl Wallpaper {
         self.update_outputs(t, outputs);
     }
     fn update_fallback_outputs(&self, t: &mut SurfaceHierarchy) {
-        if self.explicit_outputs.get() {
+        if self.explicit_outputs.get() || self.stopped.get() {
             return;
         }
+        let native = self.manager.display_manager().is_some();
         let outputs = self
             .manager
             .output_areas()
             .into_iter()
             .enumerate()
             .map(|(index, area)| WallpaperOutput {
-                name: String::new(),
+                name: if native {
+                    area.name.clone()
+                } else {
+                    String::new()
+                },
                 bounds: area.bounds,
                 scale: area.scale,
-                primary: index == 0,
+                primary: if native { area.primary } else { index == 0 },
                 pixel_size: Size::new(
                     (f64::from(area.bounds.width()) * area.scale).round() as i32,
                     (f64::from(area.bounds.height()) * area.scale).round() as i32,
@@ -866,6 +930,7 @@ impl Wallpaper {
     fn update_outputs(&self, t: &mut SurfaceHierarchy, outputs: Vec<WallpaperOutput>) {
         let mut changed = vec![];
         let mut removed_captures = vec![];
+        let mut changed_captures = vec![];
         {
             let mut screens = self.screens.borrow_mut();
             screens.retain(|screen| {
@@ -906,6 +971,32 @@ impl Wallpaper {
                     s.bar_rows = rows;
                     s.node.with(|node| node.set_geometry(s.output.bounds));
                     s.capture_node.set_geometry(s.output.bounds);
+                    if let Some(source) = s.capture_source.as_ref() {
+                        let bounds_changed =
+                            source.bounds.replace(s.output.bounds) != s.output.bounds;
+                        let scale_changed = source.scale.replace(s.output.scale) != s.output.scale;
+                        let name = t
+                            .output_views()
+                            .iter()
+                            .find(|view| {
+                                view.wayland_name == s.output.name
+                                    || view.id == s.output.name
+                                    || (s.output.name.is_empty() && view.bounds == s.output.bounds)
+                            })
+                            .map(|view| {
+                                if view.wayland_name.is_empty() {
+                                    view.id.clone()
+                                } else {
+                                    view.wayland_name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| s.output.name.clone());
+                        let name_changed = *source.output_name.borrow() != name;
+                        source.output_name.replace(name);
+                        if bounds_changed || scale_changed || name_changed {
+                            changed_captures.push(source.clone());
+                        }
+                    }
                     reload
                 };
                 if reload {
@@ -913,7 +1004,7 @@ impl Wallpaper {
                 }
             }
         }
-        for capture in removed_captures {
+        for capture in removed_captures.into_iter().chain(changed_captures) {
             capture.changed.emit(());
         }
         for screen in changed {
@@ -1186,6 +1277,13 @@ impl Wallpaper {
             self.update_gradient();
         }
     }
+    /// The session's effective maximized policy is independent of explicit
+    /// MenuBar background settings. Neither owner can cancel the other one.
+    pub fn set_maximized_gradient_suppressed(&self, suppressed: bool) {
+        if self.maximized_gradient_suppressed.replace(suppressed) != suppressed {
+            self.update_gradient();
+        }
+    }
     pub fn theme_changed(&self) {
         self.refresh_phase(false);
         self.update_gradient();
@@ -1198,6 +1296,7 @@ impl Wallpaper {
                 && self.judged.get()
                 && style.gradient_visible
                 && !self.gradient_suppressed.get()
+                && !self.maximized_gradient_suppressed.get()
                 && opaque_backdrop().is_none()
                 && (s.showing_image || s.showing_color);
             s.node.with(|node| {
@@ -1209,6 +1308,30 @@ impl Wallpaper {
                     }),
                 )
             });
+        }
+    }
+    /// Stop all asynchronous owners and remove scene nodes even if a caller
+    /// still holds an Rc to the wallpaper. Never revive after shutdown.
+    pub fn shutdown(&self) {
+        if self.stopped.replace(true) {
+            return;
+        }
+        self.follow_session(None);
+        self.appearance.borrow_mut().take();
+        self.settings_job.borrow_mut().cancel();
+        self.phases.borrow_mut().take();
+        self.manager.overview().set_wallpaper_nodes(vec![]);
+        if let Some(observer) = self.observer.take() {
+            self.manager.remove_observer(observer);
+        }
+        let screens = self.screens.take();
+        let captures: Vec<_> = screens
+            .into_iter()
+            .filter_map(|screen| screen.borrow_mut().retire())
+            .collect();
+        self.cache.shutdown();
+        for capture in captures {
+            capture.changed.emit(());
         }
     }
 }
@@ -1225,14 +1348,6 @@ impl SessionObserver for Wallpaper {
 }
 impl Drop for Wallpaper {
     fn drop(&mut self) {
-        self.follow_session(None);
-        self.appearance.get_mut().take();
-        self.manager.overview().set_wallpaper_nodes(vec![]);
-        if let Some(observer) = self.observer.take() {
-            self.manager.remove_observer(observer);
-        }
-        for screen in self.screens.borrow().iter() {
-            let _ = screen.borrow_mut().retire();
-        }
+        self.shutdown();
     }
 }

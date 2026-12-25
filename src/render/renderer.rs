@@ -95,6 +95,8 @@ pub struct RenderState {
     texture_cache_misses: u64,
     pub presentation_submission: Option<PresentationSubmission>,
     pub paint_clip: Option<Rect>,
+    /// Complete compositor-owned credential panel painted on this target.
+    pub auth_ui_painted: bool,
     pub suppress_window_outlines: bool,
     pub suppress_background_blur: bool,
     pub reveal_hidden_surfaces: bool,
@@ -118,6 +120,7 @@ impl Default for RenderState {
             texture_cache_misses: 0,
             presentation_submission: None,
             paint_clip: None,
+            auth_ui_painted: false,
             suppress_window_outlines: false,
             suppress_background_blur: false,
             reveal_hidden_surfaces: false,
@@ -226,6 +229,10 @@ pub trait Renderer {
     fn state_mut(&mut self) -> &mut RenderState;
     fn viewport_size(&self) -> Size;
 
+    /// Security-critical scene content failed to render. A native renderer
+    /// must reject this frame, never publish an incomplete secure interface.
+    fn fail_frame(&mut self) {}
+
     fn clear(&mut self, color: Color);
     fn fill_rect(&mut self, rect: Rect, color: Color);
     fn draw_texture(&mut self, texture: &dyn Texture, target: Rect, alpha: f32);
@@ -238,6 +245,11 @@ pub trait Renderer {
     );
 
     fn prepare_damage(&mut self, _: &Region, _: &[Rect]) {}
+    /// Scene opt-in: only audited independent paints may split physical
+    /// writes into distinct scissors. Other renderers remain conservative.
+    fn prepare_scene_damage(&mut self, damage: &Region, samples: &[Rect], _: bool) {
+        self.prepare_damage(damage, samples);
+    }
     fn repaints(&self, _: Rect) -> bool {
         true
     }

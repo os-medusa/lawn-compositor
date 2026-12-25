@@ -5,7 +5,7 @@ use lawn_compositor::{
     clipboard::selection::{DataSource, DataSourceDelegate, create_selection_pipe},
     compositor::{
         shm_pool::ShmPool,
-        sub_surface::{SurfaceHierarchy, SurfaceId},
+        sub_surface::{AuxiliaryRoleKind, SurfaceHierarchy, SurfaceId},
         surface::SurfaceBuffer,
     },
     input::{
@@ -262,7 +262,15 @@ fn pointer_drag_has_real_grab_target_local_motion_icon_role_and_cleared_focus_re
     assert_eq!(ignored.state(), DragOfferState::Cancelled);
     assert!(!drag.active() && !drag.busy() && !s.alive());
     assert_eq!(f.seat.cursor_override(), None);
-    assert!(!f.tree.has_role(icon));
+    assert!(f.tree.has_role(icon)); // role is permanent, active use ended
+    assert!(
+        !f.tree
+            .auxiliary_role_active(icon, AuxiliaryRoleKind::DragIcon)
+    );
+    assert!(
+        !f.tree
+            .can_assign_auxiliary_role(icon, AuxiliaryRoleKind::Cursor)
+    );
     assert_eq!(node.with(NodeView::parent).flatten(), None);
     assert_eq!(
         node.with(|n| n.behavior::<SurfaceNode>().unwrap().alpha()),
@@ -367,7 +375,15 @@ fn source_invalidation_inside_feedback_revokes_offer_before_scene_cleanup() {
     assert_eq!(rustix::io::read(r, &mut [0u8][..]).unwrap(), 0);
     drag.flush_pending(&mut f.tree);
     assert!(!drag.busy());
-    assert!(!f.tree.has_role(icon));
+    assert!(f.tree.has_role(icon)); // role is permanent, active use ended
+    assert!(
+        !f.tree
+            .auxiliary_role_active(icon, AuxiliaryRoleKind::DragIcon)
+    );
+    assert!(
+        !f.tree
+            .can_assign_auxiliary_role(icon, AuxiliaryRoleKind::Cursor)
+    );
     assert_eq!(f.seat.cursor_override(), None);
 }
 
@@ -517,7 +533,15 @@ fn secure_gate_revokes_active_transfer_and_shutdown_cancels_remaining_drag() {
     assert_eq!(selected.state(), DragOfferState::Cancelled);
     f.motion(2, 20., 20.);
     assert!(!drag.busy());
-    assert!(!f.tree.has_role(icon));
+    assert!(f.tree.has_role(icon)); // role is permanent, active use ended
+    assert!(
+        !f.tree
+            .auxiliary_role_active(icon, AuxiliaryRoleKind::DragIcon)
+    );
+    assert!(
+        !f.tree
+            .can_assign_auxiliary_role(icon, AuxiliaryRoleKind::Cursor)
+    );
     assert!(!s.alive());
     assert_eq!(
         d.events
@@ -534,7 +558,15 @@ fn secure_gate_revokes_active_transfer_and_shutdown_cancels_remaining_drag() {
     assert!(f.start(o, Some(icon), Some(s.clone())));
     f.seat.shutdown(&mut f.tree);
     assert!(!drag.busy());
-    assert!(!f.tree.has_role(icon));
+    assert!(f.tree.has_role(icon)); // role is permanent, active use ended
+    assert!(
+        !f.tree
+            .auxiliary_role_active(icon, AuxiliaryRoleKind::DragIcon)
+    );
+    assert!(
+        !f.tree
+            .can_assign_auxiliary_role(icon, AuxiliaryRoleKind::Cursor)
+    );
     assert!(!s.alive());
     assert_eq!(
         d.events
@@ -627,7 +659,15 @@ fn source_return_home_moves_actual_texture_to_retained_scene_node() {
     drag.cancel(&mut f.tree);
     assert!(drag.is_returning());
     assert!(!drag.active() && !drag.busy());
-    assert!(!f.tree.has_role(icon));
+    assert!(f.tree.has_role(icon)); // role is permanent, active use ended
+    assert!(
+        !f.tree
+            .auxiliary_role_active(icon, AuxiliaryRoleKind::DragIcon)
+    );
+    assert!(
+        !f.tree
+            .can_assign_auxiliary_role(icon, AuxiliaryRoleKind::Cursor)
+    );
     assert!(
         f.tree
             .surface_node(icon)

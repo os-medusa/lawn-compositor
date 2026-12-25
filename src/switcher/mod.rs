@@ -3,3 +3,5 @@
 // found in the LICENSE file.
 pub mod application_info;
 pub mod switcher_view;
+
+pub mod native_content;

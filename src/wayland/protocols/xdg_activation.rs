@@ -9,6 +9,10 @@ use crate::{
         surface_observer::{ObserverId, SurfaceObserver},
     },
     input::seat::Seat,
+    session::{
+        session_controller::{SessionController, SessionObserverId},
+        session_state::{SessionObserver, SessionState},
+    },
     wayland::{resource_reference::ResourceReference, server::Server},
     wm::window_manager::WindowManager,
 };
@@ -43,6 +47,7 @@ pub struct XdgActivation {
     lifetime: Duration,
     tokens: RefCell<HashMap<String, Instant>>,
     pending: RefCell<HashMap<SurfaceId, (Instant, ObserverId)>>,
+    session: RefCell<Option<(Weak<SessionController>, SessionObserverId)>>,
 }
 impl XdgActivation {
     fn new(
@@ -62,7 +67,39 @@ impl XdgActivation {
             lifetime,
             tokens: RefCell::default(),
             pending: RefCell::default(),
+            session: RefCell::default(),
         })
+    }
+    pub fn observe_session(&self, session: &Rc<SessionController>) {
+        if let Some((prior, id)) = self.session.take()
+            && let Some(prior) = prior.upgrade()
+        {
+            prior.remove_observer(id);
+        }
+        if let Some(this) = self.this.upgrade() {
+            let observer: Rc<dyn SessionObserver> = this;
+            let id = session.add_observer(&observer);
+            self.session.replace(Some((Rc::downgrade(session), id)));
+        }
+    }
+    fn allowed(&self) -> bool {
+        self.seat.upgrade().is_some_and(|seat| {
+            seat.session_gate()
+                .is_none_or(|gate| gate.allows_activation())
+        }) && self.session.borrow().as_ref().is_none_or(|(session, _)| {
+            session
+                .upgrade()
+                .is_some_and(|s| !s.is_blocked() && !s.is_sleeping())
+        })
+    }
+    fn revoke(&self) {
+        self.tokens.borrow_mut().clear();
+        let pending = self.pending.take();
+        self.dispatcher.mutate_when_idle(move |t| {
+            for (id, (_, observer)) in pending {
+                t.remove_surface_observer(id, observer);
+            }
+        });
     }
     fn prune(&self, t: &mut SurfaceHierarchy) {
         let now = Instant::now();
@@ -101,6 +138,9 @@ impl XdgActivation {
     ) -> String {
         self.prune(t);
         let token = Uuid::generate().to_string();
+        if !self.allowed() {
+            return token;
+        }
         let Some(seat) = seat.filter(|s| {
             self.seat
                 .upgrade()
@@ -153,7 +193,9 @@ impl XdgActivation {
     pub fn create_shell_token(&self, t: &mut SurfaceHierarchy) -> String {
         self.prune(t);
         let token = Uuid::generate().to_string();
-        self.insert_token(&token);
+        if self.allowed() {
+            self.insert_token(&token);
+        }
         token
     }
     fn activate_mapped(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) -> bool {
@@ -178,11 +220,24 @@ impl XdgActivation {
         let Some(deadline) = self.tokens.borrow_mut().remove(token) else {
             return;
         };
-        let Some(surface) = surface else {
+        let Some(surface) = surface.filter(|_| self.allowed()) else {
             return;
         };
-        if self.activate_mapped(t, surface) || self.pending.borrow().len() >= MAX_TOKENS {
+        if self.activate_mapped(t, surface) {
+            self.remove_pending(t, surface);
             return;
+        }
+        // Repeated legitimate tokens targeting the same not-yet-mapped
+        // surface refresh its one observer; do not leak overwritten IDs.
+        {
+            let mut pending = self.pending.borrow_mut();
+            if let Some((existing, _)) = pending.get_mut(&surface) {
+                *existing = deadline;
+                return;
+            }
+            if pending.len() >= MAX_TOKENS {
+                return;
+            }
         }
         let Some(this) = self.this.upgrade() else {
             return;
@@ -202,13 +257,30 @@ impl SurfaceObserver for XdgActivation {
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
         self.prune(t);
         let pending = self.pending.borrow().contains_key(&id);
-        if pending && self.activate_mapped(t, id) {
+        if pending && (!self.allowed() || self.activate_mapped(t, id)) {
             self.remove_pending(t, id);
+        }
+    }
+}
+impl SessionObserver for XdgActivation {
+    fn on_session_state_changed(&self, state: SessionState) {
+        if state.is_blocked() {
+            self.revoke();
+        }
+    }
+    fn on_session_sleeping_changed(&self, sleeping: bool) {
+        if sleeping {
+            self.revoke();
         }
     }
 }
 impl Drop for XdgActivation {
     fn drop(&mut self) {
+        if let Some((session, id)) = self.session.get_mut().take()
+            && let Some(session) = session.upgrade()
+        {
+            session.remove_observer(id);
+        }
         let pending = std::mem::take(self.pending.get_mut());
         self.dispatcher.mutate_when_idle(move |t| {
             for (id, (_, observer)) in pending {

@@ -675,3 +675,139 @@ fn capture_pixels_copied_output_frame_matches_painted_capture_source_case() {
         glow::NO_ERROR
     );
 }
+
+// Actual Mesa GLES pixels, with a controlled age-repair target. Pbuffer
+// buffer age is ordinarily zero; the native target's real region declaration
+// and history decisions are tested independently in egl_render_target.
+#[test]
+fn sparse_scene_draw_keeps_gap_pixels_and_falls_back_for_unknown_effect() {
+    use lawn_compositor::{
+        render::egl_renderer::SceneRenderTarget,
+        scene::{
+            node::{Node, NodeView},
+            node_behavior::NodeBehavior,
+        },
+    };
+    struct ControlledTarget {
+        inner: EglRenderTarget,
+        repair: Region,
+        prepared: bool,
+        sparse_requested: bool,
+    }
+    impl SceneRenderTarget for ControlledTarget {
+        fn size(&self) -> Size {
+            self.inner.size()
+        }
+        fn make_current_for_probe(&self, context: &EglContext) -> bool {
+            context.make_current(Some(self.inner.surface())).is_ok()
+        }
+        fn begin_frame(&mut self, context: &EglContext) -> bool {
+            self.prepared = false;
+            self.inner.begin_frame(context).is_ok()
+        }
+        fn damage_prepared(&self) -> bool {
+            self.prepared
+        }
+        fn prepare_damage(&mut self, _: &Region, _: &[Rect], _: &OutputRenderContext) -> Rect {
+            self.prepared = true;
+            Rect::from(self.inner.size())
+        }
+        fn prepare_damage_region(
+            &mut self,
+            _: &Region,
+            _: &[Rect],
+            _: &OutputRenderContext,
+            sparse: bool,
+        ) -> Region {
+            self.prepared = true;
+            self.sparse_requested = sparse;
+            if sparse {
+                self.repair.clone()
+            } else {
+                Region::from(Rect::from(self.inner.size()))
+            }
+        }
+        fn invalidate(&mut self) {
+            self.inner.invalidate();
+        }
+    }
+    struct UnknownEffect;
+    impl NodeBehavior for UnknownEffect {
+        fn paint(&self, _: &NodeView, renderer: &mut dyn Renderer, bounds: Rect) {
+            renderer.fill_rect(bounds, GREEN);
+        }
+    }
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let size = Size::new(40, 20);
+    let repair = Region::from(Rect::new(1, 2, 4, 5)).united(&Region::from(Rect::new(30, 12, 4, 5)));
+    let target = Rc::new(RefCell::new(ControlledTarget {
+        inner: EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        repair: repair.clone(),
+        prepared: false,
+        sparse_requested: false,
+    }));
+    let scene = Scene::default();
+    scene.set_size(size);
+    let node = ColorNode::create(RED, "sparse-scene");
+    node.set_geometry(Rect::from(size));
+    scene.root().add_child(node).ok().unwrap();
+    let mut renderer = EglRenderer::new(context.clone());
+    renderer.set_output_context(OutputRenderContext {
+        output_id: "sparse-scene".into(),
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(BLUE);
+    scene.render(&mut renderer);
+    assert!(target.borrow().sparse_requested);
+    let gl = context.gl().unwrap();
+    let mut pixels = vec![0u8; (size.width * size.height * 4) as usize];
+    let pixel = |pixels: &[u8], x: i32, y: i32| {
+        let i = ((size.height - y - 1) * size.width + x) as usize * 4;
+        <[u8; 4]>::try_from(&pixels[i..i + 4]).unwrap()
+    };
+    let read = |pixels: &mut [u8]| unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            size.width,
+            size.height,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(pixels)),
+        );
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    };
+    read(&mut pixels);
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let in_repair = repair.contains_rect(Rect::new(x, y, 1, 1));
+            assert_eq!(
+                pixel(&pixels, x, y),
+                if in_repair {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            );
+        }
+    }
+    // Capture uses a separate, unscissored target, never the output repair.
+    let captured = renderer.capture_frame(|r| r.clear(GREEN));
+    assert_eq!(captured.pixel(20, 10), 0xff00ff00);
+    read(&mut pixels);
+    assert_eq!(pixel(&pixels, 20, 10), [0, 0, 255, 255]);
+    renderer.cancel_frame();
+    let unknown = Node::with_behavior("unknown-effect", Rc::new(UnknownEffect));
+    unknown.set_geometry(Rect::from(size));
+    scene.root().add_child(unknown).ok().unwrap();
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(BLUE);
+    scene.render(&mut renderer);
+    assert!(!target.borrow().sparse_requested);
+    read(&mut pixels);
+    assert_eq!(pixel(&pixels, 20, 10), [0, 255, 0, 255]);
+    renderer.cancel_frame();
+}

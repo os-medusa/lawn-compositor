@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Only invoked by cloud-init inside the disposable guest.
+set -euo pipefail
+exec > >(tee -a /var/log/lawn-vm-setup.log /dev/ttyS0) 2>&1
+fail() {
+    code=$?
+    trap - ERR
+    echo "LAWN_VM_FAIL setup exit=$code"
+    journalctl -u lawn-vm-probe.service --no-pager || true
+    systemctl poweroff --no-block || true
+    exit "$code"
+}
+trap fail ERR
+mkdir -p /mnt/lawnpkg
+# Read-only stage transfer media; no host filesystem passthrough.
+for _ in $(seq 1 45); do
+    [[ -e /dev/disk/by-label/LAWNPKG ]] && break
+    sleep 1
+done
+mount -o ro /dev/disk/by-label/LAWNPKG /mnt/lawnpkg
+(cd /mnt/lawnpkg && sha256sum -c SHA256SUMS)
+tar --extract --gzip --numeric-owner --no-overwrite-dir --file=/mnt/lawnpkg/lawn-stage.tar.gz -C /
+umount /mnt/lawnpkg
+(cd / && sha256sum -c usr/share/lawn-compositor/package-files.sha256)
+test "$(stat -c '%u:%g:%a' /usr/libexec/lawn-compositor/cutefish-auth-helper)" = 0:0:755
+test "$(stat -c '%u:%g:%a' /etc/pam.d/lawn-auth)" = 0:0:644
+grep -Fx 'Exec=/usr/bin/lawn-session' /usr/share/wayland-sessions/lawn.desktop
+grep -Fx 'DesktopNames=Lawn;Cutefish;' /usr/share/wayland-sessions/lawn.desktop
+# No real credential authentication is performed. Actual virtual seatd is
+# enabled in this isolated guest and the session runs as this synthetic user.
+if getent group render >/dev/null; then usermod -aG render lawn-smoke; fi
+usermod -aG video lawn-smoke
+systemctl enable --now seatd.service
+systemctl stop getty@tty1.service || true
+chvt 1
+systemctl daemon-reload
+if systemctl start lawn-vm-probe.service; then
+    journalctl -u lawn-vm-probe.service --no-pager
+    echo LAWN_VM_PASS
+else
+    journalctl -u lawn-vm-probe.service --no-pager
+    echo LAWN_VM_FAIL
+fi
+systemctl poweroff --no-block

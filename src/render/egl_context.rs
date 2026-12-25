@@ -14,7 +14,7 @@ use lawn_toolkit::base::geometry::Size;
 use smithay::reexports::gbm::{self, AsRaw};
 use std::{
     any::Any,
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     ffi::{CStr, c_void},
     fmt,
@@ -325,6 +325,7 @@ pub struct EglContext {
     pub egl_version: String,
     gl_info: RefCell<GlInfo>,
     gl: OnceCell<glow::Context>,
+    observed_loss: Cell<bool>,
     window_configs: RefCell<BTreeMap<u32, Option<egl::Config>>>,
     retirement: RefCell<Option<EglSurface>>,
 }
@@ -478,6 +479,7 @@ impl EglContext {
             extensions,
             gl_info: RefCell::new(info),
             gl: OnceCell::new(),
+            observed_loss: Cell::new(false),
             window_configs: RefCell::default(),
             retirement: RefCell::default(),
         }))
@@ -500,6 +502,9 @@ impl EglContext {
             && self.owner.api.get_current_surface(egl::READ) == Some(surface.raw)
     }
     pub fn make_current(&self, surface: Option<&EglSurface>) -> Result<(), EglError> {
+        if self.observed_loss.get() {
+            return Err(egl::Error::ContextLost.into());
+        }
         let display = self.owner.display;
         let raw = match surface {
             Some(surface) => {
@@ -517,9 +522,12 @@ impl EglContext {
             }
             None => None,
         };
-        self.owner
-            .api
-            .make_current(display, raw, raw, Some(self.context))?;
+        self.observe_egl_result(self.owner.api.make_current(
+            display,
+            raw,
+            raw,
+            Some(self.context),
+        ))?;
         if self.gl_info.borrow().renderer.is_empty() {
             *self.gl_info.borrow_mut() = gl_info(&self.owner.api);
         }
@@ -671,25 +679,99 @@ impl EglContext {
     pub(super) fn set_swap_interval(&self, interval: i32) {
         let _ = self.owner.api.swap_interval(self.owner.display, interval);
     }
-    pub fn flush(&self) -> bool {
+    pub(super) fn observe_egl_result<T>(
+        &self,
+        result: Result<T, egl::Error>,
+    ) -> Result<T, egl::Error> {
+        if matches!(&result, Err(egl::Error::ContextLost)) {
+            self.observed_loss.set(true);
+        }
+        result
+    }
+    pub(super) fn observe_egl_error(&self) {
+        if let Some(error) = self.owner.api.get_error() {
+            let _ = self.observe_egl_result::<()>(Err(error));
+        }
+    }
+    pub(super) fn observed_loss(&self) -> bool {
+        self.observed_loss.get()
+    }
+    fn record_gl_error(&self, error: u32) -> u32 {
+        if error == glow::CONTEXT_LOST {
+            self.observed_loss.set(true);
+        }
+        error
+    }
+    /// A GL_CONTEXT_LOST can be consumed by another operation before the
+    /// renderer asks for release proof. Remember it for the entire context.
+    pub(super) fn checked_gl_error(&self) -> u32 {
+        if self.observed_loss.get() {
+            return glow::CONTEXT_LOST;
+        }
         let Some(gl) = self.gl() else {
-            return false;
+            return glow::INVALID_OPERATION;
         };
-        // SAFETY: gl() checks that this context is current.
+        self.record_gl_error(unsafe { gl.get_error() })
+    }
+    fn reset_status_clean(&self) -> bool {
+        if self.observed_loss.get() || !self.is_current() {
+            return false;
+        }
+        if !self.supports_gl("GL_KHR_robustness")
+            && !self.supports_gl("GL_EXT_robustness")
+            && !self.info().version.starts_with("OpenGL ES 3.2")
+        {
+            // No robustness query: known EGL/GL context loss is still sticky.
+            return true;
+        }
+        let query = [
+            (
+                self.supports_gl("GL_KHR_robustness"),
+                "glGetGraphicsResetStatusKHR",
+            ),
+            (
+                self.supports_gl("GL_EXT_robustness"),
+                "glGetGraphicsResetStatusEXT",
+            ),
+            (
+                self.info().version.starts_with("OpenGL ES 3.2"),
+                "glGetGraphicsResetStatus",
+            ),
+        ]
+        .into_iter()
+        .filter(|(supported, _)| *supported)
+        .find_map(|(_, name)| self.proc_address(name));
+        let Some(query) = query else { return false };
+        // SAFETY: exact GL robustness reset-status signature and current
+        // issuing context. No driver-dependent payload or borrowed storage.
+        let query: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute(query) };
+        if unsafe { query() } != glow::NO_ERROR {
+            self.observed_loss.set(true);
+            return false;
+        }
+        self.checked_gl_error() == glow::NO_ERROR
+    }
+    pub fn flush(&self) -> bool {
+        if self.observed_loss.get() {
+            return false;
+        }
+        let Some(gl) = self.gl() else { return false };
+        // SAFETY: gl() checks the actual issuing context.
         unsafe {
             gl.flush();
         }
-        true
+        self.checked_gl_error() == glow::NO_ERROR
     }
     pub fn finish(&self) -> bool {
-        let Some(gl) = self.gl() else {
+        if !self.reset_status_clean() {
             return false;
-        };
-        // SAFETY: gl() checks that this context is current.
+        }
+        let Some(gl) = self.gl() else { return false };
+        // SAFETY: gl() checks the actual issuing context.
         unsafe {
             gl.finish();
         }
-        true
+        self.checked_gl_error() == glow::NO_ERROR && self.reset_status_clean()
     }
 }
 impl Drop for EglContext {
@@ -719,5 +801,25 @@ impl Drop for ScopedEglCurrent<'_> {
         if self.changed {
             self.previous.restore(&self.owner.owner);
         }
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn observed_context_loss_is_sticky_even_after_native_error_was_consumed() {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        assert!(context.finish());
+        // Inject the result of a previous GL operation, not a fake GPU reset
+        // or hardware result. Later completion cannot erase that observation.
+        context.record_gl_error(glow::CONTEXT_LOST);
+        assert_eq!(context.checked_gl_error(), glow::CONTEXT_LOST);
+        assert!(!context.finish());
+        assert!(!context.flush());
+        assert!(matches!(
+            context.make_current(None),
+            Err(EglError::Native(egl::Error::ContextLost))
+        ));
     }
 }

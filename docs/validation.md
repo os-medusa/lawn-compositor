@@ -32,4 +32,47 @@ The default suite includes real Mesa pixels and isolated Wayland/X11/D-Bus peers
 | Real hardware follow-up | eDP/HDMI, 60/120 Hz, hotplug, suspend/resume, HDR/direct scanout and GPU boost on physical hardware. Do not block source implementation for this lane or claim it passed from fixtures. Compare power only under matched conditions. |
 | Packaging | Inspect staged package against install-manifest.tsv; resolve every missing/external/decision entry; exact application IDs, license notices/covered source obligations and translated resources; signed feed and clean VM install/upgrade/revert. |
 
+## Native-session checkpoint acceptance
+
+Validate the exact integrated compositor revision, not the individual worker
+patches. Record locked check/test and formatting output before labeling a
+regression case passed. A staging or compilation pass cannot override a
+failed runtime suite.
+
+- Run the real Wayland socketpair layer-shell protocol tests: configure/ack,
+  stable output, additive zones with the existing work area, pre-map popup,
+  keyboard loan/release, null-buffer unmap and stale resource errors. Verify
+  the exact public registry and existing XDG/private-shell regressions.
+- Run actual native wallpaper runtime and switcher content tests; verify
+  applied-output hotplug, session/capture invalidation and teardown. The
+  production wallpaper/switcher owners run in native mode, not as fabricated
+  headless desktop presenters.
+- Keep the secure-auth lane separate: isolated native helper/greetd transport,
+  real per-output secure-present barrier and denied stale input/capture; use
+  an explicitly isolated login VM with the selected PAM policy and password
+  backend before reporting real authentication. Fingerprint is not supported.
+- Compare actual sparse scissor writes, callback-only versus GPU work, accepted
+  KMS submission versus unique matching completion, stale events, direct
+  scanout and conservative blur/color/capture fallback. Verify scheduler and
+  native-driver statistics on the final revision; process CPU and memory
+  counters are not per-head or per-app energy measurements.
+- The validation workflow stages an internal package artifact tied to the
+  exact source commit. The manual `native-vm.yml` qualification workflow
+  accepts only a successful validation run on this repository's main, checks
+  the artifact checksum and boots a clean Debian guest with a software virtual
+  GPU. Keep VM evidence separate from physical-device qualification; the
+  workflow's existence is not a passing test result.
+- Stage the exact release binaries using `packaging/stage-package.sh` with an
+  empty explicit DESTDIR and distribution PAM profile; run
+  `packaging/verify-source-assets.py` and `packaging/verify-stage.sh`.
+  Verify all protocol/license notices, private session PATH and XDG data
+  lookup, no conflict with installed Cutefish, optional service dependencies,
+  and install/upgrade/revert in a clean VM. Do not treat staged desktop files
+  or compatibility CLIs as proof of their complete external visual service.
+- Native boot without an installed optional Lawn Panel/Dock package is valid
+  compositor behavior; full desktop acceptance requires installing and
+  actually interacting with those clients separately. Verify their real
+  menu/tray/task/backdrop contracts, monitor assignment and restart/retirement.
+  Do not require or start another embedded copy of the same shell component.
+
 The install manifest is a release-readiness ledger, **not** a package installer or permission to overwrite Cutefish system files. Keep original data/ and po/ provenance in the inventory or name their shared/external owner. Preserve all original license files and per-module notices; the BSD-3-Clause package metadata alone does not remove Apple APSL-covered portions or Chromium/Sommelier attribution. No CI artifact from this build is labelled a stable graphical desktop package.

@@ -47,6 +47,13 @@ impl EglRenderer {
         if !self.current_draw() || self.state.color_managed() {
             return;
         }
+        // A reentrant scene mutation may introduce a backdrop effect after
+        // sparse eligibility was checked. Such sampling needs a fresh
+        // conservative frame, never read stale pixels across sparse gaps.
+        if self.sparse_output_repaint() {
+            self.frame_failed = true;
+            return;
+        }
         let Some(backdrop) = self.backdrop.clone() else {
             return;
         };
@@ -124,6 +131,7 @@ impl EglRenderer {
         self.current.is_some()
             && !self.frame_failed
             && self.context.is_current()
+            && !self.context.observed_loss()
             && self.programs.is_some()
     }
     fn quad_for(&self, corners: [PointF; 4]) -> [f32; 8] {
@@ -304,10 +312,14 @@ impl EglRenderer {
                 scratch.extend(indices.iter().flat_map(|v| v.to_ne_bytes()));
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffers.indices));
                 gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &scratch, glow::STREAM_DRAW);
-                gl.draw_elements(mode, indices.len() as i32, glow::UNSIGNED_SHORT, 0);
+                self.with_output_scissors(gl, || {
+                    gl.draw_elements(mode, indices.len() as i32, glow::UNSIGNED_SHORT, 0);
+                });
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
             } else {
-                gl.draw_arrays(mode, 0, (vertices.len() / 2) as i32);
+                self.with_output_scissors(gl, || {
+                    gl.draw_arrays(mode, 0, (vertices.len() / 2) as i32);
+                });
             }
             gl.disable_vertex_attrib_array(POSITION_ATTRIBUTE);
             if uv.is_some() {
@@ -602,6 +614,12 @@ impl EglRenderer {
         if !self.current_draw() {
             return;
         }
+        if self.sparse_output_repaint() {
+            // A tint needs a fully repainted untinted buffer and writes every
+            // native pixel. Do not bypass an already declared sparse region.
+            self.frame_failed = true;
+            return;
+        }
         let Some(size) = self.current.as_ref().map(|t| t.borrow().size()) else {
             return;
         };
@@ -652,6 +670,10 @@ impl Renderer for EglRenderer {
     fn viewport_size(&self) -> Size {
         self.pass.viewport()
     }
+    fn fail_frame(&mut self) {
+        self.frame_failed = true;
+        self.invalidate_frame();
+    }
     fn clear(&mut self, color: Color) {
         if let Some(gl) = self.context.gl().filter(|_| self.current_draw()) {
             unsafe {
@@ -661,7 +683,7 @@ impl Renderer for EglRenderer {
                     [color.r, color.g, color.b, color.a]
                 };
                 gl.clear_color(rgba[0], rgba[1], rgba[2], rgba[3]);
-                gl.clear(glow::COLOR_BUFFER_BIT);
+                self.with_output_scissors(gl, || gl.clear(glow::COLOR_BUFFER_BIT));
             }
         }
     }
@@ -1128,7 +1150,10 @@ impl Renderer for EglRenderer {
         self.set_context(context);
     }
     fn prepare_damage(&mut self, damage: &Region, samples: &[Rect]) {
-        self.prepare_frame_damage(damage, samples);
+        self.prepare_frame_damage(damage, samples, false);
+    }
+    fn prepare_scene_damage(&mut self, damage: &Region, samples: &[Rect], allow_sparse: bool) {
+        self.prepare_frame_damage(damage, samples, allow_sparse);
     }
     fn repaints(&self, logical: Rect) -> bool {
         self.frame_repaints(logical)

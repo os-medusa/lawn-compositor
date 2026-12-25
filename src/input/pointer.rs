@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     compositor::{
-        sub_surface::{SurfaceHierarchy, SurfaceId},
+        sub_surface::{AuxiliaryRoleKind, SurfaceHierarchy, SurfaceId},
         surface_observer::{ObserverId, SurfaceObserver},
     },
     render::output_scheduler::monotonic_now,
@@ -43,6 +43,7 @@ pub struct Pointer {
     cursor_surface: Cell<Option<SurfaceId>>,
     cursor_node: RefCell<Option<NodeRef>>,
     hotspot: Cell<Point>,
+    cursor_offset: Cell<Point>,
     has_cursor_request: Cell<bool>,
     cursor_shape: Cell<Option<CursorShape>>,
     delivered_buttons: Cell<ButtonFlags>,
@@ -67,6 +68,7 @@ impl Pointer {
             cursor_surface: Cell::new(None),
             cursor_node: RefCell::default(),
             hotspot: Cell::new(Point::default()),
+            cursor_offset: Cell::new(Point::default()),
             has_cursor_request: Cell::new(false),
             cursor_shape: Cell::new(None),
             delivered_buttons: Cell::new(0),
@@ -157,12 +159,19 @@ impl Pointer {
         }
         let mut changed = !self.has_cursor_request.get() || self.cursor_shape.get().is_some();
         if surface != self.cursor_surface.get() {
-            if surface.is_some_and(|id| tree.surface(id).is_none() || tree.has_role(id)) {
+            if surface
+                .is_some_and(|id| !tree.can_assign_auxiliary_role(id, AuxiliaryRoleKind::Cursor))
+            {
                 return;
             }
             self.update_pointer_surface(tree, surface);
             changed = true;
         }
+        self.cursor_offset.set(
+            surface
+                .and_then(|id| tree.surface(id).map(|s| s.offset()))
+                .unwrap_or_default(),
+        );
         if self.hotspot.replace(hotspot) != hotspot {
             changed = true;
         }
@@ -189,12 +198,15 @@ impl Pointer {
         if let Some(old) = self.cursor_surface.take() {
             // An old cursor is detached, not turned back into a normal window.
             self.cursor_node.borrow_mut().take();
-            tree.reparent_surface_node(old, None);
-            tree.set_has_other_role(old, false);
+            if tree.release_auxiliary_role(old, AuxiliaryRoleKind::Cursor) {
+                tree.reparent_surface_node(old, None);
+            }
             self.maybe_remove_observer(tree, old);
         }
         if let Some(surface) = surface {
-            tree.set_has_other_role(surface, true);
+            if !tree.assign_auxiliary_role(surface, AuxiliaryRoleKind::Cursor) {
+                return;
+            }
             self.observe(tree, surface);
             let container = self.seat.upgrade().and_then(|s| s.cursor_container());
             tree.reparent_surface_node(surface, container.as_ref());
@@ -553,6 +565,30 @@ impl Pointer {
     }
 }
 impl SurfaceObserver for Pointer {
+    fn on_surface_commit(&self, tree: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if self.cursor_surface.get() != Some(surface) {
+            return;
+        }
+        let Some(offset) = tree.surface(surface).map(|s| s.offset()) else {
+            return;
+        };
+        let previous = self.cursor_offset.replace(offset);
+        if offset != previous {
+            // wl_surface.attach/offset moves the buffer relative to its
+            // previous origin; preserve the pointer's physical hotspot.
+            let old = self.hotspot.get();
+            let adjust = |old: i32, before: i32, after: i32| {
+                (i64::from(old) + i64::from(before) - i64::from(after))
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            };
+            self.hotspot.set(Point::new(
+                adjust(old.x, previous.x, offset.x),
+                adjust(old.y, previous.y, offset.y),
+            ));
+            self.update_cursor(tree);
+            self.notify_cursor_changed();
+        }
+    }
     fn on_surface_destroying(&self, tree: &mut SurfaceHierarchy, surface: SurfaceId) {
         self.surface_observers.borrow_mut().remove(&surface);
         let affected =

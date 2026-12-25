@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     clipboard::selection::{DataOffer, DataSource, DataSourceDelegate, SelectionController},
-    compositor::sub_surface::SurfaceId,
+    compositor::sub_surface::{AuxiliaryRoleKind, SurfaceId},
     input::{
         drag::{DragOffer, DragOfferState},
         seat::Seat,
@@ -653,7 +653,9 @@ impl Dispatch<device::WlDataDevice, ()> for ProtocolState {
                     .and_then(|r| state.surface_resources.surface_from_resource(r));
                 let server = state.server();
                 state.mutate_surfaces(|tree| {
-                    if icon_id.is_some_and(|id| tree.has_role(id)) {
+                    if icon_id.is_some_and(|id| {
+                        !tree.can_assign_auxiliary_role(id, AuxiliaryRoleKind::DragIcon)
+                    }) {
                         r.post_error(device::Error::Role, "icon already has a role");
                         return;
                     }

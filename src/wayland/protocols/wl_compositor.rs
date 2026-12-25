@@ -324,6 +324,16 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
                 });
             }
             wl_surface::Request::Commit => {
+                if state.surfaces.read(|tree| {
+                    tree.surface(id)
+                        .is_some_and(|s| !s.pending_buffer_size_valid())
+                }) {
+                    resource.post_error(
+                        wl_surface::Error::InvalidSize,
+                        "buffer dimensions must be integer multiples of buffer scale",
+                    );
+                    return;
+                }
                 if state.validate_xdg_commit(id) && state.validate_layer_commit(id) {
                     let _ = state.mutate_surfaces(|tree| tree.commit(id));
                 }

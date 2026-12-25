@@ -21,7 +21,7 @@ use super::{
 use crate::{
     clipboard::selection::DataSource,
     compositor::{
-        sub_surface::{SurfaceHierarchy, SurfaceId},
+        sub_surface::{AuxiliaryRoleKind, SurfaceHierarchy, SurfaceId},
         surface_observer::{ObserverId, SurfaceObserver},
     },
     scene::{
@@ -266,8 +266,9 @@ impl DragController {
             && !seat
                 .session_gate()
                 .is_some_and(|gate| gate.restricts_input())
-            && icon
-                .is_none_or(|id| id != origin && tree.surface(id).is_some() && !tree.has_role(id))
+            && icon.is_none_or(|id| {
+                id != origin && tree.can_assign_auxiliary_role(id, AuxiliaryRoleKind::DragIcon)
+            })
             && source.is_none_or(|s| s.alive() && !s.used())
     }
     fn begin(
@@ -290,6 +291,9 @@ impl DragController {
             if !self.permitted(seat, tree, origin, icon, source.as_ref()) {
                 return false;
             }
+        }
+        if icon.is_some_and(|id| !tree.assign_auxiliary_role(id, AuxiliaryRoleKind::DragIcon)) {
+            return false;
         }
         self.advance();
         self.external.set(external);
@@ -314,7 +318,6 @@ impl DragController {
             });
         }
         if let Some(icon) = icon {
-            tree.set_has_other_role(icon, true);
             self.observe(tree, icon);
             tree.reparent_surface_node(icon, seat.drag_icon_container().as_ref());
             self.update_icon(tree);
@@ -862,8 +865,9 @@ impl DragController {
                 Self::set_subtree_alpha(&node, 1.0);
             }
             self.unobserve_unused(tree, Some(icon));
-            tree.set_has_other_role(icon, false);
-            tree.reparent_surface_node(icon, None);
+            if tree.release_auxiliary_role(icon, AuxiliaryRoleKind::DragIcon) {
+                tree.reparent_surface_node(icon, None);
+            }
         }
         if !self.external.replace(false) {
             if let Some(seat) = self.seat.upgrade() {

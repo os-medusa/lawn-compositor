@@ -262,7 +262,7 @@ impl Scene {
                 tracker.kept_backdrops(&keeps),
             )
         };
-        renderer.prepare_damage(&damage, &samples);
+        renderer.prepare_scene_damage(&damage, &samples, self.root.sparse_repaint_safe());
         let mut pass = BackdropPass::new(renderer, scope, &kept);
         self.render_tree_and_finish(pass.renderer());
     }

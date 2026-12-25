@@ -30,4 +30,5 @@ pub trait SessionObserver {
     fn on_session_state_changed(&self, state: SessionState);
     fn on_session_outputs_changed(&self) {}
     fn on_session_sleeping_changed(&self, _: bool) {}
+    fn on_auth_ui_presentation_changed(&self, _: bool) {}
 }

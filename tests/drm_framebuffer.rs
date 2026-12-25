@@ -2720,21 +2720,37 @@ fn output_driver_timeout_with_failed_recovery_retains_owners_and_denies_secure_a
         e,
         OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
     )));
-    // Confirmed blocking recovery proves retirement, not a presentation.
+    // Confirmed blocking disable proves darkness, never reasserts old
+    // desktop or falsely completes the lost secure presentation.
     f.now.set(f.driver.flip_timeout_deadline().unwrap());
     f.driver.on_flip_timeout();
-    assert_eq!(f.driver.route_proof(), RouteProof::Configured);
-    assert_eq!(f.driver.frames().scanout_frame(), Some(2));
+    assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
+    assert_eq!(f.driver.frames().scanout_frame(), None);
     assert_eq!(f.driver.frames().pending_frame(), None);
     assert!(f.driver.token_for_frame(2).is_none());
-    assert!(!f.driver.last_presented_secure());
+    assert!(f.driver.last_presented_secure()); // positively dark, not presented
+    let recovery = commits(&f.device).last().unwrap().clone();
+    assert_eq!(recovery.2, 0); // blocking disable, not synthetic page flip
+    assert_eq!(prop(&recovery.0, CRTC, ACTIVE), Some(0));
+    assert_eq!(prop(&recovery.0, PRIMARY, 1), Some(0));
     assert!(!f.driver.take_events().iter().any(|e| matches!(
         e,
         OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
     )));
-    f.send(token, 7); // unknown/retired cookie cannot acknowledge lock
-    assert!(!f.driver.last_presented_secure());
+    f.send(token, 7); // unknown/retired cookie cannot manufacture presentation
+    assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
     f.draw_due();
+    assert_eq!(f.driver.route_proof(), RouteProof::Configured);
+    // A successful blocking modeset proves the secure image is active.
+    // It must not fabricate a timed page-flip presentation notification.
+    assert!(f.driver.last_presented_secure());
+    assert!(!f.driver.take_events().iter().any(|e| matches!(
+        e,
+        OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
+    )));
+    let fresh = commits(&f.device).last().unwrap().clone();
+    assert_eq!(fresh.1, ALLOW_MODESET | FLIP_EVENT);
+    assert_eq!(prop(&fresh.0, CRTC, ACTIVE), Some(1));
     f.flip(3, 8);
     assert!(f.driver.last_presented_secure());
 }
@@ -2763,6 +2779,80 @@ fn output_driver_queues_second_flip_and_commits_it_before_reporting_previous() {
     );
     f.flip(3, 3);
     assert_eq!(f.driver.frames().scanout_frame(), Some(3));
+}
+#[test]
+fn output_statistics_distinguish_accepted_queue_kms_and_unique_events() {
+    // Without a monotonic vblank, the scheduler can accept a queued frame.
+    let mut f = OutputFixture::new(false, true);
+    f.enable();
+    let initial = f.driver.statistics();
+    assert_eq!(initial.kms_commits, 1);
+    assert_eq!(initial.normal_commits, 0);
+    assert_eq!(initial.unique_completions, 0);
+    f.now.set(10 * MILLISECOND);
+    f.flip(1, 1);
+    // A rejected plane TEST_ONLY is counted, but the composited fallback
+    // is the actual successful frame commit.
+    f.host.direct = Some(buffer(XRGB, 0, 1));
+    f.device.test_results.borrow_mut().push_back(false);
+    f.request();
+    f.draw_due();
+    let pending = f.driver.statistics();
+    assert_eq!(pending.plane_test_failures, 1);
+    assert_eq!(pending.direct_scanout_frames, 0);
+    assert_eq!(pending.kms_commits, 2);
+    assert_eq!(pending.normal_commits, 1);
+    let token2 = f.driver.token_for_frame(2).unwrap();
+    // A direct plan accepted into the queue has not yet reached KMS.
+    f.request();
+    f.draw_due();
+    assert_eq!(f.driver.frames().queued_frame(), Some(3));
+    let queued = f.driver.statistics();
+    assert_eq!(queued.direct_scanout_frames, 1);
+    assert_eq!(queued.kms_commits, 2);
+    assert_eq!(queued.normal_commits, 1);
+    assert_eq!(queued.unique_completions, 1);
+    f.flip(2, 2);
+    let submitted = f.driver.statistics();
+    assert_eq!(submitted.kms_commits, 3);
+    assert_eq!(submitted.normal_commits, 2);
+    assert_eq!(submitted.unique_completions, 2);
+    f.send(token2, 999); // duplicate/retired token, not a completion
+    assert_eq!(f.driver.statistics().unique_completions, 2);
+    f.flip(3, 3);
+    let presented = f.driver.statistics();
+    assert_eq!(presented.unique_completions, 3);
+    assert_eq!(presented.last_kernel_sequence, 3);
+    assert_eq!(
+        presented.last_kernel_time_ms,
+        (f.now.get() / MILLISECOND) as u32
+    );
+    // A fresh native import failure increments once, not merely because
+    // unsupported or cached candidates existed.
+    f.host.direct = Some(buffer(XRGB, 0, 1));
+    f.device.handles.borrow_mut().push_front(None);
+    f.request();
+    f.draw_due();
+    let failed_import = f.driver.statistics();
+    assert_eq!(failed_import.scanout_import_failures, 1);
+    assert_eq!(failed_import.direct_scanout_frames, 1);
+    assert!(failed_import.process_cpu_ns >= 0);
+    assert!(failed_import.duration_ns >= 10 * MILLISECOND);
+    let line = f.driver.stats_line("actual head");
+    println!("{line}");
+    assert!(
+        line.split_whitespace()
+            .skip_while(|part| *part != "process-CPU-ms")
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+    assert!(line.starts_with(r#"Output scheduling "actual head" duration-ms "#));
+    assert!(line.contains(
+        "direct-scanout-frames 1 overlay-frames 0 plane-test-failures 1 scanout-import-failures 1"
+    ));
+    assert!(line.contains("last-kernel-sequence 3"));
 }
 #[test]
 fn output_driver_refused_queued_commit_retries_without_new_scene_damage() {
@@ -4616,7 +4706,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             composited_buffer::CompositedBuffer,
             drm_cursor::DrmCursor,
             drm_output_discovery::NativeOutputConfig,
-            modeset_buffer::{ModesetBufferOptions, fill_modeset_buffer},
+            modeset_buffer::{ModesetBufferOptions, fill_black_modeset_buffer},
             output_hdr_capability::NativeHdrCapability,
             scene_output_host::{CompositedTarget, SceneDrawCallbacks},
             submitted_frame::CompositedFrameStorage,
@@ -4889,7 +4979,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                 let mut target = Target(Rc::new(RefCell::new(
                     EglRenderTarget::create_pbuffer(&egl, SIZE).map_err(|_| PreparationFailed)?,
                 )));
-                let filled = fill_modeset_buffer(
+                let filled = fill_black_modeset_buffer(
                     &mut renderer.borrow_mut(),
                     &mut target,
                     ModesetBufferOptions {
@@ -4901,7 +4991,6 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                         keep_carried_frame: false,
                         hdr: None,
                     },
-                    || None,
                 )
                 .ok_or(PreparationFailed)?;
                 let driver = head
@@ -6406,6 +6495,7 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     assert!(f.runtime.enable().unwrap());
     f.flip(1, 1);
     assert_eq!(begins.get(), 1);
+    assert_eq!(f.runtime.inspect(|d| d.statistics().renders).unwrap(), 1);
     // The client buffer is committed before any EGL upload. Direct scanout
     // must use the committed plane, not consume a composited EGL swap first.
     let client = buffer(XRGB, 0, 1);
@@ -6430,6 +6520,11 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     );
     f.drive_to_commit(2);
     assert_eq!(begins.get(), 1);
+    let stats = f.runtime.inspect(|d| d.statistics()).unwrap();
+    assert_eq!(stats.renders, 1);
+    assert_eq!(stats.direct_scanout_frames, 1);
+    assert_eq!(stats.kms_commits, 2);
+    assert_eq!(stats.normal_commits, 1);
     assert!(
         f.runtime
             .inspect(|d| d.frames().retained_planes().unwrap()[0].is_direct_scanout())
@@ -6453,5 +6548,6 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     .unwrap();
     f.drive_to_commit(3);
     assert_eq!(begins.get(), 2);
+    assert_eq!(f.runtime.inspect(|d| d.statistics().renders).unwrap(), 2);
     f.flip(3, 3);
 }

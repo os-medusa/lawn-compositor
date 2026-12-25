@@ -5284,7 +5284,11 @@ fn real_cursor_shape_replaces_surface_hide_checks_serial_and_validates_inert_dev
     fixture.recv(&rx);
     assert!(!seat.has_client_cursor());
     assert_eq!(seat.client_cursor_shape(), Some(CursorShape::Text));
-    assert!(!dispatcher.mutate(|t| t.has_role(cursor)).unwrap());
+    assert!(dispatcher.mutate(|t| t.has_role(cursor)).unwrap());
+    assert!(!dispatcher.read(|t| t.auxiliary_role_active(
+        cursor,
+        lawn_compositor::compositor::sub_surface::AuxiliaryRoleKind::Cursor
+    )));
     go.send(()).unwrap();
     fixture.recv(&rx);
     assert!(seat.has_client_cursor_request());
@@ -6116,4 +6120,174 @@ fn real_background_effect_duplicate_and_destroyed_surface_errors() {
         );
         client.join().unwrap();
     }
+}
+
+#[test]
+fn native_surface_invalid_size_rejects_requested_attachment_and_cached_scale_changes() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+    };
+    for case in 0..3 {
+        let fixture = Fixture::new(false);
+        create_compositor_global(&fixture.server.handle());
+        create_subcompositor_global(&fixture.server.handle());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let sub: wl_subcompositor::WlSubcompositor =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let parent = comp.create_surface(&q.handle(), ());
+            let surface = comp.create_surface(&q.handle(), ());
+            let _role = (case == 2).then(|| sub.get_subsurface(&surface, &parent, &q.handle(), ()));
+            let f = file(5 * 3 * 4);
+            let pool = shm.create_pool(f.as_fd(), 5 * 3 * 4, &q.handle(), ());
+            let buffer = pool.create_buffer(0, 5, 3, 20, wl_shm::Format::Xrgb8888, &q.handle(), ());
+            let mut state = ClientState::default();
+            surface.attach(Some(&buffer), 0, 0);
+            if case != 0 {
+                // A scale-only commit must validate the previous wire
+                // attachment, even if the synchronized child is unapplied.
+                surface.commit();
+                q.roundtrip(&mut state).unwrap();
+            }
+            surface.set_buffer_scale(2);
+            surface.commit();
+            let _ = q.roundtrip(&mut state).unwrap_err();
+            tx.send(conn.protocol_error().unwrap().code).unwrap();
+        });
+        assert_eq!(
+            fixture.recv(&rx),
+            wayland_server::protocol::wl_surface::Error::InvalidSize as u32
+        );
+        client.join().unwrap();
+    }
+}
+
+#[test]
+fn native_cursor_role_survives_detach_and_applied_buffer_offset_moves_hotspot() {
+    use lawn_compositor::{
+        compositor::sub_surface::AuxiliaryRoleKind,
+        input::seat::Seat,
+        scene::scene::Scene,
+        wayland::protocols::{
+            wl_compositor::create_compositor_global, wl_seat::create_seat_global,
+            wl_subcompositor::create_subcompositor_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_subcompositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let seat = Seat::new();
+    create_seat_global(&server, seat.clone()).unwrap();
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let peer = fixture.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let (error, done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&q.handle(), 8..=8, ()).unwrap();
+        let sub: wl_subcompositor::WlSubcompositor = globals.bind(&q.handle(), 1..=1, ()).unwrap();
+        let pointer = seat.get_pointer(&q.handle(), ());
+        let root = comp.create_surface(&q.handle(), ());
+        let cursor = comp.create_surface(&q.handle(), ());
+        let f = file(20 * 20 * 4 + 4 * 4 * 4);
+        let pool = shm.create_pool(f.as_fd(), 20 * 20 * 4 + 4 * 4 * 4, &q.handle(), ());
+        let buffer = pool.create_buffer(0, 20, 20, 80, wl_shm::Format::Xrgb8888, &q.handle(), ());
+        let icon = pool.create_buffer(
+            20 * 20 * 4,
+            4,
+            4,
+            16,
+            wl_shm::Format::Xrgb8888,
+            &q.handle(),
+            (),
+        );
+        root.attach(Some(&buffer), 0, 0);
+        root.commit();
+        let mut state = ClientState::default();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        let serial = state
+            .input
+            .iter()
+            .find_map(|e| match e {
+                InputEvent::PEnter(serial, _, _) => Some(*serial),
+                _ => None,
+            })
+            .unwrap();
+        pointer.set_cursor(serial, Some(&cursor), 2, 3);
+        cursor.attach(Some(&icon), 1, 2);
+        cursor.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(1).unwrap();
+        permit.recv().unwrap();
+        pointer.set_cursor(serial, None, 0, 0);
+        q.roundtrip(&mut state).unwrap();
+        tx.send(2).unwrap();
+        permit.recv().unwrap();
+        pointer.set_cursor(serial, Some(&cursor), 2, 3);
+        q.roundtrip(&mut state).unwrap();
+        tx.send(3).unwrap();
+        permit.recv().unwrap();
+        pointer.set_cursor(serial, None, 0, 0);
+        sub.get_subsurface(&cursor, &root, &q.handle(), ());
+        let _ = q.roundtrip(&mut state).unwrap_err();
+        error.send(conn.protocol_error().unwrap().code).unwrap();
+    });
+    assert_eq!(fixture.recv(&rx), 0);
+    let ids = fixture
+        .server
+        .with_state(|s| s.surface_resources.surfaces())
+        .unwrap();
+    let root = ids[0];
+    let cursor = ids[1];
+    dispatcher
+        .mutate(|t| {
+            t.reparent_surface_node(root, Some(&scene.root().reference()));
+            seat.on_pointer_motion(t, 1_000_000, PointF::new(4., 5.), None);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), 1);
+    dispatcher.read(|t| {
+        assert!(t.auxiliary_role_active(cursor, AuxiliaryRoleKind::Cursor));
+        assert_eq!(t.position(cursor), Some(Point::new(3, 4)));
+    });
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), 2);
+    dispatcher.read(|t| {
+        assert!(t.has_role(cursor));
+        assert!(!t.auxiliary_role_active(cursor, AuxiliaryRoleKind::Cursor));
+    });
+    go.send(()).unwrap();
+    assert_eq!(fixture.recv(&rx), 3);
+    dispatcher.read(|t| {
+        assert!(t.auxiliary_role_active(cursor, AuxiliaryRoleKind::Cursor));
+        assert_eq!(t.position(cursor), Some(Point::new(2, 2)));
+    });
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&done),
+        wayland_server::protocol::wl_subcompositor::Error::BadSurface as u32
+    );
+    client.join().unwrap();
 }

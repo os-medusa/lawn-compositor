@@ -26,6 +26,24 @@ report() { local name=$1; shift; "$@" 2>&1 | tee "$LAWN_EVIDENCE_DIR/$name.log";
 report format cargo fmt --check
 report check cargo_run check --locked --all-targets
 report tests cargo_run test --locked --all-targets --no-fail-fast
+# Build the actual packaged binaries with isolated resource/auth/catalog paths.
+report release bash -c 'source packaging/build-env.sh; bash ci/with-toolkit-source.sh build --locked --release --bins' 
+build_bins="${CARGO_TARGET_DIR:-target}/release"
+stage_dir=$(mktemp -d)
+trap 'rm -rf -- "$stage_dir"' EXIT
+report package-stage bash packaging/stage-package.sh "$stage_dir" "$build_bins" debian
+report package-verify bash packaging/verify-stage.sh "$stage_dir"
+report staged-entry bash ci/staged-entry-negative.sh "$stage_dir"
+package_artifact=$(realpath -m "$LAWN_EVIDENCE_DIR/../package-artifact")
+mkdir -p "$package_artifact"
+epoch=$(git show -s --format=%ct HEAD)
+tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --format=posix \
+    --pax-option=delete=atime,delete=ctime -C "$stage_dir" -cf - etc usr \
+    | gzip -n > "$package_artifact/lawn-stage.tar.gz"
+(cd "$package_artifact" && sha256sum lawn-stage.tar.gz > SHA256SUMS)
+cp "$package_artifact/SHA256SUMS" "$LAWN_EVIDENCE_DIR/package-sha256.txt"
+sha256sum "$build_bins/lawn-compositor" "$build_bins/lawn-session" "$build_bins/cutefish-auth-helper" \
+    "$build_bins/cutefish-displayctl" "$build_bins/cutefish-screenshot" > "$LAWN_EVIDENCE_DIR/binary-sha256.txt"
 # Run precisely the filesystem-socket tests, not all ignored tests. The inherited
 # socket helper is invoked by its parent; the DRM capture test has a hardware gate.
 report named-sockets cargo_run test --locked --test wayland_server -- --ignored
@@ -45,9 +63,5 @@ export LAWN_TEST_XWAYLAND=$(command -v Xwayland)
 live_test=xwayland::server_session::tests::real_xwayland_on_private_listeners_maps_and_retires_window
 report live-xwayland timeout 120 bash ci/with-toolkit-source.sh test --locked --lib "$live_test" -- --ignored --exact
 grep -F "test $live_test ... ok" "$LAWN_EVIDENCE_DIR/live-xwayland.log"
-report release cargo_run build --locked --release --bins
-report entry dbus-run-session -- python3 ci/smoke-entry.py "${CARGO_TARGET_DIR:-target}/release/lawn-compositor"
-sha256sum "${CARGO_TARGET_DIR:-target}/release/lawn-compositor" \
-    "${CARGO_TARGET_DIR:-target}/release/cutefish-displayctl" \
-    "${CARGO_TARGET_DIR:-target}/release/cutefish-screenshot" > "$LAWN_EVIDENCE_DIR/binary-sha256.txt"
+report entry dbus-run-session -- python3 ci/smoke-entry.py "$build_bins/lawn-compositor"
 git diff --exit-code -- Cargo.lock

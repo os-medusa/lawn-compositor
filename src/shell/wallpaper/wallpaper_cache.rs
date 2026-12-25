@@ -83,6 +83,7 @@ pub struct WallpaperCache {
     shown: RefCell<Vec<Key>>,
     expiry: Rc<Timer>,
     expiry_delay: Cell<Duration>,
+    stopped: Cell<bool>,
 }
 impl WallpaperCache {
     pub fn new(ev: &Rc<EventLoop>, directory: PathBuf) -> Rc<Self> {
@@ -100,6 +101,7 @@ impl WallpaperCache {
             shown: RefCell::default(),
             expiry: Timer::new(ev),
             expiry_delay: Cell::new(EXPIRY),
+            stopped: Cell::new(false),
         });
         cache.expiry.set_single_shot(true);
         let weak = cache.this.clone();
@@ -131,6 +133,10 @@ impl WallpaperCache {
         bar_rows: i32,
         done: impl FnOnce(Option<Rc<WallpaperPicture>>) + 'static,
     ) -> Option<RequestHandle> {
+        if self.stopped.get() {
+            done(None);
+            return None;
+        }
         let key = Key::new(path, size);
         let cached = {
             let mut pictures = self.pictures.borrow_mut();
@@ -163,6 +169,10 @@ impl WallpaperCache {
         size: Size,
         done: impl FnOnce(Bitmap<'static>) + 'static,
     ) -> Option<RequestHandle> {
+        if self.stopped.get() {
+            done(Bitmap::default());
+            return None;
+        }
         let key = Key::new(path, size);
         let cached = {
             let mut pictures = self.pictures.borrow_mut();
@@ -278,6 +288,9 @@ impl WallpaperCache {
             })
     }
     pub fn set_shown(&self, pictures: &[(PathBuf, Size)]) {
+        if self.stopped.get() {
+            return;
+        }
         self.shown.replace(
             pictures
                 .iter()
@@ -286,6 +299,22 @@ impl WallpaperCache {
         );
         self.trim_pictures();
         self.schedule_expiry(false);
+    }
+    /// Stop timers and queued decode completions when the native session
+    /// owner retires, including while another holder retains this cache.
+    pub fn shutdown(&self) {
+        if self.stopped.replace(true) {
+            return;
+        }
+        self.expiry.stop();
+        for (_, mut work) in self.in_flight.take() {
+            work.job.cancel();
+            for request in work.requests.into_iter().filter_map(|r| r.upgrade()) {
+                request.callback.borrow_mut().take();
+            }
+        }
+        self.shown.borrow_mut().clear();
+        self.pictures.borrow_mut().clear();
     }
     fn trim_pictures(&self) {
         let shown = self.shown.borrow();

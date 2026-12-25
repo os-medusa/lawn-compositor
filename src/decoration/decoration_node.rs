@@ -216,6 +216,9 @@ impl DecorationNode {
     }
 }
 impl NodeBehavior for DecorationNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn content(&self) -> Content {
         Content::Translucent
     }

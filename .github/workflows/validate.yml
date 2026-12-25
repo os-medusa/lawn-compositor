@@ -31,7 +31,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git python3 build-essential pkg-config \
+            ca-certificates curl git python3 build-essential pkg-config gettext desktop-file-utils util-linux \
             libdrm-dev libgbm-dev libegl-dev libgles-dev libgl1-mesa-dri libegl-mesa0 \
             libwayland-dev libxkbcommon-dev libudev-dev libseat-dev libinput-dev \
             fontconfig libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev \
@@ -71,5 +71,15 @@ jobs:
         with:
           name: validation-evidence-${{ github.sha }}
           path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Retain staged session package (internal VM input, not a release)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lawn-session-stage-${{ github.sha }}
+          path: |
+            package-artifact/lawn-stage.tar.gz
+            package-artifact/SHA256SUMS
           if-no-files-found: warn
           retention-days: 14

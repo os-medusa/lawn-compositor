@@ -24,8 +24,35 @@ use std::{
 pub type TokenSource = Rc<dyn Fn() -> String>;
 type Starter = Rc<dyn Fn(&[String], &str, &str) -> bool>;
 type Done = Box<dyn FnOnce(bool)>;
+/// A timed-out request may already have launched the application. Only a
+/// definite zero/unavailable method may fall back to another launch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LaunchReply {
+    Started,
+    Rejected,
+    Unknown,
+}
+fn launch_reply(result: lawn_toolkit::base::dbus::Reply<u32>) -> LaunchReply {
+    match result {
+        Ok(0) => LaunchReply::Rejected,
+        Ok(_) => LaunchReply::Started,
+        Err(error)
+            if matches!(
+                error.name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.DBus.Error.UnknownInterface"
+            ) =>
+        {
+            LaunchReply::Rejected
+        }
+        Err(_) => LaunchReply::Unknown,
+    }
+}
 struct Pending {
-    callback: Box<dyn FnOnce(Rc<State>, u32)>,
+    callback: Box<dyn FnOnce(Rc<State>, LaunchReply)>,
     _task: Slot,
 }
 struct State {
@@ -36,6 +63,8 @@ struct State {
     endpoint: RefCell<Option<LocalEndpoint<State>>>,
     pending: RefCell<BTreeMap<u64, Pending>>,
     seq: Cell<u64>,
+    session_environment: bool,
+    stopped: Cell<bool>,
 }
 pub struct ApplicationLauncher {
     state: Rc<State>,
@@ -69,18 +98,15 @@ impl State {
         bus: &Connection,
         method: &'static str,
         body: B,
-        callback: impl FnOnce(Rc<State>, u32) + 'static,
+        callback: impl FnOnce(Rc<State>, LaunchReply) + 'static,
     ) {
         let id = self.seq.get();
         self.seq.set(id.wrapping_add(1));
         let local = self.endpoint.borrow().as_ref().unwrap().proxy();
         let proxy = self.runtime(bus);
         let slot = bus.spawn(async move {
-            let pid = proxy
-                .call::<_, u32>(method, &body)
-                .await
-                .unwrap_or_default();
-            local.post(move |s| s.complete(id, pid));
+            let reply = launch_reply(proxy.call::<_, u32>(method, &body).await);
+            local.post(move |s| s.complete(id, reply));
         });
         self.pending.borrow_mut().insert(
             id,
@@ -90,14 +116,14 @@ impl State {
             },
         );
     }
-    fn complete(self: Rc<Self>, id: u64, pid: u32) {
+    fn complete(self: Rc<Self>, id: u64, reply: LaunchReply) {
         let pending = self.pending.borrow_mut().remove(&id);
         if let Some(pending) = pending {
-            (pending.callback)(self, pid);
+            (pending.callback)(self, reply);
         }
     }
     fn launch_command(self: &Rc<Self>, command: Vec<String>, dir: String, id: String, done: Done) {
-        if command.first().is_none_or(String::is_empty) {
+        if self.stopped.get() || command.first().is_none_or(String::is_empty) {
             done(false);
             return;
         }
@@ -111,8 +137,14 @@ impl State {
             &bus,
             "launchCommand",
             (id, command.clone(), dir.clone(), token),
-            move |s, pid| {
-                let started = pid != 0 || (s.starter)(&command, &dir, &s.token());
+            move |s, reply| {
+                let started = match reply {
+                    LaunchReply::Started => true,
+                    LaunchReply::Rejected if !s.stopped.get() => {
+                        (s.starter)(&command, &dir, &s.token())
+                    }
+                    _ => false,
+                };
                 done(started);
             },
         );
@@ -127,6 +159,43 @@ impl ApplicationLauncher {
         create_token: Option<TokenSource>,
         starter: Starter,
     ) -> Self {
+        Self::with_state(ev, create_token, starter, false)
+    }
+    /// Source session owner supplies the current listening socket and
+    /// activation token; None means launch is not admitted right now.
+    pub(crate) fn with_session_environment(
+        ev: &Rc<EventLoop>,
+        create_token: Option<TokenSource>,
+        environment: Rc<dyn Fn(&str) -> Option<Vec<(OsString, OsString)>>>,
+    ) -> Self {
+        Self::with_state(
+            ev,
+            create_token,
+            Rc::new(move |command, working_directory, token| {
+                let Some(program) = command.first().filter(|program| !program.is_empty()) else {
+                    return false;
+                };
+                let Some(env) = environment(token) else {
+                    return false;
+                };
+                let dir = (!working_directory.is_empty()).then(|| Path::new(working_directory));
+                crate::core::process_environment::start_detached_exact(
+                    program,
+                    &command[1..],
+                    dir,
+                    &env,
+                )
+                .is_ok_and(|pid| pid > 0)
+            }),
+            true,
+        )
+    }
+    fn with_state(
+        ev: &Rc<EventLoop>,
+        create_token: Option<TokenSource>,
+        starter: Starter,
+        session_environment: bool,
+    ) -> Self {
         let s = Rc::new(State {
             ev: ev.clone(),
             create_token,
@@ -135,6 +204,8 @@ impl ApplicationLauncher {
             endpoint: Default::default(),
             pending: Default::default(),
             seq: 0.into(),
+            session_environment,
+            stopped: false.into(),
         });
         s.endpoint.replace(Some(LocalEndpoint::register(&s, ev)));
         Self { state: s }
@@ -142,7 +213,19 @@ impl ApplicationLauncher {
     /// Original null session-bus mode remains until a connection is supplied.
     /// No ambient session or new service is opened by the launcher.
     pub fn attach(&self, bus: Connection) {
-        self.state.connection.replace(Some(bus));
+        if !self.state.stopped.get() {
+            self.state.connection.replace(Some(bus));
+        }
+    }
+    /// Cancel pending callbacks and prohibit a fallback launch during teardown.
+    pub(crate) fn shutdown(&self) {
+        if self.state.stopped.replace(true) {
+            return;
+        }
+        self.state.connection.take();
+        for (_, pending) in self.state.pending.take() {
+            (pending.callback)(self.state.clone(), LaunchReply::Unknown);
+        }
     }
     pub fn launch(
         &self,
@@ -151,6 +234,10 @@ impl ApplicationLauncher {
         done: impl FnOnce(bool) + 'static,
     ) {
         let s = &self.state;
+        if s.stopped.get() {
+            done(false);
+            return;
+        }
         let cmd = entry.command_for_arguments(arguments);
         let dir = entry.working_directory.clone();
         let id = entry.id.clone();
@@ -164,12 +251,10 @@ impl ApplicationLauncher {
             &bus.unwrap(),
             "launchApplication",
             (id.clone(), arguments.to_vec(), token),
-            move |s, pid| {
-                if pid != 0 {
-                    done(true);
-                } else {
-                    s.launch_command(cmd, dir, id, Box::new(done));
-                }
+            move |s, reply| match reply {
+                LaunchReply::Started => done(true),
+                LaunchReply::Rejected => s.launch_command(cmd, dir, id, Box::new(done)),
+                LaunchReply::Unknown => done(false),
             },
         );
     }
@@ -188,8 +273,17 @@ impl ApplicationLauncher {
         );
     }
     pub fn open_uri(&self, uri: &str) {
+        if self.state.stopped.get() {
+            return;
+        }
         let token = self.state.token();
         let owned = uri.to_owned();
+        if self.state.session_environment {
+            // The pinned MIME helper has no exact-environment override.
+            // Use the system URI handler as a child of this session.
+            (self.state.starter)(&["xdg-open".into(), owned], "", &token);
+            return;
+        }
         let fallback = token.clone();
         let starter = self.state.starter.clone();
         mime_apps::open_uri(
@@ -269,6 +363,33 @@ mod tests {
         thread,
         time::Instant,
     };
+    #[test]
+    fn ambiguous_runtime_reply_is_not_replayed_locally() {
+        use lawn_toolkit::base::dbus::Error;
+        assert_eq!(launch_reply(Ok(0)), LaunchReply::Rejected);
+        assert_eq!(launch_reply(Ok(42)), LaunchReply::Started);
+        assert_eq!(
+            launch_reply(Err(Error {
+                name: "org.freedesktop.DBus.Error.ServiceUnknown".into(),
+                message: String::new()
+            })),
+            LaunchReply::Rejected
+        );
+        for name in [
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Disconnected",
+            "org.freedesktop.DBus.Error.AccessDenied",
+        ] {
+            assert_eq!(
+                launch_reply(Err(Error {
+                    name: name.into(),
+                    message: String::new()
+                })),
+                LaunchReply::Unknown
+            );
+        }
+    }
     #[derive(Clone, Default)]
     struct Trace {
         calls: Arc<Mutex<Vec<(String, Vec<String>)>>>,

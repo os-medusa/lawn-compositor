@@ -92,6 +92,7 @@ pub struct SceneDrawCallbacks {
     pub scanout_planner: Option<Rc<dyn Fn(Size, usize, OutputRenderColor) -> OverlayPlan>>,
     pub output_rendered: Option<Rc<dyn Fn(&mut EglRenderer)>>,
     pub secure_content_settled: Option<Rc<dyn Fn(f64) -> bool>>,
+    pub auth_ui_required: Option<Rc<dyn Fn() -> bool>>,
     pub cursor_tint: Option<Rc<dyn Fn(ColorTransform)>>,
 }
 #[derive(Default)]
@@ -112,6 +113,7 @@ pub struct SceneOutputDrawHost {
     composited_overlays: Vec<(DamageId, Rect)>,
     promoted: Vec<NodeRef>,
     composited_swapped: bool,
+    renderer_began: bool,
     early_scanout_prepared: Option<u64>,
     force_full_after_direct: bool,
 }
@@ -134,6 +136,7 @@ impl SceneOutputDrawHost {
             composited_overlays: vec![],
             promoted: vec![],
             composited_swapped: false,
+            renderer_began: false,
             early_scanout_prepared: None,
             force_full_after_direct: false,
         }
@@ -182,6 +185,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
         controller: &mut ScanoutController,
     ) -> Option<PreparedFrame> {
         self.composited_swapped = false;
+        self.renderer_began = false;
         let binding = self.binding.borrow().clone()?;
         let model = binding.model();
         let mut color = self.settings.color.get();
@@ -277,6 +281,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
         if !self.target.begin(&mut renderer) {
             return None;
         }
+        self.renderer_began = true;
         renderer.state_mut().frame_time = sample_ms;
         renderer.state_mut().frame_period = req.period as f64 / 1_000_000.;
         renderer.state_mut().presentation_submission = Some(PresentationSubmission::default());
@@ -364,6 +369,18 @@ impl OutputDrawHost for SceneOutputDrawHost {
                             .map(|node| (node.damage_id(), plane.display_rect))
                     })
                     .collect();
+                let auth_ui_required = self
+                    .callbacks
+                    .auth_ui_required
+                    .as_ref()
+                    .is_some_and(|required| required());
+                if auth_ui_required
+                    || req.force_full_repaint
+                    || blended
+                    || self.force_full_after_direct
+                {
+                    renderer.invalidate_frame();
+                }
                 if req.retry || overlays != self.composited_overlays {
                     let viewport = renderer.state().output_context().logical_viewport;
                     renderer.prepare_damage(
@@ -375,10 +392,12 @@ impl OutputDrawHost for SceneOutputDrawHost {
                         &[],
                     );
                 }
-                if req.force_full_repaint || blended || self.force_full_after_direct {
-                    renderer.invalidate_frame();
-                }
                 binding.render_scene(&self.scene, &mut *renderer);
+                if auth_ui_required && !renderer.state().auth_ui_painted {
+                    // A complete credential panel must actually have
+                    // painted this output, not merely existed in the scene.
+                    renderer.fail_frame();
+                }
                 if let Some(rendered) = &self.callbacks.output_rendered {
                     rendered(&mut renderer);
                 }
@@ -455,6 +474,9 @@ impl OutputDrawHost for SceneOutputDrawHost {
     }
     fn take_composited_swap(&mut self) -> bool {
         std::mem::take(&mut self.composited_swapped)
+    }
+    fn take_renderer_begin(&mut self) -> bool {
+        std::mem::take(&mut self.renderer_began)
     }
     fn finish_attempt(&mut self) {
         self.clear_promotions();

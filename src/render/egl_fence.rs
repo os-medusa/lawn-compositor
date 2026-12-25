@@ -101,6 +101,9 @@ impl EglFence {
         self.functions.is_some()
     }
     pub fn wait(&self, fence: &SyncFence, in_frame: bool, timeout_ms: i32) -> FenceWait {
+        if self.context.observed_loss() {
+            return FenceWait::Cpu(false);
+        }
         if fence.is_empty() {
             return FenceWait::NoFence;
         }
@@ -125,21 +128,28 @@ impl EglFence {
                     if waited != 0 {
                         return FenceWait::Server;
                     }
+                    self.context.observe_egl_error();
+                } else {
+                    self.context.observe_egl_error();
                 }
             }
         }
-        FenceWait::Cpu(fence.wait(timeout_ms))
+        FenceWait::Cpu(!self.context.observed_loss() && fence.wait(timeout_ms))
     }
     pub fn release(&self, in_frame: bool) -> SyncFence {
         if !in_frame {
             return SyncFence::default();
         }
-        let Some(functions) = self.functions.filter(|_| self.context.is_current()) else {
+        let Some(functions) = self
+            .functions
+            .filter(|_| self.context.is_current() && !self.context.observed_loss())
+        else {
             // No native proof. Do not silently complete outstanding GPU work.
             return SyncFence::uncertain();
         };
         let display = self.context.native_display();
         let Some(sync) = ScopedEglSync::new(display, functions, &[EGL_NONE]) else {
+            self.context.observe_egl_error();
             return SyncFence::uncertain();
         };
         if !self.context.flush() {
@@ -147,6 +157,7 @@ impl EglFence {
         }
         let fd = unsafe { (functions.dup)(display, sync.sync.as_ptr()) };
         if fd < 0 {
+            self.context.observe_egl_error();
             return SyncFence::uncertain();
         }
         // SAFETY: successful EGL dup transfers a new owned Linux descriptor.

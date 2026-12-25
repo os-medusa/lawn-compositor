@@ -493,6 +493,16 @@ impl NodeView {
     pub fn requires_full_repaint(&self) -> bool {
         self.virtual_behavior().requires_full_repaint()
     }
+    pub(super) fn sparse_repaint_safe(&self) -> bool {
+        if !self.is_visible() && !self.paints_when_hidden() {
+            return true;
+        }
+        self.virtual_behavior().sparse_repaint_safe()
+            && self
+                .children()
+                .iter()
+                .all(|child| child.with(NodeView::sparse_repaint_safe).unwrap_or(false))
+    }
     pub fn paints_when_hidden(&self) -> bool {
         self.virtual_behavior().paints_when_hidden()
     }

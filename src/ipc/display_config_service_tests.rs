@@ -90,6 +90,15 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        let (fixture, server) = Self::unregistered();
+        assert!(fixture.service.register_service_inner(
+            server,
+            "org.cutefish.DisplayConfig1.Test",
+            ":1.11"
+        ));
+        fixture
+    }
+    fn unregistered() -> (Self, Connection) {
         let main = MainLoop::new().unwrap();
         let manager = Rc::new(DisplayManager::default());
         let delegate = Rc::new(FakeDelegate::default());
@@ -149,23 +158,21 @@ impl Fixture {
                 Connection::from_native(client),
             )
         });
-        assert!(service.register_service_inner(
+        (
+            Self {
+                service,
+                client,
+                main,
+                manager,
+                controller,
+                delegate,
+                active,
+                uid,
+                calls,
+                directory,
+            },
             server,
-            "org.cutefish.DisplayConfig1.Test",
-            ":1.11"
-        ));
-        Self {
-            service,
-            client,
-            main,
-            manager,
-            controller,
-            delegate,
-            active,
-            uid,
-            calls,
-            directory,
-        }
+        )
     }
     fn run<T: Send + 'static>(&self, future: impl Future<Output = T> + Send + 'static) -> T {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -294,6 +301,46 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
+#[test]
+fn failed_registration_withdraws_export_and_allows_retry() {
+    let (f, server) = Fixture::unregistered();
+    // Invalid well-known name fails real zbus RequestName validation even
+    // on our isolated authenticated peer; Object::publish succeeded first.
+    assert!(
+        !f.service
+            .register_service_inner(server.clone(), "invalid", ":1.11")
+    );
+    assert!(f.service.object.borrow().is_none());
+    assert!(f.service.connection.borrow().is_none());
+    assert!(f.service.service_name.borrow().is_empty());
+    assert!(f.service.owner_changes.borrow().is_null());
+    assert!(matches!(
+        async_io::block_on(
+            server
+                .native()
+                .object_server()
+                .interface::<_, WireService>(PATH)
+        ),
+        Err(zbus::Error::InterfaceNotFound)
+    ));
+    // A valid later request must reuse the exact same path and connection.
+    assert!(
+        f.service
+            .register_service_inner(server, "org.cutefish.DisplayConfig1.Test", ":1.11")
+    );
+    let xml = f.run({
+        let client = f.client.clone();
+        async move {
+            client
+                .proxy(":1.10", PATH, INTERFACE)
+                .introspect()
+                .await
+                .unwrap()
+        }
+    });
+    assert!(xml.contains(INTERFACE));
+}
+
 #[test]
 fn source_night_light_inactive_clamped_and_authorized() {
     let f = Fixture::new();

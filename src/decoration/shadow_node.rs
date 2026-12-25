@@ -170,6 +170,9 @@ impl ShadowNode {
     }
 }
 impl NodeBehavior for ShadowNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn content(&self) -> Content {
         if self.elevation() == ShadowElevation::None {
             Content::None

@@ -24,6 +24,7 @@ pub struct ApplicationsService {
     quit_all: Rc<QuitAll>,
     dispatcher: SurfaceDispatcher,
     set_ending: Option<Rc<dyn Fn(bool)>>,
+    admission: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     bus: Option<Connection>,
     object: RefCell<Option<Object<Wire>>>,
     endpoint: RefCell<Option<LocalEndpoint<Self>>>,
@@ -41,6 +42,7 @@ impl ApplicationsService {
             quit_all,
             dispatcher,
             set_ending,
+            admission: Default::default(),
             bus,
             object: RefCell::default(),
             endpoint: RefCell::default(),
@@ -68,11 +70,26 @@ impl ApplicationsService {
         self.object.replace(Some(object));
         true
     }
-    fn request(self: &Rc<Self>, reply: ResultSender) {
+    pub fn set_admission(&self, admission: Option<Rc<dyn Fn() -> bool>>) {
+        self.admission.replace(admission);
+    }
+    fn admitted(&self) -> bool {
+        self.admission.borrow().as_ref().is_none_or(|admit| admit())
+    }
+    fn request(self: &Rc<Self>, reply: ResultSender) -> bool {
+        if !self.admitted() {
+            return false;
+        }
         self.pending.borrow_mut().push(reply);
         let weak = Rc::downgrade(self);
         self.dispatcher.mutate_when_idle(move |tree| {
             let Some(this) = weak.upgrade() else { return };
+            if !this.admitted() {
+                for reply in this.pending.take() {
+                    let _ = reply.try_send(("cancelled".into(), String::new()));
+                }
+                return;
+            }
             if this.quit_all.is_running() || this.pending.borrow().is_empty() {
                 return;
             }
@@ -102,6 +119,7 @@ impl ApplicationsService {
                 this.pending.take();
             }
         });
+        true
     }
 }
 impl Drop for ApplicationsService {
@@ -123,10 +141,16 @@ impl Wire {
     #[zbus(out_args("result", "applicationId"))]
     async fn quit_all(&self) -> fdo::Result<(String, String)> {
         let (tx, rx) = async_channel::bounded(1);
-        self.local
+        if !self
+            .local
             .call(move |s| s.request(tx))
             .await
-            .ok_or_else(shutdown)?;
+            .ok_or_else(shutdown)?
+        {
+            return Err(fdo::Error::AccessDenied(
+                "Session does not admit application quit requests".into(),
+            ));
+        }
         rx.recv().await.map_err(|_| shutdown())
     }
 }

@@ -9,10 +9,11 @@ Stages 1–9 were validated against the previous baseline
 
 - Port the original classes, algorithms, protocol XML and tests; no new
   window-management policy or replacement desktop architecture.
-- Keep shell components inside the compositor process. Reuse Lawn Toolkit
-  and Lawn Framework rather than duplicating their geometry, services or UI.
-  Use existing Rust bindings for Linux/Wayland/DRM where they preserve the
-  original behavior. Keep existing GLSL effects.
+- Keep scene, window management, secure presentation, input and output
+  scheduling in the compositor. Native Lawn Panel and Dock are separate,
+  optional layer-shell clients; do not also start their former embedded
+  counterparts. Reuse Lawn Toolkit and Lawn Framework rather than duplicating
+  geometry, services or UI. Retain source Linux/Wayland/DRM and GLSL behavior.
 - Preserve original licenses, attribution, protocol names, D-Bus IDs and
   executable identifiers. Do not publish private Lawn code in a public GPUI fork.
 - Status is per original source file. Partial means the listed behavior
@@ -3456,3 +3457,68 @@ and activation is time-bounded with worker-side watchdog/cooldown. Unknown,
 power-saver, balanced, inactive and blocked states do not request PEAK.
 Pure policy/scheduler and worker fixtures are distinct from actual PPD/driver
 and battery measurements on a physical system.
+
+## Native-session integration checkpoint
+
+The historical stage rows above describe their original snapshots, not the
+current runtime. This checkpoint extends the transactional core with these
+native owners; a source-integrated path and a successful physical desktop
+session are different claims.
+
+| Boundary | Current source integration |
+|---|---|
+| Session startup and shutdown | One shared scene, seat, WM and server. Native DRM/libseat configuration must complete before the ready byte; explicit `--no-drm` remains a separate virtual/test mode, not a fallback. `lawn-session` is a dedicated selectable Wayland entry point with a private runtime socket, readiness timeout and owned-child teardown. |
+| Desktop visuals | Native WallpaperRuntime follows applied logical outputs, native pixel dimensions, Appearance settings/HEIC phase and secure picture loading; unavailable artwork has a color fallback. Internal desktop capture sources track output identity and are invalidated on blocked/sleep/retire. Native window switcher uses real compositor texture/icon/text rendering; overview and window decorations use their existing scene/WM owners. These native visual owners are not fabricated GPUI embedded windows. |
+| Secure session | Native AuthRuntime connects the protected scene, seat input, authoritative authentication state and output-present barriers. Lock uses a verified fixed-path password helper with the selected PAM stack; native login requires the greetd socket, installed sessions, native input and a configured output. No fingerprint claim, no successful real PAM/greetd or physical lock/unlock claim from fixture tests. |
+| Session services and clients | Native startup binds actual Applications1, read-only WindowDebug1, existing ScreenSaver/idle inhibition, input-method and MPRIS owners when their transports are available. Accelerator/application launch uses the real XDG activation token and the session's environment; blocked or unready sessions cannot launch through these hooks. XWayland remains a separate real process/epoch and needs the positive live test lane. |
+| External shell | Public `zwlr_layer_shell_v1` v1 owns permanent roles, configure/ack, stable output identities, anchors/margins, additive zones, stacking, keyboard policy and pre-map XDG popup deferral. Optional installed `lawn-panel --panel` and `lawn-dock --dock` start only after the native listener is ready, with bounded event-driven restart and teardown of owned children. Missing packages do not fail compositor startup; namespaces and executable names grant no clipboard, capture or authentication rights. |
+| Rendering and damage | Buffer-age repair remains separate from current presentation damage. Ordinary independently drawable scenes may use 2–4 disjoint GL scissors when their combined area is less than half the coarse bounding rectangle; managed color, sampled backdrop/blur, active effects, ambiguous/fragmented repairs and unsupported paths use conservative repair. EGL damage/route/fence failures retain full repaint debt or retire storage only with proof. Do not infer a hardware or battery improvement from a smaller recorded damage region alone. |
+
+### Diagnostics and packaging
+
+`org.cutefish.WindowDebug1` provides actual native scheduling counters and
+compositor process-memory observations, not estimated per-app watts. The
+native-driver statistics path reports renderer begins, successful frame-
+submission KMS commits, direct scanout/overlay plans and matching unique
+presentation completions separately from requests, skips, stale events and
+configuration/TEST_ONLY ioctls. Process CPU time is process-wide, even in a
+per-output report; it must not be summed across heads as per-head CPU or
+interpreted as power. Assert the actual fields and counter semantics on the
+final integrated revision.
+
+Packaging now has verified-source asset inventory, a separate
+`lawn.desktop` session, fixed build paths, dedicated PAM name and a
+DESTDIR-only staging/verification script with a package recipe. It stages
+private compatibility tools, original artwork, the original gettext domain's
+compiled catalogs and license notices, rather than replacing installed
+Cutefish paths. An isolated stage is not an installed/signed release.
+The launcher prepends its private compatibility PATH and XDG data directory;
+check that this environment actually reaches session applications, all
+vendored protocol notices (including layer-shell), executable aliases, and
+optional external services before shipping.
+
+### Explicit remaining boundaries
+
+- Stock pinned Toolkit's `EmbeddedGpu::create_for_current_context()` returns
+  None; `EmbeddedWindow` exposes host state/frame submission, and its GPUI
+  embedded application runner requires a host Platform whose run returns
+  control. Stock Linux GPUI does not supply this compositor-owned backend.
+  Do not register blank embedded Panel/Dock/Launchpad/control-center/notification/
+  clipboard/screenshot presenters as completed UI.
+- External Lawn Panel/Dock are independently distributed clients. Their
+  native menu consumer, native status-item slot hosting, task-window control,
+  backdrop semantics, and compositor-managed animation handoff remain
+  separate authenticated consumer integration boundaries; the public
+  layer-shell surface role is not permission for those services. Existing
+  producer protocols remain available, not silently replaced.
+- Capture wire owners and a real wallpaper source do not alone establish a
+  complete screenshot selection/recording UI, real audio capture or the
+  portal integration. Preserve existing service names; validate each actual
+  presenter/service combination before claiming it works. Full hardware DRM,
+  GPU/driver behavior, display-manager login and external shell interaction
+  are independent acceptance lanes, not inferred from test fixtures.
+
+The final source revision must pass the locked build and targeted/full
+regression gate. Record actual invocation, exit status, skipped/ignored
+cases, and physical tests separately in the release evidence; do not reuse
+stage-era test counts for this checkpoint.

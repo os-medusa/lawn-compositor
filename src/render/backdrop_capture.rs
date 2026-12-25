@@ -80,7 +80,7 @@ fn blit_reduced(
             },
         );
         gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
-        gl.get_error() == glow::NO_ERROR
+        context.checked_gl_error() == glow::NO_ERROR
     }
 }
 fn opaque_capture(context: &Rc<EglContext>, size: Size) -> Option<GlTexture> {
@@ -128,7 +128,7 @@ fn opaque_capture(context: &Rc<EglContext>, size: Size) -> Option<GlTexture> {
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(None),
         );
-        if gl.get_error() != glow::NO_ERROR {
+        if context.checked_gl_error() != glow::NO_ERROR {
             return None;
         }
     }
@@ -288,7 +288,7 @@ impl BackdropCapture {
                         physical.height(),
                     );
                     gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
-                    if gl.get_error() != glow::NO_ERROR {
+                    if context.checked_gl_error() != glow::NO_ERROR {
                         complete = false;
                         break;
                     }

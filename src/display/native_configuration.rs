@@ -171,11 +171,12 @@ impl NativeBackendSession {
                         reference_white: change.reference_white as f32,
                     }),
                 },
-                || {
-                    device
-                        .importer
-                        .export_crtc_framebuffer(config.scanout.crtc_id)
-                },
+                // GETFB2/PRIME only exports allocation handles, not the old
+                // frame's GBM pool lock or client-buffer completion claim.
+                // This configuration path does not yet have a clonable old
+                // storage lease spanning the carry read. Use an owned black
+                // candidate; the next scene frame will reveal current content.
+                || None,
             );
             let Some(filled) = filled else {
                 transfer_failed |= target.transfer_unavailable();

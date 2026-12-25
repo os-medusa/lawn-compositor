@@ -28,6 +28,10 @@ use std::{
     cell::RefCell,
     fmt,
     rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use zbus::{
     message::Header,
@@ -185,18 +189,24 @@ impl DisplayConfigService {
             return false;
         }
         let proxy = self.endpoint.borrow().as_ref().unwrap().proxy();
+        // zbus requires publishing before RequestName. Keep the transient
+        // unique-name endpoint closed until ownership and the disconnect
+        // watcher are established, including calls already in flight on a
+        // failed registration.
+        let ready = Arc::new(AtomicBool::new(false));
         let interface = WireService {
             local: proxy.clone(),
             connection: connection.clone(),
             authority: authority.into(),
+            ready: ready.clone(),
         };
         let Ok(object) = async_io::block_on(Object::publish(&connection, PATH, interface)) else {
             return false;
         };
-        self.connection.replace(Some(connection.clone()));
-        self.object.replace(Some(object));
-        self.service_name.replace(service_name.into());
-        let owned = async_io::block_on(connection.request_name(service_name)).unwrap_or(false);
+        if !async_io::block_on(connection.request_name(service_name)).unwrap_or(false) {
+            let _ = async_io::block_on(object.unpublish());
+            return false;
+        }
         let rule = MatchRule {
             sender: authority.into(),
             path: "/org/freedesktop/DBus".into(),
@@ -204,21 +214,28 @@ impl DisplayConfigService {
             member: "NameOwnerChanged".into(),
             ..Default::default()
         };
-        if let Ok(mut stream) = async_io::block_on(connection.subscribe(&rule)) {
-            let slot = connection.spawn(async move {
-                while let Some(Ok(message)) = stream.next().await {
-                    if let Ok((name, old_owner, new_owner)) =
-                        message.body().deserialize::<(String, String, String)>()
-                        && !old_owner.is_empty()
-                        && new_owner.is_empty()
-                    {
-                        proxy.post(move |service| service.controller.owner_disconnected(&name));
-                    }
+        let Ok(mut stream) = async_io::block_on(connection.subscribe(&rule)) else {
+            let _ = async_io::block_on(connection.release_name(service_name));
+            let _ = async_io::block_on(object.unpublish());
+            return false;
+        };
+        let slot = connection.spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                if let Ok((name, old_owner, new_owner)) =
+                    message.body().deserialize::<(String, String, String)>()
+                    && !old_owner.is_empty()
+                    && new_owner.is_empty()
+                {
+                    proxy.post(move |service| service.controller.owner_disconnected(&name));
                 }
-            });
-            drop(self.owner_changes.replace(slot));
-        }
-        owned
+            }
+        });
+        self.connection.replace(Some(connection));
+        self.object.replace(Some(object));
+        self.service_name.replace(service_name.into());
+        drop(self.owner_changes.replace(slot));
+        ready.store(true, Ordering::Release);
+        true
     }
     pub fn set_night_light_handler(&self, handler: Option<NightLightHandler>) {
         self.night_light.replace(handler);
@@ -531,12 +548,16 @@ struct WireService {
     local: LocalProxy<DisplayConfigService>,
     connection: Connection,
     authority: String,
+    ready: Arc<AtomicBool>,
 }
 impl WireService {
     async fn dispatch<R: Send + 'static>(
         &self,
         action: impl FnOnce(Rc<DisplayConfigService>) -> Result<R> + Send + 'static,
     ) -> Result<R> {
+        if !self.ready.load(Ordering::Acquire) {
+            return Err(ServiceError::unavailable());
+        }
         self.local
             .call(action)
             .await
@@ -548,6 +569,9 @@ impl WireService {
         require_active: bool,
         action: impl FnOnce(Rc<DisplayConfigService>, String) -> Result<R> + Send + 'static,
     ) -> Result<R> {
+        if !self.ready.load(Ordering::Acquire) {
+            return Err(ServiceError::unavailable());
+        }
         if require_active {
             self.dispatch(|service| {
                 if (service.session_active)() {

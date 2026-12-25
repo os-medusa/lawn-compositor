@@ -80,6 +80,10 @@ pub struct SessionRuntime {
     pub desk_overlays: ShellDesksRuntime,
     pub interaction: Rc<ShellInteractionRuntime>,
     pub teardown: Rc<SessionTeardown>,
+    pub wallpaper: Option<Rc<super::wallpaper_runtime::WallpaperRuntime>>,
+    pub services: Rc<super::session_services_runtime::SessionServicesRuntime>,
+    auth: RefCell<Option<Rc<crate::auth::runtime::AuthRuntime>>>,
+    power_button: RefCell<Option<Rc<crate::session::power_button::PowerButton>>>,
     options: CompositorOptions,
     event_loop: Rc<EventLoop>,
     xwayland: RefCell<Option<crate::xwayland::runtime::XWaylandRuntime>>,
@@ -91,11 +95,13 @@ pub struct SessionRuntime {
 }
 impl SessionRuntime {
     pub(crate) fn validate(d: &RuntimeDependencies<'_>) -> io::Result<()> {
-        if d.options.login || d.options.demo_enabled() || !d.options.shell_control_socket.is_empty()
+        if (d.options.login && d.options.no_drm)
+            || d.options.demo_enabled()
+            || !d.options.shell_control_socket.is_empty()
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Login/auth UI, demo and trusted shell-control startup are not integrated",
+                "Login needs the native secure display; demo and trusted shell-control require separate owners",
             ));
         }
         Ok(())
@@ -118,7 +124,10 @@ impl SessionRuntime {
         let windows =
             WindowManager::new(compositor.clone(), d.event_loop.clone(), Some(seat.clone()));
         windows.attach_dock_preferences(d.shell_settings.to_owned());
-        let session_bus = d.appearance_bus.clone();
+        let appearance_bus = d.appearance_bus.clone();
+        let session_bus = (!d.options.login)
+            .then_some(d.appearance_bus.clone())
+            .flatten();
         let decoration = DecorationRuntime::with_settings(
             &windows,
             scene.root().reference(),
@@ -153,10 +162,17 @@ impl SessionRuntime {
                 }
             }
         })));
-        let session =
-            SessionController::new(Some(secure), Some(teardown.clone()), SessionState::Active);
-        // Installing an inaccessible lock screen is not security. Auth remains
-        // disabled until its trusted UI and answer path are actually attached.
+        let session = SessionController::new(
+            Some(secure),
+            Some(teardown.clone()),
+            if d.options.login {
+                SessionState::Login
+            } else {
+                SessionState::Active
+            },
+        );
+        // Start closed. Only the actual trusted authentication owner can
+        // make locking available or authorize an unlock.
         session.set_lock_available(false);
         let secure_outputs = d.options.no_drm.then(|| {
             display.displays_changed.connect({
@@ -179,10 +195,66 @@ impl SessionRuntime {
         });
         seat.set_session_gate(Some(session.clone()));
         windows.set_session_gate(Some(session.clone()));
+        let wallpaper = if d.options.no_drm {
+            None
+        } else {
+            Some(super::wallpaper_runtime::WallpaperRuntime::attach(
+                super::wallpaper_runtime::WallpaperDependencies {
+                    event_loop: d.event_loop,
+                    compositor: compositor.clone(),
+                    windows: windows.clone(),
+                    display: display.clone(),
+                    session: session.clone(),
+                    theme: decoration.theme.clone(),
+                    appearance_bus,
+                    cache_directory: Default::default(),
+                    services_settings: d.secure_settings.to_owned(),
+                    managed_root: Default::default(),
+                    location_settings: Default::default(),
+                },
+            )?)
+        };
+        let system_bus = (!d.options.no_drm && !d.options.login)
+            .then(|| Connection::system().ok())
+            .flatten();
         let sink: Rc<dyn EventSink> = windows.clone();
         windows.overview().set_next(Some(&sink));
         let overview: Rc<dyn EventSink> = windows.overview().clone();
         input.set_event_sink(Some(&overview));
+        // Use the real native compositor-owned switcher texture; the pinned
+        // Toolkit has no current-context GPUI embedded GPU implementation.
+        // A weak callback invalidates the existing scene node after icon
+        // worker completion. No external shell or alternative WM is started.
+        let switcher_view: Option<Rc<dyn crate::wm::window_cycle_controller::WindowCycleView>> =
+            (!d.options.no_drm && !d.options.login).then(|| {
+                let host =
+                    crate::switcher::native_content::NativeSwitcherContent::new(d.event_loop);
+                let view = crate::switcher::switcher_view::SwitcherView::new(
+                    d.event_loop,
+                    layers.switcher.clone(),
+                    &windows,
+                    Some(decoration.theme.clone()),
+                    None,
+                    crate::switcher::application_info::ApplicationInfoCache::default(),
+                    d.secure_settings.to_owned(),
+                    Some(host.clone()),
+                );
+                let weak = Rc::downgrade(&view);
+                host.set_changed(Some(Rc::new(move || {
+                    if let Some(view) = weak.upgrade() {
+                        view.mark_dirty();
+                    }
+                })));
+                view.preload_after(std::time::Duration::from_secs(1));
+                view as Rc<dyn crate::wm::window_cycle_controller::WindowCycleView>
+            });
+        let services = super::session_services_runtime::SessionServicesRuntime::new(
+            d.event_loop,
+            session_bus.clone(),
+            d.dependency_bindir,
+            !d.options.no_drm,
+            d.options.login,
+        );
         let interaction = ShellInteractionRuntime::attach(InteractionDependencies {
             event_loop: d.event_loop,
             tree: compositor.clone(),
@@ -191,14 +263,17 @@ impl SessionRuntime {
             session: &session,
             teardown: &teardown,
             mode: InteractionMode {
-                login: false,
+                login: d.options.login,
                 no_drm: d.options.no_drm,
             },
             settings: InteractionSettings::new(Some(d.compositor_settings.to_owned())),
             session_bus,
-            // Native power/login hooks are not enabled without a trusted auth UI.
-            system_bus: None,
-            hooks: InteractionHooks::default(),
+            system_bus: system_bus.clone(),
+            hooks: InteractionHooks {
+                switcher_view,
+                accelerator_delegate: Some(services.accelerator_delegate()),
+                ..InteractionHooks::default()
+            },
         })?;
         let observer: Rc<dyn WindowManagerObserver> =
             Rc::new(PointerTargets(Rc::downgrade(&input)));
@@ -218,6 +293,15 @@ impl SessionRuntime {
             packed_rgb10_shm: false,
         })?;
         interaction.set_security(Some(wayland.security.clone()));
+        wayland.core.xdg_activation.observe_session(&session);
+        services.bind(
+            &wayland,
+            &windows,
+            &session,
+            &compositor,
+            &interaction.screen_saver,
+            super::session_security::launch_input_method(d.options),
+        )?;
         Ok(Self {
             wayland,
             display,
@@ -233,6 +317,10 @@ impl SessionRuntime {
             desk_overlays,
             interaction,
             teardown,
+            wallpaper,
+            services,
+            auth: RefCell::new(None),
+            power_button: RefCell::new(None),
             options: d.options.clone(),
             event_loop: d.event_loop.clone(),
             xwayland: RefCell::new(None),
@@ -243,6 +331,66 @@ impl SessionRuntime {
             _pointer_observer: observer,
         })
     }
+    /// Native input must exist before starting a trusted login/lock owner.
+    /// An ordinary compositing session without input can still run, but cannot
+    /// promise an accessible lock screen. A greeter must fail closed.
+    pub(crate) fn attach_native_auth(&self, input_available: bool) -> io::Result<()> {
+        if !input_available {
+            if self.options.login {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Native login requires a working input backend",
+                ));
+            }
+            return Ok(());
+        }
+        let auth = if self.options.login {
+            let ev = self.event_loop.clone();
+            Some(crate::auth::runtime::AuthRuntime::attach_login(
+                &self.event_loop,
+                &self.session,
+                self.compositor.clone(),
+                &self.seat,
+                Rc::new(move || ev.quit(0)),
+            )?)
+        } else {
+            match crate::auth::runtime::AuthRuntime::attach_lock(
+                &self.event_loop,
+                &self.session,
+                self.compositor.clone(),
+                &self.seat,
+            ) {
+                Ok(auth) => Some(auth),
+                Err(error) => {
+                    super::logging::cf_wayland().log(super::logging::LogLevel::Warning, |l| {
+                        l.append(&format!("Trusted lock owner unavailable: {error}"));
+                    });
+                    None
+                }
+            }
+        };
+        if let Some(auth) = auth {
+            if let Ok(bus) = Connection::system() {
+                auth.enable_sleep_lock(bus.clone());
+                if self.session.lock_available() && !self.options.login {
+                    let button = crate::session::power_button::PowerButton::new(
+                        &self.event_loop,
+                        self.session.clone(),
+                        self.input.event_sink(),
+                        Some(bus),
+                    );
+                    if button.start() {
+                        let sink: Rc<dyn EventSink> = button.clone();
+                        self.input.set_event_sink(Some(&sink));
+                        self.power_button.replace(Some(button));
+                    }
+                }
+            }
+            self.auth.replace(Some(auth));
+        }
+        Ok(())
+    }
+
     pub(crate) fn options(&self) -> &CompositorOptions {
         &self.options
     }
@@ -251,6 +399,13 @@ impl SessionRuntime {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if self.started.get() {
+            return Ok(());
+        }
+        // The native greeter is compositor-owned and never requires an
+        // application socket. Do not expose normal desktop globals or launch
+        // application children in the pre-login session.
+        if self.options.login {
+            self.started.set(true);
             return Ok(());
         }
         self.wayland.listen_and_start()?;
@@ -265,17 +420,27 @@ impl SessionRuntime {
             &self.display,
             &self.wayland.restricted.input_method,
         );
+        let x11 = xwayland.display();
         self.xwayland.replace(Some(xwayland));
-        Ok(())
+        self.services
+            .start_after_listen(self.wayland.server.socket_name(), x11)
     }
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         if self.stopped.replace(true) {
             return Ok(());
         }
+        self.services.stop();
         if let Some(xwayland) = self.xwayland.take() {
             xwayland.stop();
         }
         self.input.set_event_sink(None);
+        self.power_button.take();
+        if let Some(auth) = self.auth.take() {
+            auth.shutdown();
+        }
+        if let Some(wallpaper) = &self.wallpaper {
+            wallpaper.shutdown();
+        }
         self.windows.overview().set_next(None);
         self.windows.remove_observer(self.pointer_observer_id);
         self.scene.root().set_change_callback(None);

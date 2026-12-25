@@ -4,6 +4,7 @@
 //! Password side of pam_backend.cpp. A host must provide the trusted, fixed
 //! helper process, with secret input only via its private inherited stdin.
 //! No built-in verifier or fingerprint flow. The optional native_helper adapter uses the existing installed helper.
+pub mod event_loop;
 pub mod native_helper;
 use super::{
     auth_backend::{AuthBackend, BackendEvent},
@@ -49,6 +50,12 @@ impl PamBackend {
             deadline: Default::default(),
             signals: Default::default(),
         }
+    }
+    pub(super) fn unavailable(&self) {
+        self.reset();
+        self.signals.emit(BackendEvent::Failed(tr(
+            "Authentication service unavailable",
+        )));
     }
     pub fn next_deadline(&self) -> Option<Instant> {
         self.deadline.get()

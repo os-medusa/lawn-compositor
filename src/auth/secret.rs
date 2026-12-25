@@ -27,6 +27,14 @@ impl Secret {
         wipe(&mut source);
         Self { data }
     }
+    /// Copy directly from the compositor's bounded secure editor. The
+    /// editor erases its backing allocation immediately after transfer.
+    pub(super) fn from_bytes(bytes: &[u8]) -> Self {
+        let mut data = Vec::with_capacity(bytes.len() + 1);
+        data.extend_from_slice(bytes);
+        data.push(0);
+        Self { data }
+    }
     pub fn is_empty(&self) -> bool {
         self.data.len() <= 1
     }

@@ -98,6 +98,11 @@ pub trait OutputDrawHost {
     fn take_composited_swap(&mut self) -> bool {
         false
     }
+    /// True exactly when this render attempt acquired and began the actual
+    /// renderer target. A direct plane-only attempt does not open EGL.
+    fn take_renderer_begin(&mut self) -> bool {
+        false
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFrameEvent {
@@ -167,6 +172,45 @@ pub enum RouteProof {
     Configured,
 }
 
+/// Source WindowDebug1 output instrumentation. The frame counters refer
+/// to actual renderer begins, accepted frame plans and successful *frame
+/// submission* KMS commits, not every ioctl (TEST_ONLY, power and grouped
+/// configuration are independent operations). Accepted queued plans may
+/// subsequently be discarded; only matching unique kernel events complete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputStatistics {
+    pub duration_ns: Duration,
+    pub process_cpu_ns: Duration,
+    pub renders: u64,
+    pub kms_commits: u64,
+    pub normal_commits: u64,
+    pub unique_completions: u64,
+    pub direct_scanout_frames: u64,
+    pub overlay_frames: u64,
+    pub plane_test_failures: u64,
+    pub scanout_import_failures: u64,
+    pub hardware_cursor: bool,
+    pub last_kernel_sequence: u32,
+    pub last_kernel_time_ms: u32,
+}
+fn process_cpu_now() -> Time {
+    let stamp = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    stamp
+        .tv_sec
+        .saturating_mul(SECOND)
+        .saturating_add(stamp.tv_nsec)
+}
+#[derive(Default)]
+struct OutputCounters {
+    start: Time,
+    cpu_start: Time,
+    renders: u64,
+    kms_commits: u64,
+    normal_commits: u64,
+    direct_scanout_frames: u64,
+    overlay_frames: u64,
+    last_kernel_time_ms: u32,
+}
 /// Source DrmOutput frame-state core. Native page-flip callbacks queue the
 /// exact record; the owning main loop calls dispatch_events outside an
 /// output state borrow (including after nested renderer/event processing).
@@ -195,6 +239,7 @@ pub struct DrmOutputFrames {
     unsynced: bool,
     last_sequence: u32,
     completions: u64,
+    counters: OutputCounters,
     enabled: bool,
     blanked: bool,
     route_proof: RouteProof,
@@ -237,6 +282,11 @@ impl DrmOutputFrames {
         let inherited_hdr_reset = controller.needs_sdr_reset().then_some(0);
         let (device, _, crtc, _) = controller.configuration_identity();
         let frames = OutputFrames::for_route(device.device_id(), crtc);
+        let counters = OutputCounters {
+            start: now(),
+            cpu_start: process_cpu_now(),
+            ..Default::default()
+        };
         Self {
             controller,
             cursor: None,
@@ -262,6 +312,7 @@ impl DrmOutputFrames {
             unsynced: false,
             last_sequence: 0,
             completions: 0,
+            counters,
             enabled: false,
             blanked: false,
             route_proof: RouteProof::Unknown,
@@ -360,6 +411,62 @@ impl DrmOutputFrames {
     }
     pub fn scheduler(&self) -> &OutputScheduler {
         &self.scheduler
+    }
+    pub fn statistics(&self) -> OutputStatistics {
+        let c = &self.counters;
+        OutputStatistics {
+            duration_ns: (self.now)().saturating_sub(c.start).max(0),
+            process_cpu_ns: process_cpu_now().saturating_sub(c.cpu_start).max(0),
+            renders: c.renders,
+            kms_commits: c.kms_commits,
+            normal_commits: c.normal_commits,
+            unique_completions: self.completions,
+            direct_scanout_frames: c.direct_scanout_frames,
+            overlay_frames: c.overlay_frames,
+            plane_test_failures: self.controller.test_failures(),
+            scanout_import_failures: self.controller.import_failures(),
+            hardware_cursor: self.cursor.is_some(),
+            last_kernel_sequence: self.last_sequence,
+            last_kernel_time_ms: c.last_kernel_time_ms,
+        }
+    }
+    pub fn stats_line(&self, name: &str) -> String {
+        let c = self.statistics();
+        let s = self.scheduler.stats();
+        format!(
+            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {}",
+            name,
+            c.duration_ns / 1_000_000,
+            c.process_cpu_ns / 1_000_000,
+            self.refresh_hz,
+            self.pacing_rate(),
+            self.scheduler.period(),
+            c.renders,
+            c.kms_commits,
+            c.normal_commits,
+            c.unique_completions,
+            s.missed,
+            s.late_demand,
+            s.requests,
+            s.coalesced,
+            s.failures,
+            s.stale_completions,
+            s.skips,
+            c.direct_scanout_frames,
+            c.overlay_frames,
+            c.plane_test_failures,
+            c.scanout_import_failures,
+            c.hardware_cursor,
+            c.last_kernel_sequence,
+            c.last_kernel_time_ms,
+            self.scheduler.draw_budget() as f64 / 1e6,
+            self.scheduler.slowest_draw_time() as f64 / 1e6,
+            s.reasons[0],
+            s.reasons[1],
+            s.reasons[2],
+            s.reasons[3],
+            s.reasons[4],
+        )
     }
     pub fn frames(&self) -> &OutputFrames {
         &self.frames
@@ -809,6 +916,10 @@ impl DrmOutputFrames {
                 )
             },
         )?;
+        self.counters.kms_commits = self.counters.kms_commits.saturating_add(1);
+        if !modeset {
+            self.counters.normal_commits = self.counters.normal_commits.saturating_add(1);
+        }
         self.tokens.insert(frame, token);
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().set_flip_pending(true);
@@ -926,6 +1037,9 @@ impl DrmOutputFrames {
                 .unwrap_or_default(),
         };
         let result = host.render_attempt(request, prepared, &mut self.controller);
+        if host.take_renderer_begin() {
+            self.counters.renders = self.counters.renders.saturating_add(1);
+        }
         if host.take_composited_swap() {
             if blended {
                 self.untinted_repaints = 0;
@@ -950,6 +1064,19 @@ impl DrmOutputFrames {
             };
             fence
         };
+        // Source counts accepted render plans, including accepted queue
+        // reservations. A later discard does not fabricate a completion.
+        if result
+            .planes
+            .first()
+            .is_some_and(PlaneContent::is_direct_scanout)
+        {
+            self.counters.direct_scanout_frames =
+                self.counters.direct_scanout_frames.saturating_add(1);
+        }
+        if result.planes.len() > 1 {
+            self.counters.overlay_frames = self.counters.overlay_frames.saturating_add(1);
+        }
         host.presentation_submitted(&result.presentation);
         let secure = self.secure_scanout
             && result.planes.len() == 1
@@ -1019,7 +1146,11 @@ impl DrmOutputFrames {
             }
             FramePlan::CallbacksOnly | FramePlan::Present(_) => {}
         }
-        if self.render_frame(frame, false, host) {
+        // A positively dark route is a valid secure recovery result, but
+        // the next image must establish a new KMS mode (not re-use old FBs).
+        let modeset = self.route_proof == RouteProof::ConfirmedDark;
+        if self.render_frame(frame, modeset, host) {
+            self.route_proof = RouteProof::Configured;
             self.force_frame = false;
             self.retry_full_repaint = false;
             self.scheduler
@@ -1099,12 +1230,13 @@ impl DrmOutputFrames {
             self.pacing_rate(),
             self.presentation_output.as_ref(),
         );
-        self.completions += 1;
+        self.completions = self.completions.saturating_add(1);
         self.last_sequence = event.sequence;
         let time_ms = event
             .seconds
             .wrapping_mul(1000)
             .wrapping_add(event.microseconds / 1000);
+        self.counters.last_kernel_time_ms = time_ms;
         let presented = (self.monotonic && event.microseconds < 1_000_000)
             .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
         if self.recovering_flip {
@@ -1112,7 +1244,7 @@ impl DrmOutputFrames {
             // discarded on timeout. Never publish a fake presentation.
             self.frames.advance_scanout(frame);
             if self.tokens.is_empty() && self.frames.pending_frame().is_none() {
-                self.finish_recovery();
+                self.finish_recovery(RouteProof::Configured);
             }
             return;
         }
@@ -1179,6 +1311,23 @@ impl DrmOutputFrames {
             self.timeout_deadline = None;
             return;
         }
+        // Never reassert retained desktop pixels during a blocked transition.
+        // A successful blocking disable proves darkness and retirement while
+        // keeping the logical head enabled. Re-enable it with a fresh secure
+        // render/modeset. On failure retain every possible storage owner and
+        // never acknowledge a secure presentation.
+        if self.secure_scanout {
+            if self.controller.disable(self.hdr_active().then_some(0)) {
+                self.retire_previous_tokens(None);
+                self.frames.release_scanout_buffers();
+                self.frames.confirm_route_dark();
+                self.hide_cursor();
+                self.finish_recovery(RouteProof::ConfirmedDark);
+            } else {
+                self.timeout_deadline = Some((self.now)() + self.flip_timeout);
+            }
+            return;
+        }
         let retained = self.frames.retained_planes().map(<[PlaneContent]>::to_vec);
         // A blocking atomic reassertion proves old scanout retirement
         // without manufacturing a page-flip timestamp. Retain all possible
@@ -1199,15 +1348,15 @@ impl DrmOutputFrames {
                 self.frames.advance_scanout(frame);
             }
             self.retire_previous_tokens(None);
-            self.finish_recovery();
+            self.finish_recovery(RouteProof::Configured);
         } else {
             self.timeout_deadline = Some((self.now)() + self.flip_timeout);
         }
     }
-    fn finish_recovery(&mut self) {
+    fn finish_recovery(&mut self, proof: RouteProof) {
         self.timeout_deadline = None;
         self.recovering_flip = false;
-        self.route_proof = RouteProof::Configured;
+        self.route_proof = proof;
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().set_flip_pending(false);
         }

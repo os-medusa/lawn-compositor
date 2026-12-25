@@ -1,0 +1,115 @@
+# Native Lawn session and package staging
+
+The package has its own display-manager entry "Lawn (Wayland)". It does not
+replace the original Cutefish compositor, its display manager, or files under
+its packaging namespace. Source integration is separate from qualification on a
+virtual or physical display.
+
+## Build and stage
+
+Build a pinned checkout using the locked Cargo graph (Rust 1.101.0 used in CI).
+The package must be built with its resource, localization and authentication
+paths set at compile time, including the Toolkit's (already existing)
+`LAWN_LOCALE_DIR` support:
+
+```sh
+source packaging/build-env.sh
+cargo build --locked --release --bins
+# DESTDIR must be an empty, disposable directory; this does NOT install /usr.
+bash packaging/stage-package.sh "$PWD/pkg-stage" target/release arch
+bash packaging/verify-stage.sh "$PWD/pkg-stage"
+```
+
+Choose `arch` or `fedora` for the source system-auth PAM stack, or `debian` for
+common-auth/common-account. The build recipe `packaging/arch/PKGBUILD` uses an
+explicit 40-hex `LAWN_SOURCE_COMMIT`; the recipe's package() stages and verifies
+the same files. It is a package recipe, not a published distribution repository.
+Native dependency names are maintained there. On Arch, use an ordinary clean
+makepkg/chroot build as the package builder, never compile as root on the
+running desktop. The CPU target is x86_64; no aarch64 package is claimed.
+
+The stages contain original notices and exact protocol license texts, all 186
+shell artwork paths including their two original relative symlinks, and all 23
+compiled source translation catalogues. The original template and all source
+catalogue/artwork/PAM blobs (216) are preserved, with original Git mode/hash
+ledger in `packaging/reference-assets.tsv`. The shell assets are staged
+non-executable. Every vendored protocol XML (including wlr-layer-shell and
+wlr-data-control) is installed byte-for-byte with its source notice. The Xwayland-shell XML is copied from locked
+wayland-protocols 0.32.8, the actual Rust protocol source. Staged regular files
+are covered by package-files.sha256; the package verifier also checks the
+relative links and absence of known C++ package path collisions. Original
+DisplayConfig source XML was not present in the pinned compositor source;
+its live Rust D-Bus API is introspectable, not replaced by a guessed XML.
+
+Separate namespaces avoid file conflicts:
+
+- /usr/bin/lawn-session and /usr/bin/lawn-compositor
+- /usr/lib/lawn-compositor/bin contains the compatible screenshot and display
+  commands, with public **lawn-screenshot** / **lawn-displayctl** aliases.
+- /usr/share/lawn-compositor contains shell data, private XDG application
+  desktop IDs, gettext catalogue prefix and package manifests.
+- /usr/libexec/lawn-compositor/cutefish-auth-helper and /etc/pam.d/lawn-auth
+  are the fixed packaged authentication contract. No setuid/setgid bit,
+  arbitrary username/service selection, or shell password argument is allowed.
+  The ordinary PAM stack owns its password and account policy, including
+  distro-owned unix_chkpwd if needed. Fingerprint remains unsupported: do not
+  install a service the helper cannot authenticate.
+- /usr/share/wayland-sessions/lawn.desktop is a separate display-manager entry.
+
+The launcher uses a private, user-owned runtime directory, a fixed lawn-0
+Wayland socket, explicit native-only startup and a ready-fd handshake. It
+does not delete a pre-existing display or launch a replacement headless
+session. It makes Lawn's compatible desktop entries and executables visible
+only inside the session; existing Cutefish paths are untouched. Both desktop
+IDs remain compatible with existing Cutefish Wayland/portal desktop selection.
+The launcher exports the activation environment only after confirmed readiness,
+and forwards/handles session termination while reaping its exact child.
+Avoid two simultaneous graphical sessions of this desktop family under one
+Unix account, since compatible D-Bus service names are intentionally retained.
+
+This launcher supervises the **compositor session**, not a new replacement
+for all of Cutefish Core. The original Core owns AppRuntime, appearance,
+polkit, external desktop file manager, recorder and portal services. The
+original cutefish-session hardcodes the C++ compositor executable; we do not
+replace that external binary or launch it as a substitute Lawn compositor.
+The external service/portal/icon-theme/wallpaper compatibility requirements
+are explicitly in install-manifest.tsv and the optional package dependencies.
+The standalone compositor must remain honest about which external
+integrations are unavailable.
+
+## CI artifact and virtual startup
+
+The validation workflow runs the complete software-Mesa and native protocol
+suite with real fonts and two fixture threads; CJK/colour-emoji coverage is
+required, not a skipped text test. A locked release build separately uses the
+package paths, stages the real binaries and assets, checks fixed security
+identities and translations, then exercises the staged launcher as an
+unprivileged synthetic UID against deliberately invalid seat startup. The
+normal named-socket and live XWayland tests remain required afterwards.
+
+The internal artifact `lawn-session-stage-<source SHA>` contains
+lawn-stage.tar.gz and SHA256SUMS. The deterministic tar header uses the source
+commit time and root numeric owner; this does not assert bit-for-bit
+reproducible binaries across all toolchain/distribution versions. The artifact
+is an input to further testing, not a publicly distributed package or stable
+release.
+
+Use the **Lawn virtual DRM session qualification** workflow manually with
+the successful main validation workflow's run ID. It verifies the source
+commit and archive contents and boots a fresh disposable Debian generic
+guest under QEMU TCG. The official image SHA512 and package SHA256 are
+recorded. No host GPU, KVM, disk passthrough, real login credentials or
+system package installation on the user's computer are needed. The VM uses
+a virtual virtio GPU and actual guest libseat/GBM/DRM with an ordinary
+synthetic user, not the headless backend or a mocked KMS device.
+
+The VM checks installed file modes/licenses, real native launcher startup,
+Wayland registry/output/seat, an actual Weston SHM client's xdg configure
+and attached buffer plus a callback specifically requested by wl_surface.frame,
+and normal session termination/socket cleanup. It records serial logs and
+only succeeds on the explicit guest PASS marker. A virtual KMS success is
+not physical GPU/display qualification or a login-manager interaction test;
+continue the physical eDP/HDMI, suspend, HDR, input, lock and multi-output
+acceptance separately. No VM boot has been claimed by the source/staging
+checks alone. No live PAM authentication of any real account is performed by
+these CI gates.

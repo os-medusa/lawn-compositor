@@ -1,0 +1,68 @@
+name: Lawn virtual DRM session qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      validation_run_id:
+        description: Successful main compositor validation run containing the staged package
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  virtual-session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Resolve verified internal package source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.validation_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          [[ $(jq -r '.head_repository.full_name' <<<"$run") == "$GITHUB_REPOSITORY" ]]
+          [[ $(jq -r '.head_branch' <<<"$run") == main ]]
+          [[ $(jq -r '.status' <<<"$run") == completed ]]
+          [[ $(jq -r '.conclusion' <<<"$run") == success ]]
+          [[ $(jq -r '.path' <<<"$run") == '.github/workflows/validate.yml' ]]
+          sha=$(jq -r '.head_sha' <<<"$run")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - name: Checkout exact validated compositor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+      - name: Download the internal stage from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.validation_run_id }}
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "lawn-session-stage-$SHA" --dir vm-input
+          (cd vm-input && sha256sum -c SHA256SUMS)
+      - name: Install disposable runner's VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            qemu-system-x86 qemu-utils genisoimage python3-yaml
+      - name: Boot a clean Debian guest with software virtual GPU
+        env:
+          LAWN_VALIDATION_COMMIT: ${{ steps.source.outputs.sha }}
+        run: bash ci/native-vm.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/vm-evidence"
+      - name: Retain VM evidence, not VM disk or user data
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-vm-evidence-${{ steps.source.outputs.sha }}
+          path: vm-evidence/
+          if-no-files-found: warn
+          retention-days: 14

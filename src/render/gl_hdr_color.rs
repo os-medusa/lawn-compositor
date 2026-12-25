@@ -220,7 +220,7 @@ impl WorkingFrame {
                 0,
             );
             if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE
-                || gl.get_error() != glow::NO_ERROR
+                || context.checked_gl_error() != glow::NO_ERROR
             {
                 gl.delete_framebuffer(framebuffer);
                 gl.delete_texture(texture);
@@ -467,7 +467,7 @@ impl EglRenderer {
             if repaint.is_some() {
                 gl.disable(glow::SCISSOR_TEST);
             }
-            gl.get_error() == glow::NO_ERROR
+            self.context.checked_gl_error() == glow::NO_ERROR
         }
     }
 }

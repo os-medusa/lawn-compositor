@@ -240,6 +240,9 @@ impl WindowVisualNode {
     }
 }
 impl NodeBehavior for WindowVisualNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        true
+    }
     fn absolute_paint_bounds(&self, node: &NodeView) -> Rect {
         let state = self.state.borrow();
         let mut bounds = state.shape.bounds;

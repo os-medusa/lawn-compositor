@@ -395,6 +395,8 @@ pub struct Surface {
     commit_damage: Region,
     upload_all: bool,
     needs_commit_surface: bool,
+    // Wire-requested size, ahead of synchronized/fence-held application.
+    requested_buffer_size: Size,
     last_commit_attached_buffer: bool,
     last_commit_buffer_supports_explicit_sync: bool,
     external_input_region: Option<Region>,
@@ -445,6 +447,7 @@ impl Default for Surface {
             commit_damage: Region::default(),
             upload_all: true,
             needs_commit_surface: false,
+            requested_buffer_size: NO_SIZE,
             last_commit_attached_buffer: false,
             last_commit_buffer_supports_explicit_sync: false,
             external_input_region: None,
@@ -648,6 +651,18 @@ impl Surface {
     pub fn attach(&mut self, buffer: Option<&Rc<dyn SurfaceBuffer>>, offset: Point) {
         self.pending.buffer = Some(BufferAttachment::new(buffer));
         self.pending.basic.offset = offset;
+    }
+
+    /// wl_surface's effective pending attachment and persistent buffer scale
+    /// are validated at the commit request, even when application is deferred.
+    pub fn pending_buffer_size_valid(&self) -> bool {
+        let size = self
+            .pending
+            .buffer
+            .as_ref()
+            .map_or(self.requested_buffer_size, |b| b.size);
+        let scale = self.pending.basic.mapping.buffer_scale.max(1);
+        size.is_empty() || (size.width % scale == 0 && size.height % scale == 0)
     }
 
     /// Some(false) explicitly detaches; None leaves existing content unchanged.
@@ -1014,6 +1029,9 @@ impl Surface {
         let state = std::mem::take(&mut self.pending);
         self.pending.basic = state.basic.clone();
         self.pending.basic.offset = Point::default();
+        if let Some(attachment) = &state.buffer {
+            self.requested_buffer_size = attachment.size;
+        }
         let buffer = state.buffer.as_ref().and_then(BufferAttachment::buffer);
         if let Some(buffer) = &buffer {
             buffer.buffer().on_attach(true);
@@ -1085,7 +1103,18 @@ impl Surface {
                 .as_ref()
                 .zip(incoming.buffer.as_ref())
                 .is_some_and(|(old, new)| old.size != new.size);
-        let offset = self.cached.basic.offset + incoming.basic.offset;
+        let offset = Point::new(
+            self.cached
+                .basic
+                .offset
+                .x
+                .saturating_add(incoming.basic.offset.x),
+            self.cached
+                .basic
+                .offset
+                .y
+                .saturating_add(incoming.basic.offset.y),
+        );
         self.cached.basic = incoming.basic.clone();
         self.cached.basic.offset = offset;
         self.last_commit_attached_buffer = request.buffer.is_some();
@@ -1149,7 +1178,18 @@ impl Surface {
         let colors_changed =
             self.current.basic.color_description != self.cached.basic.color_description;
         let mapping_changed = self.current.basic.mapping != self.cached.basic.mapping;
-        let offset = self.current.basic.offset + self.cached.basic.offset;
+        let offset = Point::new(
+            self.current
+                .basic
+                .offset
+                .x
+                .saturating_add(self.cached.basic.offset.x),
+            self.current
+                .basic
+                .offset
+                .y
+                .saturating_add(self.cached.basic.offset.y),
+        );
         self.current.basic = self.cached.basic.clone();
         self.current.basic.offset = offset;
         self.cached.basic.offset = Point::default();

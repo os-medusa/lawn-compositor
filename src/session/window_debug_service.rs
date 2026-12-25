@@ -13,7 +13,12 @@ use lawn_toolkit::base::{
     geometry::{Insets, Rect},
     json::Value,
 };
-use std::{cell::RefCell, os::unix::fs::MetadataExt, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    rc::Rc,
+};
 use zbus::fdo;
 
 pub const SERVICE: &str = "org.cutefish.WindowDebug1";
@@ -138,6 +143,8 @@ pub struct WindowDebugService {
     object: RefCell<Option<Object<Wire>>>,
     endpoint: RefCell<Option<LocalEndpoint<Self>>>,
     input: RefCell<Option<Rc<dyn DebugInput>>>,
+    read_only: Cell<bool>,
+    window_read_admission: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     output_stats: RefCell<Option<Stats>>,
     memory_stats: RefCell<Option<Stats>>,
 }
@@ -149,6 +156,8 @@ impl WindowDebugService {
             endpoint: RefCell::default(),
             object: RefCell::default(),
             input: RefCell::default(),
+            read_only: false.into(),
+            window_read_admission: Default::default(),
             output_stats: RefCell::default(),
             memory_stats: RefCell::default(),
         });
@@ -174,6 +183,21 @@ impl WindowDebugService {
         self.object.replace(Some(object));
         true
     }
+    /// Production registration exports actual diagnostics but never grants
+    /// arbitrary cross-client control. Test/debug hosts explicitly choose
+    /// their own policy.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.set(read_only);
+    }
+    pub fn set_window_read_admission(&self, admission: Option<Rc<dyn Fn() -> bool>>) {
+        self.window_read_admission.replace(admission);
+    }
+    fn can_read_windows(&self) -> bool {
+        self.window_read_admission
+            .borrow()
+            .as_ref()
+            .is_none_or(|admit| admit())
+    }
     pub fn list_windows(&self) -> String {
         let mut windows =
             Value::Array(self.manager.windows().iter().map(|w| describe(w)).collect());
@@ -181,6 +205,9 @@ impl WindowDebugService {
         windows.serialize(true)
     }
     fn window(&self, id: u64, action: impl FnOnce(&mut SurfaceHierarchy, &Window)) -> bool {
+        if self.read_only.get() || !self.can_read_windows() {
+            return false;
+        }
         let Some(w) = self.manager.window_by_id(id) else {
             return false;
         };
@@ -193,6 +220,9 @@ impl WindowDebugService {
         self.input.replace(input);
     }
     fn input(&self, f: impl FnOnce(&dyn DebugInput)) -> bool {
+        if self.read_only.get() || !self.can_read_windows() {
+            return false;
+        }
         let Some(input) = self.input.borrow().clone() else {
             return false;
         };
@@ -274,7 +304,18 @@ struct Wire {
 #[zbus::interface(name = "org.cutefish.WindowDebug1")]
 impl Wire {
     async fn list_windows(&self) -> fdo::Result<String> {
-        self.local.call(|s| s.list_windows()).await.ok_or_else(gone)
+        self.local
+            .call(|s| {
+                if s.can_read_windows() {
+                    Ok(s.list_windows())
+                } else {
+                    Err(fdo::Error::AccessDenied(
+                        "Window diagnostics unavailable in a secure session".into(),
+                    ))
+                }
+            })
+            .await
+            .ok_or_else(gone)?
     }
     async fn output_stats(&self) -> fdo::Result<Vec<String>> {
         self.local.call(|s| s.output_stats()).await.ok_or_else(gone)
