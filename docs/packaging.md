@@ -107,7 +107,9 @@ commit and archive contents and boots a fresh disposable Debian generic
 guest under QEMU TCG. The official image SHA512 and package SHA256 are
 recorded. The probe retains bounded launcher/client diagnostics with phase markers
 and checks ordered frame request/callback evidence in both legacy and modern
-libwayland trace syntax. No host GPU, KVM, disk passthrough, real login credentials or
+libwayland trace syntax. The reader follows the client trace once with a monotonic
+deadline; bounded failure evidence survives a timed-out service in the guest.
+No host GPU, KVM, disk passthrough, real login credentials or
 system package installation on the user's computer are needed. The VM uses
 a virtual virtio GPU and actual guest libseat/GBM/DRM with an ordinary
 synthetic user, not the headless backend or a mocked KMS device.

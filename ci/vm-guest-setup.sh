@@ -39,6 +39,17 @@ if systemctl start lawn-vm-probe.service; then
     echo LAWN_VM_PASS
 else
     journalctl -u lawn-vm-probe.service --no-pager -o cat
+    # The unit can be killed by its timeout before its EXIT trap runs.
+    # These are synthetic test logs, kept only inside the disposable guest.
+    for name in lawn-session.log lawn-client.log wayland-info.log; do
+        file="/var/log/lawn-qualification/$name"
+        if [[ -f "$file" && ! -L "$file" ]]; then
+            echo "RETAINED $name FIRST 120 LINES"
+            runuser -u lawn-smoke -- head -120 "$file"
+            echo "RETAINED $name LAST 120 LINES"
+            runuser -u lawn-smoke -- tail -120 "$file"
+        fi
+    done
     echo LAWN_VM_FAIL
 fi
 systemctl poweroff --no-block

@@ -53,6 +53,10 @@ Group=lawn-smoke
 SupplementaryGroups=video
 RuntimeDirectory=lawn-qualification
 RuntimeDirectoryMode=0700
+# The root-only guest setup prints bounded evidence even when systemd kills
+# every process at the service timeout. Nothing persists outside the guest.
+LogsDirectory=lawn-qualification
+LogsDirectoryMode=0700
 Environment=XDG_RUNTIME_DIR=/run/lawn-qualification
 Environment=HOME=/home/lawn-smoke
 Environment=LIBSEAT_BACKEND=seatd
@@ -62,7 +66,7 @@ StandardOutput=journal
 StandardError=journal
 TTYPath=/dev/tty1
 TTYReset=yes
-TimeoutStartSec=120
+TimeoutStartSec=180
 ExecStart=/usr/bin/dbus-run-session -- /usr/local/bin/lawn-vm-probe
 """
 def file(path, content, mode):

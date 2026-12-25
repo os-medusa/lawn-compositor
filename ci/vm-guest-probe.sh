@@ -5,16 +5,22 @@ set -Eeuo pipefail
 phase=prerequisites
 trap 'echo "LAWN_VM_PROBE_FAIL phase=$phase line=$LINENO code=$?" >&2' ERR
 : "${XDG_RUNTIME_DIR:?test unit supplies private runtime}"
+: "${LOGS_DIRECTORY:?test unit supplies a persistent guest log directory}"
 [[ $(id -u) != 0 ]]
 [[ $LIBSEAT_BACKEND == seatd ]]
 command -v wayland-info >/dev/null
 command -v weston-simple-shm >/dev/null
 unset DISPLAY XAUTHORITY WAYLAND_SOCKET WAYLAND_DISPLAY
-compositor_log="$XDG_RUNTIME_DIR/lawn-session.log"
-client_log="$XDG_RUNTIME_DIR/lawn-client.log"
+compositor_log="$LOGS_DIRECTORY/lawn-session.log"
+client_log="$LOGS_DIRECTORY/lawn-client.log"
 launcher=
 client=
+output_stats() {
+    echo "LAWN_VM_OUTPUT_STATS phase=$phase"
+    timeout 3s busctl --user call org.cutefish.WindowDebug1 /org/cutefish/WindowDebug1 org.cutefish.WindowDebug1 OutputStats || true
+}
 cleanup() {
+    if [[ -n "$launcher" ]] && kill -0 "$launcher" 2>/dev/null; then output_stats; fi
     for child in "$client" "$launcher"; do
         if [[ -n "$child" ]] && kill -0 "$child" 2>/dev/null; then
             kill -TERM "$child" 2>/dev/null || true
@@ -32,8 +38,13 @@ cleanup() {
     done
     echo "LAWN_VM_PROBE_EXIT phase=$phase"
     test ! -f "$compositor_log" || tail -150 "$compositor_log"
-    test ! -f "$client_log" || tail -100 "$client_log"
-    test ! -f "$XDG_RUNTIME_DIR/wayland-info.log" || tail -80 "$XDG_RUNTIME_DIR/wayland-info.log"
+    if [[ -f "$client_log" ]]; then
+        echo "CLIENT TRACE FIRST 100 LINES"
+        head -100 "$client_log"
+        echo "CLIENT TRACE LAST 100 LINES"
+        tail -100 "$client_log"
+    fi
+    test ! -f "$LOGS_DIRECTORY/wayland-info.log" || tail -80 "$LOGS_DIRECTORY/wayland-info.log"
 }
 trap cleanup EXIT
 echo "Guest virtual DRM devices:"
@@ -57,10 +68,10 @@ test -S "$XDG_RUNTIME_DIR/lawn-0"
 phase=registry
 echo "LAWN_VM_PHASE $phase"
 export WAYLAND_DISPLAY=lawn-0
-timeout 15s wayland-info > "$XDG_RUNTIME_DIR/wayland-info.log"
-cat "$XDG_RUNTIME_DIR/wayland-info.log"
+timeout 15s wayland-info > "$LOGS_DIRECTORY/wayland-info.log"
+grep -E "interface:|name: Virtual-|mode:|width:.*px" "$LOGS_DIRECTORY/wayland-info.log"
 for global in wl_compositor xdg_wm_base wl_output wl_seat; do
-    grep -F "$global" "$XDG_RUNTIME_DIR/wayland-info.log"
+    grep -F "$global" "$LOGS_DIRECTORY/wayland-info.log"
 done
 # A real mapped shared-memory Wayland client must receive a configure and a
 # compositor frame callback. Merely owning the socket is not graphical proof.
@@ -68,16 +79,13 @@ phase=client-frame
 echo "LAWN_VM_PHASE $phase"
 WAYLAND_DEBUG=client weston-simple-shm > "$client_log" 2>&1 &
 client=$!
-client_frame_proven() {
-    /usr/local/bin/lawn-vm-client-trace "$client_log"
-}
-for _ in $(seq 1 200); do
-    kill -0 "$client"
-    kill -0 "$launcher"
-    if client_frame_proven; then break; fi
-    sleep 0.1
-done
-client_frame_proven
+output_stats
+# A single bounded, incremental reader: do not repeatedly scan a growing trace
+# or spawn a Python process for every poll on software-emulated hardware.
+timeout --kill-after=2s 45s /usr/local/bin/lawn-vm-client-trace --wait 35 "$client_log"
+kill -0 "$client"
+kill -0 "$launcher"
+output_stats
 phase=teardown
 echo "LAWN_VM_PHASE $phase"
 kill -TERM "$client"
