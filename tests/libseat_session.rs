@@ -81,7 +81,7 @@ fn native_noop_child() {
         assert_eq!(restricted.fd_for_path(Path::new("/dev/null")), Some(raw));
         assert!(fcntl_getfl(&fd).unwrap().contains(OFlags::NONBLOCK));
         // A non-evdev device does not produce a contact mapping.
-        assert!(!restricted.track_touchpad(Path::new("/dev/null")));
+        assert!(restricted.track_touchpad(Path::new("/dev/null")).is_none());
         let other = restricted
             .open_restricted(Path::new("/dev/zero"), libc::O_RDONLY)
             .unwrap();

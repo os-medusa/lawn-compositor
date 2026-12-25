@@ -28,7 +28,7 @@ struct RestrictedState {
     session: Rc<dyn Session>,
     ids: RefCell<BTreeMap<RawFd, Lease>>,
     paths: RefCell<BTreeMap<PathBuf, RawFd>>,
-    contacts: RefCell<BTreeMap<RawFd, TouchpadContacts>>,
+    contacts: RefCell<BTreeMap<DeviceId, TouchpadContacts>>,
 }
 #[derive(Clone)]
 pub struct RestrictedDevices(Rc<RestrictedState>);
@@ -44,37 +44,32 @@ impl RestrictedDevices {
     pub fn fd_for_path(&self, path: &Path) -> Option<RawFd> {
         self.0.paths.borrow().get(path).copied()
     }
-    pub fn track_touchpad(&self, path: &Path) -> bool {
-        let Some(fd) = self.fd_for_path(path) else {
-            return false;
-        };
+    pub fn track_touchpad(&self, path: &Path) -> Option<DeviceId> {
+        let fd = self.fd_for_path(path)?;
         // The registry keeps a safe duplicate of the very same open file
         // description. A tracker shares that owner, never borrows a possibly
         // stale raw fd. CloseRestricted drops both before returning the loan.
-        let Some(anchor) = self
+        let (id, anchor) = self
             .0
             .ids
             .borrow()
             .get(&fd)
-            .map(|lease| lease.anchor.clone())
-        else {
-            return false;
-        };
-        let Some(contacts) = TouchpadContacts::create_shared(anchor, fd) else {
-            return false;
-        };
-        self.0.contacts.borrow_mut().insert(fd, contacts);
-        true
+            .map(|lease| (lease.id, lease.anchor.clone()))?;
+        let contacts = TouchpadContacts::create_shared(anchor, fd)?;
+        self.0.contacts.borrow_mut().insert(id, contacts);
+        Some(id)
     }
-    pub fn untrack_touchpad(&self, fd: RawFd) {
-        self.0.contacts.borrow_mut().remove(&fd);
+    // Use the opaque lease id, not a reused integer fd. A late removal of
+    // an old libinput device cannot remove a new device's contact tracker.
+    pub fn untrack_touchpad(&self, id: DeviceId) {
+        self.0.contacts.borrow_mut().remove(&id);
     }
     pub fn with_touchpad<R>(
         &self,
-        fd: RawFd,
+        id: DeviceId,
         action: impl FnOnce(&TouchpadContacts) -> R,
     ) -> Option<R> {
-        self.0.contacts.borrow().get(&fd).map(action)
+        self.0.contacts.borrow().get(&id).map(action)
     }
     pub fn update_contacts(&self, now: Timestamp) {
         for contacts in self.0.contacts.borrow_mut().values_mut() {
@@ -112,9 +107,9 @@ impl LibinputInterface for RestrictedDevices {
         let raw = fd.as_raw_fd();
         self.0.paths.borrow_mut().retain(|_, value| *value != raw);
         // During suspend, libinput closes devices before reporting removal.
-        self.0.contacts.borrow_mut().remove(&raw);
         let lease = self.0.ids.borrow_mut().remove(&raw);
         if let Some(Lease { id, anchor }) = lease {
+            self.0.contacts.borrow_mut().remove(&id);
             drop(anchor);
             self.0.session.close_device_owned(id, fd);
         }
@@ -136,6 +131,17 @@ impl LibinputContext {
         ev: &Rc<EventLoop>,
         handler: EventHandler,
     ) -> Option<Rc<Self>> {
+        let result = Self::create_deferred(session, ev, handler)?;
+        result.dispatch();
+        Some(result)
+    }
+    // The source backend needs to install its own context handle before
+    // processing the initial DeviceAdded events (touchpad fd association).
+    pub(super) fn create_deferred(
+        session: Rc<dyn Session>,
+        ev: &Rc<EventLoop>,
+        handler: EventHandler,
+    ) -> Option<Rc<Self>> {
         let name = session.seat_name();
         if name.contains('\0') {
             return None;
@@ -150,11 +156,9 @@ impl LibinputContext {
             warn("Failed to assign libinput to seat");
             return None;
         }
-        let result = Self::with_context(context, restricted, ev, handler)?;
-        result.dispatch();
-        Some(result)
+        Self::with_context(context, restricted, ev, handler)
     }
-    fn with_context(
+    pub(super) fn with_context(
         context: Libinput,
         restricted: RestrictedDevices,
         ev: &Rc<EventLoop>,

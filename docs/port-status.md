@@ -2768,3 +2768,17 @@ types. Original device classification/settings application, keyboard LED
 and seat-holder policy, pointer/touch/gesture delivery through InputManager
 remain to be connected and tested. This is a partial backend module, not
 working physical input support.
+
+## Stage 202 — Native input event handling and device configuration
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/backend/input/libinput_backend.h/.cpp | src/backend/input/libinput_backend.rs; libinput_context.rs | Source exact udev mouse/touchpad tags, keyboard identity/hid_apple modifier layout, LEDs, native custom acceleration profile and DPI curve, mouse/touchpad/touchscreen configuration and availability signals, source contact-based clickfinger override. Native input events forwarded through existing InputManager/SurfaceDispatcher for pointer motion, buttons, wheel v120, finger scroll stop and speed, seat-slot touchscreen and swipe/pinch/hold. Source VT callback and teardown. |
+| source device button and keyboard holder policy | src/backend/input/device_buttons.rs | Physical press latches selected logical button; first aggregate press and last release, device removal retires its holders and duplicate/unmatched transitions still report activity. Native seat key counts suppress duplicates before existing positional translator. |
+| source restricted-device lifecycle | src/backend/input/libinput_context.rs; tests/libseat_session.rs | Track contact snapshot lifetime by opaque session lease, not recyclable raw fd, so late old-device removal cannot affect a new device. Source native close/suspend ordering preserved. |
+| source backend behavior tests | backend::input unit tests | Native no-device libinput path context and source settings/VT lifecycle, real InputManager aggregate transitions, timestamp conversion and all source contact/holder tests; actual isolated noop restricted fd lifetime regression. |
+
+Native configuration/event APIs compile and use the existing libinput library,
+including its 1.23 custom acceleration support; tests do not grab or enumerate
+the user's real input devices. Physical hardware event coverage, live seat
+registration and full compositor runtime are unverified.
