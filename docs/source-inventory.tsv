@@ -215,8 +215,8 @@ src/display/night_light.h	ported	src/display/night_light.rs — source 15Hz line
 src/display/recommended_scale.cpp	ported	src/display/recommended_scale.rs — original internal/external DPI tables, native mode and invalid/virtual physical-size fallback
 src/display/recommended_scale.h	ported	src/display/recommended_scale.rs — original internal/external DPI tables, native mode and invalid/virtual physical-size fallback
 src/input/cursor_shape.h	implemented	src/input/cursor_shape.rs — source semantic cursor shape enum, hidden internal
-src/input/dbus_export.cpp	pending	-
-src/input/dbus_export.h	pending	-
+src/input/dbus_export.cpp	ported	src/input/dbus_export.rs — typed native Toolkit/zbus publication, name lifetime, source notifications and shared settings sync
+src/input/dbus_export.h	ported	src/input/dbus_export.rs — typed native Toolkit/zbus publication, name lifetime, source notifications and shared settings sync
 src/input/drag.cpp	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; source return/vanish texture scene animation, native Wayland data device and synchronous ToplevelDrag delegate; top-level frame scheduler/host pending
 src/input/drag.h	partial	src/input/drag.rs; src/input/drag_controller.rs — source DragOffer, actual Seat pointer/touch/external grabs, scene target/observer/icon role and opacity, source feedback/drop/cancel; source return/vanish texture scene animation, native Wayland data device and synchronous ToplevelDrag delegate; top-level frame scheduler/host pending
 src/input/event_sink.h	implemented	src/input/event_sink.rs — source consumption/default callbacks and tree-aware actual WindowManager sink
@@ -236,8 +236,8 @@ src/input/keyboard_modifier_layout.cpp	implemented	src/input/keyboard_modifier_l
 src/input/keyboard_modifier_layout.h	implemented	src/input/keyboard_modifier_layout.rs — source Apple keyboard USB/Bluetooth, name, kernel swap and QEMU host detection
 src/input/keyboard_settings.cpp	pending	-
 src/input/keyboard_settings.h	pending	-
-src/input/mouse_settings.cpp	pending	-
-src/input/mouse_settings.h	pending	-
+src/input/mouse_settings.cpp	ported	src/input/mouse_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
+src/input/mouse_settings.h	ported	src/input/mouse_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
 src/input/pointer.cpp	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/pointer.h	implemented	src/input/pointer.rs; src/input/pointer_delegate.rs; src/input/pointer_gesture_delegate.rs; src/input/relative_pointer_delegate.rs — source focus/relative/gesture/button/cursor ownership, actual Seat and scene; Wayland transport pending
 src/input/pointer_acceleration.cpp	implemented	src/input/pointer_acceleration.rs — source APSL parametric curve and libinput custom profile, exact DPI, C++ numeric oracle
@@ -259,10 +259,10 @@ src/input/touch.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs �
 src/input/touch_delegate.h	implemented	src/input/touch.rs; src/input/touch_delegate.rs — original per-client contact identity, local motion and frame/cancel/destruction lifecycle; Seat routing wired Stage 77; transport pending
 src/input/touchpad_click.cpp	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
 src/input/touchpad_click.h	implemented	src/input/touchpad_click.rs — original palm-edge and physical contact ellipse/time/resting-thumb policy
-src/input/touchpad_settings.cpp	pending	-
-src/input/touchpad_settings.h	pending	-
-src/input/touchscreen_settings.cpp	pending	-
-src/input/touchscreen_settings.h	pending	-
+src/input/touchpad_settings.cpp	ported	src/input/touchpad_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
+src/input/touchpad_settings.h	ported	src/input/touchpad_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
+src/input/touchscreen_settings.cpp	ported	src/input/touchscreen_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
+src/input/touchscreen_settings.h	ported	src/input/touchscreen_settings.rs — source persisted compatibility keys/defaults, capability signals, exact legacy native D-Bus properties, methods and notifications
 src/input/types.cpp	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
 src/input/types.h	implemented	src/input/types.rs — source button flags, monotonic timestamp, LED/modifier/repeat types and fuzzy geometry
 src/input/xkb_tracker.cpp	implemented	src/input/xkb_tracker.rs — native xkbcommon 0.8.0 (same as Smithay), shared keymap, group/layout/lock handling, effective/base/shifted/Latin shortcut syms and keystroke; tested real layouts
@@ -1002,7 +1002,7 @@ tests/manual/xwayland_startup_fault.cpp	pending	-
 tests/menu_shortcut_test.cpp	pending	-
 tests/mirror_transform_test.cpp	ported	tests/display_transform.rs — source letterbox, all-rotation and fractional native-pixel roundtrips
 tests/motion_test.cpp	implemented	tests/motion.rs — source closed forms, velocity, retargeting, fast tween and preview
-tests/mouse_settings_test.cpp	pending	-
+tests/mouse_settings_test.cpp	ported	tests/input_settings.rs — isolated source values/defaults/persistence and native D-Bus peer method/property/signal/restart tests
 tests/native_display_delegate_test.cpp	pending	-
 tests/night_light_test.cpp	ported	tests/night_light.rs — original scales, immediate/linear/retarget/clamp/same strength cases using native Toolkit Timer
 tests/output_cursor_router_test.cpp	ported	tests/output_cursor_router.rs — all six source routing cases plus failure recovery, validated owned image and retired sink
@@ -1095,8 +1095,8 @@ tests/text_test.cpp	pending	-
 tests/texture_grid_test.cpp	pending	-
 tests/touch_test.cpp	partial	tests/input_manager.rs; tests/touch_and_inhibition.rs; tests/seat_touch.rs — source physical contacts, ownership, hover, secure single contact, cursor, coalesced motion and actual Seat; full device/desktop host pending
 tests/touchpad_click_test.cpp	ported	tests/touchpad_click.rs — original recorded two-finger cases, ellipse, moving/resting thumb and palm edge
-tests/touchpad_settings_test.cpp	pending	-
-tests/touchscreen_settings_test.cpp	pending	-
+tests/touchpad_settings_test.cpp	ported	tests/input_settings.rs — isolated source values/defaults/persistence and native D-Bus peer method/property/signal/restart tests
+tests/touchscreen_settings_test.cpp	ported	tests/input_settings.rs — isolated source values/defaults/persistence and native D-Bus peer method/property/signal/restart tests
 tests/viewporter_pixel_test.cpp	pending	-
 tests/viewporter_protocol_test.cpp	ported	tests/wl_shm_protocol.rs — actual viewport v1 manager/crop/destination and all error types, transform/scale, synced and replaced cached commit, no surface, recreation/null buffer/client scale
 tests/viewporter_test.cpp	partial	tests/surface.rs; tests/surface_mapping.rs (mapping and cached state; roles/scene/renderer pending)

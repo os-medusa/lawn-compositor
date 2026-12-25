@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 pub mod cursor_shape;
+mod dbus_export;
 pub mod drag;
 pub mod drag_controller;
 pub mod evdev_codes;
@@ -12,6 +13,7 @@ pub mod key_translator;
 pub mod keyboard;
 pub mod keyboard_delegate;
 pub mod keyboard_modifier_layout;
+pub mod mouse_settings;
 pub mod pointer;
 pub mod pointer_acceleration;
 pub mod pointer_constraint_delegate;
@@ -26,5 +28,7 @@ pub mod shortcuts_inhibition;
 pub mod touch;
 pub mod touch_delegate;
 pub mod touchpad_click;
+pub mod touchpad_settings;
+pub mod touchscreen_settings;
 pub mod types;
 pub mod xkb_tracker;

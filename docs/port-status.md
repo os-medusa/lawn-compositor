@@ -2741,3 +2741,15 @@ state. The source reads current slots on the fd already held by libinput,
 so its exact bounded query is kept, without reading or consuming its event
 stream. Hardware contact acquisition and native libinput backend wiring remain
 pending; tests neither read a real user's input device nor change its settings.
+
+## Stage 200 — Native mouse, touchpad and touchscreen settings
+
+| Source | Rust | Status |
+|---|---|---|
+| e6f5c43 src/input/dbus_export.h/.cpp | src/input/dbus_export.rs | Shared source session-bus export, native typed Toolkit/zbus Object, well-known name lifetime, source signal emission and settings sync, local EventLoop dispatch with weak ownership. |
+| src/input/mouse_settings.h/.cpp; touchpad_settings.h/.cpp; touchscreen_settings.h/.cpp | src/input/mouse_settings.rs; touchpad_settings.rs; touchscreen_settings.rs | Exact source compatibility keys/defaults and inverse legacy mouse accelerationProfile, finite speed limits, touchpad availability/configurability, persistent disconnected touchscreen names, no duplicate notifications. Legacy lower-camel D-Bus property/method/signal names and read-only property types remain intact. |
+| tests/mouse_settings_test.cpp; touchpad_settings_test.cpp; touchscreen_settings_test.cpp | tests/input_settings.rs | Source defaults, persistence, notification counts/order, speed clamping, shared configuration file preservation, authenticated in-process D-Bus peer method/property reads and service re-registration. |
+
+No real user's configuration or D-Bus session was changed. Actual named
+bus broker and native libinput device setting application remain separate
+runtime integration work.
