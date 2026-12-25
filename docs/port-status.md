@@ -1736,3 +1736,15 @@ Production registration remains separate from this native integration fixture.
 
 Native XDG toplevel-drag global registration, full input routing and frame
 callbacks in a running desktop remain dependent on the production host.
+
+## Stage 118 — Native GTK Shell, KDE AppMenu, D-Bus address validation
+
+| Source | Rust | Status |
+|---|---|---|
+| src/wayland/protocols/dbus_address.cpp/.h | src/wayland/protocols/dbus_address.rs | Original validated ASCII bus-name elements, unique versus well-known names, 255-byte limit, object-path syntax, empty/invalid handling; exact boundary tests. |
+| protocols/gtk-shell.xml; src/wayland/protocols/gtk_shell.cpp/.h | protocols/gtk-shell.xml, gtk-shell-wire.xml; src/wayland/protocols/gtk_shell.rs | Original XML preserved verbatim. The pinned scanner cannot parse a general XML entity in documentation; scanner-compatible copy changes only the description's left-shift wording, with identical parsed native schema outside descriptions. Source GTK shell v1 advertises only global application/menu-bar bits, validates unique bus and individual object paths, updates actual Surface GtkMenuAddress, intentionally no-ops present/modal/startup/bell and keeps a dead root's extension inert. |
+| protocols/appmenu.xml; src/wayland/protocols/application_menu.cpp/.h | protocols/appmenu.xml; src/wayland/protocols/application_menu.rs | Exact MIT source XML, native v1/v2 appmenu manager and resources, original source registration per surface; valid address updates actual menu metadata, invalid address clears only its own source, latest complete source remains preferred and destruction reverts to fallback. Live native weak resource identity prevents stale access. |
+| tests/gtk_shell_protocol_test.cpp; original application menu metadata tests | tests/menu_protocol.rs; dbus_address.rs unit tests | Two real native socketpair wire tests cover exact GTK v1 capability and D-Bus properties/invalid paths/role-free lifetime, KDE v2 and v1 version, update/fallback/release and root destruction, plus internal address grammar test. Actual menu transport/rendering over the desktop session bus is a separate source component. |
+
+Globals are registered explicitly in native fixtures; production registration
+and desktop menu renderer remain separate.

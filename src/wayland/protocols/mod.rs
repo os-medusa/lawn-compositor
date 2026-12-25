@@ -2,10 +2,13 @@
 //! Native protocol adapter state. Wayland resources carry only stable
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.
+pub mod application_menu;
 pub mod cursor_shape;
 pub mod cutefish_shell;
+pub mod dbus_address;
 pub mod dmabuf_feedback_manager;
 pub mod ext_background_effect;
+pub mod gtk_shell;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;
 pub mod primary_selection;
@@ -59,6 +62,8 @@ pub struct ProtocolState {
     pub surface_resources: wl_compositor::SurfaceResources,
     pub outputs: wl_output::OutputRegistry,
     pub window_hints: window_hints::WindowHintsRegistry,
+    gtk_menu_surfaces: HashMap<ObjectId, gtk_shell::GtkSurface>,
+    application_menu_surfaces: HashMap<ObjectId, application_menu::MenuSurface>,
     next_placement_global: u64,
     placement_globals: HashMap<u64, Rc<window_placement::Placement>>,
     next_activation_global: u64,
@@ -130,6 +135,8 @@ impl ProtocolState {
             surface_resources: wl_compositor::SurfaceResources::default(),
             outputs: wl_output::OutputRegistry::default(),
             window_hints: window_hints::WindowHintsRegistry::default(),
+            gtk_menu_surfaces: HashMap::new(),
+            application_menu_surfaces: HashMap::new(),
             next_placement_global: 0,
             placement_globals: HashMap::new(),
             next_activation_global: 0,
