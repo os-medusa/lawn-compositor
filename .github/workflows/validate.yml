@@ -2,7 +2,7 @@ name: Compositor validation
 
 on:
   push:
-    branches: [main]
+    branches: [qualification/clean-surface-entry-9f4e0cd]
   pull_request:
   workflow_dispatch:
 
