@@ -652,20 +652,90 @@ pub(crate) fn rgba_pixels(
     let mut rgba = Vec::with_capacity(bytes);
     for row in 0..rows {
         for pixel in pixels[row * stride..row * stride + row_bytes].chunks_exact(4) {
-            let (r, b) = if format.is_bgr() {
-                (pixel[2], pixel[0])
-            } else {
-                (pixel[0], pixel[2])
-            };
-            rgba.extend_from_slice(&[
-                r,
-                pixel[1],
-                b,
-                if format.has_alpha() { pixel[3] } else { 255 },
-            ]);
+            rgba.extend_from_slice(&canonical_rgba(
+                [pixel[0], pixel[1], pixel[2], pixel[3]],
+                format,
+            ));
         }
     }
     Ok(rgba)
+}
+
+fn canonical_rgba(pixel: [u8; 4], format: PixelFormat) -> [u8; 4] {
+    let (r, b) = if format.is_bgr() {
+        (pixel[2], pixel[0])
+    } else {
+        (pixel[0], pixel[2])
+    };
+    [
+        r,
+        pixel[1],
+        b,
+        if format.has_alpha() { pixel[3] } else { 255 },
+    ]
+}
+
+/// A synchronous owned capture of the scoped TextureUploader pointer. The
+/// supported formats are canonicalized directly into their single RGBA
+/// allocation. Unsupported 10-bit input is still read in full under the
+/// guard, but produces no interpreted pixels and cannot be staged.
+pub(crate) struct GuardedPixels {
+    size: Size,
+    format: PixelFormat,
+    rgba: Option<Vec<u8>>,
+}
+
+impl GuardedPixels {
+    /// # Safety
+    /// Same native pointer and access-guard contract as TextureUploader.
+    /// No references into client storage are formed or retained.
+    pub(crate) unsafe fn copy(
+        size: Size,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+    ) -> Result<Self> {
+        let bytes = byte_len(size)?;
+        let row = size.width as usize * 4;
+        let stride = usize::try_from(stride).map_err(|_| VulkanError::Invalid("client stride"))?;
+        let height = size.height as usize;
+        let end = (height - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(row))
+            .ok_or(VulkanError::Invalid("client byte range"))?;
+        if pixels.is_null() || stride < row || len < end || end > isize::MAX as usize {
+            return Err(VulkanError::Invalid("client byte range"));
+        }
+        let mut rgba = (format != PixelFormat::Xrgb2101010).then(|| Vec::with_capacity(bytes));
+        for y in 0..height {
+            for x in (0..row).step_by(4) {
+                // SAFETY: the caller holds the native readable mapping and
+                // SIGBUS guard; the full pixel is within the checked span.
+                // Always perform all four individual, address-ordered
+                // volatile reads, including an ignored X byte or unsupported
+                // format. Do not read row padding or use a wider load.
+                let pixel = unsafe {
+                    let p = pixels.add(y * stride + x);
+                    [
+                        ptr::read_volatile(p),
+                        ptr::read_volatile(p.add(1)),
+                        ptr::read_volatile(p.add(2)),
+                        ptr::read_volatile(p.add(3)),
+                    ]
+                };
+                if let Some(rgba) = &mut rgba {
+                    rgba.extend_from_slice(&canonical_rgba(pixel, format));
+                }
+            }
+        }
+        Ok(Self { size, format, rgba })
+    }
+
+    fn into_rgba(self) -> Result<Vec<u8>> {
+        self.rgba
+            .ok_or(VulkanError::Unsupported("10-bit texture conversion"))
+    }
 }
 
 pub(crate) struct VulkanTexture {
@@ -727,6 +797,23 @@ impl VulkanTexture {
         format: PixelFormat,
     ) -> Result<Box<Self>> {
         let rgba = rgba_pixels(size, pixels, stride, format)?;
+        Self::upload_rgba(owner, size, format, rgba)
+    }
+
+    pub(crate) fn upload_guarded(
+        owner: &Rc<VulkanDevice>,
+        pixels: GuardedPixels,
+    ) -> Result<Box<Self>> {
+        let (size, format) = (pixels.size, pixels.format);
+        Self::upload_rgba(owner, size, format, pixels.into_rgba()?)
+    }
+
+    fn upload_rgba(
+        owner: &Rc<VulkanDevice>,
+        size: Size,
+        format: PixelFormat,
+        rgba: Vec<u8>,
+    ) -> Result<Box<Self>> {
         let image = stage_new_image(owner, size, rgba)?;
         let texture = Box::new(Self {
             image: RefCell::new(image),
@@ -747,6 +834,30 @@ impl VulkanTexture {
         stride: i32,
         format: PixelFormat,
     ) -> Result<()> {
+        self.replace_using(owner, format, |size| {
+            rgba_pixels(size, pixels, stride, format)
+        })
+    }
+
+    pub(crate) fn replace_guarded(
+        &self,
+        owner: &Rc<VulkanDevice>,
+        pixels: GuardedPixels,
+    ) -> Result<()> {
+        self.replace_using(owner, pixels.format, |size| {
+            if size != pixels.size {
+                return Err(VulkanError::Invalid("texture size"));
+            }
+            pixels.into_rgba()
+        })
+    }
+
+    fn replace_using(
+        &self,
+        owner: &Rc<VulkanDevice>,
+        format: PixelFormat,
+        rgba: impl FnOnce(Size) -> Result<Vec<u8>>,
+    ) -> Result<()> {
         let mut current = self.image.borrow_mut();
         if owner.is_poisoned() {
             return Err(VulkanError::Poisoned);
@@ -755,7 +866,7 @@ impl VulkanTexture {
             return Err(VulkanError::Invalid("texture owner or format"));
         }
         let size = current.size();
-        let mut rgba = rgba_pixels(size, pixels, stride, format)?;
+        let mut rgba = rgba(size)?;
         if let Some(unique) = Rc::get_mut(&mut current) {
             // No recorded draw, issuing submission or other image owner can
             // observe this replacement. Coalesce unobserved updates and

@@ -174,7 +174,7 @@ run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_d
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 # Real staging ownership and measured command/wait count gate. Timing itself
 # is recorded evidence, not a portable speed or energy assertion.
-run_tests actual-vulkan-staged-shm-upload "$libtest" 5 0 render::vulkan_renderer::staged_upload_tests::
+run_tests actual-vulkan-staged-shm-upload "$libtest" 8 0 render::vulkan_renderer::staged_upload_tests::
 run_tests grid-geometry-policy "$libtest" 2 0 render::vulkan_renderer::grid_geometry_tests::
 run_tests actual-owned-animation-snapshot "$libtest" 2 0 render::vulkan_renderer::animation_snapshot_tests::
 run_tests animation-snapshot-generation-rank "$libtest" 1 0 scene::window_animation::animation_snapshot_generation_tests::

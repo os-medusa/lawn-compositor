@@ -32,8 +32,8 @@ use super::{
         matches_drm_device,
     },
     vulkan_image::{
-        LocalImageBarrier, TARGET_FORMAT, VulkanBuffer, VulkanImage, VulkanTarget, VulkanTexture,
-        bitmap_from_rgba, byte_len, mip_chain_bytes, mip_levels, record_readback,
+        GuardedPixels, LocalImageBarrier, TARGET_FORMAT, VulkanBuffer, VulkanImage, VulkanTarget,
+        VulkanTexture, bitmap_from_rgba, byte_len, mip_chain_bytes, mip_levels, record_readback,
         record_staged_uploads, transition_image,
     },
     vulkan_pipeline::{Blend, DescriptorPool, Pipelines, Program},
@@ -3383,15 +3383,9 @@ impl Renderer for VulkanRenderer {
         if damage.is_empty() {
             return true;
         }
-        let Some(texture) = texture.downcast_ref::<VulkanTexture>() else {
+        let Some(texture) = compatible_copied_texture(&self.device, texture, format) else {
             return false;
         };
-        if texture.rendered_target()
-            || texture.format() != format
-            || !texture.image().belongs_to(&self.device)
-        {
-            return false;
-        }
         match texture.replace(&self.device, pixels, stride, format) {
             Ok(()) => true,
             Err(error) => {
@@ -4235,38 +4229,16 @@ impl Drop for NestedGuard<'_> {
     }
 }
 
-/// Copy volatile producer data synchronously, never form a Rust slice into a
-/// concurrently mutable client mapping or retain the client pointer.
-unsafe fn copy_client_pixels(
-    size: Size,
-    pixels: *const u8,
-    len: usize,
-    stride: i32,
-) -> Result<Vec<u8>> {
-    let bytes = byte_len(size)?;
-    let row = size.width as usize * 4;
-    let stride = usize::try_from(stride).map_err(|_| VulkanError::Invalid("client stride"))?;
-    let height = size.height as usize;
-    let end = (height - 1)
-        .checked_mul(stride)
-        .and_then(|n| n.checked_add(row))
-        .ok_or(VulkanError::Invalid("client byte range"))?;
-    if pixels.is_null() || stride < row || len < end || end > isize::MAX as usize {
-        return Err(VulkanError::Invalid("client byte range"));
-    }
-    let mut copied = Vec::with_capacity(bytes);
-    for y in 0..height {
-        for x in 0..row {
-            // SAFETY: TextureUploader caller keeps the native readable
-            // client mapping and SIGBUS guard alive. Reads are volatile and
-            // the checked row range stays within len.
-            copied.push(unsafe { ptr_read_volatile(pixels.add(y * stride + x)) });
-        }
-    }
-    Ok(copied)
-}
-unsafe fn ptr_read_volatile(p: *const u8) -> u8 {
-    unsafe { std::ptr::read_volatile(p) }
+/// The same nonfatal incompatibility decision for owned and guarded copies:
+/// the surface caller may create a replacement when the texture is not ours.
+fn compatible_copied_texture<'a>(
+    device: &Rc<VulkanDevice>,
+    texture: &'a dyn Texture,
+    format: PixelFormat,
+) -> Option<&'a VulkanTexture> {
+    let texture = texture.downcast_ref::<VulkanTexture>()?;
+    (!texture.rendered_target() && texture.format() == format && texture.image().belongs_to(device))
+        .then_some(texture)
 }
 impl TextureUploader for VulkanRenderer {
     unsafe fn create_texture(
@@ -4277,14 +4249,20 @@ impl TextureUploader for VulkanRenderer {
         stride: i32,
         format: PixelFormat,
     ) -> Option<Box<dyn Texture>> {
-        let packed = match unsafe { copy_client_pixels(size, pixels, len, stride) } {
-            Ok(packed) => packed,
+        let pixels = match unsafe { GuardedPixels::copy(size, pixels, len, stride, format) } {
+            Ok(pixels) => pixels,
             Err(error) => {
                 self.fail(error);
                 return None;
             }
         };
-        self.create_owned_texture(size, &packed, size.width * 4, format)
+        match VulkanTexture::upload_guarded(&self.device, pixels) {
+            Ok(texture) => Some(texture),
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
     }
     unsafe fn update_texture(
         &mut self,
@@ -4299,14 +4277,25 @@ impl TextureUploader for VulkanRenderer {
             return true;
         }
         let size = texture.size();
-        let packed = match unsafe { copy_client_pixels(size, pixels, len, stride) } {
-            Ok(packed) => packed,
+        let pixels = match unsafe { GuardedPixels::copy(size, pixels, len, stride, format) } {
+            Ok(pixels) => pixels,
             Err(error) => {
                 self.fail(error);
                 return false;
             }
         };
-        self.update_owned_texture(texture, &packed, size.width * 4, format, damage)
+        // Preserve the previous ordering: even an incompatible update
+        // validates and reads the complete guarded client range first.
+        let Some(texture) = compatible_copied_texture(&self.device, texture, format) else {
+            return false;
+        };
+        match texture.replace_guarded(&self.device, pixels) {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(error);
+                false
+            }
+        }
     }
 }
 
@@ -6603,6 +6592,489 @@ mod staged_upload_tests {
             .filter(|buffer| buffer.usage() == vk::BufferUsageFlags::TRANSFER_SRC)
             .map(|buffer| Rc::downgrade(&buffer))
             .collect()
+    }
+
+    fn guarded_shm(
+        size: Size,
+        offset: i32,
+        stride: i32,
+        format: PixelFormat,
+        pixels: &[u8],
+    ) -> (
+        Rc<dyn crate::compositor::surface::SurfaceBuffer>,
+        std::fs::File,
+        Rc<crate::compositor::shm_pool::ShmPool>,
+    ) {
+        use crate::compositor::shm_pool::ShmPool;
+        use std::{fs::File, os::unix::fs::FileExt};
+
+        let span = stride * (size.height - 1) + size.width * 4;
+        assert_eq!(pixels.len(), span as usize);
+        let length = offset + span;
+        let fd = rustix::fs::memfd_create("vulkan-guarded-fused", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        rustix::fs::ftruncate(&fd, length as u64).unwrap();
+        let file = File::from(fd);
+        file.write_all_at(pixels, offset as u64).unwrap();
+        let pool = ShmPool::create(file.try_clone().unwrap().into(), length).unwrap();
+        let buffer = pool.create_buffer(size, offset, stride, format).unwrap();
+        (Rc::new(buffer), file, pool)
+    }
+
+    #[test]
+    fn actual_guarded_fused_upload_preserves_all_four_formats_and_cow_versions() {
+        use crate::{
+            compositor::sub_surface::SurfaceHierarchy,
+            scene::{scene::Scene, surface_node::SurfaceNode},
+        };
+        use std::os::unix::fs::FileExt;
+
+        let size = Size::new(2, 2);
+        let output = Size::new(4, 2);
+        let stride = 11;
+        let offset = 3;
+        // Distinct channels and valid premultiplied pixels, including an
+        // actual partial-alpha pixel and arbitrary ignored X bytes.
+        let first = [
+            [16, 64, 32, 128],
+            [5, 11, 13, 255],
+            [0, 0, 0, 0],
+            [101, 22, 77, 192],
+        ];
+        let second = [
+            [32, 8, 96, 128],
+            [3, 19, 43, 255],
+            [1, 2, 3, 4],
+            [65, 77, 39, 96],
+        ];
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        for format in [
+            PixelFormat::Rgba8888,
+            PixelFormat::Rgbx8888,
+            PixelFormat::Bgra8888,
+            PixelFormat::Bgrx8888,
+        ] {
+            // No last-row padding is available and every row is unaligned.
+            let client_bytes = |colors: [[u8; 4]; 4]| {
+                let mut bytes = vec![0x9b; 19];
+                for (i, [r, g, b, a]) in colors.into_iter().enumerate() {
+                    let x = i % 2;
+                    let y = i / 2;
+                    let start = y * stride as usize + x * 4;
+                    bytes[start..start + 4].copy_from_slice(&if format.is_bgr() {
+                        [b, g, r, a]
+                    } else {
+                        [r, g, b, a]
+                    });
+                }
+                bytes
+            };
+            let scene = Scene::default();
+            scene.set_size(output);
+            let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+            let id = tree.create_surface();
+            let (mut renderer, target) = fixture(&device, output);
+            let before = device.queue_activity();
+            let released = Rc::new(Cell::new(0));
+
+            let (a, file, pool) = guarded_shm(size, offset, stride, format, &client_bytes(first));
+            a.buffer().set_release_callback({
+                let released = released.clone();
+                move || released.set(released.get() + 1)
+            });
+            tree.surface_mut(id)
+                .unwrap()
+                .attach(Some(&a), Point::default());
+            tree.surface_mut(id)
+                .unwrap()
+                .damage_buffer(Rect::from(size));
+            tree.commit(id);
+            assert!(!a.buffer().is_released());
+            assert!(renderer.begin_frame(target));
+            renderer.clear(TRANSPARENT);
+            assert!(tree.update_surface_texture(id, &mut renderer));
+            assert!(a.buffer().is_released());
+            assert!(!pool.faulted());
+            assert_eq!(released.get(), 1);
+            let texture = tree
+                .surface_node(id)
+                .unwrap()
+                .with(|n| n.behavior::<SurfaceNode>().unwrap().texture().unwrap())
+                .unwrap();
+            assert_eq!(texture.texture().format(), format);
+            assert_eq!(device.pending_upload_bytes(), 16);
+            let old = image(texture.texture());
+            // Client may recycle its mapped bytes as soon as the CPU copy
+            // has been consumed. The exact old GPU draw must survive.
+            file.write_all_at(&[0; 19], offset as u64).unwrap();
+            renderer.draw_texture(texture.texture(), Rect::from(size), 1.);
+
+            let (b, file, pool) = guarded_shm(size, offset, stride, format, &client_bytes(second));
+            b.buffer().set_release_callback({
+                let released = released.clone();
+                move || released.set(released.get() + 1)
+            });
+            tree.surface_mut(id)
+                .unwrap()
+                .attach(Some(&b), Point::default());
+            tree.surface_mut(id)
+                .unwrap()
+                .damage_buffer(Rect::new(0, 0, 1, 1));
+            tree.commit(id);
+            assert!(tree.update_surface_texture(id, &mut renderer));
+            assert!(b.buffer().is_released());
+            assert!(!pool.faulted());
+            assert_eq!(released.get(), 2);
+            let updated = tree
+                .surface_node(id)
+                .unwrap()
+                .with(|n| n.behavior::<SurfaceNode>().unwrap().texture().unwrap())
+                .unwrap();
+            assert!(std::ptr::eq(texture.texture(), updated.texture()));
+            let new = image(updated.texture());
+            assert!(!Rc::ptr_eq(&old, &new));
+            assert_eq!(device.pending_upload_bytes(), 32);
+            file.write_all_at(&[0; 19], offset as u64).unwrap();
+            renderer.draw_texture(updated.texture(), Rect::new(2, 0, 2, 2), 1.);
+            assert_eq!(device.queue_activity(), before);
+            let frame = renderer.finish_frame_readback().unwrap();
+            let expected: Vec<u8> = (0..2)
+                .flat_map(|y| {
+                    [
+                        first[y * 2],
+                        first[y * 2 + 1],
+                        second[y * 2],
+                        second[y * 2 + 1],
+                    ]
+                })
+                .flat_map(|[r, g, b, a]| [r, g, b, if format.has_alpha() { a } else { 255 }])
+                .collect();
+            assert_eq!(frame.bits(), expected.as_slice(), "{format:?}");
+            assert_eq!(device.pending_upload_bytes(), 0);
+            assert_eq!(device.queue_activity(), (before.0 + 1, before.1 + 1));
+            assert_eq!(released.get(), 2);
+        }
+    }
+
+    #[test]
+    fn actual_guarded_fused_upload_validates_span_before_compatibility_and_unsupported() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let size = Size::new(1, 1);
+        let (mut renderer, target) = fixture(&device, size);
+        let pixels = [0, 255, 0, 255];
+        let damage = Region::from(Rect::from(size));
+        let texture = renderer
+            .create_owned_texture(size, &pixels, 4, PixelFormat::Rgba8888)
+            .unwrap();
+        let old = image(texture.as_ref());
+
+        // Empty damage bypasses even invalid layout/pointer metadata.
+        assert!(unsafe {
+            renderer.update_texture(
+                texture.as_ref(),
+                std::ptr::null(),
+                0,
+                -1,
+                PixelFormat::Xrgb2101010,
+                &Region::default(),
+            )
+        });
+        assert!(!renderer.frame_failed());
+
+        for (bad_size, len, stride) in [
+            (Size::new(0, 1), 4, 4),
+            (Size::new(-1, 1), 4, 4),
+            (size, 3, 4),
+            (size, 4, 3),
+            (size, 4, -1),
+            (Size::new(1, 2), 4, 4),
+        ] {
+            assert!(renderer.begin_frame(target.clone()));
+            assert!(
+                unsafe {
+                    renderer.create_texture(
+                        bad_size,
+                        pixels.as_ptr(),
+                        len,
+                        stride,
+                        PixelFormat::Rgba8888,
+                    )
+                }
+                .is_none()
+            );
+            assert!(matches!(renderer.failure(), Some(VulkanError::Invalid(_))));
+            renderer.cancel_frame();
+        }
+        assert!(renderer.begin_frame(target.clone()));
+        assert!(
+            unsafe { renderer.create_texture(size, std::ptr::null(), 0, 4, PixelFormat::Rgba8888) }
+                .is_none()
+        );
+        assert!(matches!(
+            renderer.failure(),
+            Some(VulkanError::Invalid("client byte range"))
+        ));
+        renderer.cancel_frame();
+
+        // An invalid range must fail before an incompatible update would
+        // return false to request recreation, even for unsupported 10-bit.
+        assert!(renderer.begin_frame(target.clone()));
+        assert!(!unsafe {
+            renderer.update_texture(
+                texture.as_ref(),
+                pixels.as_ptr(),
+                3,
+                4,
+                PixelFormat::Xrgb2101010,
+                &damage,
+            )
+        });
+        assert!(matches!(
+            renderer.failure(),
+            Some(VulkanError::Invalid("client byte range"))
+        ));
+        renderer.cancel_frame();
+
+        // Valid but mismatched format is the original benign update
+        // refusal. No conversion/unsupported error or image publication.
+        assert!(renderer.begin_frame(target.clone()));
+        assert!(!unsafe {
+            renderer.update_texture(
+                texture.as_ref(),
+                pixels.as_ptr(),
+                4,
+                4,
+                PixelFormat::Xrgb2101010,
+                &damage,
+            )
+        });
+        assert!(!renderer.frame_failed());
+        assert!(Rc::ptr_eq(&old, &image(texture.as_ref())));
+
+        // A rendered target and a separate actual logical device also
+        // cannot adopt the raw-copy update, even with matching format.
+        let mut rendered = None;
+        assert!(renderer.render_to_texture(
+            &mut rendered,
+            Rect::from(size),
+            Rect::default(),
+            &mut |r| r.clear(TRANSPARENT),
+        ));
+        assert!(!unsafe {
+            renderer.update_texture(
+                rendered.as_deref().unwrap(),
+                pixels.as_ptr(),
+                4,
+                4,
+                PixelFormat::Rgba8888,
+                &damage,
+            )
+        });
+        assert!(!renderer.frame_failed());
+        let other_device = VulkanDevice::open_offscreen().expect("separate logical device");
+        let (mut other, _) = fixture(&other_device, size);
+        assert!(!unsafe {
+            other.update_texture(
+                texture.as_ref(),
+                pixels.as_ptr(),
+                4,
+                4,
+                PixelFormat::Rgba8888,
+                &damage,
+            )
+        });
+        assert!(!other.frame_failed());
+        assert_eq!(other_device.pending_upload_bytes(), 0);
+
+        // Unlike a mismatched update, creating 10-bit remains unsupported
+        // after the full valid guarded range was captured.
+        assert!(
+            unsafe {
+                renderer.create_texture(size, pixels.as_ptr(), 4, 4, PixelFormat::Xrgb2101010)
+            }
+            .is_none()
+        );
+        assert!(matches!(
+            renderer.failure(),
+            Some(VulkanError::Unsupported("10-bit texture conversion"))
+        ));
+        renderer.cancel_frame();
+        assert_eq!(device.pending_upload_bytes(), 4);
+        assert_eq!(device.queue_activity(), (0, 0));
+
+        // Actual recovery and unchanged old owned-helper pixels.
+        assert!(renderer.begin_frame(target));
+        renderer.clear(TRANSPARENT);
+        renderer.draw_texture(texture.as_ref(), Rect::from(size), 1.);
+        assert_eq!(renderer.finish_frame_readback().unwrap().bits(), &pixels);
+        assert_eq!(device.pending_upload_bytes(), 0);
+        assert_eq!(device.queue_activity(), (1, 1));
+
+        // Fault-injected local terminal policy, not a hardware device-loss
+        // assertion: compatible replacement must still return Poisoned.
+        device.poison();
+        assert!(!unsafe {
+            renderer.update_texture(
+                texture.as_ref(),
+                pixels.as_ptr(),
+                4,
+                4,
+                PixelFormat::Rgba8888,
+                &damage,
+            )
+        });
+        assert!(matches!(renderer.failure(), Some(VulkanError::Poisoned)));
+        assert!(Rc::ptr_eq(&old, &image(texture.as_ref())));
+        assert_eq!(device.pending_upload_bytes(), 0);
+    }
+
+    #[test]
+    fn actual_guarded_fused_upload_reads_last_ignored_x_and_rejects_sigbus() {
+        use crate::{
+            compositor::sub_surface::SurfaceHierarchy,
+            scene::{scene::Scene, surface_node::SurfaceNode},
+        };
+
+        let page = i32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        assert!(page > 16);
+        let size = Size::new(1, 2);
+        let output = Size::new(2, 2);
+        let stride = 7;
+        // Last row RGB bytes are still backed, but the final X byte is
+        // precisely the first byte of a wholly truncated page.
+        let offset = page - stride - 3;
+        assert_eq!(offset + stride + 3, page);
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        for format in [PixelFormat::Bgrx8888, PixelFormat::Rgbx8888] {
+            for with_previous in [false, true] {
+                let scene = Scene::default();
+                scene.set_size(output);
+                let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+                let id = tree.create_surface();
+                let (mut renderer, target) = fixture(&device, output);
+                assert!(renderer.begin_frame(target));
+                renderer.clear(TRANSPARENT);
+                let before = device.queue_activity();
+
+                if with_previous {
+                    // Record a valid previous version first. If the failed
+                    // update is discarded, that already recorded immutable
+                    // sample must not be silently replaced by faulted bytes.
+                    let (old, _, _) = guarded_shm(size, 0, 4, format, &[255; 8]);
+                    tree.surface_mut(id)
+                        .unwrap()
+                        .attach(Some(&old), Point::default());
+                    tree.surface_mut(id)
+                        .unwrap()
+                        .damage_buffer(Rect::from(size));
+                    tree.commit(id);
+                    assert!(tree.update_surface_texture(id, &mut renderer));
+                    assert!(old.buffer().is_released());
+                    let texture = tree
+                        .surface_node(id)
+                        .unwrap()
+                        .with(|n| n.behavior::<SurfaceNode>().unwrap().texture().unwrap())
+                        .unwrap();
+                    renderer.draw_texture(texture.texture(), Rect::from(size), 1.);
+                }
+                let (faulted, file, pool) = guarded_shm(size, offset, stride, format, &[23; 11]);
+                let faults = Rc::new(Cell::new(0));
+                let releases = Rc::new(Cell::new(0));
+                faulted.buffer().set_fault_callback({
+                    let faults = faults.clone();
+                    move || faults.set(faults.get() + 1)
+                });
+                faulted.buffer().set_release_callback({
+                    let releases = releases.clone();
+                    move || releases.set(releases.get() + 1)
+                });
+                tree.surface_mut(id)
+                    .unwrap()
+                    .attach(Some(&faulted), Point::default());
+                tree.surface_mut(id)
+                    .unwrap()
+                    .damage_buffer(Rect::from(size));
+                tree.commit(id);
+                assert!(!faulted.buffer().is_released());
+                assert!(!pool.faulted());
+                file.set_len(page as u64).unwrap();
+                assert!(!tree.update_surface_texture(id, &mut renderer));
+                assert!(pool.faulted(), "even ignored X must be read");
+                assert_eq!(faults.get(), 1);
+                assert_eq!(releases.get(), 1);
+                assert!(faulted.buffer().is_released());
+                assert!(
+                    tree.surface_node(id)
+                        .unwrap()
+                        .with(|n| { n.behavior::<SurfaceNode>().unwrap().texture().is_none() })
+                        .unwrap()
+                );
+                assert!(!tree.update_surface_texture(id, &mut renderer));
+                assert_eq!(releases.get(), 1);
+                assert_eq!(faults.get(), 1);
+                assert_eq!(device.queue_activity(), before);
+                assert_eq!(
+                    device.pending_upload_bytes(),
+                    if with_previous { 8 } else { 0 }
+                );
+
+                if with_previous {
+                    let pixels = renderer.finish_frame_readback().unwrap();
+                    assert_eq!(
+                        pixels.bits(),
+                        &[
+                            255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0
+                        ]
+                    );
+                    assert_eq!(device.queue_activity(), (before.0 + 1, before.1 + 1));
+                } else {
+                    renderer.cancel_frame();
+                    assert_eq!(device.queue_activity(), before);
+                }
+                assert_eq!(device.pending_upload_bytes(), 0);
+            }
+        }
+        // A mismatched update still reads all guarded bytes, even if
+        // the requested format is unsupported and no new image can exist.
+        // The existing caller may recreate; incompatibility itself is not
+        // a fatal rendering error. Only the real SHM guard reports the fault.
+        let (mut renderer, _) = fixture(&device, output);
+        let texture = renderer
+            .create_owned_texture(size, &[255; 8], 4, PixelFormat::Rgba8888)
+            .unwrap();
+        let old = image(texture.as_ref());
+        let before = device.queue_activity();
+        let (faulted, file, pool) =
+            guarded_shm(size, offset, stride, PixelFormat::Xrgb2101010, &[23; 11]);
+        let faults = Rc::new(Cell::new(0));
+        faulted.buffer().set_fault_callback({
+            let faults = faults.clone();
+            move || faults.set(faults.get() + 1)
+        });
+        file.set_len(page as u64).unwrap();
+        let access = faulted.with_pixel_access(&mut |pixels, len| {
+            assert!(!unsafe {
+                renderer.update_texture(
+                    texture.as_ref(),
+                    pixels,
+                    len,
+                    stride,
+                    PixelFormat::Xrgb2101010,
+                    &Region::from(Rect::from(size)),
+                )
+            });
+            assert!(!renderer.frame_failed());
+        });
+        assert_eq!(access, Some(false));
+        assert!(pool.faulted());
+        assert_eq!(faults.get(), 1);
+        assert!(Rc::ptr_eq(&old, &image(texture.as_ref())));
+        assert_eq!(device.pending_upload_bytes(), 8);
+        assert_eq!(device.queue_activity(), before);
+        drop(texture);
+        drop(old);
+        assert_eq!(device.pending_upload_bytes(), 0);
+        assert!(!device.is_poisoned());
     }
 
     #[test]
