@@ -5624,6 +5624,67 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
 }
 
 #[test]
+fn native_promotion_policy_change_demotes_idle_display_and_retires_actual_client() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    let client = acquired_client();
+    f.host.direct = Some(client.clone());
+    f.request();
+    f.draw_due();
+    f.flip(2, 2);
+    assert!(f.driver.frames().shows_client_buffer());
+    assert!(f.driver.frames().retained_planes().unwrap()[0].is_direct_scanout());
+    client.buffer().on_detach(false);
+    assert!(!client.buffer().is_released());
+    assert_eq!(f.driver.scheduler().deadline(), None);
+    f.host.skip = true; // no new scene damage or another producer
+    let before = f.driver.statistics();
+    let direct_id = prop(&commits(&f.device)[1].0, PRIMARY, 1).unwrap();
+
+    // The actual publisher policy setter must generate the only frame
+    // request. Do not manually request scene damage after disabling.
+    f.driver.set_direct_scanout(false);
+    assert!(!f.driver.plane_promotion_enabled());
+    assert!(f.driver.scheduler().deadline().is_some());
+    f.draw_due();
+    assert_eq!(f.host.attempts.last().unwrap().1, false);
+    assert_eq!(
+        f.driver.statistics().frame_plans.forced_upgrade,
+        before.frame_plans.forced_upgrade + 1
+    );
+    assert_eq!(f.driver.frames().scanout_frame(), Some(2));
+    assert_eq!(f.driver.frames().pending_frame(), Some(3));
+    assert!(!client.buffer().is_released()); // accepted commit is not retirement
+    assert_ne!(prop(&commits(&f.device)[2].0, PRIMARY, 1), Some(direct_id));
+    f.flip(3, 3);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(3));
+    assert!(!f.driver.frames().shows_client_buffer());
+    assert!(client.buffer().is_released());
+    assert_eq!(f.driver.scheduler().deadline(), None);
+    f.driver.set_direct_scanout(false);
+    assert_eq!(f.driver.scheduler().deadline(), None);
+
+    // Native Vulkan's actual permanent factory restriction masks topology
+    // policy changes. It must not schedule meaningless idle renders.
+    let mut unsupported = OutputFixture::new(true, true);
+    unsupported.driver = unsupported.driver.without_plane_promotion();
+    unsupported.enable();
+    unsupported.flip(1, 1);
+    unsupported.request();
+    unsupported.draw_due();
+    unsupported.flip(2, 2);
+    unsupported.host.skip = true;
+    let commits_before = commits(&unsupported.device).len();
+    assert_eq!(unsupported.driver.scheduler().deadline(), None);
+    unsupported.driver.set_direct_scanout(false);
+    unsupported.driver.set_direct_scanout(true);
+    assert!(!unsupported.driver.plane_promotion_enabled());
+    assert_eq!(unsupported.driver.scheduler().deadline(), None);
+    assert_eq!(commits(&unsupported.device).len(), commits_before);
+}
+
+#[test]
 fn output_frame_binding_preserves_prepared_backend_plane_promotion_policy() {
     use lawn_compositor::{
         compositor::{fence_watch::SurfaceDispatcher, output::Output},

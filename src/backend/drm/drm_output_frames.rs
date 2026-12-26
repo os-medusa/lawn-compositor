@@ -959,7 +959,19 @@ impl DrmOutputFrames {
     }
     pub fn set_direct_scanout(&mut self, enabled: bool) {
         // Mutable topology policy, not a backend capability declaration.
+        let previously_allowed = self.plane_promotion_enabled();
         self.direct_scanout = enabled;
+        if self.plane_promotion_enabled() == previously_allowed {
+            // Unchanged policy, including a backend without promotion
+            // support, cannot owe a new display image or a GPU wake.
+            return;
+        }
+        // Source DrmOutput::setDirectScanoutEnabled forces a real frame:
+        // otherwise a client buffer can remain on the old primary/overlay
+        // plane forever when scene damage has settled. Existing render
+        // repair, commit and matching flip retire that actual KMS reader.
+        self.force_frame = true;
+        self.schedule_frame(Reason::Scene, false);
     }
     /// Effective backend AND topology policy for direct and overlay
     /// promotion. Per-frame color, secure, capture and geometry still apply.
