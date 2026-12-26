@@ -959,3 +959,104 @@ fn actual_vulkan_rotated_root_backdrop_upright_source_copy_and_material() {
     }
     compare_effect("prefix-rotated-final", &image);
 }
+
+#[test]
+fn actual_vulkan_texture_mesh_deformation_rotation_and_source_genie() {
+    use lawn_compositor::scene::genie::{GenieSetup, genie_frame};
+    use lawn_toolkit::base::geometry::PointF;
+    let texels = [
+        255, 0, 0, 255, 0, 128, 0, 128, 0, 0, 255, 255, 255, 255, 0, 255, 0, 64, 64, 128, 160, 80,
+        0, 200, 0, 0, 0, 0, 30, 80, 160, 200, 160, 0, 160, 160, 10, 30, 80, 100, 0, 180, 120, 200,
+        255, 255, 255, 255,
+    ];
+    let points = [
+        (2., 2.5),
+        (10., 2.5),
+        (18., 3.25),
+        (28., 2.5),
+        (3.5, 9.5),
+        (12., 9.5),
+        (19.5, 10.25),
+        (26., 8.5),
+        (8., 18.5),
+        (14., 18.5),
+        (20., 17.25),
+        (23., 20.),
+    ]
+    .map(|(x, y)| PointF::new(x, y));
+    let frame = genie_frame(
+        &GenieSetup {
+            frame: RectF::new(3., 2., 22., 14.),
+            drawn: RectF::new(3., 2., 22., 14.),
+            icon: RectF::new(18., 20., 4., 3.),
+            screen: RectF::new(0., 0., 32., 24.),
+            dock: RectF::new(0., 20., 32., 4.),
+            duration_ms: 490.,
+            grid_resolution: 4.,
+            ..Default::default()
+        },
+        250.,
+    );
+    assert_eq!((frame.columns, frame.rows), (6, 4));
+    for (name, turn) in [("grid-deformed", 0), ("grid-rotated", 1), ("grid-genie", 0)] {
+        let size = if turn == 0 {
+            Size::new(32, 24)
+        } else {
+            Size::new(24, 32)
+        };
+        let (mut renderer, target) = setup(size);
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::new(0, 0, 32, 24),
+            native_content_rect: Rect::from(size),
+            native_target_size: size,
+            transform: turn,
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target));
+        renderer.clear(color(16. / 255., 32. / 255., 64. / 255., 1.));
+        let texture = renderer
+            .create_owned_texture(Size::new(4, 3), &texels, 16, PixelFormat::Rgba8888)
+            .unwrap();
+        set_continuous_corners(true);
+        if name == "grid-genie" {
+            renderer.push_rounded_clip(RoundedShape {
+                bounds: frame.clip.unwrap(),
+                ..Default::default()
+            });
+            renderer.draw_texture_grid(
+                texture.as_ref(),
+                &frame.points,
+                frame.columns,
+                frame.rows,
+                0.7,
+            );
+        } else {
+            renderer.push_rounded_clip(shape(2, 2, 27, 20, 3.));
+            renderer.draw_texture_grid(texture.as_ref(), &points, 3, 2, 0.7);
+        }
+        renderer.pop_rounded_clip();
+        drop(texture);
+        assert!(!renderer.frame_failed());
+        let image = renderer.finish_frame_readback().unwrap();
+        assert_eq!(image.size(), size);
+        assert_eq!(image.pixel(0, 0), 0xff102040);
+        compare_effect(name, &image);
+    }
+    // Real maximum source Genie grid does not consume 16,384 draw descriptors.
+    // The next quad must use the exact first/count after its variable vertices.
+    let size = Size::new(32, 24);
+    let (mut renderer, target) = setup(size);
+    assert!(renderer.begin_frame(target));
+    renderer.clear(color(0., 0., 0., 1.));
+    let texture = renderer
+        .create_owned_texture(Size::new(1, 1), &[255, 0, 0, 255], 4, PixelFormat::Rgba8888)
+        .unwrap();
+    let grid: Vec<_> = (0..=128)
+        .flat_map(|r| (0..=128).map(move |c| PointF::new(c as f64 / 4., r as f64 * 24. / 128.)))
+        .collect();
+    renderer.draw_texture_grid(texture.as_ref(), &grid, 128, 128, 1.);
+    renderer.fill_rect(Rect::new(1, 1, 3, 3), color(0., 1., 0., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(0, 0), 0xffff0000);
+    assert_eq!(image.pixel(2, 2), 0xff00ff00);
+}

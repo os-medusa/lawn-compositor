@@ -37,15 +37,15 @@ or authorize screenshot/capture/secure paths. EGL/GLES default unchanged.
   No software shadow synthesis and no placeholder blur.
 
 Limits: nested graph budget (16 nesting depth, 256 passes, 512 MiB image
-allocation, 16384 draws) fails the frame without partial publication. Native
-capture, backdrop/blur/glass of the actual enclosing attachment prefix,
-mipmapped textures/mesh, output color tint and managed/HDR resolve remain
-separate unsupported paths. Backdrop specifically needs STORE parent prefix,
-separate scratch capture/blur and LOAD continuation, not hoisting a child
-before parent draws or attachment feedback. No physical Vulkan/KMS proof
-follows from local optimal-tiling tests.
+allocation, 16384 draws) fails the frame without partial publication. Later
+qualified source paths include [ordered enclosing backdrop](vulkan-backdrop-source-stack.md),
+SDR output tint, [same-submit private native capture](vulkan-foreign-capture.md)
+and [texture mesh/Genie](vulkan-grid.md) with its own aggregate vertex bound.
+Mipmap filtering, private native animation readback and managed/HDR resolve
+remain separate work. No physical Vulkan/KMS proof follows from local
+optimal-tiling tests.
 
-Actual tests (coordinated build pending): ordered same-frame old/new nested
+Actual software-qualified tests: ordered same-frame old/new nested
 texture version and partial repaint; retained previous proof across frames;
 fractional allocation and independent top-down readback/parent state;
 canceled nested images cannot publish; source crossfade 32x24 and odd shadow

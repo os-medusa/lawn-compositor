@@ -65,6 +65,9 @@ use std::{
 type Vertex = [f32; 4];
 const TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
 const MAX_DRAWS: usize = 16384;
+// Expanded source triangles are bounded independently from draw descriptors.
+// One 128x128 Genie grid is 98,304 vertices (~1.5 MiB), not 16,384 draws.
+const MAX_VERTICES: usize = 1_048_576;
 const MAX_NESTED_PASSES: usize = 256;
 const MAX_NESTED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_NESTING: usize = 16;
@@ -314,8 +317,25 @@ impl ForeignRead {
         Ok(())
     }
 }
+enum VertexBatch {
+    Quad([Vertex; 6]),
+    Mesh(Box<[Vertex]>),
+}
+impl From<[Vertex; 6]> for VertexBatch {
+    fn from(vertices: [Vertex; 6]) -> Self {
+        Self::Quad(vertices)
+    }
+}
+impl VertexBatch {
+    fn as_slice(&self) -> &[Vertex] {
+        match self {
+            Self::Quad(vertices) => vertices,
+            Self::Mesh(vertices) => vertices,
+        }
+    }
+}
 struct Draw {
-    vertices: [Vertex; 6],
+    vertices: VertexBatch,
     program: Program,
     uniforms: Vec<u8>,
     // VulkanTexture's owned image remains alive across submission. The
@@ -552,6 +572,7 @@ pub struct VulkanRenderer {
     ancestors: Vec<BackdropGeometry>,
     nested_depth: usize,
     total_draws: usize,
+    total_vertices: usize,
     total_passes: usize,
     nested_bytes: usize,
     outline: RoundedShape,
@@ -571,6 +592,7 @@ impl VulkanRenderer {
             ancestors: Vec::new(),
             nested_depth: 0,
             total_draws: 0,
+            total_vertices: 0,
             total_passes: 0,
             nested_bytes: 0,
             outline: Default::default(),
@@ -649,7 +671,7 @@ impl VulkanRenderer {
             [1., 1., 0., 0.],
         ];
         self.record_draw(Draw {
-            vertices: TRIANGLES.map(|i| corners[i]),
+            vertices: TRIANGLES.map(|i| corners[i]).into(),
             program: Program::Color,
             uniforms: uniforms.to_vec(),
             textures: Vec::new(),
@@ -671,6 +693,7 @@ impl VulkanRenderer {
             recording.target.release_unsubmitted();
         }
         self.pending_images.clear();
+        self.total_vertices = 0;
         self.state.paint_clip = None;
         self.state.replace_rounded_clips(Vec::new());
         self.outline_width = 0.;
@@ -720,6 +743,7 @@ impl VulkanRenderer {
         self.pending_images.clear();
         self.ancestors.clear();
         self.total_draws = 0;
+        self.total_vertices = 0;
         self.total_passes = 1;
         self.nested_bytes = 0;
         let ctx = self.state.output_context();
@@ -1155,8 +1179,18 @@ impl VulkanRenderer {
                 ));
                 return;
             }
+            let count = draw.vertices.as_slice().len();
+            let Some(total) = self
+                .total_vertices
+                .checked_add(count)
+                .filter(|total| *total <= MAX_VERTICES && count != 0 && count.is_multiple_of(3))
+            else {
+                self.fail(VulkanError::Invalid("frame vertex budget"));
+                return;
+            };
             recording.draws += 1;
             self.total_draws += 1;
+            self.total_vertices = total;
             recording.operations.push(Operation::Draw(Box::new(draw)));
         }
     }
@@ -1200,7 +1234,7 @@ impl VulkanRenderer {
                 Blend::Copy
             };
         self.record_draw(Draw {
-            vertices,
+            vertices: vertices.into(),
             program: Program::Color,
             uniforms: uniforms.to_vec(),
             textures: Vec::new(),
@@ -1697,7 +1731,7 @@ impl VulkanRenderer {
         f32_at(&mut uniforms, shader::CROSSFADE_BLEND, blend.clamp(0., 1.));
         f32_at(&mut uniforms, shader::CROSSFADE_ALPHA, alpha);
         self.record_draw(Draw {
-            vertices,
+            vertices: vertices.into(),
             program: Program::Crossfade,
             uniforms,
             textures: vec![from_image, to_image],
@@ -1812,7 +1846,7 @@ impl VulkanRenderer {
             );
         }
         self.record_draw(Draw {
-            vertices,
+            vertices: vertices.into(),
             program: Program::Blur,
             uniforms,
             textures: vec![SampledImage::Local(image)],
@@ -2114,7 +2148,7 @@ impl VulkanRenderer {
             }
         }
         self.record_draw(Draw {
-            vertices,
+            vertices: vertices.into(),
             program,
             uniforms,
             textures: vec![SampledImage::Local(image), SampledImage::Local(shape)],
@@ -2809,11 +2843,20 @@ impl VulkanRenderer {
                 vertex[3] = 1. - vertex[3];
             }
         }
+        let has_alpha = texture.format().has_alpha() && !texture.metadata().content_opaque.get();
+        self.record_sampled_texture(vertices.into(), image, has_alpha, alpha);
+    }
+    fn record_sampled_texture(
+        &mut self,
+        vertices: VertexBatch,
+        image: SampledImage,
+        has_alpha: bool,
+        alpha: f32,
+    ) {
         let Some(mut uniforms) = self.uniforms() else {
             self.fail(VulkanError::Invalid("rounded clip uniforms"));
             return;
         };
-        let has_alpha = texture.format().has_alpha() && !texture.metadata().content_opaque.get();
         let opaque = !has_alpha
             && (alpha >= 1. || self.state.overwrite_opaque)
             && self.state.rounded_clips().is_empty()
@@ -3094,8 +3137,120 @@ impl Renderer for VulkanRenderer {
             }
         }
     }
-    fn draw_texture_grid(&mut self, _: &dyn Texture, _: &[PointF], _: i32, _: i32, _: f32) {
-        self.unsupported("texture mesh effect");
+    fn draw_texture_grid(
+        &mut self,
+        texture: &dyn Texture,
+        points: &[PointF],
+        columns: i32,
+        rows: i32,
+        alpha: f32,
+    ) {
+        if self.reject_if_invalid() || columns < 1 || rows < 1 {
+            return;
+        }
+        let (columns, rows) = (columns as usize, rows as usize);
+        let Some(count) = (columns + 1)
+            .checked_mul(rows + 1)
+            .filter(|&n| n == points.len())
+        else {
+            // Source ignores malformed grid dimensions.
+            return;
+        };
+        if !alpha.is_finite() || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            self.fail(VulkanError::Invalid("non-finite texture grid"));
+            return;
+        }
+        if count > u16::MAX as usize {
+            // Exact source bounding-box fallback only beyond its indexed
+            // grid limit, not for an ordinary valid window mesh.
+            let (mut left, mut right, mut top, mut bottom) =
+                (points[0].x, points[0].x, points[0].y, points[0].y);
+            for point in points {
+                left = left.min(point.x);
+                right = right.max(point.x);
+                top = top.min(point.y);
+                bottom = bottom.max(point.y);
+            }
+            self.draw_texture_f(texture, RectF::from_edges(left, top, right, bottom), alpha);
+            return;
+        }
+        if self.state.source_color_description() != ColorDescription::default() {
+            self.unsupported("tagged color-managed texture grid");
+            return;
+        }
+        let Some(expanded) = columns.checked_mul(rows).and_then(|n| n.checked_mul(6)) else {
+            self.fail(VulkanError::Invalid("texture grid vertex count"));
+            return;
+        };
+        if self
+            .total_vertices
+            .checked_add(expanded)
+            .is_none_or(|n| n > MAX_VERTICES)
+        {
+            self.fail(VulkanError::Invalid("frame texture grid vertex budget"));
+            return;
+        }
+        let (image, inverted) = match self.sampled_texture(texture) {
+            Ok(sample) => sample,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
+        let recording = self.recording.as_ref().expect("active grid frame");
+        let scale = self.state.raster_scale();
+        let transform = self.state.output_context().transform;
+        let size = recording.content.size();
+        let (w, h) = if transform % 2 == 1 {
+            (size.height, size.width)
+        } else {
+            (size.width, size.height)
+        };
+        let origin = self.origin();
+        let mapping = self.content_mapping(texture);
+        let mut vertices = Vec::with_capacity(count);
+        for (i, point) in points.iter().enumerate() {
+            let point = *point - origin;
+            let (x, y) = (
+                point.x * scale / f64::from(w),
+                point.y * scale / f64::from(h),
+            );
+            let (x, y) = match transform {
+                1 => (y, 1. - x),
+                2 => (1. - x, 1. - y),
+                3 => (1. - y, x),
+                _ => (x, y),
+            };
+            let uv = mapping.map(PointF::new(
+                (i % (columns + 1)) as f64 / columns as f64,
+                (i / (columns + 1)) as f64 / rows as f64,
+            ));
+            vertices.push([
+                (2. * x - 1.) as f32,
+                (2. * y - 1.) as f32,
+                uv.x as f32,
+                if inverted {
+                    (1. - uv.y) as f32
+                } else {
+                    uv.y as f32
+                },
+            ]);
+        }
+        let Some(vertices) = grid_triangle_vertices(
+            &vertices,
+            columns,
+            rows,
+            size,
+            self.device.physical().limits().sub_pixel_precision_bits,
+        ) else {
+            self.fail(VulkanError::Invalid("texture grid geometry"));
+            return;
+        };
+        if vertices.is_empty() {
+            return;
+        }
+        let has_alpha = texture.format().has_alpha() && !texture.metadata().content_opaque.get();
+        self.record_sampled_texture(VertexBatch::Mesh(vertices), image, has_alpha, alpha);
     }
     fn draw_cross_fade(
         &mut self,
@@ -3423,6 +3578,7 @@ struct CaptureIsolation<'a> {
     failure: Option<VulkanError>,
     pending_acquires: Vec<SyncFence>,
     total_draws: usize,
+    total_vertices: usize,
     total_passes: usize,
     nested_bytes: usize,
     keep_budget: bool,
@@ -3432,10 +3588,12 @@ impl<'a> CaptureIsolation<'a> {
         let failure = renderer.failure.take();
         let pending_acquires = std::mem::take(&mut renderer.pending_acquires);
         let total_draws = renderer.total_draws;
+        let total_vertices = renderer.total_vertices;
         let total_passes = renderer.total_passes;
         let nested_bytes = renderer.nested_bytes;
         if !shared {
             renderer.total_draws = 0;
+            renderer.total_vertices = 0;
             renderer.total_passes = 0;
             renderer.nested_bytes = 0;
         }
@@ -3444,6 +3602,7 @@ impl<'a> CaptureIsolation<'a> {
             failure,
             pending_acquires,
             total_draws,
+            total_vertices,
             total_passes,
             nested_bytes,
             keep_budget: false,
@@ -3456,6 +3615,7 @@ impl Drop for CaptureIsolation<'_> {
         self.renderer.pending_acquires = std::mem::take(&mut self.pending_acquires);
         if !self.keep_budget {
             self.renderer.total_draws = self.total_draws;
+            self.renderer.total_vertices = self.total_vertices;
             self.renderer.total_passes = self.total_passes;
             self.renderer.nested_bytes = self.nested_bytes;
         }
@@ -3914,6 +4074,129 @@ impl Drop for VulkanRenderedFrame {
         let _ = self.poll();
     }
 }
+/// Source row-major grid indices, exact two-triangle diagonal per cell.
+fn grid_cells(columns: usize, rows: usize) -> impl Iterator<Item = [usize; 6]> {
+    (0..rows).flat_map(move |row| {
+        (0..columns).map(move |column| {
+            let a = row * (columns + 1) + column;
+            let b = a + 1;
+            let c = a + columns + 1;
+            [a, b, c, c, b, c + 1]
+        })
+    })
+}
+
+/// The source GLES horizontal half-pixel raster tie is the same convention
+/// used by ordinary quads. For a non-affine mesh, move a shared vertex once
+/// for the entire mesh and compensate each triangle's own affine UV plane.
+/// Never move opposite copies of a shared edge independently.
+fn grid_triangle_vertices(
+    vertices: &[Vertex],
+    columns: usize,
+    rows: usize,
+    size: Size,
+    precision_bits: u32,
+) -> Option<Box<[Vertex]>> {
+    let count = columns.checked_add(1)?.checked_mul(rows.checked_add(1)?)?;
+    let expanded = columns.checked_mul(rows)?.checked_mul(6)?;
+    if columns == 0
+        || rows == 0
+        || count != vertices.len()
+        || count > u16::MAX as usize
+        || expanded > MAX_VERTICES
+        || size.is_empty()
+        || vertices.iter().flatten().any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let width = f64::from(size.width);
+    let height = f64::from(size.height);
+    let grid = 2f64.powi(precision_bits.clamp(4, 24) as i32);
+    let physical: Vec<_> = vertices
+        .iter()
+        .map(|v| {
+            [
+                (f64::from(v[0]) + 1.) * width * 0.5,
+                (f64::from(v[1]) + 1.) * height * 0.5,
+                f64::from(v[2]),
+                f64::from(v[3]),
+            ]
+        })
+        .collect();
+    let snapped: Vec<_> = physical.iter().map(|v| (v[1] * grid).round()).collect();
+    let mut tied = vec![false; count];
+    for cell in grid_cells(columns, rows) {
+        for tri in cell.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                if snapped[a] == snapped[b] && snapped[a].rem_euclid(grid) == grid * 0.5 {
+                    tied[a] = true;
+                    tied[b] = true;
+                }
+            }
+        }
+    }
+    let mut moved_y = vec![None; count];
+    for i in 0..count {
+        if !tied[i] {
+            continue;
+        }
+        let desired = (snapped[i] + 1.) / grid;
+        let mut y = (2. * desired / height - 1.) as f32;
+        for _ in 0..4 {
+            let actual = (f64::from(y) + 1.) * height * 0.5;
+            if (actual * grid).round() > snapped[i] {
+                break;
+            }
+            y = y.next_up();
+        }
+        let actual = (f64::from(y) + 1.) * height * 0.5;
+        let delta = actual - physical[i][1];
+        if !delta.is_finite()
+            || delta <= 0.
+            || delta >= 0.5
+            || (actual * grid).round() <= snapped[i]
+        {
+            return None;
+        }
+        moved_y[i] = Some((y, delta));
+    }
+    let mut result = Vec::with_capacity(expanded);
+    for cell in grid_cells(columns, rows) {
+        for tri in cell.chunks_exact(3) {
+            let [a, b, c] = [physical[tri[0]], physical[tri[1]], physical[tri[2]]];
+            let dx1 = b[0] - a[0];
+            let dy1 = b[1] - a[1];
+            let dx2 = c[0] - a[0];
+            let dy2 = c[1] - a[1];
+            let determinant = dx1 * dy2 - dx2 * dy1;
+            if determinant == 0. {
+                // Degenerate source triangles cover nothing; moving only
+                // one vertex could otherwise create spurious fragments.
+                continue;
+            }
+            let slope = |component: usize| {
+                (dx1 * (c[component] - a[component]) - dx2 * (b[component] - a[component]))
+                    / determinant
+            };
+            let du_dy = slope(2);
+            let dv_dy = slope(3);
+            for &index in tri {
+                let mut vertex = vertices[index];
+                if let Some((y, delta)) = moved_y[index] {
+                    vertex[1] = y;
+                    vertex[2] = (physical[index][2] + du_dy * delta) as f32;
+                    vertex[3] = (physical[index][3] + dv_dy * delta) as f32;
+                }
+                if !vertex.iter().all(|value| value.is_finite()) {
+                    return None;
+                }
+                result.push(vertex);
+            }
+        }
+    }
+    Some(result.into_boxed_slice())
+}
+
 fn rect2d(rect: Rect) -> vk::Rect2D {
     vk::Rect2D {
         offset: vk::Offset2D {
@@ -4313,6 +4596,7 @@ fn record_pass(
         RecordingTarget::Scanout(slot) => retained.push(slot.image().clone()),
     }
     let mut vertices = None;
+    let mut vertex_ranges = Vec::with_capacity(count);
     let mut sets = Vec::new();
     if count > 0 {
         let align = (device
@@ -4334,11 +4618,26 @@ fn record_pass(
             })
             .enumerate()
         {
-            for vertex in draw.vertices {
+            let first = vertex_data.len() / 16;
+            let batch = draw.vertices.as_slice();
+            let total = first
+                .checked_add(batch.len())
+                .filter(|total| *total <= MAX_VERTICES)
+                .ok_or(VulkanError::Invalid("recorded pass vertex budget"))?;
+            if batch.is_empty() || !batch.len().is_multiple_of(3) {
+                return Err(VulkanError::Invalid("recorded draw vertex count"));
+            }
+            let first =
+                u32::try_from(first).map_err(|_| VulkanError::Invalid("first vertex index"))?;
+            let vertex_count = u32::try_from(batch.len())
+                .map_err(|_| VulkanError::Invalid("draw vertex count"))?;
+            for vertex in batch {
                 for value in vertex {
                     vertex_data.extend_from_slice(&value.to_ne_bytes());
                 }
             }
+            debug_assert_eq!(vertex_data.len(), total * 16);
+            vertex_ranges.push((first, vertex_count));
             let uniform_len = draw.program.uniform_size();
             if draw.uniforms.len() != uniform_len
                 || draw.textures.len() != draw.program.sampler_count()
@@ -4724,7 +5023,8 @@ fn record_pass(
                         command.handle(),
                         &[draw.factor, draw.factor, draw.factor, 1.],
                     );
-                    raw.cmd_draw(command.handle(), 6, 1, (index * 6) as u32, 0);
+                    let (first, vertex_count) = vertex_ranges[index];
+                    raw.cmd_draw(command.handle(), vertex_count, 1, first, 0);
                     if full_tint {
                         raw.cmd_set_viewport(
                             command.handle(),
@@ -4866,6 +5166,9 @@ mod private_capture_tests {
     #[test]
     fn actual_private_capture_uses_typed_context_not_parent_pixels_and_restores_parent() {
         let (mut renderer, _target) = frame();
+        renderer.fill_rect(Rect::new(0, 0, 1, 1), color(1., 0., 0., 1.));
+        let parent_vertices = renderer.total_vertices;
+        assert_eq!(parent_vertices, 6);
         let parent_context = renderer.state.output_context().clone();
         let output = OutputRenderContext {
             logical_viewport: Rect::new(100, 200, 4, 3),
@@ -4877,12 +5180,18 @@ mod private_capture_tests {
             .capture_owned_image_later(&output, Size::new(6, 6), true, |r| {
                 assert!(r.state.capturing);
                 assert_eq!(r.state.output_context(), &output);
+                assert_eq!(r.total_vertices, 0, "standalone capture fresh budget");
                 r.fill_rect(Rect::new(100, 200, 4, 1), color(0., 0., 1., 1.));
                 r.fill_rect(Rect::new(100, 201, 4, 2), color(1., 1., 0., 1.));
+                assert_eq!(r.total_vertices, 12);
                 r.state.auth_ui_painted = true;
             })
             .expect("actual proved private capture");
         assert_eq!(renderer.state.output_context(), &parent_context);
+        assert_eq!(
+            renderer.total_vertices, parent_vertices,
+            "standalone proved capture restores budget"
+        );
         assert!(!renderer.state.capturing);
         assert!(!renderer.state.auth_ui_painted);
         assert!(!renderer.frame_failed());
@@ -4961,18 +5270,26 @@ mod private_capture_tests {
     #[test]
     fn actual_abandoned_or_failed_same_submit_capture_cannot_publish_and_restores_budget() {
         let (mut renderer, target) = frame();
+        renderer.fill_rect(Rect::new(0, 0, 1, 1), color(1., 0., 0., 1.));
         let output = renderer.state.output_context().clone();
         let size = target.size();
         let prior = (
             renderer.total_draws,
             renderer.total_passes,
             renderer.nested_bytes,
+            renderer.total_vertices,
         );
+        assert_eq!(prior.3, 6);
         let operation_count = renderer.recording.as_ref().unwrap().operations.len();
         assert!(
             renderer
                 .record_capture_in_frame(&output, size, false, &mut |r| {
+                    assert_eq!(
+                        r.total_vertices, prior.3,
+                        "shared capture starts with parent budget"
+                    );
                     r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));
+                    assert_eq!(r.total_vertices, prior.3 + 6);
                     r.fail_frame();
                 })
                 .is_err()
@@ -4982,7 +5299,8 @@ mod private_capture_tests {
             (
                 renderer.total_draws,
                 renderer.total_passes,
-                renderer.nested_bytes
+                renderer.nested_bytes,
+                renderer.total_vertices,
             )
         );
         assert_eq!(
@@ -4999,6 +5317,11 @@ mod private_capture_tests {
             renderer.total_draws > prior.0
                 && renderer.total_passes > prior.1
                 && renderer.nested_bytes > prior.2
+        );
+        assert_eq!(
+            renderer.total_vertices,
+            prior.3 + 6,
+            "accepted shared capture charges aggregate budget"
         );
         renderer.cancel_frame();
         assert!(
@@ -5132,5 +5455,55 @@ mod import_alias_tests {
         drop(same);
         assert!(cache.lookup(alias, incompatible).unwrap().is_none());
         assert!(cache.entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod grid_geometry_tests {
+    use super::*;
+    #[test]
+    fn mesh_source_indices_and_shared_half_tie() {
+        assert_eq!(
+            grid_cells(2, 1).collect::<Vec<_>>(),
+            vec![[0, 1, 3, 3, 1, 4], [1, 2, 4, 4, 2, 5]]
+        );
+        let points = [
+            [0., 1.5, 0., 0.],
+            [4., 1.5, 0.5, 0.],
+            [8., 2.25, 1., 0.],
+            [0., 5.5, 0., 1.],
+            [4., 5.5, 0.5, 1.],
+            [8., 6.25, 1., 1.],
+        ];
+        let vertices = points.map(|[x, y, u, v]| [2. * x / 8. - 1., 2. * y / 8. - 1., u, v]);
+        let mesh = grid_triangle_vertices(&vertices, 2, 1, Size::new(8, 8), 8).unwrap();
+        assert_eq!(mesh.len(), 12);
+        // Two cells and both triangle copies retain identical moved XY.
+        assert_eq!(&mesh[1][..2], &mesh[4][..2]);
+        assert_eq!(&mesh[1][..2], &mesh[6][..2]);
+        assert_eq!(&mesh[5][..2], &mesh[8][..2]);
+        assert!(mesh[1][1] > vertices[1][1]);
+        assert!(mesh.iter().flatten().all(|v| v.is_finite()));
+    }
+    #[test]
+    fn mesh_maximum_source_genie_is_one_bounded_vertex_batch() {
+        let points: Vec<_> = (0..=128)
+            .flat_map(|row| {
+                (0..=128).map(move |col| {
+                    let (x, y) = (col as f32 / 128., row as f32 / 128.);
+                    [2. * x - 1., 2. * y - 1., x, y]
+                })
+            })
+            .collect();
+        let mesh = grid_triangle_vertices(&points, 128, 128, Size::new(256, 256), 8).unwrap();
+        assert_eq!(mesh.len(), 128 * 128 * 6);
+        assert!(mesh.len() < MAX_VERTICES);
+        assert!(grid_triangle_vertices(&points, 129, 128, Size::new(256, 256), 8).is_none());
+        let degenerate = [[0., 0., 0., 0.]; 4];
+        assert!(
+            grid_triangle_vertices(&degenerate, 1, 1, Size::new(8, 8), 8)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

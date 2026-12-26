@@ -26,6 +26,9 @@ EFFECTS = {
     "tint-clipped": (9, 9),
     "prefix-nested-final": (32, 24),
     "prefix-rotated-final": (24, 32),
+    "grid-deformed": (32, 24),
+    "grid-rotated": (24, 32),
+    "grid-genie": (32, 24),
 }
 
 

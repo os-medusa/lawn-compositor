@@ -70,7 +70,6 @@ test "$(stat -c%s "$evidence/gles-source-sdr.rgba")" -eq 3072
 # Real source GLES effects, including independent nested/prefix/frost and
 # exact source GaussianKernel; generate from this checkout, not retained raw.
 report gles-effects-generator bash ci/generate-vulkan-gles-effects.sh "$evidence/gles-effects"
-report gles-effects-reference python3 ci/verify-vulkan-effect-frames.py --reference-only "$evidence/gles-effects"
 export LAWN_VULKAN_GLES_ORACLE="$evidence/gles-source-sdr.rgba"
 export LAWN_VULKAN_GLES_EFFECTS_ORACLE_DIR="$evidence/gles-effects"
 # Raw actual readbacks survive even a renderer assertion or CI timeout.
@@ -103,6 +102,11 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps(found,sort_keys=True,indent=2)+"
 print(json.dumps(found,sort_keys=True,indent=2))
 PY
 cp "$scratch/executables.json" "$evidence/executables.json"
+# Exact original Genie geometry uses the already-linked Toolkit, not a second
+# Cargo build or stored geometry. The new actual GLES mesh vectors are generated
+# before any renderer test, then all 16 references must be complete.
+report gles-grid-reference bash ci/generate-vulkan-gles-grid.sh "$evidence/build.jsonl" "$evidence/gles-effects"
+report gles-effects-reference python3 ci/verify-vulkan-effect-frames.py --reference-only "$evidence/gles-effects"
 artifact(){ python3 - "$scratch/executables.json" "$1" <<'PY'
 import json,sys
 print(json.load(open(sys.argv[1]))[sys.argv[2]]["path"])
@@ -134,7 +138,7 @@ run_tests(){
 # Explicit hardware-free Vulkan and existing software EGL/recording-device
 # fixtures. The native pool tests are ownership-state policy tests; no actual
 # external GPU image export/DRM framebuffer/KMS success is claimed here.
-run_tests renderer-real "$render_test" 20 0
+run_tests renderer-real "$render_test" 21 0
 if ! report source-pixel-compare python3 ci/compare-vulkan-gles.py "$evidence/gles-source-sdr.rgba" "$evidence/vulkan-pixels/vulkan-source-sdr.rgba"; then
  failures+=("canonical SDR source pixel mismatch")
 fi
@@ -162,6 +166,7 @@ run_tests native-pool-coordinator-policy "$libtest" 2 1 backend::drm::vulkan_com
 run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_composited_target::tests::device_poison_withdraws_shared_terminal_authority_without_any_output --ignored --exact
 run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_device::foreign_storage_tests::
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
+run_tests grid-geometry-policy "$libtest" 2 0 render::vulkan_renderer::grid_geometry_tests::
 run_tests actual-vulkan-private-capture "$libtest" 7 0 render::vulkan_renderer::private_capture_tests::
 run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::image_capture::private_capture_proof_tests::private_capture_proof_rechecks_generation_and_authority_before_publication --exact
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
