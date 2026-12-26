@@ -13,12 +13,12 @@ use super::{
 };
 use crate::render::{
     output_scheduler::monotonic_now,
-    renderer::{Color, Renderer},
+    renderer::{Color, LocalTextureVersion, Renderer},
     texture::Texture,
 };
 use lawn_toolkit::base::geometry::{PointF, Rect, RectF};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -49,6 +49,8 @@ struct State {
     frames: Frames,
     still: BTreeMap<String, Rc<dyn Texture>>,
     capture: Option<i32>,
+    // Output-local exact candidates, not completed desk screenshots.
+    pending: BTreeMap<String, Rc<dyn Texture>>,
     motion: Motion,
     pos: f64,
     fingers: FingerTrack,
@@ -306,6 +308,7 @@ impl State {
             .filter(|p| self.strip.iter().nth(slot) != Some(p))
         {
             self.capture = None;
+            self.pending.clear();
             for f in self.frames.values_mut() {
                 f.remove(&p);
             }
@@ -323,6 +326,8 @@ impl State {
 pub struct DeskSwitchNode {
     clock: Box<dyn Fn() -> i64>,
     s: RefCell<State>,
+    // A same-index replacement is still a new capture request.
+    generation: Cell<u64>,
     ending_cb: RefCell<Option<Rc<dyn Fn()>>>,
     finished_cb: RefCell<Option<Rc<dyn Fn()>>>,
 }
@@ -338,6 +343,7 @@ impl DeskSwitchNode {
                     anim_start: -1.,
                     ..Default::default()
                 }),
+                generation: Cell::new(0),
                 ending_cb: Default::default(),
                 finished_cb: Default::default(),
             }),
@@ -405,6 +411,7 @@ impl DeskSwitchNode {
         n.notify_changed();
     }
     pub fn take_ending_screenshot(&self, n: &NodeView, desk: i32) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         let mut s = self.s.borrow_mut();
         s.ending = desk;
         s.add(desk, self.now());
@@ -412,6 +419,7 @@ impl DeskSwitchNode {
             frames.remove(&desk);
         }
         s.capture = Some(desk);
+        s.pending.clear();
         drop(s);
         n.notify_changed();
     }
@@ -457,7 +465,13 @@ impl DeskSwitchNode {
         d
     }
     pub fn end_swipe_animation(&self, n: &NodeView, t: f64) -> i32 {
-        let d = self.s.borrow_mut().end_swipe(t, self.now());
+        let mut s = self.s.borrow_mut();
+        let before = s.capture;
+        let d = s.end_swipe(t, self.now());
+        if before != s.capture {
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
+        drop(s);
         n.notify_changed();
         d
     }
@@ -518,6 +532,7 @@ impl DeskSwitchNode {
         n.notify_changed();
     }
     pub fn stop(&self, n: &NodeView) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         let mut s = self.s.borrow_mut();
         let active = s.active();
         *s = State {
@@ -554,33 +569,25 @@ impl DeskSwitchNode {
             k.with(|k| k.render(r));
         }
     }
-    fn take_frame(&self, n: &NodeView, r: &mut dyn Renderer, viewport: Rect) {
-        let output = r.state().output_context().output_id.clone();
-        let desk = {
-            let s = self.s.borrow();
-            let Some(d) = s.capture else { return };
-            if r.state().capturing || s.frames.get(&output).is_none_or(|f| f.contains_key(&d)) {
-                return;
-            }
-            d
-        };
-        let mut tex = None;
-        if !r.render_to_texture(&mut tex, viewport, viewport, &mut |r| {
-            self.paint_covered_content(n, r)
-        }) {
-            tex = None;
-        }
-        if let Some(tex) = &tex {
-            tex.metadata().content_opaque.set(true);
+    fn commit_capture(
+        &self,
+        output: &str,
+        generation: u64,
+        desk: i32,
+        texture: Option<Rc<dyn Texture>>,
+    ) {
+        if self.generation.get() != generation {
+            return;
         }
         let mut s = self.s.borrow_mut();
         if s.capture != Some(desk) {
             return;
         }
-        let Some(f) = s.frames.get_mut(&output) else {
+        let Some(f) = s.frames.get_mut(output) else {
             return;
         };
-        f.insert(desk, tex.map(Rc::from));
+        f.insert(desk, texture);
+        s.pending.remove(output);
         let done = s.frames.values().all(|f| f.contains_key(&desk));
         if done {
             s.capture = None;
@@ -592,6 +599,83 @@ impl DeskSwitchNode {
                 f();
             }
         }
+    }
+    fn take_frame(&self, n: &NodeView, r: &mut dyn Renderer, viewport: Rect) {
+        if r.state().capturing {
+            return;
+        }
+        let output = r.state().output_context().output_id.clone();
+        let generation = self.generation.get();
+        let (desk, pending) = {
+            let s = self.s.borrow();
+            let Some(d) = s.capture else { return };
+            if s.frames.get(&output).is_none_or(|f| f.contains_key(&d)) {
+                return;
+            }
+            (d, s.pending.get(&output).cloned())
+        };
+        if let Some(texture) = pending {
+            match r.local_texture_version(texture.as_ref()) {
+                LocalTextureVersion::SubmittedReusable => {
+                    self.commit_capture(&output, generation, desk, Some(texture));
+                    return;
+                }
+                LocalTextureVersion::CurrentRecording => {
+                    // The issuing graph can sample its own producer, but this
+                    // does not complete any output or the desk phase.
+                    n.notify_changed();
+                    return;
+                }
+                LocalTextureVersion::Unavailable => {
+                    // The old candidate never became reusable. This output is
+                    // still in this exact capture request: the WM has not
+                    // been told that it can advance to a different desk.
+                    self.s.borrow_mut().pending.remove(&output);
+                }
+            }
+        }
+        let mut tex = None;
+        let ok = r.render_to_texture(&mut tex, viewport, viewport, &mut |r| {
+            self.paint_covered_content(n, r)
+        });
+        if self.generation.get() != generation {
+            return;
+        }
+        if let Some(tex) = tex.filter(|_| ok) {
+            tex.metadata().content_opaque.set(true);
+            let texture: Rc<dyn Texture> = Rc::from(tex);
+            match r.local_texture_version(texture.as_ref()) {
+                LocalTextureVersion::SubmittedReusable => {
+                    self.commit_capture(&output, generation, desk, Some(texture));
+                    return;
+                }
+                LocalTextureVersion::CurrentRecording => {
+                    let mut s = self.s.borrow_mut();
+                    if s.capture == Some(desk) && s.frames.contains_key(&output) {
+                        s.pending.insert(output, texture);
+                    }
+                }
+                LocalTextureVersion::Unavailable => {}
+            }
+        } else if !r.local_texture_proof_deferred() {
+            // Original synchronous backend's explicit failed-capture fallback.
+            self.commit_capture(&output, generation, desk, None);
+            return;
+        }
+        // Rendering failure or a deferred producer is not a completed
+        // screenshot. Wake an actual next frame while the phase is pending;
+        // the controller retains its existing bounded timeout.
+        n.notify_changed();
+    }
+    fn unusable_committed_frame(&self, r: &dyn Renderer) -> bool {
+        let output = &r.state().output_context().output_id;
+        let s = self.s.borrow();
+        s.frames
+            .get(output)
+            .into_iter()
+            .flat_map(|frames| frames.values().flatten())
+            .chain(s.still.get(output))
+            .any(|texture| !r.can_reuse_texture(texture.as_ref()))
     }
     fn render_strip(&self, r: &mut dyn Renderer, v: Rect, now: f64) {
         let ctx = r.state().output_context().clone();
@@ -614,7 +698,12 @@ impl DeskSwitchNode {
         };
         let mut draws = Vec::new();
         let mut place = |slot: usize, desk: i32| {
-            if let Some(Some(f)) = frames.get(&desk) {
+            let frame = frames.get(&desk).and_then(Option::as_ref).or_else(|| {
+                (s.capture == Some(desk))
+                    .then(|| s.pending.get(&ctx.output_id))
+                    .flatten()
+            });
+            if let Some(f) = frame.filter(|f| r.can_reuse_texture(f.as_ref())) {
                 let rect = RectF::new(x + snap((slot as f64 - cur) * dist, ctx.scale), y, w, h);
                 if rect.intersects(RectF::new(x, y, w, h)) {
                     let a = if s.kind == SwitchType::Quick && desk == s.ending && desk != s.starting
@@ -638,7 +727,11 @@ impl DeskSwitchNode {
         if let Some(slot) = end {
             place(slot, s.ending);
         }
-        let still = s.still.get(&ctx.output_id).cloned();
+        let still = s
+            .still
+            .get(&ctx.output_id)
+            .filter(|f| r.can_reuse_texture(f.as_ref()))
+            .cloned();
         drop(s);
         let mut covered: Vec<_> = draws
             .iter()
@@ -720,11 +813,33 @@ impl NodeBehavior for DeskSwitchNode {
         } else {
             ctx.logical_viewport
         };
+        if self.unusable_committed_frame(r) {
+            if !r.state().capturing {
+                // A proved old-desk image can become incompatible after
+                // output/device retirement. Never recapture that historical
+                // desk from the currently active scene. Terminate the visual
+                // effect, not the ending-screenshot proof; the distinct
+                // finished callback retires the WM animation/timeout.
+                let already_finished = self.s.borrow().finished;
+                self.stop(n);
+                if !already_finished {
+                    let cb = self.finished_cb.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            }
+            return;
+        }
         let wall = self.s.borrow().wall.is_some();
+        let generation = self.generation.get();
         if wall {
             self.render_wall(r, viewport, now);
         } else {
             self.take_frame(n, r, viewport);
+            if self.generation.get() != generation {
+                return;
+            }
             self.render_strip(r, viewport, now);
         }
         if r.state().capturing {
@@ -749,6 +864,9 @@ impl NodeBehavior for DeskSwitchNode {
         } else {
             (false, false)
         };
+        // Gesture motion can settle while a requested desk image is still
+        // unissued. The old phase must not retire before proof.
+        let finish = finish && s.capture.is_none();
         if finish {
             s.finished = true;
         }
@@ -776,15 +894,20 @@ impl NodeBehavior for DeskSwitchNode {
         false
     }
     fn occludes_output(&self, _: &NodeView, r: &dyn Renderer) -> bool {
+        if self.unusable_committed_frame(r) {
+            return false;
+        }
         let s = self.s.borrow();
         s.frames
             .get(&r.state().output_context().output_id)
             .is_some_and(|f| s.wall.is_none() || f.contains_key(&0))
     }
     fn release_render_resources(&self, n: &NodeView) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         let mut s = self.s.borrow_mut();
         s.frames.clear();
         s.still.clear();
+        s.pending.clear();
         drop(s);
         for c in n.children() {
             c.with(NodeView::release_render_resources);
