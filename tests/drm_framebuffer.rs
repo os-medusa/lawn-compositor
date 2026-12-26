@@ -5991,6 +5991,321 @@ fn source_bound_outputs_route_local_generations_to_distinct_surface_callbacks() 
 }
 
 #[test]
+fn native_frame_callback_survives_nested_discard_and_terminal_output_binding() {
+    use lawn_compositor::{
+        compositor::{
+            fence_watch::SurfaceDispatcher,
+            output::{Output, OutputView},
+        },
+        display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        scene::scene::Scene,
+        wayland::protocols::{
+            ProtocolState, wl_compositor::create_compositor_global, wl_shm::create_shm_global,
+        },
+    };
+    use lawn_toolkit::base::geometry::Point;
+    use std::{
+        rc::Weak,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{
+            wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+        },
+    };
+
+    #[derive(Default)]
+    struct ClientState(Vec<u32>);
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    macro_rules! ignore_events {
+        ($module:ident, $resource:ident) => {
+            impl Dispatch<$module::$resource, ()> for ClientState {
+                fn event(
+                    _: &mut Self,
+                    _: &$module::$resource,
+                    _: $module::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        };
+    }
+    ignore_events!(wl_compositor, WlCompositor);
+    ignore_events!(wl_surface, WlSurface);
+    ignore_events!(wl_shm, WlShm);
+    ignore_events!(wl_shm_pool, WlShmPool);
+    ignore_events!(wl_buffer, WlBuffer);
+    impl Dispatch<wl_callback::WlCallback, ()> for ClientState {
+        fn event(
+            state: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { callback_data } = event {
+                state.0.push(callback_data);
+            }
+        }
+    }
+
+    struct BoundHost {
+        binding: Rc<RefCell<Option<Weak<OutputFrameBinding>>>>,
+        host: DrawHost,
+    }
+    impl OutputDrawHost for BoundHost {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            if !*prepared {
+                self.binding
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .unwrap()
+                    .submit_prepared_frame(req.frame)
+                    .unwrap();
+            }
+            self.host.render_attempt(req, prepared, controller)
+        }
+    }
+
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(SIZE.width * 2, SIZE.height));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let models = [0, 1].map(|i| Output {
+        name: format!("callback-head-{i}"),
+        display_id: format!("callback-head-{i}"),
+        pixel_size: SIZE,
+        position: Point::new(i * SIZE.width, 0),
+        ..Default::default()
+    });
+    compositor
+        .mutate(|tree| {
+            tree.set_output_views(
+                models
+                    .iter()
+                    .map(|model| OutputView {
+                        id: model.display_id.clone(),
+                        wayland_name: model.name.clone(),
+                        scale: model.scale,
+                        bounds: model.logical_bounds(),
+                    })
+                    .collect(),
+            );
+        })
+        .unwrap();
+    let server = ProtocolState::create_server(compositor.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let (server_socket, client_socket) = UnixStream::pair().unwrap();
+    server.insert_client(server_socket).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let connection = Connection::from_socket(client_socket).unwrap();
+        let (globals, mut queue) = registry_queue_init::<ClientState>(&connection).unwrap();
+        let qh = queue.handle();
+        let comp: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let fd =
+            rustix::fs::memfd_create("lawn-output-callback-loss", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        rustix::fs::ftruncate(&fd, 256).unwrap();
+        let pool = shm.create_pool(fd.as_fd(), 256, &qh, ());
+        let buffer = pool.create_buffer(0, 8, 8, 32, wl_shm::Format::Argb8888, &qh, ());
+        let surface = comp.create_surface(&qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        let _callback = surface.frame(&qh, ());
+        surface.commit();
+        let mut state = ClientState::default();
+        for _ in 0..4 {
+            queue.roundtrip(&mut state).unwrap();
+            tx.send(state.0.clone()).unwrap();
+            permit.recv().unwrap();
+        }
+    });
+    let receive = || {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            match rx.try_recv() {
+                Ok(value) => return value,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("isolated Wayland frame client disconnected")
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(Instant::now() < end, "native frame callback wire deadline");
+            server.dispatch(Duration::ZERO).unwrap();
+            server.flush().unwrap();
+            thread::yield_now();
+        }
+    };
+    assert!(receive().is_empty());
+    let id = server
+        .with_state(|s| s.surface_resources.surfaces()[0])
+        .unwrap();
+    // The actual client surface straddles both heads, so either output can
+    // service its commit, but only its exact current global token may do so.
+    compositor
+        .mutate(|tree| {
+            tree.reparent_surface_node(id, Some(&scene.root().reference()));
+            tree.set_surface_position(id, Point::new(SIZE.width - 4, 5));
+        })
+        .unwrap();
+    let callback_counts = || {
+        compositor.read(|tree| {
+            let surface = tree.surface(id).unwrap();
+            (
+                surface.committed_frame_callback_count(),
+                surface.in_flight_frame_callback_count(),
+            )
+        })
+    };
+    assert_eq!(callback_counts(), (1, 0));
+
+    let allocator = Rc::new(FrameTokens::default());
+    let first = NativeRuntimeFixture::new(DrawHost::default());
+    let old = OutputFrameBinding::new(
+        compositor.clone(),
+        &first.runtime,
+        models[0].clone(),
+        allocator.clone(),
+        false,
+    )
+    .unwrap();
+    let slot = Rc::new(RefCell::new(None));
+    let surviving = NativeRuntimeFixture::new(BoundHost {
+        binding: slot.clone(),
+        host: DrawHost::default(),
+    });
+    let remaining = OutputFrameBinding::new(
+        compositor.clone(),
+        &surviving.runtime,
+        models[1].clone(),
+        allocator,
+        false,
+    )
+    .unwrap();
+    slot.replace(Some(Rc::downgrade(&remaining)));
+    let discarded = Rc::new(RefCell::new(Vec::new()));
+    let _discard = old.output_discarded.connect({
+        let discarded = discarded.clone();
+        move |token| discarded.borrow_mut().push(token)
+    });
+    let repaint = Rc::new(Cell::new(0));
+    let _repaint = compositor.read(|tree| {
+        tree.repaint_needed.connect({
+            let repaint = repaint.clone();
+            move |_| repaint.set(repaint.get() + 1)
+        })
+    });
+
+    // Prepare the exact source callback before the first native modeset.
+    // Reject both actual recording-KMS commits while the tree is borrowed;
+    // ordinary Discarded must defer rather than lose its generation.
+    let failed_token = old.submit_prepared_frame(1).unwrap();
+    assert_eq!(callback_counts(), (0, 1));
+    first
+        .device
+        .real_results
+        .borrow_mut()
+        .extend([false, false]);
+    compositor
+        .mutate(|tree| {
+            assert!(!first.runtime.enable().unwrap());
+            assert_eq!(
+                tree.surface(id).unwrap().in_flight_frame_callback_count(),
+                1
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        first
+            .runtime
+            .inspect(|d| d.statistics().kms_commits)
+            .unwrap(),
+        0
+    );
+    assert_eq!(*discarded.borrow(), [failed_token]);
+    assert_eq!(
+        callback_counts(),
+        (1, 0),
+        "nested discard restores actual pending callback"
+    );
+    assert_eq!(repaint.get(), 1);
+
+    // A subsequent prepared frame never reaches its output's event loop
+    // before the binding owner dies. No Done is manufactured by Drop.
+    let retired_token = old.submit_prepared_frame(2).unwrap();
+    assert_ne!(retired_token, failed_token);
+    assert_eq!(callback_counts(), (0, 1));
+    let retired = Rc::downgrade(&old);
+    compositor
+        .mutate(move |tree| {
+            drop(first);
+            drop(old);
+            assert!(retired.upgrade().is_none());
+            assert_eq!(
+                tree.surface(id).unwrap().in_flight_frame_callback_count(),
+                1
+            );
+        })
+        .unwrap();
+    assert_eq!(*discarded.borrow(), [failed_token, retired_token]);
+    assert_eq!(
+        callback_counts(),
+        (1, 0),
+        "retired output restores its exact frame callback"
+    );
+    assert_eq!(repaint.get(), 2);
+    go.send(()).unwrap();
+    assert!(receive().is_empty());
+
+    // Only the surviving output's actual accepted recording-KMS Drawn
+    // event may complete the source callback on the real Wayland peer.
+    assert!(surviving.runtime.enable().unwrap());
+    assert_eq!(
+        surviving
+            .runtime
+            .inspect(|d| d.statistics().kms_commits)
+            .unwrap(),
+        1
+    );
+    go.send(()).unwrap();
+    assert_eq!(receive().len(), 1);
+    surviving.flip(1, 1);
+    drop(remaining);
+    go.send(()).unwrap();
+    assert_eq!(receive().len(), 1);
+    assert_eq!(callback_counts(), (0, 0));
+    go.send(()).unwrap();
+    client.join().unwrap();
+}
+
+#[test]
 #[allow(unsafe_code)]
 fn source_output_prepare_renders_real_shm_pixels_and_native_frame_feedback() {
     use glow::HasContext;

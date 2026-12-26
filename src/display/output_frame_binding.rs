@@ -587,7 +587,10 @@ impl OutputFrameBinding {
                         staged.discard(token);
                     }
                     self.output_discarded.emit(token);
-                    let _ = self.compositor.frame_discarded_all(token);
+                    // Retirement can be initiated from a borrowed tree.
+                    // The token has been removed, so its restoration must
+                    // survive that nested dispatch rather than be ignored.
+                    self.compositor.discard_frames_when_idle(vec![token]);
                 }
             }
             _ => {}
@@ -597,8 +600,23 @@ impl OutputFrameBinding {
 
 impl Drop for OutputFrameBinding {
     fn drop(&mut self) {
+        // The source DrmOutput destructor discards its outstanding frames
+        // before destroying the output binding. A final Rust runtime drop
+        // cannot dispatch the driver's queued events; recover the exact
+        // global generations still owned by this binding instead.
+        self.subscriptions.get_mut().clear();
+        let tokens = std::mem::take(self.tokens.get_mut())
+            .into_values()
+            .collect::<Vec<_>>();
+        for (token, staged) in std::mem::take(self.scene_frames.get_mut()) {
+            staged.discard(token);
+        }
         if let Some(owner) = self.scene_owner.get_mut().take() {
             owner.reset_if_owned();
         }
+        for &token in &tokens {
+            self.output_discarded.emit(token);
+        }
+        self.compositor.discard_frames_when_idle(tokens);
     }
 }

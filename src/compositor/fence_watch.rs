@@ -274,12 +274,21 @@ impl SurfaceDispatcher {
     /// for the discarded global generation. SurfaceIds remain lifetime safe.
     pub fn frame_discarded_all(&self, generation: u64) -> io::Result<()> {
         self.mutate(|tree| {
-            for id in tree.surface_ids() {
-                if let Some(surface) = tree.surface_mut(id) {
-                    surface.frame_discarded(generation);
-                }
-            }
+            restore_discarded_callbacks(tree, &[generation]);
         })
+    }
+    /// A destroyed output no longer dispatches its queued Discarded events.
+    /// Restore only its exact tokens, including during a nested tree edit,
+    /// then wake surviving heads for the newly pending source callbacks.
+    pub(crate) fn discard_frames_when_idle(&self, generations: Vec<u64>) {
+        if generations.is_empty() {
+            return;
+        }
+        self.mutate_when_idle(move |tree| {
+            if restore_discarded_callbacks(tree, &generations) {
+                tree.schedule_repaint(false);
+            }
+        });
     }
     /// Snapshot live surface IDs before completing callbacks; callbacks that
     /// enqueue dispatcher edits may remove a different surface before its
@@ -301,4 +310,18 @@ impl SurfaceDispatcher {
     pub fn take_error(&self) -> Option<io::Error> {
         self.0.last_error.borrow_mut().take()
     }
+}
+
+fn restore_discarded_callbacks(tree: &mut SurfaceHierarchy, generations: &[u64]) -> bool {
+    let mut restored = false;
+    for id in tree.surface_ids() {
+        if let Some(surface) = tree.surface_mut(id) {
+            let before = surface.committed_frame_callback_count();
+            for &generation in generations {
+                surface.frame_discarded(generation);
+            }
+            restored |= surface.committed_frame_callback_count() > before;
+        }
+    }
+    restored
 }
