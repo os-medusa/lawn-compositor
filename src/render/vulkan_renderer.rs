@@ -585,12 +585,40 @@ struct Recording {
     transform: u32,
     texture_content: Option<RectF>,
     scissor: Rect,
+    // Same-image LOAD is allowed only for a proven native slot repair.
+    // The existing distinct-image nested previous-copy path is separate.
+    preserve_current_contents: bool,
+    native_damage_forced: bool,
     previous: Option<Rc<VulkanImage>>,
     publish_sample: bool,
     native_route: bool,
     prefix_root: bool,
     foreign_reads: Vec<Rc<ForeignRead>>,
     draws: usize,
+}
+
+/// Apply the common physical repair rectangle to the actual recording.
+/// Production callers must have an accepted-slot content receipt; local
+/// software tests exercise the same attachment LOAD/clear/scissor path.
+fn apply_slot_repair(
+    recording: &mut Recording,
+    state: &mut RenderState,
+    context: &OutputRenderContext,
+    repaint: Rect,
+    preserve: bool,
+) {
+    recording.preserve_current_contents = preserve;
+    if preserve {
+        recording.scissor = repaint.intersected(recording.content);
+        state.paint_clip = crate::render::damage::logical_repaint(
+            recording.scissor,
+            context,
+            recording.target.size(),
+        );
+    } else {
+        recording.scissor = recording.content;
+        state.paint_clip = None;
+    }
 }
 
 impl Recording {
@@ -689,6 +717,13 @@ impl VulkanRenderer {
             return;
         }
         let recording = self.recording.as_ref().expect("active tint frame");
+        if recording.preserve_current_contents {
+            self.invalidate_frame();
+            self.fail(VulkanError::NotReady(
+                "native slot repair cannot apply full output tint",
+            ));
+            return;
+        }
         if recording.previous.is_some() {
             self.unsupported("partial output color tint");
             return;
@@ -727,10 +762,26 @@ impl VulkanRenderer {
         });
     }
     pub fn invalidate_frame(&mut self) {
-        // NativeFrameRenderer's existing invalidate means the target must
-        // receive a full repaint, not that GPU execution failed. This first
-        // renderer always repaints the complete local target.
+        // Source full-repaint debt invalidates every old slot stamp in this
+        // pool. Local standalone/nested targets keep their prior behavior.
+        let mut too_late = false;
+        if let Some(recording) = self.recording.as_mut()
+            && let RecordingTarget::Scanout(slot) = &mut recording.target
+        {
+            too_late = recording.preserve_current_contents && !recording.operations.is_empty();
+            slot.invalidate_damage();
+            recording.preserve_current_contents = false;
+            recording.native_damage_forced = true;
+            recording.scissor = recording.content;
+        }
         self.state.paint_clip = None;
+        if too_late {
+            // An already clipped graph cannot be widened after culling.
+            // Abort before submission and let the existing full retry run.
+            self.fail(VulkanError::NotReady(
+                "native slot repair invalidated after recording",
+            ));
+        }
     }
     pub fn cancel_frame(&mut self) {
         // Nothing in a Recording was submitted. Local CPU upload versions
@@ -847,6 +898,8 @@ impl VulkanRenderer {
             transform,
             texture_content: None,
             scissor: content,
+            preserve_current_contents: false,
+            native_damage_forced: false,
             previous: None,
             publish_sample: false,
             native_route,
@@ -950,9 +1003,10 @@ impl VulkanRenderer {
             let RecordingTarget::Scanout(slot) = recorded.target else {
                 unreachable!("checked exact target kind");
             };
-            // SAFETY: the shared recorder drew the complete extent,
-            // acquired and released this exact FOREIGN image, and
-            // retained all descriptors, textures and pipeline owners.
+            // SAFETY: the shared recorder drew the complete extent or
+            // the exact admitted repair of a positively retired slot,
+            // acquired and released this exact image, and retained all
+            // descriptors, textures and pipeline owners.
             // No other target or queue receives this command.
             let attrs: Vec<_> = recorded
                 .foreign_reads
@@ -3460,13 +3514,61 @@ impl Renderer for VulkanRenderer {
         }
         self.outline_width = 0.;
     }
-    fn prepare_scene_damage(&mut self, _: &Region, _: &[Rect], _: bool) {
-        // First slice repaints every local target; no prior target contents
-        // or logical damage fragments are assumed preserved.
+    fn prepare_scene_damage(&mut self, damage: &Region, samples: &[Rect], allow_sparse: bool) {
         self.state.paint_clip = None;
+        let context = self.state.output_context().clone();
+        let Some(recording) = self.recording.as_mut() else {
+            return;
+        };
+        let RecordingTarget::Scanout(slot) = &mut recording.target else {
+            return;
+        };
+        if slot.has_prepared_damage() {
+            // A second native scene pass is not a proof for the first
+            // partial graph. Ordinary single-pass scene preparation is
+            // the only supported repair admission.
+            if slot.preserves_contents() {
+                self.invalidate_frame();
+                self.fail(VulkanError::NotReady("native slot repair prepared twice"));
+            }
+            return;
+        }
+        // An ordinary paint, not prefix sampling or earlier recorded
+        // content production, may use the old image. Other frames keep
+        // the established full pass.
+        let size = slot.image().size();
+        let origin = context.logical_viewport.top_left();
+        let content = if context.native_content_rect.is_empty() {
+            Rect::from(size)
+        } else {
+            context.native_content_rect
+        };
+        let geometry_matches = !context.logical_viewport.is_empty()
+            && context.native_target_size == size
+            && context.scale.is_finite()
+            && context.scale > 0.
+            && context.transform <= 3
+            && recording.origin == PointF::new(f64::from(origin.x), f64::from(origin.y))
+            && recording.content == content
+            && recording.transform == context.transform;
+        let safe = allow_sparse
+            && samples.is_empty()
+            && recording.operations.is_empty()
+            && !recording.native_damage_forced
+            && geometry_matches;
+        let repaint = slot.prepare_damage(&context, damage, safe);
+        let preserve = slot.preserves_contents();
+        apply_slot_repair(recording, &mut self.state, &context, repaint, preserve);
     }
     fn prepare_damage(&mut self, _: &Region, _: &[Rect]) {
-        self.state.paint_clip = None;
+        // Existing retry/overlay callers explicitly request conservative
+        // full repaint; don't later reinterpret that debt as sparse.
+        self.invalidate_frame();
+    }
+    fn repaints(&self, logical: Rect) -> bool {
+        self.recording.as_ref().is_none_or(|recording| {
+            !recording.preserve_current_contents || self.state.draws_into(logical)
+        })
     }
     fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
         texture
@@ -4257,6 +4359,8 @@ impl<'a> NestedGuard<'a> {
             transform,
             texture_content: spec.texture_content,
             scissor: spec.scissor,
+            preserve_current_contents: false,
+            native_damage_forced: false,
             previous: spec.previous,
             publish_sample: spec.publish_sample,
             native_route,
@@ -4805,7 +4909,7 @@ unsafe fn begin_color_pass(
     raw: &ash::Device,
     command: &VulkanCommand,
     view: vk::ImageView,
-    size: Size,
+    render_area: Rect,
     content: Rect,
     scissor: Rect,
     load: vk::AttachmentLoadOp,
@@ -4822,7 +4926,7 @@ unsafe fn begin_color_pass(
             },
         })];
     let rendering = vk::RenderingInfo::default()
-        .render_area(rect2d(Rect::from(size)))
+        .render_area(rect2d(render_area))
         .layer_count(1)
         .color_attachments(&attachment);
     let viewport = [vk::Viewport::default()
@@ -5295,6 +5399,39 @@ fn record_pass(
     let target = recording.target;
     let pipelines = recording.pipelines;
     let size = target.size();
+    let preserve = recording.preserve_current_contents;
+    if matches!(&target, RecordingTarget::Scanout(slot) if slot.preserves_contents() != preserve) {
+        return Err(VulkanError::Invalid(
+            "native LOAD requires exact slot content receipt",
+        ));
+    }
+    if preserve {
+        if recording.scissor.is_empty()
+            || !Rect::from(size).contains_rect(recording.scissor)
+            || matches!(&target, RecordingTarget::Local(local) if local.image.layout() == vk::ImageLayout::UNDEFINED)
+        {
+            return Err(VulkanError::Invalid(
+                "repair of uninitialized or invalid attachment",
+            ));
+        }
+        // A foreign prefix/capture/child could read an old final pixel as
+        // if it were this frame's lower layers. Do not issue this graph.
+        // The driver keeps debt and retries full instead.
+        if recording
+            .operations
+            .iter()
+            .any(|op| !matches!(op, Operation::Draw(_) | Operation::Clear(_)))
+        {
+            return Err(VulkanError::NotReady(
+                "slot repair requires ordinary draw operations",
+            ));
+        }
+    }
+    let render_area = if preserve {
+        recording.scissor
+    } else {
+        Rect::from(size)
+    };
     let count = recording.draws;
     retained.push(pipelines.clone());
     match &target {
@@ -5551,10 +5688,10 @@ fn record_pass(
             raw,
             command,
             view,
-            size,
+            render_area,
             content,
             recording.scissor,
-            if recording.previous.is_some() {
+            if preserve || recording.previous.is_some() {
                 vk::AttachmentLoadOp::LOAD
             } else {
                 vk::AttachmentLoadOp::CLEAR
@@ -5574,7 +5711,7 @@ fn record_pass(
                             },
                         })];
                     let rectangles = [vk::ClearRect::default()
-                        .rect(rect2d(if recording.previous.is_some() {
+                        .rect(rect2d(if preserve || recording.previous.is_some() {
                             recording.scissor
                         } else {
                             Rect::from(size)
@@ -5600,7 +5737,7 @@ fn record_pass(
                         raw,
                         command,
                         view,
-                        size,
+                        render_area,
                         content,
                         recording.scissor,
                         vk::AttachmentLoadOp::LOAD,
@@ -5619,7 +5756,7 @@ fn record_pass(
                         raw,
                         command,
                         view,
-                        size,
+                        render_area,
                         content,
                         recording.scissor,
                         vk::AttachmentLoadOp::LOAD,
@@ -5690,7 +5827,7 @@ fn record_pass(
                         raw,
                         command,
                         view,
-                        size,
+                        render_area,
                         content,
                         recording.scissor,
                         vk::AttachmentLoadOp::LOAD,
@@ -5709,7 +5846,7 @@ fn record_pass(
                         raw,
                         command,
                         view,
-                        size,
+                        render_area,
                         content,
                         recording.scissor,
                         vk::AttachmentLoadOp::LOAD,
@@ -5748,11 +5885,13 @@ fn record_pass(
                                 .max_depth(1.)],
                         );
                     }
-                    raw.cmd_set_scissor(
-                        command.handle(),
-                        0,
-                        &[rect2d(draw.scissor.unwrap_or(recording.scissor))],
-                    );
+                    let draw_scissor = draw.scissor.unwrap_or(recording.scissor);
+                    let draw_scissor = if preserve {
+                        draw_scissor.intersected(recording.scissor)
+                    } else {
+                        draw_scissor
+                    };
+                    raw.cmd_set_scissor(command.handle(), 0, &[rect2d(draw_scissor)]);
                     let pipeline = pipelines.pipeline(draw.program, draw.blend)?;
                     raw.cmd_bind_pipeline(
                         command.handle(),
@@ -7173,6 +7312,104 @@ mod staged_upload_tests {
         });
         (renderer, VulkanTarget::new(device, size).unwrap())
     }
+    #[test]
+    fn actual_native_slot_age_repair_load_keeps_undamaged_pixels() {
+        use crate::backend::drm::vulkan_scanout::NativeDamageHistory;
+
+        let size = Size::new(8, 6);
+        let full = Rect::from(size);
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let (mut renderer, a) = fixture(&device, size);
+        let b = VulkanTarget::new(&device, size).unwrap();
+        let context = renderer.state.output_context().clone();
+        let mut history = NativeDamageHistory::default();
+        let red = Color {
+            r: 1.,
+            ..Color::default()
+        };
+        let green = Color {
+            g: 1.,
+            ..Color::default()
+        };
+        let blue = Color {
+            b: 1.,
+            ..Color::default()
+        };
+        let yellow = Color {
+            r: 1.,
+            g: 1.,
+            ..Color::default()
+        };
+        let white = Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            ..Color::default()
+        };
+        let left = Rect::new(0, 0, 1, 1);
+        let right = Rect::new(7, 5, 1, 1);
+        let changed_green = Rect::new(2, 2, 1, 1);
+        let changed_blue = Rect::new(4, 3, 1, 1);
+        let changed_yellow = Rect::new(5, 3, 1, 1);
+        let mut stamps = [None, None];
+        for (frame, slot, damage, expected_repair) in [
+            (1, 0, full, full),
+            (2, 1, changed_green, full),
+            (3, 0, changed_blue, Rect::new(2, 2, 3, 2)),
+            (4, 1, changed_yellow, Rect::new(4, 3, 2, 1)),
+        ] {
+            let target = if slot == 0 { a.clone() } else { b.clone() };
+            let plan = history.prepare(stamps[slot], &context, &Region::from(damage), size, true);
+            assert_eq!(plan.repaint(), expected_repair);
+            assert_eq!(plan.preserves_contents(), frame >= 3);
+            assert!(renderer.begin_frame(target));
+            // Offscreen storage is not a KMS claim. The separate native
+            // ledger test covers foreign retirement; this uses the actual
+            // Vulkan recording and fence-proven same-image LOAD path.
+            apply_slot_repair(
+                renderer.recording.as_mut().unwrap(),
+                &mut renderer.state,
+                &context,
+                plan.repaint(),
+                plan.preserves_contents(),
+            );
+            renderer.clear(red);
+            if frame >= 3 {
+                assert!(!renderer.repaints(left));
+                assert!(!renderer.repaints(right));
+            }
+            for (since, rect, color) in [
+                (1, left, white),
+                (1, right, yellow),
+                (2, changed_green, green),
+                (3, changed_blue, blue),
+                (4, changed_yellow, yellow),
+            ] {
+                if frame >= since && renderer.repaints(rect) {
+                    renderer.fill_rect(rect, color);
+                }
+            }
+            // Real queue completion must precede the reuse/stamp witness.
+            let pixels = renderer.finish_frame_readback().unwrap();
+            stamps[slot] = history.accepted(plan, stamps[slot]);
+            assert!(stamps[slot].is_some());
+            for y in 0..size.height {
+                for x in 0..size.width {
+                    let expected = match (x, y) {
+                        (0, 0) => 0xffffffff,
+                        (7, 5) => 0xffffff00,
+                        (2, 2) if frame >= 2 => 0xff00ff00,
+                        (4, 3) if frame >= 3 => 0xff0000ff,
+                        (5, 3) if frame >= 4 => 0xffffff00,
+                        _ => 0xffff0000,
+                    };
+                    assert_eq!(pixels.pixel(x, y), expected, "frame {frame}, {x},{y}");
+                }
+            }
+        }
+        assert!(!device.is_poisoned());
+    }
+
     fn image(texture: &dyn Texture) -> Rc<VulkanImage> {
         texture.downcast_ref::<VulkanTexture>().unwrap().image()
     }

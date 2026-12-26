@@ -583,6 +583,10 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     || req.force_full_repaint
                     || blended
                     || self.force_full_after_direct
+                    // Native slot repair must never preserve contents
+                    // across secure/capture phases. Leave EGL source
+                    // buffer-age policy and repaint ordering unchanged.
+                    || (R::uses_native_readiness() && (req.secure_scanout || !capture_idle))
                 {
                     renderer.invalidate_frame();
                 }

@@ -18,9 +18,12 @@ use super::{
     submitted_frame::CompositedFrameStorage,
 };
 use crate::render::{
+    damage::{BufferDamageHistory, physical_damage_region},
     dmabuf::DmaBufAttributes,
+    output_render_context::OutputRenderContext,
     scanout::ScanoutDeviceId,
     sync_fence::{FenceStatus, SyncFence},
+    texture::Texture,
     vulkan_device::{VulkanCommand, VulkanDevice, VulkanError, VulkanFenceProof, VulkanSubmission},
     vulkan_dmabuf::{ExternalImage, ImageOrigin, InteropError, NativeInterop},
     vulkan_sync_fd::{
@@ -29,7 +32,10 @@ use crate::render::{
     },
 };
 use ash::vk;
-use lawn_toolkit::base::geometry::{Rect, Size};
+use lawn_toolkit::base::{
+    geometry::{Rect, Size},
+    region::Region,
+};
 use smithay::backend::allocator::Modifier;
 use std::{
     any::Any,
@@ -73,6 +79,134 @@ impl std::fmt::Display for ScanoutError {
 impl std::error::Error for ScanoutError {}
 type Result<T> = std::result::Result<T, ScanoutError>;
 
+/// The actual output-local scene generation stored in a slot after a
+/// positively accepted GPU command. This is NOT a reusable-content claim:
+/// the slot's existing GPU and display ledger must also retire the exact
+/// issuing ticket before the content stamp can be consulted again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ContentStamp {
+    epoch: u64,
+    serial: u64,
+}
+
+/// Common buffer-age history, scoped to one native output pool. New scene
+/// damage is recorded separately from repairing an older slot's contents.
+pub(crate) struct NativeDamageHistory {
+    history: BufferDamageHistory,
+    context: Option<OutputRenderContext>,
+    epoch: Option<u64>,
+    serial: u64,
+}
+impl Default for NativeDamageHistory {
+    fn default() -> Self {
+        Self {
+            history: BufferDamageHistory::default(),
+            context: None,
+            epoch: Some(0),
+            serial: 0,
+        }
+    }
+}
+pub(crate) struct NativeRepair {
+    epoch: Option<u64>,
+    before: u64,
+    base: Option<ContentStamp>,
+    damage: Region,
+    repaint: Rect,
+    preserve: bool,
+    safe_contents: bool,
+}
+impl NativeRepair {
+    pub(crate) fn repaint(&self) -> Rect {
+        self.repaint
+    }
+    pub(crate) fn preserves_contents(&self) -> bool {
+        self.preserve
+    }
+}
+impl NativeDamageHistory {
+    pub(crate) fn invalidate(&mut self) {
+        self.history.reset();
+        self.context = None;
+        self.serial = 0;
+        // Never wrap and match an ancient content receipt. Exhaustion
+        // permanently returns this pool to full repaint.
+        self.epoch = self.epoch.and_then(|epoch| epoch.checked_add(1));
+    }
+    pub(crate) fn prepare(
+        &mut self,
+        base: Option<ContentStamp>,
+        ctx: &OutputRenderContext,
+        damage: &Region,
+        size: Size,
+        safe: bool,
+    ) -> NativeRepair {
+        let mut context = ctx.clone();
+        context.frame = 0; // frame token is not a layout or color change
+        if !safe || self.context.as_ref() != Some(&context) || self.serial == u64::MAX {
+            self.invalidate();
+            self.context = Some(context);
+        }
+        let full = Rect::from(size);
+        let damage = if !safe || self.serial == 0 || self.epoch.is_none() {
+            Region::from(full)
+        } else {
+            physical_damage_region(damage, ctx, size)
+        };
+        let age = base
+            .filter(|stamp| Some(stamp.epoch) == self.epoch && safe)
+            .and_then(|stamp| self.serial.checked_sub(stamp.serial))
+            .and_then(|age| age.checked_add(1))
+            .and_then(|age| i32::try_from(age).ok())
+            .unwrap_or(0);
+        let repair = self
+            .history
+            .repair_region(&damage, age, full)
+            .bounding_rect();
+        // This initial native path supports one exact conservative
+        // rectangle, only ordinary scene writes. Empty/unknown history or
+        // a full repair follows the already proven full-render path.
+        let preserve =
+            age > 0 && !repair.is_empty() && repair != full && full.contains_rect(repair);
+        NativeRepair {
+            epoch: self.epoch,
+            before: self.serial,
+            base,
+            damage,
+            repaint: if preserve { repair } else { full },
+            preserve,
+            safe_contents: safe,
+        }
+    }
+    pub(crate) fn current(&self, plan: &NativeRepair, base: Option<ContentStamp>) -> bool {
+        self.epoch == plan.epoch
+            && self.serial == plan.before
+            && (!plan.preserve || (plan.base == base && base.is_some()))
+    }
+    /// Accept only actual queue work; reuse still independently requires
+    /// the issuing slot's GPU fence and display claim to retire.
+    pub(crate) fn accepted(
+        &mut self,
+        plan: NativeRepair,
+        base: Option<ContentStamp>,
+    ) -> Option<ContentStamp> {
+        if !self.current(&plan, base) || !plan.safe_contents {
+            // A forced/secure/effect/capture pass is never the base of
+            // a later partial frame, even when its full image succeeded.
+            self.invalidate();
+            return None;
+        }
+        let epoch = self.epoch?;
+        let Some(serial) = self.serial.checked_add(1) else {
+            self.invalidate();
+            return None;
+        };
+        self.history.presented_region(plan.damage);
+        self.serial = serial;
+        Some(ContentStamp { epoch, serial })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,12 +228,14 @@ enum Phase {
 struct Ledger {
     phase: Phase,
     next: u64,
+    content: Option<ContentStamp>,
 }
 impl Default for Ledger {
     fn default() -> Self {
         Self {
             phase: Phase::Free(ImageOrigin::NewlyAllocated),
             next: 0,
+            content: None,
         }
     }
 }
@@ -343,6 +479,7 @@ pub struct VulkanScanoutPool {
     has_in_fence: bool,
     active: Rc<Cell<bool>>,
     slots: Vec<Rc<Slot>>,
+    damage: Rc<RefCell<NativeDamageHistory>>,
 }
 /// An event-loop snapshot of real outstanding submissions. Pending sync_file
 /// fds may be registered for one-shot readiness. A completion already
@@ -484,6 +621,7 @@ impl VulkanScanoutPool {
                     has_in_fence: plane.properties.id("IN_FENCE_FD") != 0,
                     active,
                     slots,
+                    damage: Rc::new(RefCell::new(NativeDamageHistory::default())),
                 });
             }
         }
@@ -607,6 +745,8 @@ impl VulkanScanoutPool {
                     origin,
                     primary_plane: self.primary_plane,
                     has_in_fence: self.has_in_fence,
+                    damage: self.damage.clone(),
+                    repair: None,
                 }));
             }
         }
@@ -617,6 +757,7 @@ impl VulkanScanoutPool {
     /// Existing KMS leases and issuing submissions retain their own storage.
     pub fn retire(&self) {
         self.active.set(false);
+        self.damage.borrow_mut().invalidate();
     }
 }
 impl Drop for VulkanScanoutPool {
@@ -637,6 +778,8 @@ pub struct RecordingSlot {
     origin: ImageOrigin,
     primary_plane: u32,
     has_in_fence: bool,
+    damage: Rc<RefCell<NativeDamageHistory>>,
+    repair: Option<NativeRepair>,
 }
 impl RecordingSlot {
     pub fn image(&self) -> &Rc<ExternalImage> {
@@ -646,13 +789,53 @@ impl RecordingSlot {
         self.origin
     }
 
+    fn content_base(&self) -> Option<ContentStamp> {
+        // reserve() was possible only after actual GPU and independent
+        // scanout owners retired. Only a FOREIGN re-acquisition can
+        // preserve these exact bytes; newly allocated images cannot LOAD.
+        (self.origin == ImageOrigin::Foreign)
+            .then(|| self.slot.ledger.borrow().content)
+            .flatten()
+    }
+    pub(crate) fn prepare_damage(
+        &mut self,
+        context: &OutputRenderContext,
+        damage: &Region,
+        safe: bool,
+    ) -> Rect {
+        if self.repair.is_none() {
+            self.repair = Some(self.damage.borrow_mut().prepare(
+                self.content_base(),
+                context,
+                damage,
+                self.slot.image.size(),
+                safe,
+            ));
+        }
+        self.repair.as_ref().unwrap().repaint()
+    }
+    pub(crate) fn has_prepared_damage(&self) -> bool {
+        self.repair.is_some()
+    }
+    pub(crate) fn preserves_contents(&self) -> bool {
+        self.repair
+            .as_ref()
+            .is_some_and(NativeRepair::preserves_contents)
+    }
+    pub(crate) fn invalidate_damage(&mut self) {
+        self.damage.borrow_mut().invalidate();
+        self.repair = None;
+    }
+
     /// Own the actual Vulkan submission and signal; do not infer GPU completion
     /// from a queue acceptance, KMS page flip, or dropping the recording token.
     ///
     /// # Safety
     /// `command` belongs to this exact image's logical device and records
     /// correct acquisition (including the `origin`), writes the complete
-    /// current image, and releases ownership to FOREIGN/GENERAL. All sampled
+    /// current image or the admitted repair while preserving every pixel of
+    /// this exact proved old content, and releases ownership to
+    /// FOREIGN/GENERAL. All sampled
     /// client storage and semaphore owners must be retained in `retained`;
     /// `sampled_attrs` must enumerate every sampled FOREIGN storage reservation
     /// (excluding the private target), each source acquire must be valid, and
@@ -660,7 +843,7 @@ impl RecordingSlot {
     /// sampling uses WRITE reservation conflicts for exclusive ownership.
     /// The caller must not independently submit it.
     pub(crate) unsafe fn submit(
-        self,
+        mut self,
         command: VulkanCommand,
         waits: &[vk::SemaphoreSubmitInfo<'_>],
         sampled_attrs: &[&DmaBufAttributes],
@@ -676,6 +859,16 @@ impl RecordingSlot {
         }
         if !Rc::ptr_eq(command.device(), device) {
             return Err(ScanoutError::Invalid("wrong Vulkan command device"));
+        }
+        let base = self.content_base();
+        if self
+            .repair
+            .as_ref()
+            .is_some_and(|repair| !self.damage.borrow().current(repair, base))
+        {
+            // An invalidated repair must never enter the queue; the source
+            // renderer/driver can retry on fresh full damage.
+            return Err(VulkanError::NotReady("native repair content receipt changed").into());
         }
         let completion = CompletionSemaphore::new(device)?;
         retained.push(self.slot.image.clone());
@@ -713,6 +906,18 @@ impl RecordingSlot {
             submission: actual,
             wake: None,
         }));
+        // Stamp this actual accepted composition only after the issuing
+        // owner is retained. The ledger still independently withholds slot
+        // reuse until actual GPU and display completion.
+        let content = if let Some(repair) = self.repair.take() {
+            self.damage.borrow_mut().accepted(repair, base)
+        } else {
+            // Modeset fills or other non-scene work provide no damage
+            // history; do not pretend they are the current scene.
+            self.damage.borrow_mut().invalidate();
+            None
+        };
+        self.slot.ledger.borrow_mut().content = content;
         // This pure owner-thread callback publishes only the exact local
         // queue-ordered layouts/CPU upload receipts. The submitted resource
         // owner is now retained; exporting a display fence may still fail.
@@ -954,6 +1159,84 @@ impl IssuedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_slot_damage_reuses_only_exact_retired_content_and_current_history() {
+        let size = Size::new(8, 6);
+        let full = Rect::from(size);
+        let context = OutputRenderContext {
+            output_id: "one-pool".into(),
+            logical_viewport: full,
+            native_target_size: size,
+            ..Default::default()
+        };
+        let mut history = NativeDamageHistory::default();
+        let (mut a, mut b) = (Ledger::default(), Ledger::default());
+        let (a1, origin) = a.reserve().unwrap();
+        assert_eq!(origin, ImageOrigin::NewlyAllocated);
+        let first = history.prepare(None, &context, &Region::from(full), size, true);
+        assert!(!first.preserves_contents());
+        assert!(a.start_issue(a1) && a.issued(a1));
+        a.content = history.accepted(first, None);
+        assert!(a.content.is_some());
+        // Accepted queue work alone cannot grant reuse. Neither independent
+        // retirement by itself grants it either.
+        assert!(a.reserve().is_none());
+        a.release_display(a1);
+        assert!(a.reserve().is_none());
+        assert!(a.gpu_completed(a1));
+
+        let (b1, origin) = b.reserve().unwrap();
+        assert_eq!(origin, ImageOrigin::NewlyAllocated);
+        let delta = Rect::new(2, 2, 1, 1);
+        let second = history.prepare(None, &context, &Region::from(delta), size, true);
+        assert_eq!(second.repaint(), full);
+        assert!(!second.preserves_contents());
+        assert!(b.start_issue(b1) && b.issued(b1));
+        b.content = history.accepted(second, None);
+        assert!(b.gpu_completed(b1));
+        assert!(b.reserve().is_none());
+        b.release_display(b1);
+
+        let (a2, origin) = a.reserve().unwrap();
+        assert_eq!(origin, ImageOrigin::Foreign);
+        let change = Region::from(Rect::new(4, 3, 1, 1));
+        let repair = history.prepare(a.content, &context, &change, size, true);
+        assert!(repair.preserves_contents());
+        assert_eq!(repair.repaint(), Rect::new(2, 2, 3, 2));
+        // Unissued cancellation leaves the exact earlier contents and
+        // history intact. A later layout invalidation revokes the receipt.
+        let stamp = a.content;
+        a.cancel_recording(a2);
+        assert_eq!(a.content, stamp);
+        let (a3, origin) = a.reserve().unwrap();
+        assert_eq!(origin, ImageOrigin::Foreign);
+        let retry = history.prepare(a.content, &context, &change, size, true);
+        assert!(retry.preserves_contents());
+        assert_eq!(retry.repaint(), repair.repaint());
+        let moved = OutputRenderContext {
+            logical_viewport: Rect::new(20, 0, size.width, size.height),
+            ..context.clone()
+        };
+        let full_after_layout = history.prepare(a.content, &moved, &change, size, true);
+        assert!(!history.current(&retry, a.content));
+        assert!(!full_after_layout.preserves_contents());
+        assert_eq!(full_after_layout.repaint(), full);
+        // A forced/protected frame cannot be the reusable base of a later
+        // ordinary frame even if the old GPU contents really existed.
+        let protected = history.prepare(a.content, &moved, &change, size, false);
+        assert!(a.start_issue(a3) && a.issued(a3));
+        a.content = history.accepted(protected, a.content);
+        assert!(a.content.is_none());
+        assert!(a.gpu_completed(a3));
+        a.release_display(a3);
+        let (b2, _) = b.reserve().unwrap();
+        let after_secure = history.prepare(b.content, &moved, &change, size, true);
+        assert!(!after_secure.preserves_contents());
+        assert!(b.start_issue(b2));
+        b.quarantine(b2);
+        assert!(b.reserve().is_none());
+    }
+
     #[test]
     fn pending_output_never_omits_native_fence_or_uses_no_fence_plane() {
         assert_eq!(
