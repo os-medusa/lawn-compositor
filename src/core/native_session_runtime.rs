@@ -400,6 +400,22 @@ impl NativeSessionRuntime {
             .set(self.topology_epoch.get().wrapping_add(1));
         self.outputs_invalidated.emit(());
     }
+    /// Prime a scene frame on the current heads, including hotplug replacements.
+    /// Unlike the old source boost hint, a gesture is not evidence of missed
+    /// GPU deadlines and never grants a performance-profile boost.
+    pub(crate) fn warm_up_gesture_outputs(&self) {
+        if self.is_stopped()
+            || !self.context.seat.is_active()
+            || !self.context.session.seat_active()
+            || self.context.session.is_blocked()
+            || self.context.session.is_sleeping()
+        {
+            return;
+        }
+        for head in self.outputs.heads() {
+            head.output.runtime.warm_up();
+        }
+    }
     pub fn has_native_input(&self) -> bool {
         self.context.input_backend.is_some()
     }

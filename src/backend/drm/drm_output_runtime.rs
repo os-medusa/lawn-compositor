@@ -95,6 +95,7 @@ struct Inner {
     pending_render_fault: RefCell<Option<String>>,
     render_prepare_hook: Cell<Option<u64>>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
+    warm_up_pending: Cell<bool>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
     color_changes: RefCell<VecDeque<ColorTransform>>,
     cursor_changes: RefCell<VecDeque<CursorChange>>,
@@ -507,6 +508,9 @@ impl Inner {
             if self.compositor_change_pending.replace(false) {
                 driver.note_compositor_change();
             }
+            if self.warm_up_pending.replace(false) && !self.fatal_render.get() {
+                driver.warm_up();
+            }
             let requests = std::mem::take(&mut *self.pending_requests.borrow_mut());
             if self.native_readiness
                 && !requests.is_empty()
@@ -593,6 +597,7 @@ impl Inner {
                 && !self.wakeup_due.get()
                 && !self.compositor_change_pending.get()
                 && !self.configuration_release_pending.get()
+                && !self.warm_up_pending.get()
                 && self.pending_requests.borrow().is_empty()
                 && self.secure_changes.borrow().is_empty()
                 && self.color_changes.borrow().is_empty()
@@ -707,6 +712,7 @@ impl DrmOutputRuntime {
             pending_render_fault: RefCell::default(),
             render_prepare_hook: Cell::new(None),
             pending_requests: RefCell::default(),
+            warm_up_pending: Cell::new(false),
             secure_changes: RefCell::default(),
             color_changes: RefCell::default(),
             cursor_changes: RefCell::default(),
@@ -795,6 +801,12 @@ impl DrmOutputRuntime {
         drop(driver);
         self.0.service();
         Ok(result && self.0.renderer_issue.get())
+    }
+    pub fn warm_up(&self) {
+        // A gesture callback may run inside an output callback. Drain one
+        // forced warm-up after the current driver borrow, like a scene request.
+        self.0.warm_up_pending.set(true);
+        self.0.service();
     }
     pub fn schedule_scene_change(&self, compositor_change: bool) {
         if compositor_change {

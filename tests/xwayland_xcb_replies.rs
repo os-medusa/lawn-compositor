@@ -841,6 +841,7 @@ fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions()
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveCase {
     Success,
+    SelectiveDuringDiscovery,
     PasswordHint,
     Refused,
 }
@@ -869,6 +870,8 @@ fn native_manager_save(case: SaveCase) {
             names.insert(n.to_vec(), 101 + i as u32);
         }
         names.insert(b"x-kde-passwordManagerHint".to_vec(), 205);
+        names.insert(b"application/other-format".to_vec(), 206);
+        let mut held_discovery = None;
         let mut offered = false;
         let mut require_save = false;
         let mut save_sent = false;
@@ -925,14 +928,25 @@ fn native_manager_save(case: SaveCase) {
                     );
                 }
                 GET_INPUT_FOCUS_REQUEST => {
-                    write_msg(&mut peer, reply(seq, 1));
+                    if case == SaveCase::SelectiveDuringDiscovery && require_save && !save_sent {
+                        // The owner asks us to persist a subset while its TARGETS
+                        // are resolving. Hold the import barrier until we see the
+                        // manager's property read, then reply in X request order.
+                        held_discovery = Some(seq);
+                    } else {
+                        write_msg(&mut peer, reply(seq, 1));
+                    }
                     if require_save && !save_sent {
                         save_sent = true;
                         write_msg(
                             &mut peer,
                             SelectionRequestEvent {
                                 response_type: SELECTION_REQUEST_EVENT,
-                                sequence: seq,
+                                sequence: if held_discovery.is_some() {
+                                    seq.wrapping_sub(1)
+                                } else {
+                                    seq
+                                },
                                 time: 210,
                                 owner: win,
                                 requestor: 410,
@@ -1041,6 +1055,9 @@ fn native_manager_save(case: SaveCase) {
                 GET_PROPERTY_REQUEST => {
                     let w = word(&r, 4);
                     let prop = word(&r, 8);
+                    if w == 410 && case == SaveCase::SelectiveDuringDiscovery {
+                        write_msg(&mut peer, reply(held_discovery.take().unwrap(), 1));
+                    }
                     let mut make = |ty: u32, format: u8, data: Vec<u8>| {
                         let count = data.len() * 8 / format as usize;
                         write_msg(
@@ -1067,13 +1084,19 @@ fn native_manager_save(case: SaveCase) {
                         if case == SaveCase::PasswordHint {
                             list.push(205);
                         }
+                        if case == SaveCase::SelectiveDuringDiscovery {
+                            list.push(206);
+                        }
                         make(
                             AtomEnum::ATOM.into(),
                             32,
                             list.into_iter().flat_map(u32::to_ne_bytes).collect(),
                         );
                     } else {
-                        assert!(case == SaveCase::Success);
+                        assert!(matches!(
+                            case,
+                            SaveCase::Success | SaveCase::SelectiveDuringDiscovery
+                        ));
                         make(a.utf8, 8, b"persisted UTF-8".to_vec());
                     }
                 }
@@ -1101,7 +1124,10 @@ fn native_manager_save(case: SaveCase) {
                         (410, a.clipboard_manager, a.save_targets)
                     );
                     let ok = word(&r, 32) == 280;
-                    assert_eq!(ok, case == SaveCase::Success);
+                    assert_eq!(
+                        ok,
+                        matches!(case, SaveCase::Success | SaveCase::SelectiveDuringDiscovery)
+                    );
                     assert_eq!(
                         clipboard_owned, ok,
                         "SAVE_TARGETS ack must follow X ownership"
@@ -1143,8 +1169,9 @@ fn native_manager_save(case: SaveCase) {
         thread::yield_now();
     }
     assert!(bridge.window() != 0);
-    if case == SaveCase::Success {
+    if matches!(case, SaveCase::Success | SaveCase::SelectiveDuringDiscovery) {
         let source = ctl.source().unwrap();
+        assert!(!source.supports(b"application/other-format"));
         for mime in [
             b"text/plain".as_slice(),
             b"text/plain;charset=UTF-8",
@@ -1172,6 +1199,10 @@ fn native_manager_save(case: SaveCase) {
 #[test]
 fn native_manager_acknowledges_saved_aliases_only_after_selection_ownership() {
     native_manager_save(SaveCase::Success);
+}
+#[test]
+fn native_manager_waits_for_requested_targets_during_owner_discovery() {
+    native_manager_save(SaveCase::SelectiveDuringDiscovery);
 }
 #[test]
 fn native_manager_rejects_failed_conversion_and_password_hints() {

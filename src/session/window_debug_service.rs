@@ -5,7 +5,8 @@ use crate::{
     compositor::sub_surface::SurfaceHierarchy,
     ipc::local_dispatch::{LocalEndpoint, LocalProxy},
     scene::{node::NodeView, surface_node::SurfaceNode, window_animation::WindowAnimation},
-    wm::{window::Window, window_manager::WindowManager},
+    wayland::privileged_client::ShellComponent,
+    wm::{types::WindowRole, window::Window, window_manager::WindowManager},
 };
 use lawn_toolkit::base::{
     dbus::{Connection, Object},
@@ -15,6 +16,7 @@ use lawn_toolkit::base::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     os::unix::fs::MetadataExt,
     path::Path,
     rc::Rc,
@@ -25,6 +27,7 @@ pub const SERVICE: &str = "org.cutefish.WindowDebug1";
 pub const PATH: &str = "/org/cutefish/WindowDebug1";
 const INPUT_GATE: &str = "/etc/cutefish/window-debug-input";
 type Stats = Rc<dyn Fn() -> Vec<String>>;
+type SupervisedLayers = Rc<dyn Fn() -> BTreeMap<u64, ShellComponent>>;
 /// Optional owner-provided callbacks; neither construction nor registration
 /// installs an input source. Real input requires the administrator's switch.
 pub trait DebugInput {
@@ -147,6 +150,7 @@ pub struct WindowDebugService {
     window_read_admission: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     output_stats: RefCell<Option<Stats>>,
     memory_stats: RefCell<Option<Stats>>,
+    supervised_layers: RefCell<Option<SupervisedLayers>>,
 }
 impl WindowDebugService {
     pub fn new(ev: &EventLoop, manager: Rc<WindowManager>, bus: Option<Connection>) -> Rc<Self> {
@@ -160,6 +164,7 @@ impl WindowDebugService {
             window_read_admission: Default::default(),
             output_stats: RefCell::default(),
             memory_stats: RefCell::default(),
+            supervised_layers: RefCell::default(),
         });
         this.endpoint
             .replace(Some(LocalEndpoint::register(&this, ev)));
@@ -198,9 +203,37 @@ impl WindowDebugService {
             .as_ref()
             .is_none_or(|admit| admit())
     }
+    pub(crate) fn set_supervised_layers(&self, layers: SupervisedLayers) {
+        self.supervised_layers.replace(Some(layers));
+    }
     pub fn list_windows(&self) -> String {
-        let mut windows =
-            Value::Array(self.manager.windows().iter().map(|w| describe(w)).collect());
+        let roles = if self.can_read_windows() {
+            self.supervised_layers
+                .borrow()
+                .clone()
+                .map_or_else(BTreeMap::new, |layers| layers())
+        } else {
+            BTreeMap::new()
+        };
+        let mut windows = Value::Array(
+            self.manager
+                .windows()
+                .iter()
+                .map(|w| {
+                    let mut value = describe(w);
+                    if w.role() == WindowRole::Layer
+                        && let Some(role) = roles.get(&w.id())
+                    {
+                        let name = match role {
+                            ShellComponent::Panel => "Panel",
+                            ShellComponent::Dock => "Dock",
+                        };
+                        value.insert("supervisedShell".into(), Value::String(name.into()));
+                    }
+                    value
+                })
+                .collect(),
+        );
         sorted(&mut windows);
         windows.serialize(true)
     }

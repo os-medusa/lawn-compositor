@@ -51,11 +51,12 @@ pub struct ClipboardPicker {
     this: Weak<Self>,
     dispatcher: SurfaceDispatcher,
     manager: Rc<WindowManager>,
-    window: RefCell<ShellWindowSurface>,
+    window: Rc<RefCell<ShellWindowSurface>>,
     id: SurfaceId,
     pub state: Rc<PickerState>,
     had_keyboard: Cell<bool>,
     glass_dark: Cell<Option<bool>>,
+    pending_painted_dark: Cell<Option<bool>>,
     theme: Rc<dyn Fn() -> Theme>,
     seat_observer: Cell<Option<SeatObserverId>>,
     manager_observer: Cell<Option<ManagerObserverId>>,
@@ -82,11 +83,12 @@ impl ClipboardPicker {
             this: w.clone(),
             dispatcher,
             manager: manager.clone(),
-            window: RefCell::new(window),
+            window: Rc::new(RefCell::new(window)),
             id,
             state: PickerState::new(history.clone()),
             had_keyboard: Default::default(),
             glass_dark: Default::default(),
+            pending_painted_dark: Default::default(),
             theme,
             seat_observer: Default::default(),
             manager_observer: Default::default(),
@@ -105,18 +107,24 @@ impl ClipboardPicker {
         let weak = picker.this.clone();
         *history.toggle_picker.borrow_mut() = Some(Rc::new(move || {
             if let Some(p) = weak.upgrade() {
+                let Some(epoch) = p.state.history().admission_epoch() else {
+                    return;
+                };
                 let weak = p.this.clone();
                 p.dispatcher.mutate_when_idle(move |t| {
-                    if let Some(p) = weak.upgrade() {
+                    if let Some(p) = weak
+                        .upgrade()
+                        .filter(|p| p.state.history().admitted_at(epoch))
+                    {
                         p.toggle(t);
                     }
                 });
             }
         }));
         let weak = Rc::downgrade(&manager);
-        *history.send_paste.borrow_mut() = Some(Rc::new(move || {
+        *history.send_paste.borrow_mut() = Some(Rc::new(move |valid| {
             if let Some(m) = weak.upgrade() {
-                m.send_paste();
+                m.send_paste_guarded(valid);
             }
         }));
         let obs: Rc<dyn WindowManagerObserver> = picker.clone();
@@ -133,7 +141,7 @@ impl ClipboardPicker {
     pub fn is_open(&self) -> bool {
         self.window.borrow().shown()
     }
-    pub fn window(&self) -> &RefCell<ShellWindowSurface> {
+    pub fn window(&self) -> &Rc<RefCell<ShellWindowSurface>> {
         &self.window
     }
     pub fn surface(&self) -> SurfaceId {
@@ -151,9 +159,11 @@ impl ClipboardPicker {
         self.window.borrow_mut().set_geometry(t, self.geometry());
     }
     pub fn apply_glass(&self, t: &mut SurfaceHierarchy) {
+        self.apply_glass_for_dark(t, (self.theme)().dark_mode);
+    }
+    fn apply_glass_for_dark(&self, t: &mut SurfaceHierarchy, dark: bool) {
         let scale = self.window.borrow().embedded_window().borrow().scale();
         self.state.set_scale(scale);
-        let dark = (self.theme)().dark_mode;
         if self.glass_dark.replace(Some(dark)) == Some(dark) {
             return;
         }
@@ -170,17 +180,41 @@ impl ClipboardPicker {
             Path::default(),
         );
     }
+    /// Source ClipboardPickerView::onPainted. The GPUI paint callback
+    /// supplies its current Toolkit dark mode, avoiding a nested App
+    /// access via the theme provider. Coalesce queued paints and use the
+    /// exact source window, only after the compositor's frame borrow ends.
+    #[cfg(feature = "gpui-content")]
+    pub(super) fn content_painted(&self, dark: bool) {
+        if self.pending_painted_dark.replace(Some(dark)).is_some() {
+            return;
+        }
+        let weak = self.this.clone();
+        self.dispatcher.mutate_when_idle(move |t| {
+            let Some(picker) = weak.upgrade() else {
+                return;
+            };
+            let Some(dark) = picker.pending_painted_dark.take() else {
+                return;
+            };
+            if picker.is_open() {
+                picker.apply_glass_for_dark(t, dark);
+            }
+        });
+    }
     pub fn open(&self, t: &mut SurfaceHierarchy) {
-        if self.is_open() {
+        if self.is_open() || self.state.history().admission_epoch().is_none() {
             return;
         }
         self.had_keyboard.set(false);
+        self.pending_painted_dark.set(None);
         self.place(t);
         self.apply_glass(t);
         self.state.reset_with_theme(&(self.theme)());
         self.window.borrow_mut().show(t);
     }
     pub fn close(&self, t: &mut SurfaceHierarchy) {
+        self.pending_painted_dark.set(None);
         self.had_keyboard.set(false);
         self.window.borrow_mut().hide(t);
     }
@@ -238,6 +272,11 @@ impl Drop for ClipboardPicker {
         self.state.history().close_picker.take();
         self.state.history().toggle_picker.take();
         self.state.history().send_paste.take();
-        self.window.get_mut().set_close_callback(None);
+        // The native host only stores a Weak window. If an in-flight source
+        // callback still borrows it, its close callback already holds Weak<Self>
+        // and cannot revive the destroyed picker.
+        if let Ok(window) = self.window.try_borrow() {
+            window.set_close_callback(None);
+        }
     }
 }

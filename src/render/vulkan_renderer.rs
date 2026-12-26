@@ -38,7 +38,10 @@ use super::{
     },
     vulkan_pipeline::{Blend, DescriptorPool, Pipelines, Program},
     vulkan_shaders as shader,
-    vulkan_sync_fd::{ReservationAccess, reservation_dependencies, validate_dma_buf_fd},
+    vulkan_sync_fd::{
+        CompletionSemaphore, ReservationAccess, attach_reservation_completion,
+        reservation_dependencies, validate_dma_buf_fd,
+    },
 };
 use crate::{
     backend::drm::{
@@ -266,6 +269,7 @@ impl Texture for VulkanImportedTexture {
 }
 enum SampledImage {
     Local(Rc<VulkanImage>),
+    Nearest(Rc<VulkanImage>),
     /// Exact mip image version and actual immutable LOD sampler selected at
     /// draw recording, not the texture wrapper's later mutable LOD hint.
     Mipped {
@@ -277,25 +281,30 @@ enum SampledImage {
 impl SampledImage {
     fn view(&self) -> Option<vk::ImageView> {
         match self {
-            Self::Local(image) | Self::Mipped { image, .. } => Some(image.view()),
+            Self::Local(image) | Self::Nearest(image) | Self::Mipped { image, .. } => {
+                Some(image.view())
+            }
             Self::Foreign(image) => image.sample_view(),
         }
     }
     fn local_image(&self) -> Option<&Rc<VulkanImage>> {
         match self {
-            Self::Local(image) | Self::Mipped { image, .. } => Some(image),
+            Self::Local(image) | Self::Nearest(image) | Self::Mipped { image, .. } => Some(image),
             Self::Foreign(_) => None,
         }
     }
     fn sampler(&self, pipelines: &Pipelines) -> vk::Sampler {
         match self {
             Self::Mipped { sampler, .. } => *sampler,
+            Self::Nearest(_) => pipelines.nearest_sampler(),
             _ => pipelines.sampler(),
         }
     }
     fn retain(&self, owners: &mut Vec<Rc<dyn Any>>) {
         match self {
-            Self::Local(image) | Self::Mipped { image, .. } => owners.push(image.clone()),
+            Self::Local(image) | Self::Nearest(image) | Self::Mipped { image, .. } => {
+                owners.push(image.clone())
+            }
             Self::Foreign(image) => owners.push(image.clone()),
         }
     }
@@ -1635,6 +1644,73 @@ impl VulkanRenderer {
             },
         )
     }
+    /// CaptureRuntime's existing authorized, all-lit-head desk screenshotter
+    /// invokes this only through the configured native output host. Unlike
+    /// public screenshot capture this returns one compositor-owned GPU
+    /// texture for the desk effect, does not read the current scanout image
+    /// or allocate a display slot, and supplies no presentation authority.
+    pub(crate) fn capture_transition_texture(
+        &mut self,
+        mut output: OutputRenderContext,
+        paint: &mut dyn FnMut(&mut Self),
+    ) -> Result<Box<dyn Texture>> {
+        if self.device.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        if self.in_frame() || self.nested_depth != 0 {
+            return Err(VulkanError::Invalid(
+                "desk capture while recording another frame",
+            ));
+        }
+        if output.logical_viewport.is_empty() || output.transform > 3 {
+            return Err(VulkanError::Invalid("desk capture output geometry"));
+        }
+        if output.has_hdr_content
+            || output.color_mode != super::color_description::OutputColorMode::Sdr
+        {
+            return Err(VulkanError::Unsupported("managed desk transition capture"));
+        }
+        // Exact source upright snapshot geometry; use the actual native
+        // content extent, not the monitor overscan margins or swapped axes.
+        let mut size = if output.native_content_rect.is_empty() {
+            output.native_target_size
+        } else {
+            if !Rect::from(output.native_target_size).contains_rect(output.native_content_rect) {
+                return Err(VulkanError::Invalid("desk capture content rectangle"));
+            }
+            output.native_content_rect.size()
+        };
+        if output.transform % 2 != 0 {
+            size = size.transposed();
+        }
+        output.native_target_size = size;
+        output.native_content_rect = Rect::from(size);
+        output.transform = 0;
+        output.frame = 0;
+        let target = VulkanTarget::new(&self.device, size)?;
+        let guard = TransitionGuard::new(self);
+        let r = &mut *guard.isolated.renderer;
+        r.state.set_output_context(output);
+        r.state
+            .set_source_color_description(ColorDescription::default());
+        r.state.capturing = true;
+        if !r.begin_frame(target) {
+            return Err(r.failure().cloned().unwrap_or(VulkanError::Poisoned));
+        }
+        // Same validated native importer, actual read claim and PRIVATE
+        // root as ordinary scene recording, not a fabricated KMS target.
+        let recording = r.recording.as_mut().expect("began private transition");
+        recording.native_route = true;
+        recording.publish_sample = true;
+        r.clear(TRANSPARENT);
+        paint(r);
+        let recording = r.take_recording()?;
+        // The standalone snapshot must finish before returning to the
+        // input/desk operation. In particular, do not expose an unsubmitted
+        // image or a foreign source claim to a later frame transaction.
+        let image = execute_transition(&r.device, recording)?;
+        Ok(VulkanTexture::transition(image))
+    }
     /// Internal minimized-window readback only. The painter is deliberately
     /// fixed to one admitted compositor-owned rendered image, not to an
     /// arbitrary scene closure, output framebuffer, foreign surface or
@@ -1857,7 +1933,12 @@ impl VulkanRenderer {
                     }
                 }
             }
-            Ok((SampledImage::Local(image), false))
+            let sample = if local.nearest() {
+                SampledImage::Nearest(image)
+            } else {
+                SampledImage::Local(image)
+            };
+            Ok((sample, false))
         } else if let Some(imported) = texture.downcast_ref::<VulkanImportedTexture>() {
             if !self.recording.as_ref().is_some_and(|recording| {
                 recording
@@ -3082,6 +3163,18 @@ impl VulkanRenderer {
         if self.reject_if_invalid() || target.is_empty() {
             return;
         }
+        let Some(vertices) = self.quad(target, geometry, mapping) else {
+            self.fail(VulkanError::Invalid("texture geometry"));
+            return;
+        };
+        self.record_texture_vertices(texture, vertices.into(), alpha);
+    }
+    fn record_texture_vertices(
+        &mut self,
+        texture: &dyn Texture,
+        mut vertices: VertexBatch,
+        alpha: f32,
+    ) {
         if self.state.source_color_description() != ColorDescription::default() {
             self.unsupported("tagged color-managed texture");
             return;
@@ -3097,17 +3190,17 @@ impl VulkanRenderer {
             self.fail(VulkanError::Invalid("non-finite texture alpha"));
             return;
         }
-        let Some(mut vertices) = self.quad(target, geometry, mapping) else {
-            self.fail(VulkanError::Invalid("texture geometry"));
-            return;
-        };
         if inverted {
-            for vertex in &mut vertices {
+            let slice: &mut [Vertex] = match &mut vertices {
+                VertexBatch::Quad(v) => v,
+                VertexBatch::Mesh(v) => v,
+            };
+            for vertex in slice {
                 vertex[3] = 1. - vertex[3];
             }
         }
         let has_alpha = texture.format().has_alpha() && !texture.metadata().content_opaque.get();
-        self.record_sampled_texture(vertices.into(), image, has_alpha, alpha);
+        self.record_sampled_texture(vertices, image, has_alpha, alpha);
     }
     fn record_sampled_texture(
         &mut self,
@@ -3301,14 +3394,40 @@ impl Renderer for VulkanRenderer {
         rects: &[MappedRect],
         alpha: f32,
     ) {
+        if rects.is_empty() || self.reject_if_invalid() {
+            return;
+        }
+        // Cutefish EglRenderer::drawTextureMappedRects batches 16 *nonempty*
+        // quads in source order. Window decoration shadow slices share one
+        // texture and draw state; do not charge a descriptor/draw per slice.
+        const BATCH: usize = 16;
+        let mut vertices = Vec::with_capacity(rects.len().min(BATCH) * 6);
         for rect in rects {
             let (target, mapping) =
                 self.align_texture_draw(texture.size(), rect.target, &rect.mapping);
-            self.texture_quad(
+            if target.is_empty() {
+                continue;
+            }
+            let Some(quad) = self.quad(target, &AffineTransform::default(), &mapping) else {
+                self.fail(VulkanError::Invalid("texture geometry"));
+                return;
+            };
+            vertices.extend_from_slice(&quad);
+            if vertices.len() == BATCH * 6 {
+                self.record_texture_vertices(
+                    texture,
+                    VertexBatch::Mesh(std::mem::take(&mut vertices).into_boxed_slice()),
+                    alpha,
+                );
+                if self.frame_failed() {
+                    return;
+                }
+            }
+        }
+        if !vertices.is_empty() {
+            self.record_texture_vertices(
                 texture,
-                target,
-                &AffineTransform::default(),
-                &mapping,
+                VertexBatch::Mesh(vertices.into_boxed_slice()),
                 alpha,
             );
         }
@@ -3356,6 +3475,17 @@ impl Renderer for VulkanRenderer {
                 let image = texture.image();
                 image.belongs_to(&self.device) && self.sample_ready(&image)
             })
+    }
+    fn texture_cache_set_ready(&self, set: &super::renderer::TextureSet) -> bool {
+        // An applied SHM upload, a producer in this exact command graph,
+        // or a positively submitted same-device sample may be reused. A
+        // dropped/isolated producer is none of these. In particular, don't
+        // persist failed transient allocation results as an empty shadow.
+        !self.frame_failed()
+            && set
+                .iter()
+                .flatten()
+                .all(|t| self.can_reuse_texture(t.as_ref()))
     }
     fn create_owned_texture(
         &mut self,
@@ -3967,6 +4097,74 @@ struct NestedState {
     suppress_blur: bool,
     reveal_hidden: bool,
 }
+impl NestedState {
+    fn take(renderer: &mut VulkanRenderer) -> Self {
+        Self {
+            output: renderer.state.output_context().clone(),
+            scale: renderer.state.raster_scale(),
+            source: renderer.state.source_color_description(),
+            presentation: renderer.state.presentation_submission.take(),
+            capturing: renderer.state.capturing,
+            backdrop_scope: std::mem::take(&mut renderer.state.backdrop_scope),
+            paint_clip: renderer.state.paint_clip.take(),
+            auth_painted: renderer.state.auth_ui_painted,
+            rounded: renderer.state.rounded_clips().to_vec(),
+            outline: renderer.outline,
+            outline_width: renderer.outline_width,
+            window_corners: renderer.state.window_corners,
+            opacity: renderer.state.opacity_scale,
+            overwrite: renderer.state.overwrite_opaque,
+            suppress_outlines: renderer.state.suppress_window_outlines,
+            suppress_blur: renderer.state.suppress_background_blur,
+            reveal_hidden: renderer.state.reveal_hidden_surfaces,
+        }
+    }
+    fn restore(&mut self, renderer: &mut VulkanRenderer) {
+        renderer.state.set_output_context(self.output.clone());
+        renderer.state.set_raster_scale(self.scale);
+        renderer.state.set_source_color_description(self.source);
+        renderer.state.presentation_submission = self.presentation.take();
+        renderer.state.capturing = self.capturing;
+        renderer.state.backdrop_scope = self.backdrop_scope;
+        renderer.state.paint_clip = self.paint_clip;
+        renderer.state.auth_ui_painted = self.auth_painted;
+        renderer
+            .state
+            .replace_rounded_clips(std::mem::take(&mut self.rounded));
+        renderer.outline = self.outline;
+        renderer.outline_width = self.outline_width;
+        renderer.state.window_corners = self.window_corners;
+        renderer.state.opacity_scale = self.opacity;
+        renderer.state.overwrite_opaque = self.overwrite;
+        renderer.state.suppress_window_outlines = self.suppress_outlines;
+        renderer.state.suppress_background_blur = self.suppress_blur;
+        renderer.state.reveal_hidden_surfaces = self.reveal_hidden;
+    }
+}
+/// Root desk-capture guard; reuse the ordinary nested state snapshot but
+/// keep the actual renderer identity, texture cache and logical device.
+struct TransitionGuard<'a> {
+    isolated: CaptureIsolation<'a>,
+    state: NestedState,
+}
+impl<'a> TransitionGuard<'a> {
+    fn new(renderer: &'a mut VulkanRenderer) -> Self {
+        let state = NestedState::take(renderer);
+        Self {
+            isolated: CaptureIsolation::new(renderer, false),
+            state,
+        }
+    }
+}
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        let renderer = &mut *self.isolated.renderer;
+        if renderer.in_frame() {
+            renderer.cancel_frame();
+        }
+        self.state.restore(renderer);
+    }
+}
 /// Owns the parent recording and renderer state while a child records.
 /// Dropping an aborted/panicking child restores the exact parent and never
 /// promotes its authentication or presentation proof.
@@ -4037,25 +4235,7 @@ impl<'a> NestedGuard<'a> {
                 .push(parent.backdrop_geometry(&renderer.device));
             None
         };
-        let state = NestedState {
-            output: renderer.state.output_context().clone(),
-            scale: renderer.state.raster_scale(),
-            source: renderer.state.source_color_description(),
-            presentation: renderer.state.presentation_submission.take(),
-            capturing: renderer.state.capturing,
-            backdrop_scope: std::mem::take(&mut renderer.state.backdrop_scope),
-            paint_clip: renderer.state.paint_clip.take(),
-            auth_painted: renderer.state.auth_ui_painted,
-            rounded: renderer.state.rounded_clips().to_vec(),
-            outline: renderer.outline,
-            outline_width: renderer.outline_width,
-            window_corners: renderer.state.window_corners,
-            opacity: renderer.state.opacity_scale,
-            overwrite: renderer.state.overwrite_opaque,
-            suppress_outlines: renderer.state.suppress_window_outlines,
-            suppress_blur: renderer.state.suppress_background_blur,
-            reveal_hidden: renderer.state.reveal_hidden_surfaces,
-        };
+        let state = NestedState::take(renderer);
         let transform = spec.output.transform;
         renderer.state.set_output_context(spec.output);
         renderer
@@ -4203,29 +4383,7 @@ impl Drop for NestedGuard<'_> {
         }
         self.renderer.recording = self.parent.take();
         self.renderer.nested_depth -= 1;
-        self.renderer
-            .state
-            .set_output_context(self.state.output.clone());
-        self.renderer.state.set_raster_scale(self.state.scale);
-        self.renderer
-            .state
-            .set_source_color_description(self.state.source);
-        self.renderer.state.presentation_submission = self.state.presentation.take();
-        self.renderer.state.capturing = self.state.capturing;
-        self.renderer.state.backdrop_scope = self.state.backdrop_scope;
-        self.renderer.state.paint_clip = self.state.paint_clip;
-        self.renderer.state.auth_ui_painted = self.state.auth_painted;
-        self.renderer
-            .state
-            .replace_rounded_clips(std::mem::take(&mut self.state.rounded));
-        self.renderer.outline = self.state.outline;
-        self.renderer.outline_width = self.state.outline_width;
-        self.renderer.state.window_corners = self.state.window_corners;
-        self.renderer.state.opacity_scale = self.state.opacity;
-        self.renderer.state.overwrite_opaque = self.state.overwrite;
-        self.renderer.state.suppress_window_outlines = self.state.suppress_outlines;
-        self.renderer.state.suppress_background_blur = self.state.suppress_blur;
-        self.renderer.state.reveal_hidden_surfaces = self.state.reveal_hidden;
+        self.state.restore(self.renderer);
     }
 }
 
@@ -5667,6 +5825,99 @@ fn record_pass(
     }
     Ok(target)
 }
+fn execute_transition(device: &Rc<VulkanDevice>, recording: Recording) -> Result<Rc<VulkanImage>> {
+    if !recording.publish_sample
+        || !recording.prefix_root
+        || !matches!(&recording.target, RecordingTarget::Local(_))
+    {
+        return Err(VulkanError::Invalid(
+            "transition is not a private sample target",
+        ));
+    }
+    let mut pending = Vec::new();
+    for read in &recording.foreign_reads {
+        read.validate(&mut pending)?;
+    }
+    let RecordedCommands {
+        target,
+        command,
+        mut retained,
+        foreign_reads,
+        produced,
+        captures,
+    } = record_commands(device, recording)?;
+    let RecordingTarget::Local(target) = target else {
+        return Err(VulkanError::Invalid("transition target kind"));
+    };
+    if !captures.is_empty() {
+        return Err(VulkanError::Invalid(
+            "nested private delivery in desk transition",
+        ));
+    }
+    // Actual foreign reservation/acquire proof must remain valid immediately
+    // before issuing. This is a separate synchronous PRIVATE command, not
+    // the ordinary scanout slot submission, and never reads a display target.
+    let completion = if foreign_reads.is_empty() {
+        None
+    } else {
+        Some(
+            CompletionSemaphore::new(device)
+                .map_err(|_| VulkanError::Invalid("transition completion semaphore"))?,
+        )
+    };
+    for read in &foreign_reads {
+        read.validate(&mut pending)?;
+    }
+    let mut submission = if let Some(completion) = &completion {
+        retained.push(completion.clone());
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(completion.raw())
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        // SAFETY: recorded graph fully retains the actual imported sample
+        // claims, private attachment, dependencies and fresh binary signal.
+        unsafe { command.submit_with(&[], &signals, retained) }?
+    } else {
+        command.submit(retained)?
+    };
+    // Only actual accepted queue work advances pending CPU versions and
+    // immutable local image layouts. No animation publishes this yet.
+    for image in produced {
+        image.accept_submitted_sample();
+    }
+    let mut bridge_complete = true;
+    if let Some(completion) = &completion {
+        match unsafe { completion.export_submitted() } {
+            Ok(proof) => {
+                for read in &foreign_reads {
+                    for sample in &read.samples {
+                        bridge_complete &= attach_reservation_completion(
+                            sample.attributes(),
+                            ReservationAccess::Write,
+                            &proof,
+                        )
+                        .is_ok();
+                    }
+                }
+            }
+            Err(_) => bridge_complete = false,
+        }
+    }
+    // This is an exceptional, synchronous owner (no scanout slot can
+    // retain the command after return). Use the same bounded proof wait as
+    // the existing synchronous private paths: cold shader compilation on
+    // software Mesa can exceed a normal output/capture-delivery deadline.
+    // Still publish nothing without positive completion. Unproved timeout
+    // or error retains the actual resources via submission quarantine.
+    submission.wait_for_proof()?;
+    if !bridge_complete || device.is_poisoned() {
+        return Err(VulkanError::Invalid(
+            "unproved transition reservation bridge",
+        ));
+    }
+    target.busy.set(false);
+    Ok(target.image.clone())
+}
+
 fn execute(
     device: &Rc<VulkanDevice>,
     recording: Recording,
@@ -5729,6 +5980,187 @@ fn execute(
         readback: buffer,
         complete: false,
     })
+}
+
+#[cfg(test)]
+mod transition_capture_tests {
+    use super::*;
+    use crate::{
+        compositor::{fence_watch::SurfaceDispatcher, shm_pool::ShmPool, surface::SurfaceBuffer},
+        core::main_loop::MainLoop,
+        scene::scene::Scene,
+    };
+
+    fn context(size: Size) -> OutputRenderContext {
+        OutputRenderContext {
+            output_id: "ordinary".into(),
+            logical_viewport: Rect::from(size),
+            native_content_rect: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        }
+    }
+    fn color(r: f32, g: f32, b: f32) -> Color {
+        Color { r, g, b, a: 1. }
+    }
+
+    #[test]
+    fn actual_desk_transition_upright_shm_scene_and_nearest_owned_texture() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let mut renderer = VulkanRenderer::new(device.clone()).unwrap();
+        let prior_context = context(Size::new(24, 12));
+        renderer.set_output_context(prior_context.clone());
+        let target = VulkanTarget::new(&device, prior_context.native_target_size).unwrap();
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(color(1., 0., 1.));
+        renderer.finish_frame_readback().unwrap();
+        let main = MainLoop::new().unwrap();
+        let mut scene = Scene::default();
+        scene.set_background(color(0., 0., 1.));
+        scene.set_size(Size::new(4, 2));
+        let compositor =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let fd = rustix::fs::memfd_create("desk-transition-shm", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let pixels = [0u8, 255, 0, 255].repeat(4);
+        rustix::fs::ftruncate(&fd, pixels.len() as u64).unwrap();
+        assert_eq!(rustix::io::pwrite(&fd, &pixels, 0).unwrap(), pixels.len());
+        let pool = ShmPool::create(fd, pixels.len() as i32).unwrap();
+        let surface_size = Size::new(2, 2);
+        let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+            pool.create_buffer(surface_size, 0, 8, PixelFormat::Bgra8888)
+                .unwrap(),
+        );
+        compositor
+            .mutate(|tree| {
+                let id = tree.create_surface();
+                tree.set_surface_position(id, Point::default());
+                let surface = tree.surface_mut(id).unwrap();
+                surface.attach(Some(&buffer), Point::default());
+                surface.damage_buffer(Rect::from(surface_size));
+                tree.commit(id);
+            })
+            .unwrap();
+
+        // Physical content is rotated with nonzero margins, but the desk
+        // animation receives an upright (4x2) independent local GPU image.
+        let output = OutputRenderContext {
+            output_id: "rotated".into(),
+            logical_viewport: Rect::new(0, 0, 4, 2),
+            native_content_rect: Rect::new(1, 2, 2, 4),
+            native_target_size: Size::new(5, 8),
+            transform: 1,
+            frame: 87,
+            ..Default::default()
+        };
+        let activity = device.queue_activity();
+        let snapshot = renderer
+            .capture_transition_texture(output, &mut |r| {
+                assert!(r.state.capturing);
+                assert_eq!(r.viewport_size(), Size::new(4, 2));
+                assert_eq!(r.state.output_context().transform, 0);
+                assert_eq!(
+                    r.state.output_context().native_content_rect,
+                    Rect::new(0, 0, 4, 2)
+                );
+                assert_eq!(r.state.output_context().frame, 0);
+                assert!(r.state.presentation_submission.is_none());
+                compositor
+                    .mutate(|tree| tree.update_surface_textures(r, None))
+                    .unwrap();
+                scene.render(r);
+            })
+            .expect("actual approved desk capture");
+        assert_eq!(device.queue_activity(), (activity.0 + 1, activity.1 + 1));
+        assert!(buffer.buffer().is_released());
+        assert_eq!(snapshot.size(), Size::new(4, 2));
+        let owned = snapshot.downcast_ref::<VulkanTexture>().unwrap();
+        assert!(owned.nearest() && owned.rendered_target());
+        assert_eq!(
+            owned.image().layout(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(
+            renderer.state.output_context().output_id,
+            prior_context.output_id
+        );
+        assert!(!renderer.state.capturing && !renderer.in_frame());
+        // Sample transition through the production texture pipeline with
+        // magnification, verifying no edge interpolation.
+        assert!(renderer.begin_frame(target));
+        renderer.clear(TRANSPARENT);
+        renderer.draw_texture(snapshot.as_ref(), Rect::new(3, 2, 12, 6), 1.);
+        let image = renderer.finish_frame_readback().unwrap();
+        for y in 0..12 {
+            for x in 0..24 {
+                let expected = if (2..8).contains(&y) && (3..9).contains(&x) {
+                    0xff00ff00
+                } else if (2..8).contains(&y) && (9..15).contains(&x) {
+                    0xff0000ff
+                } else {
+                    0
+                };
+                assert_eq!(image.pixel(x, y), expected, "desk capture pixel {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_or_busy_desk_capture_cannot_submit_and_restores_original_state() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let mut renderer = VulkanRenderer::new(device.clone()).unwrap();
+        let context = context(Size::new(8, 6));
+        renderer.set_output_context(context.clone());
+        let target = VulkanTarget::new(&device, context.native_target_size).unwrap();
+        assert!(renderer.begin_frame(target.clone()));
+        assert!(
+            renderer
+                .capture_transition_texture(context.clone(), &mut |_| panic!("busy painter"))
+                .is_err()
+        );
+        assert!(renderer.in_frame());
+        renderer.cancel_frame();
+
+        renderer.state.presentation_submission = Some(PresentationSubmission::default());
+        renderer.state.auth_ui_painted = true;
+        renderer.state.backdrop_scope = 42;
+        renderer.state.paint_clip = Some(Rect::new(2, 3, 1, 1));
+        renderer.state.set_raster_scale(1.5);
+        let activity = device.queue_activity();
+        assert!(
+            renderer
+                .capture_transition_texture(context.clone(), &mut |r| {
+                    assert!(r.state.presentation_submission.is_none());
+                    assert!(!r.state.auth_ui_painted);
+                    r.fill_rect(Rect::new(0, 0, 8, 6), color(1., 0., 0.));
+                    r.fail_frame(); // captures must fail closed, independent of output
+                })
+                .is_err()
+        );
+        assert!(!renderer.in_frame() && !renderer.frame_failed());
+        assert!(renderer.state.auth_ui_painted);
+        assert!(renderer.state.presentation_submission.is_some());
+        assert_eq!(renderer.state.backdrop_scope, 42);
+        assert_eq!(renderer.state.paint_clip, Some(Rect::new(2, 3, 1, 1)));
+        assert_eq!(renderer.state.raster_scale(), 1.5);
+        assert_eq!(device.queue_activity(), activity);
+
+        // Explicit cancellation is also not an issued capture.
+        assert!(
+            renderer
+                .capture_transition_texture(context.clone(), &mut |r| r.cancel_frame())
+                .is_err()
+        );
+        assert_eq!(device.queue_activity(), activity);
+        assert!(!renderer.in_frame() && !renderer.frame_failed());
+        renderer.set_output_context(context);
+        assert!(renderer.begin_frame(target));
+        renderer.clear(color(0., 1., 0.));
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().pixel(0, 0),
+            0xff00ff00
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6043,6 +6475,170 @@ mod import_alias_tests {
         drop(same);
         assert!(cache.lookup(alias, incompatible).unwrap().is_none());
         assert!(cache.entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mapped_batch_tests {
+    use super::*;
+    use crate::decoration::{
+        raster::Corners,
+        shadow::{ShadowGeometry, ShadowLayer, paint_shadow},
+    };
+
+    fn fixture(size: Size) -> (VulkanRenderer, Rc<VulkanTarget>) {
+        let device = VulkanDevice::open_offscreen().expect("real Vulkan ICD");
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut renderer = VulkanRenderer::new(device).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        (renderer, target)
+    }
+
+    #[test]
+    fn actual_mapped_batches_preserve_order_mapping_alpha_and_empty_slices() {
+        let (mut renderer, target) = fixture(Size::new(24, 12));
+        let texture = renderer
+            .create_owned_texture(
+                Size::new(2, 1),
+                &[128, 0, 0, 128, 0, 64, 0, 64],
+                8,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap();
+        let mut rects = Vec::new();
+        for i in 0..33 {
+            // Interleave empties, overlap adjacent primaries, include fractional
+            // geometry and alternate UV selection: order matters for source-over.
+            rects.push(MappedRect {
+                target: RectF::default(),
+                mapping: AffineTransform::default(),
+            });
+            rects.push(MappedRect {
+                target: RectF::new((i % 10) as f64 + 0.25, (i / 10) as f64 + 1.5, 9., 5.),
+                mapping: AffineTransform::new(
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    if i % 2 == 0 { 0.25 } else { 0.75 },
+                    0.5,
+                ),
+            });
+        }
+        let geometry = AffineTransform::default();
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(TRANSPARENT);
+        let size = texture.size();
+        for rect in &rects {
+            let (aligned, mapping) = renderer.align_texture_draw(size, rect.target, &rect.mapping);
+            renderer.texture_quad(texture.as_ref(), aligned, &geometry, &mapping, 0.75);
+        }
+        assert_eq!(renderer.recording.as_ref().unwrap().draws, 33);
+        let reference = renderer.finish_frame_readback().unwrap();
+        assert!(renderer.begin_frame(target));
+        renderer.clear(TRANSPARENT);
+        renderer.draw_texture_mapped_rects(texture.as_ref(), &rects, 0.75);
+        let frame = renderer.recording.as_ref().unwrap();
+        let counts: Vec<_> = frame
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                Operation::Draw(draw) => Some(draw.vertices.as_slice().len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [96, 96, 6]); // 16+16+1 nonempty quads
+        assert_eq!(frame.draws, 3);
+        assert_eq!(renderer.total_vertices, 33 * 6);
+        drop(texture); // exact sampled image retained by the recorded draws
+        let actual = renderer.finish_frame_readback().unwrap();
+        assert_eq!(actual.bits(), reference.bits());
+        assert_ne!(actual.pixel(7, 4), 0);
+        assert_eq!(actual.pixel(23, 11), 0);
+    }
+
+    #[test]
+    fn actual_window_shadow_submits_eight_mapped_slices_as_one_draw() {
+        let (mut renderer, target) = fixture(Size::new(80, 64));
+        let g = ShadowGeometry::new(
+            Size::new(48, 32),
+            4,
+            [
+                ShadowLayer {
+                    sigma: 2.,
+                    offset: Point::new(0, 2),
+                    opacity: 0.8,
+                },
+                ShadowLayer::default(),
+                ShadowLayer::default(),
+            ],
+            1,
+            Corners::all(),
+            Path::new(),
+        );
+        assert!(renderer.begin_frame(target));
+        renderer.clear(TRANSPARENT);
+        paint_shadow(&mut renderer, &g, Point::new(16, 12), 1., PointF::default());
+        let frame = renderer.recording.as_ref().unwrap();
+        let counts: Vec<_> = frame
+            .operations
+            .iter()
+            .filter_map(|op| match op {
+                Operation::Draw(draw) => Some(draw.vertices.as_slice().len()),
+                _ => None,
+            })
+            .collect();
+        // Excludes nested passes which produce the real native shadow texture.
+        assert_eq!(counts, [8 * 6]);
+        let rendered = renderer.finish_frame_readback().unwrap();
+        assert_eq!(rendered.pixel(40, 28), 0); // nine-slice omits window interior
+        assert!(rendered.pixel(40, 45) >> 24 > 0); // below original window
+    }
+    #[test]
+    fn actual_cancelled_shadow_cache_rebuilds_only_unissued_producer() {
+        let (mut renderer, target) = fixture(Size::new(80, 64));
+        let g = ShadowGeometry::new(
+            Size::new(48, 32),
+            4,
+            [
+                ShadowLayer {
+                    sigma: 2.,
+                    offset: Point::new(0, 2),
+                    opacity: 0.8,
+                },
+                ShadowLayer::default(),
+                ShadowLayer::default(),
+            ],
+            1,
+            Corners::all(),
+            Path::new(),
+        );
+        let paint = |r: &mut VulkanRenderer| {
+            r.clear(TRANSPARENT);
+            paint_shadow(r, &g, Point::new(16, 12), 1., PointF::default());
+            assert!(!r.frame_failed());
+        };
+        assert!(renderer.begin_frame(target.clone()));
+        paint(&mut renderer);
+        assert_eq!(renderer.state.texture_cache_misses(), 1);
+        renderer.cancel_frame(); // No GPU submission, but key and VkImage still cached.
+        assert!(renderer.begin_frame(target.clone()));
+        paint(&mut renderer);
+        assert_eq!(renderer.state.texture_cache_misses(), 2);
+        let regenerated = renderer.finish_frame_readback().unwrap();
+        assert!(regenerated.pixel(40, 45) >> 24 > 0);
+        assert!(renderer.begin_frame(target));
+        paint(&mut renderer);
+        assert_eq!(renderer.state.texture_cache_misses(), 2); // accepted producer is reused
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().bits(),
+            regenerated.bits()
+        );
     }
 }
 

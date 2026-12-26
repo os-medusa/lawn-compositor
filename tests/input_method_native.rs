@@ -1146,3 +1146,628 @@ fn embedded_shell_text_input_reuses_toolkit_state_and_native_relay() {
     it.send(ImeCommand::Exit).unwrap();
     worker.join().unwrap();
 }
+
+#[test]
+fn native_shell_keyboard_uses_delivered_seat_and_one_ime_relay() {
+    use lawn_compositor::{
+        compositor::sub_surface::SurfaceId,
+        input::{
+            input_manager::InputManager,
+            types::{KeyboardModifierLayout, ShortcutConvention},
+        },
+        session::{session_controller::SessionController, session_state::SessionState},
+        shell::{
+            shell_keyboard::{ShellKeyboard, ShellKeyboardWindow},
+            shell_text_input::ShellTextWindow,
+            shell_window_surface::ShellWindowSurface,
+        },
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    use lawn_toolkit::ui::{
+        embedded_host::EmbeddedHost,
+        embedded_window::EmbeddedWindow,
+        event::{
+            CONTROL_MODIFIER, KeyEvent, SHIFT_MODIFIER, SUPER_MODIFIER, TextInputEvent,
+            TextInputState,
+        },
+    };
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct ToolkitTextNotifications(Vec<Option<TextInputState>>);
+    impl EmbeddedHost for ToolkitTextNotifications {
+        type DragSource = ();
+        fn text_input_changed(
+            &mut self,
+            _: &EmbeddedWindow,
+            state: Option<&TextInputState>,
+            _: bool,
+        ) {
+            self.0.push(state.cloned());
+        }
+    }
+
+    // The fixture records at the explicit GPUI host callback boundary. The
+    // surface, Toolkit focus state, Seat keyboard and IME transport are real.
+    struct HostWindow {
+        id: SurfaceId,
+        embedded: Rc<RefCell<EmbeddedWindow>>,
+        focuses: RefCell<Vec<bool>>,
+        modifiers: RefCell<Vec<(u32, bool)>>,
+        text_notifications: RefCell<ToolkitTextNotifications>,
+        keys: RefCell<Vec<(KeyEvent, bool)>>,
+        edits: RefCell<Vec<TextInputEvent>>,
+        #[cfg(feature = "gpui-content")]
+        seat: Rc<Seat>,
+        #[cfg(feature = "gpui-content")]
+        platform_inputs: RefCell<Vec<gpui::PlatformInput>>,
+    }
+    impl ShellTextWindow for HostWindow {
+        fn surface(&self) -> SurfaceId {
+            self.id
+        }
+        fn text_input(&self, event: TextInputEvent) {
+            self.edits.borrow_mut().push(event);
+        }
+    }
+    impl ShellKeyboardWindow for HostWindow {
+        fn embedded_window(&self) -> &Rc<RefCell<EmbeddedWindow>> {
+            &self.embedded
+        }
+        fn keyboard_focus_changed(&self, focused: bool) {
+            self.embedded
+                .borrow_mut()
+                .set_keyboard_focus(&mut *self.text_notifications.borrow_mut(), focused);
+            self.focuses.borrow_mut().push(focused);
+        }
+        fn keyboard_modifiers_changed(&self, modifiers: u32, capslock: bool) {
+            self.modifiers.borrow_mut().push((modifiers, capslock));
+            #[cfg(feature = "gpui-content")]
+            self.platform_inputs.borrow_mut().push(
+                lawn_compositor::toolkit::gpui_input::modifiers_input(modifiers, capslock),
+            );
+        }
+        fn key(&self, event: KeyEvent, pressed: bool) {
+            #[cfg(feature = "gpui-content")]
+            {
+                let mapped = {
+                    let tracker = self.seat.client_xkb_tracker();
+                    lawn_compositor::toolkit::gpui_input::keyboard_input(&event, pressed, &tracker)
+                };
+                if let Some(input) = mapped {
+                    self.platform_inputs.borrow_mut().push(input);
+                }
+            }
+            self.keys.borrow_mut().push((event, pressed));
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    assert!(seat.set_keyboard_layout("us"));
+    seat.set_key_repeat_settings(KeyRepeatSettings {
+        enabled: false,
+        ..Default::default()
+    });
+    let session = SessionController::new(None, None, SessionState::Active);
+    seat.set_session_gate(Some(session.clone()));
+    let manager = WindowManager::new(
+        dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(seat.clone()),
+    );
+    manager.set_session_gate(Some(session.clone()));
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_seat_global(&server, seat.clone()).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    let relay = InputMethodManager::new(&server, seat.clone()).unwrap();
+    let allowed = Arc::new(Mutex::new(Vec::<ClientId>::new()));
+    let authorize: Authorizer = Arc::new({
+        let allowed = allowed.clone();
+        move |c| allowed.lock().unwrap().contains(&c.id())
+    });
+    create_input_method_v2_global(&server, relay.clone(), authorize.clone()).unwrap();
+    create_virtual_keyboard_v1_global(&server, relay.clone(), authorize, Arc::new(|_| false))
+        .unwrap();
+    server.start_on(main.event_loop()).unwrap();
+
+    let (native_a, native_b, other) = dispatcher
+        .mutate(|tree| {
+            manager.set_output_bounds(tree, Rect::new(0, 0, 1280, 720));
+            let mut a = ShellWindowSurface::new(
+                tree,
+                dispatcher.clone(),
+                manager.clone(),
+                101,
+                WindowRole::Picker,
+            )
+            .unwrap();
+            a.set_geometry(tree, Rect::new(30, 30, 700, 500));
+            a.show(tree);
+            let mut b = ShellWindowSurface::new(
+                tree,
+                dispatcher.clone(),
+                manager.clone(),
+                102,
+                WindowRole::Picker,
+            )
+            .unwrap();
+            b.set_geometry(tree, Rect::new(50, 60, 700, 500));
+            b.show(tree);
+            seat.set_focused_surface(tree, Some(a.surface()), true);
+            (a, b, tree.create_surface())
+        })
+        .unwrap();
+    let host = |native: &ShellWindowSurface| {
+        Rc::new(HostWindow {
+            id: native.surface(),
+            embedded: native.embedded_window().clone(),
+            focuses: RefCell::default(),
+            modifiers: RefCell::default(),
+            text_notifications: RefCell::default(),
+            keys: RefCell::default(),
+            edits: RefCell::default(),
+            #[cfg(feature = "gpui-content")]
+            seat: seat.clone(),
+            #[cfg(feature = "gpui-content")]
+            platform_inputs: RefCell::default(),
+        })
+    };
+    let a = host(&native_a);
+    let b = host(&native_b);
+    let host_a: Rc<dyn ShellKeyboardWindow> = a.clone();
+    let host_b: Rc<dyn ShellKeyboardWindow> = b.clone();
+    let keyboard = dispatcher
+        .mutate(|tree| {
+            let owner = ShellKeyboard::new(
+                tree,
+                &dispatcher,
+                main.event_loop(),
+                &seat,
+                &session,
+                &relay,
+            )
+            .unwrap();
+            assert_eq!(
+                ShellKeyboard::new(
+                    tree,
+                    &dispatcher,
+                    main.event_loop(),
+                    &seat,
+                    &session,
+                    &relay
+                )
+                .err()
+                .unwrap()
+                .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            // Source focus precedes the actual host mount. Registration, not a
+            // synthetic replay, supplies the one missing focus transition.
+            assert!(!a.embedded.borrow().has_keyboard_focus());
+            assert!(owner.register(tree, &native_a, &host_b).is_err());
+            owner.register(tree, &native_a, &host_a).unwrap();
+            owner.register(tree, &native_b, &host_b).unwrap();
+            owner.register(tree, &native_a, &host_a).unwrap();
+            owner
+        })
+        .unwrap();
+    // Another hierarchy can allocate the identical numeric SurfaceId.
+    // Neither its real native wrapper nor its borrowed tree is this owner.
+    let foreign_scene = Scene::default();
+    let foreign_dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), foreign_scene.root());
+    let foreign_manager = WindowManager::new(
+        foreign_dispatcher.clone(),
+        main.event_loop().clone(),
+        Some(Seat::new()),
+    );
+    let foreign = foreign_dispatcher
+        .mutate(|tree| {
+            ShellWindowSurface::new(
+                tree,
+                foreign_dispatcher.clone(),
+                foreign_manager.clone(),
+                101,
+                WindowRole::Picker,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(foreign.surface(), native_a.surface());
+    let foreign_host: Rc<dyn ShellKeyboardWindow> = host(&foreign);
+    dispatcher
+        .mutate(|tree| {
+            assert_eq!(
+                keyboard
+                    .register(tree, &foreign, &foreign_host)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            // Same ID, different actual Toolkit embedded object.
+            let forged: Rc<dyn ShellKeyboardWindow> = Rc::new(HostWindow {
+                id: native_a.surface(),
+                embedded: native_b.embedded_window().clone(),
+                focuses: RefCell::default(),
+                modifiers: RefCell::default(),
+                text_notifications: RefCell::default(),
+                keys: RefCell::default(),
+                edits: RefCell::default(),
+                #[cfg(feature = "gpui-content")]
+                seat: seat.clone(),
+                #[cfg(feature = "gpui-content")]
+                platform_inputs: RefCell::default(),
+            });
+            assert_eq!(
+                keyboard
+                    .register(tree, &native_a, &forged)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        })
+        .unwrap();
+    foreign_dispatcher
+        .mutate(|tree| {
+            assert_eq!(
+                keyboard
+                    .register(tree, &native_a, &host_a)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                ShellKeyboard::new(
+                    tree,
+                    &foreign_dispatcher,
+                    main.event_loop(),
+                    &seat,
+                    &session,
+                    &relay
+                )
+                .err()
+                .unwrap()
+                .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        })
+        .unwrap();
+    assert_eq!(*a.focuses.borrow(), [true]);
+    assert_eq!(*a.modifiers.borrow(), [(0, false)]);
+    assert!(b.modifiers.borrow().is_empty());
+    assert!(a.embedded.borrow().has_keyboard_focus());
+    assert!(!b.embedded.borrow().has_keyboard_focus());
+
+    let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
+    let key = |stamp, code, pressed| {
+        dispatcher
+            .mutate(|tree| {
+                input.on_key(tree, stamp, code, pressed, KeyboardModifierLayout::Pc);
+            })
+            .unwrap();
+    };
+    seat.set_shortcut_convention(ShortcutConvention::Command);
+    key(1_000_000, ev::KEY_LEFTALT, true); // physical Command on a PC keyboard
+    key(2_000_000, ev::KEY_C, true);
+    let command = a
+        .keys
+        .borrow()
+        .iter()
+        .find(|(event, down)| *down && event.keycode == ev::KEY_C)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(
+        command.modifiers & (CONTROL_MODIFIER | SUPER_MODIFIER),
+        CONTROL_MODIFIER
+    );
+    assert_eq!(command.text, "c");
+    #[cfg(feature = "gpui-content")]
+    {
+        // The mapper ran synchronously inside the actual source delegated
+        // KeyTranslator and reused that exact delivered XKB state.
+        let platform = a.platform_inputs.borrow();
+        assert!(platform.iter().any(|input| matches!(input,
+            gpui::PlatformInput::KeyDown(key) if key.keystroke.key == "c"
+                && key.keystroke.modifiers.control && !key.keystroke.modifiers.platform
+                && key.keystroke.key_char.is_none()
+        )));
+        assert!(platform.iter().any(|input| matches!(input,
+            gpui::PlatformInput::ModifiersChanged(modifiers) if modifiers.modifiers.control
+        )));
+        assert!(!platform.iter().any(|input| matches!(input,
+            gpui::PlatformInput::KeyDown(key) if key.keystroke.key.starts_with("control")
+        )));
+    }
+    key(3_000_000, ev::KEY_C, false);
+    key(4_000_000, ev::KEY_LEFTALT, false);
+    seat.set_shortcut_convention(ShortcutConvention::Pc);
+    assert!(a.modifiers.borrow().contains(&(CONTROL_MODIFIER, false)));
+    assert_eq!(a.modifiers.borrow().last(), Some(&(0, false)));
+    // Caps Lock and actual effective modifier changes, not one callback
+    // per key. Existing source KeyEvent and native IME remain unchanged.
+    let initial = a.modifiers.borrow().len();
+    key(4_010_000, ev::KEY_LEFTSHIFT, true);
+    key(4_020_000, ev::KEY_A, true);
+    key(4_030_000, ev::KEY_A, false);
+    key(4_040_000, ev::KEY_LEFTSHIFT, false);
+    assert_eq!(
+        &a.modifiers.borrow()[initial..],
+        &[(SHIFT_MODIFIER, false), (0, false)]
+    );
+    key(4_050_000, ev::KEY_CAPSLOCK, true);
+    key(4_060_000, ev::KEY_CAPSLOCK, false);
+    assert_eq!(a.modifiers.borrow().last(), Some(&(0, true)));
+    key(4_070_000, ev::KEY_CAPSLOCK, true);
+    key(4_080_000, ev::KEY_CAPSLOCK, false);
+    assert_eq!(a.modifiers.borrow().last(), Some(&(0, false)));
+
+    // Borrowing focus may intentionally retain a client's logical Keyboard
+    // leave state, but must revoke the actual embedded Platform focus.
+    let count = a.keys.borrow().len();
+    let modifier_count = a.modifiers.borrow().len();
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, Some(other), true))
+        .unwrap();
+    assert!(!a.embedded.borrow().has_keyboard_focus());
+    key(5_000_000, ev::KEY_A, true);
+    key(6_000_000, ev::KEY_A, false);
+    key(6_010_000, ev::KEY_LEFTSHIFT, true);
+    key(6_020_000, ev::KEY_LEFTSHIFT, false);
+    assert_eq!(a.keys.borrow().len(), count);
+    assert_eq!(a.modifiers.borrow().len(), modifier_count);
+    dispatcher
+        .mutate(|tree| seat.set_focused_surface(tree, Some(native_a.surface()), true))
+        .unwrap();
+    assert_eq!(*a.focuses.borrow(), [true, false, true]);
+    assert_eq!(&a.modifiers.borrow()[modifier_count..], &[(0, false)]);
+
+    seat.set_key_repeat_settings(KeyRepeatSettings {
+        enabled: true,
+        delay: Duration::from_millis(12),
+        interval: Duration::from_millis(4),
+    });
+    let repeated = || {
+        a.keys
+            .borrow()
+            .iter()
+            .filter(|(event, pressed)| *pressed && event.keycode == ev::KEY_Z && event.repeat)
+            .count()
+    };
+    key(7_000_000, ev::KEY_Z, true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while repeated() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the host-native keyboard must repeat held delivered keys"
+        );
+        main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    #[cfg(feature = "gpui-content")]
+    assert!(
+        a.platform_inputs
+            .borrow()
+            .iter()
+            .any(|input| matches!(input,
+                gpui::PlatformInput::KeyDown(key) if key.keystroke.key == "z" && key.is_held
+            ))
+    );
+    key(8_000_000, ev::KEY_Z, false);
+    let repeated_before = repeated();
+    let end = Instant::now() + Duration::from_millis(30);
+    while Instant::now() < end {
+        main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(repeated(), repeated_before);
+    seat.set_key_repeat_settings(KeyRepeatSettings {
+        enabled: false,
+        ..Default::default()
+    });
+
+    let state = TextInputState {
+        surrounding_text: "abc".into(),
+        cursor: 2,
+        anchor: 2,
+        ..Default::default()
+    };
+    keyboard.post_text_input(&host_a, Some(state.clone()), false);
+    dispatcher
+        .mutate(|tree| {
+            seat.set_focused_surface(tree, Some(other), true);
+            seat.set_focused_surface(tree, Some(native_a.surface()), true);
+        })
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert!(
+        relay.active().is_none(),
+        "deferred IME state cannot cross even an A→other→A focus epoch"
+    );
+    // Set the actual Toolkit's latch as its platform would, then relay
+    // that notification through the source ShellTextInput boundary.
+    a.embedded
+        .borrow_mut()
+        .set_text_input(&mut *a.text_notifications.borrow_mut(), Some(state.clone()));
+    assert_eq!(a.text_notifications.borrow().0, [Some(state.clone())]);
+    dispatcher
+        .mutate(|tree| keyboard.update_text_input(tree, &host_a, Some(&state), false))
+        .unwrap();
+    assert_eq!(
+        relay.active_state().unwrap().surrounding.as_deref(),
+        Some("abc")
+    );
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let ime = server.insert_client(stream).unwrap();
+    allowed.lock().unwrap().push(ime.id());
+    let (it, ir) = mpsc::channel();
+    let (out, incoming) = mpsc::channel();
+    let worker = thread::spawn(move || ime_worker(peer, ir, out));
+    wait(&main, &incoming);
+    let ime_action = |action| {
+        it.send(action).unwrap();
+        wait(&main, &incoming)
+    };
+    let attached = ime_action(ImeCommand::Attach);
+    assert_eq!(attached.activate, 1);
+    assert_eq!(ime_action(ImeCommand::Grab).repeat, Some((0, 500)));
+    let before = a.keys.borrow().len();
+    #[cfg(feature = "gpui-content")]
+    let platform_before = a.platform_inputs.borrow().len();
+    key(10_000_000, ev::KEY_X, true);
+    let grabbed = ime_action(ImeCommand::Sync);
+    assert!(
+        grabbed
+            .grab_keys
+            .iter()
+            .any(|&(_, code, pressed)| code == ev::KEY_X && pressed)
+    );
+    assert_eq!(
+        a.keys.borrow().len(),
+        before,
+        "IME capture never duplicates editor input"
+    );
+    #[cfg(feature = "gpui-content")]
+    assert_eq!(a.platform_inputs.borrow().len(), platform_before);
+    let captured_index = grabbed
+        .grab_keys
+        .iter()
+        .position(|&(_, code, pressed)| code == ev::KEY_X && pressed)
+        .unwrap();
+    ime_action(ImeCommand::Forward(captured_index));
+    assert_eq!(a.keys.borrow().len(), before + 1);
+    assert_eq!(a.keys.borrow().last().unwrap().0.keycode, ev::KEY_X);
+    #[cfg(feature = "gpui-content")]
+    {
+        let platform = a.platform_inputs.borrow();
+        assert_eq!(platform.len(), platform_before + 1);
+        assert!(
+            matches!(platform.last().unwrap(), gpui::PlatformInput::KeyDown(key)
+            if key.keystroke.key == "x" && !key.is_held)
+        );
+    }
+    ime_action(ImeCommand::Preedit);
+    ime_action(ImeCommand::Commit(attached.ime_serial));
+    assert_eq!(a.edits.borrow().last().unwrap().preedit, "你好");
+    key(11_000_000, ev::KEY_X, false);
+    let after_release = ime_action(ImeCommand::Sync);
+    assert!(
+        after_release
+            .grab_keys
+            .iter()
+            .any(|&(_, code, pressed)| code == ev::KEY_X && !pressed)
+    );
+    assert_eq!(a.keys.borrow().len(), before + 1); // no forwarded release yet
+
+    // Expire the real active host without the explicit unregister callback.
+    // Native surface/Seat focus survive, so eligibility alone cannot be
+    // mistaken for native input-method deactivation.
+    let weak_a = Rc::downgrade(&a);
+    drop(host_a);
+    drop(a);
+    assert!(weak_a.upgrade().is_none());
+    assert_eq!(seat.focused_surface(), Some(native_a.surface()));
+    assert!(relay.active_state().is_none());
+    assert!(
+        relay.active().is_some(),
+        "expired weak window leaves the text ID until reconciliation"
+    );
+    key(11_100_000, ev::KEY_Y, true);
+    key(11_200_000, ev::KEY_Y, false);
+    assert!(relay.active().is_none());
+    assert_eq!(ime_action(ImeCommand::Sync).deactivate, 1);
+
+    // A replacement on the same native surface must not replay the old
+    // forwarded X. The actual Keyboard retained this numeric focus; its
+    // pressed-key state can accept a fresh X only if IME reset released it.
+    let a = host(&native_a);
+    let host_a: Rc<dyn ShellKeyboardWindow> = a.clone();
+    dispatcher
+        .mutate(|tree| keyboard.register(tree, &native_a, &host_a))
+        .unwrap()
+        .unwrap();
+    assert!(a.keys.borrow().is_empty());
+    assert_eq!(*a.modifiers.borrow(), [(0, false)]);
+    assert_eq!(
+        *a.focuses.borrow(),
+        [false, true],
+        "replacement host clears stale Toolkit focus before activating"
+    );
+    assert_eq!(
+        a.text_notifications.borrow().0,
+        [None],
+        "replacing abandoned native focus clears the actual Toolkit field latch"
+    );
+    a.embedded
+        .borrow_mut()
+        .set_text_input(&mut *a.text_notifications.borrow_mut(), Some(state.clone()));
+    assert_eq!(
+        a.text_notifications.borrow().0,
+        [None, Some(state.clone())],
+        "an equal state is no longer suppressed by the abandoned field latch"
+    );
+    key(11_300_000, ev::KEY_X, true);
+    key(11_400_000, ev::KEY_X, false);
+    assert_eq!(
+        a.keys
+            .borrow()
+            .iter()
+            .map(|(event, down)| (event.keycode, *down))
+            .collect::<Vec<_>>(),
+        [(ev::KEY_X, true), (ev::KEY_X, false)]
+    );
+    let before = a.keys.borrow().len();
+    dispatcher
+        .mutate(|tree| keyboard.update_text_input(tree, &host_a, Some(&state), false))
+        .unwrap();
+    assert_eq!(ime_action(ImeCommand::Sync).activate, 2);
+
+    // Sleep/seat authority is independent of WM visual activity and focus
+    // identity. It revokes both embedded keyboard focus and native IME.
+    let modifier_count = a.modifiers.borrow().len();
+    session.set_sleeping(true);
+    assert!(!a.embedded.borrow().has_keyboard_focus());
+    assert!(relay.active_state().is_none());
+    assert_eq!(ime_action(ImeCommand::Sync).deactivate, 2);
+    key(11_500_000, ev::KEY_LEFTSHIFT, true);
+    key(11_600_000, ev::KEY_LEFTSHIFT, false);
+    assert_eq!(a.modifiers.borrow().len(), modifier_count);
+    session.set_sleeping(false);
+    assert!(a.embedded.borrow().has_keyboard_focus());
+    assert_eq!(&a.modifiers.borrow()[modifier_count..], &[(0, false)]);
+    assert_eq!(a.keys.borrow().len(), before);
+    dispatcher
+        .mutate(|tree| {
+            seat.set_focused_surface(tree, Some(native_b.surface()), true);
+            keyboard.update_text_input(tree, &host_a, Some(&state), false);
+        })
+        .unwrap();
+    assert!(relay.active_state().is_none());
+    assert!(!a.embedded.borrow().has_keyboard_focus());
+    assert!(b.embedded.borrow().has_keyboard_focus());
+    assert_eq!(*b.modifiers.borrow(), [(0, false)]);
+    key(12_000_000, ev::KEY_B, true);
+    key(13_000_000, ev::KEY_B, false);
+    assert_eq!(b.keys.borrow().len(), 2);
+    assert_eq!(b.keys.borrow()[0].0.text, "b");
+    dispatcher
+        .mutate(|tree| keyboard.unregister(tree, &host_b))
+        .unwrap();
+    assert!(!b.embedded.borrow().has_keyboard_focus());
+    key(14_000_000, ev::KEY_B, true);
+    key(15_000_000, ev::KEY_B, false);
+    assert_eq!(b.keys.borrow().len(), 2);
+    dispatcher
+        .mutate(|tree| {
+            seat.set_focused_surface(tree, Some(native_a.surface()), false);
+            keyboard.shutdown(tree);
+        })
+        .unwrap();
+    assert!(!a.embedded.borrow().has_keyboard_focus());
+    it.send(ImeCommand::Exit).unwrap();
+    worker.join().unwrap();
+}

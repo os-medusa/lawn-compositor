@@ -17,10 +17,14 @@ unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [features]
+# Native Toolkit views for compositor-owned embedded content; no second shell.
+gpui-content = ["dep:gpui", "lawn-toolkit/gpui-fast"]
+gpui-content-test = ["gpui-content", "gpui/test-support"]
 # Experimental renderer code only; existing EGL/GLES startup remains default.
 vulkan = ["dep:ash", "smithay/backend_vulkan"]
 
 [dependencies]
+gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
 ash = { version = "=0.38.0", default-features = false, features = ["loaded"], optional = true }
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false, features = ["dbus", "native-locale"] }
 libc = "=0.2.192"

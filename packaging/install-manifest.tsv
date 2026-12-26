@@ -13,7 +13,7 @@ usr/share/lawn-compositor/locale/*/LC_MESSAGES/cutefish-compositor.mo	Pinned C++
 usr/share/lawn-compositor/applications/cutefish-screenshot.desktop	Pinned C++ data/cutefish-screenshot.desktop	staged-data	Translated original desktop ID with actual screenshot D-Bus command; private XDG_DATA_DIRS
 usr/share/lawn-compositor/applications/cutefish-overview.desktop	Pinned C++ data/cutefish-overview.desktop	staged-data	Translated original desktop ID with actual shortcuts D-Bus command; private XDG_DATA_DIRS
 usr/share/dbus-1/interfaces/org.cutefish.DisplayConfig.xml	Pinned original CMake referenced undefined DISPLAY_CONFIG_XML; no source XML found	runtime-introspection	Native service exposes wire ABI; no fabricated standalone source XML or global conflicting file
-usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	staged-data	All eight base license files; transitive dependency/covered-source obligations before distribution
+usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	staged-data	All nine base license files including GPUI Fast Linux source notice; transitive dependency/covered-source obligations before distribution
 usr/share/licenses/lawn-compositor/*.xml (vendored protocols)	Repository protocols/*.xml	staged-data	All exact vendored source notices including wlr-layer-shell and wlr-data-control
 usr/share/licenses/lawn-compositor/xwayland-shell-v1.xml	Locked crate wayland-protocols 0.32.8/staging	xwayland-source	Exact protocol XML/license used by Rust scanner
 usr/share/wayland-sessions/lawn.desktop	Packaging/lawn.desktop	staged-data	Separate native Wayland session; default GLES and no overriding existing Cutefish session

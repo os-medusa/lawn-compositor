@@ -529,4 +529,8 @@ impl SessionGate for SessionController {
     fn allows_activation(&self) -> bool {
         !self.restricts_input()
     }
+    fn clipboard_paste_epoch(&self) -> Option<u64> {
+        self.allows_supervised_shell()
+            .then(|| self.transition_epoch())
+    }
 }

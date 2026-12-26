@@ -194,6 +194,12 @@ impl SurfaceDispatcher {
     pub fn same_instance(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+    /// SurfaceId is scoped to its hierarchy. Verify a caller's already
+    /// borrowed tree without attempting another RefCell borrow.
+    pub(crate) fn owns_hierarchy(&self, tree: &SurfaceHierarchy) -> bool {
+        std::ptr::eq(self.0.tree.as_ptr().cast_const(), tree)
+    }
+
     pub fn read<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> T {
         let result = read(&self.0.tree.borrow());
         self.0.finish_deferred();

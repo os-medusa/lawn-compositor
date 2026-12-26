@@ -371,7 +371,10 @@ fn paste_reads_body_restores_selection_then_closes_and_sends_keys() {
         c.borrow_mut().push("close");
     }));
     let c = calls.clone();
-    *h.send_paste.borrow_mut() = Some(Rc::new(move || c.borrow_mut().push("paste")));
+    *h.send_paste.borrow_mut() = Some(Rc::new(move |valid| {
+        assert!(valid());
+        c.borrow_mut().push("paste");
+    }));
     h.paste(0);
     h.paste(1);
     until(ev, || calls.borrow().len() == 2);
@@ -465,12 +468,32 @@ fn service_exports_exact_lowercase_toggle_and_releases_object() {
             .unwrap();
         (Connection::from_native(server), client)
     });
-    let history = ClipboardHistory::new(
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    let selection = SelectionController::new();
+    let unbound = ClipboardHistory::new(
         main.event_loop(),
         Some(server.clone()),
-        &SelectionController::new(),
+        &selection,
+        tmp.path().join("unbound"),
+        DEFAULT_LIMIT,
+    );
+    let denied = Rc::new(Cell::new(false));
+    let flag = denied.clone();
+    *unbound.toggle_picker.borrow_mut() = Some(Rc::new(move || flag.set(true)));
+    assert!(!unbound.register_service());
+    unbound.toggle();
+    assert!(!denied.get());
+    drop(unbound);
+    let session = SessionController::new(None, None, SessionState::Active);
+    let history = ClipboardHistory::new_for_session(
+        main.event_loop(),
+        Some(server.clone()),
+        &selection,
         tmp.path().join("history"),
         DEFAULT_LIMIT,
+        &session,
     );
     let toggles = Rc::new(Cell::new(0));
     let t = toggles.clone();
@@ -565,4 +588,307 @@ fn monitor_deadline_closes_stalled_reader_and_keeps_a_later_copy() {
     s.set_source(Some(source_with(&text("synthetic later copy"))));
     until(ev, || !captured.borrow().is_empty());
     assert_eq!(*captured.borrow()[0], text("synthetic later copy"));
+}
+
+#[test]
+fn session_clipboard_delayed_history_payload_cannot_cross_lock_sleep_or_vt() {
+    use lawn_compositor::session::{
+        session_controller::{SessionController, SessionDelegate},
+        session_state::SessionState,
+    };
+    // Same selection isolation authority used by SessionTeardown; the real
+    // session controller (not a mock boolean) advances the transition epoch.
+    struct Isolation(Rc<SelectionController>);
+    impl SessionDelegate for Isolation {
+        fn on_session_blocked(&self) {
+            self.0.set_isolated(true);
+        }
+        fn on_session_unblocked(&self) {
+            self.0.set_isolated(false);
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let ev = main.event_loop();
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let selection = SelectionController::new();
+    let session = SessionController::new(
+        None,
+        Some(Rc::new(Isolation(selection.clone()))),
+        SessionState::Active,
+    );
+    let history = ClipboardHistory::new_for_session(
+        ev,
+        None,
+        &selection,
+        tmp.path().join("history"),
+        DEFAULT_LIMIT,
+        &session,
+    );
+    until(ev, || history.store().is_loaded());
+    assert!(history.store().add(&text("older"), None));
+    until(ev, || history.model().count() == 1);
+    assert!(history.store().add(&text("newer"), None));
+    until(ev, || history.model().count() == 2);
+    let calls = Rc::new(Cell::new(0));
+    let c = calls.clone();
+    *history.send_paste.borrow_mut() = Some(Rc::new(move |valid| {
+        assert!(valid());
+        c.set(c.get() + 1);
+    }));
+    let toggles = Rc::new(Cell::new(0));
+    let c = toggles.clone();
+    *history.toggle_picker.borrow_mut() = Some(Rc::new(move || c.set(c.get() + 1)));
+
+    for transition in 0..3 {
+        // The real store reads on its file worker; local completion cannot
+        // run until the owner dispatches. Revoke and re-admit first.
+        history.paste(1);
+        match transition {
+            0 => {
+                assert!(session.request_lock());
+                session.notify_frame_presented();
+                assert_eq!(session.state(), SessionState::Locked);
+            }
+            1 => session.set_sleeping(true),
+            _ => session.set_seat_active(false),
+        }
+        assert!(!session.allows_supervised_shell());
+        history.toggle();
+        history.copy(1);
+        history.remove(1);
+        history.clear();
+        assert_eq!(history.model().count(), 2);
+        match transition {
+            0 => {
+                assert!(session.request_unlock());
+                session.notify_frame_presented();
+            }
+            1 => session.set_sleeping(false),
+            _ => session.set_seat_active(true),
+        }
+        assert!(session.allows_supervised_shell());
+        wait_for_file_thread();
+        // Wait for an ordered store payload completion on the same worker,
+        // proving the stale callback has had a chance to execute.
+        let drained = Rc::new(Cell::new(false));
+        let done = drained.clone();
+        history
+            .store()
+            .payload(&history.model().key_at(0), move |_| done.set(true));
+        until(ev, || drained.get());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(toggles.get(), 0);
+        assert!(selection.source().is_none());
+        assert_eq!(history.model().title(0), "newer");
+    }
+
+    // Fresh authorized actions keep the original source order and semantics.
+    history.toggle();
+    assert_eq!(toggles.get(), 1);
+    history.paste(1);
+    until(ev, || calls.get() == 1);
+    assert_eq!(history.model().title(0), "older");
+    assert_eq!(
+        receive(ev, &selection.source().unwrap(), b"text/plain"),
+        b"older"
+    );
+}
+
+#[test]
+fn session_clipboard_rechecks_after_synchronous_selection_callback_and_close() {
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    let main = MainLoop::new().unwrap();
+    let ev = main.event_loop();
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let selection = SelectionController::new();
+    let session = SessionController::new(None, None, SessionState::Active);
+    let history = ClipboardHistory::new_for_session(
+        ev,
+        None,
+        &selection,
+        tmp.path().join("history"),
+        DEFAULT_LIMIT,
+        &session,
+    );
+    until(ev, || history.store().is_loaded());
+    assert!(history.store().add(&text("older"), None));
+    until(ev, || history.model().count() == 1);
+    assert!(history.store().add(&text("newer"), None));
+    until(ev, || history.model().count() == 2);
+    let calls = Rc::new(Cell::new(0));
+    let c = calls.clone();
+    *history.send_paste.borrow_mut() = Some(Rc::new(move |valid| {
+        assert!(valid());
+        c.set(c.get() + 1);
+    }));
+    let armed = Rc::new(Cell::new(true));
+    let a = armed.clone();
+    let s = session.clone();
+    let clipboard = selection.clone();
+    let _selection_reentry = selection.selection_changed.connect(move |()| {
+        if clipboard
+            .source()
+            .is_some_and(|source| source.supports(ENTRY_TYPE))
+            && a.replace(false)
+        {
+            // SelectionController::set_source emits a real synchronous
+            // selection_changed while returning to history, not a test hook.
+            s.set_sleeping(true);
+            s.set_sleeping(false);
+        }
+    });
+    history.paste(1);
+    until(ev, || !armed.get());
+    assert_eq!(calls.get(), 0);
+
+    // Reenter from the real close callback too. Revocation may close the
+    // picker itself, but must not dispatch application paste afterwards.
+    let close_armed = Rc::new(Cell::new(true));
+    let a = close_armed.clone();
+    let s = session.clone();
+    *history.close_picker.borrow_mut() = Some(Rc::new(move || {
+        if a.replace(false) {
+            s.set_seat_active(false);
+            s.set_seat_active(true);
+        }
+    }));
+    history.paste(1);
+    until(ev, || !close_armed.get());
+    assert_eq!(calls.get(), 0);
+    history.close_picker.take();
+    history.paste(1);
+    until(ev, || calls.get() == 1);
+}
+
+#[test]
+fn session_clipboard_wake_does_not_recapture_an_unchanged_observed_selection() {
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    struct CountingSource(Cell<usize>);
+    impl DataSourceDelegate for CountingSource {
+        fn send(&self, _: &[u8], fd: OwnedFd) {
+            self.0.set(self.0.get() + 1);
+            assert_eq!(rustix::io::write(&fd, b"observed").unwrap(), 8);
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let ev = main.event_loop();
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let selection = SelectionController::new();
+    let session = SessionController::new(None, None, SessionState::Active);
+    let history = ClipboardHistory::new_for_session(
+        ev,
+        None,
+        &selection,
+        tmp.path().join("history"),
+        DEFAULT_LIMIT,
+        &session,
+    );
+    until(ev, || history.store().is_loaded());
+    let delegate = Rc::new(CountingSource(Cell::new(0)));
+    let source = DataSource::new(delegate.clone());
+    source.offer(b"text/plain");
+    assert!(selection.set_source(Some(source.clone())));
+    until(ev, || history.model().count() == 1);
+    assert_eq!(delegate.0.get(), 1);
+    assert_eq!(history.model().title(0), "observed");
+    // Distinguish a duplicate source read/reorder from a real new clipboard
+    // copy. This later indexed item does not replace the Seat selection.
+    assert!(history.store().add(&text("later history item"), None));
+    until(ev, || history.model().count() == 2);
+    session.set_sleeping(true);
+    session.set_sleeping(false);
+    session.set_seat_active(false);
+    session.set_seat_active(true);
+    ev.dispatch().unwrap();
+    assert!(Rc::ptr_eq(&selection.source().unwrap(), &source));
+    assert_eq!(delegate.0.get(), 1);
+    assert_eq!(history.model().title(0), "later history item");
+}
+
+#[test]
+fn session_clipboard_resumes_only_the_current_read_of_same_reentrant_source() {
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    struct InterruptedSource {
+        sends: Cell<usize>,
+        first_writer: RefCell<Option<OwnedFd>>,
+    }
+    impl DataSourceDelegate for InterruptedSource {
+        fn send(&self, _: &[u8], fd: OwnedFd) {
+            let count = self.sends.get();
+            self.sends.set(count + 1);
+            if count == 0 {
+                self.first_writer.replace(Some(fd));
+            } else {
+                assert_eq!(rustix::io::write(&fd, b"resumed").unwrap(), 7);
+            }
+        }
+    }
+    struct ReentrantSource {
+        sends: Cell<usize>,
+        session: Rc<SessionController>,
+    }
+    impl DataSourceDelegate for ReentrantSource {
+        fn send(&self, _: &[u8], fd: OwnedFd) {
+            let count = self.sends.get();
+            self.sends.set(count + 1);
+            if count == 0 {
+                // Reenter the real session/monitor while this send owns its
+                // original pipe, with the SAME SelectionController source.
+                self.session.set_sleeping(true);
+                self.session.set_sleeping(false);
+                assert_eq!(rustix::io::write(&fd, b"stale").unwrap(), 5);
+            } else {
+                assert_eq!(rustix::io::write(&fd, b"fresh").unwrap(), 5);
+            }
+        }
+    }
+    let main = MainLoop::new().unwrap();
+    let ev = main.event_loop();
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let selection = SelectionController::new();
+    let session = SessionController::new(None, None, SessionState::Active);
+    let history = ClipboardHistory::new_for_session(
+        ev,
+        None,
+        &selection,
+        tmp.path().join("history"),
+        DEFAULT_LIMIT,
+        &session,
+    );
+    until(ev, || history.store().is_loaded());
+    let interrupted = Rc::new(InterruptedSource {
+        sends: Cell::new(0),
+        first_writer: RefCell::default(),
+    });
+    let source = DataSource::new(interrupted.clone());
+    source.offer(b"text/plain");
+    assert!(selection.set_source(Some(source.clone())));
+    assert_eq!(interrupted.sends.get(), 1);
+    assert_eq!(history.model().count(), 0);
+    session.set_seat_active(false);
+    interrupted.first_writer.take();
+    session.set_seat_active(true);
+    until(ev, || history.model().count() == 1);
+    assert_eq!(interrupted.sends.get(), 2);
+    assert_eq!(history.model().title(0), "resumed");
+    assert!(Rc::ptr_eq(&selection.source().unwrap(), &source));
+
+    let reentrant = Rc::new(ReentrantSource {
+        sends: Cell::new(0),
+        session: session.clone(),
+    });
+    let source = DataSource::new(reentrant.clone());
+    source.offer(b"text/plain");
+    assert!(selection.set_source(Some(source.clone())));
+    until(ev, || history.model().count() == 2);
+    assert!(Rc::ptr_eq(&selection.source().unwrap(), &source));
+    assert_eq!(reentrant.sends.get(), 2);
+    assert_eq!(history.model().title(0), "fresh");
+    assert_eq!(history.model().title(1), "resumed");
 }

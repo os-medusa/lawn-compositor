@@ -6836,6 +6836,46 @@ fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
                 .events
                 .contains(&Event::ForeignClosed(fresh.id().protocol_id()))
         );
+        assert_eq!(
+            c.state.foreign_handles.len(),
+            2,
+            "neither a new protected child nor its already-listed parent is eligible"
+        );
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        assert_eq!(c.state.foreign_handles.len(), 3);
+        let recovered = c.state.foreign_handles[2].clone();
+        assert_ne!(recovered.id(), fresh.id());
+        let recovered_task = manager.get_task(&recovered, &c.q.handle(), ());
+        let recovered_id = recovered_task.id().protocol_id();
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .iter()
+                .any(|e| { matches!(e, Event::TaskState(id, _, _) if *id == recovered_id) })
+        );
+        // The new task cannot revive its retired predecessor.
+        fresh_task.minimize(next, 6);
+        c.sync();
+        assert!(
+            !c.state
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::TaskResult(6, _)))
+        );
+        tx.send(0).unwrap();
+        permit.recv().unwrap();
+        c.sync();
+        assert!(c.state.events.contains(&Event::TaskClosed(recovered_id)));
+        assert!(
+            c.state
+                .events
+                .contains(&Event::ForeignClosed(recovered.id().protocol_id()))
+        );
+        recovered_task.destroy();
+        recovered.destroy();
         fresh_task.destroy();
         fresh.destroy();
         fresh_list.destroy();
@@ -6889,6 +6929,51 @@ fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
     session.set_sleeping(false);
     go.send(()).unwrap();
     f.recv(&rx);
+    // Creation applies initial transient/protection metadata before the
+    // foreign-list observer can observe the new child. Existing handles for
+    // the parent's now-protected family must nevertheless be retired.
+    let protected_child = f
+        .dispatcher
+        .mutate(|t| {
+            use lawn_compositor::wm::window_manager::{ShellWindowMetadata, WindowInit};
+            let child = t.create_surface();
+            f.manager.set_shell_metadata(
+                t,
+                child,
+                ShellWindowMetadata {
+                    role: WindowRole::Normal,
+                    protected_from_control: true,
+                    ..Default::default()
+                },
+            );
+            let window = f
+                .manager
+                .create_window(
+                    t,
+                    Some(child),
+                    WindowInit {
+                        requested_size: Size::new(100, 80),
+                        transient_parent: Some(target.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(window.is_protected_from_control());
+            window
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    // Removal detaches the protected transient and makes the ordinary
+    // parent eligible again through a fresh wire handle.
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.destroy_window(t, &protected_child);
+        })
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    // Also retain the existing independent direct-protection regression.
     f.dispatcher
         .mutate(|t| target.set_protected_from_control_in_tree(t, true))
         .unwrap();

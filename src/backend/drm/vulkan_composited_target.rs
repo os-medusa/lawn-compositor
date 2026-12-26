@@ -359,6 +359,45 @@ fn rejected_frame() -> FrameFinish {
     }
 }
 impl CompositedTarget<VulkanRenderer> for VulkanCompositedTarget {
+    fn capture_transition(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        output: crate::render::output_render_context::OutputRenderContext,
+        paint: &mut dyn FnMut(&mut VulkanRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        // The existing DrmOutputRuntime host already requires active,
+        // configured unblocked route and CaptureRuntime owns privacy.
+        // Don't touch the KMS pool or re-enter its completion owner here.
+        if !self.coordinator.accepting.get()
+            || self.coordinator.reaping.get()
+            || self.pool.is_retired()
+            || !Rc::ptr_eq(renderer.device(), self.pool.device())
+        {
+            return None;
+        }
+        let texture = match renderer.capture_transition_texture(output, paint) {
+            Ok(texture) => texture,
+            Err(error) => {
+                // Ordinary denied/unready snapshots use the existing
+                // no-animation fallback. A timeout/terminal device failure
+                // carries useful diagnostics without per-frame rejection spam.
+                if matches!(&error, VulkanError::Timeout) || renderer.device().is_poisoned() {
+                    crate::core::logging::cf_render().log(
+                        crate::core::logging::LogLevel::Warning,
+                        |log| {
+                            log.append(&format!("Native Vulkan desk transition rejected: {error}"));
+                        },
+                    );
+                }
+                return None;
+            }
+        };
+        if !self.coordinator.accepting.get() || self.pool.is_retired() {
+            return None;
+        }
+        Some(texture)
+    }
+
     fn fatal_error(&self) -> Option<String> {
         self.coordinator
             .fatal_error()

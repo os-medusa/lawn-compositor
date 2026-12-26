@@ -29,7 +29,7 @@ The default suite includes real Mesa pixels and isolated Wayland/X11/D-Bus peers
 | XWayland | Isolated launched X server, authenticated X client, WM/seat integration, clipboard and DnD, restart/retirement and child reap. |
 | Rendering/native ownership | Mesa native pixels plus simulated atomic KMS events and explicit output frame plans; Buffer release, topology, stale events, lock/hotplug route failures; record which backend is simulated. |
 | Complete user-visible session | Separate selectable Lawn session in clean VM, actual GUI shell, app launch/menu, dock/overview, lock/unlock, multi-output, clipboard, capture, text/IME, Settings IPC, and X apps. Existing Cutefish remains available for rollback. |
-| Real hardware follow-up | eDP/HDMI, 60/120 Hz, hotplug, suspend/resume, HDR/direct scanout and GPU boost on physical hardware. Do not block source implementation for this lane or claim it passed from fixtures. Compare power only under matched conditions. |
+| Real hardware follow-up | [Final physical-device qualification](hardware-qualification.md): DRM, HDR, VRR, suspend/resume, monitor topology and battery/power. Do not block source implementation or release-candidate integration for this lane; do not declare stable before required physical tests pass. |
 | Packaging | Inspect staged package against install-manifest.tsv; resolve every missing/external/decision entry; exact application IDs, license notices/covered source obligations and translated resources; signed feed and clean VM install/upgrade/revert. |
 
 ## Native-session checkpoint acceptance

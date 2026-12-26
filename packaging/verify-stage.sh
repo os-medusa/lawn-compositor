@@ -12,9 +12,7 @@ dest=$(realpath -e "$1")
 source "$root/packaging/build-env.sh"
 compositor="$dest/usr/bin/lawn-compositor"
 helper="$dest/usr/libexec/lawn-compositor/cutefish-auth-helper"
-for file in "$compositor" "$helper" "$dest/usr/bin/lawn-session"; do
-    test -f "$file" && test -x "$file" && test ! -u "$file" && test ! -g "$file"
-done
+python3 "$root/packaging/package_metadata.py" "$dest" "$renderer"
 # These fixed absolute paths must exist in the compiled executable. Checking
 # strings is a secondary sanity guard, not a substitute for VM startup.
 for value in "$CUTEFISH_SHELL_DATA_DIR" "$LAWN_LOCALE_DIR" "$CUTEFISH_AUTH_HELPER" "$LAWN_PAM_SERVICE"; do
@@ -34,16 +32,13 @@ if [[ "$renderer" = vulkan ]]; then
     cmp "$root/packaging/lawn-vulkan.desktop" "$vulkan_desktop"
     bash "$root/packaging/validate-session-desktop.sh" "$vulkan_desktop" vulkan
     python3 "$root/packaging/vulkan-notices.py" verify "$license"
-    license_count=12
 else
     test ! -e "$vulkan_desktop" && test ! -L "$vulkan_desktop"
-    license_count=8
 fi
 for app in cutefish-overview.desktop cutefish-screenshot.desktop; do
     bash "$root/packaging/validate-private-desktop.sh" "$dest/usr/share/lawn-compositor/applications/$app"
 done
 test "$(find "$dest/usr/share/lawn-compositor/locale" -name cutefish-compositor.mo | wc -l)" = 23
-test "$(find "$license" -name 'LICENSE*' -type f | wc -l)" = "$license_count"
 cmp "$root/packaging/reference-assets.tsv" "$dest/usr/share/lawn-compositor/reference-assets.tsv"
 cmp "$root/packaging/install-manifest.tsv" "$dest/usr/share/lawn-compositor/install-manifest.tsv"
 for xml in "$root"/protocols/*.xml "$root/packaging/xwayland-shell-v1.xml"; do

@@ -366,6 +366,19 @@ impl SessionServicesRuntime {
             let debug = WindowDebugService::new(&self.ev, windows.clone(), self.bus.clone());
             debug.set_read_only(true);
             debug.set_window_read_admission(Some(allow));
+            if self.native {
+                let server = Rc::downgrade(&wayland.server);
+                let gate = wayland.restricted.privileged.gate();
+                let session = Rc::downgrade(session);
+                debug.set_supervised_layers(Rc::new(move || {
+                    let Some((server, session)) = server.upgrade().zip(session.upgrade()) else {
+                        return Default::default();
+                    };
+                    server
+                        .with_state(|state| state.supervised_layer_windows(&gate, &session))
+                        .unwrap_or_default()
+                }));
+            }
             debug.set_memory_stats(Some(Rc::new(|| {
                 std::fs::read_to_string("/proc/self/status")
                     .ok()

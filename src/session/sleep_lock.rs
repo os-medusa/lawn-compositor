@@ -50,6 +50,20 @@ impl SleepLock {
     ) -> Rc<Self> {
         Self::with_service(ev, session, bus, SERVICE)
     }
+    /// Native sessions still need logind's preparation edge when secure
+    /// authentication is unavailable (e.g. no input or an absent PAM helper).
+    /// Only a real lock owner may request locking or advertise a locked hint;
+    /// monitor-only mode prepares the display and existing sleep observers.
+    pub fn start_native(
+        ev: &Rc<EventLoop>,
+        session: &Rc<SessionController>,
+        bus: Connection,
+    ) -> Option<Rc<Self>> {
+        let lock = Self::new(ev, session.clone(), Some(bus));
+        let locks = session.state() != SessionState::Login && session.lock_available();
+        lock.start(locks).then_some(lock)
+    }
+
     fn with_service(
         ev: &Rc<EventLoop>,
         session: Rc<SessionController>,

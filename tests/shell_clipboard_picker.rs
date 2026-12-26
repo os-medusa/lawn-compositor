@@ -47,7 +47,10 @@ use std::{
     time::{Duration, Instant},
 };
 #[derive(Default)]
-struct Recorder(RefCell<Vec<(u32, bool)>>);
+struct Recorder(
+    RefCell<Vec<(u32, bool)>>,
+    RefCell<Option<Rc<dyn Fn(u32, bool)>>>,
+);
 impl KeyboardDelegate for Recorder {
     fn can_accept_keyboard_events_for_surface(&self, _: SurfaceId) -> bool {
         true
@@ -56,6 +59,10 @@ impl KeyboardDelegate for Recorder {
     fn on_keyboard_leave(&self, _: SurfaceId) {}
     fn on_keyboard_key(&self, _: Timestamp, code: u32, pressed: bool) -> u32 {
         self.0.borrow_mut().push((code, pressed));
+        let callback = self.1.borrow().clone();
+        if let Some(callback) = callback {
+            callback(code, pressed);
+        }
         1
     }
     fn on_keyboard_modifiers(&self, _: KeyboardModifiers) {}
@@ -98,23 +105,48 @@ struct Fixture {
     rec: Rc<Recorder>,
     _kb: Rc<Keyboard>,
     dark: Rc<Cell<bool>>,
+    session: Option<Rc<lawn_compositor::session::session_controller::SessionController>>,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_session(false)
+    }
+    fn new_with_session(bound: bool) -> Self {
+        use lawn_compositor::session::{
+            session_controller::SessionController, session_state::SessionState,
+            session_teardown::SessionTeardown,
+        };
         let m = MainLoop::new().unwrap();
         let scene = Scene::default();
         scene.set_size(Rect::new(0, 0, 1280, 800).size());
         let d = SurfaceDispatcher::with_surface_container(m.event_loop().clone(), scene.root());
         let seat = Seat::new();
         let wm = WindowManager::new(d.clone(), m.event_loop().clone(), Some(seat.clone()));
+        let session = bound.then(|| {
+            let teardown = SessionTeardown::new(d.clone(), &seat, &wm, None);
+            let session = SessionController::new(None, Some(teardown), SessionState::Active);
+            wm.set_session_gate(Some(session.clone()));
+            seat.set_session_gate(Some(session.clone()));
+            session
+        });
         let tmp = TemporaryDirectory::new().unwrap();
-        let h = ClipboardHistory::new(
-            m.event_loop(),
-            None,
-            seat.selection(),
-            tmp.path().join("history"),
-            DEFAULT_LIMIT,
-        );
+        let h = match &session {
+            Some(session) => ClipboardHistory::new_for_session(
+                m.event_loop(),
+                None,
+                seat.selection(),
+                tmp.path().join("history"),
+                DEFAULT_LIMIT,
+                session,
+            ),
+            None => ClipboardHistory::new(
+                m.event_loop(),
+                None,
+                seat.selection(),
+                tmp.path().join("history"),
+                DEFAULT_LIMIT,
+            ),
+        };
         let rt = Rc::new(Recorder::default());
         let dark = Rc::new(Cell::new(false));
         let k = dark.clone();
@@ -154,6 +186,7 @@ impl Fixture {
             rec: rt,
             _kb: kb,
             dark,
+            session,
         };
         f.until(|| f.h.store().is_loaded());
         f
@@ -782,4 +815,390 @@ fn source_picker_recycled_image_file_and_text_row_binding_exact_icon_geometry() 
     assert!(!row.file_icon_visible() && !row.thumbnail_visible());
     assert_eq!(row.title.text(), "hello fixture");
     assert_eq!(row.layout(335., 36.).title, r(12., 0., 311., 36.));
+}
+
+#[cfg(feature = "gpui-content-test")]
+#[test]
+fn actual_gpui_picker_edit_navigation_overlay_and_row_click_use_source_owner() {
+    use gpui::{Bounds, MouseButton, TestApp, WindowBounds, WindowOptions, point, px, size};
+    use lawn_compositor::shell::clipboard::picker_content::ClipboardPickerContent;
+
+    let f = Fixture::new();
+    f.entries();
+    f.h.toggle();
+    assert!(f.p.is_open());
+    let source = f.p.surface();
+    let mut app = TestApp::new();
+    app.update(lawn_toolkit::ui::init);
+    let mut native = app.open_window_with_options(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(720.), px(440.)),
+            ))),
+            ..Default::default()
+        },
+        |w, cx| ClipboardPickerContent::new(&f.p, w, cx),
+    );
+    native.draw();
+    native.draw();
+    native.simulate_input("be");
+    app.run_until_parked();
+    native.draw();
+    assert_eq!(f.p.state.filter(), "be");
+    assert_eq!(f.h.model().count(), 1);
+    assert_eq!(f.p.state.preview_text().as_deref(), Some("beta"));
+
+    native.simulate_keystrokes("escape");
+    app.run_until_parked();
+    native.draw();
+    assert_eq!(f.p.state.filter(), "");
+    assert_eq!(f.h.model().count(), 3);
+    native.simulate_keystrokes("down");
+    app.run_until_parked();
+    native.draw();
+    assert_eq!(f.p.state.preview_text().as_deref(), Some("beta"));
+
+    native.simulate_keystrokes("shift-delete");
+    app.run_until_parked();
+    native.draw();
+    assert!(f.p.state.is_confirming_clear());
+    native.simulate_input("x");
+    assert_eq!(f.p.state.filter(), "");
+    native.simulate_keystrokes("escape");
+    app.run_until_parked();
+    native.draw();
+    assert!(!f.p.state.is_confirming_clear());
+    assert_eq!(f.h.model().count(), 3);
+
+    // Same real source picker surface/seat, with pointer events addressed to
+    // the actual Toolkit recycled row at (12, 65 + 36).
+    let p = point(px(100.), px(65. + 36. + 18.));
+    native.simulate_mouse_move(point(px(90.), p.y));
+    native.simulate_mouse_move(p);
+    app.run_until_parked();
+    native.draw();
+    native.simulate_click(p, MouseButton::Left);
+    f.until(|| !f.p.is_open());
+    assert_eq!(f.p.surface(), source);
+    assert_eq!(f.h.model().title(0), "beta");
+    assert_eq!(f.seat.focused_surface(), Some(f.app.surface()));
+    assert!(!f.seat.focus_is_borrowed());
+}
+
+#[cfg(feature = "gpui-content-test")]
+#[test]
+fn actual_gpui_picker_scrolls_rejects_recycled_press_and_copies_without_paste() {
+    use gpui::{Bounds, MouseButton, TestApp, WindowBounds, WindowOptions, point, px, size};
+    use lawn_compositor::shell::clipboard::picker_content::ClipboardPickerContent;
+
+    let f = Fixture::new();
+    for n in 0..20 {
+        assert!(f.h.store().add(
+            &vec![(b"text/plain".to_vec(), format!("entry {n}").into_bytes())],
+            None,
+        ));
+        f.until(|| f.h.model().count() == n + 1);
+    }
+    f.h.toggle();
+    let mut app = TestApp::new();
+    app.update(lawn_toolkit::ui::init);
+    let mut native = app.open_window_with_options(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(720.), px(440.)),
+            ))),
+            ..Default::default()
+        },
+        |w, cx| ClipboardPickerContent::new(&f.p, w, cx),
+    );
+    native.draw();
+    native.draw();
+
+    native.simulate_scroll(point(px(100.), px(100.)), point(px(0.), px(-144.)));
+    app.run_until_parked();
+    native.draw();
+    native.draw();
+    assert!(f.p.state.scroll_position().y > 0.);
+    native.simulate_keystrokes("end");
+    app.run_until_parked();
+    native.draw();
+    assert_eq!(f.p.state.current_index(), 19);
+    assert_eq!(f.p.state.scroll_position().y, 20. * 36. - 363.);
+    native.simulate_keystrokes("home");
+    app.run_until_parked();
+    native.draw();
+    native.draw();
+    assert_eq!(f.p.state.current_index(), 0);
+    assert_eq!(f.p.state.scroll_position().y, 0.);
+
+    // An asynchronous history insertion while a visible native row is pressed
+    // must not paste whichever entry later occupies that recycled row.
+    let row = point(px(100.), px(83.));
+    native.simulate_mouse_down(row, MouseButton::Left);
+    assert!(
+        f.h.store()
+            .add(&vec![(b"text/plain".to_vec(), b"new entry".to_vec())], None,)
+    );
+    f.until(|| f.h.model().count() == 21);
+    app.run_until_parked();
+    native.draw();
+    native.simulate_mouse_up(row, MouseButton::Left);
+    f.m.event_loop().dispatch().unwrap();
+    assert!(f.p.is_open());
+    assert_eq!(f.h.model().title(0), "new entry");
+
+    // Copy, unlike paste, restores borrowed focus without generating a
+    // synthetic application keypress sequence.
+    let before = f.rec.0.borrow().len();
+    native.simulate_keystrokes("down shift-enter");
+    f.until(|| !f.p.is_open());
+    assert_eq!(f.h.model().title(0), "entry 19");
+    assert_eq!(f.seat.focused_surface(), Some(f.app.surface()));
+    assert_eq!(f.rec.0.borrow().len(), before);
+}
+
+#[cfg(feature = "gpui-content-test")]
+#[test]
+fn actual_gpui_picker_paint_refreshes_source_glass_and_preview_scale() {
+    use gpui::{Bounds, TestApp, WindowBounds, WindowOptions, point, px, size};
+    use lawn_compositor::{
+        compositor::output_scale::OutputScale,
+        shell::clipboard::picker_content::ClipboardPickerContent,
+    };
+    use lawn_toolkit::base::geometry::Size;
+
+    let f = Fixture::new();
+    let mut image = Bitmap::new(400, 200, Format::Argb32Premultiplied);
+    image.fill(0xff2965a8);
+    assert!(f.h.store().add(
+        &vec![(b"image/png".to_vec(), image.encode_png().unwrap())],
+        None,
+    ));
+    f.until(|| f.h.model().count() == 1);
+    f.h.toggle();
+    let pics = &f.p.state.images;
+    f.until(|| pics.preview().is_some());
+    assert_eq!(pics.preview().unwrap().size(), Size::new(336, 168));
+
+    let mut app = TestApp::new();
+    app.update(lawn_toolkit::ui::init);
+    let mut native = app.open_window_with_options(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(720.), px(440.)),
+            ))),
+            ..Default::default()
+        },
+        |w, cx| ClipboardPickerContent::new(&f.p, w, cx),
+    );
+    native.draw();
+    let source = f.p.surface();
+    let light = popup_glass(0.90, 0.90, 0.92, 0.72);
+    let dark = popup_glass(0.10, 0.10, 0.11, 0.75);
+    assert_eq!(
+        f.d.read(|t| t.surface(source).unwrap().glass().clone()),
+        light
+    );
+
+    // Theme changes while the picker remains open. Native content paint is
+    // executed with the tree already borrowed, just as in the real panel
+    // producer; only the same dispatcher's deferred turn may commit glass.
+    f.dark.set(true);
+    app.update(|cx| Theme::set_current(Theme::dark(), cx));
+    f.d.mutate(|t| {
+        native.draw();
+        assert_eq!(t.surface(source).unwrap().glass(), &light);
+    })
+    .unwrap();
+    assert_eq!(
+        f.d.read(|t| t.surface(source).unwrap().glass().clone()),
+        dark
+    );
+    assert!(f.p.is_open());
+    assert_eq!(f.seat.focused_surface(), Some(source));
+
+    // Actual source output scale, not TestApp's monitor scale, controls the
+    // preview worker. The source buffer was mapped at 1x; no reopen or
+    // manual apply_glass/set_scale call is made.
+    f.d.mutate(|t| {
+        f.wm.set_output_scale(t, OutputScale::from_numerator(240).unwrap());
+    })
+    .unwrap();
+    assert_eq!(f.p.window().borrow().embedded_window().borrow().scale(), 2.);
+    native.update(|_, _, cx| cx.notify());
+    f.d.mutate(|_| native.draw()).unwrap();
+    f.until(|| {
+        pics.preview()
+            .as_ref()
+            .is_some_and(|b| b.size() == Size::new(400, 200))
+    });
+    assert_eq!(f.h.model().count(), 1);
+
+    // Closing before a queued paint completes must invalidate its source
+    // appearance update. Reopening takes the new source theme normally.
+    f.dark.set(false);
+    app.update(|cx| Theme::set_current(Theme::light(), cx));
+    f.d.mutate(|t| {
+        native.draw();
+        f.p.close(t);
+    })
+    .unwrap();
+    assert!(!f.p.is_open());
+    assert_eq!(
+        f.d.read(|t| t.surface(source).unwrap().glass().clone()),
+        dark
+    );
+    f.h.toggle();
+    assert!(f.p.is_open());
+    assert_eq!(
+        f.d.read(|t| t.surface(source).unwrap().glass().clone()),
+        light
+    );
+}
+
+#[test]
+fn clipboard_paste_queued_retry_and_reentrant_chord_respect_real_session_epoch() {
+    use lawn_compositor::session::session_state::SessionState;
+    let f = Fixture::new_with_session(true);
+    let session = f.session.as_ref().unwrap();
+    f.entries();
+
+    // An actual tree-busy posted WM request must not capture a replacement
+    // authority after its original deferred call was queued.
+    f.rec.0.borrow_mut().clear();
+    f.d.mutate(|_| {
+        f.wm.send_paste();
+        f.h.toggle(); // same tree-busy source callback must retain epoch too
+        session.set_sleeping(true);
+        session.set_sleeping(false);
+    })
+    .unwrap();
+    f.m.event_loop().dispatch().unwrap();
+    assert!(f.rec.0.borrow().is_empty());
+    assert!(!f.p.is_open());
+
+    // Exercise the real source history -> borrowed picker close -> WM
+    // waiting for held physical keys on every protected session edge.
+    for edge in 0..3 {
+        f.h.toggle();
+        assert!(f.p.is_open());
+        f.seat.on_key(1, 28 /* KEY_ENTER */, true);
+        f.h.paste(1);
+        f.until(|| !f.p.is_open());
+        assert!(f.seat.selection().source().is_some());
+        match edge {
+            0 => {
+                assert!(session.request_lock());
+                session.notify_frame_presented();
+                assert_eq!(session.state(), SessionState::Locked);
+                assert!(session.request_unlock());
+                session.notify_frame_presented();
+            }
+            1 => {
+                session.set_sleeping(true);
+                session.set_sleeping(false);
+            }
+            _ => {
+                session.set_seat_active(false);
+                session.set_seat_active(true);
+            }
+        }
+        f.seat.on_key(2, 28 /* KEY_ENTER */, false);
+        f.rec.0.borrow_mut().clear();
+        let until = Instant::now() + Duration::from_millis(90);
+        while Instant::now() < until {
+            f.m.event_loop().dispatch().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(f.rec.0.borrow().is_empty());
+    }
+
+    // Reauthorization of the plain WM gate cannot happen midway through a
+    // synthetic chord when a key delegate synchronously changes the session.
+    let s = session.clone();
+    let reentered = Rc::new(Cell::new(false));
+    let r = reentered.clone();
+    *f.rec.1.borrow_mut() = Some(Rc::new(move |code, pressed| {
+        if code == ev::KEY_LEFTCTRL && pressed && !r.replace(true) {
+            s.set_sleeping(true);
+            s.set_sleeping(false);
+        }
+    }));
+    f.wm.send_paste();
+    assert!(reentered.get());
+    assert_eq!(
+        *f.rec.0.borrow(),
+        [(ev::KEY_LEFTCTRL, true), (ev::KEY_LEFTCTRL, false),]
+    );
+    f.rec.1.take();
+    f.rec.0.borrow_mut().clear();
+
+    // A fresh actual picker paste still produces the source chord.
+    f.h.toggle();
+    f.h.paste(1);
+    f.until(|| !f.p.is_open() && !f.rec.0.borrow().is_empty());
+    assert_eq!(
+        *f.rec.0.borrow(),
+        [
+            (ev::KEY_LEFTCTRL, true),
+            (ev::KEY_V, true),
+            (ev::KEY_V, false),
+            (ev::KEY_LEFTCTRL, false),
+        ]
+    );
+}
+
+#[test]
+fn paste_retries_keep_source_deadline_in_same_epoch_but_fresh_epoch_gets_new_wait() {
+    let f = Fixture::new_with_session(true);
+    let session = f.session.as_ref().unwrap();
+    let pump_until = |deadline: Instant| {
+        while Instant::now() < deadline {
+            f.m.event_loop().dispatch().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // Like the source, a new explicit request while the held-key retry
+    // timer is active replaces the request but cannot extend that timer's
+    // original two-second input wait in the SAME session epoch.
+    f.seat.on_key(1, 28 /* KEY_ENTER */, true);
+    f.rec.0.borrow_mut().clear();
+    let first = Instant::now();
+    f.wm.send_paste();
+    pump_until(first + Duration::from_millis(1000));
+    f.wm.send_paste();
+    pump_until(first + Duration::from_millis(2110));
+    f.seat.on_key(2, 28 /* KEY_ENTER */, false);
+    f.rec.0.borrow_mut().clear();
+    pump_until(Instant::now() + Duration::from_millis(90));
+    assert!(f.rec.0.borrow().is_empty());
+
+    // A fresh action after a real session edge has its own wait budget.
+    // Release after the old request would have expired but well before the
+    // newly admitted two-second deadline.
+    f.seat.on_key(3, 28 /* KEY_ENTER */, true);
+    f.rec.0.borrow_mut().clear();
+    let second = Instant::now();
+    f.wm.send_paste();
+    pump_until(second + Duration::from_millis(1000));
+    session.set_sleeping(true);
+    session.set_sleeping(false);
+    f.wm.send_paste();
+    pump_until(second + Duration::from_millis(2110));
+    f.seat.on_key(4, 28 /* KEY_ENTER */, false);
+    f.rec.0.borrow_mut().clear();
+    f.until(|| !f.rec.0.borrow().is_empty());
+    assert_eq!(
+        *f.rec.0.borrow(),
+        [
+            (ev::KEY_LEFTCTRL, true),
+            (ev::KEY_V, true),
+            (ev::KEY_V, false),
+            (ev::KEY_LEFTCTRL, false),
+        ]
+    );
 }

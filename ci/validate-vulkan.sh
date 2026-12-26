@@ -177,7 +177,12 @@ run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::imp
 # Real staging ownership and measured command/wait count gate. Timing itself
 # is recorded evidence, not a portable speed or energy assertion.
 run_tests actual-vulkan-staged-shm-upload "$libtest" 8 0 render::vulkan_renderer::staged_upload_tests::
+run_tests actual-mapped-shadow-batches "$libtest" 3 0 render::vulkan_renderer::mapped_batch_tests::
 run_tests grid-geometry-policy "$libtest" 2 0 render::vulkan_renderer::grid_geometry_tests::
+# Exercise the actual first private snapshot, not a warmed/replayed shader
+# cache. This lane has its independent bounded proof deadline, not the
+# ordinary output scheduler's acquire or presentation deadline.
+MESA_SHADER_CACHE_DISABLE=true run_tests actual-desk-transition-capture "$libtest" 2 0 render::vulkan_renderer::transition_capture_tests::
 run_tests actual-owned-animation-snapshot "$libtest" 2 0 render::vulkan_renderer::animation_snapshot_tests::
 run_tests animation-snapshot-generation-rank "$libtest" 1 0 scene::window_animation::animation_snapshot_generation_tests::
 run_tests existing-window-animation "$animation_test" 22 0

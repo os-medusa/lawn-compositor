@@ -36,6 +36,7 @@ use lawn_toolkit::{
     base::{
         geometry::{Point, Rect, RectF, Size},
         region::Region,
+        signal::{Signal, Subscription},
     },
     ui::{
         embedded_window::EmbeddedWindow,
@@ -64,9 +65,22 @@ impl ShellBuffer {
         }
     }
 }
+/// The source WindowRenderer receives these exact ShellWindow transitions.
+#[derive(Clone, Copy)]
+pub(super) enum PanelFrameEvent {
+    Schedule,
+    Cancel,
+    Retire,
+}
 struct ShellWindowState {
     surface: SurfaceId,
     shown: Cell<bool>,
+    // Held across source frameStarting and sharedTexture; ordinary commits
+    // must not publish pending state before that frame is attached.
+    frame_production: RefCell<()>,
+    panel_frames: Signal<PanelFrameEvent>,
+    // Source geometry/visibility notification only, never a second frame owner.
+    host_changed: Signal<()>,
     children: RefCell<Vec<Weak<ShellWindowState>>>,
     embedded: Rc<RefCell<EmbeddedWindow>>,
     parent: Option<Weak<ShellWindowState>>,
@@ -88,9 +102,12 @@ impl ShellWindowState {
         role: &Rc<ShellSurface>,
         parent: Option<&Rc<Self>>,
     ) -> Rc<Self> {
-        Rc::new_cyclic(|this| Self {
+        let state = Rc::new_cyclic(|this| Self {
             surface,
             shown: Cell::new(false),
+            frame_production: RefCell::new(()),
+            panel_frames: Signal::default(),
+            host_changed: Signal::default(),
             children: RefCell::default(),
             embedded,
             parent: parent.map(Rc::downgrade),
@@ -103,7 +120,25 @@ impl ShellWindowState {
             size: Cell::new(Size::default()),
             under_parent: Cell::new(false),
             buffer: RefCell::default(),
-        })
+        });
+        // Source ShellWindow owns onRenderRequested for both its toplevel
+        // and the *same* borrowed Toolkit popup. Install once, not a chain
+        // of closures per panel registration. No callback owns the window.
+        let weak = Rc::downgrade(&state);
+        state.embedded.borrow_mut().on_render_requested = Some(Box::new(move || {
+            if let Some(state) = weak.upgrade() {
+                state.schedule_panel_frame();
+            }
+        }));
+        state
+    }
+    fn notify_host_changed(&self) {
+        self.host_changed.emit(());
+    }
+    fn schedule_panel_frame(&self) {
+        if self.shown.get() {
+            self.panel_frames.emit(PanelFrameEvent::Schedule);
+        }
     }
     fn update_scale(&self, t: &mut SurfaceHierarchy, outputs: &[OutputArea]) {
         let output_name = self.output_name.borrow();
@@ -127,7 +162,9 @@ impl ShellWindowState {
         self.embedded.borrow_mut().set_scale(scale);
         if changed && self.shown.get() {
             self.commit(t);
+            self.schedule_panel_frame();
         }
+        self.notify_host_changed();
         let children = self.children.borrow().clone();
         for child in children.into_iter().filter_map(|child| child.upgrade()) {
             child.update_scale(t, outputs);
@@ -182,6 +219,9 @@ impl ShellWindowState {
         panel
     }
     fn commit(&self, t: &mut SurfaceHierarchy) {
+        if self.frame_production.try_borrow().is_err() {
+            return;
+        }
         let size = self.size.get();
         if size.is_empty() {
             return;
@@ -247,11 +287,13 @@ impl ShellWindowState {
             return;
         }
         self.hide_children(t);
+        self.panel_frames.emit(PanelFrameEvent::Cancel);
         if let Some(surface) = t.surface_mut(self.surface) {
             surface.attach(None, Point::default());
         }
         t.commit(self.surface);
         self.observe_window(t);
+        self.notify_host_changed();
     }
 }
 
@@ -456,6 +498,43 @@ impl ShellWindowSurface {
     pub fn embedded_window(&self) -> &Rc<RefCell<EmbeddedWindow>> {
         &self.state.embedded
     }
+    pub(crate) fn dispatcher(&self) -> &SurfaceDispatcher {
+        &self.dispatcher
+    }
+    pub(crate) fn belongs_to_seat(&self, seat: &Rc<crate::input::seat::Seat>) -> bool {
+        self.manager
+            .seat()
+            .is_some_and(|owner| Rc::ptr_eq(&owner, seat))
+    }
+
+    /// One compositor panel producer per actual ShellWindow, in the same
+    /// SurfaceDispatcher. A second component cannot claim the same window.
+    pub(super) fn connect_panel_frames(
+        &self,
+        dispatcher: &SurfaceDispatcher,
+        callback: impl Fn(PanelFrameEvent) + 'static,
+    ) -> Option<Subscription> {
+        if !self.dispatcher.same_instance(dispatcher) || !self.state.panel_frames.is_empty() {
+            return None;
+        }
+        Some(self.state.panel_frames.connect(callback))
+    }
+    /// One native view owner observes the source's actual geometry and
+    /// visibility. Callbacks may occur while the scene tree or native wrapper
+    /// is borrowed; post a coalesced snapshot on the source event loop.
+    /// This signal never schedules a frame; ShellPanelRuntime remains sole
+    /// producer and owns its existing exclusive panel-frame subscription.
+    #[cfg(feature = "gpui-content")]
+    pub(crate) fn connect_host_changes(
+        &self,
+        dispatcher: &SurfaceDispatcher,
+        callback: impl Fn(()) + 'static,
+    ) -> Option<Subscription> {
+        if !self.dispatcher.same_instance(dispatcher) || !self.state.host_changed.is_empty() {
+            return None;
+        }
+        Some(self.state.host_changed.connect(callback))
+    }
     pub fn place_embedded(&mut self, t: &mut SurfaceHierarchy) -> Option<Rect> {
         let (placement, requested) = {
             let w = self.state.embedded.borrow();
@@ -509,6 +588,8 @@ impl ShellWindowSurface {
                 self.commit(t);
             }
         }
+        self.state.schedule_panel_frame();
+        self.state.notify_host_changed();
         Some(bounds)
     }
     pub fn activate(&self, t: &mut SurfaceHierarchy) {
@@ -589,6 +670,7 @@ impl ShellWindowSurface {
         self.apply_metadata(t);
         self.state.position.set(position);
         self.state.refresh_scale(t);
+        self.state.notify_host_changed();
     }
     pub fn set_size(&mut self, t: &mut SurfaceHierarchy, size: Size) {
         if self.state.size.get() == size || self.is_popup() {
@@ -604,7 +686,9 @@ impl ShellWindowSurface {
         }
         if self.shown() {
             self.commit(t);
+            self.state.schedule_panel_frame();
         }
+        self.state.notify_host_changed();
     }
     pub fn set_geometry(&mut self, t: &mut SurfaceHierarchy, geometry: Rect) {
         self.set_position(t, geometry.top_left());
@@ -811,15 +895,43 @@ impl ShellWindowSurface {
         theme: &Theme,
         frame_time_ns: u64,
     ) -> bool {
+        self.produce_registered_panel_frame(
+            t,
+            renderer,
+            panel,
+            backend,
+            theme,
+            frame_time_ns,
+            || true,
+        )
+    }
+
+    /// A host callback can cancel/retire its registration while rendering.
+    /// Do not attach the old owner's texture after that callback returns.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn produce_registered_panel_frame(
+        &self,
+        t: &mut SurfaceHierarchy,
+        renderer: &mut dyn Renderer,
+        panel: &mut PanelTexture,
+        backend: &mut (impl PanelFrameBackend + ?Sized),
+        theme: &Theme,
+        frame_time_ns: u64,
+        still_registered: impl FnOnce() -> bool,
+    ) -> bool {
         if !self.shown() || self.state.size.get().is_empty() {
             return false;
         }
         panel.set_frame_time(frame_time_ns);
-        self.toolkit_frame_starting(t, theme);
-        let Some(texture) = panel.shared_texture(renderer, backend, true) else {
+        let texture = {
+            let _producing = self.state.frame_production.borrow_mut();
+            self.toolkit_frame_starting(t, theme);
+            panel.shared_texture(renderer, backend, true)
+        };
+        let Some(texture) = texture else {
             return false;
         };
-        if !self.shown() || self.state.size.get().is_empty() {
+        if !still_registered() || !self.shown() || self.state.size.get().is_empty() {
             return false;
         }
         self.set_panel_texture(t, texture, panel.last_damage());
@@ -869,6 +981,9 @@ impl ShellWindowSurface {
             self.role.grab(t, PopupGrabClient::Shell);
         }
         self.commit(t);
+        // Explicit even if Toolkit already latched a hidden/early request.
+        self.state.schedule_panel_frame();
+        self.state.notify_host_changed();
     }
     pub fn hide(&mut self, t: &mut SurfaceHierarchy) {
         self.state.hide(t);
@@ -883,6 +998,11 @@ impl ShellWindowSurface {
 }
 impl Drop for ShellWindowSurface {
     fn drop(&mut self) {
+        // Cancel/retire before native role/surface teardown, just as source
+        // ShellWindow removes itself from WindowRenderer before destruction.
+        self.state.shown.set(false);
+        self.state.notify_host_changed();
+        self.state.panel_frames.emit(PanelFrameEvent::Retire);
         let manager = self.manager.clone();
         if let Some(observer) = self.output_observer.take() {
             manager.remove_observer(observer);

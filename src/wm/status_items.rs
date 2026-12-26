@@ -432,7 +432,10 @@ impl SurfaceObserver for StatusItem {
         let Some(s) = t.surface(surface) else {
             return;
         };
-        let size = if self.is_placed() {
+        // Embedded items wait for their parent's commit. External host slots
+        // are desynchronized: by this notification their attachment has
+        // already moved from cached to current, even on a same-size repaint.
+        let size = if t.is_synchronized(surface) {
             s.cached_content_size()
         } else {
             s.content_size()

@@ -314,6 +314,12 @@ pub trait Renderer {
     fn can_reuse_texture(&self, _: &dyn Texture) -> bool {
         true
     }
+    /// An immediate backend's source cache is always valid. A deferred
+    /// backend may reject a set whose producer was canceled or is outside
+    /// this recording, without changing ordinary texture reuse policy.
+    fn texture_cache_set_ready(&self, _: &TextureSet) -> bool {
+        true
+    }
 
     fn set_output_context(&mut self, context: OutputRenderContext) {
         self.state_mut().set_output_context(context);
@@ -555,19 +561,35 @@ pub fn cached_texture_set(
     key: String,
     make: impl FnOnce(&mut dyn Renderer) -> Vec<Option<Box<dyn Texture>>>,
 ) -> TextureSet {
-    let state = renderer.state_mut();
-    if let Some(i) = state.texture_cache.iter().position(|(k, _)| *k == key) {
-        let entry = state.texture_cache.remove(i).expect("cache position");
-        let result = entry.1.clone();
-        state.texture_cache.push_front(entry);
-        return result;
+    let pos = renderer
+        .state()
+        .texture_cache
+        .iter()
+        .position(|(k, _)| *k == key);
+    if let Some(i) = pos {
+        let entry = renderer
+            .state_mut()
+            .texture_cache
+            .remove(i)
+            .expect("cache position");
+        if renderer.texture_cache_set_ready(&entry.1) {
+            let result = entry.1.clone();
+            renderer.state_mut().texture_cache.push_front(entry);
+            return result;
+        }
+        // No issuing command produced this set for the current recording.
+        // Rebuild via the original owner rather than drawing an undefined image.
     }
     let textures: TextureSet = make(renderer)
         .into_iter()
         .map(|t| t.map(Rc::from))
         .collect();
+    let ready = renderer.texture_cache_set_ready(&textures);
     let state = renderer.state_mut();
     state.texture_cache_misses += 1;
+    if !ready {
+        return textures;
+    }
     if state.texture_cache.len() == TEXTURE_CACHE_LIMIT {
         state.texture_cache.pop_back();
     }

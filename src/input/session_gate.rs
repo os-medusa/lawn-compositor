@@ -21,4 +21,9 @@ pub trait SessionGate {
     fn allows_focus(&self, surface: Option<SurfaceId>) -> bool;
     /// Windows never live in the secure container.
     fn allows_activation(&self) -> bool;
+    /// Authorization for a delayed clipboard paste. The real session
+    /// overrides this with its transition epoch and full awake/seat policy.
+    fn clipboard_paste_epoch(&self) -> Option<u64> {
+        self.allows_activation().then_some(0)
+    }
 }

@@ -332,7 +332,7 @@ fn screensaver_cookies_and_already_departed_owner() {
 #[test]
 fn sleep_inhibitor_wire_fd_released_only_after_all_outputs_and_reacquired() {
     let f = Fixture::new(SessionState::Active);
-    let s = SleepLock::new(f.main.event_loop(), f.session.clone(), Some(f.host.clone()));
+    let s = SleepLock::start_native(f.main.event_loop(), &f.session, f.host.clone()).unwrap();
     assert!(s.start(true));
     assert!(s.start(false));
     f.until(|| s.holds_inhibitor());
@@ -374,8 +374,7 @@ fn sleep_inhibitor_wire_fd_released_only_after_all_outputs_and_reacquired() {
 #[test]
 fn sleep_greeter_marks_sleeping_and_releases_without_lock_or_hint() {
     let f = Fixture::new(SessionState::Login);
-    let s = SleepLock::new(f.main.event_loop(), f.session.clone(), Some(f.host.clone()));
-    assert!(s.start(false));
+    let s = SleepLock::start_native(f.main.event_loop(), &f.session, f.host.clone()).unwrap();
     f.until(|| s.holds_inhibitor());
     assert_eq!(
         &f.logind.calls.lock().unwrap()[0][2],
@@ -654,6 +653,61 @@ fn late_delay_reply_is_closed_while_sleeping_and_next_wake_retries() {
     f.until(|| s.holds_inhibitor());
     assert_eq!(f.logind.calls.lock().unwrap().len(), 2);
 }
+#[test]
+fn native_sleep_monitor_survives_unavailable_lock_owner() {
+    use lawn_compositor::session::session_state::SessionObserver;
+    struct Observer(Rc<SleepLock>, RefCell<Vec<(bool, bool)>>);
+    impl SessionObserver for Observer {
+        fn on_session_state_changed(&self, _: SessionState) {}
+        fn on_session_sleeping_changed(&self, sleeping: bool) {
+            self.1
+                .borrow_mut()
+                .push((sleeping, self.0.holds_inhibitor()));
+        }
+    }
+    let f = Fixture::new(SessionState::Active);
+    f.session.set_lock_available(false);
+    let lock = SleepLock::start_native(f.main.event_loop(), &f.session, f.host.clone())
+        .expect("ordinary native session must still follow logind without an auth owner");
+    let observer = Rc::new(Observer(lock.clone(), RefCell::default()));
+    let erased: Rc<dyn SessionObserver> = observer.clone();
+    f.session.add_observer(&erased);
+    f.until(|| lock.holds_inhibitor());
+    assert_eq!(
+        f.logind.calls.lock().unwrap()[0],
+        [
+            "sleep",
+            "Cutefish",
+            "Prepare the display before sleeping",
+            "delay"
+        ],
+    );
+    assert!(f.session.allows_capture());
+    let epoch = f.session.transition_epoch();
+    f.prepare(true);
+    f.until(|| f.session.is_sleeping() && !lock.holds_inhibitor());
+    assert_eq!(observer.1.borrow().as_slice(), &[(true, true)]);
+    assert_ne!(f.session.transition_epoch(), epoch);
+    assert_eq!(f.session.state(), SessionState::Active);
+    assert!(!f.session.lock_available());
+    assert!(!f.session.allows_capture());
+    assert!(f.logind.hints.lock().unwrap().is_empty());
+    f.until(|| rustix::io::read(&f.logind.readers.lock().unwrap()[0], &mut [0u8; 1]) == Ok(0));
+    f.prepare(false);
+    f.until(|| !f.session.is_sleeping() && lock.holds_inhibitor());
+    assert_eq!(
+        observer.1.borrow().as_slice(),
+        &[(true, true), (false, false)]
+    );
+    assert_eq!(f.logind.calls.lock().unwrap().len(), 2);
+    assert!(f.session.allows_capture());
+    assert!(f.logind.hints.lock().unwrap().is_empty());
+    drop(erased);
+    drop(observer);
+    drop(lock);
+    f.until(|| rustix::io::read(&f.logind.readers.lock().unwrap()[1], &mut [0u8; 1]) == Ok(0));
+}
+
 #[test]
 fn sleep_observers_see_delay_fd_before_greeter_is_allowed_to_sleep() {
     use lawn_compositor::session::session_state::SessionObserver;

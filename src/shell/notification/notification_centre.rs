@@ -99,6 +99,11 @@ impl Row {
     pub fn notification(&self) -> Notification {
         self.notification.borrow().clone()
     }
+    /// Read the existing row content without cloning a notification on each frame.
+    #[cfg(feature = "gpui-content")]
+    pub(super) fn with_card_content<T>(&self, f: impl FnOnce(&Notification, &str) -> T) -> T {
+        f(&self.notification.borrow(), &self.time_text.borrow())
+    }
     pub fn group_key(&self) -> String {
         self.notification.borrow().group_key()
     }

@@ -35,7 +35,7 @@ Native dependency names are maintained there. On Arch, use an ordinary clean
 makepkg/chroot build as the package builder, never compile as root on the
 running desktop. The CPU target is x86_64; no aarch64 package is claimed.
 
-The stages contain original notices and exact protocol license texts, all 186
+The stages contain all nine exact original base notices (including the GPUI Fast Linux source notice) and exact protocol license texts, all 186
 shell artwork paths including their two original relative symlinks, and all 23
 compiled source translation catalogues. The original template and all source
 catalogue/artwork/PAM blobs (216) are preserved, with original Git mode/hash
@@ -43,8 +43,12 @@ ledger in `packaging/reference-assets.tsv`. The shell assets are staged
 non-executable. Every vendored protocol XML (including wlr-layer-shell and
 wlr-data-control) is installed byte-for-byte with its source notice. The Xwayland-shell XML is copied from locked
 wayland-protocols 0.32.8, the actual Rust protocol source. Staged regular files
-are covered by package-files.sha256; the package verifier also checks the
-relative links and absence of known C++ package path collisions. Original
+are exhaustively covered by package-files.sha256; the package and default
+GLES VM archive verifiers require all five regular x86_64 ELF executables at
+their exact paths and the exact original notice inventory/bytes. The archive
+verifier checks the complete regular-file checksum ledger before guest
+extraction. The package verifier also checks the relative links and absence
+of known C++ package path collisions. Original
 DisplayConfig source XML was not present in the pinned compositor source;
 its live Rust D-Bus API is introspectable, not replaced by a guessed XML.
 
@@ -95,14 +99,35 @@ unprivileged synthetic UID against deliberately invalid seat startup. The
 normal named-socket and live XWayland tests remain required afterwards.
 
 The internal artifact `lawn-session-stage-<source SHA>` contains
-lawn-stage.tar.gz and SHA256SUMS. The deterministic tar header uses the source
-commit time and root numeric owner; this does not assert bit-for-bit
-reproducible binaries across all toolchain/distribution versions. The artifact
-is an input to further testing, not a publicly distributed package or stable
-release.
+`lawn-stage.tar.gz`, `source.json` and `SHA256SUMS`. The deterministic tar
+header uses the source commit time and root numeric owner. In a fresh artifact
+directory the validation runner records the exact clean committed source SHA,
+Git tree, Cargo.lock SHA256, archive SHA256 and SHA256 of all five actual release
+executables after checking that their staged copies match the build outputs.
+The checksum manifest covers both the archive and source record. The virtual
+session checks this record against the exact checked-out source before any
+guest extraction. Retain the build evidence and use only a successful exact
+validation run; this trusted-runner record is not a signature or an attestation
+of arbitrary package binaries, nor does it assert bit-for-bit reproducibility
+across toolchains/distributions.
 
-Use the **Lawn virtual DRM session qualification** workflow manually with
-the successful main validation workflow's run ID. It verifies the source
+For an equivalent local default GLES release stage, from its clean exact
+checkout after locked release build and stage verification, create the archive
+in a fresh directory and run:
+
+```sh
+python3 ci/verify-vm-archive.py --write-provenance "$artifact_dir" "$source_sha" "$release_bins"
+python3 ci/verify-vm-archive.py --verify-provenance "$artifact_dir" "$source_sha"
+```
+
+Do not re-label an existing archive as a new build or substitute a diagnostic
+revision. Local guest media must carry `source.json` along with the archive
+and its checksum manifest. The artifact is an input to further testing, not a
+publicly distributed package or stable release.
+
+The **Lawn virtual DRM session qualification** workflow runs automatically after
+a successful validation of current main. It can also be run manually with
+a successful main validation workflow's run ID. It verifies the source
 commit and archive contents and boots a fresh disposable Debian generic
 guest under QEMU TCG. The official image SHA512 and package SHA256 are
 recorded. The probe retains bounded launcher/client diagnostics with phase markers
@@ -117,7 +142,11 @@ synthetic user, not the headless backend or a mocked KMS device.
 The VM checks installed file modes/licenses, real native launcher startup,
 Wayland registry/output/seat, an actual Weston SHM client's xdg configure
 and attached buffer plus a callback specifically requested by wl_surface.frame,
-and normal session termination/socket cleanup. It records serial logs and
+and advancing frame-submission KMS commits and unique presentation completions
+on the same guest output between the pre-client baseline and post-callback
+sample. The two samples corroborate virtual display progress in the client
+interval, not the identity or pixel contents of an individual frame. The probe
+also requires normal session termination/socket cleanup. It records serial logs and
 only succeeds on the explicit guest PASS marker. A virtual KMS success is
 not physical GPU/display qualification or a login-manager interaction test;
 continue the physical eDP/HDMI, suspend, HDR, input, lock and multi-output

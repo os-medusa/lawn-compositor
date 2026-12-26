@@ -13,3 +13,6 @@ pub mod notification_popups;
 pub mod notification_server;
 pub mod notification_settings;
 pub mod notifications;
+
+#[cfg(feature = "gpui-content")]
+pub mod centre_card_content;

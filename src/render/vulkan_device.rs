@@ -562,8 +562,9 @@ impl VulkanSubmission {
     pub(crate) fn retained_resources(&self) -> &[Rc<dyn Any>] {
         self.retained.as_deref().unwrap_or(&[])
     }
-    /// Synchronous qualification or exceptional bounded CPU-staging
-    /// pressure only. Ordinary native frame scheduling does not wait.
+    /// Synchronous qualification, exceptional bounded CPU-staging pressure
+    /// or a private desk snapshot without an asynchronous submission owner.
+    /// Ordinary native frame scheduling does not wait.
     pub(crate) fn wait_for_proof(&mut self) -> Result<()> {
         if self.wait(5_000_000_000)? {
             Ok(())

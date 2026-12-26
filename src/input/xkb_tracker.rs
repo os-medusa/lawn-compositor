@@ -393,6 +393,16 @@ impl XkbTracker {
             state.key_get_one_sym(keycode(code)).raw()
         })
     }
+    /// The delivered XKB state's native text, including control characters
+    /// and multi-symbol UTF-8. Unlike keysym_to_utf32, this reflects the
+    /// actual Ctrl/AltGr/layout state. The source Toolkit KeyEvent remains
+    /// keysym-based; the GPUI Linux adapter consumes this separate snapshot.
+    #[cfg(feature = "gpui-content")]
+    pub(crate) fn native_key_text(&self, code: u32) -> Option<(u32, String)> {
+        let state = self.state.as_ref()?;
+        let key = keycode(code);
+        Some((state.key_get_utf32(key), state.key_get_utf8(key)))
+    }
     pub fn base_keysym(&self, code: u32) -> u32 {
         let (Some(keymap), Some(state)) = (&self.keymap, &self.state) else {
             return KEY_NoSymbol;

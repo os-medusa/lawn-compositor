@@ -389,6 +389,12 @@ impl X11Windows {
             if let Some(observer) = w.wm_observer.take() {
                 window.remove_observer(observer)
             }
+            // Xwm::detach revokes the close callback before notifying the
+            // WM about removal. A retained Rust Window can also outlive its
+            // mapping: its XID must no longer accept any of its WM actions.
+            window.set_close_callback(None);
+            window.set_ping_callback(None);
+            window.set_kill_callback(None);
             manager.destroy_window(t, &window);
         }
     }

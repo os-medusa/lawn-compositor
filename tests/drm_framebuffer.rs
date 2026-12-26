@@ -4024,25 +4024,91 @@ fn runtime_reentrant_host_request_survives_scheduler_snapshot_and_signal_request
         requested: false,
     });
     *weak.borrow_mut() = Some(f.runtime.downgrade());
+    let separate = Rc::new(Cell::new(None));
+    let presented = Rc::new(RefCell::new(Vec::new()));
     let _sub = f.runtime.events().connect({
         let weak = f.runtime.downgrade();
+        let separate = separate.clone();
+        let presented = presented.clone();
         move |event| {
-            if matches!(event, OutputFrameEvent::Presented { frame: 1, .. }) {
-                weak.upgrade()
-                    .unwrap()
-                    .schedule_frame(Reason::Surface, false);
+            if let OutputFrameEvent::Presented { frame, .. } = event {
+                presented.borrow_mut().push(frame);
+                if frame == 1 {
+                    let runtime = weak.upgrade().unwrap();
+                    // At delivery, frame two may already have been rendered
+                    // into the queue and committed by the preceding flip.
+                    separate.set(Some(
+                        runtime.inspect(|d| d.token_for_frame(2).is_some()).unwrap(),
+                    ));
+                    runtime.schedule_frame(Reason::Surface, false);
+                }
             }
         }
     });
     assert!(f.runtime.enable().unwrap());
-    f.flip(1, 1);
     assert!(f.runtime.wakeup_armed().is_some());
-    f.drive_to_commit(2);
-    assert!(
+    assert_eq!(commits(&f.device).len(), 1);
+    assert_eq!(
         f.runtime
-            .inspect(|d| d.scheduler().stats().coalesced >= 1)
-            .unwrap()
+            .inspect(|d| d.scheduler().stats().reasons[Reason::Scene as usize])
+            .unwrap(),
+        1,
+        "the request arriving inside the frame-one host survived its snapshot"
     );
+    f.flip(1, 1);
+    // Toolkit dispatch may run an already-due timer before the flip fd, or
+    // run the newly due timer after the flip callback within the same turn.
+    // An absent timer is legal only if frame two actually has a KMS token.
+    assert!(
+        f.runtime.wakeup_armed().is_some()
+            || f.runtime
+                .inspect(|d| d.token_for_frame(2).is_some())
+                .unwrap()
+    );
+    let separate = separate.get().expect("exact frame-one presentation event");
+    let stats = f
+        .runtime
+        .inspect(|d| d.scheduler().stats().clone())
+        .unwrap();
+    assert_eq!(stats.requests, 3);
+    assert_eq!(stats.reasons[Reason::Startup as usize], 1);
+    assert_eq!(stats.reasons[Reason::Scene as usize], 1);
+    assert_eq!(stats.reasons[Reason::Surface as usize], 1);
+    assert_eq!(stats.coalesced, u64::from(!separate));
+    let expected = if separate { 3 } else { 2 };
+    for frame in 2..=expected {
+        f.drive_to_commit(frame);
+        let token = f
+            .runtime
+            .inspect(|d| d.token_for_frame(frame as u64).unwrap())
+            .unwrap();
+        assert_eq!(commits(&f.device)[frame - 1].2, token);
+        f.raw_flip(token, frame as u32);
+        assert!(
+            f.runtime
+                .inspect(|d| d.token_for_frame(frame as u64))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(commits(&f.device).len(), expected);
+    assert_eq!(
+        *presented.borrow(),
+        (1..=expected as u64).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        f.runtime.inspect(|d| d.scheduler().state()).unwrap(),
+        lawn_compositor::render::output_scheduler::State::Idle
+    );
+    assert_eq!(
+        f.runtime
+            .inspect(|d| d.scheduler().pending_frames())
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    assert_eq!(f.runtime.timeout_armed(), None);
+    assert!(f.runtime.take_error().is_none());
 }
 #[test]
 fn runtime_disable_cancels_timers_and_drop_ignores_late_kernel_cookie() {
@@ -5324,7 +5390,16 @@ fn source_output_full_repaint_query_is_used_for_external_and_internal_requests()
     assert_eq!(calls.get(), baseline + 1);
     f.runtime.withdraw_secure_presentation();
     assert_eq!(calls.get(), baseline + 2);
-    f.runtime.update(|driver| driver.warm_up()).unwrap();
+    f.runtime
+        .inspect(|_| {
+            // Input may deliver another intent during a borrowed output turn.
+            // Neither intent is lost to an attempted nested mutable borrow,
+            // and both warm the same upcoming frame.
+            f.runtime.warm_up();
+            f.runtime.warm_up();
+            assert_eq!(calls.get(), baseline + 2);
+        })
+        .unwrap();
     assert_eq!(calls.get(), baseline + 3);
 }
 

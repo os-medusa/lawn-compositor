@@ -746,6 +746,7 @@ pub(crate) struct VulkanTexture {
     metadata: TextureMetadata,
     content_pixels: RectF,
     rendered: bool,
+    nearest: bool,
     mips: RefCell<Option<Rc<VulkanImage>>>,
     max_lod: Cell<i32>,
 }
@@ -757,9 +758,19 @@ impl VulkanTexture {
             metadata: Default::default(),
             content_pixels,
             rendered: true,
+            nearest: false,
             mips: RefCell::new(None),
             max_lod: Cell::new(-1),
         })
+    }
+    /// Source capture_texture allocates a private GL_NEAREST texture.
+    pub(crate) fn transition(image: Rc<VulkanImage>) -> Box<Self> {
+        let mut texture = Self::rendered(image, RectF::default());
+        texture.nearest = true;
+        texture
+    }
+    pub(crate) fn nearest(&self) -> bool {
+        self.nearest
     }
     pub(crate) fn mip_image(&self) -> Option<Rc<VulkanImage>> {
         self.mips.borrow().clone()
@@ -821,6 +832,7 @@ impl VulkanTexture {
             metadata: Default::default(),
             content_pixels: RectF::default(),
             rendered: false,
+            nearest: false,
             mips: RefCell::new(None),
             max_lod: Cell::new(-1),
         });

@@ -16,11 +16,11 @@ client_log="$LOGS_DIRECTORY/lawn-client.log"
 launcher=
 client=
 output_stats() {
-    echo "LAWN_VM_OUTPUT_STATS phase=$phase"
-    timeout 3s busctl --user call org.cutefish.WindowDebug1 /org/cutefish/WindowDebug1 org.cutefish.WindowDebug1 OutputStats || true
+    echo "LAWN_VM_OUTPUT_STATS phase=$phase" >&2
+    timeout --kill-after=1s 8s busctl --user --full call org.cutefish.WindowDebug1 /org/cutefish/WindowDebug1 org.cutefish.WindowDebug1 OutputStats
 }
 cleanup() {
-    if [[ -n "$launcher" ]] && kill -0 "$launcher" 2>/dev/null; then output_stats; fi
+    if [[ -n "$launcher" ]] && kill -0 "$launcher" 2>/dev/null; then output_stats || true; fi
     for child in "$client" "$launcher"; do
         if [[ -n "$child" ]] && kill -0 "$child" 2>/dev/null; then
             kill -TERM "$child" 2>/dev/null || true
@@ -75,17 +75,40 @@ for global in wl_compositor xdg_wm_base wl_output wl_seat; do
 done
 # A real mapped shared-memory Wayland client must receive a configure and a
 # compositor frame callback. Merely owning the socket is not graphical proof.
+if [[ -f /etc/lawn-vm-shell-revision ]]; then
+    phase=supervised-shell
+    echo "LAWN_VM_PHASE $phase"
+    timeout --kill-after=3s 120s /usr/local/bin/lawn-vm-shell-probe --wait "$launcher" 100 "$LOGS_DIRECTORY/shell-state.json"
+fi
 phase=client-frame
 echo "LAWN_VM_PHASE $phase"
+stats_before="$LOGS_DIRECTORY/output-stats-before.log"
+stats_after="$LOGS_DIRECTORY/output-stats-after.log"
+# Take a baseline before this client can connect; absolute nonzero counts
+# could describe only the initial modeset/startup frames.
+output_stats | tee "$stats_before"
 WAYLAND_DEBUG=client weston-simple-shm > "$client_log" 2>&1 &
 client=$!
-output_stats
 # A single bounded, incremental reader: do not repeatedly scan a growing trace
 # or spawn a Python process for every poll on software-emulated hardware.
 timeout --kill-after=2s 45s /usr/local/bin/lawn-vm-client-trace --wait 35 "$client_log"
 kill -0 "$client"
 kill -0 "$launcher"
-output_stats
+# Callback delivery and KMS events run on different schedules. Allow bounded
+# settling, requiring both counters to move on the same virtual output.
+for attempt in 1 2 3; do
+    output_stats | tee "$stats_after"
+    if /usr/local/bin/lawn-vm-output-stats "$stats_before" "$stats_after"; then
+        break
+    else
+        result=$?
+        if [[ $result != 1 || $attempt == 3 ]]; then exit "$result"; fi
+    fi
+    sleep 0.5
+done
+if [[ -f /etc/lawn-vm-shell-revision ]]; then
+    /usr/local/bin/lawn-vm-shell-probe --same "$launcher" "$LOGS_DIRECTORY/shell-state.json"
+fi
 phase=teardown
 echo "LAWN_VM_PHASE $phase"
 kill -TERM "$client"
@@ -101,8 +124,11 @@ if kill -0 "$launcher" 2>/dev/null; then
     exit 1
 fi
 wait "$launcher"
+if [[ -f /etc/lawn-vm-shell-revision ]]; then
+    /usr/local/bin/lawn-vm-shell-probe --retired "$LOGS_DIRECTORY/shell-state.json"
+fi
 launcher=
 test ! -e "$XDG_RUNTIME_DIR/lawn-0"
 test ! -e "$XDG_RUNTIME_DIR/lawn-0.lock"
 phase=complete
-echo "PASS: real virtual DRM native launcher, registry, actual SHM client configure/frame callback and graceful teardown"
+echo "PASS: real virtual DRM native launcher, registry, actual SHM client configure/frame callback, virtual KMS submission/completion and graceful teardown"

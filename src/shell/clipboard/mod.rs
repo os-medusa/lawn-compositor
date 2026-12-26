@@ -8,3 +8,6 @@ pub mod clipboard_picker_images;
 pub mod clipboard_store;
 
 pub mod clipboard_picker_view;
+
+#[cfg(feature = "gpui-content")]
+pub mod picker_content;

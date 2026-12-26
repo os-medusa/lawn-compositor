@@ -39,17 +39,65 @@ fn attribute(tag: &str, name: &str) -> String {
     String::new()
 }
 pub fn styled_text_spans(markup: &str, link_color: Color) -> Vec<Span> {
+    styled_text_spans_impl(markup, link_color, None).0
+}
+
+#[derive(Clone, Copy)]
+struct SpanBudget {
+    count: usize,
+    payload_bytes: usize,
+    max_link_bytes: usize,
+}
+
+/// Visual-only parsing budget. Do not truncate a link destination: an
+/// oversized destination is inert, not an action on a different URI. Some
+/// markup can repeat the same link in many spans; charge each actual copy.
+#[cfg(feature = "gpui-content")]
+pub(super) fn styled_text_spans_limited(
+    markup: &str,
+    link_color: Color,
+    max_spans: usize,
+    max_payload_bytes: usize,
+    max_link_bytes: usize,
+) -> (Vec<Span>, bool) {
+    styled_text_spans_impl(
+        markup,
+        link_color,
+        Some(SpanBudget {
+            count: max_spans,
+            payload_bytes: max_payload_bytes,
+            max_link_bytes,
+        }),
+    )
+}
+
+fn styled_text_spans_impl(
+    markup: &str,
+    link_color: Color,
+    mut budget: Option<SpanBudget>,
+) -> (Vec<Span>, bool) {
+    let max_link_bytes = budget.map_or(usize::MAX, |b| b.max_link_bytes);
     let mut spans = Vec::new();
     let (mut bold, mut italic, mut underline) = (0usize, 0usize, 0usize);
     let mut links = Vec::<String>::new();
     let mut text = String::new();
-    let flush = |spans: &mut Vec<Span>,
-                 text: &mut String,
-                 bold: usize,
-                 italic: usize,
-                 underline: usize,
-                 links: &[String]| {
+    let mut flush = |spans: &mut Vec<Span>,
+                     text: &mut String,
+                     bold: usize,
+                     italic: usize,
+                     underline: usize,
+                     links: &[String]| {
         if !text.is_empty() {
+            if let Some(limit) = budget.as_mut() {
+                let Some(bytes) = text.len().checked_add(links.last().map_or(0, String::len))
+                else {
+                    return false;
+                };
+                if spans.len() >= limit.count || bytes > limit.payload_bytes {
+                    return false;
+                }
+                limit.payload_bytes -= bytes;
+            }
             spans.push(Span {
                 text: std::mem::take(text),
                 weight: if bold > 0 { 700 } else { 0 },
@@ -59,6 +107,7 @@ pub fn styled_text_spans(markup: &str, link_color: Color) -> Vec<Span> {
                 link: links.last().cloned().unwrap_or_default(),
             });
         }
+        true
     };
     let mut rest = markup;
     while let Some(c) = rest.chars().next() {
@@ -79,7 +128,9 @@ pub fn styled_text_spans(markup: &str, link_color: Color) -> Vec<Span> {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if matches!(name.as_str(), "b" | "strong" | "i" | "em" | "u" | "a") {
-                flush(&mut spans, &mut text, bold, italic, underline, &links);
+                if !flush(&mut spans, &mut text, bold, italic, underline, &links) {
+                    return (spans, true);
+                }
                 let toggle = |n: &mut usize| {
                     if closing {
                         *n = n.saturating_sub(1);
@@ -95,7 +146,12 @@ pub fn styled_text_spans(markup: &str, link_color: Color) -> Vec<Span> {
                         if closing {
                             links.pop();
                         } else {
-                            links.push(attribute(tag, "href"));
+                            let link = attribute(tag, "href");
+                            links.push(if link.len() <= max_link_bytes {
+                                link
+                            } else {
+                                String::new()
+                            });
                         }
                     }
                     _ => {}
@@ -107,8 +163,11 @@ pub fn styled_text_spans(markup: &str, link_color: Color) -> Vec<Span> {
             }
             continue;
         }
+        // The source accepts only a semicolon within ten bytes of '&'.
+        // Scan that fixed prefix, not the entire remaining suffix for each
+        // unterminated entity. Byte search cannot split a UTF-8 scalar.
         if c == '&'
-            && let Some(end) = rest.find(';').filter(|i| *i <= 10)
+            && let Some(end) = rest.as_bytes().iter().take(11).position(|b| *b == b';')
         {
             let entity = &rest[1..end];
             let code = match entity {
@@ -142,6 +201,6 @@ pub fn styled_text_spans(markup: &str, link_color: Color) -> Vec<Span> {
         text.push(c);
         rest = &rest[c.len_utf8()..];
     }
-    flush(&mut spans, &mut text, bold, italic, underline, &links);
-    spans
+    let exhausted = !flush(&mut spans, &mut text, bold, italic, underline, &links);
+    (spans, exhausted)
 }

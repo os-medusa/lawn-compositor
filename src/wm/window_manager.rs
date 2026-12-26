@@ -132,7 +132,7 @@ pub struct WindowManager {
     dispatcher: SurfaceDispatcher,
     event_loop: Rc<EventLoop>,
     paste_timer: OnceCell<Rc<lawn_toolkit::base::timer::Timer>>,
-    paste_deadline: Cell<Option<std::time::Instant>>,
+    paste_request: RefCell<Option<Rc<paste::PasteRequest>>>,
     seat: Option<Rc<Seat>>,
     container: Option<NodeRef>,
     activation: OnceCell<Rc<Activation>>,
@@ -196,7 +196,7 @@ impl WindowManager {
             dispatcher,
             event_loop,
             paste_timer: OnceCell::new(),
-            paste_deadline: Cell::new(None),
+            paste_request: RefCell::default(),
             seat,
             container,
             activation: OnceCell::new(),
@@ -473,7 +473,18 @@ impl WindowManager {
         }
     }
     pub fn set_session_gate(&self, gate: Option<Rc<dyn SessionGate>>) {
+        let changed = match (&*self.gate.borrow(), &gate) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !Rc::ptr_eq(old, new),
+            _ => true,
+        };
         self.gate.replace(gate);
+        if changed {
+            self.paste_request.take();
+            if let Some(timer) = self.paste_timer.get() {
+                timer.stop();
+            }
+        }
     }
     pub fn display_manager(&self) -> Option<Rc<DisplayManager>> {
         self.display_manager.borrow().upgrade()

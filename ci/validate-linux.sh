@@ -15,15 +15,24 @@ export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless RUST_TEST_THREADS=2
 unset WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS CUTEFISH_TEST_DRM_DEVICE
 cargo_run() { bash ci/with-toolkit-source.sh "$@"; }
 report() { local name=$1; shift; "$@" 2>&1 | tee "$LAWN_EVIDENCE_DIR/$name.log"; }
+# Capture the committed source before testing/building and require the same
+# clean tracked tree when creating its archive provenance record.
+source_sha=$(git rev-parse HEAD)
+test -z "$(git status --porcelain --untracked-files=no)"
 {
-    git rev-parse HEAD
+    printf '%s\n' "$source_sha"
     rustc --version --verbose
     cargo --version
     sha256sum Cargo.lock
     git -C "$LAWN_TOOLKIT_CHECKOUT" rev-parse "${LAWN_TOOLKIT_REV:-6e6d8d84eb244cd2f2b67abc627f556a378a10b1}^{tree}"
     dpkg-query -W
 } > "$LAWN_EVIDENCE_DIR/build-inputs.txt"
+report package-metadata-fixtures python3 packaging/package_metadata.py --self-test
+report package-archive-fixtures python3 ci/verify-vm-archive.py --self-test
 report vm-trace-parser python3 ci/vm-client-trace.py --self-test
+report vm-shell-input-parser python3 ci/verify-vm-shell-input.py --self-test
+report vm-shell-probe-parser python3 ci/vm-shell-probe.py --self-test
+report vm-output-stats-parser python3 ci/vm-output-stats.py --self-test
 report format cargo fmt --check
 report check cargo_run check --locked --all-targets
 report tests cargo_run test --locked --all-targets --no-fail-fast
@@ -37,12 +46,15 @@ report package-verify bash packaging/verify-stage.sh "$stage_dir"
 report staged-entry bash ci/staged-entry-negative.sh "$stage_dir"
 package_artifact=$(realpath -m "$LAWN_EVIDENCE_DIR/../package-artifact")
 mkdir -p "$package_artifact"
-epoch=$(git show -s --format=%ct HEAD)
+test -z "$(find "$package_artifact" -mindepth 1 -maxdepth 1 -print -quit)"
+epoch=$(git show -s --format=%ct "$source_sha")
 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --format=posix \
     --pax-option=delete=atime,delete=ctime -C "$stage_dir" -cf - etc usr \
     | gzip -n > "$package_artifact/lawn-stage.tar.gz"
-(cd "$package_artifact" && sha256sum lawn-stage.tar.gz > SHA256SUMS)
+report package-provenance python3 ci/verify-vm-archive.py --write-provenance "$package_artifact" "$source_sha" "$build_bins"
+report package-provenance-verify python3 ci/verify-vm-archive.py --verify-provenance "$package_artifact" "$source_sha"
 cp "$package_artifact/SHA256SUMS" "$LAWN_EVIDENCE_DIR/package-sha256.txt"
+cp "$package_artifact/source.json" "$LAWN_EVIDENCE_DIR/package-source.json"
 sha256sum "$build_bins/lawn-compositor" "$build_bins/lawn-session" "$build_bins/cutefish-auth-helper" \
     "$build_bins/cutefish-displayctl" "$build_bins/cutefish-screenshot" > "$LAWN_EVIDENCE_DIR/binary-sha256.txt"
 # Run precisely the filesystem-socket tests, not all ignored tests. The inherited

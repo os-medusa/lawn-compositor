@@ -36,15 +36,14 @@ use crate::{
         secure_container::SecureContainer,
         session_controller::{AuthAuthority, SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
-        sleep_lock::SleepLock,
     },
 };
 use lawn_toolkit::base::{
-    dbus::Connection,
     event_loop::EventLoop,
     geometry::{Point, PointF, Rect},
     i18n::tr,
     signal::Subscription,
+    timer::Timer,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -53,6 +52,7 @@ use std::{
     os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    time::Duration,
 };
 use xkbcommon::xkb::{self, keysyms::*};
 
@@ -126,6 +126,12 @@ struct Cycle {
 }
 
 type BackendFactory = Rc<dyn Fn() -> Rc<dyn AuthBackend>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RepeatKey {
+    code: u32,
+    generation: u64,
+    epoch: u64,
+}
 pub struct AuthRuntime {
     this: Weak<Self>,
     ev: Rc<EventLoop>,
@@ -140,8 +146,9 @@ pub struct AuthRuntime {
     authority: RefCell<Option<AuthAuthority>>,
     observer: Cell<Option<SessionObserverId>>,
     seat_observer: Cell<Option<SeatObserverId>>,
-    sleep_lock: RefCell<Option<Rc<SleepLock>>>,
     generation: Cell<u64>,
+    repeat_timer: Rc<Timer>,
+    repeat_key: Cell<Option<RepeatKey>>,
     cycle: RefCell<Option<Cycle>>,
     editor: RefCell<Editor>,
     compose: RefCell<Option<xkb::compose::State>>,
@@ -321,6 +328,8 @@ impl AuthRuntime {
                 "Native auth text renderer unavailable",
             ));
         }
+        let timer = Timer::new(ev);
+        timer.set_single_shot(true);
         let this = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             ev: ev.clone(),
@@ -335,8 +344,9 @@ impl AuthRuntime {
             authority: RefCell::default(),
             observer: Cell::new(None),
             seat_observer: Cell::new(None),
-            sleep_lock: RefCell::default(),
             generation: Cell::new(0),
+            repeat_timer: timer.clone(),
+            repeat_key: Cell::new(None),
             cycle: RefCell::default(),
             editor: RefCell::default(),
             compose: RefCell::new(compose_state()),
@@ -346,6 +356,12 @@ impl AuthRuntime {
             text,
             stopped: Cell::new(false),
             login_finished: Cell::new(false),
+        });
+        let weak = Rc::downgrade(&this);
+        timer.on_timeout(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.repeat_timeout();
+            }
         });
         let input: Rc<dyn EventSink> = this.clone();
         let authority = session.install_auth_owner(&input, mode == Mode::Lock)?;
@@ -357,28 +373,10 @@ impl AuthRuntime {
         Ok(this)
     }
 
-    /// Native owner installs logind's delay inhibitor only after its auth
-    /// interface is operational. Greeter prepares sleep but never unlocks.
-    pub fn enable_sleep_lock(&self, bus: Connection) -> bool {
-        if self.stopped.get() {
-            return false;
-        }
-        if self.sleep_lock.borrow().is_some() {
-            return true;
-        }
-        let lock = SleepLock::new(&self.ev, self.session.clone(), Some(bus));
-        if !lock.start(self.mode == Mode::Lock) {
-            return false;
-        }
-        self.sleep_lock.replace(Some(lock));
-        true
-    }
-
     pub fn shutdown(&self) {
         if self.stopped.replace(true) {
             return;
         }
-        self.sleep_lock.take();
         self.clear_editor();
         self.user_text.borrow_mut().clear();
         self.cycle.take();
@@ -395,6 +393,7 @@ impl AuthRuntime {
     }
 
     fn clear_editor(&self) {
+        self.stop_key_repeat();
         self.editor.borrow_mut().clear();
         if let Some(compose) = self.compose.borrow_mut().as_mut() {
             compose.reset();
@@ -514,6 +513,11 @@ impl AuthRuntime {
         {
             return;
         }
+        // Source AuthUi cancels repeat on controller state changes. A
+        // repeated key must never carry from the old prompt into the next.
+        if event == Event::StateChanged {
+            self.stop_key_repeat();
+        }
         if matches!(
             event,
             Event::AuthenticationFailed
@@ -579,6 +583,7 @@ impl AuthRuntime {
             }
     }
     fn submit(&self) {
+        self.stop_key_repeat();
         if !self.input_allowed() {
             return;
         }
@@ -669,6 +674,87 @@ impl AuthRuntime {
             }
         }
     }
+    fn stop_key_repeat(&self) {
+        self.repeat_key.set(None);
+        self.repeat_timer.stop();
+    }
+
+    fn repeat_identity(&self, code: u32) -> RepeatKey {
+        RepeatKey {
+            code,
+            generation: self.generation.get(),
+            epoch: self.session.transition_epoch(),
+        }
+    }
+
+    /// AuthRuntime edits only the local secure text fields. Repeating Return,
+    /// session/layout selection or other commands would not be text editing
+    /// and must never issue another authentication request. Read the actual
+    /// Seat XKB state each time, not the text or modifiers from an old event.
+    fn repeat_edit_symbol(&self, code: u32) -> Option<u32> {
+        if !self.input_allowed() || !self.seat.key_repeat_settings().enabled {
+            return None;
+        }
+        let controller = self.controller()?;
+        if controller.succeeded()
+            || (controller.busy() && controller.prompt().is_none())
+            || (controller.interactive()
+                && controller.prompt().is_none()
+                && (!self.manual_user.get() || controller.busy()))
+        {
+            return None;
+        }
+        let xkb = self.seat.xkb_tracker();
+        if !xkb.key_repeats(code) || xkb.modifier_active("Control") || xkb.modifier_active("Mod4") {
+            return None;
+        }
+        let sym = xkb.keysym(code);
+        (sym == KEY_BackSpace
+            || char::from_u32(xkb::keysym_to_utf32(xkb::Keysym::new(sym)))
+                .is_some_and(|ch| !ch.is_control()))
+        .then_some(sym)
+    }
+
+    fn start_key_repeat(&self, key: RepeatKey) {
+        self.stop_key_repeat();
+        self.repeat_key.set(Some(key));
+        if self
+            .repeat_timer
+            .start_with(self.seat.key_repeat_settings().delay)
+            .is_err()
+        {
+            self.stop_key_repeat();
+        }
+    }
+
+    fn repeat_timeout(&self) {
+        let Some(key) = self.repeat_key.get() else {
+            return;
+        };
+        if key != self.repeat_identity(key.code)
+            || !self.seat.pressed_keys().contains_key(&key.code)
+        {
+            self.stop_key_repeat();
+            return;
+        }
+        let Some(sym) = self.repeat_edit_symbol(key.code) else {
+            self.stop_key_repeat();
+            return;
+        };
+        self.keysym(sym, false, false);
+        if self.repeat_key.get() == Some(key) {
+            // A malformed zero interval is not a busy event-loop request.
+            let interval = self
+                .seat
+                .key_repeat_settings()
+                .interval
+                .max(Duration::from_millis(1));
+            if self.repeat_timer.start_with(interval).is_err() {
+                self.stop_key_repeat();
+            }
+        }
+    }
+
     fn keysym(&self, sym: u32, control: bool, logo: bool) {
         if !self.input_allowed() {
             return;
@@ -751,6 +837,7 @@ impl SessionObserver for AuthRuntime {
         if self.stopped.get() {
             return;
         }
+        self.stop_key_repeat();
         match state {
             SessionState::Login if self.mode == Mode::Login => {
                 if self.cycle.borrow().is_none() {
@@ -774,6 +861,7 @@ impl SessionObserver for AuthRuntime {
         }
     }
     fn on_session_outputs_changed(&self) {
+        self.stop_key_repeat();
         self.rebuild_panels();
     }
     fn on_session_sleeping_changed(&self, sleeping: bool) {
@@ -821,24 +909,42 @@ impl SeatObserver for AuthRuntime {
     ) {
     }
     fn on_keyboard_layout_updated(&self, _: &Seat) {
+        self.stop_key_repeat();
         self.dirty();
     }
     fn on_keyboard_modifier_updated(&self, _: &Seat) {
         self.dirty();
     }
+    fn on_key_repeat_settings_changed(&self, seat: &Seat) {
+        if !seat.key_repeat_settings().enabled {
+            self.stop_key_repeat();
+        }
+    }
 }
 impl EventSink for AuthRuntime {
     fn on_key(&self, _: Timestamp, code: u32, pressed: bool) -> bool {
-        if pressed {
-            let (sym, control, logo) = {
-                let xkb = self.seat.xkb_tracker();
-                (
-                    xkb.keysym(code),
-                    xkb.modifier_active("Control"),
-                    xkb.modifier_active("Mod4"),
-                )
-            };
-            self.keysym(sym, control, logo);
+        if !pressed {
+            if self.repeat_key.get().is_some_and(|key| key.code == code) {
+                self.stop_key_repeat();
+            }
+            return true;
+        }
+        let identity = self.repeat_identity(code);
+        let repeatable = self.repeat_edit_symbol(code).is_some();
+        let (sym, control, logo) = {
+            let xkb = self.seat.xkb_tracker();
+            (
+                xkb.keysym(code),
+                xkb.modifier_active("Control"),
+                xkb.modifier_active("Mod4"),
+            )
+        };
+        self.keysym(sym, control, logo);
+        if repeatable
+            && identity == self.repeat_identity(code)
+            && self.repeat_edit_symbol(code).is_some()
+        {
+            self.start_key_repeat(identity);
         }
         true
     }
@@ -1410,6 +1516,106 @@ mod tests {
         assert_eq!(f.started.get(), 1);
         assert!(f.session.is_blocked());
     }
+    #[test]
+    fn native_secure_editor_repeats_held_xkb_keys_and_cancels_at_authority_edges() {
+        use crate::input::{
+            input_manager::InputManager,
+            types::{KeyRepeatSettings, KeyboardModifierLayout},
+        };
+        use std::{thread, time::Instant};
+
+        let f = Fixture::new(Mode::Lock);
+        let seat = &f.owner.seat;
+        assert!(seat.set_keyboard_layout("us"));
+        let settings = KeyRepeatSettings {
+            enabled: true,
+            delay: Duration::from_millis(12),
+            interval: Duration::from_millis(4),
+        };
+        seat.set_key_repeat_settings(settings);
+        seat.set_session_gate(Some(f.session.clone()));
+        let tree = &f.owner.tree;
+        let input = InputManager::new(seat.clone(), tree.clone(), f._main.event_loop().clone());
+        let key = |code, pressed| {
+            tree.mutate(|tree| {
+                input.on_key(tree, 1, code, pressed, KeyboardModifierLayout::Pc);
+            })
+            .unwrap();
+        };
+        let length = || f.owner.editor.borrow().len;
+        let pump = |ms| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                f._main.event_loop().dispatch().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let until = |condition: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(2);
+            while !condition() {
+                assert!(Instant::now() < end, "secure repeat never fired");
+                pump(2);
+            }
+        };
+
+        assert!(f.session.request_lock());
+        f.acknowledge_shield();
+        f.session.set_auth_ui_presented(true);
+        key(evdev_codes::KEY_X, true);
+        assert_eq!(length(), 1);
+        assert!(f.owner.repeat_timer.is_active());
+        until(&|| length() >= 3);
+        key(evdev_codes::KEY_X, false);
+        let stopped = length();
+        assert!(!f.owner.repeat_timer.is_active());
+        pump(30);
+        assert_eq!(length(), stopped);
+
+        key(evdev_codes::KEY_BACKSPACE, true);
+        until(&|| length() == 0);
+        key(evdev_codes::KEY_BACKSPACE, false);
+        assert!(!f.owner.repeat_timer.is_active());
+
+        seat.set_key_repeat_settings(KeyRepeatSettings {
+            enabled: false,
+            ..settings
+        });
+        key(evdev_codes::KEY_Y, true);
+        assert_eq!(length(), 1);
+        pump(30);
+        assert_eq!(length(), 1);
+        key(evdev_codes::KEY_Y, false);
+        seat.set_key_repeat_settings(settings);
+
+        key(evdev_codes::KEY_Z, true);
+        until(&|| length() >= 3);
+        f.session.withdraw_route_presentations();
+        assert_eq!(length(), 0);
+        assert!(!f.owner.repeat_timer.is_active());
+        f.session.set_auth_ui_presented(true);
+        pump(30);
+        assert_eq!(
+            length(),
+            0,
+            "held key cannot cross the withdrawn credential proof"
+        );
+        key(evdev_codes::KEY_Z, false);
+
+        key(evdev_codes::KEY_X, true);
+        key(evdev_codes::KEY_X, false);
+        key(28 /* KEY_ENTER */, true);
+        let backend = f.backends.borrow()[0].clone();
+        assert_eq!(backend.attempted.get(), 1);
+        assert!(!f.owner.repeat_timer.is_active());
+        pump(30);
+        assert_eq!(
+            backend.attempted.get(),
+            1,
+            "Return never repeats authentication"
+        );
+        key(28 /* KEY_ENTER */, false);
+    }
+
     #[test]
     fn editor_bounded_utf8_clear_and_backspace_do_not_leave_bytes() {
         let mut editor = Editor::default();

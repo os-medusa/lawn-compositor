@@ -511,10 +511,23 @@ impl Seat {
         }
     }
     pub fn tap_keys(&self, timestamp: Timestamp, codes: &[u32]) {
+        self.tap_keys_while(timestamp, codes, || true);
+    }
+    pub(crate) fn tap_keys_while(
+        &self,
+        timestamp: Timestamp,
+        codes: &[u32],
+        allowed: impl Fn() -> bool,
+    ) {
+        let mut pressed = 0;
         for &code in codes {
+            if !allowed() {
+                break;
+            }
             self.deliver_key(timestamp, code, true);
+            pressed += 1;
         }
-        for &code in codes.iter().rev() {
+        for &code in codes[..pressed].iter().rev() {
             self.deliver_key(timestamp, code, false);
         }
     }
@@ -754,6 +767,42 @@ impl Seat {
             order = point.order;
         }
         newest
+    }
+    /// A single source Touch retired its own contacts. Withdraw only their
+    /// exact grants; sibling Wayland Touch resources may still own a contact.
+    /// The cancelling owner can still track the ID until safe tree cleanup.
+    pub(crate) fn retire_touch_points_for(&self, owner: &Touch, points: &[(i32, SurfaceId)]) {
+        let others = self
+            .touches
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|touch| !std::ptr::eq(touch.as_ref(), owner))
+            .collect::<Vec<_>>();
+        let mut delivered = self.touch_points.borrow_mut();
+        for &(id, surface) in points {
+            if delivered
+                .get(&id)
+                .is_some_and(|point| point.surface == surface)
+                && !others.iter().any(|touch| touch.tracks(id))
+            {
+                delivered.remove(&id);
+            }
+        }
+    }
+    /// An exact compositor-owned native surface mounted late or refused a
+    /// touch. After dispatch, no unclaimed old hit may authorize its drag.
+    /// Never remove a slot still tracked by any native Touch resource.
+    pub(crate) fn retire_unclaimed_touch_points_on(&self, surface: SurfaceId) {
+        let live = self
+            .touches
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        self.touch_points.borrow_mut().retain(|&id, point| {
+            point.surface != surface || live.iter().any(|touch| touch.tracks(id))
+        });
     }
     pub fn take_touch_point(&self, tree: &mut SurfaceHierarchy, id: i32) {
         if self.was_shutdown() || !self.touch_points.borrow().contains_key(&id) {

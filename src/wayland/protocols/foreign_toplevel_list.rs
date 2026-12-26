@@ -504,6 +504,16 @@ impl WindowManagerObserver for ForeignToplevelList {
     fn on_window_added(&self, t: &mut SurfaceHierarchy, w: &Window) {
         if let Some(w) = self.manager.upgrade().and_then(|m| m.window_by_id(w.id())) {
             self.add(t, &w);
+            // The WM applies initial transient and protected metadata before
+            // window_added, so the new window's earlier change notifications
+            // were not observed. A protected child can make an already-listed
+            // parent/family ineligible without otherwise changing its state.
+            if self.tasks.enabled()
+                && w.is_protected_from_control()
+                && w.transient_parent().is_some()
+            {
+                self.reconcile_all_dock(t);
+            }
         }
     }
     fn on_window_removed(&self, _: &mut SurfaceHierarchy, w: &Window) {

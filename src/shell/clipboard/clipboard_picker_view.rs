@@ -643,6 +643,9 @@ impl ClipboardPickerView {
     pub fn set_scale(&self, scale: f64) {
         if self.scale.replace(scale) != scale {
             self.update_preview();
+            // File row icon lookup also keys by the actual output scale.
+            // Rebind the existing recycled rows, not the model/history.
+            self.list_reloaded.emit(());
         }
     }
     pub fn current_index(&self) -> i32 {

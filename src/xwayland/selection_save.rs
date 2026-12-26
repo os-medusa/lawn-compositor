@@ -40,7 +40,8 @@ struct Save {
     request: SelectionRequestEvent,
     source: RefCell<Option<Rc<ImportedSource>>>,
     stored: StoredSource,
-    requested: RefCell<Vec<Atom>>,
+    // None until the SAVE_TARGETS property reply; Some(empty) requests all.
+    requested: RefCell<Option<Vec<Atom>>>,
     formats: RefCell<Vec<Vec<u8>>>,
     index: Cell<usize>,
     total: Cell<usize>,
@@ -168,6 +169,7 @@ impl SaveManager {
                 return Ok(true);
             }
             let weak = Rc::downgrade(self);
+            let pending = Rc::downgrade(&save);
             let result = self
                 .pump
                 .reply(
@@ -177,16 +179,19 @@ impl SaveManager {
                         let Some(s) = this.save.borrow().clone() else {
                             return;
                         };
-                        if s.request.requestor != r.requestor {
+                        if !Weak::ptr_eq(&pending, &Rc::downgrade(&s)) {
                             return;
                         }
                         let Some(p) = p.filter(|p| p.bytes_after == 0) else {
                             this.finish(false);
                             return;
                         };
-                        if p.type_ == u32::from(AtomEnum::ATOM) && p.format == 32 {
-                            *s.requested.borrow_mut() = p.value32().into_iter().flatten().collect();
-                        }
+                        let targets = if p.type_ == u32::from(AtomEnum::ATOM) && p.format == 32 {
+                            p.value32().into_iter().flatten().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        *s.requested.borrow_mut() = Some(targets);
                         this.save_next();
                     },
                 )
@@ -211,6 +216,12 @@ impl SaveManager {
             return;
         };
         if save.source.borrow().is_none() {
+            // Importing a new owner and reading the manager request are
+            // asynchronous. Either callback may arrive first.
+            let requested = save.requested.borrow();
+            let Some(requested) = requested.as_ref() else {
+                return;
+            };
             let Some(source) = self.owner.proxy().filter(|p| {
                 p.source.used() && ctl.source().is_some_and(|s| Rc::ptr_eq(&s, &p.source))
             }) else {
@@ -221,7 +232,6 @@ impl SaveManager {
                 return;
             }
             let mut targets = BTreeMap::new();
-            let requested = save.requested.borrow();
             for (mime, target) in source.targets() {
                 if requested.is_empty() || requested.contains(&target) {
                     targets.insert(target, mime);

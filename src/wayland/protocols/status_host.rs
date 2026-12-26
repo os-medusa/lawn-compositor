@@ -846,18 +846,62 @@ mod tests {
             privileges.gate(),
         )
         .unwrap();
+        let roles = || {
+            f.server
+                .with_state(|s| s.supervised_layer_windows(&privileges.gate(), &session))
+                .unwrap()
+        };
         let (done, wait) = mpsc::channel();
+        let (close, released) = mpsc::channel();
         let peer = f.peer();
         let ordinary = thread::spawn(move || {
             let conn = Connection::from_socket(peer).unwrap();
-            let (globals, q) = registry_queue_init::<State>(&conn).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let qh = q.handle();
             assert!(
                 globals
-                    .bind::<sm::LawnStatusHostManagerV1, _, _>(&q.handle(), 1..=1, ())
+                    .bind::<sm::LawnStatusHostManagerV1, _, _>(&qh, 1..=1, ())
                     .is_err()
             );
+            // A real mapped ordinary layer, even using the Panel's
+            // namespace, must never appear as a supervised component.
+            let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+            let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+            let output: wl_output::WlOutput = globals.bind(&qh, 4..=4, ()).unwrap();
+            let mut state = State::default();
+            let bar = co.create_surface(&qh, ());
+            let layer = ls.get_layer_surface(
+                &bar,
+                Some(&output),
+                shell::Layer::Top,
+                "ru.medusium.lawn.Panel".into(),
+                &qh,
+                (),
+            );
+            init_panel(&layer, &bar);
+            q.roundtrip(&mut state).unwrap();
+            layer.ack_configure(state.configs.pop().unwrap().1);
+            let image = buffer(&shm, &qh, 1000, 32);
+            bar.attach(Some(&image), 0, 0);
+            bar.commit();
+            q.roundtrip(&mut state).unwrap();
+            done.send(()).unwrap();
+            released.recv().unwrap();
+            layer.destroy();
+            bar.destroy();
+            q.roundtrip(&mut state).unwrap();
             done.send(()).unwrap();
         });
+        f.recv(&wait);
+        assert!(
+            f.manager
+                .windows()
+                .iter()
+                .any(|w| w.role() == crate::wm::types::WindowRole::Layer)
+        );
+        assert!(roles().is_empty());
+        close.send(()).unwrap();
         f.recv(&wait);
         ordinary.join().unwrap();
         let (peer, lease) = privileges
@@ -927,7 +971,24 @@ mod tests {
                 "opaque producer ID remains stable across negotiation"
             );
             assert_eq!((row.1, row.2, row.3, row.4, row.5), (40, 860, 0, 40, 32));
+            let revisions = state.status_done.len();
             tx.send(2).unwrap();
+            run.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.status_items.as_slice(), &[row]);
+            assert_eq!(state.status_done.len(), revisions, "content-only redraw");
+            tx.send(20).unwrap();
+            run.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(
+                state.status_items.as_slice(),
+                &[(row.0, 60, 840, 0, 60, 32, 0)]
+            );
+            tx.send(21).unwrap();
+            run.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.status_items.as_slice(), &[(row.0, 0, 0, 0, 0, 0, 0)]);
+            tx.send(22).unwrap();
             run.recv().unwrap();
             q.roundtrip(&mut state).unwrap();
             assert_eq!(state.revoked, 2);
@@ -956,11 +1017,32 @@ mod tests {
             tx.send(4).unwrap();
         });
         assert_eq!(f.recv(&rx), 1);
+        let reported = roles();
+        assert_eq!(
+            reported.values().copied().collect::<Vec<_>>(),
+            vec![ShellComponent::Panel]
+        );
+        let id = *reported.keys().next().unwrap();
+        assert!(f.manager.window_by_id(id).is_some());
+        let debug = crate::session::window_debug_service::WindowDebugService::new(
+            f._main.event_loop(),
+            f.manager.clone(),
+            None,
+        );
+        let server = f.server.clone();
+        let gate = privileges.gate();
+        let diagnostic_session = session.clone();
+        debug.set_supervised_layers(Rc::new(move || {
+            server
+                .with_state(|s| s.supervised_layer_windows(&gate, &diagnostic_session))
+                .unwrap()
+        }));
+        assert!(debug.list_windows().contains("\"supervisedShell\":"));
         let file = File::from(
             rustix::fs::memfd_create("status-host-wire", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
         );
-        file.set_len(40 * 32 * 4).unwrap();
-        let pool = ShmPool::create(file.into(), 40 * 32 * 4).unwrap();
+        file.set_len(60 * 32 * 4).unwrap();
+        let pool = ShmPool::create(file.into(), 60 * 32 * 4).unwrap();
         let status = f
             .dispatcher
             .mutate(|t| {
@@ -1002,14 +1084,59 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(f.recv(&rx), 2);
         assert!(status.is_placed());
+        let root = status.surface().unwrap();
+        let redraw = |width| {
+            let image: Rc<dyn SurfaceBuffer> = Rc::new(
+                pool.create_buffer(Size::new(width, 32), 0, width * 4, PixelFormat::Bgrx8888)
+                    .unwrap(),
+            );
+            f.dispatcher
+                .mutate(|t| {
+                    t.surface_mut(root)
+                        .unwrap()
+                        .attach(Some(&image), Point::default());
+                    t.commit(root);
+                })
+                .unwrap();
+        };
+        // A normal producer redraws without requiring a Panel buffer commit.
+        redraw(40);
+        f.dispatcher
+            .mutate(|t| {
+                t.surface_mut(root).unwrap().damage(Rect::new(0, 0, 4, 4));
+                t.commit(root);
+                assert!(t.is_mapped(root));
+            })
+            .unwrap();
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 20);
+        redraw(60);
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 21);
+        f.dispatcher
+            .mutate(|t| {
+                t.surface_mut(root).unwrap().attach(None, Point::default());
+                t.commit(root);
+                assert!(!t.is_mapped(root));
+            })
+            .unwrap();
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 22);
+        redraw(40);
+        assert!(status.is_placed());
         session.set_seat_active(false);
+        assert!(roles().is_empty());
+        assert!(!debug.list_windows().contains("\"supervisedShell\":"));
         assert!(!status.is_placed());
         go.send(()).unwrap();
         assert_eq!(f.recv(&rx), 3);
         assert!(!status.is_placed());
         session.set_seat_active(true);
+        assert_eq!(roles().get(&id), Some(&ShellComponent::Panel));
         go.send(()).unwrap();
         assert_eq!(f.recv(&rx), 4);
+        assert!(roles().is_empty());
+        assert!(!debug.list_windows().contains("\"supervisedShell\":"));
         assert!(!status.is_placed());
         assert_eq!(f.manager.status_items().external_host_surface(), None);
         panel.join().unwrap();

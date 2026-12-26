@@ -9,6 +9,10 @@ use super::{
 use crate::{
     clipboard::selection::SelectionController,
     ipc::local_dispatch::{LocalEndpoint, LocalProxy},
+    session::{
+        session_controller::{SessionController, SessionObserverId},
+        session_state::{SessionObserver, SessionState},
+    },
     shell::common::{
         file_thread::run_on_file_thread, list_model::ListModelSignals,
         mime_icons::mime_icon_name_for_file, text_match::contains_ignoring_case,
@@ -190,6 +194,9 @@ impl ClipboardHistoryModel {
 }
 pub const SERVICE_NAME: &str = "org.cutefish.ClipboardHistory";
 pub const SERVICE_PATH: &str = "/ClipboardHistory";
+/// An async paste request must retain its history selection and session
+/// authority until the WM actually emits the synthetic application keys.
+pub type PasteValidity = Rc<dyn Fn() -> bool>;
 pub struct ClipboardHistory {
     this: Weak<Self>,
     store: Rc<ClipboardStore>,
@@ -197,9 +204,11 @@ pub struct ClipboardHistory {
     model: Rc<ClipboardHistoryModel>,
     subscriptions: RefCell<Vec<Subscription>>,
     serial: Cell<u64>,
+    session: Option<Weak<SessionController>>,
+    session_observer: Cell<Option<SessionObserverId>>,
     pub toggle_picker: RefCell<Option<Rc<dyn Fn()>>>,
     pub close_picker: RefCell<Option<Rc<dyn Fn()>>>,
-    pub send_paste: RefCell<Option<Rc<dyn Fn()>>>,
+    pub send_paste: RefCell<Option<Rc<dyn Fn(PasteValidity)>>>,
     bus: Option<Connection>,
     endpoint: RefCell<Option<LocalEndpoint<Self>>>,
     object: RefCell<Option<Object<WireHistory>>>,
@@ -218,12 +227,34 @@ impl WireHistory {
     }
 }
 impl ClipboardHistory {
+    /// Isolated model/content fixtures only. Publishing the real D-Bus
+    /// service requires the existing SessionController (new_for_session).
     pub fn new(
         ev: &Rc<EventLoop>,
         bus: Option<Connection>,
         selection: &Rc<SelectionController>,
         dir: PathBuf,
         limit: usize,
+    ) -> Rc<Self> {
+        Self::new_inner(ev, bus, selection, dir, limit, None)
+    }
+    pub fn new_for_session(
+        ev: &Rc<EventLoop>,
+        bus: Option<Connection>,
+        selection: &Rc<SelectionController>,
+        dir: PathBuf,
+        limit: usize,
+        session: &Rc<SessionController>,
+    ) -> Rc<Self> {
+        Self::new_inner(ev, bus, selection, dir, limit, Some(session))
+    }
+    fn new_inner(
+        ev: &Rc<EventLoop>,
+        bus: Option<Connection>,
+        selection: &Rc<SelectionController>,
+        dir: PathBuf,
+        limit: usize,
+        session: Option<&Rc<SessionController>>,
     ) -> Rc<Self> {
         let store = ClipboardStore::new(ev, dir, limit);
         let model = ClipboardHistoryModel::new(ev, &store);
@@ -235,6 +266,8 @@ impl ClipboardHistory {
             model,
             subscriptions: Default::default(),
             serial: Default::default(),
+            session: session.map(Rc::downgrade),
+            session_observer: Default::default(),
             toggle_picker: Default::default(),
             close_picker: Default::default(),
             send_paste: Default::default(),
@@ -242,23 +275,30 @@ impl ClipboardHistory {
             endpoint: Default::default(),
             object: Default::default(),
         });
-        let s = Rc::downgrade(&store);
+        let weak = h.this.clone();
         h.subscriptions
             .borrow_mut()
             .push(h.monitor.copied.connect(move |payload| {
-                if let Some(store) = s.upgrade() {
-                    store.add(&payload, None);
+                if let Some(history) = weak.upgrade().filter(|h| h.admission_epoch().is_some()) {
+                    history.store.add(&payload, None);
                 }
             }));
-        let s = Rc::downgrade(&store);
+        let weak = h.this.clone();
         h.subscriptions
             .borrow_mut()
             .push(h.monitor.own_selection_shown.connect(move |key| {
-                if let Some(store) = s.upgrade() {
-                    store.move_to_top(&key);
+                if let Some(history) = weak.upgrade().filter(|h| h.admission_epoch().is_some()) {
+                    history.store.move_to_top(&key);
                 }
             }));
         *h.endpoint.borrow_mut() = Some(LocalEndpoint::register(&h, ev));
+        if let Some(session) = session {
+            let observer: Rc<dyn SessionObserver> = h.clone();
+            h.session_observer
+                .set(Some(session.add_observer(&observer)));
+        } else if h.bus.is_some() {
+            h.monitor.set_admitted(false);
+        }
         h
     }
     pub(super) fn event_loop(&self) -> &Rc<EventLoop> {
@@ -271,6 +311,11 @@ impl ClipboardHistory {
         &self.model
     }
     pub fn register_service(&self) -> bool {
+        if self.session.as_ref().and_then(Weak::upgrade).is_none()
+            || self.toggle_picker.borrow().is_none()
+        {
+            return false;
+        }
         if self.object.borrow().is_some() {
             return true;
         }
@@ -290,13 +335,54 @@ impl ClipboardHistory {
         self.object.replace(Some(object));
         true
     }
+    /// None means ordinary clipboard operations are not admitted now.
+    /// The real epoch changes across protected session, sleep and VT
+    /// transitions even if the old active state subsequently returns.
+    pub(super) fn admission_epoch(&self) -> Option<u64> {
+        if self.monitor.is_isolated() {
+            return None;
+        }
+        match &self.session {
+            None if self.bus.is_none() => Some(0), // isolated fixture
+            None => None,                          // no production/session authority
+            Some(session) => session
+                .upgrade()
+                .filter(|s| s.allows_supervised_shell())
+                .map(|s| s.transition_epoch()),
+        }
+    }
+    pub(super) fn admitted_at(&self, epoch: u64) -> bool {
+        self.admission_epoch() == Some(epoch)
+    }
+    fn valid_selection(&self, epoch: u64, serial: u64) -> bool {
+        self.admitted_at(epoch) && self.serial.get() == serial
+    }
+    fn session_changed(&self) {
+        let admitted = self.admission_epoch().is_some();
+        if !admitted {
+            self.serial.set(self.serial.get().wrapping_add(1));
+        }
+        self.monitor.set_admitted(admitted);
+        if !admitted {
+            let close = self.close_picker.borrow().clone();
+            if let Some(close) = close {
+                close();
+            }
+        }
+    }
     pub fn toggle(&self) {
+        if self.admission_epoch().is_none() {
+            return;
+        }
         let f = self.toggle_picker.borrow().clone();
         if let Some(f) = f {
             f();
         }
     }
     fn select(&self, row: i32, paste: bool) {
+        let Some(epoch) = self.admission_epoch() else {
+            return;
+        };
         let key = self.model.key_at(row);
         if key.is_empty() {
             return;
@@ -308,21 +394,29 @@ impl ClipboardHistory {
             let Some(this) = weak.upgrade() else {
                 return;
             };
-            if serial != this.serial.get()
+            if !this.valid_selection(epoch, serial)
                 || payload.is_empty()
                 || !this.monitor.set_selection(&payload, &key)
+                || !this.valid_selection(epoch, serial)
             {
                 return;
             }
             this.store.move_to_top(&key);
+            if !this.valid_selection(epoch, serial) {
+                return;
+            }
             let close = this.close_picker.borrow().clone();
             if let Some(f) = close {
                 f();
             }
-            if paste {
+            if paste && this.valid_selection(epoch, serial) {
                 let send = this.send_paste.borrow().clone();
                 if let Some(f) = send {
-                    f();
+                    let weak = this.this.clone();
+                    f(Rc::new(move || {
+                        weak.upgrade()
+                            .is_some_and(|h| h.valid_selection(epoch, serial))
+                    }));
                 }
             }
         });
@@ -334,14 +428,35 @@ impl ClipboardHistory {
         self.select(row, false);
     }
     pub fn remove(&self, row: i32) {
-        self.store.remove(&self.model.key_at(row));
+        if self.admission_epoch().is_some() {
+            self.store.remove(&self.model.key_at(row));
+        }
     }
     pub fn clear(&self) {
-        self.store.clear();
+        if self.admission_epoch().is_some() {
+            self.store.clear();
+        }
+    }
+}
+impl SessionObserver for ClipboardHistory {
+    fn on_session_state_changed(&self, _: SessionState) {
+        self.session_changed();
+    }
+    fn on_session_sleeping_changed(&self, _: bool) {
+        self.session_changed();
+    }
+    fn on_session_seat_active_changed(&self, _: bool) {
+        self.session_changed();
     }
 }
 impl Drop for ClipboardHistory {
     fn drop(&mut self) {
+        if let (Some(session), Some(id)) = (
+            self.session.as_ref().and_then(Weak::upgrade),
+            self.session_observer.take(),
+        ) {
+            session.remove_observer(id);
+        }
         if let Some(object) = self.object.get_mut().take() {
             if let Some(bus) = &self.bus {
                 let _ = async_io::block_on(bus.release_name(SERVICE_NAME));

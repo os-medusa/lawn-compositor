@@ -1,0 +1,113 @@
+name: Lawn RC external shell qualification
+
+# An explicit RC gate, not an automatic desktop installation or hardware test.
+# Both matrix jobs must pass for the SAME compositor SHA and their distinct
+# pinned production client source/dependency sets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supervised-client:
+    if: github.ref == 'refs/heads/main'
+    name: Actual GPUI ${{ matrix.component }} on software Vulkan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: panel
+            client_rev: f88f307fd1ea2799f368b933fccc700be277fa67
+            framework_rev: 874c104ccbfc2cdab816f8f2e1f47320b2c952ab
+          - component: dock
+            client_rev: 7ea0aaed56a070ff68ceda13ca33216fafb4884b
+            framework_rev: 65c0f0d0b60c8a990d07ce1803e318060ead1ae1
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      LAWN_DISPOSABLE_E2E_NAMESPACE: "1"
+    steps:
+      - name: Install native build and isolated software rendering dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git patch python3 build-essential pkg-config clang libclang-dev gettext util-linux \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev libgl-dev libgl1-mesa-dri libegl-mesa0 libvulkan-dev mesa-vulkan-drivers \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libudev-dev libseat-dev libinput-dev \
+            fontconfig libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev libasound2-dev \
+            libssl-dev libglib2.0-bin dbus-daemon libpipewire-0.3-dev libspa-0.2-dev fonts-noto-core fonts-dejavu-core \
+            fonts-noto-cjk fonts-noto-color-emoji
+          pkg-config --atleast-version=1.23 wayland-server
+          pkg-config --atleast-version=1.23 libinput
+      - name: Checkout exact compositor candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: compositor
+          persist-credentials: false
+      - name: Checkout exact production external client
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: os-medusa/lawn-${{ matrix.component }}
+          ref: ${{ matrix.client_rev }}
+          path: client
+          persist-credentials: false
+      - name: Checkout exact client Toolkit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: os-medusa/lawn-toolkit
+          ref: 05facb22b33c24c1bb4f5f166d25b420b448a989
+          path: client/deps/lawn-toolkit
+          persist-credentials: false
+      - name: Checkout exact client Framework
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: os-medusa/lawn-framework
+          ref: ${{ matrix.framework_rev }}
+          path: client/deps/lawn-framework
+          persist-credentials: false
+      - name: Checkout exact compositor Toolkit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: os-medusa/lawn-toolkit
+          ref: 6e6d8d84eb244cd2f2b67abc627f556a378a10b1
+          path: compositor-toolkit
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.101.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build and qualify the supervised client with the current compositor
+        env:
+          COMPONENT: ${{ matrix.component }}
+          LAWN_CLIENT_SOURCE: ${{ github.workspace }}/client
+          LAWN_COMPOSITOR_REV: ${{ github.sha }}
+          LAWN_TOOLKIT_CHECKOUT: ${{ github.workspace }}/compositor-toolkit
+          EVIDENCE_DIR: ${{ github.workspace }}/evidence
+          RC_STAGE_DIR: ${{ github.workspace }}/rc-stage
+        run: bash compositor/ci/native-shell-e2e.sh "$COMPONENT"
+      - name: Retain exact source inputs, binary hashes, and test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-shell-${{ matrix.component }}-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain the exact qualified client for the disposable VM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-shell-stage-${{ matrix.component }}-${{ github.sha }}
+          path: rc-stage/
+          if-no-files-found: error
+          retention-days: 14

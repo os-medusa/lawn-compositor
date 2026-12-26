@@ -53,6 +53,15 @@ impl ShellTextInput {
         self.window.borrow_mut().take();
         self.state.replace(TextInputState::default());
     }
+    /// Retire this shell text ID even if its weak window no longer upgrades.
+    /// The native method may still own forwarded keys and an active context.
+    pub(crate) fn reset_context(&self) {
+        self.clear();
+        if let Some(relay) = self.relay.upgrade() {
+            relay.deactivate(self);
+        }
+    }
+
     pub fn update(
         self: &Rc<Self>,
         tree: &mut SurfaceHierarchy,
@@ -65,8 +74,7 @@ impl ShellTextInput {
         };
         let Some(state) = state else {
             if window.is_some_and(|w| self.matches(w)) {
-                relay.deactivate(self.as_ref());
-                self.clear();
+                self.reset_context();
             }
             return;
         };
@@ -104,10 +112,7 @@ impl ShellTextInput {
     }
     pub fn window_destroying(&self, window: &Rc<dyn ShellTextWindow>) {
         if self.matches(window) {
-            if let Some(relay) = self.relay.upgrade() {
-                relay.deactivate(self);
-            }
-            self.clear();
+            self.reset_context();
         }
     }
 }

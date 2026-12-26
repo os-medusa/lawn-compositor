@@ -265,6 +265,9 @@ impl InputMethodManager {
                 }
             }
     }
+    pub(crate) fn owns_shell_input(&self, dispatcher: &SurfaceDispatcher, seat: &Rc<Seat>) -> bool {
+        self.dispatcher.same_instance(dispatcher) && Rc::ptr_eq(&self.seat, seat)
+    }
     pub fn next_shell_text_input_id(&self) -> TextInputId {
         let id = self
             .next_shell_text_id

@@ -1,0 +1,196 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a77d818..009ff4d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -80,6 +80,11 @@ name = "gpui_suite"
+ path = "tests/gpui_suite.rs"
+ required-features = ["gpui-test-support"]
+ 
++[[test]]
++name = "gpui_text_field_size_test"
++path = "tests/gpui_text_field_size_test.rs"
++required-features = ["gpui-test-support"]
++
+ [[test]]
+ name = "i18n_test"
+ path = "tests/i18n_test.rs"
+diff --git a/src/ui/text_field_view.rs b/src/ui/text_field_view.rs
+index 1c9a14b..306aa41 100644
+--- a/src/ui/text_field_view.rs
++++ b/src/ui/text_field_view.rs
+@@ -5,7 +5,7 @@ use super::{
+     color_id::ColorId,
+     color_mixer::ColorRecipe,
+     color_provider::ColorProvider,
+-    geometry::Color,
++    geometry::{Color, SizeF},
+     menu::{Menu, MenuEvent},
+     search_field::{SearchField, SearchFieldStyle},
+     text_field::{EchoMode, Movement, TextField, utf8_range, utf16_at},
+@@ -40,6 +40,7 @@ struct FieldLayout {
+ pub struct TextFieldView {
+     pub field: TextField,
+     pub search_style: Option<SearchFieldStyle>,
++    preferred_size: Option<SizeF>,
+     area: Option<NativeArea>,
+     focus: FocusHandle,
+     layout: Rc<RefCell<Option<FieldLayout>>>,
+@@ -86,6 +87,7 @@ impl TextFieldView {
+             field,
+             area: None,
+             search_style: None,
++            preferred_size: None,
+             focus,
+             layout: Rc::default(),
+             drag: None,
+@@ -101,6 +103,26 @@ impl TextFieldView {
+             _blur: on_blur,
+         }
+     }
++    /// Override the native single-line field's intrinsic size hint; parent
++    /// layout constraints still apply. None restores the ordinary 200px /
++    /// placeholder width and 35px height. This also sizes the existing
++    /// native input hitbox, selection, caret and IME geometry.
++    /// Returns false for non-positive/non-finite sizes and text areas.
++    pub fn set_preferred_size(&mut self, preferred: Option<SizeF>, cx: &mut Context<Self>) -> bool {
++        if preferred.is_some_and(|size| {
++            self.area.is_some()
++                || [size.width as f32, size.height as f32]
++                    .iter()
++                    .any(|value| !value.is_finite() || *value <= 0.)
++        }) {
++            return false;
++        }
++        if self.preferred_size != preferred {
++            self.preferred_size = preferred;
++            cx.notify();
++        }
++        true
++    }
+     pub fn set_input_purpose(
+         &mut self,
+         purpose: super::event::TextPurpose,
+@@ -905,7 +927,10 @@ impl Render for TextFieldView {
+                 .shape_line(placeholder.into(), px_size, &[r], None)
+                 .width()
+         };
+-        let width = px(200.).max(prompt_width + px(left + right));
++        let (width, height) = self.preferred_size.map_or(
++            (px(200.).max(prompt_width + px(left + right)), px(35.)),
++            |s| (px(s.width as f32), px(s.height as f32)),
++        );
+         let scale = window.scale_factor();
+         let caret_width = px((if f.caret_width > 0. {
+             f.caret_width * scale
+@@ -937,7 +962,7 @@ impl Render for TextFieldView {
+             .flex()
+             .items_center()
+             .w(width)
+-            .h(px(35.))
++            .h(height)
+             .opacity(opacity)
+             .cursor(CursorStyle::IBeam)
+             .track_focus(&self.focus)
+diff --git a/tests/gpui_text_field_size_test.rs b/tests/gpui_text_field_size_test.rs
+new file mode 100644
+index 0000000..521a8a0
+--- /dev/null
++++ b/tests/gpui_text_field_size_test.rs
+@@ -0,0 +1,97 @@
++// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
++// SPDX-License-Identifier: BSD-3-Clause
++#![cfg(feature = "gpui-test-support")]
++use gpui::{
++    AppContext, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement, Render, Styled,
++    TestApp, Window, WindowBounds, WindowOptions, div, point, px, size,
++};
++use lawn_toolkit::ui::{
++    self, geometry::SizeF, text_field::TextField, text_field_view::TextFieldView,
++};
++
++struct Host(Entity<TextFieldView>);
++impl Render for Host {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        div().size_full().relative().child(
++            div()
++                .absolute()
++                .left(px(12.))
++                .top(px(12.))
++                .w(px(696.))
++                .h(px(40.))
++                .flex()
++                .items_stretch()
++                .child(self.0.clone()),
++        )
++    }
++}
++#[test]
++fn preferred_size_uses_actual_native_hitbox_and_preserves_default() {
++    let mut app = TestApp::new();
++    app.update(ui::init);
++    let mut w = app.open_window_with_options(
++        WindowOptions {
++            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
++                point(px(0.), px(0.)),
++                size(px(720.), px(440.)),
++            ))),
++            ..Default::default()
++        },
++        |w, cx| {
++            let field = cx.new(|cx| TextFieldView::new(TextField::new("abc"), w, cx));
++            Host(field)
++        },
++    );
++    w.draw();
++    let e = w.read(|h, _| h.0.clone());
++    // Parent geometry alone does not expand a single-line native explicit
++    // width; use an actual click well inside the requested 696px field.
++    let far = point(px(680.), px(50.));
++    let reset = |v: &mut TextFieldView, cx: &mut Context<_>| {
++        v.field.set_cursor(0, false);
++        cx.notify();
++    };
++    app.update(|cx| e.update(cx, reset));
++    w.draw();
++    w.simulate_click(far, MouseButton::Left);
++    assert_eq!(app.read_entity(&e, |v, _| v.field.cursor_position()), 0);
++
++    app.update(|cx| {
++        e.update(cx, |v, cx| {
++            assert!(v.set_preferred_size(
++                Some(SizeF {
++                    width: 696.,
++                    height: 40.
++                }),
++                cx
++            ));
++            assert!(!v.set_preferred_size(
++                Some(SizeF {
++                    width: f64::NAN,
++                    height: 40.
++                }),
++                cx
++            ));
++            assert!(!v.set_preferred_size(
++                Some(SizeF {
++                    width: 696.,
++                    height: 0.
++                }),
++                cx
++            ));
++        })
++    });
++    w.draw();
++    w.simulate_click(far, MouseButton::Left);
++    assert_eq!(app.read_entity(&e, |v, _| v.field.cursor_position()), 3);
++
++    app.update(|cx| {
++        e.update(cx, |v, cx| {
++            assert!(v.set_preferred_size(None, cx));
++            reset(v, cx);
++        })
++    });
++    w.draw();
++    w.simulate_click(far, MouseButton::Left);
++    assert_eq!(app.read_entity(&e, |v, _| v.field.cursor_position()), 0);
++}

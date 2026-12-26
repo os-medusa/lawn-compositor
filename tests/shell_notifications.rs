@@ -991,3 +991,173 @@ fn native_banner_applies_compositor_role_glass_input_and_keeps_focus_policy() {
         })
         .unwrap();
 }
+
+#[test]
+fn notification_entities_search_only_the_source_token_width() {
+    use lawn_compositor::shell::notification::notification_card::styled_text_spans;
+    use lawn_toolkit::ui::geometry::Color;
+
+    let mut body = "&".repeat(256 * 1024);
+    body.push_str("&amp;&#00000001;&1234567890;é&#x1f41f;");
+    let spans = styled_text_spans(&body, Color::rgb(0x336699));
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        spans[0].text,
+        "&".repeat(256 * 1024 + 1) + "\u{1}&1234567890;é🐟"
+    );
+}
+
+#[cfg(feature = "gpui-content-test")]
+#[test]
+fn actual_gpui_centre_text_uses_row_layout_link_and_thumbnail_lifetime() {
+    use gpui::{Context, IntoElement, Render, TestApp, Window};
+    use lawn_compositor::shell::notification::{
+        centre_card_content::{CentreCardText, init_content},
+        notification_centre::{NotificationCentre, Row},
+    };
+    use lawn_toolkit::{base::geometry::Rect, ui::geometry::PointF};
+    struct Content {
+        row: Rc<Row>,
+        labels: CentreCardText,
+        thumbnail_failed: bool,
+    }
+    impl Render for Content {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.labels
+                .element_for_row(&self.row, 360., self.thumbnail_failed, w, cx)
+        }
+    }
+    let f = Fixture::new(None, None);
+    let h = f.n.history();
+    for title in ["Previous", "Now"] {
+        h.add(&Notification {
+            created: Some(1_760_000_000_000),
+            app_name: "Mail".into(),
+            summary: title.into(),
+            body: r#"<a href="docs">Read</a>"#.into(),
+            image: "image-from-model".into(),
+            value: 25,
+            actions: vec!["reply".into(), "Reply".into()],
+            ..Default::default()
+        });
+    }
+    let centre =
+        NotificationCentre::new(&f.ev, h.clone(), f.n.banners().clone(), Rc::new(|_, _| 0.));
+    centre.open(1, Rect::new(0, 0, 404, 600));
+    let row = centre.rows()[0].clone();
+    assert!(row.is_stacked());
+    let mut app = TestApp::new();
+    app.update(init_content);
+    app.update(init_content);
+    let mut window = app.open_window_with_options(Default::default(), |_, _| Content {
+        row: row.clone(),
+        labels: CentreCardText::default(),
+        thumbnail_failed: false,
+    });
+    window.draw();
+    window.read(|c, _| {
+        let g = c.labels.layout();
+        let title = g.title.unwrap();
+        assert_eq!((title.x, title.y), (63., 12.));
+        let time = g.time.unwrap();
+        assert_eq!(time.right(), 346.);
+        if time.x - 8. > title.x {
+            assert_eq!(title.right(), time.x - 8.);
+        }
+        assert_eq!(g.app_name.unwrap().y, title.bottom() + 1.);
+        let body = g.body.unwrap();
+        assert_eq!(body.y, g.app_name.unwrap().bottom() + 2.);
+        assert_eq!(body.right(), g.thumbnail.unwrap().x - 10.);
+        assert_eq!(g.more.unwrap().y, body.bottom() + 5.);
+        assert!(g.height >= g.thumbnail.unwrap().bottom() + 12.);
+        assert!(c.row.content_height() > g.height);
+        // Actual last native prepaint, not byte-count or guessed glyph boxes.
+        assert_eq!(
+            c.labels.link_at(PointF {
+                x: body.x + 1.,
+                y: body.y + body.height / 2.
+            }),
+            Some("docs")
+        );
+        assert!(c.labels.link_at(PointF { x: 0., y: 0. }).is_none());
+    });
+    centre.set_expanded("mail", true);
+    window.update(|c, _, cx| {
+        c.thumbnail_failed = true;
+        cx.notify();
+    });
+    window.draw();
+    window.read(|c, _| {
+        let g = c.labels.layout();
+        assert!(g.thumbnail.is_none());
+        assert!(g.more.is_none());
+        assert_eq!(g.body.unwrap().right(), 346.);
+        assert_eq!(c.row.content_height(), g.height);
+        assert_eq!(g.height, g.body.unwrap().bottom().max(12. + 38.) + 12.);
+        // The history model is unchanged; centre content never paints action/progress rows.
+        assert_eq!(c.row.notification().value, 25);
+    });
+
+    // The existing Centre model drives detail mode; a real native Label
+    // determines both heights at the same width, not an assumed line pitch.
+    h.add(&Notification {
+        app_name: "Another app".into(),
+        app_icon: "mail".into(),
+        summary: "Details".into(),
+        body: "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh".into(),
+        ..Default::default()
+    });
+    let long = centre.rows()[0].clone();
+    window.update(|c, _, cx| {
+        c.row = long;
+        cx.notify();
+    });
+    window.draw();
+    let compact = window.read(|c, _| {
+        let g = c.labels.layout();
+        assert!(g.app_name.is_none());
+        g.body.unwrap().height
+    });
+    centre.toggle_detail(0);
+    window.update(|_, _, cx| cx.notify());
+    window.draw();
+    window.read(|c, _| {
+        let expanded = c.labels.layout().body.unwrap().height;
+        assert!(expanded > compact);
+        assert_eq!(expanded * 4., compact * 7.);
+    });
+
+    // Many explicit paragraphs and a multibyte summary exceed the render
+    // budget. The actual row still reports four / one thousand native line
+    // pitches, while the model/history retains the unmodified message.
+    let huge_summary = "🐟".repeat(20_000);
+    let huge_body = "row\n".repeat(100_001);
+    h.add(&Notification {
+        app_name: "Third app".into(),
+        app_icon: "message".into(),
+        summary: huge_summary.clone(),
+        body: huge_body.clone(),
+        ..Default::default()
+    });
+    let extreme = centre.rows()[0].clone();
+    window.update(|c, _, cx| {
+        c.row = extreme;
+        cx.notify();
+    });
+    window.draw();
+    window.read(|c, _| {
+        assert_eq!(c.labels.layout().body.unwrap().height, compact);
+    });
+    centre.toggle_detail(0);
+    window.update(|_, _, cx| cx.notify());
+    window.draw();
+    window.read(|c, _| {
+        let expanded = c.labels.layout().body.unwrap().height;
+        assert_eq!(expanded * 4., compact * 1000.);
+        let notification = c.row.notification();
+        assert_eq!(notification.summary, huge_summary);
+        assert_eq!(notification.body, huge_body);
+    });
+    assert_eq!(h.notifications()[0].summary, huge_summary);
+    assert_eq!(h.notifications()[0].body, huge_body);
+}

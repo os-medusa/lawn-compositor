@@ -2025,8 +2025,44 @@ fn managed_toplevel_labels_local_owner_ping_and_acknowledged_resize_are_on_the_w
             .iter()
             .any(|(_, v)| v[2..] == [320, 176])
     });
+    // Withdrawing a managed window retires this WM handle, not the XID.
+    // A shell component may still hold the old Rc when the X client remaps.
     emit(vec![
         alarm_event(alarm),
+        UnmapNotifyEvent {
+            response_type: UNMAP_NOTIFY_EVENT,
+            sequence: 0,
+            event: 1,
+            window: xid,
+            from_configure: false,
+        }
+        .serialize()
+        .to_vec(),
+    ]);
+    wait("managed window withdrawn", &|| win.is_retired());
+    assert!(!win.can_close());
+    let actions = || {
+        let st = s.lock().unwrap();
+        (
+            st.messages
+                .iter()
+                .filter(|(id, _, d)| *id == xid && (d[0] == ping || d[0] == del))
+                .count(),
+            st.killed.len(),
+        )
+    };
+    let before = actions();
+    win.ping();
+    win.request_close();
+    win.kill(); // The X11 peer and process-termination sink are fixtures.
+    let n = s.lock().unwrap().frame_extents.len();
+    emit(vec![msg(xid, ext, [0; 5])]);
+    wait("withdrawn XID still answers frame extents", &|| {
+        s.lock().unwrap().frame_extents.len() > n
+    });
+    assert_eq!(actions(), before);
+    assert_eq!(testsigs.borrow().as_slice(), [pid]);
+    emit(vec![
         DestroyNotifyEvent {
             response_type: DESTROY_NOTIFY_EVENT,
             sequence: 0,

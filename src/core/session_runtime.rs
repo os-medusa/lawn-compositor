@@ -19,6 +19,7 @@ use crate::{
     display::display_manager::DisplayManager,
     input::{
         event_sink::EventSink,
+        gesture_filter::GestureFilter,
         input_manager::{DisplayInput, InputManager},
         input_method_settings::InputMethodSettings,
         seat::Seat,
@@ -26,9 +27,11 @@ use crate::{
     scene::scene::Scene,
     session::{
         secure_container::SecureContainer, session_controller::SessionController,
-        session_state::SessionState, session_teardown::SessionTeardown,
+        session_state::SessionState, session_teardown::SessionTeardown, sleep_lock::SleepLock,
     },
     wm::{
+        desks::desk_preferences::DeskPreferences,
+        gestures::wm_gesture_handler::{OverviewSwipe, WmGestureHandler},
         window_manager::{ManagerObserverId, WindowManager},
         window_manager_observer::WindowManagerObserver,
     },
@@ -87,6 +90,9 @@ pub struct SessionRuntime {
         Option<Rc<crate::wayland::protocols::panel_appearance::PanelAppearanceRuntime>>,
     auth: RefCell<Option<Rc<crate::auth::runtime::AuthRuntime>>>,
     power_button: RefCell<Option<Rc<crate::session::power_button::PowerButton>>>,
+    sleep_lock: RefCell<Option<Rc<SleepLock>>>,
+    gesture_handler: Option<Rc<WmGestureHandler>>,
+    desk_preferences: RefCell<Option<Rc<DeskPreferences>>>,
     options: CompositorOptions,
     event_loop: Rc<EventLoop>,
     xwayland: RefCell<Option<crate::xwayland::runtime::XWaylandRuntime>>,
@@ -279,6 +285,34 @@ impl SessionRuntime {
                 ..InteractionHooks::default()
             },
         })?;
+        let gesture_handler = (!d.options.login).then(|| {
+            let seat = Rc::downgrade(&seat);
+            let manager = Rc::downgrade(&windows);
+            let overview: Rc<dyn OverviewSwipe> = windows.overview().clone();
+            let handler = WmGestureHandler::new(
+                windows.desks(),
+                compositor.clone(),
+                Some(Rc::new(move || {
+                    seat.upgrade().is_none_or(|seat| seat.drag().busy())
+                        || manager
+                            .upgrade()
+                            .is_none_or(|wm| wm.event_handler().is_dragging())
+                })),
+                Some(&overview),
+            );
+            let filter: Rc<dyn GestureFilter> = handler.clone();
+            input.set_gesture_filter(Some(&filter));
+            handler
+        });
+        // Source CompositorShell::init restores the user's workspaces before
+        // publishing Wayland, never in the greeter or a no-DRM test session.
+        let desk_preferences = if !d.options.no_drm && !d.options.login {
+            Some(compositor.mutate(|tree| {
+                DeskPreferences::with_file(tree, windows.desks(), d.compositor_settings)
+            })?)
+        } else {
+            None
+        };
         let observer: Rc<dyn WindowManagerObserver> =
             Rc::new(PointerTargets(Rc::downgrade(&input)));
         let observer_id = windows.add_observer(&observer);
@@ -356,6 +390,9 @@ impl SessionRuntime {
             status_host,
             auth: RefCell::new(None),
             power_button: RefCell::new(None),
+            sleep_lock: RefCell::new(None),
+            gesture_handler,
+            desk_preferences: RefCell::new(desk_preferences),
             options: d.options.clone(),
             event_loop: d.event_loop.clone(),
             xwayland: RefCell::new(None),
@@ -370,16 +407,18 @@ impl SessionRuntime {
     /// An ordinary compositing session without input can still run, but cannot
     /// promise an accessible lock screen. A greeter must fail closed.
     pub(crate) fn attach_native_auth(&self, input_available: bool) -> io::Result<()> {
-        if !input_available {
-            if self.options.login {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "Native login requires a working input backend",
-                ));
-            }
-            return Ok(());
+        if self.options.login && !input_available {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Native login requires a working input backend",
+            ));
         }
-        let auth = if self.options.login {
+        let auth = if !input_available {
+            super::logging::cf_wayland().log(super::logging::LogLevel::Warning, |l| {
+                l.append("Trusted lock owner unavailable: no native input backend");
+            });
+            None
+        } else if self.options.login {
             let ev = self.event_loop.clone();
             Some(crate::auth::runtime::AuthRuntime::attach_login(
                 &self.event_loop,
@@ -404,26 +443,49 @@ impl SessionRuntime {
                 }
             }
         };
-        if let Some(auth) = auth {
-            if let Ok(bus) = Connection::system() {
-                auth.enable_sleep_lock(bus.clone());
-                if self.session.lock_available() && !self.options.login {
-                    let button = crate::session::power_button::PowerButton::new(
-                        &self.event_loop,
-                        self.session.clone(),
-                        self.input.event_sink(),
-                        Some(bus),
-                    );
-                    if button.start() {
-                        let sink: Rc<dyn EventSink> = button.clone();
-                        self.input.set_event_sink(Some(&sink));
-                        self.power_button.replace(Some(button));
-                    }
+        self.auth.replace(auth);
+        // Sleep is a native session property, not an auth UI property.
+        // Retain its independently observable lifecycle even when ordinary
+        // compositor startup explicitly continues without lock support.
+        if let Ok(bus) = Connection::system() {
+            if self.sleep_lock.borrow().is_none() {
+                let monitor = SleepLock::start_native(&self.event_loop, &self.session, bus.clone());
+                if monitor.is_none() {
+                    super::logging::cf_wayland().log(super::logging::LogLevel::Warning, |l| {
+                        l.append("Native sleep notification subscription unavailable");
+                    });
+                }
+                self.sleep_lock.replace(monitor);
+            }
+            if self.auth.borrow().is_some()
+                && self.session.lock_available()
+                && !self.options.login
+                && self.power_button.borrow().is_none()
+            {
+                let button = crate::session::power_button::PowerButton::new(
+                    &self.event_loop,
+                    self.session.clone(),
+                    self.input.event_sink(),
+                    Some(bus),
+                );
+                if button.start() {
+                    let sink: Rc<dyn EventSink> = button.clone();
+                    self.input.set_event_sink(Some(&sink));
+                    self.power_button.replace(Some(button));
                 }
             }
-            self.auth.replace(Some(auth));
+        } else {
+            super::logging::cf_wayland().log(super::logging::LogLevel::Warning, |l| {
+                l.append("Cannot follow logind's PrepareForSleep: no system bus");
+            });
         }
         Ok(())
+    }
+
+    pub(crate) fn set_gesture_warm_up(&self, warm_up: Option<Rc<dyn Fn()>>) {
+        if let Some(handler) = &self.gesture_handler {
+            handler.set_warm_up(warm_up);
+        }
     }
 
     pub(crate) fn options(&self) -> &CompositorOptions {
@@ -486,6 +548,10 @@ impl SessionRuntime {
         }
         self.input.set_event_sink(None);
         self.power_button.take();
+        self.sleep_lock.take();
+        self.input.set_gesture_filter(None);
+        self.set_gesture_warm_up(None);
+        self.desk_preferences.take();
         if let Some(auth) = self.auth.take() {
             auth.shutdown();
         }
@@ -509,3 +575,7 @@ impl Drop for SessionRuntime {
         let _ = self.shutdown();
     }
 }
+
+#[cfg(test)]
+#[path = "session_runtime_desks_tests.rs"]
+mod desks_tests;

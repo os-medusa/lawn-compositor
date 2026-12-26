@@ -110,6 +110,7 @@ pub(crate) struct Pipelines {
     mask: vk::Pipeline,
     glass: vk::Pipeline,
     sampler: vk::Sampler,
+    nearest_sampler: vk::Sampler,
     mip_samplers: RefCell<BTreeMap<u32, vk::Sampler>>,
 }
 impl Pipelines {
@@ -142,6 +143,7 @@ impl Pipelines {
             mask: vk::Pipeline::null(),
             glass: vk::Pipeline::null(),
             sampler: vk::Sampler::null(),
+            nearest_sampler: vk::Sampler::null(),
             mip_samplers: RefCell::new(BTreeMap::new()),
         };
         let device = owner.device();
@@ -207,6 +209,11 @@ impl Pipelines {
             .min_lod(0.)
             .max_lod(0.);
         result.sampler = owner.check_vk(unsafe { device.create_sampler(&sampler_info, None) })?;
+        let nearest = sampler_info
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST);
+        result.nearest_sampler =
+            owner.check_vk(unsafe { device.create_sampler(&nearest, None) })?;
         let color_vertex = Module::new(owner, shader::COLOR_VERTEX)?;
         let color_fragment = Module::new(owner, shader::COLOR_FRAGMENT)?;
         let texture_vertex = Module::new(owner, shader::TEXTURE_VERTEX)?;
@@ -389,6 +396,9 @@ impl Pipelines {
     pub(crate) fn sampler(&self) -> vk::Sampler {
         self.sampler
     }
+    pub(crate) fn nearest_sampler(&self) -> vk::Sampler {
+        self.nearest_sampler
+    }
     /// Exact source GL_LINEAR_MIPMAP_LINEAR / TEXTURE_MAX_LOD. The
     /// per-draw immutable sampler identity survives later LOD changes; this
     /// pipeline owner (including the bounded cache) is retained by the GPU.
@@ -447,8 +457,10 @@ impl Drop for Pipelines {
             for sampler in self.mip_samplers.get_mut().values() {
                 device.destroy_sampler(*sampler, None);
             }
-            if self.sampler != vk::Sampler::null() {
-                device.destroy_sampler(self.sampler, None);
+            for sampler in [self.sampler, self.nearest_sampler] {
+                if sampler != vk::Sampler::null() {
+                    device.destroy_sampler(sampler, None);
+                }
             }
             for layout in [self.color_layout, self.texture_layout, self.cross_layout] {
                 if layout != vk::PipelineLayout::null() {

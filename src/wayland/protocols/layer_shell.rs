@@ -12,7 +12,11 @@ use crate::{
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
     },
-    wayland::{serial_tracker::EventType, server::Server},
+    wayland::{
+        privileged_client::{PrivilegeGate, ShellComponent},
+        serial_tracker::EventType,
+        server::Server,
+    },
     wm::{
         layer_shell::{Commit, Handshake, LayerBand, Margins, StateError, reserve},
         shell_surface::ShellSurface,
@@ -317,6 +321,20 @@ pub(super) struct LayerSurface {
     pub(super) status_host_invalidated: lawn_toolkit::base::signal::Signal<()>,
 }
 impl LayerSurface {
+    /// Read-only diagnostic identity from the same gate as privileged shell
+    /// protocols. Never infer identity from namespace, application ID, or PID.
+    fn supervised_window(&self, gate: &PrivilegeGate) -> Option<(u64, ShellComponent)> {
+        if !self.mapped.get() || self.closed.get() || self.root.get().is_none() {
+            return None;
+        }
+        let window = self.host.window()?;
+        let client = self.resource.upgrade().ok()?.client()?;
+        [ShellComponent::Panel, ShellComponent::Dock]
+            .into_iter()
+            .find(|role| gate.is_supervised_shell(&client, *role))
+            .map(|role| (window.id(), role))
+    }
+
     /// Exact live layer object, never inferred from namespace/app-id.
     pub(super) fn status_host_shell(&self) -> Option<Rc<ShellSurface>> {
         (self.mapped.get()
@@ -585,6 +603,24 @@ impl Drop for LayerSurface {
         });
     }
 }
+impl ProtocolState {
+    /// No new protocol authority: report only current mapped layer windows on
+    /// live supervised connections while the shell is admitted by the session.
+    pub(crate) fn supervised_layer_windows(
+        &self,
+        gate: &PrivilegeGate,
+        session: &crate::session::session_controller::SessionController,
+    ) -> BTreeMap<u64, ShellComponent> {
+        if !session.allows_supervised_shell() {
+            return BTreeMap::new();
+        }
+        self.layer_surfaces
+            .values()
+            .filter_map(|layer| layer.supervised_window(gate))
+            .collect()
+    }
+}
+
 pub fn create_layer_shell_global(
     server: &Rc<Server<ProtocolState>>,
     manager: &Rc<WindowManager>,

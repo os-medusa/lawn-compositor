@@ -215,6 +215,12 @@ impl NativeShell {
                 |_| SceneDrawCallbacks::default(),
             )?
         });
+        let native = Rc::downgrade(&backend.runtime);
+        common.set_gesture_warm_up(Some(Rc::new(move || {
+            if let Some(runtime) = native.upgrade() {
+                runtime.warm_up_gesture_outputs();
+            }
+        })));
         common.windows.desks().set_tree_screenshotter(Some(
             capture.desk_screenshotter(&backend.runtime.outputs, &common.desk_overlays)?,
         ));

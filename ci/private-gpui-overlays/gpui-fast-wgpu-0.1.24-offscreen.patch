@@ -1,0 +1,509 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4f924b0..5d4e79b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -23,6 +23,7 @@ include = [
+     "/README.md",
+     "/LICENSE",
+     "/NOTICE",
++    "/tests/offscreen_host_texture.rs",
+ ]
+ publish = ["crates-io"]
+ autolib = false
+@@ -43,6 +44,7 @@ bench-support = [
+     "headless-renderer",
+ ]
+ default = []
++offscreen-renderer = []
+ font-kit = ["dep:font-kit"]
+ headless-renderer = [
+     "gpui/headless-renderer",
+@@ -179,3 +181,8 @@ default-features = false
+ [lints.rust.unexpected_cfgs]
+ level = "allow"
+ priority = 0
++
++[[test]]
++name = "offscreen_host_texture"
++path = "tests/offscreen_host_texture.rs"
++required-features = ["offscreen-renderer"]
+diff --git a/Cargo.toml.orig b/Cargo.toml.orig
+index 4c36a4b..406e107 100644
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -13,7 +13,7 @@ autoexamples = false
+ autobenches = false
+ autotests = false
+ authors = ["Longbridge"]
+-include = ["/src/**", "/resources/**", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
++include = ["/src/**", "/resources/**", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE", "/tests/offscreen_host_texture.rs"]
+ 
+ [lib]
+ path = "src/gpui_renderer_wgpu.rs"
+@@ -22,6 +22,7 @@ name = "gpui_renderer_wgpu"
+ 
+ [features]
+ default = []
++offscreen-renderer = []
+ bench-support = ["gpui/bench-support", "headless-renderer"]
+ font-kit = ["dep:font-kit"]
+ test-support = ["gpui/test-support", "headless-renderer"]
+@@ -118,3 +119,8 @@ features = ["webgl"]
+ 
+ [lints.rust.unexpected_cfgs]
+ level = "allow"
++
++[[test]]
++name = "offscreen_host_texture"
++path = "tests/offscreen_host_texture.rs"
++required-features = ["offscreen-renderer"]
+diff --git a/src/fast/frame.rs b/src/fast/frame.rs
+index 32f1651..8d6c64e 100644
+--- a/src/fast/frame.rs
++++ b/src/fast/frame.rs
+@@ -64,7 +64,7 @@ impl FrameState {
+     }
+ }
+ 
+-#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
++#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer", feature = "offscreen-renderer")))]
+ pub(crate) fn check_headless_device(
+     context: &crate::WgpuContext,
+     state: &mut FrameState,
+@@ -257,11 +257,10 @@ pub(crate) fn record_frame(
+     frame_view: &wgpu::TextureView,
+     size: gpui::Size<gpui::DevicePixels>,
+     clear_color: wgpu::Color,
+-) -> Result<bool> {
+-    // `Queue::submit` returns `None` on Browser WebGPU (wgpu 31), so callers
+-    // must not treat `Option<SubmissionIndex>::None` as declining the frame.
+-    record_into(renderer, scene, frame_view, size, clear_color)?;
+-    Ok(true)
++) -> Result<(bool, Option<wgpu::SubmissionIndex>)> {
++    // Browser WebGPU legitimately returns None; that is still a recorded
++    // frame, not a request to execute the legacy fallback.
++    Ok((true, record_into(renderer, scene, frame_view, size, clear_color)?))
+ }
+ 
+ /// Records `scene` into `frame_view`, of `size`, cleared to `clear` first, and
+diff --git a/src/fast/rounded_clip.rs b/src/fast/rounded_clip.rs
+index 569ba24..d9c88ba 100644
+--- a/src/fast/rounded_clip.rs
++++ b/src/fast/rounded_clip.rs
+@@ -40,7 +40,7 @@ impl Clip {
+     }
+ }
+ 
+-#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
++#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer", feature = "offscreen-renderer")))]
+ pub(crate) fn headless_instance() -> wgpu::Instance {
+     if cfg!(target_os = "macos") {
+         wgpu::Instance::new(wgpu::InstanceDescriptor {
+diff --git a/src/gpui_renderer_wgpu.rs b/src/gpui_renderer_wgpu.rs
+index e158562..d0be70c 100644
+--- a/src/gpui_renderer_wgpu.rs
++++ b/src/gpui_renderer_wgpu.rs
+@@ -15,3 +15,6 @@ pub use wgpu_context::*;
+ #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+ pub use wgpu_renderer::WgpuHeadlessRenderer;
+ pub use wgpu_renderer::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
++
++#[cfg(all(not(target_family = "wasm"), feature = "offscreen-renderer"))]
++pub use wgpu_renderer::WgpuOffscreenRenderer;
+diff --git a/src/wgpu_context.rs b/src/wgpu_context.rs
+index 17a5a82..10cfbbd 100644
+--- a/src/wgpu_context.rs
++++ b/src/wgpu_context.rs
+@@ -202,7 +202,7 @@ impl WgpuContext {
+         Ok(created)
+     }
+ 
+-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
++    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer", feature = "offscreen-renderer")))]
+     pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+         let instance = crate::fast::rounded_clip::headless_instance();
+         let device_id_filter = Self::device_id_filter();
+@@ -265,7 +265,7 @@ impl WgpuContext {
+         ))
+     }
+ 
+-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
++    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer", feature = "offscreen-renderer")))]
+     /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
+     /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
+     /// here without updating it.
+diff --git a/src/wgpu_renderer.rs b/src/wgpu_renderer.rs
+index b7eef89..740daa4 100644
+--- a/src/wgpu_renderer.rs
++++ b/src/wgpu_renderer.rs
+@@ -1412,6 +1412,20 @@ impl WgpuRendererCore {
+         clear_color: wgpu::Color,
+         queries: Option<&mut (dyn FrameQueries + 'static)>,
+     ) -> Result<()> {
++        self.render_frame_submission(scene, target_view, size, clear_color, queries)
++            .map(|_| ())
++    }
++
++    // Same recording path as native windows/headless. The optional native
++    // submission is retained only for embedders; browser WebGPU can return None.
++    fn render_frame_submission(
++        &mut self,
++        scene: &Scene,
++        target_view: &wgpu::TextureView,
++        size: Size<DevicePixels>,
++        clear_color: wgpu::Color,
++        queries: Option<&mut (dyn FrameQueries + 'static)>,
++    ) -> Result<Option<wgpu::SubmissionIndex>> {
+         anyhow::ensure!(
+             size.width.0 > 0 && size.height.0 > 0,
+             "invalid render target size: {size:?}"
+@@ -1453,9 +1467,11 @@ impl WgpuRendererCore {
+         size: Size<DevicePixels>,
+         clear_color: wgpu::Color,
+         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+-    ) -> Result<()> {
+-        if crate::fast::frame::record_frame(self, scene, frame_view, size, clear_color)? {
+-            return Ok(());
++    ) -> Result<Option<wgpu::SubmissionIndex>> {
++        let (recorded, submission) =
++            crate::fast::frame::record_frame(self, scene, frame_view, size, clear_color)?;
++        if recorded {
++            return Ok(submission);
+         }
+         let mut instance_offset = 0;
+         let instance_bindings = self
+@@ -1644,10 +1660,7 @@ impl WgpuRendererCore {
+             }
+         }
+ 
+-        self.resources()
+-            .queue
+-            .submit(std::iter::once(encoder.finish()));
+-        Ok(())
++        Ok(self.resources().queue.submit(std::iter::once(encoder.finish())))
+     }
+ 
+     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+@@ -2343,6 +2356,134 @@ impl WgpuRenderer {
+     }
+ }
+ 
++/// A native GPUI scene renderer for an embedding host that owns its texture.
++///
++/// The target is cleared to transparent black and receives premultiplied
++/// 8-bit RGBA/BGRA color values. The same renderer core, atlas, layer cache
++/// and dynamic-texture backend used by native GPUI windows render the scene.
++/// No native surface, presentation, or CPU readback is performed here.
++#[cfg(all(not(target_family = "wasm"), feature = "offscreen-renderer"))]
++pub struct WgpuOffscreenRenderer {
++    context: WgpuContext,
++    core: WgpuRendererCore,
++    target_format: wgpu::TextureFormat,
++    observed_error_generation: u64,
++}
++
++#[cfg(all(not(target_family = "wasm"), feature = "offscreen-renderer"))]
++impl WgpuOffscreenRenderer {
++    /// Creates an independent native GPU context without a display window.
++    /// Prefer `with_context` when the host has a shared GPUI context.
++    pub fn new() -> Result<Self> {
++        let (context, _) = WgpuContext::create_headless()?;
++        Self::with_context(&context, wgpu::TextureFormat::Rgba8Unorm)
++    }
++
++    /// Use the host's existing GPUI context and a linear-storage 8-bit
++    /// target format. As for windowed GPUI, context lifetime and release
++    /// of the shared dynamic texture backend belong to the embedding host.
++    pub fn with_context(context: &WgpuContext, format: wgpu::TextureFormat) -> Result<Self> {
++        anyhow::ensure!(
++            matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm),
++            "unsupported offscreen target format: {format:?}"
++        );
++        let features = context.adapter.get_texture_format_features(format);
++        anyhow::ensure!(
++            features.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
++                && features.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE),
++            "adapter cannot blend into offscreen target format {format:?}"
++        );
++        anyhow::ensure!(!context.device_lost(), "GPU device was lost");
++        let observed_error_generation = context.errors().current_generation();
++        crate::fast::dynamic_textures::init(context);
++        let core = WgpuRendererCore::new(
++            context,
++            Arc::new(WgpuAtlas::from_context(context)),
++            format,
++            wgpu::CompositeAlphaMode::PreMultiplied,
++        );
++        let mut renderer = Self {
++            context: context.clone(),
++            core,
++            target_format: format,
++            observed_error_generation,
++        };
++        renderer.check_gpu_errors()?;
++        Ok(renderer)
++    }
++
++    pub fn context(&self) -> &WgpuContext {
++        &self.context
++    }
++
++    pub fn target_format(&self) -> wgpu::TextureFormat {
++        self.target_format
++    }
++
++    /// The scene's glyph and image sprites must be allocated in this atlas.
++    pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
++        &self.core.atlas
++    }
++
++    /// Render a completed scene into a texture allocated by the host.
++    ///
++    /// The texture must belong to this context's WGPU device, have the
++    /// configured format, and be a single-mip/single-layer/single-sample
++    /// 2D render attachment. The caller owns the target and may consume it
++    /// on this queue without a CPU wait. Native external-API handoff and
++    /// cross-context synchronization remain the host's responsibility.
++    pub fn render_to_texture(
++        &mut self,
++        scene: &Scene,
++        target: &wgpu::Texture,
++    ) -> Result<wgpu::SubmissionIndex> {
++        self.check_gpu_errors()?;
++        anyhow::ensure!(
++            target.format() == self.target_format,
++            "offscreen target format {:?} does not match {:?}", target.format(), self.target_format
++        );
++        anyhow::ensure!(
++            target.dimension() == wgpu::TextureDimension::D2
++                && target.depth_or_array_layers() == 1
++                && target.mip_level_count() == 1
++                && target.sample_count() == 1,
++            "offscreen target must be a single-layer, single-mip, single-sampled 2D texture"
++        );
++        anyhow::ensure!(
++            target.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
++            "offscreen target requires RENDER_ATTACHMENT usage"
++        );
++        anyhow::ensure!(
++            target.width() > 0 && target.height() > 0
++                && target.width() <= self.core.max_texture_size
++                && target.height() <= self.core.max_texture_size,
++            "invalid offscreen target size (maximum {})", self.core.max_texture_size
++        );
++        let size = Size {
++            width: DevicePixels(i32::try_from(target.width())?),
++            height: DevicePixels(i32::try_from(target.height())?),
++        };
++        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
++        let submission = self.core.render_frame_submission(
++            scene, &view, size, wgpu::Color::TRANSPARENT, None,
++        );
++        if self.core.atlas.take_dropped_textures() {
++            self.core.atlas.schedule_reclaim_poll();
++        }
++        self.check_gpu_errors()?;
++        submission?.context("offscreen frame submission did not start")
++    }
++
++    fn check_gpu_errors(&mut self) -> Result<()> {
++        crate::fast::frame::check_headless_device(&self.context, &mut self.core.fast_frame)?;
++        if let Some(error) = self.context.errors().observe_error(&mut self.observed_error_generation) {
++            self.core.fast_frame.invalidate_layer_caches();
++            anyhow::bail!("GPU error during offscreen rendering: {error}");
++        }
++        Ok(())
++    }
++}
++
+ #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+ struct HeadlessRenderTarget {
+     texture: wgpu::Texture,
+diff --git a/tests/offscreen_host_texture.rs b/tests/offscreen_host_texture.rs
+new file mode 100644
+index 0000000..8b47098
+--- /dev/null
++++ b/tests/offscreen_host_texture.rs
+@@ -0,0 +1,182 @@
++// Native-only integration: use the public API without test-support/readback
++// features. Mapping occurs only in the host's assertion after all GPU work.
++use anyhow::{Context as _, Result};
++use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, Point, Quad, Scene, Size};
++use gpui_renderer_wgpu::{WgpuContext, WgpuOffscreenRenderer, wgpu};
++
++fn quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
++    let bounds = Bounds {
++        origin: Point {
++            x: x.into(),
++            y: y.into(),
++        },
++        size: Size {
++            width: width.into(),
++            height: height.into(),
++        },
++    };
++    Quad {
++        order: 0,
++        border_style: BorderStyle::Solid,
++        bounds,
++        content_mask: ContentMask { bounds },
++        background: color.into(),
++        border_color: color,
++        corner_radii: Corners::default(),
++        border_widths: Edges::default(),
++    }
++}
++
++fn allocate(
++    cx: &WgpuContext,
++    width: u32,
++    height: u32,
++    format: wgpu::TextureFormat,
++    usage: wgpu::TextureUsages,
++) -> wgpu::Texture {
++    cx.device.create_texture(&wgpu::TextureDescriptor {
++        label: Some("host-owned texture"),
++        size: wgpu::Extent3d {
++            width,
++            height,
++            depth_or_array_layers: 1,
++        },
++        mip_level_count: 1,
++        sample_count: 1,
++        dimension: wgpu::TextureDimension::D2,
++        format,
++        usage,
++        view_formats: &[],
++        texture_binding_view_dimension: None,
++    })
++}
++
++fn read(cx: &WgpuContext, texture: &wgpu::Texture) -> Result<Vec<u8>> {
++    let row = texture.width() * 4;
++    let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
++    let output = cx.device.create_buffer(&wgpu::BufferDescriptor {
++        label: Some("assert only"),
++        size: u64::from(pitch * texture.height()),
++        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++        mapped_at_creation: false,
++    });
++    let mut encoder = cx.device.create_command_encoder(&Default::default());
++    encoder.copy_texture_to_buffer(
++        texture.as_image_copy(),
++        wgpu::TexelCopyBufferInfo {
++            buffer: &output,
++            layout: wgpu::TexelCopyBufferLayout {
++                offset: 0,
++                bytes_per_row: Some(pitch),
++                rows_per_image: Some(texture.height()),
++            },
++        },
++        texture.size(),
++    );
++    let submission = cx
++        .queue
++        .submit([encoder.finish()])
++        .context("host readback submission")?;
++    let (tx, rx) = std::sync::mpsc::channel();
++    output.slice(..).map_async(wgpu::MapMode::Read, move |r| {
++        let _ = tx.send(r);
++    });
++    cx.device.poll(wgpu::PollType::Wait {
++        submission_index: Some(submission),
++        timeout: Some(std::time::Duration::from_secs(30)),
++    })?;
++    rx.recv_timeout(std::time::Duration::from_secs(30))??;
++    let bytes = output.slice(..).get_mapped_range()?;
++    Ok(bytes
++        .chunks_exact(pitch as usize)
++        .flat_map(|line| line[..row as usize].iter().copied())
++        .collect())
++}
++
++fn pixel(bytes: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
++    let at = (y * width + x) * 4;
++    bytes[at..at + 4].try_into().unwrap()
++}
++
++#[test]
++fn native_scene_reuses_host_texture_premultiplied_then_resizes() -> Result<()> {
++    let mut renderer = WgpuOffscreenRenderer::new()?;
++    let cx = renderer.context().clone();
++    println!("native adapter: {:?}", cx.adapter.get_info());
++    let format = wgpu::TextureFormat::Rgba8Unorm;
++    assert_eq!(renderer.target_format(), format);
++    let target_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
++        | wgpu::TextureUsages::COPY_SRC
++        | wgpu::TextureUsages::TEXTURE_BINDING;
++    let target = allocate(&cx, 32, 16, format, target_usage);
++    let same_identity = target.clone();
++    let snapshot = allocate(
++        &cx,
++        32,
++        16,
++        format,
++        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
++    );
++
++    let mut first = Scene::default();
++    first.insert_primitive(quad(0., 0., 8., 8., gpui::red()));
++    first.insert_primitive(quad(8., 8., 8., 8., gpui::blue().opacity(0.5)));
++    first.finish();
++    renderer.render_to_texture(&first, &target)?;
++    // Independent host GPU consumer before the second producer frame, no readback/wait.
++    let mut encoder = cx.device.create_command_encoder(&Default::default());
++    encoder.copy_texture_to_texture(
++        target.as_image_copy(),
++        snapshot.as_image_copy(),
++        target.size(),
++    );
++    cx.queue
++        .submit([encoder.finish()])
++        .context("host copy submission")?;
++
++    let mut second = Scene::default();
++    second.insert_primitive(quad(24., 0., 8., 8., gpui::rgb(0x00ff00).into()));
++    second.finish();
++    renderer.render_to_texture(&second, &target)?;
++    assert_eq!(same_identity, target);
++
++    let larger = allocate(&cx, 48, 24, format, target_usage);
++    let mut third = Scene::default();
++    third.insert_primitive(quad(40., 16., 8., 8., gpui::rgb(0xffa000).into()));
++    third.finish();
++    let submitted = renderer.render_to_texture(&third, &larger)?;
++    cx.device.poll(wgpu::PollType::Wait {
++        submission_index: Some(submitted),
++        timeout: Some(std::time::Duration::from_secs(30)),
++    })?;
++
++    let a = read(&cx, &snapshot)?;
++    let b = read(&cx, &target)?;
++    let c = read(&cx, &larger)?;
++    assert_eq!(pixel(&a, 32, 4, 4), [255, 0, 0, 255]);
++    let blue = pixel(&a, 32, 12, 12);
++    assert_eq!(&blue[..2], &[0, 0]);
++    assert!((127..=128).contains(&blue[2]), "{blue:?}");
++    assert!((127..=128).contains(&blue[3]), "{blue:?}");
++    assert_eq!(pixel(&a, 32, 12, 4), [0, 0, 0, 0]);
++    assert_eq!(pixel(&b, 32, 4, 4), [0, 0, 0, 0]);
++    assert_eq!(pixel(&b, 32, 12, 12), [0, 0, 0, 0]);
++    assert_eq!(pixel(&b, 32, 28, 4), [0, 255, 0, 255]);
++    assert_eq!(pixel(&c, 48, 44, 20), [255, 160, 0, 255]);
++    assert_eq!(pixel(&c, 48, 44, 4), [0, 0, 0, 0]);
++
++    let invalid = allocate(&cx, 32, 16, format, wgpu::TextureUsages::COPY_DST);
++    assert!(renderer.render_to_texture(&second, &invalid).is_err());
++    let invalid = allocate(
++        &cx,
++        32,
++        16,
++        wgpu::TextureFormat::Rgba8UnormSrgb,
++        target_usage,
++    );
++    assert!(renderer.render_to_texture(&second, &invalid).is_err());
++    drop(renderer);
++    // No other renderer/scene uses this process-wide upload context.
++    gpui_renderer_wgpu::release_gpu_context();
++    Ok(())
++}
