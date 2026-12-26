@@ -20,7 +20,7 @@ use crate::{
         window_observer::WindowObserver,
     },
 };
-use lawn_toolkit::base::geometry::Rect;
+use lawn_toolkit::base::{geometry::Rect, signal::Subscription};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -53,6 +53,7 @@ struct Entry {
     identifier: String,
     source: Rc<CaptureSource>,
     shadowed: Rc<CaptureSource>,
+    output_view_id: RefCell<Option<String>>,
     listed: Cell<bool>,
     dock_listed: Cell<bool>,
     observer: Cell<Option<WindowObserverId>>,
@@ -75,6 +76,7 @@ pub struct ForeignToplevelList {
     global: RefCell<Option<GlobalId>>,
     observer: Cell<Option<ManagerObserverId>>,
     output_observer: RefCell<Option<Rc<OutputViewsObserver>>>,
+    output_visibility: RefCell<Option<Subscription>>,
     shadow_bounds: RefCell<Option<ShadowBounds>>,
     clients: RefCell<HashMap<ObjectId, Rc<ClientBinding>>>,
     entries: RefCell<BTreeMap<u64, Rc<Entry>>>,
@@ -181,6 +183,7 @@ impl ForeignToplevelList {
             identifier: format!("cutefish-{}", w.id()),
             source: make(),
             shadowed: make(),
+            output_view_id: RefCell::default(),
             listed: Cell::new(false),
             dock_listed: Cell::new(false),
             observer: Cell::new(None),
@@ -339,6 +342,7 @@ impl ForeignToplevelList {
         };
         let bounds = w.bounds();
         let mut best = -1i64;
+        let mut output_view_id = None;
         let mut output_name = String::new();
         let mut scale = 1.;
         for view in t.output_views() {
@@ -346,6 +350,7 @@ impl ForeignToplevelList {
             let area = i64::from(overlap.width()) * i64::from(overlap.height());
             if area > best {
                 best = area;
+                output_view_id = Some(view.id.clone());
                 output_name = if view.wayland_name.is_empty() {
                     view.id.clone()
                 } else {
@@ -354,6 +359,7 @@ impl ForeignToplevelList {
                 scale = view.scale.value();
             }
         }
+        e.output_view_id.replace(output_view_id);
         let shadow = self.shadow_bounds.borrow().clone();
         let shadow_bounds = shadow.as_ref().map_or(bounds, |f| f(&w));
         for (s, b) in [(&e.source, bounds), (&e.shadowed, shadow_bounds)] {
@@ -427,6 +433,7 @@ impl ForeignToplevelList {
         };
         self.previews.stop(self);
         self.tasks.shutdown(self);
+        self.output_visibility.borrow_mut().take();
         self.output_observer.borrow_mut().take();
         if let Some(server) = self.server.upgrade() {
             server.handle().remove_global::<ProtocolState>(global);
@@ -653,6 +660,7 @@ pub fn create_foreign_toplevel_list_with_tasks(
             global: RefCell::default(),
             observer: Cell::default(),
             output_observer: RefCell::default(),
+            output_visibility: RefCell::default(),
             shadow_bounds: RefCell::default(),
             clients: RefCell::default(),
             entries: RefCell::default(),
@@ -688,6 +696,26 @@ pub fn create_foreign_toplevel_list_with_tasks(
         }
     });
     *binding.output_observer.borrow_mut() = Some(output_observer.clone());
+    // Native DPMS changes lit views independently of topology. Retire only
+    // affected Dock slots even if no window moved or scene repaint occurred.
+    if binding.tasks.enabled() {
+        let weak = Rc::downgrade(&binding);
+        let subscription = manager.surface_dispatcher().read(|t| {
+            t.output_visibility_changed.connect(move |_| {
+                let Some(owner) = weak.upgrade() else { return };
+                let Some(manager) = owner.manager.upgrade() else {
+                    return;
+                };
+                let weak = Rc::downgrade(&owner);
+                manager.surface_dispatcher().mutate_when_idle(move |tree| {
+                    if let Some(owner) = weak.upgrade().filter(|o| o.global.borrow().is_some()) {
+                        owner.previews.refresh(&owner, tree);
+                    }
+                });
+            })
+        });
+        binding.output_visibility.replace(Some(subscription));
+    }
     manager.surface_dispatcher().mutate(|t| {
         t.observe_output_views(&output_observer);
         for w in manager.windows() {

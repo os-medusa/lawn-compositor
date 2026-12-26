@@ -46,6 +46,7 @@ struct Slot {
     layer: SurfaceId,
     surface: WlWeak<wl_surface::WlSurface>,
     output: String,
+    output_view_id: String,
     sent: Cell<bool>,
     last_frame: Cell<Option<Instant>>,
     redraw_scheduled: Cell<bool>,
@@ -150,6 +151,7 @@ impl Slot {
             || !owner.tasks.has_handle(&self.handle)
             || self.output.is_empty()
             || *e.source.output_name.borrow() != self.output
+            || e.output_view_id.borrow().as_deref() != Some(self.output_view_id.as_str())
         {
             return false;
         }
@@ -171,21 +173,28 @@ impl Slot {
         }) else {
             return false;
         };
+        // A mapped layer may remain in the logical layout while its head is
+        // powered off. Only the slot's assigned, lit output is authority to
+        // display its minimized thumbnail, not some other intersecting head.
+        if !tree.lit_output_views().any(|out| {
+            out.id == self.output_view_id
+                && (if out.wayland_name.is_empty() {
+                    &out.id
+                } else {
+                    &out.wayland_name
+                }) == &self.output
+                && out.bounds.intersects(layer.bounds())
+                && out.bounds.intersects(w.bounds())
+        }) {
+            return false;
+        }
         if wm.dock_hidden_for_preview(&layer) || layer.is_presentation_hidden() {
             if self.sent.replace(false) {
                 r.withdrawn();
             }
             return true;
         }
-        if !tree.output_views().iter().any(|out| {
-            (if out.wayland_name.is_empty() {
-                &out.id
-            } else {
-                &out.wayland_name
-            }) == &self.output
-                && out.bounds.intersects(layer.bounds())
-                && out.bounds.intersects(w.bounds())
-        }) || !w
+        if !w
             .node()
             .is_some_and(|n| !crate::wayland::protocols::image_capture::window_capture_excluded(&n))
         {
@@ -332,11 +341,16 @@ impl Dispatch<manager::LawnDockPreviewManagerV1, u64> for ProtocolState {
             r.closed();
             return;
         }
+        let Some(output_view_id) = e.output_view_id.borrow().clone() else {
+            r.closed();
+            return;
+        };
         let slot = Slot {
             proxy: r.downgrade(),
             handle: handle.id(),
             entry: Rc::downgrade(&e),
             output: e.source.output_name.borrow().clone(),
+            output_view_id,
             layer: surface,
             surface: layer.downgrade(),
             sent: Cell::new(false),

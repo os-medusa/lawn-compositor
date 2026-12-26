@@ -719,6 +719,11 @@ impl SurfaceHierarchy {
     pub fn output_views(&self) -> &[OutputView] {
         &self.output_views
     }
+    pub(crate) fn lit_output_views(&self) -> impl Iterator<Item = &OutputView> {
+        self.output_views
+            .iter()
+            .filter(|view| !self.unlit_views.contains(&view.id))
+    }
     pub fn have_output_views(&self) -> bool {
         self.have_output_views
     }
@@ -1796,9 +1801,8 @@ impl SurfaceHierarchy {
         else {
             return false;
         };
-        self.output_views.iter().any(|output| {
+        self.lit_output_views().any(|output| {
             bounds.intersects(output.bounds)
-                && !self.unlit_views.contains(&output.id)
                 && (!ViewportCoverage::new(output.bounds).covered(&node)
                     || self.visible_extra(&node, VisibilityUse::OnScreen))
         })

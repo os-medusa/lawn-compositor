@@ -217,6 +217,9 @@ enum Event {
     TaskState(u32, u32, u32),
     TaskResult(u32, u32),
     TaskClosed(u32),
+    PreviewImage(u32),
+    PreviewWithdrawn(u32),
+    PreviewClosed(u32),
     MenuWillOpen(u32, u32),
     MenuClosed(u32),
     MenuActivated(u32, u32),
@@ -6713,6 +6716,266 @@ impl Dispatch<task::LawnToplevelTaskV1, ()> for State {
         }
     }
 }
+
+mod dock_preview_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    use wayland_protocols::ext::foreign_toplevel_list::v1::client::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/lawn-dock-preview-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/lawn-dock-preview-v1.xml");
+}
+use dock_preview_wire::{
+    lawn_dock_preview_manager_v1 as preview_manager, lawn_dock_preview_v1 as preview,
+};
+no_events!(preview_manager, LawnDockPreviewManagerV1);
+impl Dispatch<preview::LawnDockPreviewV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        r: &preview::LawnDockPreviewV1,
+        e: preview::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = r.id().protocol_id();
+        match e {
+            preview::Event::Image { .. } => s.events.push(Event::PreviewImage(id)),
+            preview::Event::Withdrawn => s.events.push(Event::PreviewWithdrawn(id)),
+            preview::Event::Closed => s.events.push(Event::PreviewClosed(id)),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn native_dock_preview_retires_when_its_assigned_logical_output_goes_dark() {
+    use lawn_compositor::{
+        compositor::output::{Output, OutputView},
+        session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::{
+            foreign_toplevel_list::create_foreign_toplevel_list_with_tasks,
+            layer_shell::create_layer_shell_global,
+        },
+    };
+    use std::sync::{Arc, Mutex};
+    let f = Fixture::with_scene(true);
+    let output = Output {
+        pixel_size: Size::new(1280, 800),
+        logical_extent: Size::new(1280, 800),
+        refresh_milli_hz: 60000,
+        ..Default::default()
+    };
+    let left = OutputView {
+        id: "logical-preview-left".into(),
+        wayland_name: output.name.clone(),
+        scale: output.scale,
+        bounds: Rect::new(0, 0, 1280, 800),
+    };
+    let right = OutputView {
+        id: "logical-preview-right".into(),
+        wayland_name: "preview-right".into(),
+        scale: output.scale,
+        bounds: Rect::new(1280, 0, 1280, 800),
+    };
+    f.dispatcher
+        .mutate(|t| t.set_output_views(vec![left.clone(), right.clone()]))
+        .unwrap();
+    create_layer_shell_global(&f.server, &f.manager).unwrap();
+    let outputs = f.server.with_state(|s| s.outputs.clone()).unwrap();
+    outputs.create(&f.server.handle(), output, f.main.event_loop());
+    let granted = Arc::new(Mutex::new(None));
+    let authority = granted.clone();
+    let (_, reg) = create_foreign_toplevel_list_with_tasks(
+        &f.server,
+        &f.manager,
+        Arc::new(|_| false),
+        Some(Arc::new(move |c| {
+            authority.lock().unwrap().as_ref() == Some(&c.id())
+        })),
+    )
+    .unwrap();
+    let session = SessionController::new(None, None, SessionState::Active);
+    session.set_seat_active(true);
+    reg.observe_session(session.clone());
+
+    let (app_tx, app_rx) = mpsc::channel();
+    let (app_go, app_wait) = mpsc::channel();
+    let app_peer = f.peer();
+    let app = thread::spawn(move || {
+        let mut c = Client::new(app_peer);
+        assert!(
+            c.globals
+                .bind::<preview_manager::LawnDockPreviewManagerV1, _, _>(&c.q.handle(), 1..=1, ())
+                .is_err()
+        );
+        let _app = c.map(300, 200);
+        c.checkpoint(&app_tx, &app_wait);
+    });
+    f.recv(&app_rx);
+    let target = f.only();
+    f.dispatcher.mutate(|t| target.minimize(t)).unwrap();
+    assert_eq!(target.state_type(), WindowStateType::Minimized);
+    assert!(left.bounds.intersects(target.bounds()));
+
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    *granted.lock().unwrap() = Some(native.id());
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let layers: task_layer_shell::ZwlrLayerShellV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let output: wl_output::WlOutput = c.globals.bind(&c.q.handle(), 4..=4, ()).unwrap();
+        let surface = c.co.create_surface(&c.q.handle(), ());
+        let layer = layers.get_layer_surface(
+            &surface,
+            Some(&output),
+            task_layer_shell::Layer::Top,
+            "preview-test-dock".into(),
+            &c.q.handle(),
+            (),
+        );
+        layer.set_size(0, 32);
+        layer.set_anchor(
+            task_layer::Anchor::Top | task_layer::Anchor::Left | task_layer::Anchor::Right,
+        );
+        surface.commit();
+        c.sync();
+        let (serial, width, height) = c
+            .state
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::TaskLayerConfig(serial, width, height) => Some((*serial, *width, *height)),
+                _ => None,
+            })
+            .unwrap();
+        layer.ack_configure(serial);
+        let pixels = c.buffer(width as i32, height as i32);
+        surface.attach(Some(&pixels), 0, 0);
+        surface.commit();
+        let manager: task_manager::LawnToplevelTaskManagerV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let previews: preview_manager::LawnDockPreviewManagerV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let list: toplevel_list::ExtForeignToplevelListV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        c.sync();
+        assert_eq!(c.state.foreign_handles.len(), 1);
+        let handle = c.state.foreign_handles[0].clone();
+        let task = manager.get_task(&handle, &c.q.handle(), ());
+        c.sync();
+        assert!(c.state.events.iter().any(|e| matches!(e, Event::TaskState(id, flags, _) if *id == task.id().protocol_id() && flags & 2 != 0)));
+
+        let first = previews.show(&handle, &surface, &c.q.handle(), ());
+        let first_id = first.id().protocol_id();
+        c.sync(); // initial lit slot installed without fake bitmap
+        assert!(!c.state.events.contains(&Event::PreviewClosed(first_id)));
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        c.sync(); // unrelated head went dark
+        assert!(!c.state.events.contains(&Event::PreviewClosed(first_id)));
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        c.sync(); // assigned head now dark, other head lit
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| **e == Event::PreviewClosed(first_id))
+                .count(),
+            1
+        );
+        let dark = previews.show(&handle, &surface, &c.q.handle(), ());
+        c.sync();
+        assert!(
+            c.state
+                .events
+                .contains(&Event::PreviewClosed(dark.id().protocol_id())),
+            "new request for an unlit assigned output must be closed"
+        );
+        tx.send(()).unwrap();
+        permit.recv().unwrap(); // assigned head relit
+        let fresh = previews.show(&handle, &surface, &c.q.handle(), ());
+        let fresh_id = fresh.id().protocol_id();
+        c.sync();
+        assert!(!c.state.events.contains(&Event::PreviewClosed(fresh_id)));
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|e| **e == Event::PreviewClosed(first_id))
+                .count(),
+            1
+        );
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+        c.sync(); // actual secure session sleep closes fresh slot too
+        assert!(c.state.events.contains(&Event::PreviewClosed(fresh_id)));
+        // No renderer/snapshot is fabricated in this wire-lifetime test.
+        assert!(
+            !c.state
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::PreviewImage(_)))
+        );
+        first.destroy();
+        dark.destroy();
+        fresh.destroy();
+        task.destroy();
+        handle.destroy();
+        list.destroy();
+        manager.destroy();
+        previews.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    f.recv(&rx);
+    // Only the exact logical id, distinct from its Wayland name, controls
+    // the slot; toggling power changes neither topology nor window bounds.
+    f.dispatcher
+        .mutate(|t| t.set_unlit_views(vec![right.id.clone()]))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| t.set_unlit_views(vec![left.id.clone()]))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    f.dispatcher
+        .mutate(|t| t.set_unlit_views(vec![right.id]))
+        .unwrap();
+    go.send(()).unwrap();
+    f.recv(&rx);
+    session.set_sleeping(true);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    app_go.send(()).unwrap();
+    f.drain();
+    app.join().unwrap();
+    client.join().unwrap();
+    reg.shutdown();
+}
+
 #[test]
 fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
     use lawn_compositor::{
