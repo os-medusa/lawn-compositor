@@ -2261,6 +2261,10 @@ fn original_xdg_output_withdrawn_binding_and_released_core_stay_inert() {
     client.join().unwrap();
 }
 
+use lawn_compositor::{
+    backend::drm::presentation_tracker::{PresentationCommitState, PresentationTracker},
+    render::refresh_mode::RefreshMode,
+};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FeedbackEvent {
@@ -2438,10 +2442,7 @@ fn original_presentation_exact_wire_high_words_multiple_bindings_and_manager_des
 }
 #[test]
 fn original_presentation_separate_commits_superseded_and_late_destroy() {
-    use lawn_compositor::{
-        backend::drm::presentation_tracker::PresentationTracker,
-        render::presentation::PresentationSubmission,
-    };
+    use lawn_compositor::render::presentation::PresentationSubmission;
     let (fixture, output) = presentation_fixture();
     let peer = fixture.peer();
     let (tx, rx) = mpsc::channel();
@@ -2487,17 +2488,25 @@ fn original_presentation_separate_commits_superseded_and_late_destroy() {
     let mut submission = PresentationSubmission::default();
     submission.add(Some(&content), false);
     drop(content);
-    tracker.submitted(1, submission);
+    tracker.submitted(
+        1,
+        submission,
+        PresentationCommitState::new(RefreshMode::Fixed, 75., Some(output.presentation.clone())),
+    );
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (1, Vec::new()));
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (2, vec![FeedbackEvent::Discarded(2)]));
-    assert!(tracker.complete(1, 123, 456789, 42, true, 75., Some(&output.presentation)));
+    assert!(tracker.complete(1, 123, 456789, 42, true, false));
     let content = current_feedback(&fixture);
     let mut submission = PresentationSubmission::default();
     submission.add(Some(&content), false);
     drop(content);
-    tracker.submitted(2, submission);
+    tracker.submitted(
+        2,
+        submission,
+        PresentationCommitState::new(RefreshMode::Fixed, 75., Some(output.presentation.clone())),
+    );
     go.send(()).unwrap();
     assert_eq!(
         fixture.recv(&rx),
@@ -2511,12 +2520,156 @@ fn original_presentation_separate_commits_superseded_and_late_destroy() {
     );
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (4, vec![FeedbackEvent::Discarded(3)]));
-    assert!(tracker.complete(2, 123, 456789, 43, true, 75., Some(&output.presentation)));
+    assert!(tracker.complete(2, 123, 456789, 43, true, false));
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (5, Vec::new()));
     go.send(()).unwrap();
     client.join().unwrap();
 }
+
+#[test]
+fn presentation_v1_refresh_and_output_belong_to_accepted_frame_token() {
+    use lawn_compositor::{
+        compositor::output::Output, render::presentation::PresentationSubmission,
+    };
+    use wayland_client::Proxy;
+
+    let (fixture, fixed_output) = presentation_fixture();
+    let variable_output = Output {
+        name: "variable-fixture".into(),
+        pixel_size: Size::new(1920, 1080),
+        refresh_milli_hz: 120000,
+        ..Output::default()
+    };
+    fixture
+        .server
+        .with_state(|state| {
+            state.outputs.create(
+                &fixture.server.handle(),
+                variable_output.clone(),
+                fixture._main.event_loop(),
+            );
+        })
+        .unwrap();
+    let peer = fixture.peer();
+    let (ports, port_ids) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let qh = q.handle();
+        let mut state = ClientState::default();
+        let mut fixed = None;
+        let mut variable = None;
+        let mut bindings = Vec::new();
+        for global in globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+        {
+            let output: wl_output::WlOutput = globals.registry().bind(global.name, 4, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            let id = output.id().protocol_id();
+            if state
+                .output_events
+                .contains(&OutputEvent::Name("variable-fixture".into()))
+            {
+                assert!(
+                    state
+                        .output_events
+                        .contains(&OutputEvent::Mode(1, 1920, 1080, 120000))
+                );
+                variable = Some(id);
+            } else {
+                assert!(
+                    state
+                        .output_events
+                        .contains(&OutputEvent::Mode(1, 1920, 1080, 75000))
+                );
+                fixed = Some(id);
+            }
+            state.output_events.clear();
+            bindings.push(output);
+        }
+        assert_eq!(bindings.len(), 2);
+        ports.send((fixed.unwrap(), variable.unwrap())).unwrap();
+
+        let comp: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let manager: wp_presentation::WpPresentation = globals.bind(&qh, 1..=1, ()).unwrap();
+        let surface = comp.create_surface(&qh, ());
+        let f = file(4096);
+        let pool = shm.create_pool(f.as_fd(), 4096, &qh, ());
+        let buffer = pool.create_buffer(0, 16, 16, 64, wl_shm::Format::Xrgb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        for tag in 1..=4 {
+            let _feedback = manager.feedback(&surface, &qh, tag);
+            surface.commit();
+            q.roundtrip(&mut state).unwrap();
+            assert!(state.presentation_events.is_empty());
+            tx.send(Vec::new()).unwrap();
+            permit.recv().unwrap();
+        }
+        q.roundtrip(&mut state).unwrap();
+        assert!(
+            state.output_events.is_empty(),
+            "feedback must not change nominal wl_output modes"
+        );
+        tx.send(state.presentation_events).unwrap();
+    });
+
+    let (fixed_id, variable_id) = fixture.recv(&port_ids);
+    let mut tracker = PresentationTracker::default();
+    // Four accepted-transaction fixtures, with the actual wire commit's
+    // participation retained by the real tracker. No native VRR is enabled.
+    for (token, mode, output) in [
+        (1, Some(RefreshMode::Fixed), &fixed_output),
+        (2, Some(RefreshMode::Variable), &variable_output),
+        (3, Some(RefreshMode::Fixed), &variable_output),
+        (4, None, &fixed_output),
+    ] {
+        assert!(fixture.recv(&rx).is_empty());
+        let mut submission = PresentationSubmission::default();
+        submission.add(Some(&current_feedback(&fixture)), token == 2);
+        tracker.submitted(
+            token,
+            submission,
+            PresentationCommitState::from_accepted(
+                mode,
+                f64::from(output.refresh_milli_hz) / 1000.,
+                Some(output.presentation.clone()),
+            ),
+        );
+        if token != 4 {
+            go.send(()).unwrap();
+        }
+    }
+    // New variable flip arrives before the older fixed one. Actual event
+    // timestamps and flags survive independently of the next fixed mode.
+    assert!(tracker.complete(2, 124, 1000, 43, true, true));
+    assert!(tracker.complete(1, 123, 2000, 42, true, false));
+    assert!(tracker.complete(4, 126, 4000, 45, true, true));
+    assert!(tracker.complete(3, 125, 3000, 44, true, true));
+    assert!(!tracker.complete(2, 127, 5000, 46, true, false));
+    go.send(()).unwrap();
+    assert_eq!(
+        fixture.recv(&rx),
+        [
+            FeedbackEvent::SyncOutput(2, variable_id),
+            FeedbackEvent::Presented(2, [0, 124, 1000000, 0, 0, 43, 15]),
+            FeedbackEvent::SyncOutput(1, fixed_id),
+            FeedbackEvent::Presented(1, [0, 123, 2000000, 13333333, 0, 42, 7]),
+            FeedbackEvent::SyncOutput(4, fixed_id),
+            FeedbackEvent::Presented(4, [0, 126, 4000000, 0, 0, 45, 7]),
+            FeedbackEvent::SyncOutput(3, variable_id),
+            FeedbackEvent::Presented(3, [0, 125, 3000000, 16666667, 0, 44, 7]),
+        ]
+    );
+    client.join().unwrap();
+}
+
 #[test]
 fn original_presentation_other_clients_output_and_released_binding_never_sync() {
     use lawn_compositor::render::presentation::PresentationResult;
@@ -2582,10 +2735,7 @@ fn original_presentation_other_clients_output_and_released_binding_never_sync() 
 
 #[test]
 fn original_presentation_proxy_drop_and_client_disconnect_before_late_completion() {
-    use lawn_compositor::{
-        backend::drm::presentation_tracker::PresentationTracker,
-        render::presentation::PresentationSubmission,
-    };
+    use lawn_compositor::render::presentation::PresentationSubmission;
     use wayland_client::Proxy;
     use wayland_server::Resource;
     let (fixture, output) = presentation_fixture();
@@ -2622,7 +2772,11 @@ fn original_presentation_proxy_drop_and_client_disconnect_before_late_completion
     let mut submission = PresentationSubmission::default();
     let content = current_feedback(&fixture);
     submission.add(Some(&content), false);
-    tracker.submitted(1, submission);
+    tracker.submitted(
+        1,
+        submission,
+        PresentationCommitState::new(RefreshMode::Fixed, 75., Some(output.presentation.clone())),
+    );
     go.send(()).unwrap();
     client.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2633,7 +2787,7 @@ fn original_presentation_proxy_drop_and_client_disconnect_before_late_completion
     }
     assert!(weak.upgrade().is_err());
     assert!(!content.is_pending());
-    assert!(tracker.complete(1, 123, 456789, 42, true, 75., Some(&output.presentation)));
+    assert!(tracker.complete(1, 123, 456789, 42, true, false));
 }
 
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch};

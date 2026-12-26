@@ -705,7 +705,7 @@ fn validated_plane_reserves_storage_until_rejection_or_accepted_handoff() {
     assert!(frame.planes()[0].reservation.is_none());
     assert!(!buffer.buffer().is_released());
     let mut frames = OutputFrames::default();
-    frames.modeset_committed(frame);
+    frames.modeset_committed(frame, fixed_presentation());
     frames.release_scanout_buffers(); // explicit modeled teardown proof
     assert!(buffer.buffer().is_released());
 }
@@ -1980,12 +1980,19 @@ fn actual_controller_submission_and_native_event_source_share_one_exact_token() 
 use lawn_compositor::{
     backend::drm::{
         page_flip_events::PageFlipEvent,
+        presentation_tracker::PresentationCommitState,
         submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
     },
     compositor::buffer::BufferRelease,
-    render::presentation::{PresentationContent, PresentationResult, PresentationSubmission},
+    render::{
+        presentation::{PresentationContent, PresentationResult, PresentationSubmission},
+        refresh_mode::RefreshMode,
+    },
 };
 use std::io::Write;
+fn fixed_presentation() -> PresentationCommitState {
+    PresentationCommitState::new(RefreshMode::Fixed, 60., None)
+}
 fn acquired_client() -> Rc<dyn SurfaceBuffer> {
     let buffer = buffer(XRGB, 0, 1);
     buffer.buffer().on_attach(false);
@@ -2017,7 +2024,7 @@ fn flip_event(id: u64) -> PageFlipEvent {
     }
 }
 fn complete(frames: &mut OutputFrames, id: u64) -> bool {
-    frames.finish_flip(id, flip_event(id), true, 60., None)
+    frames.finish_flip(id, flip_event(id), true, false)
 }
 struct ReleaseRecord(Rc<RefCell<Vec<SyncFence>>>);
 impl BufferRelease for ReleaseRecord {
@@ -2033,12 +2040,16 @@ fn pending_and_scanout_buffers_retire_only_on_corresponding_flip_with_new_releas
     a.buffer()
         .add_release(Rc::new(ReleaseRecord(releases.clone())));
     let mut frames = OutputFrames::default();
-    frames.modeset_committed(submitted(1, &a));
+    frames.modeset_committed(submitted(1, &a), fixed_presentation());
     a.buffer().on_detach(false);
     assert!(!a.buffer().is_released());
     assert!(complete(&mut frames, 1));
     let (fd, mut peer) = UnixStream::pair().unwrap();
-    frames.committed(submitted(2, &b), SyncFence::new(fd.into()));
+    frames.committed(
+        submitted(2, &b),
+        SyncFence::new(fd.into()),
+        fixed_presentation(),
+    );
     b.buffer().on_detach(false);
     assert!(!a.buffer().is_released());
     assert!(!b.buffer().is_released());
@@ -2064,7 +2075,7 @@ fn queued_replacement_and_commit_keeps_single_scanout_claim() {
     let b = acquired_client();
     let c = acquired_client();
     let mut frames = OutputFrames::default();
-    frames.committed(submitted(1, &a), SyncFence::default());
+    frames.committed(submitted(1, &a), SyncFence::default(), fixed_presentation());
     a.buffer().on_detach(false);
     assert_eq!(frames.queue(submitted(2, &b)), None);
     b.buffer().on_detach(false);
@@ -2075,7 +2086,7 @@ fn queued_replacement_and_commit_keeps_single_scanout_claim() {
     assert!(complete(&mut frames, 1));
     let queued = frames.take_queued().unwrap();
     assert_eq!(queued.frame, 3);
-    frames.committed(queued, SyncFence::default());
+    frames.committed(queued, SyncFence::default(), fixed_presentation());
     assert!(complete(&mut frames, 3));
     assert!(a.buffer().is_released());
     assert!(!c.buffer().is_released());
@@ -2089,9 +2100,9 @@ fn suspend_discards_only_queued_and_modeset_retires_old_frames_even_with_reverse
     let c = acquired_client();
     let resumed = acquired_client();
     let mut frames = OutputFrames::default();
-    frames.modeset_committed(submitted(1, &a));
+    frames.modeset_committed(submitted(1, &a), fixed_presentation());
     assert!(complete(&mut frames, 1));
-    frames.committed(submitted(2, &b), SyncFence::default());
+    frames.committed(submitted(2, &b), SyncFence::default(), fixed_presentation());
     frames.queue(submitted(3, &c));
     for buffer in [&a, &b, &c] {
         buffer.buffer().on_detach(false);
@@ -2101,7 +2112,7 @@ fn suspend_discards_only_queued_and_modeset_retires_old_frames_even_with_reverse
     assert!(!a.buffer().is_released());
     assert!(!b.buffer().is_released());
     // A compatible blocking resumed modeset already replaced both old refs.
-    frames.modeset_committed(submitted(4, &resumed));
+    frames.modeset_committed(submitted(4, &resumed), fixed_presentation());
     resumed.buffer().on_detach(false);
     assert!(a.buffer().is_released());
     assert!(b.buffer().is_released());
@@ -2121,16 +2132,20 @@ fn same_client_on_two_planes_and_two_frames_releases_exactly_once_after_last_use
         move || count.set(count.get() + 1)
     });
     let content = vec![client_plane(&a, PRIMARY), client_plane(&a, OVERLAY)];
-    frames.modeset_committed(SubmittedFrame::accepted(
-        1,
-        content.clone(),
-        PresentationSubmission::default(),
-        None,
-        false,
-    ));
+    frames.modeset_committed(
+        SubmittedFrame::accepted(
+            1,
+            content.clone(),
+            PresentationSubmission::default(),
+            None,
+            false,
+        ),
+        fixed_presentation(),
+    );
     frames.committed(
         SubmittedFrame::accepted(2, content, PresentationSubmission::default(), None, false),
         SyncFence::default(),
+        fixed_presentation(),
     );
     a.buffer().on_detach(false);
     assert!(complete(&mut frames, 2));
@@ -2154,13 +2169,16 @@ fn composited_storage_retires_after_client_release_and_not_before_flip() {
         move || seq.borrow_mut().push("client")
     });
     let mut frames = OutputFrames::default();
-    frames.modeset_committed(SubmittedFrame::accepted(
-        1,
-        vec![client_plane(&a, OVERLAY)],
-        PresentationSubmission::default(),
-        Some(Box::new(Storage(sequence.clone()))),
-        true,
-    ));
+    frames.modeset_committed(
+        SubmittedFrame::accepted(
+            1,
+            vec![client_plane(&a, OVERLAY)],
+            PresentationSubmission::default(),
+            Some(Box::new(Storage(sequence.clone()))),
+            true,
+        ),
+        fixed_presentation(),
+    );
     a.buffer().on_detach(false);
     assert!(frames.last_presented_secure());
     frames.committed(
@@ -2172,6 +2190,7 @@ fn composited_storage_retires_after_client_release_and_not_before_flip() {
             false,
         ),
         SyncFence::default(),
+        fixed_presentation(),
     );
     assert!(sequence.borrow().is_empty());
     assert!(complete(&mut frames, 2));
@@ -2194,7 +2213,9 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
     let a = acquired_client();
     let b = acquired_client();
     let frames = Rc::new(RefCell::new(OutputFrames::default()));
-    frames.borrow_mut().modeset_committed(submitted(1, &a));
+    frames
+        .borrow_mut()
+        .modeset_committed(submitted(1, &a), fixed_presentation());
     a.buffer().on_detach(false);
     let results = Rc::new(RefCell::new(Vec::<PresentationResult>::new()));
     let content = Rc::new(PresentationContent::default());
@@ -2211,7 +2232,7 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
             {
                 let frames = frames.clone();
                 move |event| {
-                    frames.borrow_mut().finish_flip(2, event, true, 60., None);
+                    frames.borrow_mut().finish_flip(2, event, true, false);
                 }
             },
             |token| {
@@ -2230,6 +2251,7 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
     frames.borrow_mut().committed(
         SubmittedFrame::accepted(2, planes, presentation, None, false),
         fence,
+        fixed_presentation(),
     );
     b.buffer().on_detach(false);
     for cookie in [token.wrapping_add(100), token] {
@@ -2797,13 +2819,16 @@ fn renderer_bo_owned_framebuffer_is_retired_by_submitted_frame_storage() {
     let mut bo = FakeRendererBo::new(Size::new(64, 48), XRGB, 1);
     let fb = importer.for_buffer(&mut bo).unwrap();
     let mut frames = OutputFrames::default();
-    frames.modeset_committed(SubmittedFrame::accepted(
-        1,
-        vec![composed(fb.id)],
-        PresentationSubmission::default(),
-        Some(Box::new(bo)),
-        false,
-    ));
+    frames.modeset_committed(
+        SubmittedFrame::accepted(
+            1,
+            vec![composed(fb.id)],
+            PresentationSubmission::default(),
+            Some(Box::new(bo)),
+            false,
+        ),
+        fixed_presentation(),
+    );
     frames.committed(
         SubmittedFrame::accepted(
             2,
@@ -2813,6 +2838,7 @@ fn renderer_bo_owned_framebuffer_is_retired_by_submitted_frame_storage() {
             false,
         ),
         SyncFence::default(),
+        fixed_presentation(),
     );
     assert!(!dev.events().contains(&Event::Remove(100)));
     assert!(complete(&mut frames, 2));
@@ -5265,8 +5291,8 @@ fn source_secure_withdrawal_invalidates_scanout_pending_and_queued_frames() {
         )
     };
     let mut frames = OutputFrames::default();
-    frames.modeset_committed(frame(1));
-    frames.committed(frame(2), SyncFence::default());
+    frames.modeset_committed(frame(1), fixed_presentation());
+    frames.committed(frame(2), SyncFence::default(), fixed_presentation());
     frames.queue(frame(3));
     assert!(frames.last_presented_secure());
     frames.withdraw_secure();
@@ -5277,10 +5303,10 @@ fn source_secure_withdrawal_invalidates_scanout_pending_and_queued_frames() {
     assert!(!frames.last_presented_secure());
     let queued = frames.take_queued().unwrap();
     assert!(!queued.secure);
-    frames.committed(queued, SyncFence::default());
+    frames.committed(queued, SyncFence::default(), fixed_presentation());
     assert!(frames.advance_scanout(3));
     assert!(!frames.last_presented_secure());
-    frames.committed(frame(4), SyncFence::default());
+    frames.committed(frame(4), SyncFence::default(), fixed_presentation());
     assert!(frames.advance_scanout(4));
     assert!(frames.last_presented_secure());
 }
@@ -7373,6 +7399,135 @@ fn source_inherited_hdr_signaling_is_cleared_on_first_sdr_modeset_without_claimi
     assert_eq!(prop(&next[1].0, CONNECTOR, 300), None);
     assert_eq!(prop(&next[1].0, CONNECTOR, 301), None);
     f.flip(2, 2);
+}
+
+#[test]
+fn native_vrr_property_fixed_default_requires_actual_atomic_acknowledgement() {
+    use lawn_compositor::{
+        backend::drm::drm_properties::Property, render::refresh_mode::RefreshMode,
+    };
+    const VRR_ENABLED: u32 = 333;
+    const VRR_CAPABLE: u32 = 334;
+    let mut config = commit_config();
+    let control = Property {
+        id: VRR_ENABLED,
+        value: 1, // inherited from a previous DRM master
+        flags: drm_ffi::DRM_MODE_PROP_RANGE,
+        range: Some((0, 1)),
+        ..Default::default()
+    };
+    config
+        .crtc_properties
+        .insert_property("VRR_ENABLED", control.clone());
+    config.connector_properties.insert_property(
+        "vrr_capable",
+        Property {
+            id: VRR_CAPABLE,
+            value: 1,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE | drm_ffi::DRM_MODE_PROP_IMMUTABLE,
+            range: Some((0, 1)),
+            ..Default::default()
+        },
+    );
+    let mut f = OutputFixture::with_config(true, true, None, config.clone());
+    assert!(f.driver.supports_vrr_route());
+    assert_eq!(f.driver.accepted_refresh_mode(), None);
+    let request = || {
+        f.driver
+            .configuration_requests("card0".into(), Some(&composed(55)), 77, 0, true, true)
+    };
+    let pending = request();
+    for atomic in [&pending.candidate, &pending.previous] {
+        assert_eq!(prop(&atomic.properties, CRTC, VRR_ENABLED), Some(0));
+        // Capability is not writable configuration, and no second CRTC
+        // assignment may override the authoritative value.
+        assert_eq!(prop(&atomic.properties, CONNECTOR, VRR_CAPABLE), None);
+        assert_eq!(
+            atomic
+                .properties
+                .iter()
+                .filter(|p| p.object_id == CRTC && p.property_id == VRR_ENABLED)
+                .count(),
+            1
+        );
+    }
+    assert!(execute_configuration(vec![request()], true, || true).succeeded());
+    assert_eq!(prop(&tests(&f.device)[0], CRTC, VRR_ENABLED), Some(0));
+    assert!(commits(&f.device).is_empty());
+    assert_eq!(f.driver.accepted_refresh_mode(), None);
+    // Disable optional plane promotion so the deliberately rejected
+    // blocking commit is not retried through the ordinary plane fallback.
+    f.driver.set_direct_scanout(false);
+    f.device.real_results.borrow_mut().push_back(false);
+    assert!(!f.driver.enable(&mut f.host));
+    assert_eq!(prop(&commits(&f.device)[0].0, CRTC, VRR_ENABLED), Some(0));
+    assert_eq!(f.driver.accepted_refresh_mode(), None);
+    f.enable();
+    assert_eq!(f.driver.accepted_refresh_mode(), Some(RefreshMode::Fixed));
+    assert_eq!(prop(&commits(&f.device)[1].0, CRTC, VRR_ENABLED), Some(0));
+    // Blocking modeset already owns scanout storage; dispatch its exact
+    // accepted event cookie rather than waiting for a nonblocking pending
+    // framebuffer that must not exist.
+    let modeset_cookie = commits(&f.device)[1].2;
+    assert_ne!(modeset_cookie, 0);
+    f.send(modeset_cookie, 1);
+    let fixed_feedback = f.feedback();
+    f.request();
+    f.draw_due();
+    assert_eq!(prop(&commits(&f.device)[2].0, CRTC, VRR_ENABLED), None);
+    let frame = f.driver.frames().pending_frame().unwrap();
+    f.flip(frame, 2);
+    assert_eq!(fixed_feedback.borrow().len(), 1);
+    assert_eq!(fixed_feedback.borrow()[0].refresh, 10_000_000);
+    f.driver.disable();
+    assert_eq!(prop(&commits(&f.device)[3].0, CRTC, VRR_ENABLED), Some(0));
+    assert_eq!(f.driver.accepted_refresh_mode(), Some(RefreshMode::Fixed));
+
+    // A connector that cannot use VRR still needs the inherited CRTC
+    // property reset. An unreadable/unwritable advertised control is
+    // different: don't assert a value that KMS hasn't acknowledged.
+    let mut not_capable = config.clone();
+    not_capable
+        .connector_properties
+        .insert("vrr_capable", VRR_CAPABLE, 0);
+    let mut fixed = OutputFixture::with_config(true, true, None, not_capable);
+    assert!(!fixed.driver.supports_vrr_route());
+    fixed.enable();
+    assert_eq!(
+        prop(&commits(&fixed.device)[0].0, CRTC, VRR_ENABLED),
+        Some(0)
+    );
+    assert_eq!(
+        fixed.driver.accepted_refresh_mode(),
+        Some(RefreshMode::Fixed)
+    );
+    config.crtc_properties.insert_property(
+        "VRR_ENABLED",
+        Property {
+            flags: control.flags | drm_ffi::DRM_MODE_PROP_IMMUTABLE,
+            ..control
+        },
+    );
+    let mut malformed = OutputFixture::with_config(true, true, None, config);
+    assert!(!malformed.driver.supports_vrr_route());
+    let unknown_feedback = malformed.feedback();
+    malformed.enable();
+    assert_eq!(
+        prop(&commits(&malformed.device)[0].0, CRTC, VRR_ENABLED),
+        None
+    );
+    assert_eq!(malformed.driver.accepted_refresh_mode(), None);
+    malformed.send(commits(&malformed.device)[0].2, 1);
+    assert_eq!(unknown_feedback.borrow().len(), 1);
+    assert_eq!(unknown_feedback.borrow()[0].refresh, 0);
+
+    let mut legacy = OutputFixture::new(true, true);
+    assert!(!legacy.driver.supports_vrr_route());
+    legacy.enable();
+    assert_eq!(
+        legacy.driver.accepted_refresh_mode(),
+        Some(RefreshMode::Fixed)
+    );
 }
 
 #[test]
@@ -9742,7 +9897,7 @@ fn output_double_drop_never_signals_client_read_after_unconfirmed_retirement() {
     });
     {
         let mut frames = OutputFrames::default();
-        frames.modeset_committed(submitted(1, &buffer));
+        frames.modeset_committed(submitted(1, &buffer), fixed_presentation());
         buffer.buffer().on_detach(false);
         assert!(!buffer.buffer().is_released());
     }

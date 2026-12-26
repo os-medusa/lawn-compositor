@@ -6,16 +6,15 @@
 //! releaseScanoutBuffers and finishFlip buffer ownership. Native renderer
 //! targets and scheduler callbacks are integrated separately.
 use super::{
-    page_flip_events::PageFlipEvent, presentation_tracker::PresentationTracker,
+    page_flip_events::PageFlipEvent,
+    presentation_tracker::{PresentationCommitState, PresentationTracker},
     scanout_controller::PlaneContent,
 };
 use crate::render::{
-    gpu_timer::GpuMark,
-    presentation::{PresentationOutput, PresentationSubmission},
-    scanout::ScanoutDeviceId,
+    gpu_timer::GpuMark, presentation::PresentationSubmission, scanout::ScanoutDeviceId,
     sync_fence::SyncFence,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::cell::RefCell;
 
 /// The source's CompositedBuffer is owned until the frame is retired.
 /// The real GBM/dumb implementation will supply this storage guard.
@@ -266,20 +265,29 @@ impl OutputFrames {
         self.queued.take().map(|frame| frame.frame)
     }
     /// After a successful nonblocking commit (including commitQueued).
-    pub fn committed(&mut self, mut frame: SubmittedFrame, release_fence: SyncFence) {
+    pub fn committed(
+        &mut self,
+        mut frame: SubmittedFrame,
+        release_fence: SyncFence,
+        presentation: PresentationCommitState,
+    ) {
         self.mark_committed(&mut frame);
         self.presentations
-            .submitted(frame.frame, frame.presentation.clone());
+            .submitted(frame.frame, frame.presentation.clone(), presentation);
         frame.release_fence = release_fence;
         self.pending = Some(frame);
     }
     /// Blocking modeset already took effect. Preserve outstanding
     /// presentation tokens, but the previous buffer owners are no longer read.
-    pub fn modeset_committed(&mut self, mut frame: SubmittedFrame) {
+    pub fn modeset_committed(
+        &mut self,
+        mut frame: SubmittedFrame,
+        presentation: PresentationCommitState,
+    ) {
         self.mark_committed(&mut frame);
         self.presentations.discontinuity();
         self.presentations
-            .submitted(frame.frame, frame.presentation.clone());
+            .submitted(frame.frame, frame.presentation.clone(), presentation);
         self.release_scanout_buffers();
         self.last_presented_secure = frame.secure;
         self.scanout = Some(frame);
@@ -321,7 +329,7 @@ impl OutputFrames {
         self.last_presented_secure = frame.as_ref().is_some_and(|frame| frame.secure);
         self.scanout = frame;
     }
-    pub fn resumed_modeset(&mut self, frame: u64) -> bool {
+    pub fn resumed_modeset(&mut self, frame: u64, presentation: PresentationCommitState) -> bool {
         let Some(retained) = self
             .pending
             .as_ref()
@@ -332,7 +340,7 @@ impl OutputFrames {
         };
         self.presentations.discontinuity();
         self.presentations
-            .submitted(frame, retained.presentation.clone());
+            .submitted(frame, retained.presentation.clone(), presentation);
         if self.pending.as_ref().is_some_and(|p| !p.planes.is_empty()) {
             if let Some(old) = self.scanout.take() {
                 old.retire(&SyncFence::default());
@@ -385,8 +393,7 @@ impl OutputFrames {
         frame: u64,
         event: PageFlipEvent,
         monotonic: bool,
-        refresh_hz: f64,
-        output: Option<&Rc<PresentationOutput>>,
+        unsynced: bool,
     ) -> bool {
         self.presentations.complete(
             frame,
@@ -394,8 +401,7 @@ impl OutputFrames {
             event.microseconds,
             event.sequence,
             monotonic,
-            refresh_hz,
-            output,
+            unsynced,
         )
     }
     /// Called by the original per-flip callback (event token maps to frame).
@@ -406,10 +412,9 @@ impl OutputFrames {
         frame: u64,
         event: PageFlipEvent,
         monotonic: bool,
-        refresh_hz: f64,
-        output: Option<&Rc<PresentationOutput>>,
+        unsynced: bool,
     ) -> bool {
-        if !self.complete_presentation(frame, event, monotonic, refresh_hz, output) {
+        if !self.complete_presentation(frame, event, monotonic, unsynced) {
             return false;
         }
         self.advance_scanout(frame);
@@ -443,6 +448,10 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn fixed_presentation() -> PresentationCommitState {
+        PresentationCommitState::new(crate::render::refresh_mode::RefreshMode::Fixed, 60., None)
+    }
+
     struct Storage(Rc<Cell<u32>>);
     impl CompositedFrameStorage for Storage {}
     impl Drop for Storage {
@@ -466,8 +475,8 @@ mod tests {
         };
         {
             let mut current = OutputFrames::for_route(device, 7);
-            current.modeset_committed(frame(1, &drops));
-            current.committed(frame(2, &drops), SyncFence::default());
+            current.modeset_committed(frame(1, &drops), fixed_presentation());
+            current.committed(frame(2, &drops), SyncFence::default(), fixed_presentation());
             current.queue(frame(3, &drops));
         }
         // Only the never-submitted queue is known idle.
@@ -476,7 +485,7 @@ mod tests {
         unrelated.confirm_route_dark();
         assert_eq!(drops.get(), 1);
         let mut replacement = OutputFrames::for_route(device, 7);
-        replacement.modeset_committed(frame(4, &drops));
+        replacement.modeset_committed(frame(4, &drops), fixed_presentation());
         // The new controller may have adopted a different plane assignment.
         assert_eq!(drops.get(), 1);
         replacement.release_scanout_buffers();
@@ -536,13 +545,17 @@ mod tests {
             let device = ScanoutDeviceId::new();
             let route = ForeignPlaneRoute::new(device, 7);
             let mut ledger = OutputFrames::for_route(device, 7);
-            ledger.modeset_committed(frame(1, &owner, keys[0], route));
+            ledger.modeset_committed(frame(1, &owner, keys[0], route), fixed_presentation());
             // Same displayed A cannot be sampled to compose its own
             // replacement. Do not make this a new retry/timeout path yet.
             assert!(owner.acquire(keys[0]).is_err());
             assert!(owner.acquire_plane(keys[0], route).is_err());
             assert!(owner.acquire(keys[1]).is_ok());
-            ledger.committed(frame(2, &owner, keys[1], route), SyncFence::default());
+            ledger.committed(
+                frame(2, &owner, keys[1], route),
+                SyncFence::default(),
+                fixed_presentation(),
+            );
             ledger.queue(frame(3, &owner, keys[2], route));
             assert!(owner.acquire(keys[2]).is_err());
             assert_eq!(ledger.queue(frame(4, &owner, keys[3], route)), Some(3));
@@ -568,8 +581,12 @@ mod tests {
             let route = ForeignPlaneRoute::new(device, 7);
             {
                 let mut ledger = OutputFrames::for_route(device, 7);
-                ledger.modeset_committed(frame(1, &owner, keys[0], route));
-                ledger.committed(frame(2, &owner, keys[1], route), SyncFence::default());
+                ledger.modeset_committed(frame(1, &owner, keys[0], route), fixed_presentation());
+                ledger.committed(
+                    frame(2, &owner, keys[1], route),
+                    SyncFence::default(),
+                    fixed_presentation(),
+                );
                 ledger.queue(frame(3, &owner, keys[2], route));
             }
             // Drop of uncommitted queue is proof only that it never issued.
@@ -581,7 +598,7 @@ mod tests {
             assert!(owner.acquire(keys[0]).is_err());
             assert!(owner.acquire(keys[1]).is_err());
             let mut replacement = OutputFrames::for_route(device, 7);
-            replacement.modeset_committed(frame(4, &owner, keys[3], route));
+            replacement.modeset_committed(frame(4, &owner, keys[3], route), fixed_presentation());
             // An unrelated replacement may not have removed all orphaned
             // old planes. Do not release their claims on adoption alone.
             assert!(owner.acquire(keys[0]).is_err());

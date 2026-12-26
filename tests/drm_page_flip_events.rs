@@ -8,11 +8,14 @@
 use lawn_compositor::{
     backend::drm::{
         page_flip_events::{DrmPageFlipSource, PageFlipEvent, parse_page_flips},
-        presentation_tracker::PresentationTracker,
+        presentation_tracker::{PresentationCommitState, PresentationTracker},
     },
     core::main_loop::MainLoop,
-    render::presentation::{
-        PresentationContent, PresentationOutput, PresentationResult, PresentationSubmission,
+    render::{
+        presentation::{
+            PresentationContent, PresentationOutput, PresentationResult, PresentationSubmission,
+        },
+        refresh_mode::RefreshMode,
     },
 };
 use std::{
@@ -98,7 +101,6 @@ fn pending(
     label: u64,
 ) -> u64 {
     let tracker_weak = Rc::downgrade(tracker);
-    let output_weak = Rc::downgrade(output);
     let token = source.register(move |e| {
         if let Some(tracker) = tracker_weak.upgrade() {
             tracker.borrow_mut().complete(
@@ -107,8 +109,7 @@ fn pending(
                 e.microseconds,
                 e.sequence,
                 true,
-                60.,
-                output_weak.upgrade().as_ref(),
+                false,
             );
         }
     });
@@ -117,7 +118,11 @@ fn pending(
     content.add(move |r| result.borrow_mut().push((label, r.clone())));
     let mut submission = PresentationSubmission::default();
     submission.add(Some(&content), true);
-    tracker.borrow_mut().submitted(token, submission);
+    tracker.borrow_mut().submitted(
+        token,
+        submission,
+        PresentationCommitState::new(RefreshMode::Fixed, 60., Some(output.clone())),
+    );
     token
 }
 

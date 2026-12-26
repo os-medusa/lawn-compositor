@@ -6,7 +6,7 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
 use lawn_compositor::{
-    backend::drm::presentation_tracker::PresentationTracker,
+    backend::drm::presentation_tracker::{PresentationCommitState, PresentationTracker},
     compositor::{
         shm_pool::ShmPool,
         surface::{Surface, SurfaceBuffer, TextureUpdate},
@@ -16,6 +16,7 @@ use lawn_compositor::{
             PresentationContent, PresentationOutput, PresentationResult, PresentationSequence,
             PresentationSubmission, refresh_interval,
         },
+        refresh_mode::RefreshMode,
         sync_fence::SyncFence,
         texture::PixelFormat,
     },
@@ -55,13 +56,12 @@ fn draw(surface: &Surface) -> PresentationSubmission {
     submission
 }
 
-fn complete(
-    tracker: &mut PresentationTracker,
-    token: u64,
-    seq: u32,
-    output: &Rc<PresentationOutput>,
-) {
-    assert!(tracker.complete(token, 123, 456789, seq, true, 75., Some(output)));
+fn fixed_presentation(output: &Rc<PresentationOutput>) -> PresentationCommitState {
+    PresentationCommitState::new(RefreshMode::Fixed, 75., Some(output.clone()))
+}
+
+fn complete(tracker: &mut PresentationTracker, token: u64, seq: u32) {
+    assert!(tracker.complete(token, 123, 456789, seq, true, false));
 }
 
 #[test]
@@ -102,13 +102,13 @@ fn pending_multiple_requests_and_exact_kernel_result() {
     let output = Rc::new(PresentationOutput::default());
     request(&mut surface, &results);
     request(&mut surface, &results);
-    tracker.submitted(1, draw(&surface));
-    complete(&mut tracker, 1, 42, &output);
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 1, 42);
     assert!(results.borrow().is_empty());
     surface.commit();
-    tracker.submitted(2, draw(&surface));
+    tracker.submitted(2, draw(&surface), fixed_presentation(&output));
     assert!(results.borrow().is_empty());
-    complete(&mut tracker, 2, 42, &output);
+    complete(&mut tracker, 2, 42);
     assert_eq!(results.borrow().len(), 2);
     for r in results.borrow().iter() {
         assert!(r.valid());
@@ -125,8 +125,8 @@ fn pending_multiple_requests_and_exact_kernel_result() {
         );
         assert!(Rc::ptr_eq(r.output.as_ref().unwrap(), &output));
     }
-    tracker.submitted(3, draw(&surface));
-    complete(&mut tracker, 3, 43, &output);
+    tracker.submitted(3, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 3, 43);
     assert_eq!(results.borrow().len(), 2);
 }
 
@@ -137,7 +137,7 @@ fn submitted_a_survives_b_and_cached_b_is_not_reported_with_c() {
     let output = Rc::new(PresentationOutput::default());
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(1, draw(&surface));
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
     request(&mut surface, &results);
     surface.commit();
     request(&mut surface, &results);
@@ -145,10 +145,10 @@ fn submitted_a_survives_b_and_cached_b_is_not_reported_with_c() {
     surface.commit();
     assert_eq!(results.borrow().len(), 1);
     assert!(!results.borrow()[0].presented);
-    complete(&mut tracker, 1, 42, &output);
+    complete(&mut tracker, 1, 42);
     assert!(results.borrow()[1].presented);
-    tracker.submitted(2, draw(&surface));
-    complete(&mut tracker, 2, 43, &output);
+    tracker.submitted(2, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 2, 43);
     assert_eq!(results.borrow().len(), 3);
     assert_eq!(results.borrow()[2].sequence, 43);
 }
@@ -160,16 +160,16 @@ fn synchronized_replacement_and_cached_state_application() {
     let output = Rc::new(PresentationOutput::default());
     request(&mut surface, &results);
     surface.cache_commit();
-    tracker.submitted(1, draw(&surface));
-    complete(&mut tracker, 1, 42, &output);
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 1, 42);
     assert!(results.borrow().is_empty());
     request(&mut surface, &results);
     surface.cache_commit();
     assert_eq!(results.borrow().len(), 1);
     assert!(!results.borrow()[0].presented);
     surface.apply_cached_state();
-    tracker.submitted(2, draw(&surface));
-    complete(&mut tracker, 2, 43, &output);
+    tracker.submitted(2, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 2, 43);
     assert!(results.borrow()[1].valid());
 }
 
@@ -200,8 +200,8 @@ fn failed_attempt_retains_content_for_composition_retry_and_abandonment() {
         assert!(results.borrow().is_empty());
     }
     assert!(results.borrow().is_empty());
-    tracker.submitted(2, draw(&surface));
-    complete(&mut tracker, 2, 42, &output);
+    tracker.submitted(2, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 2, 42);
     assert_eq!(results.borrow().len(), 1);
     request(&mut surface, &results);
     surface.commit();
@@ -218,12 +218,12 @@ fn surface_destruction_cancels_late_and_duplicate_completion() {
     let output = Rc::new(PresentationOutput::default());
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(1, draw(&surface));
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
     drop(surface);
     assert_eq!(results.borrow().len(), 1);
     assert!(!results.borrow()[0].presented);
-    complete(&mut tracker, 1, 42, &output);
-    assert!(!tracker.complete(1, 124, 1, 43, true, 60., Some(&output)));
+    complete(&mut tracker, 1, 42);
+    assert!(!tracker.complete(1, 124, 1, 43, true, false));
     assert_eq!(results.borrow().len(), 1);
 }
 
@@ -241,8 +241,8 @@ fn per_content_zero_copy_is_conservative_for_duplicate_participants() {
     submission.add(surface.presentation_content(), true);
     submission.add(surface.presentation_content(), false);
     submission.add(Some(&promoted), true);
-    tracker.submitted(1, submission);
-    complete(&mut tracker, 1, 42, &output);
+    tracker.submitted(1, submission, fixed_presentation(&output));
+    complete(&mut tracker, 1, 42);
     assert_eq!(results.borrow().len(), 2);
     assert_eq!(results.borrow()[0].flags, 7);
     assert_eq!(results.borrow()[1].flags, 15);
@@ -255,16 +255,16 @@ fn clock_validity_and_explicit_teardown() {
     let output = Rc::new(PresentationOutput::default());
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(1, draw(&surface));
-    assert!(tracker.complete(1, 123, 1, 42, false, 60., Some(&output)));
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
+    assert!(tracker.complete(1, 123, 1, 42, false, false));
     assert!(!results.borrow()[0].valid());
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(2, draw(&surface));
+    tracker.submitted(2, draw(&surface), fixed_presentation(&output));
     tracker.abandon();
     assert_eq!(results.borrow().len(), 2);
     assert!(!results.borrow()[1].valid());
-    assert!(!tracker.complete(2, 123, 1, 43, true, 60., Some(&output)));
+    assert!(!tracker.complete(2, 123, 1, 43, true, false));
 }
 
 #[test]
@@ -274,23 +274,23 @@ fn discontinuity_and_delayed_old_epoch_completion() {
     let output = Rc::new(PresentationOutput::default());
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(1, draw(&surface));
-    complete(&mut tracker, 1, 500, &output);
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 1, 500);
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(2, draw(&surface));
+    tracker.submitted(2, draw(&surface), fixed_presentation(&output));
     tracker.discontinuity();
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(3, draw(&surface));
-    complete(&mut tracker, 2, 501, &output);
-    complete(&mut tracker, 3, 2, &output);
+    tracker.submitted(3, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 2, 501);
+    complete(&mut tracker, 3, 2);
     assert_eq!(results.borrow()[1].sequence, 501);
     assert_eq!(results.borrow()[2].sequence, 502);
     request(&mut surface, &results);
     surface.commit();
-    tracker.submitted(4, draw(&surface));
-    complete(&mut tracker, 4, 3, &output);
+    tracker.submitted(4, draw(&surface), fixed_presentation(&output));
+    complete(&mut tracker, 4, 3);
     assert_eq!(results.borrow()[3].sequence, 503);
 }
 
@@ -314,10 +314,10 @@ fn buffer_release_does_not_wait_for_feedback() {
         .buffer()
         .on_contents_consumed(SyncFence::default());
     drop(upload);
-    tracker.submitted(1, draw(&surface));
+    tracker.submitted(1, draw(&surface), fixed_presentation(&output));
     assert!(buffer.buffer().is_released());
     assert!(results.borrow().is_empty());
-    complete(&mut tracker, 1, 42, &output);
+    complete(&mut tracker, 1, 42);
     assert_eq!(results.borrow().len(), 1);
 }
 
@@ -329,13 +329,13 @@ fn retained_resume_submission_has_its_own_completion() {
     request(&mut surface, &results);
     surface.commit();
     let retained = draw(&surface);
-    tracker.submitted(1, retained.clone());
+    tracker.submitted(1, retained.clone(), fixed_presentation(&output));
     tracker.discontinuity();
-    tracker.submitted(2, retained);
+    tracker.submitted(2, retained, fixed_presentation(&output));
     assert!(results.borrow().is_empty());
-    complete(&mut tracker, 2, 43, &output);
+    complete(&mut tracker, 2, 43);
     assert!(results.borrow()[0].valid());
-    complete(&mut tracker, 1, 42, &output);
+    complete(&mut tracker, 1, 42);
     assert_eq!(results.borrow().len(), 1);
 }
 

@@ -662,7 +662,14 @@ mod foreign_storage_alias_tests {
             false,
         );
         let mut ledger = OutputFrames::for_route(importer.device_id(), 7);
-        ledger.modeset_committed(frame);
+        ledger.modeset_committed(
+            frame,
+            crate::backend::drm::presentation_tracker::PresentationCommitState::new(
+                crate::render::refresh_mode::RefreshMode::Fixed,
+                60.,
+                None,
+            ),
+        );
         // Model a confirmed native KMS owner. Removing either cached FB
         // and every external alias reference cannot close/reuse its handle
         // while this exact accepted plane receipt is retained.

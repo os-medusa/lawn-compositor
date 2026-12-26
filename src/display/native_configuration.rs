@@ -380,6 +380,18 @@ pub fn configure_output_targets(
         locked.push(lock);
     }
     let result = execute_configuration(requests, options.test_only, valid);
+    if !options.test_only {
+        // Compensation uses its own acknowledged fixed atomic property
+        // even when the overall transaction failed and old buffers remain
+        // adopted. TEST_ONLY and a failed/untouched batch prove nothing.
+        for (route, lock) in routes.iter().zip(&mut locked) {
+            if result.batches.iter().any(|batch| {
+                batch.device == route.route.device && batch.committed && batch.restored
+            }) {
+                lock.acknowledge_fixed_refresh();
+            }
+        }
+    }
     if !options.test_only && (result.succeeded() || result.status == RollbackFailed) {
         for (((head, change), route), (item, lock)) in heads
             .iter()

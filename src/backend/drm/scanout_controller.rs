@@ -20,7 +20,7 @@ use super::{
     drm_device_api::{AtomicCommitRequest, AtomicRequest, AtomicTestRequest},
     drm_framebuffer::{DrmFramebufferImporter, PropertyBlob},
     drm_plane::DrmPlane,
-    drm_properties::{DrmHdrProperties, DrmPropertyMap},
+    drm_properties::{DrmHdrProperties, DrmPropertyMap, DrmVrrProperties},
     plane_assignment::{PlaneRequest, assign_planes},
 };
 #[cfg(feature = "vulkan")]
@@ -37,6 +37,7 @@ use crate::{
         color_transform::ColorTransform,
         dmabuf_color_formats::is_unconverted_sdr_scanout_format,
         presentation::PresentationContent,
+        refresh_mode::RefreshMode,
         sync_fence::{FenceStatus, SyncFence},
     },
     scene::{
@@ -629,6 +630,23 @@ impl ScanoutController {
     pub fn needs_sdr_reset(&self) -> bool {
         DrmHdrProperties::needs_sdr_reset(&self.config.connector_properties)
     }
+    /// Capability of this exact assigned native connector/CRTC, not proof
+    /// of current hardware mode or permission to activate VRR.
+    pub fn supports_vrr_route(&self) -> bool {
+        self.config.crtc_id != 0
+            && self.config.connector_id != 0
+            && self.has_primary_plane()
+            && DrmVrrProperties::from_crtc(&self.config.crtc_properties).is_some()
+            && DrmVrrProperties::connector_capable(&self.config.connector_properties)
+    }
+    /// A successful fixed modeset either acknowledged an explicit zero or
+    /// is on a legacy CRTC without that property. A malformed advertised
+    /// control is not proof of its actual value.
+    pub(crate) fn fixed_refresh_after_modeset(&self) -> Option<RefreshMode> {
+        (!self.config.crtc_properties.contains("VRR_ENABLED")
+            || DrmVrrProperties::from_crtc(&self.config.crtc_properties).is_some())
+        .then_some(RefreshMode::Fixed)
+    }
     pub fn supports_color_transform(&self) -> bool {
         let props = &self.config.crtc_properties;
         !self.color_rejected
@@ -694,6 +712,44 @@ impl ScanoutController {
         secure: bool,
         hdr_metadata: Option<u32>,
     ) -> AtomicRequest {
+        self.build_request_for_refresh(
+            contents,
+            modeset,
+            mode_blob_id,
+            off,
+            secure,
+            hdr_metadata,
+            None,
+        )
+        .expect("fixed mode request needs no optional VRR capability")
+    }
+
+    /// Build the optional property in the existing atomic request, never a
+    /// separate ioctl or a second DrmSurface. The default modeset path
+    /// explicitly clears known writable VRR_ENABLED, including inherited
+    /// enablement. Normal fixed flips need no repeated property write.
+    /// Variable is only an internal modeset candidate until the scheduler,
+    /// presentation hand-off and per-output request owner are integrated.
+    pub(crate) fn build_request_for_refresh(
+        &self,
+        contents: &[PlaneContent],
+        modeset: bool,
+        mode_blob_id: u32,
+        off: bool,
+        secure: bool,
+        hdr_metadata: Option<u32>,
+        refresh: Option<RefreshMode>,
+    ) -> Option<AtomicRequest> {
+        let refresh = refresh.or(modeset.then_some(RefreshMode::Fixed));
+        if refresh == Some(RefreshMode::Variable)
+            && (!modeset
+                || off
+                || secure
+                || hdr_metadata.unwrap_or(0) != 0
+                || !self.supports_vrr_route())
+        {
+            return None;
+        }
         let mut request = AtomicRequest::default();
         let crtc = &self.config.crtc_properties;
         let connector = &self.config.connector_properties;
@@ -718,6 +774,15 @@ impl ScanoutController {
                     DrmHdrProperties::clear_for_sdr(&mut request, connector_id, connector);
                 }
             }
+        }
+        if let Some(mode) = refresh
+            && let Some(properties) = DrmVrrProperties::from_crtc(crtc)
+        {
+            properties.add_to(
+                &mut request,
+                crtc_id,
+                if off { RefreshMode::Fixed } else { mode },
+            );
         }
         let hdr = hdr_metadata.unwrap_or(0) != 0;
         if !off && (modeset || self.color_pending) {
@@ -771,7 +836,7 @@ impl ScanoutController {
                 self.add_plane_properties(&mut request, plane, &PlaneContent::default(), true);
             }
         }
-        request
+        Some(request)
     }
 
     /// Source modesets block; a nonzero completion token requests an

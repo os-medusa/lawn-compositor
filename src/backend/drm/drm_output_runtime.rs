@@ -1283,6 +1283,11 @@ impl LockedConfiguration<'_> {
     ) -> bool {
         !enabled || target.is_some_and(|target| self.host.can_replace_prepared_target(target))
     }
+    /// A successfully compensated atomic transaction restored an explicit
+    /// fixed CRTC property without replacing the old framebuffer owner.
+    pub(crate) fn acknowledge_fixed_refresh(&mut self) {
+        self.driver.acknowledge_fixed_refresh();
+    }
     pub(crate) fn adopt(
         &mut self,
         prepared: PreparedDriverConfiguration,

@@ -13,6 +13,7 @@ use super::{
     drm_properties::make_hdr10_metadata,
     frame_plan::{FrameDemand, FramePlan, PresentRoute},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
+    presentation_tracker::PresentationCommitState,
     scanout_controller::{PlaneContent, ScanoutController},
     scene_output_host::{
         CompositedTarget, FrameReadiness, NativeFrameRenderer, PreparedCompositedTarget,
@@ -24,6 +25,7 @@ use crate::render::{
     cursor_sink::CursorImage,
     output_scheduler::{Duration, OutputScheduler, Reason, SECOND, Time},
     presentation::{PresentationOutput, PresentationSubmission},
+    refresh_mode::RefreshMode,
     sync_fence::SyncFence,
 };
 use lawn_toolkit::base::geometry::{PointF, Rect, Size};
@@ -353,6 +355,9 @@ pub struct DrmOutputFrames {
     enabled: bool,
     blanked: bool,
     route_proof: RouteProof,
+    // The last actual atomic acknowledgement, never a connector
+    // capability or a requested mode. Unknown before initial ownership.
+    accepted_refresh_mode: Option<RefreshMode>,
     recovering_flip: bool,
     configuring: bool,
     retiring: bool,
@@ -431,6 +436,7 @@ impl DrmOutputFrames {
             enabled: false,
             blanked: false,
             route_proof: RouteProof::Unknown,
+            accepted_refresh_mode: None,
             recovering_flip: false,
             configuring: false,
             retiring: false,
@@ -657,6 +663,30 @@ impl DrmOutputFrames {
     pub fn blanked(&self) -> bool {
         self.blanked
     }
+    /// Property-level proof for this exact native route. Runtime policy,
+    /// session/clock eligibility and successful VRR TEST_ONLY are separate.
+    pub fn supports_vrr_route(&self) -> bool {
+        self.controller.supports_vrr_route()
+    }
+    /// Actual known refresh state of a still-owned native route. Do not
+    /// credit an abandoned route or assert an unproved inherited value.
+    pub fn accepted_refresh_mode(&self) -> Option<RefreshMode> {
+        if self.retiring
+            || !self.renderer_issue.get()
+            || !(self.session_active)()
+            || self.route_proof == RouteProof::Unknown
+        {
+            return None;
+        }
+        self.accepted_refresh_mode
+    }
+    /// The shared scheduler follows only an acknowledged property. On an
+    /// unknown route its conservative fixed pacing is internal, not a
+    /// claim that the driver is physically producing fixed refresh.
+    pub(crate) fn acknowledge_fixed_refresh(&mut self) {
+        self.accepted_refresh_mode = self.controller.fixed_refresh_after_modeset();
+        self.scheduler.set_refresh_mode(RefreshMode::Fixed);
+    }
     pub fn configuration_route(&self) -> ConfigurationRoute {
         let (device, connector, crtc, primary_plane) = self.controller.configuration_identity();
         ConfigurationRoute {
@@ -810,6 +840,10 @@ impl DrmOutputFrames {
         } else {
             RouteProof::ConfirmedDark
         };
+        // The default grouped candidate and any parked compensation both
+        // contain the fixed CRTC property on writable routes. The caller
+        // reaches adoption only for an acknowledged real commit.
+        self.acknowledge_fixed_refresh();
         if !self.enabled || self.blanked || self.hdr_active() {
             self.hide_cursor();
         }
@@ -1152,8 +1186,23 @@ impl DrmOutputFrames {
             }
         }
     }
+    /// Snapshot the just-acknowledged native route before a subsequent
+    /// config/model replacement or deferred page flip can change it.
+    fn presentation_commit_state(&self) -> PresentationCommitState {
+        PresentationCommitState::from_accepted(
+            self.accepted_refresh_mode,
+            self.refresh_hz,
+            self.presentation_output.clone(),
+        )
+    }
     fn aimed_ns(&self) -> u64 {
-        (self.scheduler.frame_time() + self.scheduler.period()) as u64
+        // Variable/unknown refresh cannot promise a predicted presentation
+        // timestamp. Source capture already treats zero as waiting for the
+        // matching actual flip.
+        if self.accepted_refresh_mode != Some(RefreshMode::Fixed) {
+            return 0;
+        }
+        self.scheduler.aimed_presentation_time().unwrap_or(0) as u64
     }
     fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
         // A nested seat-disable or permanent renderer withdrawal can
@@ -1207,6 +1256,10 @@ impl DrmOutputFrames {
             self.timeout_deadline = Some((self.now)() + self.flip_timeout);
         }
         if modeset {
+            // Native blocking modeset used the fixed request and has
+            // actually succeeded. An ordinary flip cannot establish an
+            // optional property that was not written by that request.
+            self.acknowledge_fixed_refresh();
             self.clear_inherited_hdr = false;
             if self.hdr_metadata == Some(0) {
                 self.hdr_metadata = None;
@@ -1239,8 +1292,9 @@ impl DrmOutputFrames {
                 self.scheduler.suspend();
                 return false;
             }
+            let presentation = self.presentation_commit_state();
             self.retire_previous_tokens(Some(frame));
-            self.frames.resumed_modeset(frame);
+            self.frames.resumed_modeset(frame, presentation);
             self.route_proof = RouteProof::Configured;
             self.recovering_flip = false;
             self.enabled = true;
@@ -1362,6 +1416,9 @@ impl DrmOutputFrames {
             };
             fence
         };
+        // Capture the exact atomic acknowledgement before external host
+        // callbacks. A queued frame gets no snapshot until its own commit.
+        let presentation = (!queue).then(|| self.presentation_commit_state());
         // Source counts accepted render plans, including accepted queue
         // reservations. A later discard does not fabricate a completion.
         if matches!(route, PresentRoute::DirectScanout { .. }) {
@@ -1392,9 +1449,16 @@ impl DrmOutputFrames {
             }
         } else if modeset {
             self.retire_previous_tokens(Some(frame));
-            self.frames.modeset_committed(submitted);
+            self.frames.modeset_committed(
+                submitted,
+                presentation.expect("accepted modeset owns presentation state"),
+            );
         } else {
-            self.frames.committed(submitted, fence);
+            self.frames.committed(
+                submitted,
+                fence,
+                presentation.expect("accepted flip owns presentation state"),
+            );
         }
         host.finish_attempt();
         true
@@ -1510,7 +1574,8 @@ impl DrmOutputFrames {
             None
         };
         if let Some(fence) = fence {
-            self.frames.committed(queued, fence);
+            let presentation = self.presentation_commit_state();
+            self.frames.committed(queued, fence, presentation);
         } else {
             drop(queued);
             self.discard(frame);
@@ -1571,13 +1636,8 @@ impl DrmOutputFrames {
             self.scheduler.set_period(frame_period(self.pacing_rate()));
             self.sync_adaptive_queue_depth();
         }
-        self.frames.complete_presentation(
-            frame,
-            event,
-            self.monotonic,
-            self.pacing_rate(),
-            self.presentation_output.as_ref(),
-        );
+        self.frames
+            .complete_presentation(frame, event, self.monotonic, self.unsynced);
         self.completions = self.completions.saturating_add(1);
         self.last_sequence = event.sequence;
         let time_ms = event
@@ -1685,6 +1745,7 @@ impl DrmOutputFrames {
         // never acknowledge a secure presentation.
         if self.secure_scanout {
             if self.controller.disable(self.hdr_active().then_some(0)) {
+                self.acknowledge_fixed_refresh();
                 self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
                 self.frames.confirm_route_dark();
@@ -1712,6 +1773,7 @@ impl DrmOutputFrames {
                 )
         });
         if recovered {
+            self.acknowledge_fixed_refresh();
             if let Some(frame) = self.frames.pending_frame() {
                 self.frames.advance_scanout(frame);
             }
@@ -1751,6 +1813,7 @@ impl DrmOutputFrames {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.retiring = true;
+        self.accepted_refresh_mode = None;
         self.timeout_deadline = None;
         self.scheduler.suspend();
         self.hide_cursor();
@@ -1780,6 +1843,7 @@ impl DrmOutputFrames {
     /// resource enumeration. No KMS request is valid or necessary now.
     pub fn retire_removed_device(&mut self) {
         self.retiring = true;
+        self.accepted_refresh_mode = None;
         self.timeout_deadline = None;
         self.scheduler.suspend();
         if let Some(cursor) = &self.cursor {
@@ -1811,6 +1875,10 @@ impl DrmOutputFrames {
     pub fn disable(&mut self) {
         self.report_deadline_pressure(false);
         let session_active = (self.session_active)();
+        if !session_active {
+            self.accepted_refresh_mode = None;
+            self.scheduler.set_refresh_mode(RefreshMode::Fixed);
+        }
         self.timeout_deadline = None;
         self.scheduler.suspend();
         self.frames.discard_queued();
@@ -1823,7 +1891,9 @@ impl DrmOutputFrames {
         let needs_disable = self.enabled || self.frames.retained_planes().is_some();
         if needs_disable {
             self.route_proof = RouteProof::Unknown;
+            self.accepted_refresh_mode = None;
             if session_active && self.controller.disable(self.hdr_active().then_some(0)) {
+                self.acknowledge_fixed_refresh();
                 self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
                 self.frames.confirm_route_dark();

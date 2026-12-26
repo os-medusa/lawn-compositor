@@ -125,7 +125,54 @@ impl DrmPropertyMap {
 }
 
 use super::drm_device_api::AtomicRequest;
+use crate::render::refresh_mode::RefreshMode;
 use drm_ffi::{DRM_MODE_PROP_BLOB, DRM_MODE_PROP_IMMUTABLE};
+
+/// Native atomic VRR is a property of the actual CRTC. The connector's
+/// capability is separate; it never proves that VRR has been enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmVrrProperties {
+    enabled_property: u32,
+    pub inherited_mode: RefreshMode,
+}
+impl DrmVrrProperties {
+    fn boolean(property: &Property) -> bool {
+        property.id != 0
+            && property.flags
+                & (drm_ffi::DRM_MODE_PROP_LEGACY_TYPE | drm_ffi::DRM_MODE_PROP_EXTENDED_TYPE)
+                == DRM_MODE_PROP_RANGE
+            && property.range == Some((0, 1))
+            && property.value <= 1
+    }
+    /// Even a connector that cannot use VRR may need an inherited CRTC
+    /// enable cleared. Validate the writable boolean independently.
+    pub fn from_crtc(properties: &DrmPropertyMap) -> Option<Self> {
+        let enabled = properties.find("VRR_ENABLED")?;
+        if !Self::boolean(enabled) || enabled.flags & DRM_MODE_PROP_IMMUTABLE != 0 {
+            return None;
+        }
+        Some(Self {
+            enabled_property: enabled.id,
+            inherited_mode: if enabled.value == 1 {
+                RefreshMode::Variable
+            } else {
+                RefreshMode::Fixed
+            },
+        })
+    }
+    pub fn connector_capable(properties: &DrmPropertyMap) -> bool {
+        properties
+            .find("vrr_capable")
+            .is_some_and(|property| Self::boolean(property) && property.value == 1)
+    }
+    pub(super) fn add_to(self, request: &mut AtomicRequest, crtc: u32, mode: RefreshMode) {
+        request.add(
+            crtc,
+            self.enabled_property,
+            u64::from(mode == RefreshMode::Variable),
+        );
+    }
+}
 
 /// RGB HDR10 signaling is possible only with all three mutable driver
 /// properties and their original expected value types.

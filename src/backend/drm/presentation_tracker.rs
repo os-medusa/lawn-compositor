@@ -4,9 +4,12 @@
 // Upstream: chromium/src/ui/ozone/platform/drm/gpu/page_flip_request.cc
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
-use crate::render::presentation::{
-    PresentationOutput, PresentationResult, PresentationSequence, PresentationSubmission,
-    refresh_interval,
+use crate::render::{
+    presentation::{
+        PresentationOutput, PresentationResult, PresentationSequence, PresentationSubmission,
+        refresh_interval,
+    },
+    refresh_mode::RefreshMode,
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -29,6 +32,52 @@ impl SequenceEpoch {
 struct Pending {
     submission: PresentationSubmission,
     sequence: Rc<RefCell<SequenceEpoch>>,
+    state: PresentationCommitState,
+}
+
+/// Metadata of the accepted KMS transaction, not the output's next desired
+/// configuration. Keep it with the matching presentation token, including
+/// across modesets and model replacement before a delayed flip arrives.
+pub struct PresentationCommitState {
+    mode: Option<RefreshMode>,
+    nominal_hz: f64,
+    output: Option<Rc<PresentationOutput>>,
+}
+
+impl PresentationCommitState {
+    pub fn new(mode: RefreshMode, nominal_hz: f64, output: Option<Rc<PresentationOutput>>) -> Self {
+        Self::from_accepted(Some(mode), nominal_hz, output)
+    }
+
+    /// An acknowledged frame can still lack a provable refresh mode when
+    /// the advertised native control is malformed or cannot be queried.
+    pub fn from_accepted(
+        mode: Option<RefreshMode>,
+        nominal_hz: f64,
+        output: Option<Rc<PresentationOutput>>,
+    ) -> Self {
+        Self {
+            mode,
+            nominal_hz,
+            output,
+        }
+    }
+
+    fn refresh(&self, unsynced: bool) -> u32 {
+        match self.mode {
+            // wp_presentation version 1 requires refresh=0 for a variable
+            // output, irrespective of the nominal wl_output mode.
+            // Unknown mode is not evidence of either fixed or variable
+            // cadence; version 1 also permits zero when prediction is unproved.
+            Some(RefreshMode::Variable) | None => 0,
+            // Retain the source's 60Hz pacing fallback when actual clock
+            // observations establish unsynced presentation. It is not a
+            // configuration change or evidence of variable refresh.
+            Some(RefreshMode::Fixed) => {
+                refresh_interval(if unsynced { 60. } else { self.nominal_hz })
+            }
+        }
+    }
 }
 
 /// DRM completion bookkeeping. The actual page flip event source owns this.
@@ -39,11 +88,17 @@ pub struct PresentationTracker {
 }
 
 impl PresentationTracker {
-    pub fn submitted(&mut self, token: u64, submission: PresentationSubmission) {
+    pub fn submitted(
+        &mut self,
+        token: u64,
+        submission: PresentationSubmission,
+        state: PresentationCommitState,
+    ) {
         let sequence = self.sequence.clone();
         self.pending.entry(token).or_insert(Pending {
             submission,
             sequence,
+            state,
         });
     }
 
@@ -61,8 +116,7 @@ impl PresentationTracker {
         microseconds: u32,
         sequence: u32,
         monotonic: bool,
-        refresh_hz: f64,
-        output: Option<&Rc<PresentationOutput>>,
+        unsynced: bool,
     ) -> bool {
         let Some(mut entry) = self.pending.remove(&token) else {
             return false;
@@ -80,11 +134,11 @@ impl PresentationTracker {
                 .borrow_mut()
                 .extend(sequence)
                 .unwrap_or(sequence.into()),
-            refresh: refresh_interval(refresh_hz),
+            refresh: entry.state.refresh(unsynced),
             flags: PresentationResult::VSYNC
                 | PresentationResult::HW_CLOCK
                 | PresentationResult::HW_COMPLETION,
-            output: output.cloned(),
+            output: entry.state.output,
         };
         entry.submission.complete(result);
         true
