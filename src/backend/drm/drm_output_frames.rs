@@ -96,6 +96,12 @@ pub trait OutputDrawHost {
     fn pending_frame_demand(&self) -> Option<FrameDemand> {
         None
     }
+    /// Settle just the required copied-storage claims on the shared
+    /// renderer, then return fresh (non-ticking) source demand. No target,
+    /// presentation token or KMS transaction belongs to this operation.
+    fn prepare_required_copies(&mut self) -> Option<FrameDemand> {
+        None
+    }
     /// Complete real client frame callbacks without GPU/KMS work.
     fn dispatch_callbacks_only(&mut self, _sample_time: Time) -> bool {
         false
@@ -233,6 +239,7 @@ pub enum RouteProof {
 pub struct FramePlanStatistics {
     pub idle: u64,
     pub callbacks_only: u64,
+    pub copies_only: u64,
     pub present: u64,
     pub forced_upgrade: u64,
     pub callback_fallback: u64,
@@ -701,7 +708,7 @@ impl DrmOutputFrames {
         let c = self.statistics();
         let s = self.scheduler.stats();
         format!(
-            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {} plan-idle {} plan-callback-only {} plan-present {} plan-force-upgrade {} plan-callback-fallback {} plan-scene-damage {} plan-feedback {} plan-producer {} plan-capture {} queued-accepted {} pending-current {} pending-limit {} pending-high-water {} timed-draws {} demand-probes {} demand-suppressed {} demand-conservative {} adaptive-queue-enabled {} adaptive-healthy-samples {} adaptive-downshifts {} adaptive-upshifts {}",
+            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {} plan-idle {} plan-callback-only {} plan-copies-only {} plan-present {} plan-force-upgrade {} plan-callback-fallback {} plan-scene-damage {} plan-feedback {} plan-producer {} plan-capture {} queued-accepted {} pending-current {} pending-limit {} pending-high-water {} timed-draws {} demand-probes {} demand-suppressed {} demand-conservative {} adaptive-queue-enabled {} adaptive-healthy-samples {} adaptive-downshifts {} adaptive-upshifts {}",
             name,
             c.duration_ns / 1_000_000,
             c.process_cpu_ns / 1_000_000,
@@ -735,6 +742,7 @@ impl DrmOutputFrames {
             s.reasons[4],
             c.frame_plans.idle,
             c.frame_plans.callbacks_only,
+            c.frame_plans.copies_only,
             c.frame_plans.present,
             c.frame_plans.forced_upgrade,
             c.frame_plans.callback_fallback,
@@ -1973,6 +1981,43 @@ impl DrmOutputFrames {
             }
             plan = plan.force();
         }
+        if matches!(plan, FramePlan::CopiesOnly(_)) {
+            let demand = host.prepare_required_copies();
+            if !self.renderer_issue.get()
+                || (host.requires_native_readiness() && host.fatal_error().is_some())
+            {
+                self.discard(frame);
+                self.scheduler.failed(frame);
+                return;
+            }
+            let Some(demand) = demand else {
+                // A busy renderer/hierarchy must not release its
+                // unfinished claims or invent a real presentation.
+                self.scheduler.failed(frame);
+                return;
+            };
+            plan = demand.plan(false);
+            if matches!(plan, FramePlan::CopiesOnly(_)) {
+                // A release callback can commit a newer required copy.
+                // Keep the source request pending with existing backoff.
+                self.scheduler.failed(frame);
+                return;
+            }
+            if matches!(plan, FramePlan::Idle | FramePlan::CallbacksOnly) {
+                if matches!(plan, FramePlan::CallbacksOnly)
+                    && !host.dispatch_callbacks_only(sample_time)
+                {
+                    self.scheduler.failed(frame);
+                    return;
+                }
+                self.counters.frame_plans.copies_only =
+                    self.counters.frame_plans.copies_only.saturating_add(1);
+                self.report_deadline_pressure(false);
+                self.scheduler.skipped(frame);
+                return;
+            }
+            // Newly exposed visual work needs the ordinary Present path.
+        }
         match plan {
             FramePlan::Idle => {
                 self.counters.frame_plans.idle = self.counters.frame_plans.idle.saturating_add(1);
@@ -1996,6 +2041,7 @@ impl DrmOutputFrames {
                     .saturating_add(1);
             }
             FramePlan::Present(_) => {}
+            FramePlan::CopiesOnly(_) => unreachable!("copy-only work handled above"),
         }
         if self.accepted_refresh_mode == Some(RefreshMode::Variable)
             && !self.vrr_admission.get().topology

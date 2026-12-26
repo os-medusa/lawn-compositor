@@ -295,11 +295,81 @@ impl SurfaceHierarchy {
     /// This is the same dirty index/deferral policy as the actual upload,
     /// not another visibility model or another output repaint request.
     pub(crate) fn has_required_texture_copy(&self) -> bool {
-        self.pending_uploads.snapshot().into_iter().any(|id| {
-            self.surface(id)
-                .is_some_and(Surface::has_pending_copy_claim)
-                && !self.should_defer_texture_upload(id, None)
-        })
+        self.pending_uploads
+            .snapshot()
+            .into_iter()
+            .any(|id| self.requires_texture_copy(id))
+    }
+
+    fn requires_texture_copy(&self, id: SurfaceId) -> bool {
+        self.surface(id)
+            .is_some_and(Surface::has_pending_copy_claim)
+            && !self.should_defer_texture_upload(id, None)
+    }
+
+    /// Route a mandatory copy-only wake to an existing lit logical view.
+    /// Coverage is deliberately not a deferral rule: a covered attachment
+    /// still owes its source copy. Off-output/detached copy debt goes to
+    /// the first lit view in source order, not every independent head.
+    /// Physical clones of that logical viewport share the same eligibility.
+    fn copy_wake_view(&self, id: SurfaceId, viewport: Rect) -> bool {
+        // Without a live node the existing uploader cannot execute this
+        // debt. Keep it indexed for a later real owner or destruction.
+        let Some(node) = self.surface_node(id) else {
+            return false;
+        };
+        if !self.have_output_views {
+            // Before topology publication there is no better authority.
+            return !viewport.is_empty();
+        }
+        let mut lit = self
+            .output_views
+            .iter()
+            .filter(|view| !view.bounds.is_empty() && !self.unlit_views.contains(&view.id));
+        let Some(first) = lit.next() else {
+            return false;
+        };
+        if let Some(geometry) = node
+            .with(|node| node.parent().is_some().then(|| node.absolute_geometry()))
+            .flatten()
+        {
+            let mut intersects_lit = false;
+            for view in std::iter::once(first).chain(lit) {
+                if geometry.intersects(view.bounds) {
+                    intersects_lit = true;
+                    if view.bounds == viewport {
+                        return true;
+                    }
+                }
+            }
+            if intersects_lit {
+                return false;
+            }
+        }
+        first.bounds == viewport
+    }
+
+    pub(crate) fn has_required_texture_copy_for_view(&self, viewport: Rect) -> bool {
+        self.pending_uploads
+            .snapshot()
+            .into_iter()
+            .any(|id| self.requires_texture_copy(id) && self.copy_wake_view(id, viewport))
+    }
+
+    /// Settle only copied-buffer release debt admitted for this view;
+    /// never promote deferred hidden copies or manufacture a frame token.
+    /// Ordinary real prepare continues to update the whole hierarchy.
+    pub(crate) fn update_required_texture_copies(
+        &mut self,
+        viewport: Rect,
+        renderer: &mut dyn crate::render::renderer::TextureUploader,
+    ) {
+        for id in self.pending_uploads.snapshot() {
+            self.pending_uploads.examined();
+            if self.requires_texture_copy(id) && self.copy_wake_view(id, viewport) {
+                self.update_surface_texture(id, renderer);
+            }
+        }
     }
 
     /// Original Compositor::updateSurfaceTextures. Only hidden, mapped,
@@ -1768,6 +1838,16 @@ impl SurfaceHierarchy {
         }
         self.unlit_views = ids;
         self.output_visibility_changed.emit(());
+        // A powered-off copy owner may leave mandatory client debt for a
+        // different lit view. Re-probe through the existing deferred hint
+        // only if some current lit view actually has executable debt.
+        if self.output_views.iter().any(|view| {
+            !self.unlit_views.contains(&view.id)
+                && !view.bounds.is_empty()
+                && self.has_required_texture_copy_for_view(view.bounds)
+        }) {
+            self.schedule_repaint(false);
+        }
     }
     pub fn extra_visibility(&self) -> Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>> {
         self.extra_visibility.clone()

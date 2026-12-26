@@ -755,6 +755,22 @@ impl<R: NativeFrameRenderer> OutputDrawHost for SceneOutputDrawHost<R> {
             },
         )
     }
+    fn prepare_required_copies(&mut self) -> Option<super::frame_plan::FrameDemand> {
+        let binding = self.binding.try_borrow().ok()?.clone()?;
+        {
+            let mut renderer = self.renderer.try_borrow_mut().ok()?;
+            if renderer.in_frame() {
+                return None;
+            }
+            binding
+                .prepare_required_texture_copies(&mut *renderer)
+                .ok()?;
+        }
+        // Actual upload/release callbacks may publish newer scene,
+        // feedback, producer or capture demand. Do not tick the frame
+        // clock again, or decide the remaining work using stale flags.
+        self.pending_frame_demand()
+    }
     fn dispatch_callbacks_only(&mut self, sample_time: i64) -> bool {
         SceneOutputDrawHost::dispatch_callbacks_only(self, sample_time)
     }

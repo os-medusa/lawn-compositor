@@ -307,9 +307,16 @@ impl OutputFrameBinding {
     ) -> Option<FrameDemand> {
         let model = self.model.try_borrow().ok()?.clone();
         let viewport = model.logical_bounds();
-        let (callbacks, presentation_feedback) = self
+        let (callbacks, presentation_feedback, required_copy) = self
             .compositor
-            .try_read(|tree| tree.frame_demands(viewport))
+            .try_read(|tree| {
+                let (callbacks, presentation_feedback) = tree.frame_demands(viewport);
+                (
+                    callbacks,
+                    presentation_feedback,
+                    tree.has_required_texture_copy_for_view(viewport),
+                )
+            })
             .ok()?;
         // A deferred hierarchy callback can update the output model. The
         // old query may no longer certify this output idle.
@@ -336,6 +343,7 @@ impl OutputFrameBinding {
             scene_damage: scene.try_has_owned_damage(&render_context(&model, 0), scope)?,
             callbacks,
             presentation_feedback,
+            required_copy,
             producer: producer_pending(viewport),
             capture: capture_pending(&model.name),
         })
@@ -370,16 +378,38 @@ impl OutputFrameBinding {
         let model = self.model.borrow().clone();
         self.ensure_scene_owner(scene, &model.name);
         let viewport = model.logical_bounds();
-        let (callbacks, presentation_feedback) =
-            self.compositor.read(|tree| tree.frame_demands(viewport));
+        let (callbacks, presentation_feedback, required_copy) = self.compositor.read(|tree| {
+            let (callbacks, presentation_feedback) = tree.frame_demands(viewport);
+            (
+                callbacks,
+                presentation_feedback,
+                tree.has_required_texture_copy_for_view(viewport),
+            )
+        });
         FrameDemand {
             scene_damage: scene.has_damage(&render_context(&model, 0)),
             callbacks,
             presentation_feedback,
+            required_copy,
             producer: producer_pending(viewport),
             capture: capture_pending(&model.name),
         }
         .plan(false)
+    }
+
+    /// The existing uploader copies client storage without allocating a
+    /// presentation generation or preparing an output render target.
+    pub(crate) fn prepare_required_texture_copies(
+        &self,
+        renderer: &mut dyn TextureUploader,
+    ) -> io::Result<()> {
+        let viewport = self
+            .model
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?
+            .logical_bounds();
+        self.compositor
+            .mutate(|tree| tree.update_required_texture_copies(viewport, renderer))
     }
 
     pub fn dispatch_callbacks_only(&self) -> io::Result<()> {

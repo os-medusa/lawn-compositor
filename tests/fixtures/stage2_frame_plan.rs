@@ -563,6 +563,136 @@ fn workload<R: NativeFrameRenderer, T: CompositedTarget<R> + 'static>(
         previous = current;
     }
 
+    // A copied SHM attachment wholly outside both lit viewports still
+    // owes its source copy/release. The first existing lit view services
+    // that debt once, without acquiring a render target, pretending to
+    // present, or waking the independent second head. Repeat alongside
+    // a real callback-only commit to verify release-before-callback.
+    // Outside the fixed six-phase Stage 2 evidence table.
+    let offscreen = compositor
+        .mutate(|tree| {
+            let id = tree.create_surface();
+            tree.set_surface_position(id, Point::new(SIZE.width * 2 + 10, 5));
+            id
+        })
+        .unwrap();
+    quiesce(&outputs);
+    let copy_observation = || {
+        [0, 1].map(|index| {
+            let (stats, requests) = outputs[index]
+                .runtime
+                .inspect(|d| (d.statistics(), d.scheduler().stats().requests))
+                .unwrap();
+            let display_work = [
+                stats.renders,
+                stats.kms_commits,
+                stats.unique_completions,
+                observations[index].begins.get(),
+                observations[index].pixels.borrow().len() as u64,
+                commits(&outputs[index].device).len() as u64,
+            ];
+            (
+                display_work,
+                requests,
+                stats.frame_plans.copies_only,
+                stats.frame_plans.callbacks_only,
+            )
+        })
+    };
+    for with_callback in [false, true] {
+        let before = copy_observation();
+        let uploads = compositor.read(|tree| tree.texture_upload_work());
+        let buffer = shm([0, 32, 128, 255]);
+        let release_at_callback = Rc::new(Cell::new(None));
+        compositor
+            .mutate(|tree| {
+                let surface = tree.surface_mut(offscreen).unwrap();
+                surface.attach(Some(&buffer), Point::default());
+                surface.damage_buffer(Rect::from(Size::new(8, 8)));
+                tree.commit(offscreen);
+                assert!(tree.effectively_visible(offscreen));
+                assert!(!tree.can_defer_texture_upload(offscreen));
+                if with_callback {
+                    tree.surface_mut(ids[0]).unwrap().request_frame_callback({
+                        let released = release_at_callback.clone();
+                        let buffer = buffer.clone();
+                        move |when| {
+                            if when.is_some() {
+                                released.set(Some(buffer.buffer().is_released()));
+                            }
+                        }
+                    });
+                    tree.commit(ids[0]);
+                }
+            })
+            .unwrap();
+        assert!(!buffer.buffer().is_released());
+        quiesce(&outputs);
+        let after = copy_observation();
+        assert!(
+            buffer.buffer().is_released(),
+            "off-output required copy starved"
+        );
+        assert_eq!(
+            compositor
+                .read(|tree| tree.texture_upload_work())
+                .copied_storage_transactions_accepted,
+            uploads.copied_storage_transactions_accepted + 1
+        );
+        assert_eq!(release_at_callback.get(), with_callback.then_some(true));
+        assert_eq!(
+            after[0].0, before[0].0,
+            "copy-only work opened a presentation"
+        );
+        assert!(after[0].1 > before[0].1);
+        assert_eq!(after[0].2, before[0].2 + 1);
+        assert_eq!(
+            after[0].3, before[0].3,
+            "copy-only is not a clean callback-only plan"
+        );
+        assert_eq!(
+            after[1], before[1],
+            "unrelated head woke for off-output copy"
+        );
+    }
+
+    // Reassign pending copy work using the published logical lit-state.
+    // No view may service it while both are unlit. Once only the right
+    // view is lit, the visibility transition alone must re-probe it.
+    let waiting = shm([0, 64, 128, 255]);
+    let before = copy_observation();
+    compositor
+        .mutate(|tree| {
+            tree.set_unlit_views(
+                models
+                    .iter()
+                    .map(|model| model.display_id.clone())
+                    .collect(),
+            );
+            let surface = tree.surface_mut(offscreen).unwrap();
+            surface.attach(Some(&waiting), Point::default());
+            surface.damage_buffer(Rect::from(Size::new(8, 8)));
+            tree.commit(offscreen);
+        })
+        .unwrap();
+    quiesce(&outputs);
+    assert!(!waiting.buffer().is_released());
+    assert_eq!(copy_observation(), before);
+    compositor
+        .mutate(|tree| tree.set_unlit_views(vec![models[0].display_id.clone()]))
+        .unwrap();
+    quiesce(&outputs);
+    assert!(waiting.buffer().is_released());
+    let reassigned = copy_observation();
+    assert_eq!(reassigned[0], before[0]);
+    assert_eq!(reassigned[1].0, before[1].0);
+    assert!(reassigned[1].1 > before[1].1);
+    assert_eq!(reassigned[1].2, before[1].2 + 1);
+    assert_eq!(reassigned[1].3, before[1].3);
+    compositor
+        .mutate(|tree| tree.set_unlit_views(vec![]))
+        .unwrap();
+
     // Actual source DPMS-disable boundary on the second route. Its logical
     // scene membership deliberately survives, as it does for a powered-off
     // physical destination. The lit output still presents current pixels.

@@ -8,6 +8,7 @@ use super::scanout_controller::PlaneContent;
 pub struct FrameDemand {
     pub scene_damage: bool,
     pub callbacks: bool,
+    pub required_copy: bool,
     pub presentation_feedback: bool,
     pub producer: bool,
     pub capture: bool,
@@ -17,6 +18,9 @@ pub struct FrameDemand {
 pub enum FramePlan {
     Idle,
     CallbacksOnly,
+    /// Guarded upload/release can be needed even when no output needs a
+    /// new image. Do not acquire a target or credit presentation for it.
+    CopiesOnly(FrameDemand),
     /// Until capture is independently scheduled, capture/producer/feedback
     /// needs a real compositing or scanout attempt. The flags remain distinct.
     Present(FrameDemand),
@@ -90,6 +94,8 @@ impl FrameDemand {
             || self.capture
         {
             FramePlan::Present(self)
+        } else if self.required_copy {
+            FramePlan::CopiesOnly(self)
         } else if self.callbacks {
             FramePlan::CallbacksOnly
         } else {
@@ -101,7 +107,7 @@ impl FrameDemand {
 impl FramePlan {
     pub fn force(self) -> Self {
         match self {
-            Self::Present(demand) => Self::Present(demand),
+            Self::Present(demand) | Self::CopiesOnly(demand) => Self::Present(demand),
             Self::CallbacksOnly => Self::Present(FrameDemand {
                 callbacks: true,
                 ..Default::default()
