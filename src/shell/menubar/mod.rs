@@ -5,8 +5,6 @@ pub mod application_menu;
 
 pub mod app_menus_model;
 
-pub mod menu_bar_backdrop;
-
 pub mod dbus_menu;
 
 pub mod app_menu_registrar;
@@ -15,8 +13,6 @@ pub mod gtk_menu;
 
 pub mod menu_popup;
 
-pub mod app_menus_view;
-pub mod menu_bar_app_menus;
 pub mod power_actions;
 
 pub mod gtk_settings;
@@ -36,14 +32,9 @@ pub mod vpn_notifier;
 
 pub mod bar_item;
 
-pub mod status_items_view;
-
-pub mod menu_bar_runtime;
 pub mod panel_appearance;
 
 pub mod device_usage;
 pub mod pipewire_reconnect;
 
 pub mod wireless_status;
-
-pub mod system_tray_view;

@@ -85,7 +85,7 @@ reports straight ARGB fill/gradient, foreground polarity, maximized/fullscreen,
 blur permission and actual wallpaper-judgement availability. The gradient
 fades from its top color to transparent at the bottom. Existing shared
 MenuBar settings are read via the legacy shell.conf; shared source look
-calculation is used by old and external presentation paths.
+calculation is owned by the compositor for the external presentation path.
 
 Maximized is output-local: the policy is fully opaque #000000, light contents,
 no gradient or blur. Fullscreen is separately flagged. A solid wallpaper is
@@ -122,6 +122,17 @@ output/route generation changes and shutdown retire old pending captures and
 withdraw permission to publish old clipboard/file data even when output names
 and geometry happen to match. Screenshot Notifications carry generic text,
 not private image pixels, file locators or launch actions.
+
+## Retired embedded presentation
+
+Only the external clients are started by the native shell supervisor. The
+unused in-process Panel and Dock presentation adapters have been removed;
+there is no second panel or dock automatically drawn inside the compositor.
+The compositor still owns all protocol, status-surface placement, work-area,
+menu, input and session-security behavior in this document. Preserve the
+compatibility services and Launcher model dependencies until the corresponding
+independent integration is proven. The external-layer placement and shared
+wallpaper appearance tests remain mandatory.
 
 ## Independent acceptance
 

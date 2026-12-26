@@ -5,6 +5,22 @@ Original: os-medusa/cutefish-compositor, commit
 Stages 1–9 were validated against the previous baseline
 `39267e80e1e7ae66e6cb761ec08a47013aee17a8`.
 
+## External shell ownership update
+
+Panel and Dock presentation now belongs to the separately supervised native
+Wayland clients. The old in-process presentation adapters (menu bar runtime,
+status/tray/app-menu views, backdrop follower, and Dock icon/layout/
+magnification/material/controller/tooltip presentation) are retired. Earlier
+stage entries below document historical source-port work, not current compiled
+modules. Client-specific behavior must be qualified in the client repositories;
+this removal does not establish complete visual parity or real hardware support.
+
+Compositor owners for external status placement, application menus, appearance
+policy, work areas, window identity, input serials and private connection leases
+remain intact. So do the legacy non-presentation services and Dock model used
+by the still-unqualified external Launcher transition. No renderer, GPU/KMS,
+settings schema, protocol XML or session startup change is part of this cleanup.
+
 ## Development rules
 
 - Port the original classes, algorithms, protocol XML and tests; no new
