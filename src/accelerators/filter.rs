@@ -67,6 +67,12 @@ pub fn accelerator_for_key(x: &XkbTracker, code: u32, pressed: bool) -> Accelera
     )
 }
 type KeyHook = Rc<dyn Fn(Accelerator)>;
+#[derive(Clone, Copy)]
+struct RepeatAdmission {
+    generation: u64,
+    accelerator: Accelerator,
+    code: u32,
+}
 pub struct AcceleratorFilter {
     pub controller: Rc<AcceleratorController>,
     seat: Rc<Seat>,
@@ -74,7 +80,8 @@ pub struct AcceleratorFilter {
     next: Option<Rc<dyn EventSink>>,
     repeat_settings: Cell<KeyRepeatSettings>,
     timer: Rc<Timer>,
-    repeating: Cell<(Accelerator, u32)>,
+    repeat_generation: Cell<u64>,
+    repeating: Cell<Option<RepeatAdmission>>,
     cycle_mods: Cell<u32>,
     pub key_pressed: RefCell<Option<KeyHook>>,
     pub key_released: RefCell<Option<KeyHook>>,
@@ -97,6 +104,7 @@ impl AcceleratorFilter {
             layout,
             next,
             timer: timer.clone(),
+            repeat_generation: Default::default(),
             repeating: Default::default(),
             cycle_mods: Default::default(),
             key_pressed: Default::default(),
@@ -104,13 +112,25 @@ impl AcceleratorFilter {
         });
         let weak = Rc::downgrade(&c);
         timer.on_timeout(move |_| {
+            let Some(c) = weak.upgrade() else { return };
+            let Some(repeat) = c.repeating.get() else {
+                return;
+            };
             let w = weak.clone();
             dispatcher.mutate_when_idle(move |t| {
-                if let Some(c) = w.upgrade() {
-                    let _ = c.timer.start_with(c.repeat_settings.get().interval);
-                    if !c.process(t, c.repeating.get().0) {
-                        c.timer.stop()
-                    }
+                let Some(c) = w.upgrade() else { return };
+                // A nested event-loop turn can expire the timer while the
+                // hierarchy is borrowed. A release, new press or disable
+                // must revoke that queued repeat, not start it again later.
+                if !c.repeat_is_current(repeat.generation) {
+                    return;
+                }
+                let rearmed = c.timer.start_with(c.repeat_settings.get().interval).is_ok();
+                let consumed = c.process(t, repeat.accelerator);
+                // Dispatch can invoke a new key action synchronously. Never
+                // cancel a newer admission when an old repeat stops.
+                if (!rearmed || !consumed) && c.repeat_is_current(repeat.generation) {
+                    c.stop_repeat();
                 }
             });
         });
@@ -126,14 +146,37 @@ impl AcceleratorFilter {
     pub fn set_key_repeat_settings(&self, s: KeyRepeatSettings) {
         self.repeat_settings.set(s);
         if !s.enabled {
-            self.timer.stop()
+            self.stop_repeat();
         }
     }
-    fn repeat(&self, a: Accelerator, c: u32) {
+    fn stop_repeat(&self) {
+        self.repeating.set(None);
+        self.timer.stop();
+    }
+    fn repeat_is_current(&self, generation: u64) -> bool {
+        self.repeat_settings.get().enabled
+            && self
+                .repeating
+                .get()
+                .is_some_and(|r| r.generation == generation)
+    }
+    fn repeat(&self, a: Accelerator, code: u32) {
         let settings = self.repeat_settings.get();
         if settings.enabled && self.controller.repeatable(a) {
-            self.repeating.set((a, c));
-            let _ = self.timer.start_with(settings.delay);
+            let generation = self
+                .repeat_generation
+                .get()
+                .checked_add(1)
+                .expect("repeat generation exhaustion");
+            self.repeat_generation.set(generation);
+            self.repeating.set(Some(RepeatAdmission {
+                generation,
+                accelerator: a,
+                code,
+            }));
+            if self.timer.start_with(settings.delay).is_err() {
+                self.stop_repeat();
+            }
         }
     }
     fn inhibited(&self) -> bool {
@@ -270,8 +313,8 @@ impl EventSink for AcceleratorFilter {
         pressed: bool,
     ) -> bool {
         let a = accelerator_for_key(&self.seat.xkb_tracker(), code, pressed);
-        if pressed || code == self.repeating.get().1 {
-            self.timer.stop()
+        if pressed || self.repeating.get().is_some_and(|r| code == r.code) {
+            self.stop_repeat();
         }
         self.controller.history.borrow_mut().store(a);
         let hook = if pressed {
@@ -346,8 +389,8 @@ impl EventSink for AcceleratorFilter {
         pressed: bool,
     ) -> bool {
         let a = accelerator_for_key(&self.seat.xkb_tracker(), code, pressed);
-        if pressed || code == self.repeating.get().1 {
-            self.timer.stop()
+        if pressed || self.repeating.get().is_some_and(|r| code == r.code) {
+            self.stop_repeat();
         }
         if self.layout.as_ref().is_some_and(|l| l.switch_for_key(true)) {
             return true;

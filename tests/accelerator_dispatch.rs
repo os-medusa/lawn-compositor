@@ -401,6 +401,65 @@ fn repeated_system_key_and_stop_after_release() {
         f.main.event_loop().dispatch().unwrap();
     }
     assert_eq!(f.record.actions.borrow().len(), n);
+
+    // The actual single-shot timer can expire in a nested event-loop
+    // dispatch while the hierarchy is held. First prove the deferred
+    // repeat still runs exactly once if its admission remains current.
+    f.key(115, true);
+    let n = f.record.actions.borrow().len();
+    f.tree
+        .mutate(|_| {
+            std::thread::sleep(Duration::from_millis(12));
+            f.main.event_loop().dispatch().unwrap();
+            assert_eq!(f.record.actions.borrow().len(), n);
+        })
+        .unwrap();
+    assert_eq!(f.record.actions.borrow().len(), n + 1);
+    assert_eq!(f.record.actions.borrow().last(), Some(&VolumeUp));
+    f.key(115, false);
+
+    // Releasing the physical key, pressing a different repeatable key,
+    // or disabling repeat after the timeout but before its deferred
+    // turn must revoke it. No extra dispatch or resurrected timer.
+    for cancel in 0..3 {
+        f.filter.set_key_repeat_settings(KeyRepeatSettings {
+            enabled: true,
+            delay: Duration::from_millis(4),
+            interval: Duration::from_millis(3),
+        });
+        f.key(115, true);
+        let before = f.record.actions.borrow().len();
+        f.tree
+            .mutate(|t| {
+                std::thread::sleep(Duration::from_millis(12));
+                f.main.event_loop().dispatch().unwrap();
+                assert_eq!(f.record.actions.borrow().len(), before);
+                match cancel {
+                    0 => f.input.on_key(t, 2, 115, false, KeyboardModifierLayout::Pc),
+                    1 => f.input.on_key(t, 2, 114, true, KeyboardModifierLayout::Pc),
+                    _ => f.filter.set_key_repeat_settings(KeyRepeatSettings {
+                        enabled: false,
+                        delay: Duration::from_millis(4),
+                        interval: Duration::from_millis(3),
+                    }),
+                };
+            })
+            .unwrap();
+        let expected = before + usize::from(cancel == 1);
+        assert_eq!(f.record.actions.borrow().len(), expected);
+        if cancel == 1 {
+            assert_eq!(f.record.actions.borrow().last(), Some(&VolumeDown));
+            f.key(114, false);
+        }
+        if cancel != 0 {
+            f.key(115, false);
+        }
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(4));
+            f.main.event_loop().dispatch().unwrap();
+        }
+        assert_eq!(f.record.actions.borrow().len(), expected);
+    }
 }
 #[test]
 fn custom_command_never_spawns_without_supplied_launcher() {
