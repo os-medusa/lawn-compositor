@@ -11,12 +11,16 @@ use super::{
 };
 use ash::vk;
 use lawn_toolkit::{
-    base::geometry::{RectF, Size},
+    base::{
+        geometry::{Rect, RectF, Size},
+        region::Region,
+    },
     ui::bitmap::{Bitmap, Format},
 };
 use std::{
     any::Any,
     cell::{Cell, RefCell},
+    collections::HashSet,
     ptr,
     rc::Rc,
 };
@@ -130,6 +134,10 @@ impl VulkanBuffer {
     pub(crate) fn usage(&self) -> vk::BufferUsageFlags {
         self.usage
     }
+    #[cfg(test)]
+    pub(crate) fn byte_size(&self) -> usize {
+        self.size
+    }
     pub(crate) fn raw(&self) -> vk::Buffer {
         self.buffer
     }
@@ -230,8 +238,115 @@ impl Drop for VulkanBuffer {
     }
 }
 
-struct PendingUpload {
+/// Canonical RGBA bytes for disjoint, clipped texture-coordinate rectangles.
+/// The packed offsets are implicit (each rectangle's rows are tightly packed).
+struct UploadPixels {
+    rects: Vec<Rect>,
     pixels: Vec<u8>,
+}
+fn rect_bytes(rect: Rect) -> usize {
+    // Every rectangle here is validated inside a byte_len-limited image.
+    rect.width() as usize * rect.height() as usize * 4
+}
+fn clipped_upload_rects(size: Size, damage: &Region) -> Vec<Rect> {
+    damage
+        .intersected(&Region::from(Rect::from(size)))
+        .rects()
+        .to_vec()
+}
+impl UploadPixels {
+    fn full(size: Size, pixels: Vec<u8>) -> Self {
+        Self {
+            rects: vec![Rect::from(size)],
+            pixels,
+        }
+    }
+    fn is_full(&self, size: Size) -> bool {
+        // Disjoint clipped rectangles may cover the image without being one
+        // rectangle. No old storage is needed if every pixel is supplied.
+        byte_len(size).is_ok_and(|bytes| bytes == self.pixels.len())
+    }
+    fn packed_full(&self, size: Size) -> bool {
+        self.rects.as_slice() == [Rect::from(size)]
+    }
+    fn copies(&self, base_offset: vk::DeviceSize) -> Vec<vk::BufferImageCopy> {
+        let mut offset = base_offset;
+        self.rects
+            .iter()
+            .map(|&rect| {
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(color_layers())
+                    .image_offset(vk::Offset3D {
+                        x: rect.x(),
+                        y: rect.y(),
+                        z: 0,
+                    })
+                    .image_extent(extent(rect.size()));
+                offset += rect_bytes(rect) as vk::DeviceSize;
+                copy
+            })
+            .collect()
+    }
+    /// Update a still unobserved full staging allocation without growing its
+    /// CPU charge, including multiple partial client commits before a draw.
+    fn patch_full(&mut self, size: Size, patch: &Self) {
+        debug_assert!(self.packed_full(size));
+        let image_stride = size.width as usize * 4;
+        let mut offset = 0;
+        for &rect in &patch.rects {
+            let width = rect.width() as usize * 4;
+            for y in rect.y()..rect.bottom() {
+                let dst = y as usize * image_stride + rect.x() as usize * 4;
+                self.pixels[dst..dst + width]
+                    .copy_from_slice(&patch.pixels[offset..offset + width]);
+                offset += width;
+            }
+        }
+    }
+    /// Keep only the old sparse bytes not superseded by the newer damage.
+    /// Recording uses disjoint rectangles, so Vulkan copy regions have no
+    /// unordered overlapping destinations.
+    fn merged_len(&self, patch: &Self) -> usize {
+        let overlap =
+            Region::from_rects(&self.rects).intersected(&Region::from_rects(&patch.rects));
+        self.pixels.len() + patch.pixels.len()
+            - overlap
+                .rects()
+                .iter()
+                .map(|&rect| rect_bytes(rect))
+                .sum::<usize>()
+    }
+    fn merged(&self, patch: &Self, len: usize) -> Self {
+        let changed = Region::from_rects(&patch.rects);
+        let mut rects = vec![];
+        let mut pixels = Vec::with_capacity(len);
+        let mut offset = 0;
+        for &old in &self.rects {
+            let old_stride = old.width() as usize * 4;
+            for &remaining in Region::from(old).subtracted(&changed).rects() {
+                let width = remaining.width() as usize * 4;
+                for y in remaining.y()..remaining.bottom() {
+                    let src = offset
+                        + (y - old.y()) as usize * old_stride
+                        + (remaining.x() - old.x()) as usize * 4;
+                    pixels.extend_from_slice(&self.pixels[src..src + width]);
+                }
+                rects.push(remaining);
+            }
+            offset += rect_bytes(old);
+        }
+        pixels.extend_from_slice(&patch.pixels);
+        rects.extend_from_slice(&patch.rects);
+        assert_eq!(pixels.len(), len, "exact disjoint pending upload bytes");
+        Self { rects, pixels }
+    }
+}
+struct PendingUpload {
+    patch: UploadPixels,
+    // Shared older immutable version, only for a partial update into a NEW
+    // image. The root upload records its pending producer before the copy.
+    base: Option<Rc<VulkanImage>>,
     // A charge belongs to the immutable CPU version itself, independent of
     // how many graph/image owners retain it. None is allowed only inside
     // stage_new_image's local synchronous pressure fallback, never a
@@ -473,22 +588,60 @@ impl VulkanImage {
     fn pending_pixels(&self) -> Option<Rc<PendingUpload>> {
         self.pending_upload.borrow().clone()
     }
-    fn stage_unique_replacement(&mut self, pixels: Vec<u8>) -> std::result::Result<(), Vec<u8>> {
+    fn stage_unique_patch(&mut self, patch: UploadPixels) -> std::result::Result<(), UploadPixels> {
         let pending = self.pending_upload.get_mut();
-        if let Some(old) = pending.as_mut().and_then(Rc::get_mut) {
-            // This exact same-size version has no recorded or in-flight
-            // consumers. Reuse its original charge rather than briefly
-            // reserving twice for a wholly unobserved update.
-            debug_assert_eq!(old.pixels.len(), pixels.len());
-            debug_assert!(old.charge.is_some());
-            old.pixels = pixels;
+        if let Some(old) = pending.as_mut() {
+            let Some(old) = Rc::get_mut(old) else {
+                return Err(patch);
+            };
+            if old.patch.packed_full(self.size) {
+                // Exact same-size whole allocation, with no recorded or
+                // in-flight consumers. A full replacement can still move
+                // its owned bytes; a sparse edit patches in place.
+                if patch.packed_full(self.size) {
+                    old.patch = patch;
+                } else {
+                    old.patch.patch_full(self.size, &patch);
+                }
+                debug_assert!(old.charge.is_some());
+                return Ok(());
+            }
+            if patch.is_full(self.size) {
+                if !old
+                    .charge
+                    .as_mut()
+                    .is_some_and(|charge| charge.resize(patch.pixels.len()))
+                {
+                    return Err(patch);
+                }
+                old.patch = patch;
+                old.base = None;
+                return Ok(());
+            }
+            let merged_len = old.patch.merged_len(&patch);
+            if !old
+                .charge
+                .as_mut()
+                .is_some_and(|charge| charge.resize(merged_len))
+            {
+                return Err(patch);
+            }
+            let merged = old.patch.merged(&patch, merged_len);
+            if merged.is_full(self.size) {
+                old.base = None;
+            }
+            old.patch = merged;
             return Ok(());
         }
-        let Some(charge) = self.owner.reserve_pending_upload(pixels.len()) else {
-            return Err(pixels);
+        let Some(charge) = self.owner.reserve_pending_upload(patch.pixels.len()) else {
+            return Err(patch);
         };
+        // Reusing a unique accepted image preserves its unchanged storage.
+        // Undefined images always have a full upload or a seeding base.
+        debug_assert_eq!(self.layout.get(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         *pending = Some(Rc::new(PendingUpload {
-            pixels,
+            patch,
+            base: None,
             charge: Some(charge),
         }));
         Ok(())
@@ -661,6 +814,46 @@ pub(crate) fn rgba_pixels(
     Ok(rgba)
 }
 
+fn owned_damage_pixels(
+    size: Size,
+    pixels: &[u8],
+    stride: i32,
+    format: PixelFormat,
+    damage: &Region,
+) -> Result<UploadPixels> {
+    byte_len(size)?;
+    if format == PixelFormat::Xrgb2101010 {
+        return Err(VulkanError::Unsupported("10-bit texture conversion"));
+    }
+    let row_bytes = size.width as usize * 4;
+    let stride = usize::try_from(stride).map_err(|_| VulkanError::Invalid("pixel stride"))?;
+    let required = (size.height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or(VulkanError::Invalid("pixel byte range"))?;
+    if stride < row_bytes || pixels.len() < required {
+        return Err(VulkanError::Invalid("pixel stride or length"));
+    }
+    let rects = clipped_upload_rects(size, damage);
+    let mut rgba = Vec::with_capacity(rects.iter().map(|&rect| rect_bytes(rect)).sum());
+    for &rect in &rects {
+        for y in rect.y()..rect.bottom() {
+            let from = y as usize * stride + rect.x() as usize * 4;
+            let to = from + rect.width() as usize * 4;
+            for pixel in pixels[from..to].chunks_exact(4) {
+                rgba.extend_from_slice(&canonical_rgba(
+                    [pixel[0], pixel[1], pixel[2], pixel[3]],
+                    format,
+                ));
+            }
+        }
+    }
+    Ok(UploadPixels {
+        rects,
+        pixels: rgba,
+    })
+}
+
 fn canonical_rgba(pixel: [u8; 4], format: PixelFormat) -> [u8; 4] {
     let (r, b) = if format.is_bgr() {
         (pixel[2], pixel[0])
@@ -675,16 +868,15 @@ fn canonical_rgba(pixel: [u8; 4], format: PixelFormat) -> [u8; 4] {
     ]
 }
 
-/// A synchronous owned capture of the scoped TextureUploader pointer. The
-/// supported formats are canonicalized directly into their single RGBA
-/// allocation. Unsupported 10-bit input is still read in full under the
-/// guard, but produces no interpreted pixels and cannot be staged.
+/// A synchronous owned capture of the scoped TextureUploader pointer.
+/// Validate the entire declared span, then read only the clipped damage.
+/// Unsupported formats still consume all four bytes of each selected pixel
+/// under the guard (no interpreted upload); full creation selects all pixels.
 pub(crate) struct GuardedPixels {
     size: Size,
     format: PixelFormat,
-    rgba: Option<Vec<u8>>,
+    patch: Option<UploadPixels>,
 }
-
 impl GuardedPixels {
     /// # Safety
     /// Same native pointer and access-guard contract as TextureUploader.
@@ -696,7 +888,28 @@ impl GuardedPixels {
         stride: i32,
         format: PixelFormat,
     ) -> Result<Self> {
-        let bytes = byte_len(size)?;
+        unsafe {
+            Self::copy_damage(
+                size,
+                pixels,
+                len,
+                stride,
+                format,
+                &Region::from(Rect::from(size)),
+            )
+        }
+    }
+    /// # Safety
+    /// Guarded native source span remains readable throughout this call.
+    pub(crate) unsafe fn copy_damage(
+        size: Size,
+        pixels: *const u8,
+        len: usize,
+        stride: i32,
+        format: PixelFormat,
+        damage: &Region,
+    ) -> Result<Self> {
+        byte_len(size)?;
         let row = size.width as usize * 4;
         let stride = usize::try_from(stride).map_err(|_| VulkanError::Invalid("client stride"))?;
         let height = size.height as usize;
@@ -707,33 +920,38 @@ impl GuardedPixels {
         if pixels.is_null() || stride < row || len < end || end > isize::MAX as usize {
             return Err(VulkanError::Invalid("client byte range"));
         }
-        let mut rgba = (format != PixelFormat::Xrgb2101010).then(|| Vec::with_capacity(bytes));
-        for y in 0..height {
-            for x in (0..row).step_by(4) {
-                // SAFETY: the caller holds the native readable mapping and
-                // SIGBUS guard; the full pixel is within the checked span.
-                // Always perform all four individual, address-ordered
-                // volatile reads, including an ignored X byte or unsupported
-                // format. Do not read row padding or use a wider load.
-                let pixel = unsafe {
-                    let p = pixels.add(y * stride + x);
-                    [
-                        ptr::read_volatile(p),
-                        ptr::read_volatile(p.add(1)),
-                        ptr::read_volatile(p.add(2)),
-                        ptr::read_volatile(p.add(3)),
-                    ]
-                };
-                if let Some(rgba) = &mut rgba {
-                    rgba.extend_from_slice(&canonical_rgba(pixel, format));
+        let rects = clipped_upload_rects(size, damage);
+        let mut rgba = (format != PixelFormat::Xrgb2101010)
+            .then(|| Vec::with_capacity(rects.iter().map(|&rect| rect_bytes(rect)).sum()));
+        for &rect in &rects {
+            for y in rect.y()..rect.bottom() {
+                for x in rect.x()..rect.right() {
+                    // SAFETY: clipped pixel in the checked span, with the
+                    // caller's SIGBUS guard. Read all four individual bytes,
+                    // including the ignored X byte, no padding/wider loads.
+                    let pixel = unsafe {
+                        let p = pixels.add(y as usize * stride + x as usize * 4);
+                        [
+                            ptr::read_volatile(p),
+                            ptr::read_volatile(p.add(1)),
+                            ptr::read_volatile(p.add(2)),
+                            ptr::read_volatile(p.add(3)),
+                        ]
+                    };
+                    if let Some(rgba) = &mut rgba {
+                        rgba.extend_from_slice(&canonical_rgba(pixel, format));
+                    }
                 }
             }
         }
-        Ok(Self { size, format, rgba })
+        Ok(Self {
+            size,
+            format,
+            patch: rgba.map(|pixels| UploadPixels { rects, pixels }),
+        })
     }
-
-    fn into_rgba(self) -> Result<Vec<u8>> {
-        self.rgba
+    fn into_patch(self) -> Result<UploadPixels> {
+        self.patch
             .ok_or(VulkanError::Unsupported("10-bit texture conversion"))
     }
 }
@@ -808,7 +1026,7 @@ impl VulkanTexture {
         format: PixelFormat,
     ) -> Result<Box<Self>> {
         let rgba = rgba_pixels(size, pixels, stride, format)?;
-        Self::upload_rgba(owner, size, format, rgba)
+        Self::upload_patch(owner, size, format, UploadPixels::full(size, rgba))
     }
 
     pub(crate) fn upload_guarded(
@@ -816,16 +1034,19 @@ impl VulkanTexture {
         pixels: GuardedPixels,
     ) -> Result<Box<Self>> {
         let (size, format) = (pixels.size, pixels.format);
-        Self::upload_rgba(owner, size, format, pixels.into_rgba()?)
+        Self::upload_patch(owner, size, format, pixels.into_patch()?)
     }
 
-    fn upload_rgba(
+    fn upload_patch(
         owner: &Rc<VulkanDevice>,
         size: Size,
         format: PixelFormat,
-        rgba: Vec<u8>,
+        patch: UploadPixels,
     ) -> Result<Box<Self>> {
-        let image = stage_new_image(owner, size, rgba)?;
+        if !patch.is_full(size) {
+            return Err(VulkanError::Invalid("initial upload must cover image"));
+        }
+        let image = stage_new_image(owner, size, patch, None)?;
         let texture = Box::new(Self {
             image: RefCell::new(image),
             format,
@@ -845,9 +1066,10 @@ impl VulkanTexture {
         pixels: &[u8],
         stride: i32,
         format: PixelFormat,
+        damage: &Region,
     ) -> Result<()> {
         self.replace_using(owner, format, |size| {
-            rgba_pixels(size, pixels, stride, format)
+            owned_damage_pixels(size, pixels, stride, format, damage)
         })
     }
 
@@ -860,7 +1082,7 @@ impl VulkanTexture {
             if size != pixels.size {
                 return Err(VulkanError::Invalid("texture size"));
             }
-            pixels.into_rgba()
+            pixels.into_patch()
         })
     }
 
@@ -868,7 +1090,7 @@ impl VulkanTexture {
         &self,
         owner: &Rc<VulkanDevice>,
         format: PixelFormat,
-        rgba: impl FnOnce(Size) -> Result<Vec<u8>>,
+        upload: impl FnOnce(Size) -> Result<UploadPixels>,
     ) -> Result<()> {
         let mut current = self.image.borrow_mut();
         if owner.is_poisoned() {
@@ -878,28 +1100,33 @@ impl VulkanTexture {
             return Err(VulkanError::Invalid("texture owner or format"));
         }
         let size = current.size();
-        let mut rgba = rgba(size)?;
+        let mut patch = upload(size)?;
+        if patch.rects.is_empty() {
+            return Ok(());
+        }
         if let Some(unique) = Rc::get_mut(&mut current) {
-            // No recorded draw, issuing submission or other image owner can
-            // observe this replacement. Coalesce unobserved updates and
-            // reuse compatible storage only under unique ownership.
-            match unique.stage_unique_replacement(rgba) {
+            // No recorded draw, issuing submission or other image owner
+            // can see this change. Keep unchanged storage and coalesce
+            // pending edits only under unique ownership.
+            match unique.stage_unique_patch(patch) {
                 Ok(()) => {
                     drop(current);
                     self.clear_mips();
                     return Ok(());
                 }
-                Err(pixels) => rgba = pixels,
+                Err(pixels) => patch = pixels,
             }
         }
-        // Any earlier draw (including a different output's unissued graph)
-        // pins its exact immutable image/CPU version. If a CPU charge cannot
-        // be reserved, stage_new_image proves a distinct replacement before
-        // publishing it; a pre-submit failure leaves this old version intact.
+        // Earlier graphs pin the old image. A partial replacement seeds a
+        // distinct image from that exact immutable version on the GPU,
+        // then patches only supplied pixels. A complete replacement needs
+        // no old contents. The old Rc stays independently owned until the
+        // accepted copy's actual submission retires.
+        let base = (!patch.is_full(size)).then(|| current.clone());
         drop(current);
-        // A device loss can synchronously notify the native owner. Never
-        // hold the texture RefCell borrow over this fallible Vulkan work.
-        let replacement = stage_new_image(owner, size, rgba)?;
+        // Device loss may synchronously notify the native owner; never hold
+        // a texture RefCell borrow over this fallible Vulkan work.
+        let replacement = stage_new_image(owner, size, patch, base)?;
         self.image.replace(replacement);
         self.clear_mips();
         Ok(())
@@ -919,44 +1146,60 @@ impl Texture for VulkanTexture {
         self.format
     }
 }
+// Bound dependency chain depth independently of tiny individual damage
+// payloads. Normally all copies are fused in the consuming root submission;
+// an exceptionally deep unobserved chain uses the existing proved pressure
+// path, not recursion or unbounded old image retention.
+const MAX_UPLOAD_BASES: usize = 32;
+
 fn stage_new_image(
     owner: &Rc<VulkanDevice>,
     size: Size,
-    pixels: Vec<u8>,
+    patch: UploadPixels,
+    base: Option<Rc<VulkanImage>>,
 ) -> Result<Rc<VulkanImage>> {
     let image = VulkanImage::new(
         owner,
         size,
-        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC,
     )?;
-    let charge = owner.reserve_pending_upload(pixels.len());
-    let pressure = charge.is_none();
-    image
-        .pending_upload
-        .replace(Some(Rc::new(PendingUpload { pixels, charge })));
+    let charge = owner.reserve_pending_upload(patch.pixels.len());
+    let mut depth = 0;
+    let mut previous = base.clone();
+    while let Some(old) = previous {
+        depth += 1;
+        previous = old.pending_pixels().and_then(|upload| upload.base.clone());
+    }
+    let pressure = charge.is_none() || depth >= MAX_UPLOAD_BASES;
+    image.pending_upload.replace(Some(Rc::new(PendingUpload {
+        patch,
+        base,
+        charge,
+    })));
     if pressure {
-        // Exceptional compatibility fallback under the shared CPU budget.
-        // Use the previous synchronous one-copy cadence for this NEW image;
-        // never publish an uncharged pending payload or mutate an earlier
-        // recorded/accepted version on failure. Ordinary dirty textures
-        // use the single transactional root upload, with no separate wait.
+        // Exceptional CPU budget/dependency pressure: the distinct
+        // replacement remains unpublished until an actual bounded proof.
+        // Every older pending producer and copied base is retained by this
+        // exact command; no earlier recorded draw changes contents.
         let command = owner.command()?;
         let mut retained = Vec::new();
-        record_staged_uploads(owner, &command, std::slice::from_ref(&image), &mut retained)?;
+        let produced =
+            record_staged_uploads(owner, &command, std::slice::from_ref(&image), &mut retained)?;
         let mut submitted = match command.submit(retained) {
             Ok(submitted) => submitted,
             Err(error) => {
-                // The distinct pressure image was never published to a
-                // texture. Its copied host/GPU storage may be quarantined
-                // by an unknown queue submission, but these uncharged CPU
-                // bytes are not a pending client transaction and need not
-                // survive it. Do not publish any accepted layout or retire
-                // the actual issuing GPU resources without proof.
+                // Unpublished pressure bytes need not survive an unknown
+                // queue submit. Actual GPU image/base/staging resources
+                // remain quarantined independently by the issuing command.
                 image.pending_upload.take();
                 return Err(error);
             }
         };
-        image.accept_submitted_sample();
+        for image in produced {
+            image.accept_submitted_sample();
+        }
         submitted.wait_for_proof()?;
     }
     Ok(image)
@@ -969,32 +1212,84 @@ fn stage_new_image(
 /// of legitimate distinct textures an output may draw.
 const UPLOAD_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
+/// Order the exact older pending base before every dependent version.
+/// Follow bounded immutable chains iteratively, deduplicating across all
+/// sampled roots and branches. An already accepted base needs no upload.
+fn staged_upload_order(images: &[Rc<VulkanImage>]) -> Result<Vec<Rc<VulkanImage>>> {
+    let mut ordered = vec![];
+    let mut done = HashSet::new();
+    for root in images {
+        let mut chain = vec![];
+        let mut current = Some(root.clone());
+        while let Some(image) = current {
+            if done.contains(&Rc::as_ptr(&image)) {
+                break;
+            }
+            let Some(upload) = image.pending_pixels() else {
+                if chain.is_empty() {
+                    return Err(VulkanError::Invalid("missing staged upload"));
+                }
+                break;
+            };
+            if chain.len() > MAX_UPLOAD_BASES {
+                return Err(VulkanError::Invalid("staged upload dependency depth"));
+            }
+            current = upload.base.clone();
+            chain.push(image);
+        }
+        for image in chain.into_iter().rev() {
+            if done.insert(Rc::as_ptr(&image)) {
+                ordered.push(image);
+            }
+        }
+    }
+    Ok(ordered)
+}
+
 /// Record only immutable, deduplicated CPU upload versions actually used by
-/// the complete graph. No submission or wait here. In particular, an aborted
-/// command must not consume the CPU data or change the accepted image layout.
+/// the complete graph (including older copy sources). No submit or wait.
+/// Return precisely the produced images, so the caller clears their pending
+/// CPU bytes and publishes layouts ONLY after actual accepted submission.
 pub(crate) fn record_staged_uploads(
     owner: &Rc<VulkanDevice>,
     command: &VulkanCommand,
     images: &[Rc<VulkanImage>],
     retained: &mut Vec<Rc<dyn Any>>,
-) -> Result<()> {
+) -> Result<Vec<Rc<VulkanImage>>> {
     if !Rc::ptr_eq(command.device(), owner) {
         return Err(VulkanError::Invalid("upload command device"));
     }
+    let ordered = staged_upload_order(images)?;
     let mut chunks = Vec::new();
     let mut total = 0;
-    for image in images {
+    let mut recorded = HashSet::new();
+    for image in &ordered {
         let pixels = image
             .pending_pixels()
             .ok_or(VulkanError::Invalid("missing staged upload"))?;
-        let len = pixels.pixels.len();
+        let len = pixels.patch.pixels.len();
+        let size = image.size();
+        let bounds = Rect::from(size);
         if !image.belongs_to(owner)
             || image.format() != TARGET_FORMAT
             || image.levels() != 1
             || !image
                 .usage()
                 .contains(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
-            || len != byte_len(image.size())?
+            || len == 0
+            || len > byte_len(size)?
+            || pixels
+                .patch
+                .rects
+                .iter()
+                .any(|&rect| rect.is_empty() || !bounds.contains_rect(rect))
+            || pixels
+                .patch
+                .rects
+                .iter()
+                .map(|&rect| rect_bytes(rect))
+                .sum::<usize>()
+                != len
             || !matches!(
                 image.layout(),
                 vk::ImageLayout::UNDEFINED | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -1002,18 +1297,50 @@ pub(crate) fn record_staged_uploads(
         {
             return Err(VulkanError::Invalid("staged upload image or byte range"));
         }
-        if total != 0 && total + len > UPLOAD_CHUNK_BYTES {
-            record_upload_chunk(owner, command, &chunks, total, retained)?;
-            chunks.clear();
-            total = 0;
+        if let Some(base) = &pixels.base {
+            // Complete any independent uploads first, including a base
+            // produced earlier in this root graph. Its accepted layout is
+            // not changed yet: recorded identity proves the local order.
+            if total != 0 {
+                record_upload_chunk(owner, command, &chunks, total, retained)?;
+                chunks.clear();
+                total = 0;
+            }
+            if image.layout() != vk::ImageLayout::UNDEFINED
+                || Rc::ptr_eq(image, base)
+                || !base.belongs_to(owner)
+                || base.size() != size
+                || base.format() != TARGET_FORMAT
+                || base.levels() != 1
+                || !base
+                    .usage()
+                    .contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
+                || (base.has_pending_upload() && !recorded.contains(&Rc::as_ptr(base)))
+                || (!base.has_pending_upload()
+                    && base.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            {
+                return Err(VulkanError::Invalid("staged immutable copy source"));
+            }
+            record_seeded_upload(owner, command, image, base, &pixels.patch, retained)?;
+        } else {
+            // Uninitialized storage without a base must receive every pixel.
+            if image.layout() == vk::ImageLayout::UNDEFINED && !pixels.patch.is_full(size) {
+                return Err(VulkanError::Invalid("partial upload has no old storage"));
+            }
+            if total != 0 && total + len > UPLOAD_CHUNK_BYTES {
+                record_upload_chunk(owner, command, &chunks, total, retained)?;
+                chunks.clear();
+                total = 0;
+            }
+            chunks.push((image.clone(), pixels));
+            total += len;
         }
-        chunks.push((image.clone(), pixels));
-        total += len;
+        recorded.insert(Rc::as_ptr(image));
     }
     if total != 0 {
         record_upload_chunk(owner, command, &chunks, total, retained)?;
     }
-    Ok(())
+    Ok(ordered)
 }
 
 fn record_upload_chunk(
@@ -1026,7 +1353,7 @@ fn record_upload_chunk(
     let staging = VulkanBuffer::host(owner, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
     let parts: Vec<_> = uploads
         .iter()
-        .map(|(_, upload)| upload.pixels.as_slice())
+        .map(|(_, upload)| upload.patch.pixels.as_slice())
         .collect();
     staging.write_parts(&parts)?;
     let range = color_range();
@@ -1038,8 +1365,8 @@ fn record_upload_chunk(
             // Unique compatible storage may be reused only when no prior
             // actual submission or unsubmitted consumer retains the image.
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             ),
             _ => return Err(VulkanError::Invalid("staged upload layout")),
         };
@@ -1078,18 +1405,15 @@ fn record_upload_chunk(
         );
         let mut offset = 0;
         for (image, pixels) in uploads {
-            let regions = [vk::BufferImageCopy::default()
-                .buffer_offset(offset)
-                .image_subresource(color_layers())
-                .image_extent(extent(image.size()))];
-            owner.device().cmd_copy_buffer_to_image(
-                command.handle(),
-                staging.raw(),
-                image.raw(),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &regions,
+            record_sparse_copies(
+                owner,
+                command,
+                staging.as_ref(),
+                image,
+                &pixels.patch,
+                offset,
             );
-            offset += pixels.pixels.len() as vk::DeviceSize;
+            offset += pixels.patch.pixels.len() as vk::DeviceSize;
             retained.push(image.clone());
         }
         owner.device().cmd_pipeline_barrier2(
@@ -1100,6 +1424,141 @@ fn record_upload_chunk(
     retained.push(staging);
     Ok(())
 }
+/// # Safety
+/// Image is the exact local transfer destination in this command. Packed
+/// staging bytes are already mapped/written/flushed, all rectangles are
+/// clipped and disjoint. Caller retains staging and image through the fence.
+unsafe fn record_sparse_copies(
+    owner: &VulkanDevice,
+    command: &VulkanCommand,
+    staging: &VulkanBuffer,
+    image: &VulkanImage,
+    patch: &UploadPixels,
+    offset: vk::DeviceSize,
+) {
+    let regions = patch.copies(offset);
+    // Keep one bounded command region list at a time; never widen damage.
+    for batch in regions.chunks(4096) {
+        unsafe {
+            owner.device().cmd_copy_buffer_to_image(
+                command.handle(),
+                staging.raw(),
+                image.raw(),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                batch,
+            );
+        }
+    }
+}
+
+/// Seed the NEW image from the exact immutable old sampled version using
+/// the same graphics queue, then overwrite only the selected CPU pixels.
+/// The old layout is restored before any actual sampled draw in this root.
+fn record_seeded_upload(
+    owner: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    image: &Rc<VulkanImage>,
+    base: &Rc<VulkanImage>,
+    patch: &UploadPixels,
+    retained: &mut Vec<Rc<dyn Any>>,
+) -> Result<()> {
+    let staging = VulkanBuffer::host(
+        owner,
+        patch.pixels.len(),
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    staging.write(&patch.pixels)?;
+    use vk::{AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
+    // SAFETY: validated distinct same-device single-level local images.
+    // Base is either accepted read-only or produced by an earlier ordered
+    // upload in this command. Queue/barriers cover old sample/transfer use,
+    // preserve the base, and serialize seed writes before patch writes.
+    unsafe {
+        transition_image(
+            owner,
+            command,
+            base,
+            LocalImageBarrier {
+                old: Layout::SHADER_READ_ONLY_OPTIMAL,
+                new: Layout::TRANSFER_SRC_OPTIMAL,
+                src_stage: Stage::ALL_COMMANDS,
+                src_access: Access::MEMORY_READ | Access::MEMORY_WRITE,
+                dst_stage: Stage::TRANSFER,
+                dst_access: Access::TRANSFER_READ,
+            },
+        );
+        transition_image(
+            owner,
+            command,
+            image,
+            LocalImageBarrier {
+                old: Layout::UNDEFINED,
+                new: Layout::TRANSFER_DST_OPTIMAL,
+                src_stage: Stage::NONE,
+                src_access: Access::NONE,
+                dst_stage: Stage::TRANSFER,
+                dst_access: Access::TRANSFER_WRITE,
+            },
+        );
+        let copy = [vk::ImageCopy::default()
+            .src_subresource(color_layers())
+            .dst_subresource(color_layers())
+            .extent(extent(image.size()))];
+        owner.device().cmd_copy_image(
+            command.handle(),
+            base.raw(),
+            Layout::TRANSFER_SRC_OPTIMAL,
+            image.raw(),
+            Layout::TRANSFER_DST_OPTIMAL,
+            &copy,
+        );
+        transition_image(
+            owner,
+            command,
+            image,
+            LocalImageBarrier {
+                old: Layout::TRANSFER_DST_OPTIMAL,
+                new: Layout::TRANSFER_DST_OPTIMAL,
+                src_stage: Stage::TRANSFER,
+                src_access: Access::TRANSFER_WRITE,
+                dst_stage: Stage::TRANSFER,
+                dst_access: Access::TRANSFER_WRITE,
+            },
+        );
+        record_sparse_copies(owner, command, &staging, image, patch, 0);
+        transition_image(
+            owner,
+            command,
+            base,
+            LocalImageBarrier {
+                old: Layout::TRANSFER_SRC_OPTIMAL,
+                new: Layout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage: Stage::TRANSFER,
+                src_access: Access::TRANSFER_READ,
+                dst_stage: Stage::FRAGMENT_SHADER,
+                dst_access: Access::SHADER_SAMPLED_READ,
+            },
+        );
+        transition_image(
+            owner,
+            command,
+            image,
+            LocalImageBarrier {
+                old: Layout::TRANSFER_DST_OPTIMAL,
+                new: Layout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage: Stage::TRANSFER,
+                src_access: Access::TRANSFER_WRITE,
+                dst_stage: Stage::FRAGMENT_SHADER,
+                dst_access: Access::SHADER_SAMPLED_READ,
+            },
+        );
+    }
+    retained.push(base.clone());
+    retained.push(image.clone());
+    retained.push(staging);
+    Ok(())
+}
+
 pub(crate) fn bitmap_from_rgba(size: Size, pixels: &[u8]) -> Bitmap<'static> {
     Bitmap::copy_of(
         pixels,

@@ -161,6 +161,26 @@ impl Scene {
             })
     }
 
+    /// Scheduling look-ahead may certify idle only against the live
+    /// history owned by this exact bound output, not a replaced connector
+    /// with the same name. A busy or unknown tracker is not idle proof.
+    pub(crate) fn try_has_owned_damage(
+        &self,
+        context: &OutputRenderContext,
+        scope: u64,
+    ) -> Option<bool> {
+        let trackers = self.damage_trackers.try_borrow().ok()?;
+        let tracker = trackers.get(&context.output_id)?;
+        (tracker.scope() == scope).then(|| {
+            tracker.output_has_damage(
+                &self.root,
+                self.viewport_for(context),
+                context.scale,
+                context.transform,
+            )
+        })
+    }
+
     /// An accepted direct-scanout frame has no Scene::render call, but it
     /// still observes and covers the output's scene damage. The host must
     /// separately invalidate its EGL target when leaving direct scanout.
@@ -218,8 +238,7 @@ impl Scene {
         }
     }
 
-    fn render_tree_and_finish(&self, renderer: &mut dyn Renderer) {
-        self.paint_tree(renderer);
+    fn finish_tree(&self, renderer: &mut dyn Renderer) {
         let viewport = self.viewport_for(renderer.state().output_context());
         if let Some(submission) = &mut renderer.state_mut().presentation_submission {
             remove_occluded_presentation_in_viewport(&self.root, viewport, submission);
@@ -233,7 +252,8 @@ impl Scene {
     /// history nor drops retained scene nodes. Renderer owns frame submission.
     pub fn render(&self, renderer: &mut dyn Renderer) {
         if renderer.state().capturing {
-            self.render_tree_and_finish(renderer);
+            self.paint_tree(renderer);
+            self.finish_tree(renderer);
             return;
         }
         let context = renderer.state().output_context().clone();
@@ -271,7 +291,8 @@ impl Scene {
             && !state.suppress_window_outlines
             && !state.color_managed())
         .then_some(&*renderer);
-        let (damage, samples, scope, kept) = {
+        let mutations = Node::mutations();
+        let ((damage, body_coverage), samples, scope, kept) = {
             let mut trackers = self.damage_trackers.borrow_mut();
             let tracker = trackers.entry(context.output_id.clone()).or_default();
             let viewport = self.viewport_for(&context);
@@ -306,6 +327,29 @@ impl Scene {
         };
         renderer.prepare_scene_damage(&damage, &samples, sparse);
         let mut pass = BackdropPass::new(renderer, scope, &kept);
-        self.render_tree_and_finish(pass.renderer());
+        // Use the backend's actual repair bounds, not planned damage: EGL
+        // may need age/debt repair, and Vulkan currently repaints everything.
+        // Sparse scissor gaps inside this bounding clip remain conservative.
+        if Node::mutations() == mutations {
+            let clip = pass.renderer().state().paint_clip;
+            pass.set_culled_bodies(
+                body_coverage
+                    .into_iter()
+                    .filter_map(|proof| {
+                        clip.map_or(proof.uncovered.is_empty(), |clip| {
+                            !proof.uncovered.intersects_rect(clip)
+                        })
+                        .then_some((proof.id, proof.bounds))
+                    })
+                    .collect(),
+            );
+        }
+        self.paint_tree(pass.renderer());
+        // No incomplete image may escape if a source callback unexpectedly
+        // mutates the scene after a lower paint has already been skipped.
+        if pass.used_body_culling() && Node::mutations() != mutations {
+            pass.renderer().fail_frame();
+        }
+        self.finish_tree(pass.renderer());
     }
 }

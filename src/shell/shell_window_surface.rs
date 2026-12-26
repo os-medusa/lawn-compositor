@@ -69,8 +69,24 @@ impl ShellBuffer {
 #[derive(Clone, Copy)]
 pub(super) enum PanelFrameEvent {
     Schedule,
+    BoundsChanged,
     Cancel,
     Retire,
+}
+/// Borrow the actual source geometry/visibility even while the outer
+/// ShellWindowSurface wrapper is held mutably by show/resize/placement.
+/// This is a weak reference to its existing state, not a geometry cache.
+pub(super) struct PanelFrameSource(Weak<ShellWindowState>);
+impl PanelFrameSource {
+    pub(super) fn shown(&self) -> bool {
+        self.0.upgrade().is_some_and(|state| state.shown.get())
+    }
+    pub(super) fn drawn_bounds(&self) -> Rect {
+        self.0
+            .upgrade()
+            .filter(|state| state.shown.get())
+            .map_or_else(Rect::default, |state| state.drawn_bounds())
+    }
 }
 struct ShellWindowState {
     surface: SurfaceId,
@@ -132,7 +148,26 @@ impl ShellWindowState {
         }));
         state
     }
+    fn drawn_bounds(&self) -> Rect {
+        self.observed
+            .try_borrow()
+            .ok()
+            .and_then(|observed| observed.as_ref().and_then(|(window, _)| window.upgrade()))
+            .map_or_else(
+                || Rect::from_origin_size(self.position.get(), self.size.get()),
+                |window| {
+                    let offset = window.presentation_offset();
+                    window.bounds().translated(offset.x, offset.y)
+                },
+            )
+    }
+    fn notify_panel_bounds_changed(&self) {
+        if self.shown.get() {
+            self.panel_frames.emit(PanelFrameEvent::BoundsChanged);
+        }
+    }
     fn notify_host_changed(&self) {
+        self.notify_panel_bounds_changed();
         self.host_changed.emit(());
     }
     fn schedule_panel_frame(&self) {
@@ -298,6 +333,9 @@ impl ShellWindowState {
 }
 
 impl WindowObserver for ShellWindowState {
+    fn on_window_bounds_changed(&self, _: &mut SurfaceHierarchy, _: &Window, _: Rect) {
+        self.notify_panel_bounds_changed();
+    }
     fn on_window_activation_changed(
         &self,
         _: &mut SurfaceHierarchy,
@@ -507,6 +545,9 @@ impl ShellWindowSurface {
             .is_some_and(|owner| Rc::ptr_eq(&owner, seat))
     }
 
+    pub(super) fn panel_frame_source(&self) -> PanelFrameSource {
+        PanelFrameSource(Rc::downgrade(&self.state))
+    }
     /// One compositor panel producer per actual ShellWindow, in the same
     /// SurfaceDispatcher. A second component cannot claim the same window.
     pub(super) fn connect_panel_frames(

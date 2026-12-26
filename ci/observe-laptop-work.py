@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Optional, unprivileged laptop RC observation. No configuration or workload changes."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import subprocess
+import sys
+import time
+import unittest
+
+output_record = runpy.run_path(str(Path(__file__).with_name("vm-output-stats.py")))["output_record"]
+SERVICE = "org.cutefish.WindowDebug1"
+OBJECT = "/org/cutefish/WindowDebug1"
+BUS = "org.freedesktop.DBus"
+BUS_OBJECT = "/org/freedesktop/DBus"
+# Actual existing per-head OutputStatistics. Upload work is not per-head in
+# this renderer; no cumulative upload calls/bytes are exposed by this wire.
+COUNTERS = (
+    "duration-ms", "renders", "KMS-commits", "normal-commits", "unique-completions",
+    "requests", "coalesced", "skipped", "missed-slots", "late-demand", "failures",
+    "stale-completions", "direct-scanout-frames", "overlay-frames", "plane-test-failures",
+    "scanout-import-failures", "plan-idle", "plan-callback-only", "plan-present",
+    "plan-force-upgrade", "plan-callback-fallback", "plan-scene-damage", "plan-feedback",
+    "plan-producer", "plan-capture", "queued-accepted", "timed-draws",
+    "demand-probes", "demand-suppressed", "demand-conservative",
+)
+GAUGES = ("pending-current", "pending-limit", "pending-high-water")
+CONDITION_KEYS = {"workload_id", "outputs", "brightness", "power_profile", "power_source",
+                  "warmup_seconds", "color_mode", "background"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    with Path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def bus_call(destination, path, interface, method, *args):
+    return subprocess.check_output(["busctl", "--user", "--full", "call", destination,
+                                    path, interface, method, *args], text=True, timeout=10)
+
+
+def owner_identity():
+    # Pin one exact running compositor service owner. PID/unique bus name are
+    # ephemeral private checks only, not written to evidence. Read its running
+    # executable hash as the same ordinary user; never inspect its arguments.
+    owner = shlex.split(bus_call(BUS, BUS_OBJECT, BUS, "GetNameOwner", "s", SERVICE))
+    require(len(owner) == 2 and owner[0] == "s" and owner[1].startswith(":"), "no exact service owner")
+    pid = shlex.split(bus_call(BUS, BUS_OBJECT, BUS, "GetConnectionUnixProcessID", "s", owner[1]))
+    require(len(pid) == 2 and pid[0] == "u" and pid[1].isascii() and pid[1].isdecimal(), "no exact service process")
+    return owner[1], pid[1], digest(f"/proc/{int(pid[1])}/exe")
+
+
+def parse_stats(reply):
+    fields = shlex.split(reply)
+    require(len(fields) > 2 and fields[0] == "as" and fields[1].isascii()
+            and fields[1].isdecimal() and int(fields[1]) == len(fields)-2, "expected nonempty output array")
+    outputs = {}
+    for row in fields[2:]:
+        name, values = output_record(row, COUNTERS+GAUGES)
+        require(name not in outputs, "duplicate output identity")
+        record = dict(zip(COUNTERS+GAUGES, values))
+        tokens = shlex.split(row)[3:]
+        for key in ("refresh-Hz", "pacing-Hz"):
+            require(tokens.count(key) == 1 and tokens.index(key)+1 < len(tokens), f"missing {key}")
+            value = float(tokens[tokens.index(key)+1])
+            require(math.isfinite(value) and value > 0, f"invalid {key}")
+            record[key] = value
+        outputs[name] = record
+    return outputs
+
+
+def verify_conditions(value):
+    require(isinstance(value, dict) and set(value) == CONDITION_KEYS, "use exact conditions JSON schema in docs")
+    for key in CONDITION_KEYS-{"outputs", "warmup_seconds"}:
+        require(isinstance(value[key], str) and value[key].strip(), f"missing operator condition {key}")
+    require(value["color_mode"] == "SDR" and value["power_source"] in ("AC", "battery"), "use matching SDR and AC/battery conditions")
+    require(type(value["warmup_seconds"]) is int and value["warmup_seconds"] >= 60, "minimum 60-second warm-up")
+    require(isinstance(value["outputs"], dict) and value["outputs"], "record actual output modes")
+    for name, row in value["outputs"].items():
+        require(isinstance(name, str) and name and isinstance(row, dict)
+                and set(row) == {"mode", "scale", "refresh_hz"}, "invalid operator output mode")
+        require(isinstance(row["mode"], str) and row["mode"], "record output resolution")
+        for key in ("scale", "refresh_hz"):
+            require(type(row[key]) in (int,float) and math.isfinite(row[key]) and row[key] > 0, f"invalid operator {key}")
+
+
+def integer_file(path):
+    value = path.read_text().strip()
+    require(value.isascii() and value.isdecimal(), f"invalid {path.name} counter")
+    return int(value)
+
+
+def battery_sample(root=Path("/sys/class/power_supply"), stamp=None):
+    """Only real energy_now in micro-watt-hours, never charge or GPU busy proxies."""
+    result = {"monotonic_ns": time.monotonic_ns() if stamp is None else stamp, "batteries": {}}
+    for entry in sorted(root.iterdir()):
+        kind = (entry / "type").read_text().strip()
+        if kind != "Battery":
+            if (entry / "online").is_file():
+                require(integer_file(entry / "online") == 0, "external power supply online")
+            continue
+        if (entry / "present").is_file() and integer_file(entry / "present") == 0:
+            continue
+        require((entry / "status").read_text().strip() == "Discharging", "battery not discharging")
+        energy = integer_file(entry / "energy_now")
+        require(energy > 0, "battery has no positive energy_now reading")
+        full = integer_file(entry / "energy_full") if (entry / "energy_full").is_file() else None
+        require(full is None or (0 < energy <= full), "inconsistent battery energy calibration")
+        result["batteries"][entry.name] = {"energy_now_uWh": energy, "energy_full_uWh": full}
+    require(result["batteries"], "no present discharging battery energy_now counter")
+    return result
+
+
+def battery_result(samples):
+    require(len(samples) >= 2, "need start and end energy_now samples")
+    first, last = samples[0], samples[-1]
+    elapsed_ns = last["monotonic_ns"] - first["monotonic_ns"]
+    require(elapsed_ns > 0, "invalid battery sample interval")
+    for old, new in zip(samples, samples[1:]):
+        require(new["monotonic_ns"] > old["monotonic_ns"], "battery clock discontinuity")
+        require(old["batteries"].keys() == new["batteries"].keys(), "battery set changed")
+        for name, b in old["batteries"].items():
+            a = new["batteries"][name]
+            require(a["energy_full_uWh"] == b["energy_full_uWh"], "battery calibration changed")
+            require(a["energy_now_uWh"] <= b["energy_now_uWh"], "energy counter increased during discharge")
+    total = lambda sample: sum(b["energy_now_uWh"] for b in sample["batteries"].values())
+    used = total(first) - total(last)
+    require(used > 0, "energy_now resolution insufficient; do not report zero watts")
+    return {"evidence": "whole-system battery energy decrease, not GPU power",
+            "discharged_uWh": used, "elapsed_seconds": elapsed_ns/1e9,
+            "average_battery_discharge_W": used * 3600 * 1000 / elapsed_ns,
+            "sample_count": len(samples)}
+
+
+def observed_settings():
+    # Only ordinary readable state. Missing sysfs backlight/platform fields do
+    # not justify write access; operator's matched declarations still required.
+    backlights = {}
+    for p in sorted(Path("/sys/class/backlight").glob("*")):
+        try:
+            backlights[p.name] = {"actual": integer_file(p/"actual_brightness"),
+                                  "max": integer_file(p/"max_brightness")}
+        except (OSError, ValueError):
+            continue
+    profile = Path("/sys/firmware/acpi/platform_profile")
+    try:
+        value = profile.read_text().strip()
+    except OSError:
+        value = None
+    return {"backlight": backlights, "platform_profile": value}
+
+
+def work_delta(before, after, conditions, scenario, backend):
+    require(before.keys() == after.keys() == conditions["outputs"].keys(), "output topology changed or differs from declaration")
+    outputs = {}
+    for name in sorted(before):
+        a, b = before[name], after[name]
+        nominal = conditions["outputs"][name]["refresh_hz"]
+        require(abs(a["refresh-Hz"]-b["refresh-Hz"]) <= 0.02 and abs(a["refresh-Hz"]-nominal) <= 0.2,
+                f"{name}: unmatched or changed physical refresh")
+        delta = {key: b[key]-a[key] for key in COUNTERS}
+        require(delta["duration-ms"] > 0 and min(delta.values()) >= 0, f"{name}: output/counter reset")
+        if scenario == "composited":
+            require(delta["direct-scanout-frames"] == delta["overlay-frames"] == 0,
+                    f"{name}: forced-composited route not isolated")
+        if backend == "vulkan":
+            # Current Vulkan native route deliberately does not admit unsafe
+            # scanout/promotion; never enable it for the energy observation.
+            require(delta["direct-scanout-frames"] == delta["overlay-frames"] == 0,
+                    f"{name}: unexpected Vulkan direct/overlay route")
+        outputs[name] = {"delta": delta, "before_gauges": {key:a[key] for key in GAUGES},
+                         "after_gauges": {key:b[key] for key in GAUGES},
+                         "refresh_hz": a["refresh-Hz"], "pacing_hz": [a["pacing-Hz"], b["pacing-Hz"]]}
+    if scenario != "idle":
+        require(any(o["delta"]["unique-completions"] > 0 for o in outputs.values()), "active workload made no actual display completion progress")
+    return outputs
+
+
+def record(args):
+    require(os.geteuid() != 0, "run as the logged-in ordinary Lawn session user, never root")
+    require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha) is not None, "exact source SHA required")
+    for value in (args.package_sha256,args.binary_sha256):
+        require(re.fullmatch(r"[0-9a-f]{64}",value) is not None, "exact package and executable SHA256 required")
+    require(args.seconds >= 60, "measure at least 60 seconds; prefer 180+ seconds")
+    require(not args.output.exists(), "fresh observation file required")
+    conditions = json.loads(args.conditions.read_text())
+    verify_conditions(conditions)
+    require(not args.battery or conditions["power_source"] == "battery", "battery observation requires discharging session")
+    owner = owner_identity()
+    require(owner[2] == args.binary_sha256, "running compositor executable differs from expected release")
+    settings = observed_settings()
+    before = parse_stats(bus_call(owner[0], OBJECT, SERVICE, "OutputStats"))
+    start = time.monotonic_ns()
+    samples, battery_error = [], None
+    def sample_battery():
+        nonlocal battery_error
+        if args.battery and battery_error is None:
+            try:
+                samples.append(battery_sample())
+            except (OSError, ValueError) as error:
+                battery_error = str(error)
+    sample_battery()
+    deadline = start + args.seconds * 1_000_000_000
+    while (remaining := deadline-time.monotonic_ns()) > 0:
+        time.sleep(min(15, remaining/1e9))
+        sample_battery()
+    after = parse_stats(bus_call(owner[0], OBJECT, SERVICE, "OutputStats"))
+    end = time.monotonic_ns()
+    observed_after = observed_settings()
+    same_owner = owner == owner_identity()
+    observation = {"schema": 1, "source_sha": args.source_sha, "package_sha256": args.package_sha256,
+                   "running_executable_sha256": owner[2], "operator_renderer": args.backend,
+                   "scenario": args.scenario, "requested_seconds": args.seconds,
+                   "elapsed_seconds": (end-start)/1e9, "conditions":conditions,
+                   "settings_before":settings,"settings_after":observed_after,
+                   "output_stats_before":before,"output_stats_after":after,
+                   "upload_telemetry": "N/A: no cumulative uploads in OutputStats; use actual software upload fixtures",
+                   "battery": None, "battery_unavailable": battery_error if args.battery else "not requested"}
+    if args.battery:
+        observation["battery_samples"] = samples
+    if args.battery and battery_error is None:
+        try:
+            observation["battery"] = battery_result(samples)
+        except ValueError as error:
+            observation["battery_unavailable"] = str(error)
+    try:
+        require(same_owner, "compositor service/executable changed during observation")
+        require(settings == observed_after, "observed brightness/platform settings changed")
+        observation["per_output_work"] = work_delta(before,after,conditions,args.scenario,args.backend)
+        observation["valid"] = True
+    except ValueError as error:
+        observation["valid"] = False
+        observation["invalid_reason"] = str(error)
+    with args.output.open("x") as f:
+        json.dump(observation,f,sort_keys=True,indent=2); f.write("\n")
+    require(observation["valid"], observation.get("invalid_reason"))
+    print("Observation saved; backend label operator-selected, no GPU wattage estimate")
+
+
+def pair(gles,vulkan):
+    require(gles.get("valid") and vulkan.get("valid"), "both observations must be valid")
+    verify_conditions(gles["conditions"]); verify_conditions(vulkan["conditions"])
+    for observation in (gles, vulkan):
+        require(observation["settings_before"] == observation["settings_after"], "observed settings changed within interval")
+        require(type(observation["elapsed_seconds"]) in (int,float)
+                and math.isfinite(observation["elapsed_seconds"])
+                and observation["elapsed_seconds"] > 0, "invalid observation duration")
+    require(gles["operator_renderer"] == "gles" and vulkan["operator_renderer"] == "vulkan", "expected GLES then Vulkan observations")
+    for key in ("schema","source_sha","package_sha256","running_executable_sha256","scenario","requested_seconds","conditions","settings_before","settings_after"):
+        require(gles[key] == vulkan[key], f"unmatched pair condition: {key}")
+    require(abs(gles["elapsed_seconds"]-vulkan["elapsed_seconds"]) <= 0.02*gles["requested_seconds"], "unmatched measured durations; repeat pair")
+    work = {}
+    for profile,row in (("gles",gles),("vulkan",vulkan)):
+        work[profile] = work_delta(row["output_stats_before"], row["output_stats_after"], row["conditions"],row["scenario"],profile)
+    for name in work["gles"]:
+        require(abs(work["gles"][name]["refresh_hz"]-work["vulkan"][name]["refresh_hz"]) <= 0.02, "unmatched actual output refresh")
+    result = {"scenario":gles["scenario"],"source_sha":gles["source_sha"],"per_output_work":work,
+              "elapsed_seconds":{"gles":gles["elapsed_seconds"],"vulkan":vulkan["elapsed_seconds"]},
+              "upload_telemetry":gles["upload_telemetry"],"battery":None,
+              "interpretation":"work counts and whole-system battery only; route differences may explain fullscreen results, not intrinsic GPU API energy"}
+    if gles["battery"] is not None and vulkan["battery"] is not None:
+        # Recompute from the recorded actual discharging readings, not a CPU/GPU
+        # busy percentage or a standalone reported average.
+        result["battery"]={"gles":battery_result(gles["battery_samples"]),"vulkan":battery_result(vulkan["battery_samples"])}
+    return result
+
+
+class MetadataTests(unittest.TestCase):
+    """Synthetic battery-format fixtures only; not measurements."""
+    def test_valid_discharge_formula_and_reject_invalid(self):
+        def sample(t,energy):
+            return {"monotonic_ns":t,"batteries":{"BAT0":{"energy_now_uWh":energy,"energy_full_uWh":10000000}}}
+        before=sample(1,9000000); after=sample(3600000001,8999000)
+        self.assertEqual(battery_result([before,after])["average_battery_discharge_W"],1)
+        for invalid in ([before,before],[before,sample(3600000001,9000000)],[before,sample(3600000001,9001000)]):
+            with self.assertRaises(ValueError): battery_result(invalid)
+        after["batteries"]["BAT0"]["energy_full_uWh"]-=1
+        with self.assertRaises(ValueError): battery_result([before,after])
+
+    def test_battery_counter_requires_energy_and_discharge(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); b=root/"BAT0";b.mkdir()
+            for name,value in {"type":"Battery","present":"1","status":"Charging","charge_now":"123","energy_now":"500","energy_full":"1000"}.items():
+                (b/name).write_text(value)
+            with self.assertRaises(ValueError): battery_sample(root,1)
+            (b/"status").write_text("Discharging")
+            self.assertEqual(battery_sample(root,1)["batteries"]["BAT0"]["energy_now_uWh"],500)
+            ac=root/"AC";ac.mkdir();(ac/"type").write_text("Mains");(ac/"online").write_text("1")
+            with self.assertRaises(ValueError): battery_sample(root,1)
+            (ac/"online").write_text("0");(b/"energy_now").unlink()
+            with self.assertRaises(OSError): battery_sample(root,1)
+
+    def test_output_route_and_missing_counters(self):
+        state=dict.fromkeys(COUNTERS+GAUGES,0);state.update({"refresh-Hz":60.0,"pacing-Hz":60.0})
+        old={"eDP-1":state}; after={"eDP-1":state|{"duration-ms":1000,"KMS-commits":1,"unique-completions":1,"direct-scanout-frames":1}}
+        conditions={"outputs":{"eDP-1":{"refresh_hz":60}}}
+        self.assertEqual(work_delta(old,after,conditions,"fullscreen","gles")["eDP-1"]["delta"]["direct-scanout-frames"],1)
+        with self.assertRaises(ValueError): work_delta(old,after,conditions,"composited","gles")
+        with self.assertRaises(ValueError): work_delta(old,after,conditions,"fullscreen","vulkan")
+        with self.assertRaises(ValueError): parse_stats('as 1 "Output scheduling eDP-1 duration-ms 10"')
+
+    def test_pair_requires_matched_declared_and_observed_conditions(self):
+        # Synthetic parser records only, not assertion of a real power test.
+        conditions = {"workload_id":"fixture", "outputs":{"eDP-1":{"mode":"1x1","scale":1,"refresh_hz":60}},
+                      "brightness":"fixture", "power_profile":"balanced", "power_source":"AC",
+                      "warmup_seconds":60,"color_mode":"SDR","background":"fixture"}
+        old = dict.fromkeys(COUNTERS+GAUGES,0) | {"refresh-Hz":60.0,"pacing-Hz":60.0}
+        def sample(backend):
+            return {"valid":True,"schema":1,"source_sha":"a"*40,"package_sha256":"b"*64,
+                    "running_executable_sha256":"c"*64,"scenario":"fullscreen","requested_seconds":180,
+                    "elapsed_seconds":180.0,"conditions":conditions,"settings_before":{},"settings_after":{},
+                    "operator_renderer":backend,"output_stats_before":{"eDP-1":old},
+                    "output_stats_after":{"eDP-1":old|{"duration-ms":180000,"KMS-commits":1,"unique-completions":1,
+                    "direct-scanout-frames":int(backend=="gles")}},"upload_telemetry":"fixture N/A","battery":None}
+        g,v=sample("gles"),sample("vulkan")
+        result=pair(g,v)
+        self.assertIsNone(result["battery"])
+        self.assertEqual(result["per_output_work"]["gles"]["eDP-1"]["delta"]["direct-scanout-frames"],1)
+        for altered in (v|{"running_executable_sha256":"d"*64},v|{"conditions":conditions|{"brightness":"different"}},v|{"elapsed_seconds":200.0}):
+            with self.assertRaises(ValueError): pair(g,altered)
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        unittest.main(argv=[sys.argv[0]])
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(dest="command",required=True)
+    sample=sub.add_parser("record")
+    for key in ("source-sha","package-sha256","binary-sha256"):
+        sample.add_argument("--"+key,required=True)
+    sample.add_argument("--backend",choices=("gles","vulkan"),required=True)
+    sample.add_argument("--scenario",choices=("idle","composited","fullscreen"),required=True)
+    sample.add_argument("--seconds",type=int,default=180)
+    sample.add_argument("--conditions",type=Path,required=True)
+    sample.add_argument("--output",type=Path,required=True)
+    sample.add_argument("--battery",action="store_true")
+    compare=sub.add_parser("compare");compare.add_argument("gles",type=Path);compare.add_argument("vulkan",type=Path)
+    args=p.parse_args()
+    try:
+        if args.command == "record": record(args)
+        else: print(json.dumps(pair(json.loads(args.gles.read_text()),json.loads(args.vulkan.read_text())),sort_keys=True,indent=2))
+    except (OSError,ValueError,subprocess.SubprocessError,KeyError) as error:
+        sys.exit(f"LAPTOP_OBSERVATION_UNAVAILABLE: {error}")
+
+if __name__ == "__main__": main()

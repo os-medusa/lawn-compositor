@@ -465,21 +465,22 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
         } else {
             OutputColorMode::Sdr
         };
-        if needs_renderer_prepare {
-            let mut context = OutputRenderContext {
-                output_id: model.name.clone(),
-                logical_viewport: Rect::from(model.pixel_size),
-                native_target_size: model.pixel_size,
-                frame: req.frame,
-                color_mode: mode,
-                ..Default::default()
-            };
-            if color.hdr_active {
-                context.peak_luminance = color.peak_luminance;
-                context.reference_white = color.reference_white;
-            }
-            renderer.set_output_context(context);
+        // A recording renderer snapshots viewport origin, transform and
+        // native content when acquiring its target. Supply the authoritative
+        // geometry before begin, not a temporary pixel-local viewport later
+        // replaced by prepare_renderer_with_content. Reset it on every
+        // retry as well: the same renderer can serve another head.
+        let mut context = color.context(&model, binding.attempt_frame_token(req.frame));
+        if !needs_renderer_prepare {
+            // The original first prepare selects managed scene content
+            // after acquiring the target. A prepared retry already has
+            // that source state and must restore it with the actual token.
+            context.has_hdr_content = color.experimental_hdr_enabled
+                && self
+                    .scene
+                    .has_color_managed_content(context.logical_viewport);
         }
+        renderer.set_output_context(context);
         if !self.target.begin(&mut renderer) {
             return None;
         }
@@ -710,6 +711,24 @@ impl<R: NativeFrameRenderer> OutputDrawHost for SceneOutputDrawHost<R> {
     fn plan_frame(&mut self, sample_time: i64) -> super::frame_plan::FramePlan {
         self.last_attempt_failed = false;
         SceneOutputDrawHost::plan_frame(self, sample_time)
+    }
+    fn pending_frame_demand(&self) -> Option<super::frame_plan::FrameDemand> {
+        let binding = self.binding.try_borrow().ok()?.clone()?;
+        binding.pending_frame_demand(
+            &self.scene,
+            |viewport| {
+                self.callbacks
+                    .producer_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending(viewport))
+            },
+            |name| {
+                self.callbacks
+                    .capture_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending(name))
+            },
+        )
     }
     fn dispatch_callbacks_only(&mut self, sample_time: i64) -> bool {
         SceneOutputDrawHost::dispatch_callbacks_only(self, sample_time)

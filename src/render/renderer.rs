@@ -23,7 +23,7 @@ use lawn_toolkit::{
 };
 use std::{
     cell::Cell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     rc::{Rc, Weak},
     sync::Mutex,
 };
@@ -143,6 +143,16 @@ pub struct AnimationSnapshot {
 pub type TextureSet = Vec<Option<Rc<dyn Texture>>>;
 pub const TEXTURE_CACHE_LIMIT: usize = 16;
 
+/// Ephemeral current-output paint proof. Not a visibility decision, and not
+/// usable by snapshots/captures or another framebuffer/clip/pass.
+struct CulledBodies {
+    scope: u64,
+    context: OutputRenderContext,
+    clip: Option<Rect>,
+    bodies: BTreeMap<u64, Rect>,
+    used: Cell<bool>,
+}
+
 pub struct RenderState {
     identity: Rc<()>,
     output_context: OutputRenderContext,
@@ -153,6 +163,7 @@ pub struct RenderState {
     texture_cache_misses: u64,
     pub presentation_submission: Option<PresentationSubmission>,
     pub paint_clip: Option<Rect>,
+    culled_bodies: Option<CulledBodies>,
     /// Complete compositor-owned credential panel painted on this target.
     pub auth_ui_painted: bool,
     pub suppress_window_outlines: bool,
@@ -178,6 +189,7 @@ impl Default for RenderState {
             texture_cache_misses: 0,
             presentation_submission: None,
             paint_clip: None,
+            culled_bodies: None,
             auth_ui_painted: false,
             suppress_window_outlines: false,
             suppress_background_blur: false,
@@ -236,6 +248,28 @@ impl RenderState {
     }
     pub fn draws_into(&self, logical: Rect) -> bool {
         self.paint_clip.is_none_or(|clip| clip.intersects(logical))
+    }
+    pub(crate) fn body_culled(&self, id: u64, bounds: Rect) -> bool {
+        let Some(proof) = &self.culled_bodies else {
+            return false;
+        };
+        let culled = !self.capturing
+            && proof.scope == self.backdrop_scope
+            && proof.context == self.output_context
+            && proof.clip == self.paint_clip
+            && self.raster_scale == proof.context.scale
+            && self.rounded_clips.is_empty()
+            && self.opacity_scale == 1.0
+            && !self.overwrite_opaque
+            && self.window_corners.is_none()
+            && !self.reveal_hidden_surfaces
+            && !self.suppress_background_blur
+            && !self.suppress_window_outlines
+            && proof.bodies.get(&id) == Some(&bounds);
+        if culled {
+            proof.used.set(true);
+        }
+        culled
     }
     fn origin(&self) -> PointF {
         let p = self.output_context.logical_viewport.top_left();
@@ -636,20 +670,49 @@ pub trait TextureUploader {
 pub struct BackdropPass<'a> {
     renderer: &'a mut dyn Renderer,
     saved: u64,
+    saved_cull: Option<CulledBodies>,
 }
 impl<'a> BackdropPass<'a> {
     pub fn new(renderer: &'a mut dyn Renderer, scope: u64, kept: &[KeptBackdrop]) -> Self {
-        let saved = std::mem::replace(&mut renderer.state_mut().backdrop_scope, scope);
-        let pass = Self { renderer, saved };
+        let state = renderer.state_mut();
+        let saved = std::mem::replace(&mut state.backdrop_scope, scope);
+        let saved_cull = state.culled_bodies.take();
+        let pass = Self {
+            renderer,
+            saved,
+            saved_cull,
+        };
         pass.renderer.begin_backdrop_pass(scope, kept);
         pass
     }
     pub fn renderer(&mut self) -> &mut dyn Renderer {
         &mut *self.renderer
     }
+    pub(crate) fn set_culled_bodies(&mut self, bodies: BTreeMap<u64, Rect>) {
+        if bodies.is_empty() {
+            return;
+        }
+        let state = self.renderer.state_mut();
+        state.culled_bodies = Some(CulledBodies {
+            scope: state.backdrop_scope,
+            context: state.output_context.clone(),
+            clip: state.paint_clip,
+            bodies,
+            used: Cell::new(false),
+        });
+    }
+    pub(crate) fn used_body_culling(&self) -> bool {
+        self.renderer
+            .state()
+            .culled_bodies
+            .as_ref()
+            .is_some_and(|proof| proof.used.get())
+    }
 }
 impl Drop for BackdropPass<'_> {
     fn drop(&mut self) {
-        self.renderer.state_mut().backdrop_scope = self.saved;
+        let state = self.renderer.state_mut();
+        state.backdrop_scope = self.saved;
+        state.culled_bodies = self.saved_cull.take();
     }
 }

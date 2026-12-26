@@ -55,8 +55,8 @@ pub trait WindowRendererHost {
 }
 
 /// Original pending queue, current pass and previous pass. No independent
-/// timers: the compositor's output frame drives production of all scheduled
-/// windows, regardless of which output requested the frame.
+/// timers: the compositor's output frame drives the actual intersecting
+/// scheduled windows on the shared renderer/texture owner.
 #[derive(Debug, Default)]
 pub struct WindowRenderer {
     scheduled: Vec<ShellWindowId>,
@@ -71,11 +71,10 @@ impl WindowRenderer {
     }
 
     pub fn schedule_render<H: WindowRendererHost>(&mut self, host: &mut H, window: ShellWindowId) {
-        if !self.is_scheduled(window) {
+        if !self.is_scheduled(window) && !self.pass.contains(&window) {
             self.scheduled.push(window);
+            host.schedule_repaint();
         }
-        // As in Cutefish, even a duplicate is a repaint request.
-        host.schedule_repaint();
     }
 
     pub fn cancel(&mut self, window: ShellWindowId) {
@@ -115,13 +114,49 @@ impl WindowRenderer {
         host: &mut H,
         renderer: &mut H::Renderer,
     ) {
+        self.produce_matching(host, renderer, None);
+    }
+
+    /// The native common renderer supplies the actual logical output
+    /// viewport. Shared producer identities spanning several outputs render
+    /// once; disjoint pending work waits for its own output's demand.
+    pub fn produce_content_for_viewport<H: WindowRendererHost>(
+        &mut self,
+        host: &mut H,
+        renderer: &mut H::Renderer,
+        viewport: Rect,
+    ) {
+        self.produce_matching(host, renderer, Some(viewport));
+    }
+
+    fn produce_matching<H: WindowRendererHost>(
+        &mut self,
+        host: &mut H,
+        renderer: &mut H::Renderer,
+        viewport: Option<Rect>,
+    ) {
         if self.scheduled.is_empty() {
             return;
         }
-
-        // Every scheduled window renders, whichever output's frame this is:
-        // the outputs share the textures.
-        std::mem::swap(&mut self.pass, &mut self.scheduled);
+        let eligible = |host: &H, window| {
+            viewport.is_none_or(|viewport| host.drawn_bounds(window).intersects(viewport))
+        };
+        if viewport.is_none() {
+            // Explicit whole-source pass (legacy ContentProducer seam).
+            std::mem::swap(&mut self.pass, &mut self.scheduled);
+        } else {
+            let mut i = 0;
+            while i < self.scheduled.len() {
+                if eligible(host, self.scheduled[i]) {
+                    self.pass.push(self.scheduled.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.pass.is_empty() {
+            return;
+        }
         self.last_pass.clear();
         let frame_time_ms = H::frame_time_ms(renderer);
         let frame_time_ns = if frame_time_ms >= 0.0 {
@@ -135,6 +170,14 @@ impl WindowRenderer {
                 // Taken out first: rendering may destroy or hide any window
                 // of the pass.
                 let window = self.pass.remove(0);
+                // A preceding source frame can move the next window to a
+                // different output. Leave its exact pending identity queued.
+                if !eligible(host, window) {
+                    if !self.scheduled.contains(&window) {
+                        self.scheduled.push(window);
+                    }
+                    continue;
+                }
                 self.last_pass.push(window);
                 host.produce_frame(self, renderer, window, frame_time_ns);
 
@@ -144,7 +187,7 @@ impl WindowRenderer {
                 let mut i = 0;
                 while i < self.scheduled.len() {
                     let pending = self.scheduled[i];
-                    if self.last_pass.contains(&pending) {
+                    if self.last_pass.contains(&pending) || !eligible(host, pending) {
                         i += 1;
                         continue;
                     }

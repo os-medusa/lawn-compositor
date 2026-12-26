@@ -141,6 +141,22 @@ impl Draw {
             _target: target,
         }
     }
+    // These texture witnesses draw into a 2x2 pbuffer. Supply the actual
+    // logical output viewport to the producer, then restore the local pixel
+    // sampling context (the production OutputFrameBinding supplies it).
+    fn produce_in_viewport<T>(
+        &mut self,
+        viewport: Rect,
+        produce: impl FnOnce(&mut EglRenderer) -> T,
+    ) -> T {
+        let previous = self.renderer.state().output_context().clone();
+        let mut context = previous.clone();
+        context.logical_viewport = viewport;
+        self.renderer.set_output_context(context);
+        let result = produce(&mut self.renderer);
+        self.renderer.set_output_context(previous);
+        result
+    }
     fn draw(&mut self, texture: &dyn lawn_compositor::render::texture::Texture) {
         self.renderer.clear(Color::default());
         self.renderer
@@ -533,7 +549,11 @@ fn native_panel_scheduler_batches_all_windows_and_render_induced_changes() {
     // Both were shown before attaching the real producers. Source show
     // requires their first pass regardless of the Toolkit request latch.
     dispatcher
-        .mutate(|t| callbacks.produce_content.as_ref().unwrap()(t, &mut draw.renderer))
+        .mutate(|t| {
+            draw.produce_in_viewport(Rect::new(0, 0, 10, 2), |renderer| {
+                callbacks.produce_content.as_ref().unwrap()(t, renderer)
+            })
+        })
         .unwrap();
     assert_eq!((starts.get(), ends.get()), (1, 1));
     assert!(!callbacks.producer_pending.as_ref().unwrap()(Rect::new(
@@ -549,7 +569,9 @@ fn native_panel_scheduler_batches_all_windows_and_render_induced_changes() {
     )));
     dispatcher
         .mutate(|t| {
-            callbacks.produce_content.as_ref().unwrap()(t, &mut draw.renderer);
+            draw.produce_in_viewport(Rect::new(0, 0, 10, 2), |renderer| {
+                callbacks.produce_content.as_ref().unwrap()(t, renderer)
+            });
             for (index, window) in windows.iter().enumerate() {
                 let id = window.borrow().surface();
                 let buffer = t.surface(id).unwrap().buffer().unwrap();
@@ -882,7 +904,7 @@ fn actual_vulkan_native_panel_callbacks_share_source_pass_and_textures() {
             }),
         },
     );
-    // Two output callback configurations, one native renderer owner.
+    // Two mirror destinations share one logical viewport/renderer owner.
     let mut first_output = SceneDrawCallbacks::<VulkanRenderer>::default();
     let mut second_output = SceneDrawCallbacks::<VulkanRenderer>::default();
     runtime.attach_callbacks(&mut first_output);
@@ -979,15 +1001,15 @@ fn actual_vulkan_native_panel_callbacks_share_source_pass_and_textures() {
         textures
     };
 
-    // Only the first native output asks for the frame; both mapped source
-    // windows are produced by one shared batch.
+    // The first mirror destination asks for the shared logical viewport;
+    // both source windows intersect it and are produced in one batch.
     let initial = paint(&first_output, true);
     assert_eq!((starts.get(), ends.get()), (1, 1));
     assert_eq!((renders[0].get(), renders[1].get()), (1, 1));
     assert!(!pending_second(viewport));
 
-    // The other output can service the same shared queue. A new frame
-    // refreshes native pixel storage without replacing the panel buffer or
+    // The other mirror destination can service this same logical viewport.
+    // A new frame refreshes native pixel storage without replacing the panel buffer or
     // texture wrapper, and does not re-render the unaffected window.
     colors[0].set([0, 255, 0, 255]);
     windows[0]
@@ -1005,6 +1027,71 @@ fn actual_vulkan_native_panel_callbacks_share_source_pass_and_textures() {
         assert!(Rc::ptr_eq(&initial[i].1, &refreshed[i].1));
     }
     assert!(!pending_first(viewport));
+    drop(paint);
+
+    // Now select disjoint logical output viewports on the exact same
+    // native Vulkan renderer. The first output must not execute the other
+    // producer, and the second still uses its original shared texture.
+    let left = Rect::new(0, 0, 5, 2);
+    let right = Rect::new(5, 0, 5, 2);
+    colors[0].set([255, 0, 255, 255]);
+    colors[1].set([255, 255, 0, 255]);
+    for window in &windows {
+        window
+            .borrow()
+            .embedded_window()
+            .borrow_mut()
+            .invalidate_full();
+    }
+    assert!(pending_first(left) && pending_second(right));
+    let mut local = |callbacks: &SceneDrawCallbacks<VulkanRenderer>, viewport: Rect, time: f64| {
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: viewport,
+            native_content_rect: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.state_mut().frame_time = time;
+        renderer.clear(Color::default());
+        dispatcher
+            .mutate(|tree| callbacks.produce_content.as_ref().unwrap()(tree, &mut renderer))
+            .unwrap();
+        renderer.finish_frame_readback().unwrap();
+    };
+    local(&first_output, left, 3.);
+    assert_eq!((renders[0].get(), renders[1].get()), (3, 1));
+    assert!(!pending_first(left) && pending_second(right));
+    local(&first_output, left, 4.);
+    assert_eq!((starts.get(), ends.get()), (3, 3));
+    local(&second_output, right, 5.);
+    assert_eq!((renders[0].get(), renders[1].get()), (3, 2));
+    assert_eq!((starts.get(), ends.get()), (4, 4));
+    assert!(!pending_first(left) && !pending_second(right));
+    drop(local);
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_content_rect: viewport,
+        native_target_size: size,
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(Color::default());
+    dispatcher
+        .mutate(|tree| {
+            for i in 0..2 {
+                let buffer = tree.surface(surfaces[i]).unwrap().buffer().unwrap();
+                let texture = buffer.shared_texture().unwrap();
+                assert!(Rc::ptr_eq(&initial[i].0, &buffer));
+                assert!(Rc::ptr_eq(&initial[i].1, &texture));
+                assert!(tree.update_surface_texture(surfaces[i], &mut renderer));
+                renderer.draw_texture(texture.as_ref(), bounds[i], 1.);
+            }
+        })
+        .unwrap();
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(1, 1), 0xffff00ff);
+    assert_eq!(image.pixel(6, 1), 0xffffff00);
     drop(windows);
     assert_eq!((releases[0].get(), releases[1].get()), (1, 1));
     dispatcher.read(|tree| {
@@ -1012,4 +1099,267 @@ fn actual_vulkan_native_panel_callbacks_share_source_pass_and_textures() {
     });
     drop(runtime);
     assert!(!pending_second(viewport), "weak output callback retired");
+}
+
+#[test]
+fn actual_source_panel_demand_follows_real_output_geometry_scale_and_hide() {
+    use lawn_compositor::{
+        backend::{
+            drm::scene_output_host::SceneDrawCallbacks, headless::headless_backend::HeadlessBackend,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output::Output, output_scale::OutputScale},
+        core::main_loop::MainLoop,
+        display::{display_manager::DisplayManager, display_runtime::initialize_virtual},
+        input::{input_manager::InputManager, seat::Seat},
+        scene::scene::Scene,
+        shell::{
+            panel_runtime::{BatchHooks, ShellPanelRuntime},
+            shell_window_surface::ShellWindowSurface,
+            window_renderer::ShellWindowId,
+        },
+        wm::{types::WindowRole, window_manager::WindowManager},
+    };
+    use lawn_toolkit::{base::geometry::Point, ui::theme::Theme};
+    use std::cell::Cell;
+
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(3200, 1080));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
+    let manager = WindowManager::new(dispatcher.clone(), main.event_loop().clone(), Some(seat));
+    let display = Rc::new(DisplayManager::default());
+    let backend = HeadlessBackend::new(dispatcher.clone(), main.event_loop(), 2);
+    let mut first = Output::default();
+    let additional = backend.create_outputs(&mut first);
+    let mut models = vec![first];
+    models.extend(additional);
+    models[1].position = Point::new(1920, 0);
+    models[1].scale = OutputScale::from_numerator(180).unwrap();
+    dispatcher
+        .mutate(|tree| {
+            manager.set_display_manager(tree, Some(&display));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "producer-local",
+                &[],
+                tree,
+                &input
+            ));
+        })
+        .unwrap();
+    let left = models[0].logical_bounds();
+    let right = models[1].logical_bounds();
+    assert_eq!(left, Rect::new(0, 0, 1920, 1080));
+    assert_eq!(right, Rect::new(1920, 0, 1280, 720));
+    let ids = [ShellWindowId::new(101), ShellWindowId::new(102)];
+    let color = [
+        Rc::new(Cell::new([255, 0, 0, 255])),
+        Rc::new(Cell::new([0, 0, 255, 255])),
+    ];
+    let renders = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    let releases = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    let windows = dispatcher
+        .mutate(|tree| {
+            [0, 1].map(|i| {
+                let mut window = ShellWindowSurface::new(
+                    tree,
+                    dispatcher.clone(),
+                    manager.clone(),
+                    ids[i].get(),
+                    WindowRole::Osd,
+                )
+                .unwrap();
+                let viewport = [left, right][i];
+                window.set_geometry(tree, Rect::new(viewport.x() + 10, 10, 2, 2));
+                window.embedded_window().borrow_mut().set_has_content(true);
+                window.show(tree);
+                Rc::new(RefCell::new(window))
+            })
+        })
+        .unwrap();
+    assert_eq!(windows[0].borrow().embedded_window().borrow().scale(), 1.);
+    assert_eq!(windows[1].borrow().embedded_window().borrow().scale(), 1.5);
+    let surfaces = windows.each_ref().map(|window| window.borrow().surface());
+    let repaints = Rc::new(Cell::new(0));
+    let _repaint = dispatcher.read(|tree| {
+        tree.repaint_needed.connect({
+            let count = repaints.clone();
+            move |_| count.set(count.get() + 1)
+        })
+    });
+    let batches = Rc::new(Cell::new(0));
+    let runtime = ShellPanelRuntime::new(
+        dispatcher.clone(),
+        Rc::new(Theme::light),
+        BatchHooks {
+            begin: Rc::new({
+                let count = batches.clone();
+                move || count.set(count.get() + 1)
+            }),
+            end: Rc::new(|| {}),
+        },
+    );
+    let mut callbacks = SceneDrawCallbacks::default();
+    runtime.attach_callbacks(&mut callbacks);
+    for i in 0..2 {
+        assert!(runtime.register(
+            ids[i],
+            &windows[i],
+            Box::new(EmbeddedFixtureBackend {
+                embedded: windows[i].borrow().embedded_window().clone(),
+                frame: Frame::default(),
+                color: color[i].clone(),
+                renders: renders[i].clone(),
+                releases: releases[i].clone(),
+                hook: None,
+            })
+        ));
+    }
+    assert_eq!(
+        repaints.get(),
+        2,
+        "one wake per newly pending actual producer"
+    );
+    for _ in 0..16 {
+        runtime.request(ids[0]);
+        runtime.request(ids[1]);
+    }
+    assert_eq!(
+        repaints.get(),
+        2,
+        "duplicate pending work is not another wake"
+    );
+    let pending = callbacks.producer_pending.as_ref().unwrap();
+    let mut draw = Draw::new();
+    let time = Cell::new(1u64);
+    let paint = |draw: &mut Draw, viewport: Rect| {
+        dispatcher
+            .mutate(|tree| {
+                draw.renderer.state_mut().frame_time = time.get() as f64;
+                time.set(time.get() + 1);
+                draw.produce_in_viewport(viewport, |renderer| {
+                    callbacks.produce_content.as_ref().unwrap()(tree, renderer)
+                });
+            })
+            .unwrap();
+    };
+    let sample = |draw: &mut Draw, index, expected, pixels| {
+        let texture = dispatcher.read(|tree| {
+            tree.surface(surfaces[index])
+                .unwrap()
+                .buffer()
+                .unwrap()
+                .shared_texture()
+                .unwrap()
+        });
+        assert_eq!(texture.size(), pixels);
+        draw.draw(texture.as_ref());
+        assert_eq!(draw.pixel(1, 1), expected);
+    };
+    assert!(pending(left) && pending(right));
+    paint(&mut draw, left);
+    assert_eq!([renders[0].get(), renders[1].get()], [1, 0]);
+    assert_eq!(batches.get(), 1);
+    assert!(!pending(left) && pending(right));
+    sample(&mut draw, 0, [255, 0, 0, 255], Size::new(2, 2));
+    paint(&mut draw, left);
+    assert_eq!(batches.get(), 1);
+    paint(&mut draw, right);
+    assert_eq!([renders[0].get(), renders[1].get()], [1, 1]);
+    sample(&mut draw, 1, [0, 0, 255, 255], Size::new(3, 3));
+
+    // A pending producer follows the actual source window to the other
+    // output, including its real fractional pixel-scale change, while the
+    // outer wrapper is mutably borrowed during placement.
+    color[0].set([0, 255, 0, 255]);
+    windows[0]
+        .borrow()
+        .embedded_window()
+        .borrow_mut()
+        .invalidate_full();
+    assert!(pending(left) && !pending(right));
+    dispatcher
+        .mutate(|tree| {
+            windows[0]
+                .borrow_mut()
+                .set_position(tree, Point::new(1930, 10))
+        })
+        .unwrap();
+    assert_eq!(windows[0].borrow().embedded_window().borrow().scale(), 1.5);
+    assert!(!pending(left) && pending(right));
+    paint(&mut draw, left);
+    assert_eq!([renders[0].get(), renders[1].get()], [1, 1]);
+    paint(&mut draw, right);
+    assert_eq!([renders[0].get(), renders[1].get()], [2, 1]);
+    sample(&mut draw, 0, [0, 255, 0, 255], Size::new(3, 3));
+
+    // The same 2px source spans two physical output viewports. It has one
+    // pending generation, one shared native texture, and renders only once.
+    dispatcher
+        .mutate(|tree| {
+            windows[0]
+                .borrow_mut()
+                .set_position(tree, Point::new(1919, 10))
+        })
+        .unwrap();
+    assert_eq!(windows[0].borrow().embedded_window().borrow().scale(), 1.);
+    assert!(pending(left) && pending(right));
+    paint(&mut draw, right);
+    assert!(!pending(left) && !pending(right));
+    paint(&mut draw, left);
+    assert_eq!([renders[0].get(), renders[1].get()], [3, 1]);
+    sample(&mut draw, 0, [0, 255, 0, 255], Size::new(2, 2));
+
+    windows[0]
+        .borrow()
+        .embedded_window()
+        .borrow_mut()
+        .invalidate_full();
+    assert!(pending(left) && pending(right));
+    dispatcher
+        .mutate(|tree| windows[0].borrow_mut().hide(tree))
+        .unwrap();
+    assert!(!pending(left) && !pending(right));
+    paint(&mut draw, left);
+    paint(&mut draw, right);
+    assert_eq!([renders[0].get(), renders[1].get()], [3, 1]);
+    dispatcher.read(|tree| assert!(tree.surface(surfaces[0]).unwrap().buffer().is_none()));
+    dispatcher
+        .mutate(|tree| windows[0].borrow_mut().show(tree))
+        .unwrap();
+    assert!(pending(left) && pending(right));
+    paint(&mut draw, left);
+    paint(&mut draw, right);
+    assert_eq!([renders[0].get(), renders[1].get()], [4, 1]);
+    assert!(!pending(left) && !pending(right));
+
+    // A toolkit invalidation can queue a producer wake while the native
+    // source transaction owns the hierarchy. If its exact registration is
+    // retired before that transaction releases, there is no demand left
+    // to publish when the deferred wake runs.  The still-mapped source
+    // surface itself is unchanged, so no scene repaint masks the witness.
+    let before_retire = repaints.get();
+    dispatcher
+        .mutate(|_| {
+            windows[0]
+                .borrow()
+                .embedded_window()
+                .borrow_mut()
+                .invalidate_full();
+            assert!(pending(left) && pending(right));
+            runtime.unregister(ids[0]);
+            assert!(!pending(left) && !pending(right));
+        })
+        .unwrap();
+    assert_eq!(
+        repaints.get(),
+        before_retire,
+        "retired pending wake is inert"
+    );
+    drop(windows);
+    assert_eq!([releases[0].get(), releases[1].get()], [1, 1]);
 }

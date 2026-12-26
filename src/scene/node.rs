@@ -90,6 +90,7 @@ struct State {
     content_revision: u64,
     damage_history: VecDeque<(u64, Region)>,
     changed: Option<Changed>,
+    frame_requested: Option<Changed>,
     name: String,
     parent: Option<NodeRef>,
     children: Vec<Node>,
@@ -143,6 +144,7 @@ impl Node {
                     content_revision: 0,
                     damage_history: VecDeque::new(),
                     changed: None,
+                    frame_requested: None,
                     name: name.into(),
                     parent: None,
                     children: Vec::new(),
@@ -379,13 +381,32 @@ impl NodeView {
     pub fn set_change_callback(&self, callback: Option<Rc<dyn Fn()>>) {
         self.inner.borrow_mut().changed = callback;
     }
-    fn dispatch_changed(&self) {
+    /// Explicit source clock requests need not have changed pixels yet.
+    /// Native output-demand routing may distinguish them from ordinary
+    /// scene mutations; existing observers keep their legacy callback.
+    pub fn set_frame_requested_callback(&self, callback: Option<Rc<dyn Fn()>>) {
+        self.inner.borrow_mut().frame_requested = callback;
+    }
+    fn dispatch_changed(&self, explicit_frame: bool) {
         if !self.is_effectively_visible() {
             return;
         }
         let callbacks: Vec<_> = self
             .ancestors()
-            .filter_map(|n| n.with(|view| view.inner.borrow().changed.clone()).flatten())
+            .filter_map(|n| {
+                n.with(|view| {
+                    let state = view.inner.borrow();
+                    if explicit_frame {
+                        state
+                            .frame_requested
+                            .clone()
+                            .or_else(|| state.changed.clone())
+                    } else {
+                        state.changed.clone()
+                    }
+                })
+                .flatten()
+            })
             .collect();
         for callback in callbacks {
             callback();
@@ -397,10 +418,10 @@ impl NodeView {
             state.revision = state.revision.wrapping_add(1);
         }
         MUTATIONS.fetch_add(1, Ordering::Relaxed);
-        self.dispatch_changed();
+        self.dispatch_changed(false);
     }
     pub fn request_frame(&self) {
-        self.dispatch_changed();
+        self.dispatch_changed(true);
     }
     pub fn notify_damage(&self, damage: &Region) {
         if damage.is_empty() {
@@ -416,7 +437,7 @@ impl NodeView {
             }
         }
         MUTATIONS.fetch_add(1, Ordering::Relaxed);
-        self.dispatch_changed();
+        self.dispatch_changed(false);
     }
     pub fn revision(&self) -> u64 {
         self.inner.borrow().revision

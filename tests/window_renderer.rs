@@ -39,6 +39,7 @@ enum DuringFrame {
     ChangeOsd,
     CancelOsd,
     ReschedulePanel,
+    MoveOsd(Rect),
 }
 
 #[derive(Default)]
@@ -85,6 +86,16 @@ impl Host {
         &self.windows[&id.get()]
     }
 
+    fn output_frame(&mut self, queue: &mut WindowRenderer, time: f64, viewport: Rect) {
+        queue.produce_content_for_viewport(
+            self,
+            &mut Renderer {
+                frame_time_ms: time,
+            },
+            viewport,
+        );
+        assert!(!self.in_batch);
+    }
     fn frame(&mut self, queue: &mut WindowRenderer, time: f64) {
         // Mirrors Compositor::updateTextures: content production precedes
         // later scene surface updates/composition.
@@ -141,6 +152,9 @@ impl WindowRendererHost for Host {
                 Some(DuringFrame::ChangeOsd) => self.color(windows, OSD, CYAN),
                 Some(DuringFrame::CancelOsd) => self.hide(windows, OSD),
                 Some(DuringFrame::ReschedulePanel) => windows.schedule_render(self, PANEL),
+                Some(DuringFrame::MoveOsd(bounds)) => {
+                    self.windows.get_mut(&OSD.get()).unwrap().bounds = bounds
+                }
                 None => {}
             }
         }
@@ -232,12 +246,12 @@ fn canceled_window_is_removed_from_current_pass() {
 }
 
 #[test]
-fn already_drawn_window_waits_for_next_frame_and_duplicates_repaint() {
+fn already_drawn_window_waits_for_next_frame_and_duplicate_repaint_coalesces() {
     let mut host = Host::default();
     let mut windows = WindowRenderer::new();
     host.show(&mut windows, PANEL, panel_bounds(), RED);
     windows.schedule_render(&mut host, PANEL);
-    assert_eq!(host.repaints, 2);
+    assert_eq!(host.repaints, 1);
     host.panel_action = Some(DuringFrame::ReschedulePanel);
     host.frame(&mut windows, 1.0);
     assert_eq!(windows.last_pass(), &[PANEL]);
@@ -259,4 +273,76 @@ fn render_already_queued_window_once_when_invalidated_in_the_pass() {
     assert_eq!(host.window(OSD).texture, Some(CYAN));
     assert_eq!(host.window(OSD).uploads, 1);
     assert!(!windows.is_scheduled(OSD));
+}
+
+#[test]
+fn disjoint_outputs_produce_only_their_pending_source_windows_and_spanning_once() {
+    let left = Rect::new(0, 0, 100, 100);
+    let right = Rect::new(100, 0, 100, 100);
+    let mut host = Host::default();
+    let mut windows = WindowRenderer::new();
+    host.show(&mut windows, PANEL, Rect::new(0, 0, 20, 20), RED);
+    host.show(&mut windows, OSD, Rect::new(110, 0, 20, 20), BLUE);
+    assert!(windows.has_pending_content(&host, &left));
+    assert!(windows.has_pending_content(&host, &right));
+    host.output_frame(&mut windows, 1.0, left);
+    assert_eq!(windows.last_pass(), &[PANEL]);
+    assert_eq!(host.window(OSD).texture, None);
+    assert!(!windows.has_pending_content(&host, &left));
+    assert!(windows.has_pending_content(&host, &right));
+    host.output_frame(&mut windows, 2.0, left);
+    assert_eq!(host.batches, 1, "unrelated output opens no producer batch");
+    host.output_frame(&mut windows, 3.0, right);
+    assert_eq!(windows.last_pass(), &[OSD]);
+    assert_eq!(host.window(OSD).texture, Some(BLUE));
+    assert_eq!(host.batches, 2);
+
+    // A spanning source window has one shared texture/demand, not one copy
+    // of the render per interested output.
+    host.windows.get_mut(&PANEL.get()).unwrap().bounds = Rect::new(90, 0, 20, 20);
+    host.color(&mut windows, PANEL, CYAN);
+    assert!(windows.has_pending_content(&host, &left));
+    assert!(windows.has_pending_content(&host, &right));
+    host.output_frame(&mut windows, 4.0, right);
+    assert!(!windows.has_pending_content(&host, &left));
+    host.output_frame(&mut windows, 5.0, left);
+    assert_eq!(host.window(PANEL).uploads, 2);
+    assert_eq!(host.batches, 3);
+}
+
+#[test]
+fn render_induced_disjoint_work_and_move_are_kept_for_the_other_viewport() {
+    let left = Rect::new(0, 0, 100, 100);
+    let right = Rect::new(100, 0, 100, 100);
+    let right_bounds = Rect::new(110, 0, 20, 20);
+    let mut host = Host::default();
+    let mut windows = WindowRenderer::new();
+    host.show(&mut windows, PANEL, Rect::new(0, 0, 20, 20), RED);
+    host.show(&mut windows, OSD, right_bounds, BLUE);
+    host.output_frame(&mut windows, 1.0, left);
+    host.output_frame(&mut windows, 1.0, right);
+    host.panel_action = Some(DuringFrame::ChangeOsd);
+    windows.schedule_render(&mut host, PANEL);
+    host.output_frame(&mut windows, 2.0, left);
+    assert_eq!(windows.last_pass(), &[PANEL]);
+    assert_eq!(host.window(OSD).texture, Some(BLUE));
+    assert!(windows.has_pending_content(&host, &right));
+    host.output_frame(&mut windows, 3.0, right);
+    assert_eq!(host.window(OSD).texture, Some(CYAN));
+
+    // Both windows initially belong to this output pass. The first source
+    // frame moves the second before its turn. Recheck actual drawn bounds.
+    host.windows.get_mut(&OSD.get()).unwrap().bounds = Rect::new(50, 0, 20, 20);
+    windows.schedule_render(&mut host, PANEL);
+    host.color(&mut windows, OSD, WHITE);
+    host.panel_action = Some(DuringFrame::MoveOsd(right_bounds));
+    let old = host.window(OSD).uploads;
+    host.output_frame(&mut windows, 4.0, left);
+    assert_eq!(windows.last_pass(), &[PANEL]);
+    assert_eq!(host.window(OSD).uploads, old);
+    assert!(!windows.has_pending_content(&host, &left));
+    assert!(windows.has_pending_content(&host, &right));
+    host.output_frame(&mut windows, 5.0, right);
+    assert_eq!(host.window(OSD).texture, Some(WHITE));
+    assert_eq!(host.window(OSD).uploads, old + 1);
 }

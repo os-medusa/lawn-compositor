@@ -236,6 +236,28 @@ fn weak_handles_expire_with_parent_and_cycles_are_rejected() {
 }
 
 #[test]
+fn explicit_frame_clock_and_ordinary_dirty_notifications_can_be_routed_separately() {
+    let node = Node::default();
+    let changed = Rc::new(Cell::new(0));
+    let requested = Rc::new(Cell::new(0));
+    node.set_change_callback(Some(Rc::new({
+        let changed = changed.clone();
+        move || changed.set(changed.get() + 1)
+    })));
+    node.set_frame_requested_callback(Some(Rc::new({
+        let requested = requested.clone();
+        move || requested.set(requested.get() + 1)
+    })));
+    node.request_frame();
+    assert_eq!((changed.get(), requested.get()), (0, 1));
+    node.set_geometry(Rect::new(0, 0, 40, 20));
+    assert_eq!((changed.get(), requested.get()), (1, 1));
+    node.set_frame_requested_callback(None);
+    node.request_frame(); // legacy/headless observers retain their behavior
+    assert_eq!((changed.get(), requested.get()), (2, 1));
+}
+
+#[test]
 fn request_frame_not_damage_and_callbacks_can_read_without_double_borrow() {
     let node = Node::default();
     let reference: NodeRef = node.reference();

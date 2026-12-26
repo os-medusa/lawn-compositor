@@ -133,6 +133,25 @@ pub(crate) struct PendingUploadCharge {
     budget: Rc<PendingUploadBudget>,
     bytes: usize,
 }
+impl PendingUploadCharge {
+    /// Only the unique unobserved CPU version can change its own charge.
+    /// A failed growth leaves both the old budget and pixels valid.
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        let used = self.budget.used.get();
+        let Some(next) = used
+            .checked_sub(self.bytes)
+            .and_then(|n| n.checked_add(bytes))
+        else {
+            return false;
+        };
+        if bytes > self.bytes && next > self.budget.limit.get() {
+            return false;
+        }
+        self.budget.used.set(next);
+        self.bytes = bytes;
+        true
+    }
+}
 impl Drop for PendingUploadCharge {
     fn drop(&mut self) {
         self.budget.used.set(

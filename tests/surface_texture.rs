@@ -184,7 +184,7 @@ fn creation_failure_releases_then_recovers_and_update_failure_recreates() {
 }
 
 #[test]
-fn clean_mapped_surfaces_skip_upload_visibility_but_dirty_work_is_unchanged() {
+fn only_deferrable_applied_shm_debt_queries_upload_visibility() {
     const CLEAN_COUNT: usize = 32;
     let scene = Scene::default();
     scene.set_size(Size::new(256, 16));
@@ -233,8 +233,9 @@ fn clean_mapped_surfaces_skip_upload_visibility_but_dirty_work_is_unchanged() {
         false
     };
 
-    // 32 clean mapped surfaces and one genuinely dirty applied copy. The
-    // previous global loop queried both predicates for all 33 entries.
+    // 32 clean mapped surfaces and one genuinely dirty, visible copy.
+    // Source canDeferTextureUpload is false for all 33 entries: even the
+    // mandatory dirty upload needs neither extra-visibility predicate.
     let (changed, _) = buffer(size, 0xf1);
     let released = Rc::new(Cell::new(0));
     changed.buffer().set_release_callback({
@@ -249,8 +250,8 @@ fn clean_mapped_surfaces_skip_upload_visibility_but_dirty_work_is_unchanged() {
     assert!(!changed.buffer().is_released());
     persistent.borrow_mut().clear();
     tree.update_surface_textures(&mut renderer, Some(&not_forced));
-    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
-    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert!(optional.borrow().is_empty());
+    assert!(persistent.borrow().is_empty());
     assert_eq!(renderer.creates.len(), CLEAN_COUNT + 1);
     assert_eq!(renderer.updates, [(Region::from(damage), 0xf1)]);
     assert!(changed.buffer().is_released());
@@ -336,14 +337,15 @@ fn clean_mapped_surfaces_skip_upload_visibility_but_dirty_work_is_unchanged() {
     assert_eq!(renderer.updates.len(), 3);
     force_selected.set(false);
 
-    // Null attachment is an actual dirty Clear, not a clean texture.
+    // Null attachment is an actual dirty Clear but cannot be deferred;
+    // it likewise needs neither extra-visibility predicate.
     tree.surface_mut(id).unwrap().attach(None, Point::default());
     tree.commit(id);
     optional.borrow_mut().clear();
     persistent.borrow_mut().clear();
     tree.update_surface_textures(&mut renderer, Some(&not_forced));
-    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
-    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert!(optional.borrow().is_empty());
+    assert!(persistent.borrow().is_empty());
     assert!(surface_node(&tree, id).texture().is_none());
     assert_eq!(renderer.creates.len(), CLEAN_COUNT + 1);
     assert_eq!(renderer.updates.len(), 3);
@@ -391,15 +393,30 @@ fn shared_shm_is_not_deferred_and_null_attachment_clears() {
     attach(&mut tree, visible, &a);
     assert_eq!(a.buffer().attach_count(), 2);
     assert!(!tree.can_defer_texture_upload(hidden));
+    let persistent = Rc::new(Cell::new(0));
+    let count = persistent.clone();
+    tree.set_extra_visibility(Some(Rc::new(move |_, purpose| {
+        if purpose == VisibilityUse::TextureUpload {
+            count.set(count.get() + 1);
+        }
+        false
+    })));
+    let optional = Cell::new(0);
+    let extra = |_: &NodeRef| {
+        optional.set(optional.get() + 1);
+        false
+    };
     let mut renderer = UploadRecorder::default();
-    tree.update_surface_textures(&mut renderer, None);
+    tree.update_surface_textures(&mut renderer, Some(&extra));
+    assert_eq!((optional.get(), persistent.get()), (0, 0));
     assert_eq!(renderer.creates.len(), 2);
     assert!(a.buffer().is_released());
     tree.surface_mut(hidden)
         .unwrap()
         .attach(None, Point::default());
     tree.commit(hidden);
-    tree.update_surface_textures(&mut renderer, None);
+    tree.update_surface_textures(&mut renderer, Some(&extra));
+    assert_eq!((optional.get(), persistent.get()), (0, 0));
     assert!(surface_node(&tree, hidden).texture().is_none());
 }
 
@@ -766,6 +783,14 @@ fn source_shell_panel_texture_reuses_actual_gpu_texture_without_cpu_copy() {
     assert!(!adapter.buffer().is_released());
     let image = renderer.capture_frame(|r| scene.render(r));
     assert_eq!(image.pixel(1, 1), 0xff0000ff);
+    // Shared GPU texture adoption and producer-owned uploads are not
+    // guarded surface copy transactions.
+    assert_eq!(
+        tree.texture_upload_work()
+            .copied_storage_transactions_accepted,
+        0
+    );
+    assert_eq!(tree.texture_upload_work().pending, 0);
 }
 #[test]
 fn source_shell_bitmap_buffer_converts_to_owned_premultiplied_pixels() {
@@ -1438,6 +1463,7 @@ fn native_regional_draw_opaque_union_keeps_uploaded_shm_and_repairs_reveal() {
     }
     let check = |renderer: &mut EglRenderer, damage: Region, points: &[(i32, u32)]| {
         scene.render(renderer);
+        assert!(!renderer.frame_failed());
         assert_eq!(target.borrow().damage.as_ref(), Some(&damage));
         let partial = native_output_bitmap(&egl, size);
         let complete = renderer.capture_frame(|r| scene.render(r));
@@ -1485,6 +1511,24 @@ fn native_regional_draw_opaque_union_keeps_uploaded_shm_and_repairs_reveal() {
         &[(2, 0xff0000ff), (12, 0xff00ff00), (31, 0xff00ff00)],
     );
 
+    // A real nonempty upper-client repaint must remain pixel-identical
+    // even when the stable two-cover proof elides lower texture sampling.
+    assert!(renderer.begin_frame(target.clone()));
+    let right_size = Size::new(24, 16);
+    let cyan = rgba(right_size, [255, 255, 0, 255]);
+    let s = tree.surface_mut(right).unwrap();
+    s.attach(Some(&cyan), Point::default());
+    s.damage_buffer(Rect::from(right_size));
+    tree.commit(right);
+    assert!(scene.has_damage(&output));
+    assert!(tree.update_surface_texture(right, &mut renderer));
+    assert!(cyan.buffer().is_released());
+    check(
+        &mut renderer,
+        Region::from(Rect::new(8, 0, 24, 16)),
+        &[(2, 0xff0000ff), (12, 0xff00ffff), (31, 0xff00ffff)],
+    );
+
     assert!(renderer.begin_frame(target.clone()));
     tree.set_surface_position(right, Point::new(24, 0));
     assert!(scene.has_damage(&output));
@@ -1492,7 +1536,7 @@ fn native_regional_draw_opaque_union_keeps_uploaded_shm_and_repairs_reveal() {
     check(
         &mut renderer,
         Region::from(Rect::new(8, 0, 24, 16)),
-        &[(2, 0xff0000ff), (20, 0xffffff00), (31, 0xff00ff00)],
+        &[(2, 0xff0000ff), (20, 0xffffff00), (31, 0xff00ffff)],
     );
 
     assert!(renderer.begin_frame(target.clone()));
@@ -1508,7 +1552,7 @@ fn native_regional_draw_opaque_union_keeps_uploaded_shm_and_repairs_reveal() {
     check(
         &mut renderer,
         Region::from(Rect::new(16, 0, 8, 16)),
-        &[(2, 0xff0000ff), (20, 0xffff00ff), (31, 0xff00ff00)],
+        &[(2, 0xff0000ff), (20, 0xffff00ff), (31, 0xff00ffff)],
     );
 }
 
@@ -1556,4 +1600,125 @@ fn visible_off_output_still_releases_copy_while_hidden_debt_waits_for_demand() {
     tree.update_surface_textures(&mut renderer, None);
     assert_eq!(renderer.creates.len(), 2);
     assert!(renderer.updates.is_empty());
+}
+
+#[test]
+fn actual_upload_work_counts_transactions_not_backend_bytes() {
+    use lawn_compositor::compositor::texture_upload::TextureUploadWork;
+
+    let scene = Scene::default();
+    let output = Size::new(16, 16);
+    scene.set_size(output);
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let (_context, _target, mut renderer) = native_renderer(output);
+    let size = Size::new(4, 4);
+    let check = |tree: &SurfaceHierarchy, examined, accepted, deferred, coalesced, pending| {
+        assert_eq!(
+            tree.texture_upload_work(),
+            TextureUploadWork {
+                indexed_examined: examined,
+                copied_storage_transactions_accepted: accepted,
+                deferral_decisions: deferred,
+                coalesced_applied_updates: coalesced,
+                pending,
+            }
+        );
+    };
+    // Empty and clean surface IDs are not examined by an upload pass.
+    for _ in 0..64 {
+        tree.create_surface();
+    }
+    tree.update_surface_textures(&mut renderer, None);
+    check(&tree, 0, 0, 0, 0, 0);
+
+    let visible = tree.create_surface();
+    let (superseded, _) = buffer(size, 0x21);
+    let (newest, _) = buffer(size, 0x43);
+    attach(&mut tree, visible, &superseded);
+    attach(&mut tree, visible, &newest);
+    assert!(superseded.buffer().is_released());
+    assert!(!newest.buffer().is_released());
+    check(&tree, 0, 0, 0, 1, 1);
+    tree.update_surface_textures(&mut renderer, None);
+    assert!(newest.buffer().is_released());
+    check(&tree, 1, 1, 0, 1, 0);
+
+    let hidden = tree.create_surface();
+    tree.set_hidden(hidden, true);
+    let (superseded, _) = buffer(size, 0x12);
+    let (newest, _) = buffer(size, 0x34);
+    attach(&mut tree, hidden, &superseded);
+    attach(&mut tree, hidden, &newest);
+    assert!(superseded.buffer().is_released());
+    check(&tree, 1, 1, 0, 2, 1);
+    // Each real reconsideration is counted, not a pretend new transfer.
+    tree.update_surface_textures(&mut renderer, None);
+    tree.update_surface_textures(&mut renderer, None);
+    assert!(!newest.buffer().is_released());
+    check(&tree, 3, 1, 2, 2, 1);
+    let selected = tree.surface_node(hidden).unwrap();
+    tree.update_surface_textures(&mut renderer, Some(&|node| node == &selected));
+    assert!(newest.buffer().is_released());
+    check(&tree, 4, 2, 2, 2, 0);
+
+    // Null clears consume a transaction but not a copied-storage update.
+    tree.surface_mut(visible)
+        .unwrap()
+        .attach(None, Point::default());
+    tree.commit(visible);
+    check(&tree, 4, 2, 2, 2, 1);
+    tree.update_surface_textures(&mut renderer, None);
+    assert!(surface_node(&tree, visible).texture().is_none());
+    check(&tree, 5, 2, 2, 2, 0);
+
+    // An explicit source upload is accepted once, without an indexed visit.
+    let red = native_pixel_buffer(
+        size,
+        size.width * 4,
+        0,
+        &pixels_with_stride(size, size.width * 4, [0, 0, 255, 255]),
+    )
+    .0;
+    attach(&mut tree, visible, &red);
+    assert!(tree.update_surface_texture(visible, &mut renderer));
+    assert!(red.buffer().is_released());
+    check(&tree, 5, 3, 2, 2, 0);
+
+    // The new compatible attachment has no damage. Its accepted transaction
+    // is NOT evidence of any GPU transfer; the actual GLES pixels stay red.
+    let blue = native_pixel_buffer(
+        size,
+        size.width * 4,
+        0,
+        &pixels_with_stride(size, size.width * 4, [255, 0, 0, 255]),
+    )
+    .0;
+    attach(&mut tree, visible, &blue);
+    assert!(tree.surface(visible).unwrap().damage_region().is_empty());
+    tree.update_surface_textures(&mut renderer, None);
+    assert!(blue.buffer().is_released());
+    check(&tree, 6, 4, 2, 2, 0);
+    let retained = surface_node(&tree, visible).texture().unwrap();
+    let pixels =
+        renderer.capture_frame(|r| r.draw_texture(retained.texture(), Rect::from(size), 1.));
+    assert_eq!(pixels.pixel(1, 1), 0xffff0000);
+
+    // Actual guarded SHM failure does not get an acceptance credit.
+    let faulted = tree.create_surface();
+    let (bad, file) = buffer(size, 0x55);
+    attach(&mut tree, faulted, &bad);
+    file.set_len(0).unwrap();
+    tree.update_surface_textures(&mut renderer, None);
+    assert!(bad.buffer().is_released());
+    assert!(surface_node(&tree, faulted).texture().is_none());
+    check(&tree, 7, 4, 2, 2, 0);
+
+    let (retiring, _) = buffer(size, 0x78);
+    attach(&mut tree, hidden, &retiring);
+    check(&tree, 7, 4, 2, 2, 1);
+    tree.destroy_surface(hidden);
+    assert!(retiring.buffer().is_released());
+    tree.update_surface_textures(&mut renderer, None);
+    check(&tree, 7, 4, 2, 2, 0);
+    renderer.cancel_frame();
 }

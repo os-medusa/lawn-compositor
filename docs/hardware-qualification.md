@@ -43,6 +43,9 @@ declaring a stable release, not continuing development.
 | Monitors | Internal eDP and available external HDMI/DP; hotplug/unplug, resolution, independent and mirrored modes, primary changes, fractional scale/rotation, reattach after sleep; exercise active capture and client relocation/retirement. | Pending |
 | Battery and power | With matched brightness/mode/refresh/profile and workloads, compare idle, typical desktop, fullscreen and locked/sleep behavior on AC and battery. Record observed battery drain or power telemetry over stated intervals; no wattage claim from process CPU or compositor scheduling counters alone. | Pending |
 
+For the optional matched idle/composited/fullscreen EGL/Vulkan observation, see
+[paired laptop frame-work and battery protocol](frame-plan-laptop-observation.md).
+
 For each row, record backend, exact steps, result (pass, fail, pending
 or justified not applicable), relevant logs/counters and any reproducible
 failure. Separate observed device behavior from software simulation.

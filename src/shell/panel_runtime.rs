@@ -4,7 +4,7 @@
 //! A registered window supplies its real toolkit backend; no alternate widget
 //! renderer or Wayland transfer is introduced here.
 use super::{
-    shell_window_surface::{PanelFrameEvent, ShellWindowSurface},
+    shell_window_surface::{PanelFrameEvent, PanelFrameSource, ShellWindowSurface},
     window_renderer::{ShellWindowId, WindowRenderer, WindowRendererHost},
 };
 use crate::{
@@ -18,7 +18,7 @@ use lawn_toolkit::{
     ui::theme::Theme,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     marker::PhantomData,
     rc::{Rc, Weak},
@@ -37,14 +37,25 @@ impl Drop for Panel {
         }
     }
 }
+/// Actual source demand latch, separate from the mutable producer resource
+/// borrow. A layout/render callback may request new work or change source
+/// bounds while another frame owns PanelTexture. Geometry remains in the
+/// original weak ShellWindowState; only the last routed wake is retained.
+struct RegisteredPanel {
+    source: PanelFrameSource,
+    panel: RefCell<Panel>,
+    pending: Cell<bool>,
+    routed_bounds: Cell<Rect>,
+    wake_queued: Cell<bool>,
+}
 /// Exact registration token, including its generation. Used by a deferred
 /// host owner to avoid unregistering a replacement at the same numeric ID.
 #[cfg_attr(not(feature = "gpui-content"), allow(dead_code))]
 pub(crate) struct PanelRegistration {
     id: ShellWindowId,
-    panel: Weak<RefCell<Panel>>,
+    panel: Weak<RegisteredPanel>,
 }
-type Panels = RefCell<HashMap<ShellWindowId, Rc<RefCell<Panel>>>>;
+type Panels = RefCell<HashMap<ShellWindowId, Rc<RegisteredPanel>>>;
 type Requests = RefCell<Vec<ShellWindowId>>;
 /// The actual shared toolkit PanelBatch must be supplied by its native host.
 pub struct BatchHooks {
@@ -104,12 +115,18 @@ impl ShellPanelRuntime {
         let Ok(surface) = window.try_borrow() else {
             return None;
         };
-        let panel = Rc::new(RefCell::new(Panel {
-            window: Rc::downgrade(window),
-            texture: PanelTexture::default(),
-            backend,
-            lifecycle: None,
-        }));
+        let panel = Rc::new(RegisteredPanel {
+            source: surface.panel_frame_source(),
+            panel: RefCell::new(Panel {
+                window: Rc::downgrade(window),
+                texture: PanelTexture::default(),
+                backend,
+                lifecycle: None,
+            }),
+            pending: Cell::new(false),
+            routed_bounds: Cell::default(),
+            wake_queued: Cell::new(false),
+        });
         let registration = Rc::downgrade(&panel);
         let registered = registration.clone();
         let weak = Rc::downgrade(self);
@@ -118,6 +135,7 @@ impl ShellPanelRuntime {
                 if runtime.is_current(id, &registration) {
                     match event {
                         PanelFrameEvent::Schedule => runtime.request(id),
+                        PanelFrameEvent::BoundsChanged => runtime.reroute_if_pending(&registration),
                         PanelFrameEvent::Cancel => runtime.cancel(id),
                         PanelFrameEvent::Retire => runtime.unregister(id),
                     }
@@ -126,7 +144,7 @@ impl ShellPanelRuntime {
         }) else {
             return None;
         };
-        panel.borrow_mut().lifecycle = Some(lifecycle);
+        panel.panel.borrow_mut().lifecycle = Some(lifecycle);
         self.panels.borrow_mut().insert(id, panel);
         if surface.shown() {
             // Late attachment of the actual host producer to a shown
@@ -152,24 +170,55 @@ impl ShellPanelRuntime {
         }
     }
     pub fn request(&self, id: ShellWindowId) {
-        if !self.panels.borrow().contains_key(&id) {
+        let Some(registration) = self.panels.borrow().get(&id).cloned() else {
+            return;
+        };
+        if !registration.source.shown() {
+            // Source show explicitly schedules the first visible frame.
             return;
         }
-        if !self.requests.borrow().contains(&id) {
+        if !registration.pending.replace(true) {
             self.requests.borrow_mut().push(id);
+            registration.routed_bounds.set(Rect::default());
         }
-        // A render request can occur from within layout/paint, while an
-        // output owns the tree. Do not recursively borrow that tree.
-        self.dispatcher
-            .mutate_when_idle(|tree| tree.schedule_repaint(false));
+        self.reroute_if_pending(&registration);
     }
-    fn is_current(&self, id: ShellWindowId, registration: &Rc<RefCell<Panel>>) -> bool {
+    fn reroute_if_pending(&self, registration: &Rc<RegisteredPanel>) {
+        if !registration.pending.get() {
+            return;
+        }
+        let bounds = registration.source.drawn_bounds();
+        if registration.routed_bounds.replace(bounds) == bounds
+            || bounds.is_empty()
+            || registration.wake_queued.replace(true)
+        {
+            return;
+        }
+        // One source wake for a newly pending producer or changed bounds.
+        // Coalesce intermediate geometry updates inside this actual source
+        // transaction. The common output-local FrameDemand gate reads the
+        // final actual bounds, not the captured intermediate rectangle.
+        let weak = Rc::downgrade(registration);
+        self.dispatcher.mutate_when_idle(move |tree| {
+            if let Some(registration) = weak.upgrade() {
+                registration.wake_queued.set(false);
+                if registration.pending.get() && !registration.source.drawn_bounds().is_empty() {
+                    tree.schedule_repaint(false);
+                }
+            }
+        });
+    }
+    fn is_current(&self, id: ShellWindowId, registration: &Rc<RegisteredPanel>) -> bool {
         self.panels
             .borrow()
             .get(&id)
             .is_some_and(|p| Rc::ptr_eq(p, registration))
     }
     fn cancel(&self, id: ShellWindowId) {
+        if let Some(registration) = self.panels.borrow().get(&id) {
+            registration.pending.set(false);
+            registration.routed_bounds.set(Rect::default());
+        }
         self.requests.borrow_mut().retain(|&queued| queued != id);
         if let Ok(mut scheduler) = self.scheduler.try_borrow_mut() {
             scheduler.cancel(id);
@@ -191,25 +240,19 @@ impl ShellPanelRuntime {
         self.panels
             .borrow()
             .get(&id)
-            .and_then(|p| p.try_borrow().ok().and_then(|p| p.window.upgrade()))
-            .and_then(|w| {
-                w.try_borrow()
-                    .ok()
-                    .filter(|w| w.shown())
-                    .map(|w| w.drawn_bounds())
-            })
-            .unwrap_or_default()
+            .map_or_else(Rect::default, |panel| panel.source.drawn_bounds())
     }
     pub fn has_pending_content(&self, viewport: Rect) -> bool {
-        self.requests
+        self.panels
             .borrow()
-            .iter()
-            .any(|&id| self.bounds(id).intersects(viewport))
-            || self.scheduler.try_borrow().ok().is_some_and(|scheduler| {
-                scheduler.has_pending_bounds(&viewport, |id| self.bounds(id))
-            })
+            .values()
+            .any(|panel| panel.pending.get() && panel.source.drawn_bounds().intersects(viewport))
     }
     pub fn produce_content<R: Renderer>(&self, tree: &mut SurfaceHierarchy, renderer: &mut R) {
+        let viewport = renderer.state().output_context().logical_viewport;
+        if !self.has_pending_content(viewport) {
+            return;
+        }
         let Ok(mut scheduler) = self.scheduler.try_borrow_mut() else {
             return;
         };
@@ -219,7 +262,7 @@ impl ShellPanelRuntime {
             renderer: PhantomData::<fn(&mut R)>,
         };
         host.drain(&mut scheduler);
-        scheduler.produce_content(&mut host, renderer);
+        scheduler.produce_content_for_viewport(&mut host, renderer, viewport);
     }
     /// All native outputs share the selected renderer owner and this one
     /// source pass. Its existing PanelTexture chooses native GL sharing or
@@ -290,7 +333,14 @@ impl<R: Renderer> WindowRendererHost for FrameHost<'_, R> {
     ) {
         let registration = self.runtime.panels.borrow().get(&id).cloned();
         if let Some(registration) = registration {
-            if let Ok(mut panel) = registration.try_borrow_mut() {
+            // The actual demand is consumed by this source producer once.
+            // Invalidation during its render can enqueue one new generation.
+            if !registration.pending.replace(false) {
+                scheduler.cancel(id);
+                self.drain(scheduler);
+                return;
+            }
+            if let Ok(mut panel) = registration.panel.try_borrow_mut() {
                 if let Some(window) = panel.window.upgrade() {
                     if let Ok(window) = window.try_borrow() {
                         let Panel {

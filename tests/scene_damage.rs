@@ -738,6 +738,11 @@ struct Recorder {
     state: RenderState,
     damage: Vec<Region>,
     scopes: Vec<u64>,
+    actual_clip: Option<Rect>,
+    texture_draws: Vec<Rect>,
+    color_draws: Vec<Rect>,
+    failures: usize,
+    on_fill: Option<Box<dyn FnOnce()>>,
 }
 impl Renderer for Recorder {
     fn state(&self) -> &RenderState {
@@ -755,11 +760,24 @@ impl Renderer for Recorder {
         }
     }
     fn clear(&mut self, _: Color) {}
-    fn fill_rect(&mut self, _: Rect, _: Color) {}
-    fn draw_texture(&mut self, _: &dyn Texture, _: Rect, _: f32) {}
-    fn draw_texture_mapped(&mut self, _: &dyn Texture, _: Rect, _: f32, _: &AffineTransform) {}
+    fn fill_rect(&mut self, rect: Rect, _: Color) {
+        self.color_draws.push(rect);
+        if let Some(callback) = self.on_fill.take() {
+            callback();
+        }
+    }
+    fn fail_frame(&mut self) {
+        self.failures += 1;
+    }
+    fn draw_texture(&mut self, _: &dyn Texture, rect: Rect, _: f32) {
+        self.texture_draws.push(rect);
+    }
+    fn draw_texture_mapped(&mut self, _: &dyn Texture, rect: Rect, _: f32, _: &AffineTransform) {
+        self.texture_draws.push(rect);
+    }
     fn prepare_damage(&mut self, damage: &Region, _: &[Rect]) {
         self.damage.push(damage.clone());
+        self.state.paint_clip = self.actual_clip;
     }
     fn begin_backdrop_pass(&mut self, scope: u64, _: &[KeptBackdrop]) {
         assert_eq!(scope, self.state.backdrop_scope);
@@ -1455,4 +1473,204 @@ fn regional_draw_preserves_capture_blur_protection_and_promoted_fallbacks() {
         scene.render(&mut renderer);
         assert_eq!(renderer.damage.last(), Some(&region(updated)));
     }
+}
+
+#[test]
+fn regional_draw_culls_only_ready_body_sampling_inside_actual_repair() {
+    let _lock = lock();
+    let viewport = r(0, 0, 100, 100);
+    let scene = Scene::default();
+    scene.set_size(viewport.size());
+    let n = SurfaceNode::create("lower-private-shm");
+    n.set_geometry(viewport);
+    let texture: Rc<dyn Texture> = Rc::new(TestTexture {
+        size: viewport.size(),
+        ..Default::default()
+    });
+    SurfaceNode::set_texture(&n, Some(SurfaceTexture::Copied(texture.clone())));
+    let content = Rc::new(PresentationContent::default());
+    n.behavior::<SurfaceNode>()
+        .unwrap()
+        .set_presentation_content(Some(content.clone()));
+    let lower = scene.root().add_child(n).unwrap();
+    let left = add_opaque_rect(scene.root(), r(0, 0, 60, 100));
+    let right = add_opaque_rect(scene.root(), r(40, 0, 60, 100));
+    let mut renderer = Recorder::default();
+    renderer.set_output_context(OutputRenderContext {
+        output_id: "regional-sampling".into(),
+        logical_viewport: viewport,
+        native_target_size: viewport.size(),
+        ..Default::default()
+    });
+    let frame = |renderer: &mut Recorder, clip: Option<Rect>| {
+        // Model beginFrame resetting the old clip. The actual repair chosen by
+        // the backend may be larger than scene damage because of buffer age.
+        renderer.state.paint_clip = None;
+        renderer.actual_clip = clip;
+        renderer.texture_draws.clear();
+        renderer.color_draws.clear();
+        renderer.state.presentation_submission = Some(PresentationSubmission::default());
+        scene.render(renderer);
+    };
+    frame(&mut renderer, None);
+    assert_eq!(renderer.texture_draws, [viewport]);
+    damage(&lower, r(1, 1, 10, 10));
+    frame(&mut renderer, Some(viewport));
+    assert!(renderer.damage.last().unwrap().is_empty());
+    assert!(renderer.texture_draws.is_empty());
+    assert_eq!(renderer.color_draws, [r(0, 0, 60, 100), r(40, 0, 60, 100)]);
+    assert!(
+        !renderer
+            .state
+            .presentation_submission
+            .as_ref()
+            .unwrap()
+            .contains(Some(&content))
+    );
+    frame(&mut renderer, None);
+    assert!(
+        renderer.texture_draws.is_empty(),
+        "full-repair renderer shares the proof"
+    );
+    // Drawing outside the composed pass never inherits its per-body proof.
+    scene.draw_tree(&mut renderer);
+    assert_eq!(renderer.texture_draws, [viewport]);
+
+    // Cull the lower body, never its child traversal. This shared producer
+    // still reaches the renderer even while two covers obscure both bodies.
+    let child = SurfaceNode::create("shared-child");
+    let child_rect = r(2, 2, 4, 4);
+    child.set_geometry(child_rect);
+    SurfaceNode::set_texture(
+        &child,
+        Some(SurfaceTexture::Texture(Rc::new(TestTexture {
+            size: child_rect.size(),
+            ..Default::default()
+        }))),
+    );
+    let child = lower.with(|n| n.add_child(child).unwrap()).unwrap();
+    frame(&mut renderer, Some(viewport));
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [child_rect]);
+    let _child_owner = lower.with(|n| n.remove_child(&child)).flatten();
+    frame(&mut renderer, Some(viewport));
+
+    move_to(&right, 80, 0);
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    damage(&lower, r(1, 1, 10, 10));
+    frame(&mut renderer, Some(r(0, 0, 20, 100)));
+    assert!(renderer.texture_draws.is_empty());
+    // Lower is globally visible through the gap: keep source presentation
+    // even though no lower sample is needed for this particular repair.
+    assert!(
+        renderer
+            .state
+            .presentation_submission
+            .as_ref()
+            .unwrap()
+            .contains(Some(&content))
+    );
+    frame(&mut renderer, Some(r(55, 0, 20, 100)));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    assert!(
+        renderer
+            .state
+            .presentation_submission
+            .as_ref()
+            .unwrap()
+            .contains(Some(&content))
+    );
+
+    move_to(&right, 40, 0);
+    frame(&mut renderer, Some(viewport));
+    // A hidden tagged surface must still enter the original renderer path;
+    // hiding it must not mask an unsupported color-space error on Vulkan.
+    use lawn_compositor::render::color_description::{ColorDescription, ColorTransfer};
+    lower.with(|n| {
+        SurfaceNode::set_color_description(
+            n,
+            ColorDescription {
+                transfer: ColorTransfer::Linear,
+                ..Default::default()
+            },
+        )
+    });
+    frame(&mut renderer, Some(viewport));
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    lower.with(|n| SurfaceNode::set_color_description(n, ColorDescription::default()));
+    frame(&mut renderer, Some(viewport));
+    // A shared producer cannot be culled even with identical local pixels.
+    lower.with(|n| SurfaceNode::set_texture(n, Some(SurfaceTexture::Texture(texture.clone()))));
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    lower.with(|n| SurfaceNode::set_texture(n, Some(SurfaceTexture::Copied(texture.clone()))));
+    left.with(|n| n.set_excluded_from_capture(true));
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    left.with(|n| n.set_excluded_from_capture(false));
+    right.with(|n| n.set_promoted_to_overlay(true));
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    right.with(|n| n.set_promoted_to_overlay(false));
+    let blur = add_blur(scene.root(), r(20, 0, 60, 100), GlassParams::default());
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    let _retired = scene.root().remove_child(&blur);
+    frame(&mut renderer, Some(viewport));
+    // No rectangular proof is valid in a rounded pass or transformed output.
+    renderer.push_rounded_clip(lawn_compositor::render::rounded_shape::RoundedShape {
+        bounds: RectF::from(viewport),
+        radius: 8.0,
+        ..Default::default()
+    });
+    frame(&mut renderer, Some(viewport));
+    assert_eq!(renderer.texture_draws, [viewport]);
+    renderer.pop_rounded_clip();
+    let original = renderer.state.output_context().clone();
+    for (scale, transform) in [(1.25, 0), (1.0, 1)] {
+        renderer.set_output_context(OutputRenderContext {
+            scale,
+            transform,
+            ..original.clone()
+        });
+        frame(&mut renderer, Some(viewport));
+        assert_eq!(renderer.texture_draws, [viewport]);
+    }
+    renderer.set_output_context(original);
+    frame(&mut renderer, Some(viewport));
+    renderer.texture_draws.clear();
+    renderer.state.capturing = true;
+    scene.render(&mut renderer);
+    assert_eq!(renderer.texture_draws, [viewport]);
+    assert_eq!(renderer.failures, 0);
+}
+
+#[test]
+fn regional_draw_cull_rejects_scene_mutation_after_skipping_a_body() {
+    let _lock = lock();
+    let viewport = r(0, 0, 100, 100);
+    let scene = Scene::default();
+    scene.set_size(viewport.size());
+    let _lower = add_opaque_rect(scene.root(), viewport);
+    let _left = add_opaque_rect(scene.root(), r(0, 0, 60, 100));
+    let right = add_opaque_rect(scene.root(), r(40, 0, 60, 100));
+    let mut renderer = Recorder::default();
+    renderer.set_output_context(OutputRenderContext {
+        output_id: "regional-cull-reentry".into(),
+        logical_viewport: viewport,
+        native_target_size: viewport.size(),
+        ..Default::default()
+    });
+    scene.render(&mut renderer);
+    assert_eq!(renderer.color_draws.len(), 3);
+    renderer.color_draws.clear();
+    renderer.actual_clip = Some(viewport);
+    renderer.on_fill = Some(Box::new(move || move_to(&right, 80, 0)));
+    // The first real color paint is now the left cover, not the lower
+    // rectangle. The callback invalidates that earlier full-coverage proof.
+    scene.render(&mut renderer);
+    assert_eq!(renderer.color_draws, [r(0, 0, 60, 100), r(80, 0, 60, 100)]);
+    assert_eq!(renderer.failures, 1);
 }

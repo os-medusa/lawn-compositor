@@ -81,6 +81,12 @@ pub trait OutputDrawHost {
         }
         .plan(false)
     }
+    /// Look ahead without ticking animations, issuing GPU commands or
+    /// consuming any request. None means the host cannot certify idleness;
+    /// legacy/temporarily busy hosts remain conservatively scheduled.
+    fn pending_frame_demand(&self) -> Option<FrameDemand> {
+        None
+    }
     /// Complete real client frame callbacks without GPU/KMS work.
     fn dispatch_callbacks_only(&mut self, _sample_time: Time) -> bool {
         false
@@ -208,6 +214,36 @@ pub enum RouteProof {
     Configured,
 }
 
+/// Common per-output decisions made by the scheduler before either native
+/// renderer begins. A present plan is an attempt, not GPU work or a flip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FramePlanStatistics {
+    pub idle: u64,
+    pub callbacks_only: u64,
+    pub present: u64,
+    pub forced_upgrade: u64,
+    pub callback_fallback: u64,
+    pub scene_damage: u64,
+    pub feedback: u64,
+    pub producer: u64,
+    pub capture: u64,
+}
+impl FramePlanStatistics {
+    fn record_present(&mut self, plan: FramePlan) {
+        self.present = self.present.saturating_add(1);
+        if let FramePlan::Present(demand) = plan {
+            self.scene_damage = self
+                .scene_damage
+                .saturating_add(u64::from(demand.scene_damage));
+            self.feedback = self
+                .feedback
+                .saturating_add(u64::from(demand.presentation_feedback));
+            self.producer = self.producer.saturating_add(u64::from(demand.producer));
+            self.capture = self.capture.saturating_add(u64::from(demand.capture));
+        }
+    }
+}
+
 /// Source WindowDebug1 output instrumentation. The frame counters refer
 /// to actual renderer begins, accepted frame plans and successful *frame
 /// submission* KMS commits, not every ioctl (TEST_ONLY, power and grouped
@@ -228,6 +264,15 @@ pub struct OutputStatistics {
     pub hardware_cursor: bool,
     pub last_kernel_sequence: u32,
     pub last_kernel_time_ms: u32,
+    pub frame_plans: FramePlanStatistics,
+    pub queued_accepted: u64,
+    pub pending_current: usize,
+    pub pending_limit: usize,
+    pub pending_high_water: usize,
+    pub timed_draws: u64,
+    pub demand_probes: u64,
+    pub demand_suppressed: u64,
+    pub demand_conservative: u64,
 }
 fn process_cpu_now() -> Time {
     let stamp = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
@@ -246,6 +291,11 @@ struct OutputCounters {
     direct_scanout_frames: u64,
     overlay_frames: u64,
     last_kernel_time_ms: u32,
+    frame_plans: FramePlanStatistics,
+    queued_accepted: u64,
+    demand_probes: u64,
+    demand_suppressed: u64,
+    demand_conservative: u64,
 }
 /// Source DrmOutput frame-state core. Native page-flip callbacks queue the
 /// exact record; the owning main loop calls dispatch_events outside an
@@ -493,13 +543,22 @@ impl DrmOutputFrames {
             hardware_cursor: self.cursor.is_some(),
             last_kernel_sequence: self.last_sequence,
             last_kernel_time_ms: c.last_kernel_time_ms,
+            frame_plans: c.frame_plans.clone(),
+            queued_accepted: c.queued_accepted,
+            pending_current: self.scheduler.pending_frames(),
+            pending_limit: self.scheduler.max_pending_frames(),
+            pending_high_water: self.scheduler.stats().pending_high_water,
+            timed_draws: self.scheduler.stats().timed_draws,
+            demand_probes: c.demand_probes,
+            demand_suppressed: c.demand_suppressed,
+            demand_conservative: c.demand_conservative,
         }
     }
     pub fn stats_line(&self, name: &str) -> String {
         let c = self.statistics();
         let s = self.scheduler.stats();
         format!(
-            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {}",
+            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {} plan-idle {} plan-callback-only {} plan-present {} plan-force-upgrade {} plan-callback-fallback {} plan-scene-damage {} plan-feedback {} plan-producer {} plan-capture {} queued-accepted {} pending-current {} pending-limit {} pending-high-water {} timed-draws {} demand-probes {} demand-suppressed {} demand-conservative {}",
             name,
             c.duration_ns / 1_000_000,
             c.process_cpu_ns / 1_000_000,
@@ -531,7 +590,30 @@ impl DrmOutputFrames {
             s.reasons[2],
             s.reasons[3],
             s.reasons[4],
+            c.frame_plans.idle,
+            c.frame_plans.callbacks_only,
+            c.frame_plans.present,
+            c.frame_plans.forced_upgrade,
+            c.frame_plans.callback_fallback,
+            c.frame_plans.scene_damage,
+            c.frame_plans.feedback,
+            c.frame_plans.producer,
+            c.frame_plans.capture,
+            c.queued_accepted,
+            c.pending_current,
+            c.pending_limit,
+            c.pending_high_water,
+            c.timed_draws,
+            c.demand_probes,
+            c.demand_suppressed,
+            c.demand_conservative,
         )
+    }
+    pub(crate) fn note_demand_probes(&mut self, probes: u64, suppressed: u64, conservative: u64) {
+        let c = &mut self.counters;
+        c.demand_probes = c.demand_probes.saturating_add(probes);
+        c.demand_suppressed = c.demand_suppressed.saturating_add(suppressed);
+        c.demand_conservative = c.demand_conservative.saturating_add(conservative);
     }
     pub fn frames(&self) -> &OutputFrames {
         &self.frames
@@ -1204,6 +1286,7 @@ impl DrmOutputFrames {
         submitted.set_drawn(result.drawn_at, result.drawn_fence);
         submitted.set_drawn_mark(result.drawn_mark);
         if queue {
+            self.counters.queued_accepted = self.counters.queued_accepted.saturating_add(1);
             if let Some(stale) = self.frames.queue(submitted) {
                 self.discard(stale);
                 self.scheduler.failed(stale);
@@ -1257,22 +1340,37 @@ impl DrmOutputFrames {
             return;
         }
         if self.force_frame {
+            if !matches!(plan, FramePlan::Present(_)) {
+                self.counters.frame_plans.forced_upgrade =
+                    self.counters.frame_plans.forced_upgrade.saturating_add(1);
+            }
             plan = plan.force();
         }
         match plan {
             FramePlan::Idle => {
+                self.counters.frame_plans.idle = self.counters.frame_plans.idle.saturating_add(1);
                 self.report_deadline_pressure(false);
                 self.scheduler.skipped(frame);
                 return;
             }
             FramePlan::CallbacksOnly if host.dispatch_callbacks_only(sample_time) => {
                 // No presentation event, GPU draw, or atomic submission.
+                self.counters.frame_plans.callbacks_only =
+                    self.counters.frame_plans.callbacks_only.saturating_add(1);
                 self.report_deadline_pressure(false);
                 self.scheduler.skipped(frame);
                 return;
             }
-            FramePlan::CallbacksOnly | FramePlan::Present(_) => {}
+            FramePlan::CallbacksOnly => {
+                self.counters.frame_plans.callback_fallback = self
+                    .counters
+                    .frame_plans
+                    .callback_fallback
+                    .saturating_add(1);
+            }
+            FramePlan::Present(_) => {}
         }
+        self.counters.frame_plans.record_present(plan);
         // A positively dark route is a valid secure recovery result, but
         // the next image must establish a new KMS mode (not re-use old FBs).
         let modeset = self.route_proof == RouteProof::ConfirmedDark;

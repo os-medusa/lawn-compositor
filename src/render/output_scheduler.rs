@@ -42,6 +42,10 @@ pub struct Stats {
     pub missed: u64,
     pub late_demand: u64,
     pub reasons: [u64; 5],
+    /// Actual accepted scheduling depth, including already queued work.
+    pub pending_high_water: usize,
+    /// Accepted timing observations, not a claim of GPU power or KMS count.
+    pub timed_draws: u64,
 }
 #[derive(Clone, Copy)]
 struct Pending {
@@ -151,6 +155,9 @@ impl OutputScheduler {
     pub fn pending_frames(&self) -> usize {
         self.pending.len()
     }
+    pub fn max_pending_frames(&self) -> usize {
+        self.max_pending
+    }
     pub fn draw_budget(&self) -> Duration {
         self.late_budget.max(self.drawn_budget)
     }
@@ -240,6 +247,12 @@ impl OutputScheduler {
     }
     pub fn set_max_pending_frames(&mut self, count: usize) {
         self.max_pending = count.max(1);
+        // A previously armed wake can be waiting with one accepted frame
+        // when a 2->1 policy change occurs. Do not start another frame above
+        // the new bound, or discard any already submitted storage.
+        if self.state == State::Scheduled && self.pending.len() >= self.max_pending {
+            self.state = State::FlipPending;
+        }
         self.settle();
     }
     pub fn resume(&mut self) {
@@ -333,6 +346,7 @@ impl OutputScheduler {
             compositor_work,
             took: None,
         });
+        self.stats.pending_high_water = self.stats.pending_high_water.max(self.pending.len());
         self.frame = 0;
         self.failures = 0;
         self.state = State::Idle;
@@ -429,6 +443,9 @@ impl OutputScheduler {
             return;
         }
         let took = done - pending.began;
+        if pending.took.is_none() {
+            self.stats.timed_draws = self.stats.timed_draws.saturating_add(1);
+        }
         pending.took = Some(took);
         self.draw_times.push_back(took);
         if self.draw_times.len() > K_DRAW_TIME_WINDOW {

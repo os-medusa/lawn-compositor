@@ -263,9 +263,16 @@ impl CaptureRuntime {
             Some(visible),
             Rc::new(move || session.allows_capture() && active.get()),
             Rc::new(move || {
-                compositor.mutate_when_idle(|t| t.schedule_repaint(false));
-                if let Some(repaint) = signal.borrow().clone() {
+                let native_repaint = signal.borrow().clone();
+                if let Some(repaint) = native_repaint {
+                    // The bound native output owner uses the common local
+                    // FrameDemand probe (including capture by output name).
+                    // Do not also broadcast a global surface repaint.
                     repaint();
+                } else {
+                    // Retain the original source fallback for a capture
+                    // owner that has no native outputs attached yet.
+                    compositor.mutate_when_idle(|t| t.schedule_repaint(false));
                 }
             }),
         )?;

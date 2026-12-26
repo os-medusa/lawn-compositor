@@ -176,7 +176,7 @@ run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_d
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 # Real staging ownership and measured command/wait count gate. Timing itself
 # is recorded evidence, not a portable speed or energy assertion.
-run_tests actual-vulkan-staged-shm-upload "$libtest" 8 0 render::vulkan_renderer::staged_upload_tests::
+run_tests actual-vulkan-staged-shm-upload "$libtest" 11 0 render::vulkan_renderer::staged_upload_tests::
 run_tests actual-mapped-shadow-batches "$libtest" 3 0 render::vulkan_renderer::mapped_batch_tests::
 run_tests grid-geometry-policy "$libtest" 2 0 render::vulkan_renderer::grid_geometry_tests::
 # Exercise the actual first private snapshot, not a warmed/replayed shader
@@ -193,7 +193,7 @@ run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::i
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
 run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
-run_tests drm-legacy-and-real-readiness "$drm_test" 136 1
+run_tests drm-legacy-and-real-readiness "$drm_test" 139 3
 # The full previous group must cover existing Egl/mode owner, native event
 # readiness and capture, not only count unconnected unit checks.
 for test in source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_before_modeset \
@@ -220,6 +220,9 @@ done
 # Actual local Vulkan+SHM GPU pixels through the typed production scene host;
 # fake KMS FB IDs/event source are intentionally separate from GPU storage.
 run_tests actual-vulkan-shared-scene-mock-kms "$drm_test" 1 0 actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger --ignored --exact
+# Stage 2: real dual-output geometry and shared work policy, including retained sparse SHM.
+run_tests actual-vulkan-stage2-two-head "$drm_test" 1 0 stage2_frame_plan::stage2_frame_plan_efficiency_actual_vulkan --ignored --exact
+run_tests actual-vulkan-stage2-rotated-retry "$drm_test" 1 0 stage2_frame_plan::stage2_common_context_rotated_retry_actual_vulkan --ignored --exact
 # Real named production entry: compile a deterministic independent Wayland
 # SHM client; ordinary layer role is the currently supported source path.
 # Do not conflate this with decorated XDG windows, native KMS, glass, etc.

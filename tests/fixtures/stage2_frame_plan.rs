@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//! A shared, deterministic FramePlan workload with actual software GPU targets.
+//! KMS/flip cookies come from the existing recording DRM fixture, not devices.
+use super::{NativeRuntimeFixture, Reason, SIZE, commits, composed, no_color_config};
+use glow::HasContext;
+use lawn_compositor::{
+    backend::drm::{
+        composited_buffer::CompositedBuffer,
+        scene_output_host::{
+            CompositedTarget, NativeFrameRenderer, SceneDrawCallbacks, SceneDrawSettings,
+        },
+        submitted_frame::CompositedFrameStorage,
+    },
+    compositor::{
+        fence_watch::SurfaceDispatcher,
+        output::{Output, OutputTransform, OutputView},
+        shm_pool::ShmPool,
+        surface::SurfaceBuffer,
+    },
+    core::main_loop::MainLoop,
+    display::{
+        display_manager::DisplayManager,
+        native_scene_output::{SceneOutputBinding, SceneOutputContext},
+        output_frame_binding::FrameTokens,
+    },
+    render::{
+        egl_context::EglContext,
+        egl_render_target::EglRenderTarget,
+        egl_renderer::EglRenderer,
+        output_render_context::OutputRenderContext,
+        renderer::{Color, Renderer},
+        texture::PixelFormat,
+    },
+    scene::{node_behavior::ColorNode, scene::Scene},
+};
+use lawn_toolkit::base::geometry::{Point, Rect, Size};
+use std::{
+    cell::{Cell, RefCell},
+    io::Write,
+    rc::Rc,
+    time::Duration,
+};
+
+#[derive(Default)]
+struct Observation {
+    begins: Cell<u64>,
+    contexts: RefCell<Vec<OutputRenderContext>>,
+    final_tokens: RefCell<Vec<u64>>,
+    // Pixels (6,5) outside and (7,6) inside the 2x2 SHM damage.
+    pixels: RefCell<Vec<[u32; 2]>>,
+    callbacks: Cell<u64>,
+}
+
+// This storage denotes an accepted *recording* KMS frame. The EGL pbuffer is
+// not a scanout BO; no framebuffer, export or physical GPU is asserted.
+struct LocalEglStorage;
+impl CompositedFrameStorage for LocalEglStorage {}
+struct EglTarget {
+    context: Rc<EglContext>,
+    target: Rc<RefCell<EglRenderTarget>>,
+    observed: Rc<Observation>,
+    samples: [(i32, i32); 2],
+}
+impl CompositedTarget for EglTarget {
+    fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
+        let context = renderer.state().output_context().clone();
+        let ok = renderer.begin_frame(self.target.clone());
+        if ok {
+            self.observed.begins.set(self.observed.begins.get() + 1);
+            self.observed.contexts.borrow_mut().push(context);
+        }
+        ok
+    }
+    #[allow(unsafe_code)]
+    fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+        let gl = self.context.gl().unwrap();
+        let mut pixels = [0; 2];
+        for (index, (x, y)) in self.samples.into_iter().enumerate() {
+            let mut rgba = [0; 4];
+            // SAFETY: the real EGL target is current and the 1x1 RGBA
+            // destination is owned and exactly four bytes.
+            unsafe {
+                gl.read_pixels(
+                    x,
+                    SIZE.height - y - 1,
+                    1,
+                    1,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut rgba)),
+                );
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            pixels[index] = u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]]);
+        }
+        let final_token = renderer.state().output_context().frame;
+        if !renderer.end_frame(&self.target) {
+            return (false, None);
+        }
+        self.observed.final_tokens.borrow_mut().push(final_token);
+        let mut frames = self.observed.pixels.borrow_mut();
+        frames.push(pixels);
+        (
+            true,
+            Some(CompositedBuffer {
+                primary: composed(55 + frames.len() as u32),
+                storage: Box::new(LocalEglStorage),
+            }),
+        )
+    }
+}
+
+#[cfg(feature = "vulkan")]
+mod vk_target {
+    use super::*;
+    use lawn_compositor::{
+        backend::drm::scene_output_host::{DrawCompletion, FrameFinish},
+        render::{
+            output_scheduler::monotonic_now, vulkan_device::VulkanDevice,
+            vulkan_image::VulkanTarget, vulkan_renderer::VulkanRenderer,
+        },
+    };
+    struct LocalVkStorage {
+        _target: Rc<VulkanTarget>,
+    }
+    impl CompositedFrameStorage for LocalVkStorage {}
+    pub(super) struct VkTarget {
+        pub device: Rc<VulkanDevice>,
+        pub recording: Option<Rc<VulkanTarget>>,
+        pub observed: Rc<Observation>,
+        pub samples: [(i32, i32); 2],
+    }
+    impl VkTarget {
+        fn complete(&mut self, renderer: &mut VulkanRenderer) -> FrameFinish {
+            let target = self
+                .recording
+                .take()
+                .expect("actual local recording target");
+            let final_token = renderer.state().output_context().frame;
+            let bitmap = renderer
+                .finish_frame_readback()
+                .expect("actual Vulkan fence and readback");
+            assert!(!target.busy());
+            assert!(!renderer.in_frame());
+            assert!(!renderer.frame_failed());
+            self.observed.final_tokens.borrow_mut().push(final_token);
+            let mut frames = self.observed.pixels.borrow_mut();
+            frames.push(self.samples.map(|(x, y)| bitmap.pixel(x, y)));
+            FrameFinish {
+                swapped: true,
+                buffer: Some(CompositedBuffer {
+                    primary: composed(55 + frames.len() as u32),
+                    storage: Box::new(LocalVkStorage { _target: target }),
+                }),
+                // Already proved actual local GPU completion, no invented SyncFD.
+                completion: DrawCompletion {
+                    drawn_at: Some(monotonic_now()),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+    impl CompositedTarget<VulkanRenderer> for VkTarget {
+        fn begin(&mut self, renderer: &mut VulkanRenderer) -> bool {
+            assert!(Rc::ptr_eq(renderer.device(), &self.device));
+            // Never render into the storage retained by the recording KMS
+            // ledger. Separate local images, not a claimed native scanout pool.
+            let target = VulkanTarget::new(&self.device, SIZE).expect("real local Vk image");
+            let context = renderer.state().output_context().clone();
+            if !renderer.begin_frame(target.clone()) {
+                return false;
+            }
+            self.recording = Some(target);
+            self.observed.begins.set(self.observed.begins.get() + 1);
+            self.observed.contexts.borrow_mut().push(context);
+            true
+        }
+        fn finish(&mut self, renderer: &mut VulkanRenderer) -> (bool, Option<CompositedBuffer>) {
+            let frame = self.complete(renderer);
+            (frame.swapped, frame.buffer)
+        }
+        fn finish_with_completion(&mut self, renderer: &mut VulkanRenderer) -> FrameFinish {
+            self.complete(renderer)
+        }
+    }
+}
+
+fn shm(bgra: [u8; 4]) -> Rc<dyn SurfaceBuffer> {
+    let mut file = std::fs::File::from(
+        rustix::fs::memfd_create("lawn-stage2-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    let pixels = bgra.repeat(8 * 8);
+    file.write_all(&pixels).unwrap();
+    let pool = ShmPool::create(file.into(), pixels.len() as i32).unwrap();
+    Rc::new(
+        pool.create_buffer(Size::new(8, 8), 0, 32, PixelFormat::Bgra8888)
+            .unwrap(),
+    )
+}
+
+// Dispatch actual event-loop work, then acknowledge only exact outstanding
+// recording KMS cookies. Allow warm-up/reentrant source posts to settle; no
+// deadline/watts/physical performance conclusion is drawn from this loop.
+fn quiesce(outputs: &[NativeRuntimeFixture; 2]) {
+    let mut quiet = 0;
+    for _ in 0..500 {
+        for output in outputs {
+            output.main.event_loop().dispatch().unwrap();
+            if let Some(frame) = output
+                .runtime
+                .inspect(|driver| driver.frames().pending_frame())
+                .unwrap()
+            {
+                let sequence = output
+                    .runtime
+                    .inspect(|driver| driver.statistics().last_kernel_sequence)
+                    .unwrap()
+                    + 1;
+                output.flip(frame, sequence);
+            }
+            assert!(output.runtime.take_error().is_none());
+        }
+        if outputs.iter().all(|output| {
+            output.runtime.wakeup_armed().is_none() && output.runtime.timeout_armed().is_none()
+        }) {
+            quiet += 1;
+            if quiet == 3 {
+                return;
+            }
+        } else {
+            quiet = 0;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("recording native frame workload did not settle");
+}
+
+#[derive(Clone, Debug)]
+struct Counts {
+    renders: u64,
+    kms: u64,
+    normal: u64,
+    complete: u64,
+    target_begins: u64,
+    target_finishes: u64,
+    mock_commits: u64,
+    callbacks: u64,
+    requests: u64,
+    skips: u64,
+    // Idle, callback-only, present plan counts, not inferred from GPU work.
+    plans: [u64; 3],
+    probes: u64,
+    suppressed: u64,
+}
+impl Counts {
+    fn gpu(&self) -> [u64; 7] {
+        [
+            self.renders,
+            self.kms,
+            self.normal,
+            self.complete,
+            self.target_begins,
+            self.target_finishes,
+            self.mock_commits,
+        ]
+    }
+}
+fn snapshot(
+    backend: &str,
+    phase: &str,
+    outputs: &[NativeRuntimeFixture; 2],
+    observations: &[Rc<Observation>; 2],
+) -> [Counts; 2] {
+    [0, 1].map(|index| {
+        let output = &outputs[index];
+        let observed = &observations[index];
+        let (stats, scheduling, line) = output.runtime.inspect(|driver| (
+            driver.statistics(), driver.scheduler().stats().clone(),
+            driver.stats_line(if index == 0 { "stage2-left" } else { "stage2-right" }),
+        )).unwrap();
+        let c = Counts {
+            renders: stats.renders,
+            kms: stats.kms_commits,
+            normal: stats.normal_commits,
+            complete: stats.unique_completions,
+            target_begins: observed.begins.get(),
+            target_finishes: observed.pixels.borrow().len() as u64,
+            mock_commits: commits(&output.device).len() as u64,
+            callbacks: observed.callbacks.get(),
+            requests: scheduling.requests,
+            skips: scheduling.skips,
+            plans: [stats.frame_plans.idle, stats.frame_plans.callbacks_only, stats.frame_plans.present],
+            probes: stats.demand_probes,
+            suppressed: stats.demand_suppressed,
+        };
+        println!("LAWN_STAGE2_STATS {backend} {phase} target-begins {} target-finishes {} frame-callbacks {} mock-commits {} {line}", c.target_begins, c.target_finishes, c.callbacks, c.mock_commits);
+        c
+    })
+}
+fn assert_delta(old: &Counts, new: &Counts, gpu: u64, callbacks: u64) {
+    for (before, after) in old.gpu().into_iter().zip(new.gpu()) {
+        assert_eq!(after, before + gpu, "{old:?} -> {new:?}");
+    }
+    assert_eq!(new.callbacks, old.callbacks + callbacks);
+}
+
+// A suppressed source hint is not an accepted scheduler request or a wake.
+// Verify the post-source-turn counters inside libtest as well as offline logs.
+fn assert_no_wake(old: &Counts, new: &Counts, source_hint: bool) {
+    assert_eq!(
+        new.requests, old.requests,
+        "unaffected output request: {old:?} -> {new:?}"
+    );
+    assert_eq!(
+        new.skips, old.skips,
+        "unaffected output skip: {old:?} -> {new:?}"
+    );
+    assert_eq!(
+        new.plans, old.plans,
+        "unaffected output plan: {old:?} -> {new:?}"
+    );
+    if source_hint {
+        assert!(new.probes > old.probes, "unaffected output was not checked");
+        assert!(
+            new.suppressed > old.suppressed,
+            "unaffected demand was not positively suppressed"
+        );
+    } else {
+        assert_eq!(new.probes, old.probes);
+        assert_eq!(new.suppressed, old.suppressed);
+    }
+}
+
+fn workload<R: NativeFrameRenderer, T: CompositedTarget<R> + 'static>(
+    backend: &str,
+    renderer: Rc<RefCell<R>>,
+    target: impl Fn(Rc<Observation>) -> T,
+) {
+    let main_left = MainLoop::new().unwrap();
+    let main_right = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(Size::new(SIZE.width * 2, SIZE.height));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main_left.event_loop().clone(), scene.root());
+    let models = [0, 1].map(|index| Output {
+        name: if index == 0 {
+            "stage2-left".into()
+        } else {
+            "stage2-right".into()
+        },
+        display_id: format!("stage2-{index}"),
+        position: Point::new(index as i32 * SIZE.width, 0),
+        pixel_size: SIZE,
+        ..Default::default()
+    });
+    let observations = [0, 1].map(|_| Rc::new(Observation::default()));
+    let initial = [shm([0, 0, 255, 255]), shm([255, 0, 0, 255])];
+    let ids = compositor
+        .mutate(|tree| {
+            tree.set_output_views(
+                models
+                    .iter()
+                    .map(|model| OutputView {
+                        id: model.display_id.clone(),
+                        wayland_name: model.name.clone(),
+                        bounds: model.logical_bounds(),
+                        scale: model.scale,
+                    })
+                    .collect(),
+            );
+            [0, 1].map(|index| {
+                let id = tree.create_surface();
+                tree.set_surface_position(id, Point::new(index as i32 * SIZE.width + 6, 5));
+                let surface = tree.surface_mut(id).unwrap();
+                surface.attach(Some(&initial[index]), Point::default());
+                surface.damage_buffer(Rect::from(Size::new(8, 8)));
+                tree.commit(id);
+                id
+            })
+        })
+        .unwrap();
+    let manager = Rc::new(DisplayManager::default());
+    let tokens = Rc::new(FrameTokens::default());
+    let bind = |main, index: usize| {
+        NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
+            // Compare composition, not promotion/native scanout support.
+            driver.set_direct_scanout(false);
+            let bound = SceneOutputBinding::new(
+                driver,
+                target(observations[index].clone()),
+                &SceneOutputContext {
+                    renderer: renderer.clone(),
+                    scene: scene.clone(),
+                    manager: manager.clone(),
+                    compositor: compositor.clone(),
+                    tokens: tokens.clone(),
+                    event_loop,
+                },
+                models[index].clone(),
+                Rc::new(SceneDrawSettings::default()),
+                SceneDrawCallbacks::default(),
+                false,
+            )
+            .unwrap();
+            (bound.runtime.clone(), bound)
+        })
+    };
+    let (left, left_binding) = bind(main_left, 0);
+    let (right, right_binding) = bind(main_right, 1);
+    let outputs = [left, right];
+    let _bindings = [left_binding, right_binding];
+    for output in &outputs {
+        assert!(output.runtime.enable().unwrap());
+        output.flip(1, 1);
+    }
+    // Startup forced repaint is intentionally outside steady-state deltas.
+    for output in &outputs {
+        output.runtime.schedule_frame(Reason::Scene, false);
+    }
+    quiesce(&outputs);
+    assert!(initial.iter().all(|buffer| buffer.buffer().is_released()));
+    assert_eq!(
+        *observations[0].pixels.borrow().last().unwrap(),
+        [0xffff0000; 2]
+    );
+    assert_eq!(
+        *observations[1].pixels.borrow().last().unwrap(),
+        [0xff0000ff; 2]
+    );
+    for index in 0..2 {
+        assert!(observations[index].contexts.borrow().iter().all(|context| {
+            context.output_id == models[index].name
+                && context.logical_viewport == models[index].logical_bounds()
+                && context.native_target_size == models[index].pixel_size
+                && context.native_content_rect == models[index].native_content_rect
+                && context.scale == models[index].render_scale
+                && context.transform == models[index].transform as u32
+        }));
+    }
+    let baseline = snapshot(backend, "settled", &outputs, &observations);
+    quiesce(&outputs);
+    let idle = snapshot(backend, "idle", &outputs, &observations);
+    for index in 0..2 {
+        assert_delta(&baseline[index], &idle[index], 0, 0);
+        assert_no_wake(&baseline[index], &idle[index], false);
+    }
+
+    // An explicit spurious Scene wake exercises the FramePlan Idle branch;
+    // it is not the same as a continuously rearming output.
+    outputs[0].runtime.schedule_frame(Reason::Scene, false);
+    quiesce(&outputs);
+    let spurious = snapshot(backend, "explicit-idle", &outputs, &observations);
+    for index in 0..2 {
+        assert_delta(&idle[index], &spurious[index], 0, 0);
+    }
+    assert_eq!(spurious[0].requests, idle[0].requests + 1);
+    assert_eq!(spurious[0].skips, idle[0].skips + 1);
+    assert_eq!(
+        spurious[0].plans,
+        [idle[0].plans[0] + 1, idle[0].plans[1], idle[0].plans[2]]
+    );
+    assert_no_wake(&idle[1], &spurious[1], false);
+
+    let callback = observations[0].clone();
+    compositor
+        .mutate(|tree| {
+            tree.surface_mut(ids[0])
+                .unwrap()
+                .request_frame_callback(move |when| {
+                    if when.is_some() {
+                        callback.callbacks.set(callback.callbacks.get() + 1);
+                    }
+                });
+            tree.commit(ids[0]);
+        })
+        .unwrap();
+    quiesce(&outputs);
+    let callbacks = snapshot(backend, "callback-left", &outputs, &observations);
+    assert_delta(&spurious[0], &callbacks[0], 0, 1);
+    assert_delta(&spurious[1], &callbacks[1], 0, 0);
+    assert!(callbacks[0].requests > spurious[0].requests);
+    assert_eq!(callbacks[0].plans[1], spurious[0].plans[1] + 1);
+    assert_eq!(callbacks[0].plans[2], spurious[0].plans[2]);
+    assert_no_wake(&spurious[1], &callbacks[1], true);
+
+    let presentation = [0, 1].map(|_| Rc::new(RefCell::new(Vec::new())));
+    let mut previous = callbacks;
+    let changed = [shm([0, 255, 0, 255]), shm([0, 255, 255, 255])];
+    for index in 0..2 {
+        let callback = observations[index].clone();
+        let feedback = presentation[index].clone();
+        compositor
+            .mutate(|tree| {
+                let surface = tree.surface_mut(ids[index]).unwrap();
+                surface.attach(Some(&changed[index]), Point::default());
+                // All producer bytes changed, but only these four pixels were
+                // advertised. The retained texture must preserve outside pixels.
+                surface.damage_buffer(Rect::new(1, 1, 2, 2));
+                surface.request_frame_callback(move |when| {
+                    if when.is_some() {
+                        callback.callbacks.set(callback.callbacks.get() + 1);
+                    }
+                });
+                surface.request_presentation_callback(move |result| {
+                    feedback.borrow_mut().push(result.valid())
+                });
+                tree.commit(ids[index]);
+            })
+            .unwrap();
+        quiesce(&outputs);
+        assert!(changed[index].buffer().is_released());
+        assert_eq!(*presentation[index].borrow(), [true]);
+        let actual = *observations[index].pixels.borrow().last().unwrap();
+        assert_eq!(
+            actual,
+            if index == 0 {
+                [0xffff0000, 0xff00ff00]
+            } else {
+                [0xff0000ff, 0xffffff00]
+            }
+        );
+        let current = snapshot(
+            backend,
+            if index == 0 {
+                "damage-left"
+            } else {
+                "damage-right"
+            },
+            &outputs,
+            &observations,
+        );
+        assert_delta(&previous[index], &current[index], 1, 1);
+        assert_delta(&previous[1 - index], &current[1 - index], 0, 0);
+        assert!(current[index].requests > previous[index].requests);
+        assert_eq!(current[index].plans[2], previous[index].plans[2] + 1);
+        assert_eq!(current[index].plans[1], previous[index].plans[1]);
+        assert_no_wake(&previous[1 - index], &current[1 - index], true);
+        previous = current;
+    }
+    println!(
+        "LAWN_STAGE2_ACTUAL_WORKLOAD_PASS {backend}: actual local GPU pixels, recording KMS only; no physical energy claim"
+    );
+}
+
+#[test]
+fn stage2_frame_plan_efficiency_actual_gles() {
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(context.clone())));
+    workload("gles", renderer, |observed| EglTarget {
+        context: context.clone(),
+        target: Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
+        )),
+        observed,
+        samples: [(6, 5), (7, 6)],
+    });
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual software Vulkan ICD; KMS is recording only"]
+fn stage2_frame_plan_efficiency_actual_vulkan() {
+    use lawn_compositor::render::{vulkan_device::VulkanDevice, vulkan_renderer::VulkanRenderer};
+    let device = VulkanDevice::open_offscreen().expect("actual software Vk device");
+    let renderer = Rc::new(RefCell::new(VulkanRenderer::new(device.clone()).unwrap()));
+    workload("vulkan", renderer, |observed| vk_target::VkTarget {
+        device: device.clone(),
+        recording: None,
+        observed,
+        samples: [(6, 5), (7, 6)],
+    });
+}
+
+/// Actual recording target and common SceneOutputHost with a nonzero
+/// logical origin, quarter-turn transform and offset native content.
+/// Reject one real composition KMS attempt: the source prepared retry must
+/// restore exactly the same geometry and actual source token before begin.
+fn projection_retry_workload<R: NativeFrameRenderer, T: CompositedTarget<R> + 'static>(
+    renderer: Rc<RefCell<R>>,
+    target: impl Fn(Rc<Observation>) -> T,
+) {
+    let main = MainLoop::new().unwrap();
+    let mut scene = Scene::default();
+    scene.set_size(Size::new(256, 300));
+    scene.set_background(Color {
+        r: 0.,
+        g: 0.,
+        b: 0.,
+        a: 1.,
+    });
+    let scene = Rc::new(scene);
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let model = Output {
+        name: "rotated-letterbox-retry".into(),
+        display_id: "projection-retry".into(),
+        position: Point::new(100, 200),
+        pixel_size: SIZE,
+        transform: OutputTransform::Rotate90,
+        logical_extent: Size::new(32, 48),
+        native_content_rect: Rect::new(8, 6, 48, 32),
+        ..Default::default()
+    };
+    let node = scene
+        .root()
+        .add_child(ColorNode::create(
+            Color {
+                r: 1.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+            "projection test color",
+        ))
+        .unwrap();
+    node.with(|node| node.set_geometry(Rect::new(104, 202, 8, 8)))
+        .unwrap();
+    let observed = Rc::new(Observation::default());
+    let manager = Rc::new(DisplayManager::default());
+    let tokens = Rc::new(FrameTokens::default());
+    let (fixture, bound) =
+        NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
+            let bound = SceneOutputBinding::new(
+                driver,
+                target(observed.clone()),
+                &SceneOutputContext {
+                    renderer: renderer.clone(),
+                    scene: scene.clone(),
+                    manager,
+                    compositor,
+                    tokens,
+                    event_loop,
+                },
+                model.clone(),
+                Rc::new(SceneDrawSettings::default()),
+                SceneDrawCallbacks::default(),
+                false,
+            )
+            .unwrap();
+            (bound.runtime.clone(), bound)
+        });
+    assert!(fixture.runtime.enable().unwrap());
+    fixture.flip(1, 1);
+    // Preserve the source initial forced-frame debt, then evaluate the
+    // prepare/retry path with an actual visual change and recording KMS.
+    fixture.runtime.schedule_frame(Reason::Scene, false);
+    fixture.drive_to_commit(2);
+    fixture.flip(2, 2);
+    let old = observed.begins.get();
+    assert_eq!(old, 2);
+    // The Rotate90 logical rectangle maps to physical x10..18,y26..34;
+    // both samples are inside native content, one is outside the drawn node.
+    assert_eq!(
+        *observed.pixels.borrow().last().unwrap(),
+        [0xffff0000, 0xff000000]
+    );
+    node.with(|node| {
+        assert!(ColorNode::set_color(
+            node,
+            Color {
+                r: 0.,
+                g: 1.,
+                b: 0.,
+                a: 1.,
+            }
+        ))
+    })
+    .unwrap();
+    fixture
+        .device
+        .real_results
+        .borrow_mut()
+        .extend([false, true]);
+    fixture.runtime.schedule_frame(Reason::Scene, false);
+    fixture.drive_to_commit(3);
+    assert_eq!(
+        fixture
+            .runtime
+            .inspect(|driver| driver.frames().pending_frame())
+            .unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        fixture
+            .runtime
+            .inspect(|driver| driver.statistics().kms_commits)
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        observed.begins.get(),
+        old + 2,
+        "rejected KMS composition plus prepared retry"
+    );
+    let pixels = observed.pixels.borrow();
+    assert_eq!(&pixels[old as usize..], &[[0xff00ff00, 0xff000000]; 2]);
+    let contexts = observed.contexts.borrow();
+    assert!(
+        contexts.iter().all(|context| {
+            context.output_id == model.name
+                && context.logical_viewport == model.logical_bounds()
+                && context.native_target_size == model.pixel_size
+                && context.native_content_rect == model.native_content_rect
+                && context.scale == model.render_scale
+                && context.transform == model.transform as u32
+        }),
+        "target acquisition must observe authoritative geometry on every attempt"
+    );
+    let final_tokens = observed.final_tokens.borrow();
+    assert_eq!(final_tokens[old as usize], final_tokens[old as usize + 1]);
+    assert_eq!(
+        contexts[old as usize + 1].frame,
+        final_tokens[old as usize + 1]
+    );
+    assert!(
+        bound
+            .binding
+            .owns_frame_token(final_tokens[old as usize + 1])
+    );
+    fixture.flip(3, 3);
+}
+
+#[test]
+fn stage2_common_context_rotated_retry_actual_gles() {
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(context.clone())));
+    projection_retry_workload(renderer, |observed| EglTarget {
+        context: context.clone(),
+        target: Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
+        )),
+        observed,
+        samples: [(12, 28), (25, 20)],
+    });
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires actual software Vulkan ICD; KMS is recording only"]
+fn stage2_common_context_rotated_retry_actual_vulkan() {
+    use lawn_compositor::render::{vulkan_device::VulkanDevice, vulkan_renderer::VulkanRenderer};
+    let device = VulkanDevice::open_offscreen().expect("actual software Vk device");
+    let renderer = Rc::new(RefCell::new(VulkanRenderer::new(device.clone()).unwrap()));
+    projection_retry_workload(renderer, |observed| vk_target::VkTarget {
+        device: device.clone(),
+        recording: None,
+        observed,
+        samples: [(12, 28), (25, 20)],
+    });
+}

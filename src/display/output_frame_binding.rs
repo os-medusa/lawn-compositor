@@ -63,6 +63,19 @@ pub struct OutputRenderColor {
     pub peak_luminance: f32,
     pub reference_white: f32,
 }
+impl OutputRenderColor {
+    /// Common geometry and effective output color used both before target
+    /// acquisition and by the authoritative source renderer preparation.
+    pub(crate) fn context(self, model: &Output, token: u64) -> OutputRenderContext {
+        let mut context = render_context(model, token);
+        if self.hdr_active {
+            context.color_mode = OutputColorMode::HdrPq;
+            context.peak_luminance = self.peak_luminance;
+            context.reference_white = self.reference_white;
+        }
+        context
+    }
+}
 impl Default for OutputRenderColor {
     fn default() -> Self {
         Self {
@@ -165,7 +178,10 @@ impl OutputFrameBinding {
         let repaint = compositor.read(|tree| {
             tree.repaint_needed.connect(move |decoration| {
                 if let Some(output) = runtime.upgrade() {
-                    output.schedule_frame(
+                    // Global source hint, not proof every output needs a
+                    // frame. Re-evaluate the local viewport after the
+                    // emitting hierarchy transaction has released its borrow.
+                    output.schedule_demand_check(
                         if decoration {
                             Reason::Decoration
                         } else {
@@ -181,6 +197,16 @@ impl OutputFrameBinding {
     }
     pub fn belongs_to(&self, compositor: &SurfaceDispatcher) -> bool {
         self.compositor.same_instance(compositor)
+    }
+    /// Before renderer preparation there may only be the local scheduler
+    /// generation. A prepared retry must retain the actual global token
+    /// already allocated to this exact binding.
+    pub(crate) fn attempt_frame_token(&self, local_generation: u64) -> u64 {
+        self.tokens
+            .borrow()
+            .get(&local_generation)
+            .copied()
+            .unwrap_or(local_generation)
     }
     pub fn owns_frame_token(&self, token: u64) -> bool {
         token != 0
@@ -268,6 +294,51 @@ impl OutputFrameBinding {
             self.plan_frame(scene, sample_ns, content_pending, capture_pending),
             FramePlan::Idle
         )
+    }
+
+    /// A non-ticking look-ahead for source repaint hints. Do not establish
+    /// or advance output history, dispatch callbacks, emit frame_started,
+    /// or consume producer/capture state while deciding whether to wake.
+    pub(crate) fn pending_frame_demand(
+        &self,
+        scene: &Scene,
+        producer_pending: impl FnOnce(lawn_toolkit::base::geometry::Rect) -> bool,
+        capture_pending: impl FnOnce(&str) -> bool,
+    ) -> Option<FrameDemand> {
+        let model = self.model.try_borrow().ok()?.clone();
+        let viewport = model.logical_bounds();
+        let (callbacks, presentation_feedback) = self
+            .compositor
+            .try_read(|tree| tree.frame_demands(viewport))
+            .ok()?;
+        // A deferred hierarchy callback can update the output model. The
+        // old query may no longer certify this output idle.
+        let current = self.model.try_borrow().ok()?;
+        if current.name != model.name
+            || current.logical_bounds() != viewport
+            || current.pixel_size != model.pixel_size
+            || current.render_scale != model.render_scale
+            || current.transform != model.transform
+            || current.native_content_rect != model.native_content_rect
+        {
+            return None;
+        }
+        drop(current);
+        let scope = {
+            let owner = self.scene_owner.try_borrow().ok()?;
+            let owner = owner.as_ref()?;
+            if owner.output_id != model.name || !owner.handle.same_owner(&scene.damage_handle()) {
+                return None;
+            }
+            owner.scope?
+        };
+        Some(FrameDemand {
+            scene_damage: scene.try_has_owned_damage(&render_context(&model, 0), scope)?,
+            callbacks,
+            presentation_feedback,
+            producer: producer_pending(viewport),
+            capture: capture_pending(&model.name),
+        })
     }
 
     /// The immutable decision contains separate callback, presentation,
@@ -397,14 +468,9 @@ impl OutputFrameBinding {
         // before any renderer work. Its composition fallback must upload
         // resources for that same token rather than allocate a second frame.
         let prepare_content = |token, model: &Output, tree: &mut SurfaceHierarchy, submit: bool| {
-            let mut context = render_context(model, token);
+            let mut context = color.context(model, token);
             context.has_hdr_content = color.experimental_hdr_enabled
                 && scene.has_color_managed_content(context.logical_viewport);
-            if color.hdr_active {
-                context.color_mode = OutputColorMode::HdrPq;
-                context.peak_luminance = color.peak_luminance;
-                context.reference_white = color.reference_white;
-            }
             renderer.set_output_context(context);
             renderer.state_mut().frame_time = sample_ns as f64 / 1_000_000.;
             produce(tree, renderer);

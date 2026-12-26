@@ -9,6 +9,7 @@ use super::{
     drm_output_frames::{
         DrmOutputFrames, OutputDrawHost, OutputFrameEvent, PreparedDriverConfiguration,
     },
+    frame_plan::FramePlan,
     scene_output_host::{
         CompositedTarget, FrameReadiness, NativeFrameRenderer, PreparedCompositedTarget,
     },
@@ -75,6 +76,23 @@ impl RenderWaits {
         self.kms = false;
     }
 }
+/// Repaint hints can originate inside a mutable scene/Wayland transaction.
+/// Coalesce them before looking at the real applied output-local demand.
+#[derive(Clone, Copy, Default)]
+struct DemandHints {
+    reasons: u8,
+    compositor_change: bool,
+}
+impl DemandHints {
+    fn insert(&mut self, reason: Reason, compositor_change: bool) {
+        self.reasons |= 1 << (reason as usize);
+        self.compositor_change |= compositor_change;
+    }
+    fn contains(self, reason: Reason) -> bool {
+        self.reasons & (1 << (reason as usize)) != 0
+    }
+}
+
 struct Inner {
     driver: RefCell<DrmOutputFrames>,
     host: RefCell<Box<dyn OutputDrawHost>>,
@@ -95,6 +113,9 @@ struct Inner {
     pending_render_fault: RefCell<Option<String>>,
     render_prepare_hook: Cell<Option<u64>>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
+    demand_hints: Cell<DemandHints>,
+    demand_check_posted: Cell<bool>,
+    pending_probe_counts: Cell<(u64, u64, u64)>,
     warm_up_pending: Cell<bool>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
     color_changes: RefCell<VecDeque<ColorTransform>>,
@@ -106,6 +127,49 @@ struct Inner {
     last_error: RefCell<Option<io::Error>>,
 }
 impl Inner {
+    fn check_local_demand(self: &Rc<Self>) {
+        self.demand_check_posted.set(false);
+        let hints = self.demand_hints.take();
+        if hints.reasons == 0 || !self.renderer_issue.get() {
+            return;
+        }
+        // A blocked native retry may depend on a client buffer removed or
+        // replaced by this mutation. Do not suppress that revalidation,
+        // even if a look-ahead would otherwise see no new visible work.
+        let retry = self
+            .render_waits
+            .try_borrow()
+            .map_or(true, |waits| waits.retry);
+        let demand = if retry {
+            None
+        } else {
+            self.host
+                .try_borrow()
+                .ok()
+                .and_then(|host| host.pending_frame_demand())
+        };
+        let suppressed = demand.is_some_and(|demand| demand.plan(false) == FramePlan::Idle);
+        let (probes, skipped, conservative) = self.pending_probe_counts.get();
+        self.pending_probe_counts.set((
+            probes.saturating_add(1),
+            skipped.saturating_add(u64::from(suppressed)),
+            conservative.saturating_add(u64::from(demand.is_none())),
+        ));
+        if !suppressed && self.renderer_issue.get() {
+            if hints.compositor_change {
+                self.compositor_change_pending.set(true);
+            }
+            let mut requests = self.pending_requests.borrow_mut();
+            for reason in [Reason::Scene, Reason::Surface, Reason::Decoration] {
+                if hints.contains(reason) {
+                    requests.push((reason, false));
+                }
+            }
+        }
+        // Even a suppressed probe records diagnostics through the existing
+        // driver borrow boundary, without adding scheduler demand or a timer.
+        self.service();
+    }
     fn stop(&self, timer: &Cell<Option<(u64, Time)>>) {
         if let Some((id, _)) = timer.take() {
             self.event_loop.stop_timer(id);
@@ -383,6 +447,8 @@ impl Inner {
         };
         let mut fatal = None;
         loop {
+            let (probes, suppressed, conservative) = self.pending_probe_counts.take();
+            driver.note_demand_probes(probes, suppressed, conservative);
             self.observe_render_fault();
             let pending_fault = self.pending_render_fault.borrow_mut().take();
             if let Some(fault) = pending_fault {
@@ -408,6 +474,7 @@ impl Inner {
                 self.timeout_due.set(false);
                 self.compositor_change_pending.set(false);
                 self.pending_requests.borrow_mut().clear();
+                self.demand_hints.take();
                 self.secure_changes.borrow_mut().clear();
                 self.color_changes.borrow_mut().clear();
                 self.cursor_changes.borrow_mut().clear();
@@ -599,6 +666,7 @@ impl Inner {
                 && !self.configuration_release_pending.get()
                 && !self.warm_up_pending.get()
                 && self.pending_requests.borrow().is_empty()
+                && self.pending_probe_counts.get() == (0, 0, 0)
                 && self.secure_changes.borrow().is_empty()
                 && self.color_changes.borrow().is_empty()
                 && self.cursor_changes.borrow().is_empty()
@@ -712,6 +780,9 @@ impl DrmOutputRuntime {
             pending_render_fault: RefCell::default(),
             render_prepare_hook: Cell::new(None),
             pending_requests: RefCell::default(),
+            demand_hints: Cell::default(),
+            demand_check_posted: Cell::new(false),
+            pending_probe_counts: Cell::default(),
             warm_up_pending: Cell::new(false),
             secure_changes: RefCell::default(),
             color_changes: RefCell::default(),
@@ -807,6 +878,30 @@ impl DrmOutputRuntime {
         // forced warm-up after the current driver borrow, like a scene request.
         self.0.warm_up_pending.set(true);
         self.0.service();
+    }
+    /// A broadcast source repaint hint does not establish that this head
+    /// needs a frame. Check its applied scene, protocol, producer and
+    /// capture demand after the current source transaction ends. Explicit
+    /// startup/resume/animation clock requests use the unfiltered APIs.
+    pub fn schedule_demand_check(&self, reason: Reason, compositor_change: bool) {
+        if matches!(reason, Reason::Startup | Reason::Resume) {
+            if compositor_change {
+                self.0.compositor_change_pending.set(true);
+            }
+            self.schedule_frame(reason, false);
+            return;
+        }
+        let mut hints = self.0.demand_hints.get();
+        hints.insert(reason, compositor_change);
+        self.0.demand_hints.set(hints);
+        if !self.0.demand_check_posted.replace(true) {
+            let weak = Rc::downgrade(&self.0);
+            self.0.event_loop.post(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.check_local_demand();
+                }
+            });
+        }
     }
     pub fn schedule_scene_change(&self, compositor_change: bool) {
         if compositor_change {

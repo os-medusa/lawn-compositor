@@ -274,6 +274,34 @@ fn lowering_limit_throttles_until_queue_drains() {
     assert_eq!(f.s.state(), State::Scheduled);
 }
 #[test]
+fn shrinking_limit_cancels_already_scheduled_extra_wake_without_losing_demand() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.start();
+    f.request();
+    f.due();
+    f.submit();
+    let first = std::mem::take(&mut f.pending);
+    f.request();
+    assert_eq!(f.s.state(), State::Scheduled);
+    let previously_armed = f.deadline();
+    f.s.set_max_pending_frames(1);
+    assert_eq!(f.s.max_pending_frames(), 1);
+    assert_eq!(f.s.pending_frames(), 1);
+    assert_eq!(f.s.state(), State::FlipPending);
+    assert_eq!(f.s.deadline(), None);
+    f.at(previously_armed);
+    assert_eq!(f.s.begin(), 0, "old wake cannot issue beyond the new limit");
+    assert!(f.s.complete(first, None));
+    assert_eq!(f.s.state(), State::Scheduled, "unconsumed request survives");
+    f.due();
+    f.submit();
+    assert_eq!(f.s.pending_frames(), 1);
+    assert_eq!(f.s.stats().pending_high_water, 1);
+    f.flip();
+    assert_eq!(f.s.state(), State::Idle);
+}
+#[test]
 fn completions_past_aimed_slot_count_as_missed() {
     let mut f = Fixture::new();
     f.start();

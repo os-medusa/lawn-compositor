@@ -9,6 +9,29 @@ import unittest
 FIELDS = ("KMS-commits", "unique-completions")
 
 
+def output_record(row, fields=FIELDS):
+    """Parse a single actual OutputStats row, preserving named output identity.
+
+    Additional diagnostic fields may be selected by a separate comparison
+    fixture; the ordinary VM progress gate still uses only FIELDS.
+    """
+    tokens = shlex.split(row) if isinstance(row, str) else row
+    if (len(tokens) < 4 or tokens[:2] != ["Output", "scheduling"]
+            or not tokens[2] or tokens[3] != "duration-ms"):
+        raise ValueError("unexpected output statistics record")
+    name = tokens[2]
+    data = tokens[3:]
+    counters = []
+    for key in fields:
+        if data.count(key) != 1:
+            raise ValueError(f"expected exactly one {key} for {name!r}")
+        i = data.index(key) + 1
+        if i == len(data) or not data[i].isascii() or not data[i].isdecimal():
+            raise ValueError(f"invalid {key} for {name!r}")
+        counters.append(int(data[i]))
+    return name, tuple(counters)
+
+
 def snapshot(reply):
     # busctl --full call returns "as N", then N individually quoted strings.
     args = shlex.split(reply)
@@ -17,23 +40,10 @@ def snapshot(reply):
         raise ValueError("expected a nonempty OutputStats string array")
     outputs = {}
     for row in args[2:]:
-        tokens = shlex.split(row)
-        if (len(tokens) < 4 or tokens[:2] != ["Output", "scheduling"]
-                or not tokens[2] or tokens[3] != "duration-ms"):
-            raise ValueError("unexpected output statistics record")
-        name = tokens[2]
+        name, counters = output_record(row)
         if name in outputs:
             raise ValueError(f"duplicate output {name!r}")
-        counters = []
-        data = tokens[3:]
-        for key in FIELDS:
-            if data.count(key) != 1:
-                raise ValueError(f"expected exactly one {key} for {name!r}")
-            i = data.index(key) + 1
-            if i == len(data) or not data[i].isascii() or not data[i].isdecimal():
-                raise ValueError(f"invalid {key} for {name!r}")
-            counters.append(int(data[i]))
-        outputs[name] = tuple(counters)
+        outputs[name] = counters
     return outputs
 
 

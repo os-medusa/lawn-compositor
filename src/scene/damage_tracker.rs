@@ -50,6 +50,14 @@ struct Frame {
     damage: Region,
     history: BTreeMap<DamageId, Entry>,
     blurs: Vec<Blur>,
+    body_coverage: Vec<BodyCoverage>,
+}
+/// Current-frame rectangular paint proof; independent of accumulated display
+/// debt and never cached before buffer upload.
+pub(super) struct BodyCoverage {
+    pub id: u64,
+    pub bounds: Rect,
+    pub uncovered: Region,
 }
 struct Cached {
     mutations: u64,
@@ -77,6 +85,7 @@ enum Step {
         // old/new damage and removed nodes have independent repair obligations.
         ordinary: Option<Rect>,
         stable_opaque: Option<Rect>,
+        body: Option<(u64, Rect)>,
     },
     Blur {
         blurred: Rect,
@@ -287,6 +296,7 @@ impl DamageTracker {
         backdrop_changed: Option<&BackdropChanged<'_>>,
     ) -> Region {
         self.update_for_draw(root, viewport, scale, transform, backdrop_changed, None)
+            .0
     }
     pub(super) fn update_for_draw(
         &mut self,
@@ -296,7 +306,7 @@ impl DamageTracker {
         transform: u32,
         backdrop_changed: Option<&BackdropChanged<'_>>,
         regional_draw: Option<&dyn Renderer>,
-    ) -> Region {
+    ) -> (Region, Vec<BodyCoverage>) {
         let cached = self.cached.get_mut().take();
         let frame = match cached {
             Some(cached)
@@ -315,7 +325,7 @@ impl DamageTracker {
         self.scale = scale;
         self.transform = transform;
         self.blurs = frame.blurs;
-        frame.damage
+        (frame.damage, frame.body_coverage)
     }
     /// Stage a composited frame or direct-scanout image. The returned region
     /// is what the image must cover, not what was observed only in this draw.
@@ -328,6 +338,7 @@ impl DamageTracker {
         transform: u32,
     ) -> Region {
         self.stage_output_for_draw(token, root, viewport, scale, transform, None)
+            .0
     }
     pub(super) fn stage_output_for_draw(
         &mut self,
@@ -337,14 +348,15 @@ impl DamageTracker {
         scale: f64,
         transform: u32,
         regional_draw: Option<&dyn Renderer>,
-    ) -> Region {
+    ) -> (Region, Vec<BodyCoverage>) {
         if !self.display_damage.can_stage(token) {
             // Stale or already accepted token; never damage a new frame's
             // credit. Conservative full redraw if a caller violates ordering.
-            return Region::from(viewport);
+            return (Region::from(viewport), Vec::new());
         }
         let old_debt = self.display_damage.debt_through(token);
-        let changed = self.update_for_draw(root, viewport, scale, transform, None, regional_draw);
+        let (changed, body_coverage) =
+            self.update_for_draw(root, viewport, scale, transform, None, regional_draw);
         let staged = self.display_damage.stage(token, changed);
         debug_assert!(staged);
         // A failed attempt may not have actually updated retained blur
@@ -354,9 +366,12 @@ impl DamageTracker {
                 blur.stale = true;
             }
         }
-        self.display_damage
-            .debt_through(token)
-            .intersected(&Region::from(viewport))
+        (
+            self.display_damage
+                .debt_through(token)
+                .intersected(&Region::from(viewport)),
+            body_coverage,
+        )
     }
 
     pub(crate) fn accept_output(&mut self, token: u64) -> bool {
@@ -616,8 +631,17 @@ impl Collector<'_> {
             }
             let mut ordinary = None;
             let mut stable_opaque = None;
+            let mut body = None;
             if let Some(renderer) = self.regional_draw.filter(|_| {
-                !changed && !redrawn && bounds == node.absolute_geometry() && !bounds.is_empty()
+                // Match Node::render_subtree: an opaque child above the body
+                // can suppress the body's own paint. Such a body is not a
+                // valid contributor to a rectangular draw-coverage proof.
+                first <= split
+                    && !changed
+                    && !redrawn
+                    && bounds == node.absolute_geometry()
+                    && !bounds.is_empty()
+                    && !node.has_non_default_color_description()
             }) {
                 let (admissible, opaque) = ordinary_body(node, surface.as_deref(), renderer);
                 // Intersect in scene coordinates before translating so an
@@ -625,6 +649,7 @@ impl Collector<'_> {
                 let clipped = local(bounds.intersected(self.viewport), self.origin);
                 if admissible && !clipped.is_empty() {
                     ordinary = Some(clipped);
+                    body = Some((node.damage_id().value(), bounds));
                     if opaque {
                         stable_opaque = Some(clipped);
                     }
@@ -634,6 +659,7 @@ impl Collector<'_> {
                 region: damage,
                 ordinary,
                 stable_opaque,
+                body,
             });
             if let Some(surface) = &surface {
                 if surface.reads_content_glass() {
@@ -669,7 +695,7 @@ impl Collector<'_> {
         // This uses no additional scene owner and never changes visibility,
         // buffer upload, protocol feedback, snapshot history or old debt.
         if self.regional_draw.is_some() && !self.filtered && self.frame.blurs.is_empty() {
-            subtract_covered_body_damage(&mut self.steps);
+            self.frame.body_coverage = subtract_covered_body_damage(&mut self.steps, self.origin);
         }
         let damage = &mut self.frame.damage;
         for (id, previous) in &self.tracker.history {
@@ -764,29 +790,47 @@ fn ordinary_body(
     (false, false)
 }
 
-fn subtract_covered_body_damage(steps: &mut [Step]) {
+fn subtract_covered_body_damage(steps: &mut [Step], origin: Point) -> Vec<BodyCoverage> {
     // Region fragmentation is client-influenced. Stop accumulating a proof
     // rather than falling back to an over-covering bounding rectangle.
     const MAX_COVER_RECTS: usize = 64;
     let mut covered = Region::default();
     let mut cover_budget = MAX_COVER_RECTS;
+    // Limit transient proof storage too. Unproved paints follow the source
+    // traversal even if a later opaque union might have hidden them.
+    const MAX_BODY_PROOFS: usize = 128;
+    let mut body_coverage = Vec::new();
     for step in steps.iter_mut().rev() {
         let Step::Damage {
             region,
             ordinary,
             stable_opaque,
+            body,
         } = step
         else {
             continue;
         };
         if let Some(bounds) = *ordinary
-            && !region.is_empty()
-            && region.rect_count() <= MAX_COVER_RECTS
             && covered.intersects_rect(bounds)
         {
-            let remainder = region.subtracted(&covered.intersected(&Region::from(bounds)));
-            if remainder.rect_count() <= MAX_COVER_RECTS {
-                *region = remainder;
+            let cover = covered.intersected(&Region::from(bounds));
+            if !region.is_empty() && region.rect_count() <= MAX_COVER_RECTS {
+                let remainder = region.subtracted(&cover);
+                if remainder.rect_count() <= MAX_COVER_RECTS {
+                    *region = remainder;
+                }
+            }
+            if body_coverage.len() < MAX_BODY_PROOFS
+                && let Some((id, bounds_absolute)) = *body
+            {
+                let uncovered = Region::from(bounds).subtracted(&cover);
+                if uncovered.rect_count() <= MAX_COVER_RECTS {
+                    body_coverage.push(BodyCoverage {
+                        id,
+                        bounds: bounds_absolute,
+                        uncovered: uncovered.translated(origin.x, origin.y),
+                    });
+                }
             }
         }
         if let Some(bounds) = *stable_opaque
@@ -799,6 +843,7 @@ fn subtract_covered_body_damage(steps: &mut [Step]) {
             }
         }
     }
+    body_coverage
 }
 
 fn expanded_content_damage(node: &NodeView, damage: &Region) -> Region {

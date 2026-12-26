@@ -137,8 +137,13 @@ impl NodeBehavior for ColorNode {
             Content::Translucent
         }
     }
-    fn paint(&self, _: &NodeView, renderer: &mut dyn Renderer, absolute: Rect) {
-        if absolute.is_empty() || !renderer.draws_into(absolute) {
+    fn paint(&self, node: &NodeView, renderer: &mut dyn Renderer, absolute: Rect) {
+        if absolute.is_empty()
+            || !renderer.draws_into(absolute)
+            || renderer
+                .state()
+                .body_culled(node.damage_id().value(), absolute)
+        {
             return;
         }
         let mut color = self.color.get();

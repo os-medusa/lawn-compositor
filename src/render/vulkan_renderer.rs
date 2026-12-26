@@ -3516,7 +3516,7 @@ impl Renderer for VulkanRenderer {
         let Some(texture) = compatible_copied_texture(&self.device, texture, format) else {
             return false;
         };
-        match texture.replace(&self.device, pixels, stride, format) {
+        match texture.replace(&self.device, pixels, stride, format, damage) {
             Ok(()) => true,
             Err(error) => {
                 self.fail(error);
@@ -4435,15 +4435,17 @@ impl TextureUploader for VulkanRenderer {
             return true;
         }
         let size = texture.size();
-        let pixels = match unsafe { GuardedPixels::copy(size, pixels, len, stride, format) } {
+        let pixels = match unsafe {
+            GuardedPixels::copy_damage(size, pixels, len, stride, format, damage)
+        } {
             Ok(pixels) => pixels,
             Err(error) => {
                 self.fail(error);
                 return false;
             }
         };
-        // Preserve the previous ordering: even an incompatible update
-        // validates and reads the complete guarded client range first.
+        // As before, validate the guarded native span and consume readable
+        // selected pixels before the incompatible-texture fallback.
         let Some(texture) = compatible_copied_texture(&self.device, texture, format) else {
             return false;
         };
@@ -4740,8 +4742,8 @@ fn record_commands(
     let foreign_reads = std::mem::take(&mut recording.foreign_reads);
     let command = device.command()?;
     let mut retained: Vec<Rc<dyn Any>> = Vec::new();
-    let mut produced = collect_staged_uploads(&recording);
-    record_staged_uploads(device, &command, &produced, &mut retained)?;
+    let requested_uploads = collect_staged_uploads(&recording);
+    let mut produced = record_staged_uploads(device, &command, &requested_uploads, &mut retained)?;
     let mut captures = Vec::new();
     let raw = device.device();
     // Shared native sample acquisition spans every ordered nested pass and
@@ -7329,7 +7331,11 @@ mod staged_upload_tests {
             assert!(std::ptr::eq(texture.texture(), updated.texture()));
             let new = image(updated.texture());
             assert!(!Rc::ptr_eq(&old, &new));
-            assert_eq!(device.pending_upload_bytes(), 32);
+            assert_eq!(
+                device.pending_upload_bytes(),
+                20,
+                "old full image + exactly one RGBA damage pixel"
+            );
             file.write_all_at(&[0; 19], offset as u64).unwrap();
             renderer.draw_texture(updated.texture(), Rect::new(2, 0, 2, 2), 1.);
             assert_eq!(device.queue_activity(), before);
@@ -7339,8 +7345,8 @@ mod staged_upload_tests {
                     [
                         first[y * 2],
                         first[y * 2 + 1],
-                        second[y * 2],
-                        second[y * 2 + 1],
+                        if y == 0 { second[0] } else { first[y * 2] },
+                        first[y * 2 + 1],
                     ]
                 })
                 .flat_map(|[r, g, b, a]| [r, g, b, if format.has_alpha() { a } else { 255 }])
@@ -7851,6 +7857,287 @@ mod staged_upload_tests {
     }
 
     #[test]
+    fn actual_sparse_upload_preserves_pinned_accepted_base_and_coalesces_unchanged_pixels() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let size = Size::new(4, 4);
+        let rect = Rect::from(size);
+        let (mut a, target_a) = fixture(&device, size);
+        let (mut b, target_b) = fixture(&device, size);
+        let red = [255, 0, 0, 255].repeat(16);
+        let green = [0, 255, 0, 255].repeat(16);
+        let blue = [0, 0, 255, 255].repeat(16);
+        let yellow = [255, 255, 0, 255].repeat(16);
+        let texture = a
+            .create_owned_texture(size, &red, 16, PixelFormat::Rgba8888)
+            .unwrap();
+        let old = image(texture.as_ref());
+        assert!(a.begin_frame(target_a.clone()));
+        a.draw_texture(texture.as_ref(), rect, 1.);
+        let mut first = a.submit(true).unwrap();
+        assert_eq!(device.queue_activity(), (1, 0));
+        assert!(!old.has_pending_upload());
+
+        // New bytes deliberately disagree at every undamaged pixel. The
+        // first GPU submission still owns the accepted old image.
+        let damage = Region::from_rects(&[Rect::new(0, 0, 1, 1), Rect::new(3, 3, 1, 1)]);
+        assert!(b.update_owned_texture(
+            texture.as_ref(),
+            &green,
+            16,
+            PixelFormat::Rgba8888,
+            &damage
+        ));
+        let raw = image(texture.as_ref()).raw();
+        assert_ne!(raw, old.raw());
+        assert_eq!(device.pending_upload_bytes(), 8);
+        assert_eq!(device.queue_activity(), (1, 0));
+
+        // A real recorded-but-unsubmitted seed/patch must leave both
+        // versions and the CPU damage unchanged. No queue/host proof yet.
+        assert!(b.begin_frame(target_b.clone()));
+        b.draw_texture(texture.as_ref(), rect, 1.);
+        let recorded = record_commands(&device, b.take_recording().unwrap()).unwrap();
+        assert_eq!(recorded.produced.len(), 1);
+        assert!(
+            recorded
+                .retained
+                .iter()
+                .filter_map(|owner| owner.clone().downcast::<VulkanImage>().ok())
+                .any(|owner| Rc::ptr_eq(&owner, &old))
+        );
+        recorded.target.release_unsubmitted();
+        drop(recorded);
+        assert_eq!(device.pending_upload_bytes(), 8);
+        assert_eq!(image(texture.as_ref()).layout(), vk::ImageLayout::UNDEFINED);
+        assert_eq!(old.layout(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(device.queue_activity(), (1, 0));
+
+        // Unique pending image merges exact damage, including an overlapping
+        // later commit, without copying/uploading any other client bytes.
+        let later = Region::from_rects(&[Rect::new(0, 0, 1, 1), Rect::new(1, 2, 2, 1)]);
+        assert!(b.update_owned_texture(texture.as_ref(), &blue, 16, PixelFormat::Rgba8888, &later));
+        assert_eq!(image(texture.as_ref()).raw(), raw);
+        assert_eq!(
+            device.pending_upload_bytes(),
+            16,
+            "one retained green and three latest blue pixels"
+        );
+        assert!(b.begin_frame(target_b.clone()));
+        b.draw_texture(texture.as_ref(), rect, 1.);
+        let mut second = b.submit(true).unwrap();
+        let staging = upload_buffers(&second);
+        assert_eq!(staging.len(), 1);
+        assert_eq!(
+            staging[0].upgrade().unwrap().byte_size(),
+            16,
+            "actual GPU staging bytes"
+        );
+        assert!(
+            second
+                .submission
+                .retained_resources()
+                .iter()
+                .filter_map(|owner| owner.clone().downcast::<VulkanImage>().ok())
+                .any(|owner| Rc::ptr_eq(&owner, &old))
+        );
+        assert_eq!(device.pending_upload_bytes(), 0);
+        assert_eq!(device.queue_activity(), (2, 0));
+        let result = submit_readback(&mut second);
+        let original = submit_readback(&mut first);
+        let expected = |x: i32, y: i32| {
+            if (x, y) == (3, 3) {
+                0xff00ff00
+            } else if (x, y) == (0, 0) || (y == 2 && (1..3).contains(&x)) {
+                0xff0000ff
+            } else {
+                0xffff0000
+            }
+        };
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    original.pixel(x, y),
+                    0xffff0000,
+                    "immutable earlier actual GPU reader"
+                );
+                assert_eq!(
+                    result.pixel(x, y),
+                    expected(x, y),
+                    "sparse accepted-base update"
+                );
+            }
+        }
+        drop(first);
+        drop(second);
+        drop(old);
+
+        // With no earlier image owner, reuse current accepted storage.
+        // Clip rectangles at texture edges; a wholly external declaration
+        // introduces no pixel upload at all.
+        let outside = Region::from(Rect::new(20, 20, 3, 3));
+        assert!(b.update_owned_texture(
+            texture.as_ref(),
+            &yellow,
+            16,
+            PixelFormat::Rgba8888,
+            &outside
+        ));
+        assert_eq!(device.pending_upload_bytes(), 0);
+        let clipped = Region::from_rects(&[
+            Rect::new(-2, -2, 3, 3),
+            Rect::new(3, 0, 3, 1),
+            Rect::new(20, 20, 3, 3),
+        ]);
+        assert!(b.update_owned_texture(
+            texture.as_ref(),
+            &yellow,
+            16,
+            PixelFormat::Rgba8888,
+            &clipped
+        ));
+        assert_eq!(image(texture.as_ref()).raw(), raw);
+        assert_eq!(device.pending_upload_bytes(), 8);
+        assert!(b.begin_frame(target_b));
+        b.draw_texture(texture.as_ref(), rect, 1.);
+        let mut third = b.submit(true).unwrap();
+        let staging = upload_buffers(&third);
+        assert_eq!(staging.len(), 1);
+        assert_eq!(staging[0].upgrade().unwrap().byte_size(), 8);
+        let result = submit_readback(&mut third);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    result.pixel(x, y),
+                    if y == 0 && (x == 0 || x == 3) {
+                        0xffffff00
+                    } else {
+                        expected(x, y)
+                    }
+                );
+            }
+        }
+        assert_eq!(device.pending_upload_bytes(), 0);
+        assert!(!device.is_poisoned());
+        eprintln!(
+            "actual Vulkan sparse upload: accepted old immutable + 16-byte merged patch + 8-byte unique clipped patch; unchanged pixels preserved"
+        );
+    }
+
+    #[test]
+    fn actual_guarded_sparse_damage_does_not_touch_undamaged_truncated_page() {
+        let page = i32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let size = Size::new(1, 2);
+        let rect = Rect::from(size);
+        let stride = 7;
+        let offset = page - stride - 3;
+        // The ignored X byte of the second, undamaged row would SIGBUS
+        // with a whole-range read. The first selected pixel is readable.
+        assert_eq!(offset + stride + 3, page);
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let (mut renderer, target) = fixture(&device, size);
+        let texture = renderer
+            .create_owned_texture(size, &[0, 0, 255, 0].repeat(2), 4, PixelFormat::Bgrx8888)
+            .unwrap();
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.draw_texture(texture.as_ref(), rect, 1.);
+        let initial = renderer.finish_frame_readback().unwrap();
+        assert_eq!(initial.pixel(0, 0), 0xffff0000);
+        assert_eq!(initial.pixel(0, 1), 0xffff0000);
+
+        let (buffer, file, pool) = guarded_shm(
+            size,
+            offset,
+            stride,
+            PixelFormat::Bgrx8888,
+            &[0, 255, 0, 17, 11, 12, 13, 255, 0, 0, 99],
+        );
+        file.set_len(page as u64).unwrap();
+        let damage = Region::from(Rect::new(0, 0, 1, 1));
+        let access = buffer.with_pixel_access(&mut |pixels, len| {
+            assert!(unsafe {
+                renderer.update_texture(
+                    texture.as_ref(),
+                    pixels,
+                    len,
+                    stride,
+                    PixelFormat::Bgrx8888,
+                    &damage,
+                )
+            });
+        });
+        assert_eq!(access, Some(true));
+        assert!(!pool.faulted(), "no access to undamaged unavailable X byte");
+        assert_eq!(device.pending_upload_bytes(), 4);
+        assert!(renderer.begin_frame(target));
+        renderer.draw_texture(texture.as_ref(), rect, 1.);
+        let image = renderer.finish_frame_readback().unwrap();
+        assert_eq!(image.pixel(0, 0), 0xff00ff00);
+        assert_eq!(image.pixel(0, 1), 0xffff0000);
+        assert_eq!(device.pending_upload_bytes(), 0);
+        assert!(!device.is_poisoned());
+    }
+
+    #[test]
+    fn actual_sparse_upload_pressure_proves_pending_base_before_new_version() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        // Only one damage pixel may remain staged. A larger initial image
+        // and a later dependent partial copy use the existing pressure proof.
+        device.set_pending_upload_limit(4);
+        let size = Size::new(2, 2);
+        let (mut renderer, target) = fixture(&device, Size::new(6, 2));
+        let texture = renderer
+            .create_owned_texture(size, &[255, 0, 0, 255].repeat(4), 8, PixelFormat::Rgba8888)
+            .unwrap();
+        assert_eq!(device.queue_activity(), (1, 1));
+        assert!(renderer.begin_frame(target));
+        renderer.draw_texture(texture.as_ref(), Rect::from(size), 1.);
+        assert!(renderer.update_owned_texture(
+            texture.as_ref(),
+            &[0, 255, 0, 255].repeat(4),
+            8,
+            PixelFormat::Rgba8888,
+            &Region::from(Rect::new(0, 0, 1, 1))
+        ));
+        assert_eq!(device.pending_upload_bytes(), 4);
+        let green = image(texture.as_ref());
+        renderer.draw_texture(texture.as_ref(), Rect::new(2, 0, 2, 2), 1.);
+        assert!(renderer.update_owned_texture(
+            texture.as_ref(),
+            &[0, 0, 255, 255].repeat(4),
+            8,
+            PixelFormat::Rgba8888,
+            &Region::from(Rect::new(1, 1, 1, 1))
+        ));
+        // The new version could not charge another 4 bytes: exactly one
+        // same-queue pressure proof records the prior pending seed+patch and
+        // the new copy, without modifying already recorded old versions.
+        assert_eq!(device.queue_activity(), (2, 2));
+        assert_eq!(device.pending_upload_bytes(), 0);
+        assert!(!green.has_pending_upload());
+        assert_eq!(green.layout(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert!(!image(texture.as_ref()).has_pending_upload());
+        renderer.draw_texture(texture.as_ref(), Rect::new(4, 0, 2, 2), 1.);
+        let pixels = renderer.finish_frame_readback().unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                assert_eq!(pixels.pixel(x, y), 0xffff0000);
+                let old = if (x, y) == (0, 0) {
+                    0xff00ff00
+                } else {
+                    0xffff0000
+                };
+                assert_eq!(pixels.pixel(2 + x, y), old);
+                assert_eq!(
+                    pixels.pixel(4 + x, y),
+                    if (x, y) == (1, 1) { 0xff0000ff } else { old }
+                );
+            }
+        }
+        assert_eq!(device.queue_activity(), (3, 3));
+        assert!(!device.is_poisoned());
+    }
+
+    #[test]
     fn actual_staged_uploads_nested_private_dedup_and_storage_proof() {
         let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
         let size = Size::new(8, 8);
@@ -8018,9 +8305,10 @@ mod staged_upload_tests {
         assert!(!image(texture.texture()).has_pending_upload());
         assert_eq!(device.queue_activity(), (1, 1));
 
-        // Another real applied transaction with a small source damage rect.
-        // This stage deliberately preserves the inherited Vulkan full-copy
-        // semantics, not an unproved partial-update optimization.
+        // Another real applied transaction with small source damage.
+        // The client changed every backing byte deliberately, but only
+        // the declared one pixel can replace the already accepted red.
+        // Aborting a drawing attempt preserves that exact sparse intent.
         let (green, file) = buffer([0, 255, 0, 255]);
         let surface = tree.surface_mut(id).unwrap();
         surface.attach(Some(&green), Point::default());
@@ -8031,8 +8319,14 @@ mod staged_upload_tests {
         tree.update_surface_textures(&mut renderer, None);
         assert!(green.buffer().is_released());
         assert!(!tree.update_surface_texture(id, &mut renderer));
+        assert_eq!(device.pending_upload_bytes(), 4, "one declared pixel");
         file.write_all_at(&[0; 64], 0).unwrap();
         renderer.cancel_frame();
+        assert_eq!(
+            device.pending_upload_bytes(),
+            4,
+            "aborted draw retains applied sparse intent"
+        );
         assert_eq!(device.queue_activity(), (1, 1));
         assert!(renderer.begin_frame(target_a));
         assert!(!tree.update_surface_texture(id, &mut renderer));
@@ -8043,15 +8337,19 @@ mod staged_upload_tests {
             for x in 0..8 {
                 assert_eq!(
                     second.pixel(x, y),
-                    if Rect::new(2, 2, 4, 4).contains(Point::new(x, y)) {
+                    if (x, y) == (2, 2) {
                         0xff00ff00
+                    } else if Rect::new(2, 2, 4, 4).contains(Point::new(x, y)) {
+                        0xffff0000
                     } else {
                         0
                     },
+                    "applied sparse transaction at ({x}, {y})",
                 );
             }
         }
         assert_eq!(device.queue_activity(), (2, 2));
+        assert_eq!(device.pending_upload_bytes(), 0);
         assert!(!device.is_poisoned());
     }
 
@@ -8189,7 +8487,7 @@ mod staged_upload_tests {
                         let image = image(texture.as_ref());
                         let command = device.command().unwrap();
                         let mut retained = Vec::new();
-                        record_staged_uploads(
+                        let produced = record_staged_uploads(
                             &device,
                             &command,
                             std::slice::from_ref(&image),
@@ -8197,7 +8495,9 @@ mod staged_upload_tests {
                         )
                         .unwrap();
                         let mut submitted = command.submit(retained).unwrap();
-                        image.accept_submitted_sample();
+                        for image in produced {
+                            image.accept_submitted_sample();
+                        }
                         submitted.wait_for_proof().unwrap();
                     }
                     texture

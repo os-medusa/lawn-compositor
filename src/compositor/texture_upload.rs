@@ -16,13 +16,50 @@ use crate::{
         surface_node::{SurfaceNode, SurfaceTexture},
     },
 };
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+};
+
+/// Cumulative work for one live surface hierarchy across all render heads,
+/// captures and explicit uploads. These are source-transaction counters,
+/// not backend transfer bytes, GPU completions, elapsed time or power.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureUploadWork {
+    /// Dirty index entries actually examined by the batch update path.
+    pub indexed_examined: u64,
+    /// Guarded copied-storage transactions accepted by the texture uploader.
+    /// A compatible zero-damage update may be a no-op; this is not a count
+    /// of actual GPU copies. Imported/shared texture adoption is excluded.
+    pub copied_storage_transactions_accepted: u64,
+    /// Actual batch decisions to defer, including reconsidered hidden debt.
+    pub deferral_decisions: u64,
+    /// A new applied attachment/clear replaced or merged an indexed debt.
+    /// Does not represent bytes avoided or a skipped backend submission.
+    pub coalesced_applied_updates: u64,
+    /// Current index size (a gauge, not cumulative).
+    pub pending: usize,
+}
+
+#[derive(Default)]
+pub(super) struct PendingSurfaceUploadState {
+    ids: RefCell<BTreeSet<SurfaceId>>,
+    indexed_examined: Cell<u64>,
+    copied_storage_transactions_accepted: Cell<u64>,
+    deferral_decisions: Cell<u64>,
+    coalesced_applied_updates: Cell<u64>,
+}
+
+fn increment(counter: &Cell<u64>) {
+    counter.set(counter.get().saturating_add(1));
+}
 
 /// The actual applied texture transactions, not a per-output visibility
 /// cache. All render and capture paths share the same hierarchy owner. A
 /// hidden copied attachment remains here until it is consumed or retired.
 #[derive(Default)]
-pub(super) struct PendingSurfaceUploads(Rc<RefCell<BTreeSet<SurfaceId>>>);
+pub(super) struct PendingSurfaceUploads(Rc<PendingSurfaceUploadState>);
 
 impl PendingSurfaceUploads {
     pub(super) fn bind(&self, id: SurfaceId) -> TextureUploadDebt {
@@ -35,7 +72,29 @@ impl PendingSurfaceUploads {
     pub(super) fn snapshot(&self) -> Vec<SurfaceId> {
         // Preserve SurfaceId order and release the index borrow before any
         // visibility query, native renderer or buffer release callback.
-        self.0.borrow().iter().copied().collect()
+        self.0.ids.borrow().iter().copied().collect()
+    }
+
+    pub(super) fn examined(&self) {
+        increment(&self.0.indexed_examined);
+    }
+
+    pub(super) fn copy_accepted(&self) {
+        increment(&self.0.copied_storage_transactions_accepted);
+    }
+
+    pub(super) fn deferred(&self) {
+        increment(&self.0.deferral_decisions);
+    }
+
+    pub(super) fn work(&self) -> TextureUploadWork {
+        TextureUploadWork {
+            indexed_examined: self.0.indexed_examined.get(),
+            copied_storage_transactions_accepted: self.0.copied_storage_transactions_accepted.get(),
+            deferral_decisions: self.0.deferral_decisions.get(),
+            coalesced_applied_updates: self.0.coalesced_applied_updates.get(),
+            pending: self.0.ids.borrow().len(),
+        }
     }
 }
 
@@ -47,7 +106,7 @@ pub(super) enum TextureUploadDebt {
     Local(bool),
     Indexed {
         id: SurfaceId,
-        pending: Rc<RefCell<BTreeSet<SurfaceId>>>,
+        pending: Rc<PendingSurfaceUploadState>,
     },
 }
 
@@ -61,7 +120,7 @@ impl TextureUploadDebt {
     pub(super) fn pending(&self) -> bool {
         match self {
             Self::Local(dirty) => *dirty,
-            Self::Indexed { id, pending } => pending.borrow().contains(id),
+            Self::Indexed { id, pending } => pending.ids.borrow().contains(id),
         }
     }
 
@@ -69,7 +128,9 @@ impl TextureUploadDebt {
         match self {
             Self::Local(dirty) => *dirty = true,
             Self::Indexed { id, pending } => {
-                pending.borrow_mut().insert(*id);
+                if !pending.ids.borrow_mut().insert(*id) {
+                    increment(&pending.coalesced_applied_updates);
+                }
             }
         }
     }
@@ -77,7 +138,7 @@ impl TextureUploadDebt {
     pub(super) fn take(&mut self) -> bool {
         match self {
             Self::Local(dirty) => std::mem::take(dirty),
-            Self::Indexed { id, pending } => pending.borrow_mut().remove(id),
+            Self::Indexed { id, pending } => pending.ids.borrow_mut().remove(id),
         }
     }
 }
@@ -88,20 +149,36 @@ impl Drop for TextureUploadDebt {
     }
 }
 
+/// Preserve the existing accepted/not-accepted return semantics, while
+/// identifying the actual guarded copied-storage path for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextureApplyOutcome {
+    NotAccepted,
+    AdoptedStorage,
+    CopiedStorageAccepted,
+}
+
+impl TextureApplyOutcome {
+    pub(super) fn accepted(self) -> bool {
+        self != Self::NotAccepted
+    }
+}
+
 #[allow(unsafe_code)]
 pub(super) fn apply_texture_update(
     node: &NodeView,
     update: TextureUpdate,
     renderer: &mut dyn TextureUploader,
-) -> bool {
+) -> TextureApplyOutcome {
+    use TextureApplyOutcome::{AdoptedStorage, CopiedStorageAccepted, NotAccepted};
     let Some(behavior) = node.behavior::<SurfaceNode>() else {
-        return false;
+        return NotAccepted;
     };
     let upload = match update {
-        TextureUpdate::Unchanged => return false,
+        TextureUpdate::Unchanged => return NotAccepted,
         TextureUpdate::Clear => {
             SurfaceNode::set_texture(node, None);
-            return false;
+            return NotAccepted;
         }
         TextureUpdate::Upload(upload) => upload,
     };
@@ -109,7 +186,7 @@ pub(super) fn apply_texture_update(
     let buffer = upload.buffer();
     if buffer.size().is_empty() {
         SurfaceNode::set_texture(node, None);
-        return false;
+        return NotAccepted;
     }
     if buffer.scanout_buffer().is_some() {
         let sample = behavior
@@ -118,11 +195,15 @@ pub(super) fn apply_texture_update(
             .and_then(|(current, acquire)| PreparedSample::new(&current, acquire));
         let prepared = sample.is_some();
         SurfaceNode::set_texture(node, sample.map(SurfaceTexture::Imported));
-        return prepared;
+        return if prepared {
+            AdoptedStorage
+        } else {
+            NotAccepted
+        };
     }
     if let Some(texture) = buffer.shared_texture() {
         SurfaceNode::set_texture(node, Some(SurfaceTexture::Texture(texture)));
-        return true;
+        return AdoptedStorage;
     }
     let existing = behavior.reusable_copy();
     let size = buffer.size();
@@ -162,7 +243,7 @@ pub(super) fn apply_texture_update(
     });
     if !accessed {
         SurfaceNode::set_texture(node, None);
-        return false;
+        return NotAccepted;
     }
     if let Some(replacement) = replacement {
         SurfaceNode::set_texture(node, replacement);
@@ -174,5 +255,9 @@ pub(super) fn apply_texture_update(
         uploaded = false;
     }
     buffer.buffer().on_contents_consumed(SyncFence::default());
-    uploaded
+    if uploaded {
+        CopiedStorageAccepted
+    } else {
+        NotAccepted
+    }
 }

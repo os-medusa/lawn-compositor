@@ -2449,6 +2449,7 @@ struct DrawHost {
     skip: bool,
     callbacks_only: bool,
     callback_dispatches: usize,
+    reject_callbacks: bool,
     reject_draw: bool,
     direct: Option<Rc<dyn SurfaceBuffer>>,
     next_presentation: Option<Rc<PresentationContent>>,
@@ -2473,7 +2474,7 @@ impl OutputDrawHost for DrawHost {
     }
     fn dispatch_callbacks_only(&mut self, _: i64) -> bool {
         self.callback_dispatches += 1;
-        true
+        !self.reject_callbacks
     }
     fn render_attempt(
         &mut self,
@@ -2674,6 +2675,31 @@ fn output_driver_callback_only_has_no_draw_or_kms_presentation() {
     assert_eq!(f.host.drawn, draw_count);
     assert_eq!(commits(&f.device).len(), commit_count);
     assert!(f.driver.take_events().is_empty());
+    let stats = f.driver.statistics();
+    assert_eq!(stats.frame_plans.callbacks_only, 1);
+    assert_eq!(stats.frame_plans.idle, 0);
+    f.host.callbacks_only = false;
+    f.host.skip = true;
+    f.request();
+    f.draw_due();
+    let idle = f.driver.statistics();
+    assert_eq!(idle.frame_plans.idle, 1);
+    assert_eq!(idle.frame_plans.present, stats.frame_plans.present);
+    assert_eq!(idle.renders, stats.renders);
+    assert_eq!(idle.kms_commits, stats.kms_commits);
+
+    // A failed source callback dispatch is distinct from a successfully
+    // serviced callback-only plan; the existing present fallback remains.
+    f.host.callbacks_only = true;
+    f.host.reject_callbacks = true;
+    f.request();
+    f.draw_due();
+    let fallback = f.driver.statistics();
+    assert_eq!(fallback.frame_plans.callback_fallback, 1);
+    assert_eq!(fallback.frame_plans.callbacks_only, 1);
+    assert_eq!(fallback.frame_plans.present, idle.frame_plans.present + 1);
+    assert_eq!(fallback.kms_commits, idle.kms_commits + 1);
+    f.flip(5, 3);
 }
 
 #[test]
@@ -2694,6 +2720,7 @@ fn output_driver_immediate_sdr_commit_failure_retains_unpresented_damage() {
     f.draw_due();
     assert_eq!(f.driver.frames().pending_frame(), Some(3));
     assert!(f.host.color_requests.last().unwrap().2);
+    assert_eq!(f.driver.statistics().frame_plans.forced_upgrade, 1);
 }
 
 #[test]
@@ -2816,6 +2843,10 @@ fn output_statistics_distinguish_accepted_queue_kms_and_unique_events() {
     assert_eq!(queued.kms_commits, 2);
     assert_eq!(queued.normal_commits, 1);
     assert_eq!(queued.unique_completions, 1);
+    assert_eq!(queued.queued_accepted, 1);
+    assert_eq!(queued.pending_current, 2);
+    assert_eq!(queued.pending_limit, 2);
+    assert_eq!(queued.pending_high_water, 2);
     f.flip(2, 2);
     let submitted = f.driver.statistics();
     assert_eq!(submitted.kms_commits, 3);
@@ -2857,6 +2888,9 @@ fn output_statistics_distinguish_accepted_queue_kms_and_unique_events() {
         "direct-scanout-frames 1 overlay-frames 0 plane-test-failures 1 scanout-import-failures 1"
     ));
     assert!(line.contains("last-kernel-sequence 3"));
+    assert!(line.contains("queued-accepted 1"));
+    assert!(line.contains("pending-limit 2 pending-high-water 2"));
+    assert!(line.contains("plan-scene-damage "));
 }
 #[test]
 fn output_driver_refused_queued_commit_retries_without_new_scene_damage() {
@@ -3130,6 +3164,15 @@ impl NativeRuntimeFixture {
             if commits(&self.device).len() >= target {
                 return;
             }
+            if self.runtime.wakeup_armed().is_none() && self.runtime.timeout_armed().is_none() {
+                // A source repaint hint can be waiting for its posted
+                // viewport demand check, rather than already arming a
+                // frame clock while the hierarchy was borrowed.
+                self.main.event_loop().dispatch().unwrap();
+                if commits(&self.device).len() >= target {
+                    return;
+                }
+            }
             assert!(
                 self.runtime.wakeup_armed().is_some() || self.runtime.timeout_armed().is_some()
             );
@@ -3139,6 +3182,132 @@ impl NativeRuntimeFixture {
         panic!("native wakeup did not commit");
     }
 }
+#[test]
+fn common_local_demand_hints_do_not_arm_unaffected_mock_output() {
+    use lawn_compositor::backend::drm::frame_plan::{FrameDemand, FramePlan};
+    struct DemandHost {
+        inner: DrawHost,
+        demand: Rc<Cell<Option<FrameDemand>>>,
+    }
+    impl OutputDrawHost for DemandHost {
+        fn pending_frame_demand(&self) -> Option<FrameDemand> {
+            self.demand.get()
+        }
+        fn plan_frame(&mut self, _: i64) -> FramePlan {
+            self.demand.get().unwrap_or_default().plan(false)
+        }
+        fn dispatch_callbacks_only(&mut self, time: i64) -> bool {
+            self.inner.dispatch_callbacks_only(time)
+        }
+        fn render_attempt(
+            &mut self,
+            request: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            self.inner.render_attempt(request, prepared, controller)
+        }
+    }
+    let new_head = || {
+        let demand = Rc::new(Cell::new(Some(FrameDemand::default())));
+        let fixture = NativeRuntimeFixture::new(DemandHost {
+            inner: DrawHost::default(),
+            demand: demand.clone(),
+        });
+        assert!(fixture.runtime.enable().unwrap());
+        fixture.flip(1, 1);
+        // The source driver retains its initial forced-repaint debt even
+        // after the blocking modeset. Settle it on both heads before
+        // comparing steady-state callback-only and unrelated demand.
+        fixture.runtime.schedule_frame(Reason::Scene, false);
+        fixture.drive_to_commit(2);
+        fixture.flip(2, 2);
+        assert!(fixture.runtime.wakeup_armed().is_none());
+        (fixture, demand)
+    };
+    let (left, left_demand) = new_head();
+    let (right, right_demand) = new_head();
+    let before = right
+        .runtime
+        .inspect(|d| (d.statistics(), d.scheduler().stats().requests))
+        .unwrap();
+    left_demand.set(Some(FrameDemand {
+        scene_damage: true,
+        producer: true,
+        ..Default::default()
+    }));
+    for _ in 0..8 {
+        left.runtime.schedule_demand_check(Reason::Surface, false);
+        right.runtime.schedule_demand_check(Reason::Surface, false);
+    }
+    assert!(right.runtime.wakeup_armed().is_none());
+    // Deferred viewport check is not a frame-clock wake.
+    right.main.event_loop().dispatch().unwrap();
+    left.main.event_loop().dispatch().unwrap();
+    assert!(right.runtime.wakeup_armed().is_none());
+    assert!(right.runtime.timeout_armed().is_none());
+    let unaffected = right
+        .runtime
+        .inspect(|d| (d.statistics(), d.scheduler().stats().requests))
+        .unwrap();
+    assert_eq!(
+        unaffected.1, before.1,
+        "no scheduler request on unrelated head"
+    );
+    assert_eq!(unaffected.0.demand_probes, before.0.demand_probes + 1);
+    assert_eq!(
+        unaffected.0.demand_suppressed,
+        before.0.demand_suppressed + 1
+    );
+    assert_eq!(unaffected.0.frame_plans, before.0.frame_plans);
+    assert_eq!(unaffected.0.renders, before.0.renders);
+    assert_eq!(unaffected.0.kms_commits, before.0.kms_commits);
+    left.drive_to_commit(3);
+    let affected = left.runtime.inspect(|d| d.statistics()).unwrap();
+    assert_eq!(affected.demand_suppressed, 0);
+    assert_eq!(affected.frame_plans.scene_damage, 1);
+    assert_eq!(affected.frame_plans.producer, 1);
+    left.flip(3, 3);
+
+    // A real callback-only demand on the other head still gets its own
+    // clock turn; only the actual presentation/renderer remains absent.
+    right_demand.set(Some(FrameDemand {
+        callbacks: true,
+        ..Default::default()
+    }));
+    right.runtime.schedule_demand_check(Reason::Surface, false);
+    for _ in 0..100 {
+        right.main.event_loop().dispatch().unwrap();
+        if right
+            .runtime
+            .inspect(|d| d.statistics().frame_plans.callbacks_only)
+            .unwrap()
+            == 1
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let callback = right.runtime.inspect(|d| d.statistics()).unwrap();
+    assert_eq!(callback.frame_plans.callbacks_only, 1);
+    assert_eq!(callback.kms_commits, before.0.kms_commits);
+    assert!(right.runtime.wakeup_armed().is_none());
+    // Unknown/busy host must preserve legacy scheduling rather than
+    // falsely certify the output idle.
+    right_demand.set(None);
+    right.runtime.schedule_demand_check(Reason::Scene, true);
+    right.main.event_loop().dispatch().unwrap();
+    let conservative = right.runtime.inspect(|d| d.statistics()).unwrap();
+    assert_eq!(
+        conservative.demand_conservative,
+        before.0.demand_conservative + 1
+    );
+    assert!(
+        right.runtime.wakeup_armed().is_some()
+            || conservative.frame_plans.idle > callback.frame_plans.idle
+    );
+}
+
 #[test]
 fn runtime_native_epoll_wakeup_event_completion_and_idle_have_no_manual_dispatch() {
     let f = NativeRuntimeFixture::new(DrawHost::default());
@@ -6236,8 +6405,10 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(input.topology().is_empty());
     assert_eq!(scene.size(), Size::default());
     assert!(publisher.take_error().is_none());
-    // Source scene callbacks schedule every output; seat disable first
-    // stops native outputs before the provider acknowledgement.
+    // Ordinary scene changes are posted viewport hints, not immediate
+    // all-output scheduler requests. An explicit source animation clock
+    // still wakes every bound output; seat disable stops them before the
+    // provider acknowledgement.
     let requests = bound
         .heads()
         .iter()
@@ -6249,6 +6420,17 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         })
         .collect::<Vec<_>>();
     scene.root().notify_changed();
+    for (head, previous) in bound.heads().iter().zip(&requests) {
+        assert_eq!(
+            head.output
+                .runtime
+                .inspect(|d| d.scheduler().stats().requests)
+                .unwrap(),
+            *previous,
+            "ordinary mutation must not synchronously arm output clocks"
+        );
+    }
+    scene.root().request_frame();
     for (head, previous) in bound.heads().iter().zip(requests) {
         assert!(
             head.output
@@ -6292,6 +6474,15 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(registry.metrics(restored_globals[1].unwrap()).is_none());
     assert_eq!(publisher.output_global(), None);
     scene.root().notify_changed();
+    assert_eq!(
+        bound.heads()[0]
+            .output
+            .runtime
+            .inspect(|d| d.scheduler().stats().requests)
+            .unwrap(),
+        remaining_requests
+    );
+    scene.root().request_frame();
     assert_eq!(
         removed
             .output
@@ -7404,7 +7595,7 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
     let runtime = f.runtime.downgrade();
     owner.set_output_repaint(Some(Rc::new(move || {
         if let Some(runtime) = runtime.upgrade() {
-            runtime.schedule_scene_change(true);
+            runtime.schedule_demand_check(Reason::Scene, true);
         }
     })));
     let result = Rc::new(RefCell::new(None));
@@ -7428,8 +7619,12 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
         .take()
         .expect("capture from actual output presentation");
     assert_eq!(image.pixel(2, 2), 0xffff0000);
-    // Exercise the race deterministically: the startup repaint has already
-    // committed another frame, but its real KMS completion is still pending.
+    // Exercise the race deterministically: commit another actual frame,
+    // but leave its real KMS completion pending. An already serviced
+    // capture is no longer a reason to wake an otherwise idle output.
+    if commits(&f.device).len() < 2 {
+        f.runtime.warm_up();
+    }
     f.drive_to_commit(2);
     let notices = Rc::new(Notice::default());
     let screenshots = ScreenshotOwner::new(
@@ -7518,10 +7713,38 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
             assert!(Instant::now() < end);
         }
     };
+    // Complete any existing source work before the real shortcut. This
+    // capture must wake an otherwise settled output through its actual
+    // named capture demand, rather than ride an unrelated startup frame.
+    let end = Instant::now() + Duration::from_secs(6);
+    let mut quiet = 0;
+    while quiet < 3 {
+        f.main.event_loop().dispatch().unwrap();
+        if let Some(frame) = f
+            .runtime
+            .inspect(|driver| driver.frames().pending_frame())
+            .unwrap()
+        {
+            sequence += 1;
+            f.flip(frame, sequence);
+            quiet = 0;
+        } else if f.runtime.wakeup_armed().is_none() && f.runtime.timeout_armed().is_none() {
+            quiet += 1;
+        } else {
+            quiet = 0;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(Instant::now() < end);
+    }
+    let before_idle_capture = f.runtime.inspect(|driver| driver.statistics()).unwrap();
     native.shortcut(Action::TakeScreenshot);
     assert!(native.busy());
     native.shortcut(Action::TakeScreenshot); // coalesce while one native action is in flight
     drive_native(&mut sequence);
+    let after_idle_capture = f.runtime.inspect(|driver| driver.statistics()).unwrap();
+    assert!(after_idle_capture.demand_probes > before_idle_capture.demand_probes);
+    assert!(after_idle_capture.frame_plans.capture > before_idle_capture.frame_plans.capture);
+    assert!(after_idle_capture.kms_commits > before_idle_capture.kms_commits);
     let files = std::fs::read_dir(&folder)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -8314,3 +8537,6 @@ fn actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger() {
         "actual Vulkan local Scene/SHM pixels and mock KMS ledger/timeout retirement PASS; no real DMA_BUF/FB/SyncFD/KMS claimed"
     );
 }
+
+#[path = "fixtures/stage2_frame_plan.rs"]
+mod stage2_frame_plan;

@@ -13,7 +13,7 @@ use super::output::{OutputView, preferred_scale_for};
 use super::output_scale::OutputScale;
 use super::surface::{CommitRequest, MenuAddress, Surface, WindowLevel};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
-use super::texture_upload::PendingSurfaceUploads;
+use super::texture_upload::{PendingSurfaceUploads, TextureApplyOutcome, TextureUploadWork};
 use super::visibility::{ViewportCoverage, VisibilityUse};
 use crate::scene::{
     node::{DamageId, Node, NodeRef, NodeView},
@@ -250,8 +250,19 @@ impl SurfaceHierarchy {
             return false;
         };
         let update = surface.begin_texture_update();
-        node.with(|node| super::texture_upload::apply_texture_update(node, update, renderer))
-            .unwrap_or(false)
+        let outcome = node
+            .with(|node| super::texture_upload::apply_texture_update(node, update, renderer))
+            .unwrap_or(TextureApplyOutcome::NotAccepted);
+        if outcome == TextureApplyOutcome::CopiedStorageAccepted {
+            self.pending_uploads.copy_accepted();
+        }
+        outcome.accepted()
+    }
+
+    /// One aggregate for this hierarchy, without attributing shared uploads
+    /// or capture work to a particular physical output.
+    pub fn texture_upload_work(&self) -> TextureUploadWork {
+        self.pending_uploads.work()
     }
 
     pub fn can_defer_texture_upload(&self, id: SurfaceId) -> bool {
@@ -268,8 +279,10 @@ impl SurfaceHierarchy {
 
     /// Original Compositor::updateSurfaceTextures. Only hidden, mapped,
     /// single-client copied storage can be deferred. Optional extra output
-    /// visibility (animation/capture) forces the original upload path for
-    /// an actual dirty texture. Clean textures need no visibility query.
+    /// visibility (animation/capture) can override deferral. As in the
+    /// source short circuit, mandatory uploads need no extra visibility
+    /// decision: neither a clean texture nor a non-deferrable attachment
+    /// queries those owners.
     pub fn update_surface_textures(
         &mut self,
         renderer: &mut dyn crate::render::renderer::TextureUploader,
@@ -279,6 +292,7 @@ impl SurfaceHierarchy {
         // clean surfaces on each output frame, or remove a hidden deferred
         // copy merely because one output cannot sample it.
         for id in self.pending_uploads.snapshot() {
+            self.pending_uploads.examined();
             // Recheck live debt before querying the scene/extra visibility.
             if !self
                 .surface(id)
@@ -286,13 +300,15 @@ impl SurfaceHierarchy {
             {
                 continue;
             }
-            let force_visible = self.surface_node(id).as_ref().is_some_and(|node| {
-                extra_visibility.is_some_and(|visible| visible(node))
-                    || self.visible_extra(node, VisibilityUse::TextureUpload)
-            });
-            if self.can_defer_texture_upload(id) && !force_visible {
+            if self.can_defer_texture_upload(id)
+                && !self.surface_node(id).as_ref().is_some_and(|node| {
+                    extra_visibility.is_some_and(|visible| visible(node))
+                        || self.visible_extra(node, VisibilityUse::TextureUpload)
+                })
+            {
                 if let Some(surface) = self.surface_mut(id) {
                     surface.defer_texture_upload();
+                    self.pending_uploads.deferred();
                 }
             } else {
                 self.update_surface_texture(id, renderer);

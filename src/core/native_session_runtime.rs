@@ -16,6 +16,7 @@ use crate::{
     },
     display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
     input::input_manager::InputManager,
+    render::output_scheduler::Reason,
     scene::scene::Scene,
     session::{session_controller::SessionController, session_state::SessionState},
     wm::window_manager::WindowManager,
@@ -104,6 +105,27 @@ impl NativeSessionRuntime {
             .scene
             .root()
             .set_change_callback(Some(Rc::new(move || {
+                if let Some(this) = weak.upgrade() {
+                    if let Some(sync) = &this.context.scene_sync {
+                        sync.schedule();
+                    }
+                    let compositor_change = !ClientWorkScope::active()
+                        || this.context.window_manager.event_handler().is_dragging();
+                    for head in this.outputs.heads() {
+                        head.output
+                            .runtime
+                            .schedule_demand_check(Reason::Scene, compositor_change);
+                    }
+                }
+            })));
+        // A source request_frame() is a clock edge, for example the first
+        // WM animation tick before any pixels change. Keep it independent
+        // of ordinary damage hints so gating cannot freeze an animation.
+        let weak = Rc::downgrade(&this);
+        this.context
+            .scene
+            .root()
+            .set_frame_requested_callback(Some(Rc::new(move || {
                 if let Some(this) = weak.upgrade() {
                     if let Some(sync) = &this.context.scene_sync {
                         sync.schedule();
@@ -364,8 +386,17 @@ impl NativeSessionRuntime {
             let weak = Rc::downgrade(self);
             owner.set_output_repaint(Some(Rc::new(move || {
                 if let Some(runtime) = weak.upgrade() {
+                    // Capture no longer also broadcasts a surface repaint.
+                    // Preserve source scene/membership synchronization and
+                    // use the shared actual output-local demand probe.
+                    if let Some(sync) = &runtime.context.scene_sync {
+                        sync.schedule();
+                    }
                     for head in runtime.outputs.heads() {
-                        head.output.runtime.schedule_scene_change(true);
+                        head.output.runtime.schedule_demand_check(
+                            crate::render::output_scheduler::Reason::Scene,
+                            true,
+                        );
                     }
                 }
             })));
@@ -493,6 +524,7 @@ impl NativeSessionRuntime {
             }
         }
         self.context.scene.root().set_change_callback(None);
+        self.context.scene.root().set_frame_requested_callback(None);
         if let Some(sync) = &self.context.scene_sync {
             sync.stop();
         }

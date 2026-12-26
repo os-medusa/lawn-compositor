@@ -611,3 +611,192 @@ fn restricted_source_owner_checks_real_adopted_roles_and_distinguishes_early_vis
     assert!(!f.owner.manager.has_pending("mock"));
     let _ = &f.scene;
 }
+
+#[test]
+fn capture_native_output_owner_replaces_global_fallback_and_demand_is_named() {
+    use lawn_compositor::wayland::protocols::image_capture::ImageCaptureManager;
+    let f = Setup::new();
+    assert!(f.owner.allowed());
+    let global = Rc::new(Cell::new(0));
+    let explicit = Rc::new(Cell::new(0));
+    let _signal = f.compositor.read(|tree| {
+        tree.repaint_needed.connect({
+            let count = global.clone();
+            move |_| count.set(count.get() + 1)
+        })
+    });
+    f.owner.set_output_repaint(Some(Rc::new({
+        let count = explicit.clone();
+        move || count.set(count.get() + 1)
+    })));
+    let queue = |output| {
+        f.owner.manager.capture(
+            Some(ImageCaptureManager::output_source(output)),
+            false,
+            Box::new(|_, _| {}),
+        )
+    };
+    let first = queue("first-output");
+    assert!(f.owner.manager.needs_composition("first-output"));
+    assert!(!f.owner.manager.needs_composition("second-output"));
+    assert_eq!(explicit.get(), 1);
+    assert_eq!(
+        global.get(),
+        0,
+        "no duplicate global surface wake after native owner attachment"
+    );
+    let second = queue("second-output");
+    assert!(f.owner.manager.needs_composition("second-output"));
+    assert_eq!(explicit.get(), 2);
+    assert_eq!(global.get(), 0);
+    drop(first);
+    assert!(!f.owner.manager.needs_composition("first-output"));
+    assert!(f.owner.manager.needs_composition("second-output"));
+    assert_eq!(
+        global.get(),
+        0,
+        "capture cancellation also uses the native route"
+    );
+    f.owner.set_output_repaint(None);
+    let count = explicit.get();
+    let _fallback = queue("third-output");
+    assert!(f.owner.manager.needs_composition("third-output"));
+    assert_eq!(explicit.get(), count);
+    assert_eq!(
+        global.get(),
+        1,
+        "unbound capture owner retains source fallback"
+    );
+    drop(second);
+}
+
+#[test]
+fn native_capture_effect_visibility_forces_real_hidden_shm_debt() {
+    use lawn_compositor::{
+        render::output_render_context::OutputRenderContext, scene::surface_node::SurfaceNode,
+    };
+    use std::os::unix::fs::FileExt;
+
+    let f = Setup::new();
+    let size = Size::new(16, 12);
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&egl, size).unwrap(),
+    ));
+    let mut renderer = EglRenderer::new(egl);
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        output_id: "mock".into(),
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target));
+    let buffer = |bgra: [u8; 4]| -> Rc<dyn SurfaceBuffer> {
+        let file = File::from(
+            rustix::fs::memfd_create(
+                "native-capture-effect-upload",
+                rustix::fs::MemfdFlags::CLOEXEC,
+            )
+            .unwrap(),
+        );
+        let bytes = size.width * size.height * 4;
+        file.set_len(bytes as u64).unwrap();
+        file.write_all_at(&bgra.repeat((bytes / 4) as usize), 0)
+            .unwrap();
+        let pool = ShmPool::create(file.into(), bytes).unwrap();
+        Rc::new(
+            pool.create_buffer(size, 0, size.width * 4, PixelFormat::Bgra8888)
+                .unwrap(),
+        )
+    };
+    let hidden = f
+        .compositor
+        .mutate(|tree| {
+            let id = tree.create_surface();
+            tree.set_hidden(id, true);
+            id
+        })
+        .unwrap();
+    let texture = || {
+        f.compositor.read(|tree| {
+            tree.surface_node(hidden)
+                .unwrap()
+                .with(|node| node.behavior::<SurfaceNode>().unwrap().texture())
+                .unwrap()
+        })
+    };
+    // Use the installed CaptureRuntime/desk predicate, not a substitute
+    // visibility flag. Inactive effects leave the original SHM claim queued.
+    let first = buffer([0x23, 0x45, 0x67, 0xff]);
+    f.compositor
+        .mutate(|tree| {
+            tree.surface_mut(hidden)
+                .unwrap()
+                .attach(Some(&first), Point::default());
+            tree.commit(hidden);
+            assert!(tree.can_defer_texture_upload(hidden));
+            tree.update_surface_textures(&mut renderer, None);
+        })
+        .unwrap();
+    assert!(!first.buffer().is_released());
+    assert!(texture().is_none());
+    f.desks
+        .overview
+        .with(|node| {
+            node.behavior::<OverviewNode>().unwrap().jump_to(node, 1.);
+        })
+        .unwrap();
+    f.compositor
+        .mutate(|tree| tree.update_surface_textures(&mut renderer, None))
+        .unwrap();
+    assert!(first.buffer().is_released());
+    let sample = texture().unwrap();
+    let pixels = renderer.capture_frame(|r| r.draw_texture(sample.texture(), Rect::from(size), 1.));
+    assert_eq!(pixels.pixel(2, 2), 0xff674523);
+    f.desks
+        .overview
+        .with(|node| {
+            node.behavior::<OverviewNode>().unwrap().jump_to(node, 0.);
+        })
+        .unwrap();
+
+    // Capture shutdown restores the existing desk visibility owner. A new
+    // hidden attachment still waits when effects are inactive, and that
+    // real owner can force its latest pixels without an external capture grant.
+    f.owner.shutdown();
+    let second = buffer([0x65, 0x43, 0x21, 0xff]);
+    f.compositor
+        .mutate(|tree| {
+            tree.surface_mut(hidden)
+                .unwrap()
+                .attach(Some(&second), Point::default());
+            tree.commit(hidden);
+            assert!(tree.can_defer_texture_upload(hidden));
+            tree.update_surface_textures(&mut renderer, None);
+        })
+        .unwrap();
+    assert!(!second.buffer().is_released());
+    f.desks
+        .overview
+        .with(|node| {
+            node.behavior::<OverviewNode>().unwrap().jump_to(node, 1.);
+        })
+        .unwrap();
+    f.compositor
+        .mutate(|tree| tree.update_surface_textures(&mut renderer, None))
+        .unwrap();
+    assert!(second.buffer().is_released());
+    let latest = texture().unwrap();
+    let pixels = renderer.capture_frame(|r| r.draw_texture(latest.texture(), Rect::from(size), 1.));
+    assert_eq!(pixels.pixel(2, 2), 0xff214365);
+    f.desks
+        .overview
+        .with(|node| {
+            node.behavior::<OverviewNode>().unwrap().jump_to(node, 0.);
+        })
+        .unwrap();
+    f.compositor
+        .mutate(|tree| tree.destroy_surface(hidden))
+        .unwrap();
+    renderer.cancel_frame();
+}

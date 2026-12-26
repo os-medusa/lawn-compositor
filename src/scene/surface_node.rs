@@ -487,7 +487,12 @@ impl NodeBehavior for SurfaceNode {
             return;
         }
         let presentation = self.presentation_content();
-        if !renderer.draws_into(absolute) {
+        if !renderer.draws_into(absolute)
+            || (matches!(&texture, SurfaceTexture::Copied(_))
+                && renderer
+                    .state()
+                    .body_culled(node.damage_id().value(), absolute))
+        {
             if self.alpha() > 0.0 {
                 renderer.record_presentation(presentation.as_ref(), absolute);
             }

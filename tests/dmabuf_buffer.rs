@@ -313,9 +313,9 @@ fn actual_scene_node_retains_smithay_imported_texture_storage() {
 #[test]
 fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
     use lawn_compositor::{
-        compositor::sub_surface::SurfaceHierarchy,
+        compositor::{sub_surface::SurfaceHierarchy, visibility::VisibilityUse},
         render::renderer::TextureUploader,
-        scene::{scene::Scene, surface_node::SurfaceNode},
+        scene::{node::NodeRef, scene::Scene, surface_node::SurfaceNode},
     };
     use lawn_toolkit::base::region::Region;
     struct RejectCpu;
@@ -362,7 +362,23 @@ fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
     assert!(Rc::ptr_eq(&behavior.scanout_buffer().unwrap(), &dyn_buffer));
     hierarchy.set_hidden(id, true);
     assert!(!hierarchy.can_defer_texture_upload(id));
-    assert!(hierarchy.update_surface_texture(id, &mut RejectCpu));
+    let persistent = Rc::new(Cell::new(0));
+    let count = persistent.clone();
+    hierarchy.set_extra_visibility(Some(Rc::new(move |_, purpose| {
+        if purpose == VisibilityUse::TextureUpload {
+            count.set(count.get() + 1);
+        }
+        false
+    })));
+    let optional = Cell::new(0);
+    let extra = |_: &NodeRef| {
+        optional.set(optional.get() + 1);
+        false
+    };
+    // Exercise the real batch path; native imports are mandatory even if
+    // hidden, and never require a capture/effect visibility decision.
+    hierarchy.update_surface_textures(&mut RejectCpu, Some(&extra));
+    assert_eq!((optional.get(), persistent.get()), (0, 0));
     hierarchy.set_hidden(id, false);
     let node = hierarchy.surface_node(id).unwrap();
     let behavior = node
@@ -399,9 +415,16 @@ fn actual_hierarchy_installs_imported_texture_without_cpu_upload() {
     assert!(buffer.buffer().is_released());
     assert!(behavior.scanout_view().is_none());
     assert!(behavior.texture().is_none());
-    assert!(!hierarchy.update_surface_texture(id, &mut RejectCpu));
+    hierarchy.update_surface_textures(&mut RejectCpu, Some(&extra));
+    assert_eq!((optional.get(), persistent.get()), (0, 0));
     assert!(behavior.texture().is_none());
     assert!(behavior.scanout_buffer().is_none());
+    let work = hierarchy.texture_upload_work();
+    assert_eq!(work.indexed_examined, 2); // import and clear
+    assert_eq!(work.copied_storage_transactions_accepted, 0);
+    assert_eq!(work.deferral_decisions, 0);
+    assert_eq!(work.coalesced_applied_updates, 0);
+    assert_eq!(work.pending, 0);
     drop(dyn_buffer);
     drop(buffer);
     drop(imported);
