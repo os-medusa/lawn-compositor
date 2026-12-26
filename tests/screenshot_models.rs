@@ -330,6 +330,29 @@ where
     rx
 }
 #[test]
+fn native_unique_bus_identity_never_authorizes_an_ordinary_peer() {
+    let f = Fixture::new();
+    let (host, peer) = peers();
+    let fake = Rc::new(Fake::default());
+    let own = host.unique_name().to_owned();
+    assert_ne!(own, peer.unique_name());
+    let service = ScreenshotService::new(
+        f.main.event_loop(),
+        fake.clone(),
+        host,
+        Rc::new(move |sender| sender == own),
+        Rc::new(|| true),
+        Rc::new(|| 0),
+    );
+    assert!(service.register());
+    let capture = call::<_, Vec<u8>>(&peer, "captureOutput", ("synthetic", false));
+    let action = call::<_, ()>(&peer, "takeScreenshot", (false,));
+    assert!(f.recv(&capture).unwrap_err().to_string().contains(DENIED));
+    assert!(f.recv(&action).unwrap_err().to_string().contains(DENIED));
+    assert!(fake.actions.borrow().is_empty());
+}
+
+#[test]
 fn screenshot_service_exact_members_wire_png_and_revocation() {
     let f = Fixture::new();
     let (host, peer) = peers();
@@ -439,12 +462,21 @@ fn source_screenshot_png_offered_before_encoding_and_isolation_blocks_copy() {
         }
     });
     assert_eq!(data, expected);
+    // A ready source restored after lock/unlock must not deliver old PNG data.
+    allowed.set(false);
+    epoch.set(1);
+    selection.set_isolated(true);
+    allowed.set(true);
+    selection.set_isolated(false);
+    let (reader, writer) = create_selection_pipe().unwrap();
+    source.send(MIME, writer);
+    assert_eq!(read(&reader, &mut [0u8; 8]), Ok(0));
     assert!(clipboard.set_image(image.clone()));
     let source = selection.source().unwrap();
     let (reader, writer) = create_selection_pipe().unwrap();
     source.send(MIME, writer);
     allowed.set(false);
-    epoch.set(1);
+    epoch.set(2);
     selection.set_isolated(true);
     assert!(!clipboard.set_image(image.clone()));
     allowed.set(true);

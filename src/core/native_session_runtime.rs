@@ -257,11 +257,13 @@ impl NativeSessionRuntime {
             .take()
             .and_then(|o| o.upgrade())
         {
+            previous.observe_display_changes(None);
             previous.bind_output_frames(std::iter::empty());
             previous.set_output_repaint(None);
         }
         self.capture_owner.replace(owner.map(Rc::downgrade));
         if let Some(owner) = owner {
+            owner.observe_display_changes(Some(&self.context.manager));
             let weak = Rc::downgrade(self);
             owner.set_output_repaint(Some(Rc::new(move || {
                 if let Some(runtime) = weak.upgrade() {
@@ -282,7 +284,17 @@ impl NativeSessionRuntime {
     pub fn topology_epoch(&self) -> u64 {
         self.topology_epoch.get()
     }
+    pub(crate) fn invalidate_capture_outputs(&self) {
+        // Release the owner slot borrow before retiring pending capture frames.
+        let capture = self.capture_owner.borrow().as_ref().and_then(Weak::upgrade);
+        if let Some(capture) = capture {
+            capture.manager.invalidate_output_generation();
+        }
+    }
     pub fn invalidate_outputs(&self) {
+        // The immediate monitor edge must invalidate even if the coalesced
+        // reprobe ultimately restores exactly the same output name/geometry.
+        self.invalidate_capture_outputs();
         self.context.session.withdraw_route_presentations();
         if let Some(boost) = self.boost.upgrade() {
             boost.clear_pressure();

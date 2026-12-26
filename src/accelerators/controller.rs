@@ -182,7 +182,7 @@ impl AcceleratorController {
         }
     }
     pub fn perform_without_key(&self, t: &mut SurfaceHierarchy, a: Action) -> bool {
-        if self.restriction(t, a) != Restriction::None {
+        if a.is_screenshot() || self.restriction(t, a) != Restriction::None {
             return false;
         }
         self.perform_if_enabled(t, a, Accelerator::default())
@@ -192,11 +192,11 @@ impl AcceleratorController {
             return false;
         }
         if self.restriction(t, a) == Restriction::None {
-            self.perform(t, a)
+            self.perform(t, a, k)
         }
         true
     }
-    fn perform(&self, t: &mut SurfaceHierarchy, a: Action) {
+    fn perform(&self, t: &mut SurfaceHierarchy, a: Action, key: Accelerator) {
         use Action::*;
         let ctx = &self.context;
         match a {
@@ -326,7 +326,11 @@ impl AcceleratorController {
             | DesksToggleAssignToAllDesks => self.perform_desk(t, a),
             _ => {
                 if let Some(d) = &ctx.delegate {
-                    d.invoke(a)
+                    if key.keysym != 0 {
+                        d.invoke_key(a, key);
+                    } else {
+                        d.invoke(a);
+                    }
                 }
             }
         }

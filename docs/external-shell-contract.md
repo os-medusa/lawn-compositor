@@ -101,6 +101,28 @@ layoutChanged/layoutsChanged signals with setLayout, not a duplicate layout
 manager. The Panel's own Framework clients continue to own system-service,
 clock and ordinary tray presentation.
 
+## Native screenshots
+
+The native session owns the existing CaptureRuntime and the source screenshot
+settings. Shift+Print or the source Command+Shift+3 action takes a full-screen
+PNG; Control+Command+Shift+3 uses the ordinary clipboard selection owner. An
+unmodified physical Print key temporarily takes the full-screen image because
+the interactive toolbar is not yet installed. Region/window selection, the
+interactive toolbar and recording are still explicitly unavailable. The
+configured destination is honored, with the source Pictures/Screenshots default;
+files are staged privately and never overwrite an existing pathname.
+
+Only the exact physical source gesture, not a public accelerator invocation,
+virtual key injection, an arbitrarily rebound application shortcut or mere
+same-user bus ownership, admits a native screenshot. The existing
+`org.cutefish.Screenshot` service denies ordinary external capture calls until
+a real visible one-shot consent presenter exists; the separate explicitly
+authorized Wayland capture policy is unchanged. Lock, sleep, inactive seat,
+output/route generation changes and shutdown retire old pending captures and
+withdraw permission to publish old clipboard/file data even when output names
+and geometry happen to match. Screenshot Notifications carry generic text,
+not private image pixels, file locators or launch actions.
+
 ## Independent acceptance
 
 These XMLs and compositor owners are the compositor-side interface. The

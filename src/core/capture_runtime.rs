@@ -17,7 +17,8 @@ use crate::{
     core::{shell_desks_runtime::ShellDesksRuntime, shell_layers::ShellLayers},
     cursor::cursor::Cursor,
     display::{
-        native_initial_outputs::NativeInitialOutputs, output_frame_binding::OutputFrameBinding,
+        display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs,
+        output_frame_binding::OutputFrameBinding,
     },
     input::{
         seat::Seat,
@@ -114,6 +115,7 @@ pub struct CaptureRuntime {
     cursor: Option<Rc<Cursor>>,
     cursor_signal: RefCell<Option<Subscription>>,
     native_seat_signal: RefCell<Option<Subscription>>,
+    display_signals: RefCell<Vec<Subscription>>,
     native_seat_active: Rc<Cell<bool>>,
     visibility_previous: Option<Visibility>,
     visibility_hook: RefCell<Option<Visibility>>,
@@ -300,6 +302,7 @@ impl CaptureRuntime {
             cursor: d.cursor,
             cursor_signal: Default::default(),
             native_seat_signal: Default::default(),
+            display_signals: Default::default(),
             native_seat_active,
             visibility_previous,
             visibility_hook: Default::default(),
@@ -372,6 +375,30 @@ impl CaptureRuntime {
         }
         this.on_cursor_change();
         Ok(this)
+    }
+    /// Configuration identity is stronger than matching logical output names
+    /// and bounds. Revoke every old frame/posted bitmap before a new hardware
+    /// or applied display generation is installed; a matching A→B→A is
+    /// still two transitions, never authority to publish A's old image.
+    pub fn observe_display_changes(&self, display: Option<&Rc<DisplayManager>>) {
+        self.display_signals.borrow_mut().clear();
+        self.manager.invalidate_output_generation();
+        let Some(display) = display else { return };
+        let manager = Rc::downgrade(&self.manager);
+        let started = display.display_change_started.connect(move |_| {
+            if let Some(manager) = manager.upgrade() {
+                manager.invalidate_output_generation();
+            }
+        });
+        let manager = Rc::downgrade(&self.manager);
+        // Also covers an applied revision update that has no start event
+        // (for example the HDR preference publication path).
+        let changed = display.displays_changed.connect(move |_| {
+            if let Some(manager) = manager.upgrade() {
+                manager.invalidate_output_generation();
+            }
+        });
+        self.display_signals.borrow_mut().extend([started, changed]);
     }
     /// Native seat loss is separate from the authentication state. The
     /// existing manager gate is read at draw, delivery and posted-image
@@ -680,6 +707,7 @@ impl CaptureRuntime {
     /// Source output events are the actual OutputFrameBinding frame tokens,
     /// not local CRTC generations; retain these subscriptions across hotplug.
     pub fn bind_output_frames(&self, bindings: impl IntoIterator<Item = Rc<OutputFrameBinding>>) {
+        self.manager.invalidate_output_generation();
         self.output_hooks.borrow_mut().clear();
         self.frame_bindings.borrow_mut().clear();
         for binding in bindings {
@@ -729,6 +757,7 @@ impl CaptureRuntime {
         self.outputs_repaint.take();
         self.cursor_signal.take();
         self.native_seat_signal.take();
+        self.display_signals.borrow_mut().clear();
         self.native_seat_active.set(false);
         if let Some(id) = self.seat_observer.take() {
             self.seat.remove_observer(id);

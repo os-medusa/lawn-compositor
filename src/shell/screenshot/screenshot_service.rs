@@ -58,7 +58,17 @@ type Result<T> = std::result::Result<T, CaptureError>;
 /// The original ScreenCapture owner supplies its fully integrated UI/grabber,
 /// file/clipboard/notification/recording callbacks. Construction and export
 /// never install a partial capture backend or invoke a system action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotAction {
+    FullScreen,
+    PartialScreen,
+    CaptureMode,
+    StopRecording,
+}
 pub trait ScreenshotBackend {
+    fn supports_action(&self, _action: ScreenshotAction) -> bool {
+        true
+    }
     fn recording(&self) -> bool;
     fn take_screenshot(&self, to_clipboard: bool);
     fn take_partial_screenshot(&self, to_clipboard: bool);
@@ -135,8 +145,16 @@ impl ScreenshotService {
             Err(CaptureError::denied())
         }
     }
-    fn action(&self, sender: &str, action: impl FnOnce(&dyn ScreenshotBackend)) -> Result<()> {
+    fn action(
+        &self,
+        sender: &str,
+        kind: ScreenshotAction,
+        action: impl FnOnce(&dyn ScreenshotBackend),
+    ) -> Result<()> {
         self.authorize(sender)?;
+        if !self.backend.supports_action(kind) {
+            return Err(CaptureError::failed("This screenshot mode is unavailable."));
+        }
         action(self.backend.as_ref());
         Ok(())
     }
@@ -221,7 +239,11 @@ impl Wire {
     ) -> Result<()> {
         let sender = caller(&h)?;
         self.local
-            .call(move |s| s.action(&sender, |b| b.take_screenshot(toClipboard)))
+            .call(move |s| {
+                s.action(&sender, ScreenshotAction::FullScreen, |b| {
+                    b.take_screenshot(toClipboard)
+                })
+            })
             .await
             .ok_or_else(unavailable)?
     }
@@ -233,7 +255,11 @@ impl Wire {
     ) -> Result<()> {
         let sender = caller(&h)?;
         self.local
-            .call(move |s| s.action(&sender, |b| b.take_partial_screenshot(toClipboard)))
+            .call(move |s| {
+                s.action(&sender, ScreenshotAction::PartialScreen, |b| {
+                    b.take_partial_screenshot(toClipboard)
+                })
+            })
             .await
             .ok_or_else(unavailable)?
     }
@@ -241,7 +267,11 @@ impl Wire {
     async fn start_capture_mode(&self, #[zbus(header)] h: Header<'_>) -> Result<()> {
         let sender = caller(&h)?;
         self.local
-            .call(move |s| s.action(&sender, |b| b.start_capture_mode()))
+            .call(move |s| {
+                s.action(&sender, ScreenshotAction::CaptureMode, |b| {
+                    b.start_capture_mode()
+                })
+            })
             .await
             .ok_or_else(unavailable)?
     }
@@ -249,7 +279,11 @@ impl Wire {
     async fn stop_recording(&self, #[zbus(header)] h: Header<'_>) -> Result<()> {
         let sender = caller(&h)?;
         self.local
-            .call(move |s| s.action(&sender, |b| b.stop_recording()))
+            .call(move |s| {
+                s.action(&sender, ScreenshotAction::StopRecording, |b| {
+                    b.stop_recording()
+                })
+            })
             .await
             .ok_or_else(unavailable)?
     }

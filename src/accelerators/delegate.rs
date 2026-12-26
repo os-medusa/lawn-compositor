@@ -1,7 +1,7 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Cutefish accelerator_delegate.{h,cpp}.
-use super::actions::Action;
+use super::{accelerator::Accelerator, actions::Action};
 use lawn_toolkit::base::dbus::Connection;
 use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +98,11 @@ impl DelegateCall {
 }
 pub trait AcceleratorDelegate {
     fn invoke(&self, action: Action);
+    /// Called by the accelerator controller for a real keyboard event, not
+    /// by its public perform-without-key entry point.
+    fn invoke_key(&self, action: Action, _key: Accelerator) {
+        self.invoke(action);
+    }
     fn run_command(&self, command: &str);
 }
 pub struct DBusAcceleratorDelegate {

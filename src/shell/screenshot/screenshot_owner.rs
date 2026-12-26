@@ -6,7 +6,7 @@
 use super::{
     screen_capture::{Output, output_name},
     screen_grabber::ScreenGrabber,
-    screenshot_service::{ScreenshotBackend, ScreenshotService},
+    screenshot_service::{ScreenshotAction, ScreenshotBackend, ScreenshotService},
 };
 use crate::{core::capture_runtime::CaptureRuntime, display::display_manager::DisplayManager};
 use lawn_toolkit::{
@@ -23,6 +23,9 @@ use std::{
     sync::OnceLock,
 };
 pub trait ScreenshotShellHost {
+    fn supports_action(&self, _action: ScreenshotAction) -> bool {
+        true
+    }
     fn recording(&self) -> bool;
     fn take_screenshot(&self, to_clipboard: bool);
     fn take_partial_screenshot(&self, to_clipboard: bool);
@@ -112,11 +115,53 @@ impl ScreenshotOwner {
             }),
         )
     }
+    /// A compositor-owned capture action snapshots topology and privacy epoch
+    /// before deferring input work. Do not substitute a different output if
+    /// one disappeared while the real frame tokens were in flight.
+    pub(crate) fn grab_full_outputs(
+        &self,
+        expected: Vec<Output>,
+        cursor: bool,
+        epoch: u64,
+        done: impl FnOnce(Option<Vec<Bitmap<'static>>>) + 'static,
+    ) {
+        if !self.still_allowed(epoch)
+            || expected.is_empty()
+            || expected
+                .iter()
+                .any(|output| output.name.is_empty() || output.bounds.is_empty())
+            || (self.outputs)() != expected
+        {
+            done(None);
+            return;
+        }
+        let names = expected
+            .iter()
+            .map(|output| output.name.clone())
+            .collect::<Vec<_>>();
+        let weak = self.this.clone();
+        self.grabber.grab_outputs(
+            &names,
+            cursor,
+            Box::new(move |images| {
+                let valid = weak.upgrade().is_some_and(|this| {
+                    this.still_allowed(epoch)
+                        && (this.outputs)() == expected
+                        && images.len() == expected.len()
+                        && images.iter().all(|image| !image.is_null())
+                });
+                done(valid.then_some(images));
+            }),
+        );
+    }
     fn still_allowed(&self, epoch: u64) -> bool {
         self.capture.allowed() && self.capture.manager.capture_epoch() == epoch
     }
 }
 impl ScreenshotBackend for ScreenshotOwner {
+    fn supports_action(&self, action: ScreenshotAction) -> bool {
+        self.host.supports_action(action)
+    }
     fn recording(&self) -> bool {
         self.host.recording()
     }
@@ -143,7 +188,8 @@ impl ScreenshotBackend for ScreenshotOwner {
             done(Err("The screen could not be captured.".into()));
             return;
         }
-        let Some(name) = output_name(&(self.outputs)(), &output) else {
+        let expected = (self.outputs)();
+        let Some(name) = output_name(&expected, &output) else {
             done(Err(
                 "Select an output with --output NAME; use --list to see names".into(),
             ));
@@ -156,7 +202,11 @@ impl ScreenshotBackend for ScreenshotOwner {
             cursor,
             Box::new(move |mut images| {
                 let Some(this) = weak.upgrade() else { return };
-                if !this.still_allowed(epoch) || images.is_empty() || images[0].is_null() {
+                if !this.still_allowed(epoch)
+                    || (this.outputs)() != expected
+                    || images.len() != 1
+                    || images[0].is_null()
+                {
                     done(Err("The screen could not be captured.".into()));
                     return;
                 }
@@ -176,7 +226,7 @@ impl ScreenshotBackend for ScreenshotOwner {
                             let Some(this) = weak.upgrade() else { return };
                             this.jobs.borrow_mut().retain(|job| job.is_pending());
                             this.host.release_freed_memory_soon();
-                            if !this.still_allowed(epoch) {
+                            if !this.still_allowed(epoch) || (this.outputs)() != expected {
                                 done(Err("The screen could not be captured.".into()));
                                 return;
                             }

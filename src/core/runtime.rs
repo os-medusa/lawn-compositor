@@ -23,6 +23,7 @@ use crate::{
         native_output_publisher::NativePublisherContext,
     },
     render::color_transform::ColorTransform,
+    shell::screenshot::native_runtime::NativeScreenshotRuntime,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -88,6 +89,7 @@ impl Runtime {
 /// capture, output bindings, controller and libseat/DRM resources retire while
 /// their scene and Wayland state still exist.
 pub struct NativeShell {
+    screenshot: Option<Rc<NativeScreenshotRuntime>>,
     pub controller: Rc<NativeDisplayController>,
     pub capture: Rc<CaptureRuntime>,
     common: SessionRuntime,
@@ -200,7 +202,27 @@ impl NativeShell {
             PathBuf::new(),
             false,
         )?;
+        let screenshot = (!d.options.login).then(|| {
+            let owner = NativeScreenshotRuntime::from_display(
+                capture.clone(),
+                d.event_loop,
+                &common.display,
+                common.seat.selection(),
+                d.shell_settings.to_owned(),
+                d.appearance_bus.clone(),
+            );
+            let weak = Rc::downgrade(&owner);
+            common
+                .services
+                .set_native_screenshot_action(Some(Rc::new(move |action| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.shortcut(action);
+                    }
+                })));
+            owner
+        });
         Ok(Self {
+            screenshot,
             controller,
             capture,
             common,
@@ -255,6 +277,13 @@ impl NativeShell {
         }
         self.common.cursor.set_held(false);
         self.common.listen_and_start()?;
+        if let Some(screenshot) = &self.screenshot
+            && !screenshot.start(self.service_bus.borrow().clone())
+        {
+            cf_drm().log(LogLevel::Warning, |log| {
+                log.append("Screenshot D-Bus service unavailable; native shortcuts remain local");
+            });
+        }
         if !self.common.options().display_config_service.is_empty()
             && let Some(connection) = self.service_bus.take()
         {
@@ -273,6 +302,10 @@ impl NativeShell {
     pub fn shutdown(&self) -> io::Result<()> {
         if self.stopped.replace(true) {
             return Ok(());
+        }
+        if let Some(screenshot) = &self.screenshot {
+            self.common.services.set_native_screenshot_action(None);
+            screenshot.shutdown();
         }
         // Stop capture and native output work before destroying Wayland state.
         let detach = self.controller.backend.runtime.attach_capture_owner(None);

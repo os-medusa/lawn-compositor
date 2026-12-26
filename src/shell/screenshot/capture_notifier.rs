@@ -226,6 +226,37 @@ impl CaptureNotifier {
             bytes,
         ))
     }
+    /// The native shell does not assume an arbitrary holder of the public
+    /// notification bus name is authorized to receive screenshot pixels.
+    /// Keep source user feedback, without a private thumbnail, until a
+    /// notification owner with verified capture authority exists.
+    pub fn notify_saved_without_preview_or_actions(&self) {
+        self.notify(
+            &tr("Screenshot"),
+            &tr("Screenshot saved"),
+            "",
+            "",
+            &Bitmap::default(),
+        );
+    }
+    pub fn notify_copied_without_preview(&self) {
+        self.notify(
+            &tr("Screenshot"),
+            &tr("Copied to the clipboard"),
+            "",
+            "",
+            &Bitmap::default(),
+        );
+    }
+    pub fn notify_taken_without_preview(&self) {
+        self.notify(
+            &tr("Screenshot"),
+            &tr("Taken from the command line"),
+            "",
+            "",
+            &Bitmap::default(),
+        );
+    }
     pub fn notify_copied(&self, image: &Bitmap<'_>) {
         self.notify_picture(tr("Copied to the clipboard"), image);
     }

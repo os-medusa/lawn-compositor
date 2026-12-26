@@ -84,7 +84,9 @@ impl ForeignToplevelList {
                 .session
                 .borrow()
                 .as_ref()
-                .is_none_or(|(s, _)| s.allows_capture())
+                // Preserve the existing foreign-list metadata contract.
+                // Pixel capture has the stronger independent seat/sleep gate.
+                .is_none_or(|(s, _)| !s.is_blocked())
     }
     fn authorized(&self, c: &Client) -> bool {
         self.capture_authorized(c) || self.dock_authorized(c)

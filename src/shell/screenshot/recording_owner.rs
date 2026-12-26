@@ -68,7 +68,7 @@ pub fn timestamp(at: &DateTime) -> String {
         at.date.year, at.date.month, at.date.day, at.time.hour, at.time.minute, at.time.second
     )
 }
-fn current_timestamp() -> DateTime {
+pub(crate) fn current_timestamp() -> DateTime {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));

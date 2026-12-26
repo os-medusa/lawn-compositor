@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     accelerators::{
+        accelerator::{Accelerator, CONTROL, KeyState, META, SHIFT},
         actions::Action,
         delegate::{AcceleratorDelegate, DBusAcceleratorDelegate, DelegateCall},
     },
@@ -93,6 +94,38 @@ impl LaunchContext {
     }
 }
 
+/// A public accelerator mapping is configurable without capture authority.
+/// Only the original explicit screenshot gestures authorize pixels. An
+/// ordinary key rebound to a screenshot action (or Print rebound to clipboard)
+/// cannot silently gain access. The trusted settings grant for custom capture
+/// shortcuts is not implemented yet.
+fn trusted_screenshot_action(action: Action, key: Accelerator) -> Option<Action> {
+    use Action::*;
+    use xkbcommon::xkb::keysyms::{
+        KEY_3, KEY_4, KEY_5, KEY_Escape as KEY_ESCAPE, KEY_Print as KEY_PRINT,
+    };
+    if key.key_state != KeyState::Pressed {
+        return None;
+    }
+    const COMMAND_SHIFT: u32 = META | SHIFT;
+    const CLIPBOARD: u32 = CONTROL | META | SHIFT;
+    const COMMAND_CONTROL: u32 = CONTROL | META;
+    match (action, key.keysym, key.modifiers()) {
+        // Original Print opens the toolbar. This physical key alone has the
+        // intentional temporary full-screen fallback, not another action.
+        (StartCaptureMode, KEY_PRINT, 0) => Some(TakeScreenshot),
+        (TakeScreenshot, KEY_PRINT, SHIFT)
+        | (TakeScreenshot, KEY_3, COMMAND_SHIFT)
+        | (TakeScreenshotToClipboard, KEY_3, CLIPBOARD)
+        | (TakePartialScreenshot, KEY_PRINT, COMMAND_SHIFT)
+        | (TakePartialScreenshot, KEY_4, COMMAND_SHIFT)
+        | (TakePartialScreenshotToClipboard, KEY_4, CLIPBOARD)
+        | (StartCaptureMode, KEY_5, COMMAND_SHIFT)
+        | (StopScreenRecording, KEY_ESCAPE, COMMAND_CONTROL) => Some(action),
+        _ => None,
+    }
+}
+
 struct SessionDelegate {
     owner: Weak<SessionServicesRuntime>,
     legacy: DBusAcceleratorDelegate,
@@ -103,6 +136,11 @@ impl AcceleratorDelegate for SessionDelegate {
         let Some(owner) = self.owner.upgrade().filter(|owner| !owner.stopped.get()) else {
             return;
         };
+        // The public Accelerator.perform entry point cannot create a trusted
+        // screenshot action. Never forward capture to a well-known bus name.
+        if action.is_screenshot() {
+            return;
+        }
         let media: Option<fn(&MprisPlayer)> = match action {
             MediaPlayPause => Some(MprisPlayer::play_pause),
             MediaPause => Some(MprisPlayer::pause),
@@ -138,6 +176,25 @@ impl AcceleratorDelegate for SessionDelegate {
                 .detach();
         }
     }
+    fn invoke_key(&self, action: Action, key: Accelerator) {
+        if !action.is_screenshot() {
+            self.invoke(action);
+            return;
+        }
+        let Some(owner) = self
+            .owner
+            .upgrade()
+            .filter(|owner| owner.launch.admitted() && !owner.login && !owner.stopped.get())
+        else {
+            return;
+        };
+        let Some(action) = trusted_screenshot_action(action, key) else {
+            return;
+        };
+        if let Some(screenshot) = owner.screenshot.borrow().clone() {
+            screenshot(action);
+        }
+    }
     fn run_command(&self, command: &str) {
         if self
             .owner
@@ -160,6 +217,7 @@ pub struct SessionServicesRuntime {
     external: Rc<ExternalShell>,
     global_menu: RefCell<Option<Rc<GlobalMenuRuntime>>>,
     mpris: RefCell<Option<Rc<MprisManager>>>,
+    screenshot: RefCell<Option<Rc<dyn Fn(Action)>>>,
     applications: RefCell<Option<Rc<ApplicationsService>>>,
     debug: RefCell<Option<Rc<WindowDebugService>>>,
     input_method: RefCell<Option<Rc<InputMethodSettings>>>,
@@ -205,6 +263,7 @@ impl SessionServicesRuntime {
             external: Rc::new(ExternalShell::default()),
             global_menu: Default::default(),
             mpris: Default::default(),
+            screenshot: Default::default(),
             applications: Default::default(),
             debug: Default::default(),
             input_method: Default::default(),
@@ -213,6 +272,11 @@ impl SessionServicesRuntime {
             started: false.into(),
             stopped: false.into(),
         })
+    }
+    pub fn set_native_screenshot_action(&self, action: Option<Rc<dyn Fn(Action)>>) {
+        if self.native && !self.login && !self.stopped.get() {
+            self.screenshot.replace(action);
+        }
     }
     pub fn accelerator_delegate(self: &Rc<Self>) -> Rc<dyn AcceleratorDelegate> {
         let bus = self.bus.clone();
@@ -439,6 +503,7 @@ impl SessionServicesRuntime {
         }
         self.external.stop();
         self.mpris.take();
+        self.screenshot.take();
         self.debug.take();
         self.applications.take();
         if let Some(settings) = self.input_method.take() {
@@ -452,5 +517,113 @@ impl SessionServicesRuntime {
 impl Drop for SessionServicesRuntime {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod screenshot_shortcut_tests {
+    use super::*;
+    use crate::{
+        accelerators::{
+            configuration::{AcceleratorConfiguration, ConfigResult},
+            controller::{AcceleratorController, CommandContext},
+            service::AcceleratorService,
+        },
+        core::main_loop::MainLoop,
+        scene::scene::Scene,
+        session::session_state::SessionState,
+    };
+    use xkbcommon::xkb::keysyms::{KEY_3, KEY_5, KEY_Print, KEY_a};
+
+    #[test]
+    fn native_action_is_local_key_bound_and_only_print_uses_toolbar_fallback() {
+        let main = MainLoop::new().unwrap();
+        let runtime =
+            SessionServicesRuntime::new(main.event_loop(), None, Path::new("/unused"), true, false);
+        let session = SessionController::new(None, None, SessionState::Active);
+        runtime
+            .launch
+            .socket
+            .replace(Some("isolated-fixture".into()));
+        runtime.launch.session.replace(Rc::downgrade(&session));
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        runtime.set_native_screenshot_action(Some(Rc::new({
+            let actions = actions.clone();
+            move |action| actions.borrow_mut().push(action)
+        })));
+        let delegate = runtime.accelerator_delegate();
+        delegate.invoke(Action::TakeScreenshot);
+        delegate.invoke(Action::StartCaptureMode);
+        assert!(actions.borrow().is_empty());
+
+        // The ordinary public Accelerator.perform path and arbitrary user
+        // mappings are not trusted. A malicious settings override can create
+        // the same action for an ordinary letter, but cannot authorize pixels.
+        let temp = lawn_toolkit::base::file::temporary_directory(
+            &std::env::temp_dir(),
+            "lawn-capture-key-",
+        )
+        .unwrap();
+        let mut config = AcceleratorConfiguration::new(Some(temp.path().join("accelerators.conf")));
+        config.initialize();
+        let letter = Accelerator::new(KEY_a, 0);
+        assert_eq!(
+            config.add(Action::TakeScreenshotToClipboard.id(), letter),
+            ConfigResult::Success
+        );
+        let controller = AcceleratorController::new(
+            Rc::new(RefCell::new(config)),
+            CommandContext {
+                session: Some(session.clone()),
+                delegate: Some(delegate.clone()),
+                ..Default::default()
+            },
+        );
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let service = AcceleratorService::new(controller.clone(), None, dispatcher.clone());
+        assert!(!service.perform(&Action::TakeScreenshotToClipboard.name()));
+        assert!(
+            dispatcher
+                .mutate(|tree| controller.process(tree, letter))
+                .unwrap()
+        );
+        delegate.invoke_key(
+            Action::TakeScreenshotToClipboard,
+            Accelerator::new(KEY_Print, 0),
+        );
+        delegate.invoke_key(
+            Action::TakeScreenshot,
+            Accelerator::at(KEY_Print, 99, SHIFT, KeyState::Released),
+        );
+        assert!(actions.borrow().is_empty());
+        delegate.invoke_key(Action::StartCaptureMode, Accelerator::new(KEY_Print, 0));
+        delegate.invoke_key(Action::TakeScreenshot, Accelerator::new(KEY_Print, SHIFT));
+        delegate.invoke_key(
+            Action::TakePartialScreenshot,
+            Accelerator::new(KEY_Print, SHIFT | META),
+        );
+        delegate.invoke_key(
+            Action::StartCaptureMode,
+            Accelerator::new(KEY_5, SHIFT | META),
+        );
+        delegate.invoke_key(
+            Action::TakeScreenshotToClipboard,
+            Accelerator::new(KEY_3, CONTROL | META | SHIFT),
+        );
+        assert_eq!(
+            *actions.borrow(),
+            [
+                Action::TakeScreenshot,
+                Action::TakeScreenshot,
+                Action::TakePartialScreenshot,
+                Action::StartCaptureMode,
+                Action::TakeScreenshotToClipboard
+            ]
+        );
+        assert!(session.request_lock());
+        delegate.invoke_key(Action::TakeScreenshot, Accelerator::new(KEY_Print, SHIFT));
+        assert_eq!(actions.borrow().len(), 5);
     }
 }

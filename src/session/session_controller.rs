@@ -480,7 +480,9 @@ impl SessionController {
         self.observers.borrow_mut().retain(|o| o.id != id);
     }
     pub fn allows_capture(&self) -> bool {
-        !self.is_blocked()
+        // Pixels require a present, awake, unblocked session; VT/sleep
+        // changes may occur without changing SessionState.
+        self.allows_supervised_shell()
     }
     pub fn allows_direct_scanout(&self) -> bool {
         !self.is_blocked()

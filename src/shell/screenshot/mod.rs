@@ -13,3 +13,5 @@ pub mod recording_owner;
 
 pub mod capture_overlay;
 pub mod capture_toolbar;
+
+pub mod native_runtime;

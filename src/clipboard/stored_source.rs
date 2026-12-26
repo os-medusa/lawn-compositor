@@ -30,11 +30,17 @@ struct Writer {
     timeout: Rc<Timer>,
     watch: Cell<u64>,
     finished: Cell<bool>,
+    permit: Rc<dyn Fn() -> bool>,
 }
 impl Writer {
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    fn start(event_loop: &Rc<EventLoop>, fd: OwnedFd, data: Rc<[u8]>) {
+    fn start(
+        event_loop: &Rc<EventLoop>,
+        fd: OwnedFd,
+        data: Rc<[u8]>,
+        permit: Rc<dyn Fn() -> bool>,
+    ) {
         let writer = Rc::new(Self {
             event_loop: Rc::downgrade(event_loop),
             fd,
@@ -43,6 +49,7 @@ impl Writer {
             timeout: Timer::new(event_loop),
             watch: Cell::new(0),
             finished: Cell::new(false),
+            permit,
         });
         writer.timeout.set_single_shot(true);
         let weak = Rc::downgrade(&writer);
@@ -63,6 +70,10 @@ impl Writer {
     }
     fn write_available(self: &Rc<Self>) {
         if self.finished.get() {
+            return;
+        }
+        if !(self.permit)() {
+            self.finish();
             return;
         }
         let count = write(&self.fd, &self.data[self.offset.get()..]);
@@ -122,6 +133,10 @@ impl StoredSource {
         let source = DataSource::new(Rc::new(StoredPayloads(payloads.clone())));
         Self { payloads, source }
     }
+    /// A sensitive source may withdraw permission even during an in-flight pipe transfer.
+    pub(crate) fn send_guarded(&self, mime: &[u8], fd: OwnedFd, permit: Rc<dyn Fn() -> bool>) {
+        send_payload(&self.payloads, mime, fd, permit);
+    }
     pub fn data_source(&self) -> Rc<DataSource> {
         self.source.clone()
     }
@@ -129,17 +144,23 @@ impl StoredSource {
 struct StoredPayloads(Payloads);
 impl DataSourceDelegate for StoredPayloads {
     fn send(&self, mime: &[u8], fd: OwnedFd) {
-        let Some(data) = self.0.borrow().get(mime).cloned() else {
-            return;
-        };
-        let Ok(flags) = fcntl_getfl(&fd) else {
-            return;
-        };
-        if fcntl_setfl(&fd, flags | OFlags::NONBLOCK).is_err() {
-            return;
-        }
-        if let Some(event_loop) = main_loop() {
-            Writer::start(&event_loop, fd, data);
-        }
+        send_payload(&self.0, mime, fd, Rc::new(|| true));
+    }
+}
+fn send_payload(payloads: &Payloads, mime: &[u8], fd: OwnedFd, permit: Rc<dyn Fn() -> bool>) {
+    if !permit() {
+        return;
+    }
+    let Some(data) = payloads.borrow().get(mime).cloned() else {
+        return;
+    };
+    let Ok(flags) = fcntl_getfl(&fd) else {
+        return;
+    };
+    if fcntl_setfl(&fd, flags | OFlags::NONBLOCK).is_err() {
+        return;
+    }
+    if let Some(event_loop) = main_loop() {
+        Writer::start(&event_loop, fd, data, permit);
     }
 }

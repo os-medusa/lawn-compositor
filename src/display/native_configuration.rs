@@ -221,6 +221,11 @@ impl NativeBackendSession {
         changes: &[NativeModeChange],
         options: NativeConfigurationOptions,
     ) -> GroupedConfigurationResult {
+        if !options.test_only && !changes.is_empty() {
+            // Withdraw pending/posted pixel requests before real KMS target
+            // changes, not only when the resulting layout is published.
+            self.runtime.invalidate_capture_outputs();
+        }
         let epoch = self.runtime.topology_epoch();
         let result = configure_output_targets(
             &self.runtime.outputs,

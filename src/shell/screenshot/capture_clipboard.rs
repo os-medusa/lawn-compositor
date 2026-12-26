@@ -29,6 +29,16 @@ struct PngSource {
     initial_epoch: u64,
 }
 impl PngSource {
+    fn permitted(&self) -> bool {
+        (self.allowed)() && (self.epoch)() == self.initial_epoch
+    }
+    fn send_ready(&self, mime: &[u8], fd: OwnedFd) {
+        let allowed = self.allowed.clone();
+        let epoch = self.epoch.clone();
+        let initial = self.initial_epoch;
+        self.stored
+            .send_guarded(mime, fd, Rc::new(move || allowed() && epoch() == initial));
+    }
     fn finish(&self, png: Option<Vec<u8>>) {
         if self.cancelled.get() {
             return;
@@ -45,19 +55,19 @@ impl PngSource {
         }
         for fd in self.waiting.take() {
             if (self.allowed)() && (self.epoch)() == self.initial_epoch {
-                self.stored.data_source().send(MIME, fd);
+                self.send_ready(MIME, fd);
             }
         }
     }
 }
 impl DataSourceDelegate for PngSource {
     fn send(&self, mime: &[u8], fd: OwnedFd) {
-        if self.cancelled.get() || !(self.allowed)() {
+        if self.cancelled.get() || !self.permitted() {
             return;
         }
         if self.ready.get() || mime != MIME {
-            self.stored.data_source().send(mime, fd);
-        } else if (self.epoch)() == self.initial_epoch {
+            self.send_ready(mime, fd);
+        } else {
             self.waiting.borrow_mut().push(fd);
         }
     }

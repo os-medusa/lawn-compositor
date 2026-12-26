@@ -131,6 +131,19 @@ pub const BUILTINS: &[(Action, &str)] = &[
     (Action::KeyboardBrightnessUp, "keyboard-brightness-up"),
 ];
 impl Action {
+    /// Capture requires a trusted physical event or an explicit capture owner
+    /// permission. The generic public Accelerator.perform call confers neither.
+    pub fn is_screenshot(self) -> bool {
+        matches!(
+            self,
+            Self::TakeScreenshot
+                | Self::TakeScreenshotToClipboard
+                | Self::TakePartialScreenshot
+                | Self::TakePartialScreenshotToClipboard
+                | Self::StartCaptureMode
+                | Self::StopScreenRecording
+        )
+    }
     pub fn name(self) -> String {
         match self {
             Self::Custom(i) if i < CUSTOM_COUNT => format!("custom-{i}"),

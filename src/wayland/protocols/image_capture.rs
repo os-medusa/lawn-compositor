@@ -378,6 +378,9 @@ impl Frame {
         }
     }
     fn fail(&self, reason: frame::FailureReason) {
+        self.fail_with_repaint(reason, true);
+    }
+    fn fail_with_repaint(&self, reason: frame::FailureReason, repaint: bool) {
         if self.finished.replace(true) {
             return;
         }
@@ -395,7 +398,8 @@ impl Frame {
         } else if let Some(r) = self.resource() {
             r.failed(reason);
         }
-        if self.captured.get()
+        if repaint
+            && self.captured.get()
             && let Some(m) = manager
         {
             m.request_repaint();
@@ -621,11 +625,21 @@ impl ImageCaptureManager {
         }
     }
     pub fn fail_pending(&self) {
+        self.invalidate_pending(true);
+    }
+    /// Called before native modeset/hotplug or display publication. Retire
+    /// the common generation immediately, including already-posted images,
+    /// without re-entering an output driver or requesting a repaint while
+    /// its route/configuration transaction is active.
+    pub fn invalidate_output_generation(&self) {
+        self.invalidate_pending(false);
+    }
+    fn invalidate_pending(&self, repaint: bool) {
         self.privacy_epoch
             .set(self.privacy_epoch.get().wrapping_add(1));
         let pending = self.pending.borrow().clone();
         for f in pending {
-            f.fail(frame::FailureReason::Unknown);
+            f.fail_with_repaint(frame::FailureReason::Unknown, repaint);
         }
     }
     pub fn shutdown(&self) {
@@ -810,6 +824,12 @@ impl crate::session::session_state::SessionObserver for ImageCaptureManager {
         } else if self.allowed() && self.pending.borrow().iter().any(|f| f.can_paint()) {
             self.request_repaint();
         }
+    }
+    fn on_session_sleeping_changed(&self, _: bool) {
+        self.fail_pending();
+    }
+    fn on_session_seat_active_changed(&self, _: bool) {
+        self.fail_pending();
     }
 }
 impl Drop for ImageCaptureManager {

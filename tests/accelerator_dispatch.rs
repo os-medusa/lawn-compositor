@@ -46,10 +46,15 @@ use xkbcommon::xkb::keysyms::{KEY_Up, KEY_j, KEY_k, KEY_space};
 struct Record {
     actions: RefCell<Vec<Action>>,
     commands: RefCell<Vec<String>>,
+    keyboard: RefCell<Vec<(Action, Accelerator)>>,
 }
 impl AcceleratorDelegate for Record {
     fn invoke(&self, a: Action) {
         self.actions.borrow_mut().push(a);
+    }
+    fn invoke_key(&self, a: Action, key: Accelerator) {
+        self.keyboard.borrow_mut().push((a, key));
+        self.invoke(a);
     }
     fn run_command(&self, s: &str) {
         self.commands.borrow_mut().push(s.into());
@@ -244,6 +249,41 @@ fn media_and_screenshot_paths_are_controlled_and_consume_system_events() {
     f.key(KEY_A, false);
     assert!(f.next.keys.borrow().contains(&(KEY_A, true)));
 }
+#[test]
+fn screenshot_requires_key_origin_and_never_repeats() {
+    let f = F::new(SessionState::Active);
+    for action in [
+        TakeScreenshot,
+        TakeScreenshotToClipboard,
+        TakePartialScreenshot,
+        TakePartialScreenshotToClipboard,
+        StartCaptureMode,
+        StopScreenRecording,
+    ] {
+        assert!(
+            !f.tree
+                .mutate(|t| f.c.perform_without_key(t, action))
+                .unwrap()
+        );
+    }
+    assert!(f.record.actions.borrow().is_empty());
+    f.key(99, true);
+    f.key(99, true); // repeated press while the same physical key is held
+    f.key(99, false);
+    f.chord(KEY_LEFTSHIFT, 99);
+    assert_eq!(
+        *f.record.actions.borrow(),
+        [StartCaptureMode, TakeScreenshot]
+    );
+    let keys = f.record.keyboard.borrow();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].1.keysym, xkbcommon::xkb::keysyms::KEY_Print);
+    assert_eq!(keys[0].1.modifiers(), 0);
+    assert_eq!(keys[1].1.modifiers(), SHIFT);
+    assert!(!f.c.repeatable(keys[0].1));
+    assert!(!f.c.repeatable(keys[1].1));
+}
+
 #[test]
 fn secure_only_system_or_layout_not_normal_shortcuts() {
     let f = F::new(SessionState::Locked);

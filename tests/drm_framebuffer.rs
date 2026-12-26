@@ -3078,7 +3078,7 @@ impl NativeRuntimeFixture {
             bound,
         )
     }
-    fn raw_flip(&self, token: u64, sequence: u32) {
+    fn queue_raw_flip(&self, token: u64, sequence: u32) {
         let now = monotonic_now();
         let mut bytes = Vec::new();
         bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
@@ -3093,6 +3093,9 @@ impl NativeRuntimeFixture {
             bytes.extend(value.to_ne_bytes());
         }
         self.writer.send(&bytes).unwrap();
+    }
+    fn raw_flip(&self, token: u64, sequence: u32) {
+        self.queue_raw_flip(token, sequence);
         self.main.event_loop().dispatch().unwrap();
     }
     fn flip(&self, frame: u64, sequence: u32) {
@@ -5972,11 +5975,13 @@ fn source_physical_device_removal_does_not_submit_another_kms_request() {
 #[test]
 fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announces_screenshot() {
     use lawn_compositor::{
+        accelerators::actions::Action,
         backend::drm::{
             composited_buffer::CompositedBuffer,
             scene_output_host::{CompositedTarget, SceneDrawCallbacks, SceneDrawSettings},
             submitted_frame::CompositedFrameStorage,
         },
+        clipboard::selection::create_selection_pipe,
         compositor::{fence_watch::SurfaceDispatcher, output::Output},
         core::{
             capture_runtime::{CaptureDependencies, CaptureRuntime},
@@ -5984,6 +5989,10 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
         },
         display::{
             display_manager::DisplayManager,
+            display_types::{
+                AppliedConfiguration, DisplayId, DisplayMode, DisplaySnapshot, HardwareSnapshot,
+                LogicalDisplay,
+            },
             native_scene_output::{SceneOutputBinding, SceneOutputContext},
             output_frame_binding::FrameTokens,
         },
@@ -6000,8 +6009,11 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
             session_teardown::SessionTeardown,
         },
         shell::screenshot::{
+            capture_clipboard::MIME,
+            capture_notifier::CaptureNotifier,
+            native_runtime::{NativeScreenshotDependencies, NativeScreenshotRuntime},
             screen_capture::Output as CaptureOutput,
-            screenshot_owner::{ScreenshotOwner, ScreenshotShellHost},
+            screenshot_owner::{ScreenshotOwner, ScreenshotShellHost, display_outputs},
             screenshot_service::ScreenshotBackend,
         },
         wayland::{
@@ -6012,7 +6024,10 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
         },
         wm::window_manager::WindowManager,
     };
-    use lawn_toolkit::{base::uuid::Uuid, ui::bitmap::Bitmap};
+    use lawn_toolkit::{
+        base::{settings::Settings, uuid::Uuid},
+        ui::bitmap::Bitmap,
+    };
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -6111,6 +6126,7 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
     let session = SessionController::new(None, Some(teardown.clone()), SessionState::Active);
     seat.set_session_gate(Some(session.clone()));
     windows.set_session_gate(Some(session.clone()));
+    let selection = seat.selection().clone();
     let owner = CaptureRuntime::register(CaptureDependencies {
         server: &server,
         restricted: &restricted,
@@ -6176,6 +6192,47 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
         logical_extent: SIZE,
         ..Default::default()
     };
+    let display = Rc::new(DisplayManager::default());
+    let id = DisplayId::new("mock");
+    let hardware = HardwareSnapshot {
+        compositor_instance_id: "fixture".into(),
+        seat_id: "fixture-seat".into(),
+        topology_generation: 1,
+        displays: vec![DisplaySnapshot {
+            session_id: id.clone(),
+            persistent_key: "fixture-edid".into(),
+            port_key: "fixture-port".into(),
+            connector_name: "synthetic-native".into(),
+            device_path: "fixture-device".into(),
+            physical_size_mm: Size::new(100, 100),
+            modes: vec![DisplayMode {
+                pixel_size: SIZE,
+                refresh_millihz: 60000,
+                horizontal_total: SIZE.width,
+                vertical_total: SIZE.height,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let applied = AppliedConfiguration {
+        compositor_instance_id: hardware.compositor_instance_id.clone(),
+        topology_generation: hardware.topology_generation,
+        revision: 1,
+        logical_displays: vec![LogicalDisplay {
+            id: id.clone(),
+            destinations: vec![id],
+            wayland_name: "synthetic-native".into(),
+            bounds: Rect::from(SIZE),
+            work_area: Rect::from(SIZE),
+            primary: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(display.install_hardware(hardware.clone(), None));
+    assert!(display.install_applied(applied.clone(), None));
+    owner.observe_display_changes(Some(&display));
     let (f, bound) =
         NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
             let bound = SceneOutputBinding::new(
@@ -6184,7 +6241,7 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
                 &SceneOutputContext {
                     renderer: renderer.clone(),
                     scene: scene.clone(),
-                    manager: Rc::new(DisplayManager::default()),
+                    manager: display.clone(),
                     compositor: compositor.clone(),
                     tokens: Rc::new(FrameTokens::default()),
                     event_loop,
@@ -6199,6 +6256,15 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
         });
     owner.set_renderer(Some(&renderer.borrow()));
     owner.bind_output_frames([bound.binding.clone()]);
+    // NativeSessionRuntime::attach_capture_owner installs this actual
+    // capture-to-output repaint callback. Without it the early tests happen
+    // to ride startup frames, but an idle output correctly never wakes.
+    let runtime = f.runtime.downgrade();
+    owner.set_output_repaint(Some(Rc::new(move || {
+        if let Some(runtime) = runtime.upgrade() {
+            runtime.schedule_scene_change(true);
+        }
+    })));
     let result = Rc::new(RefCell::new(None));
     let r = result.clone();
     let _handle = owner.manager.capture(
@@ -6267,6 +6333,199 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(notices.images.borrow().as_slice(), [0xffff0000]);
     assert_eq!(notices.memory.get(), 1);
+    // Exercise the real shell shortcut owner, not a synthetic screenshot
+    // backend. The fixture has only a software-EGL output and private files.
+    let folder = temp.join("screenshots");
+    let settings_path = temp.join("shell.conf");
+    let mut settings = Settings::new(settings_path.clone());
+    settings.set_value("Screenshot/ImageDestination", "custom");
+    settings.set_value("Screenshot/CustomImageFolder", &folder.to_string_lossy());
+    settings.sync().unwrap();
+    let native = NativeScreenshotRuntime::new(NativeScreenshotDependencies {
+        capture: owner.clone(),
+        event_loop: event_loop.clone(),
+        outputs: Rc::new({
+            let display = display.clone();
+            move || display_outputs(&display)
+        }),
+        selection: selection.clone(),
+        settings_path,
+        // No ambient session bus, audio player, or user's notification owner.
+        notifier: CaptureNotifier::with_launcher(&event_loop, None, Rc::new(|_, _| {})),
+    });
+    assert!(native.start(None));
+    let end = Instant::now() + Duration::from_secs(6);
+    while !native.settings_ready() {
+        f.main.event_loop().dispatch().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(Instant::now() < end);
+    }
+    let drive_native = |sequence: &mut u32| {
+        let end = Instant::now() + Duration::from_secs(6);
+        while native.busy() {
+            f.main.event_loop().dispatch().unwrap();
+            if let Some(frame) = f
+                .runtime
+                .inspect(|driver| driver.frames().pending_frame())
+                .unwrap()
+            {
+                *sequence += 1;
+                f.flip(frame, *sequence);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(Instant::now() < end);
+        }
+    };
+    native.shortcut(Action::TakeScreenshot);
+    assert!(native.busy());
+    native.shortcut(Action::TakeScreenshot); // coalesce while one native action is in flight
+    drive_native(&mut sequence);
+    let files = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    assert!(
+        file.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("Screenshot ")
+    );
+    let actual = std::fs::read(file).unwrap();
+    assert_eq!(Bitmap::decode(&actual).pixel(2, 2), 0xffff0000);
+
+    // Clipboard shortcut uses the same real frame owner and PNG encoder.
+    native.shortcut(Action::TakeScreenshotToClipboard);
+    drive_native(&mut sequence);
+    let selected = selection.source().expect("real selection source");
+    assert!(selected.supports(MIME));
+    let (reader, writer) = create_selection_pipe().unwrap();
+    selected.send(MIME, writer);
+    let mut clipboard = Vec::new();
+    let end = Instant::now() + Duration::from_secs(6);
+    loop {
+        f.main.event_loop().dispatch().unwrap();
+        let mut buffer = [0u8; 4096];
+        match rustix::io::read(&reader, &mut buffer) {
+            Ok(0) => break,
+            Ok(size) => clipboard.extend_from_slice(&buffer[..size]),
+            Err(rustix::io::Errno::AGAIN) => {}
+            Err(error) => panic!("{error}"),
+        }
+        assert!(Instant::now() < end);
+    }
+    assert_eq!(Bitmap::decode(&clipboard).pixel(2, 2), 0xffff0000);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    // Optional test evidence is synthetic red/green output only.
+    if let Some(path) =
+        std::env::var_os("LAWN_SCREENSHOT_EVIDENCE_DIR").map(std::path::PathBuf::from)
+    {
+        assert!(path.is_absolute());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("native-keyboard-screenshot.png"), &actual).unwrap();
+        std::fs::write(path.join("native-clipboard-screenshot.png"), &clipboard).unwrap();
+    }
+    // Start a capture, then withdraw permission before the deferred owner turn.
+    // Nothing may be published by the stale intent (even after wake).
+    native.shortcut(Action::TakeScreenshot);
+    assert!(native.busy());
+    let before = owner.manager.capture_epoch();
+    session.set_sleeping(true);
+    assert!(!owner.allowed());
+    session.set_sleeping(false);
+    assert!(owner.allowed());
+    assert_ne!(owner.manager.capture_epoch(), before);
+    drive_native(&mut sequence);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    native.shortcut(Action::TakeScreenshot);
+    assert!(native.busy());
+    let before = owner.manager.capture_epoch();
+    session.set_seat_active(false);
+    assert!(!owner.allowed());
+    session.set_seat_active(true);
+    assert!(owner.allowed());
+    assert_ne!(owner.manager.capture_epoch(), before);
+    drive_native(&mut sequence);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    let (reader, writer) = create_selection_pipe().unwrap();
+    selected.send(MIME, writer);
+    assert_eq!(rustix::io::read(&reader, &mut [0u8; 8]), Ok(0));
+    // Hold a real output completion across a same-bounds applied revision.
+    // The flip can post its private bitmap, but the owner loop has not yet
+    // run the callback which could publish it.
+    eprintln!("topology fixture: request real capture on settled output");
+    let commits_before = commits(&f.device).len();
+    native.shortcut(Action::TakeScreenshot);
+    let end = Instant::now() + Duration::from_secs(6);
+    let mut observed_pending = false;
+    loop {
+        f.main.event_loop().dispatch().unwrap();
+        assert!(
+            native.busy(),
+            "capture must not publish before revision edge"
+        );
+        observed_pending |= owner.manager.has_pending("synthetic-native");
+        if let Some(frame) = f
+            .runtime
+            .inspect(|driver| driver.frames().pending_frame())
+            .unwrap()
+        {
+            let token = f
+                .runtime
+                .inspect(|driver| driver.token_for_frame(frame).unwrap())
+                .unwrap();
+            sequence += 1;
+            f.queue_raw_flip(token, sequence);
+            // Drain the actual DRM event but do not run the newly posted
+            // capture completion. EventLoop::dispatch_received differs from
+            // dispatch precisely at this owner-loop delivery boundary.
+            f.main.event_loop().dispatch_received().unwrap();
+            if observed_pending && !owner.manager.has_pending("synthetic-native") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(
+            Instant::now() < end,
+            "actual pending capture never reached a matching output flip"
+        );
+    }
+    assert!(native.busy());
+    assert!(commits(&f.device).len() > commits_before);
+    eprintln!(
+        "topology fixture: actual capture completed; pixel callback held before same-bounds revision"
+    );
+    // Same logical name and bounds: only generation identity distinguishes it.
+    let before = owner.manager.capture_epoch();
+    let outputs_before = display_outputs(&display);
+    let mut revised = applied.clone();
+    revised.revision += 1;
+    assert!(display.install_applied(revised.clone(), None));
+    assert_eq!(display_outputs(&display), outputs_before);
+    assert_ne!(owner.manager.capture_epoch(), before);
+    drive_native(&mut sequence);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+
+    eprintln!("topology fixture: require a fresh real screenshot after revision");
+    native.shortcut(Action::TakeScreenshot);
+    drive_native(&mut sequence);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    // A hardware reprobe that restores identical logical geometry must also
+    // invalidate the old epoch immediately, before the applied state returns.
+    native.shortcut(Action::TakeScreenshot);
+    assert!(native.busy());
+    let before = owner.manager.capture_epoch();
+    let mut replugged = hardware.clone();
+    replugged.topology_generation += 1;
+    assert!(display.install_hardware(replugged.clone(), None));
+    revised.topology_generation = replugged.topology_generation;
+    revised.revision += 1;
+    assert!(display.install_applied(revised, None));
+    assert_eq!(display_outputs(&display), outputs_before);
+    assert_ne!(owner.manager.capture_epoch(), before);
+    drive_native(&mut sequence);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     // A protected descendant is not a source-level direct overlay. Fail
     // closed rather than let the regular subtree renderer reveal its pixels.
     let nested = red
@@ -6322,6 +6581,7 @@ fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announce
     );
     assert!(denied.take().unwrap().is_err());
     assert_eq!(notices.images.borrow().as_slice(), [0xffff0000]);
+    native.shutdown();
     owner.shutdown();
     restricted.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(temp);

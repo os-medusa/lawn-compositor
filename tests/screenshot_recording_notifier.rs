@@ -477,6 +477,55 @@ fn action(server: &Connection, id: u32, action: &str) {
     async_io::block_on(server.emit_signal(PATH, SERVICE, "ActionInvoked", &(id, action))).unwrap();
 }
 #[test]
+fn native_screenshot_notifications_carry_no_private_locator_pixels_or_actions() {
+    let ev = EventLoop::new().unwrap();
+    let state = Arc::new(State::default());
+    let (server, client) = peers(state.clone());
+    let launches = Rc::new(RefCell::new(Vec::<(String, Vec<String>)>::new()));
+    let dest = launches.clone();
+    let notifier = CaptureNotifier::with_authorities(
+        &ev,
+        Some(client),
+        ":1.87",
+        ":1.87",
+        Rc::new(move |program, args| dest.borrow_mut().push((program.into(), args.to_vec()))),
+    );
+    notifier.notify_saved_without_preview_or_actions();
+    notifier.notify_copied_without_preview();
+    notifier.notify_taken_without_preview();
+    until(&ev, || state.notices.lock().unwrap().len() == 3);
+    settle(&ev);
+    {
+        let notices = state.notices.lock().unwrap();
+        let mut bodies = notices.iter().map(|n| n.body.as_str()).collect::<Vec<_>>();
+        bodies.sort_unstable();
+        assert_eq!(
+            bodies,
+            [
+                "Copied to the clipboard",
+                "Screenshot saved",
+                "Taken from the command line"
+            ]
+        );
+        for notice in notices.iter() {
+            assert_eq!(notice.summary, "Screenshot");
+            assert_eq!(notice.icon, "accessories-screenshot");
+            assert!(notice.actions.is_empty());
+            assert_eq!(notice.hints.len(), 2);
+            assert!(notice.hints.contains_key("urgency"));
+            assert!(notice.hints.contains_key("desktop-entry"));
+        }
+    }
+    for id in 1..=3 {
+        action(&server, id, "default");
+        action(&server, id, "show-in-folder");
+    }
+    settle(&ev);
+    assert!(launches.borrow().is_empty());
+    assert!(state.shown.lock().unwrap().is_empty());
+}
+
+#[test]
 fn source_notifier_peer_wire_hints_actions_thumbnail_close_and_fallback() {
     assert_eq!(FILE_MANAGER_SERVICE, "org.freedesktop.FileManager1");
     let ev = EventLoop::new().unwrap();
