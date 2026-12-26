@@ -61,7 +61,7 @@ pub struct Requestors {
     other_transfer_count: Rc<dyn Fn() -> usize>,
     receive: Rc<Receive>,
     timestamp: Cell<u32>,
-    save_next: Rc<dyn Fn()>,
+    finish_import: Rc<dyn Fn(bool)>,
 }
 impl Requestors {
     #[allow(clippy::too_many_arguments)]
@@ -74,7 +74,7 @@ impl Requestors {
         atoms: Atoms,
         kind: Kind,
         other_transfer_count: Rc<dyn Fn() -> usize>,
-        save_next: Rc<dyn Fn()>,
+        finish_import: Rc<dyn Fn(bool)>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak: &Weak<Self>| {
             let weak = weak.clone();
@@ -94,7 +94,7 @@ impl Requestors {
                     }
                 }),
                 timestamp: Cell::new(0),
-                save_next,
+                finish_import,
             }
         })
     }
@@ -296,7 +296,7 @@ impl Requestors {
                 match &t.payload {
                     Payload::Targets(source) => {
                         if let Some(ctl) = this.controller.upgrade() {
-                            let save = this.save_next.clone();
+                            let finish_import = this.finish_import.clone();
                             let _ = resolve_targets(
                                 &this.pump,
                                 &this.owner,
@@ -305,7 +305,7 @@ impl Requestors {
                                 t.generation,
                                 this.atoms,
                                 &r,
-                                move || save(),
+                                move |replaced| finish_import(replaced),
                             );
                         }
                         // Original finish() after discovering TARGETS acknowledges

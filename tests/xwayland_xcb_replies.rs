@@ -284,7 +284,10 @@ fn targets_wire_names_barrier_prefers_utf8_and_stale_owner_does_not_install() {
             owner.generation(),
             atoms,
             &property,
-            move || s.set(true)
+            move |replaced| {
+                assert!(!replaced);
+                s.set(true);
+            }
         )
         .unwrap()
     );
@@ -300,7 +303,10 @@ fn targets_wire_names_barrier_prefers_utf8_and_stale_owner_does_not_install() {
             owner.generation(),
             atoms,
             &property,
-            move || mark.set(true)
+            move |replaced| {
+                assert!(!replaced);
+                mark.set(true);
+            }
         )
         .unwrap()
     );
@@ -562,7 +568,10 @@ fn real_xowner_targets_incr_and_backpressure_deliver_into_wayland_selection_fd()
         atoms,
         Kind::Clipboard,
         Rc::new(|| 0),
-        Rc::new(move || saved.set(saved.get() + 1)),
+        Rc::new(move |replaced| {
+            assert!(!replaced);
+            saved.set(saved.get() + 1);
+        }),
     );
     manager.set_timestamp(222);
     manager.discover(123).unwrap().unwrap();
@@ -1527,20 +1536,30 @@ fn native_manager_rejects_failed_conversion_and_password_hints() {
 
 #[test]
 fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
+    primary_import_lifecycle(false);
+}
+
+#[test]
+fn native_import_reentrant_replacement_reexports_current_selection() {
+    primary_import_lifecycle(true);
+}
+
+fn primary_import_lifecycle(replace_during_import: bool) {
     use lawn_compositor::{
-        clipboard::selection::SelectionController,
+        clipboard::{selection::SelectionController, stored_source::StoredSource},
         xwayland::{
             native_selection::SelectionBridge,
             selection_bridge::{ATOM_NAMES, Atoms, Kind},
         },
     };
     use lawn_toolkit::base::event_loop::EventLoop;
-    use std::collections::BTreeMap;
+    use std::{cell::Cell, collections::BTreeMap};
     use x11rb::protocol::xfixes;
     let a = Atoms::from_replies([101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
     let primary = u32::from(AtomEnum::PRIMARY);
     let (app, mut peer) = UnixStream::pair().unwrap();
     let (close, keep) = mpsc::channel();
+    let (owned, ownership) = mpsc::channel();
     let server = thread::spawn(move || {
         begin(&mut peer);
         let mut seq = 0u16;
@@ -1548,6 +1567,7 @@ fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
         let mut queries = 0;
         let mut discoveries = 0;
         let mut last_named = 0;
+        let mut replacement_interned = false;
         let mut requests = BTreeMap::new();
         let word = |b: &[u8], i: usize| u32::from_ne_bytes(b[i..i + 4].try_into().unwrap());
         let short = |b: &[u8], i: usize| u16::from_ne_bytes(b[i..i + 2].try_into().unwrap());
@@ -1582,16 +1602,23 @@ fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
                 }
                 INTERN_ATOM_REQUEST => {
                     let name = &r[8..8 + short(&r, 4) as usize];
-                    let idx = ATOM_NAMES
-                        .iter()
-                        .position(|n| *n == name)
-                        .expect("old proxy must not be exported");
+                    let atom = if replace_during_import && name == b"application/replacement" {
+                        assert_eq!(last_named, 1);
+                        replacement_interned = true;
+                        400
+                    } else {
+                        101 + ATOM_NAMES
+                            .iter()
+                            .position(|n| *n == name)
+                            .expect("old proxy must not be exported")
+                            as u32
+                    };
                     msg(
                         &mut peer,
                         InternAtomReply {
                             sequence: seq,
                             length: 0,
-                            atom: 101 + idx as u32,
+                            atom,
                         }
                         .serialize()
                         .to_vec(),
@@ -1701,17 +1728,50 @@ fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
                 }
                 DESTROY_WINDOW_REQUEST => {}
                 SET_SELECTION_OWNER_REQUEST => {
-                    panic!("must neither clear somebody else's selection nor export stale source")
+                    assert!(
+                        replace_during_import,
+                        "must neither clear somebody else's selection nor export stale source"
+                    );
+                    assert!(replacement_interned);
+                    assert_ne!(window, 0);
+                    assert_eq!(
+                        (word(&r, 4), word(&r, 8), word(&r, 12)),
+                        (window, primary, 0)
+                    );
+                    owned.send(()).unwrap();
+                    break;
                 }
                 other => panic!("unexpected request {other}"),
             }
         }
-        assert_eq!((queries, discoveries), (3, 2));
+        assert_eq!(
+            (queries, discoveries),
+            if replace_during_import {
+                (1, 1)
+            } else {
+                (3, 2)
+            }
+        );
         keep.recv_timeout(Duration::from_secs(5)).unwrap();
     });
     let pump = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
     let ev = EventLoop::new().unwrap();
     let ctl = SelectionController::new();
+    let replacement = StoredSource::new();
+    let replacement_source = replacement.data_source();
+    replacement_source.offer(b"application/replacement");
+    let _replace = replace_during_import.then(|| {
+        let weak = Rc::downgrade(&ctl);
+        let replacement = replacement_source.clone();
+        let once = Cell::new(false);
+        ctl.selection_changed.connect(move |_| {
+            if !once.replace(true) {
+                let ctl = weak.upgrade().unwrap();
+                assert!(ctl.source().unwrap().supports(b"application/old"));
+                assert!(ctl.set_source(Some(replacement.clone())));
+            }
+        })
+    });
     let bridge = SelectionBridge::new(pump.clone(), ev.clone(), 1, Kind::Primary, &ctl);
     let routed = bridge.clone();
     let _driver = lawn_compositor::xwayland::xwm_loop::XwmLoop::attach(
@@ -1732,6 +1792,20 @@ fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
     };
     while ctl.source().is_none() {
         drive();
+    }
+    if replace_during_import {
+        assert!(Rc::ptr_eq(&ctl.source().unwrap(), &replacement_source));
+        loop {
+            match ownership.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("replacement ownership missing"),
+                Err(mpsc::TryRecvError::Empty) => drive(),
+            }
+        }
+        assert!(Rc::ptr_eq(&ctl.source().unwrap(), &replacement_source));
+        close.send(()).unwrap();
+        server.join().unwrap();
+        return;
     }
     let old = ctl.source().unwrap();
     assert!(old.supports(b"application/old"));

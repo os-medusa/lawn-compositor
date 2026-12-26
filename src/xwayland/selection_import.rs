@@ -26,7 +26,7 @@ pub fn resolve_targets(
     generation: u64,
     atoms: Atoms,
     reply: &GetPropertyReply,
-    save_next: impl FnOnce() + 'static,
+    finish_import: impl FnOnce(bool) + 'static,
 ) -> Result<bool, ConnectionError> {
     if generation != owner.generation() {
         return Ok(false);
@@ -55,12 +55,20 @@ pub fn resolve_targets(
         move |reply| {
             if let (Some(_), Some(owner), Some(controller)) =
                 (reply, owner.upgrade(), controller.upgrade())
+                && owner.generation() == generation
                 && owner.is_current(&source)
             {
-                // C++ calls saveNext after setSource even if SelectionController
-                // declined it (e.g. became isolated while replies were in flight).
-                owner.install_if_current(&source, &controller);
-                save_next();
+                let before = controller.generation();
+                let installed = owner.install_if_current(&source, &controller);
+                if owner.generation() != generation || !owner.is_current(&source) {
+                    return;
+                }
+                // The proxy's own selection signal is suppressed during import.
+                // Reentrant native replacement or isolation can emit another
+                // signal during the same guard. Reconcile only an actual changed
+                // transaction after that guard ended, never a stale X owner.
+                let replaced = !installed && controller.generation() != before;
+                finish_import(replaced);
             }
         },
     )?;

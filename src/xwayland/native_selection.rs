@@ -134,6 +134,7 @@ impl SelectionBridge {
         let save_slot = Rc::new(RefCell::new(Weak::<SaveManager>::new()));
         let slot = exports_slot.clone();
         let s = save_slot.clone();
+        let bridge = Rc::downgrade(self);
         let requests = Requestors::new(
             self.pump.clone(),
             self.owner.clone(),
@@ -143,8 +144,15 @@ impl SelectionBridge {
             atoms,
             self.kind,
             Rc::new(move || slot.borrow().upgrade().map_or(0, |e| e.pending())),
-            Rc::new(move || {
-                if let Some(save) = s.borrow().upgrade() {
+            Rc::new(move |replaced| {
+                if replaced {
+                    if let Some(this) = bridge.upgrade() {
+                        // The normal changed path re-reads the exact current
+                        // native source and session state. Do not emit another
+                        // Seat signal or continue saving the rejected proxy.
+                        let _ = this.changed();
+                    }
+                } else if let Some(save) = s.borrow().upgrade() {
                     save.save_next();
                 }
             }),
