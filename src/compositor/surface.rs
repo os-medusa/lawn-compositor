@@ -10,7 +10,9 @@
 use super::{
     buffer::{Buffer, BufferRelease, ShmBuffer},
     menu_model::{GtkMenuAddress, MenuModel},
+    sub_surface::SurfaceId,
     surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
+    texture_upload::{PendingSurfaceUploads, TextureUploadDebt},
 };
 use crate::render::{
     color_description::ColorDescription,
@@ -390,7 +392,7 @@ pub struct Surface {
     current: ExtendedState,
     cached_buffer: Option<Rc<dyn SurfaceBuffer>>,
     upload_buffer: Option<Rc<dyn SurfaceBuffer>>,
-    texture_dirty: bool,
+    texture_dirty: TextureUploadDebt,
     upload_damage: Region,
     commit_damage: Region,
     upload_all: bool,
@@ -442,7 +444,7 @@ impl Default for Surface {
             current: ExtendedState::default(),
             cached_buffer: None,
             upload_buffer: None,
-            texture_dirty: false,
+            texture_dirty: TextureUploadDebt::default(),
             upload_damage: Region::default(),
             commit_damage: Region::default(),
             upload_all: true,
@@ -464,6 +466,18 @@ impl Default for Surface {
 }
 
 impl Surface {
+    pub(super) fn indexed(id: SurfaceId, queue: &PendingSurfaceUploads) -> Self {
+        let mut surface = Self::default();
+        surface.texture_dirty = queue.bind(id);
+        surface
+    }
+
+    /// Removing live membership must precede destruction observers. This
+    /// does not settle any buffer claim; the existing Surface drop does.
+    pub(super) fn retire_texture_upload(&mut self) {
+        self.texture_dirty.take();
+    }
+
     pub fn add_menu_source(&mut self) -> u64 {
         self.next_menu_source += 1;
         self.menu_sources
@@ -1223,7 +1237,7 @@ impl Surface {
                 }
             }
             let replaced = std::mem::replace(&mut self.upload_buffer, incoming);
-            self.texture_dirty = true;
+            self.texture_dirty.mark();
             if let Some(buffer) = replaced {
                 if !buffer.buffer().retains_client_storage() {
                     buffer.buffer().on_copy_finished();
@@ -1311,7 +1325,7 @@ impl Surface {
     /// The same applied dirty bit consumed by begin_texture_update.
     /// Hidden deferred copies and null attachments also retain this debt.
     pub(super) fn texture_update_pending(&self) -> bool {
-        self.texture_dirty
+        self.texture_dirty.pending()
     }
 
     /// Original canDeferTextureUpload's buffer-only conditions. The actual
@@ -1335,7 +1349,7 @@ impl Surface {
     /// The state/lifetime portion of original updateTexture. Does not upload
     /// pixels itself. Only a new attachment makes released SHM eligible again.
     pub fn begin_texture_update(&mut self) -> TextureUpdate {
-        if !std::mem::take(&mut self.texture_dirty) {
+        if !self.texture_dirty.take() {
             return TextureUpdate::Unchanged;
         }
         self.current.damage = Region::default();

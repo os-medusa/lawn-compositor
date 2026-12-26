@@ -1511,3 +1511,49 @@ fn native_regional_draw_opaque_union_keeps_uploaded_shm_and_repairs_reveal() {
         &[(2, 0xff0000ff), (20, 0xffff00ff), (31, 0xff00ff00)],
     );
 }
+
+#[test]
+fn visible_off_output_still_releases_copy_while_hidden_debt_waits_for_demand() {
+    let scene = Scene::default();
+    scene.set_size(Size::new(64, 64));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let visible = tree.create_surface();
+    tree.set_surface_position(visible, Point::new(1024, 0));
+    let hidden = tree.create_surface();
+    tree.set_hidden(hidden, true);
+    let (off_output, _) = buffer(Size::new(4, 4), 0x31);
+    let (deferred, _) = buffer(Size::new(4, 4), 0x52);
+    attach(&mut tree, visible, &off_output);
+    attach(&mut tree, hidden, &deferred);
+    assert!(tree.effectively_visible(visible));
+    assert!(
+        !tree
+            .surface_node(visible)
+            .unwrap()
+            .with(|node| node.absolute_geometry().intersects(Rect::new(0, 0, 64, 64)))
+            .unwrap()
+    );
+    assert!(!tree.can_defer_texture_upload(visible));
+    assert!(tree.can_defer_texture_upload(hidden));
+
+    // Outside the current output is NOT permission to retain an otherwise
+    // visible client's storage. A later head may never render. Only the
+    // original mapped-hidden, unshared copied attachment may wait.
+    let mut renderer = UploadRecorder::default();
+    tree.update_surface_textures(&mut renderer, None);
+    assert_eq!(renderer.creates.len(), 1);
+    assert_eq!(renderer.creates[0].3, 0x31);
+    assert!(off_output.buffer().is_released());
+    assert!(!deferred.buffer().is_released());
+
+    // Another output render must not repeat the already-applied copy. A
+    // real extra-visibility consumer can independently require hidden debt.
+    let selected = tree.surface_node(hidden).unwrap();
+    tree.update_surface_textures(&mut renderer, Some(&|node| node == &selected));
+    assert_eq!(renderer.creates.len(), 2);
+    assert_eq!(renderer.creates[1].3, 0x52);
+    assert!(deferred.buffer().is_released());
+    tree.update_surface_textures(&mut renderer, None);
+    assert_eq!(renderer.creates.len(), 2);
+    assert!(renderer.updates.is_empty());
+}

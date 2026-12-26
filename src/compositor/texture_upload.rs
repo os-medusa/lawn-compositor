@@ -8,7 +8,7 @@
 //! Original Surface::updateTexture, operating on the existing owned node and
 //! UploadBuffer claim. Native GPU upload is an injected concrete renderer;
 //! this module never substitutes a software renderer for it.
-use super::{dmabuf_buffer::PreparedSample, surface::TextureUpdate};
+use super::{dmabuf_buffer::PreparedSample, sub_surface::SurfaceId, surface::TextureUpdate};
 use crate::{
     render::{renderer::TextureUploader, sync_fence::SyncFence, texture::labelled},
     scene::{
@@ -16,7 +16,77 @@ use crate::{
         surface_node::{SurfaceNode, SurfaceTexture},
     },
 };
-use std::rc::Rc;
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+
+/// The actual applied texture transactions, not a per-output visibility
+/// cache. All render and capture paths share the same hierarchy owner. A
+/// hidden copied attachment remains here until it is consumed or retired.
+#[derive(Default)]
+pub(super) struct PendingSurfaceUploads(Rc<RefCell<BTreeSet<SurfaceId>>>);
+
+impl PendingSurfaceUploads {
+    pub(super) fn bind(&self, id: SurfaceId) -> TextureUploadDebt {
+        TextureUploadDebt::Indexed {
+            id,
+            pending: self.0.clone(),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<SurfaceId> {
+        // Preserve SurfaceId order and release the index borrow before any
+        // visibility query, native renderer or buffer release callback.
+        self.0.borrow().iter().copied().collect()
+    }
+}
+
+/// One source of truth for the original texture-dirty bit. Standalone
+/// Surface users retain a local flag; a live hierarchy-owned Surface uses
+/// index membership itself, so direct begin_texture_update also removes
+/// the exact queued transaction. This index owns no buffer or scene node.
+pub(super) enum TextureUploadDebt {
+    Local(bool),
+    Indexed {
+        id: SurfaceId,
+        pending: Rc<RefCell<BTreeSet<SurfaceId>>>,
+    },
+}
+
+impl Default for TextureUploadDebt {
+    fn default() -> Self {
+        Self::Local(false)
+    }
+}
+
+impl TextureUploadDebt {
+    pub(super) fn pending(&self) -> bool {
+        match self {
+            Self::Local(dirty) => *dirty,
+            Self::Indexed { id, pending } => pending.borrow().contains(id),
+        }
+    }
+
+    pub(super) fn mark(&mut self) {
+        match self {
+            Self::Local(dirty) => *dirty = true,
+            Self::Indexed { id, pending } => {
+                pending.borrow_mut().insert(*id);
+            }
+        }
+    }
+
+    pub(super) fn take(&mut self) -> bool {
+        match self {
+            Self::Local(dirty) => std::mem::take(dirty),
+            Self::Indexed { id, pending } => pending.borrow_mut().remove(id),
+        }
+    }
+}
+
+impl Drop for TextureUploadDebt {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
 
 #[allow(unsafe_code)]
 pub(super) fn apply_texture_update(

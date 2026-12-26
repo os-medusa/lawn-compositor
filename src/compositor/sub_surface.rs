@@ -13,6 +13,7 @@ use super::output::{OutputView, preferred_scale_for};
 use super::output_scale::OutputScale;
 use super::surface::{CommitRequest, MenuAddress, Surface, WindowLevel};
 use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
+use super::texture_upload::PendingSurfaceUploads;
 use super::visibility::{ViewportCoverage, VisibilityUse};
 use crate::scene::{
     node::{DamageId, Node, NodeRef, NodeView},
@@ -121,13 +122,13 @@ struct HierarchySurface {
 }
 
 impl HierarchySurface {
-    fn new(id: SurfaceId) -> Self {
+    fn new(id: SurfaceId, uploads: &PendingSurfaceUploads) -> Self {
         let layout = vec![SubSurfaceEntry {
             surface: id,
             position: Point::default(),
         }];
         Self {
-            surface: Surface::default(),
+            surface: Surface::indexed(id, uploads),
             role: None,
             had_subsurface_role: false,
             xdg_role: None,
@@ -169,6 +170,7 @@ pub struct SurfaceHierarchy {
     commit_sequence: u64,
     next_observer: u64,
     surfaces: BTreeMap<SurfaceId, HierarchySurface>,
+    pending_uploads: PendingSurfaceUploads,
     output_scale: OutputScale,
     output_views: Vec<OutputView>,
     output_views_observers: Vec<Weak<OutputViewsObserver>>,
@@ -215,7 +217,8 @@ impl SurfaceHierarchy {
     pub fn create_surface(&mut self) -> SurfaceId {
         self.next_surface += 1;
         let id = SurfaceId(self.next_surface);
-        self.surfaces.insert(id, HierarchySurface::new(id));
+        self.surfaces
+            .insert(id, HierarchySurface::new(id, &self.pending_uploads));
         if let Some(container) = &self.surface_container {
             if let Some(Ok(reference)) =
                 container.with(|parent| parent.add_child(SurfaceNode::create("surface")))
@@ -272,11 +275,11 @@ impl SurfaceHierarchy {
         renderer: &mut dyn crate::render::renderer::TextureUploader,
         extra_visibility: Option<&dyn Fn(&NodeRef) -> bool>,
     ) {
-        let ids: Vec<_> = self.surfaces.keys().copied().collect();
-        for id in ids {
-            // begin_texture_update would immediately return Unchanged.
-            // Check the live entry before resolving scene nodes or querying
-            // effects/capture visibility, not when snapshotting the IDs.
+        // Only applied dirty transactions enter this queue. Do not traverse
+        // clean surfaces on each output frame, or remove a hidden deferred
+        // copy merely because one output cannot sample it.
+        for id in self.pending_uploads.snapshot() {
+            // Recheck live debt before querying the scene/extra visibility.
             if !self
                 .surface(id)
                 .is_some_and(Surface::texture_update_pending)
@@ -1007,9 +1010,10 @@ impl SurfaceHierarchy {
     }
 
     pub fn destroy_surface(&mut self, id: SurfaceId) {
-        let Some(state) = self.surfaces.remove(&id) else {
+        let Some(mut state) = self.surfaces.remove(&id) else {
             return;
         };
+        state.surface.retire_texture_upload();
         // Out of the compositor's live list before any callback. Membership
         // stays available until destruction observers have run.
         if let Some(node) = &state.node {
@@ -1925,5 +1929,170 @@ impl Drop for SurfaceHierarchy {
         while let Some(id) = self.surfaces.keys().next().copied() {
             self.destroy_surface(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod texture_upload_debt_tests {
+    use super::*;
+    use crate::{
+        compositor::{
+            shm_pool::ShmPool,
+            surface::{SurfaceBuffer, TextureUpdate},
+        },
+        render::{sync_fence::SyncFence, texture::PixelFormat},
+    };
+    use lawn_toolkit::base::geometry::Size;
+    use std::{cell::Cell, io::Write, os::unix::net::UnixStream};
+
+    fn shm(byte: u8) -> Rc<dyn SurfaceBuffer> {
+        let fd = rustix::fs::memfd_create("surface-upload-debt", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&[byte; 16]).unwrap();
+        let pool = ShmPool::create(file.into(), 16).unwrap();
+        Rc::new(
+            pool.create_buffer(Size::new(2, 2), 0, 8, PixelFormat::Bgra8888)
+                .unwrap(),
+        )
+    }
+
+    fn attach(tree: &mut SurfaceHierarchy, id: SurfaceId, buffer: &Rc<dyn SurfaceBuffer>) {
+        tree.surface_mut(id)
+            .unwrap()
+            .attach(Some(buffer), Point::default());
+    }
+
+    fn consume(tree: &mut SurfaceHierarchy, id: SurfaceId) {
+        let TextureUpdate::Upload(upload) = tree.surface_mut(id).unwrap().begin_texture_update()
+        else {
+            panic!("missing applied upload debt");
+        };
+        assert_eq!(
+            upload.buffer().with_pixel_access(&mut |_, _| {}),
+            Some(true)
+        );
+        upload
+            .buffer()
+            .buffer()
+            .on_contents_consumed(SyncFence::default());
+    }
+
+    #[test]
+    fn pending_index_tracks_applied_parent_and_fenced_synchronized_child_only() {
+        let mut tree = SurfaceHierarchy::default();
+        for _ in 0..128 {
+            tree.create_surface();
+        }
+        let parent = tree.create_surface();
+        let child = tree.create_surface();
+        tree.create_subsurface(child, parent).unwrap();
+        let a = shm(0x12);
+        let b = shm(0x34);
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        attach(&mut tree, child, &b);
+        tree.surface_mut(child)
+            .unwrap()
+            .set_acquire_fence(SyncFence::new(reader.into()));
+        tree.commit(child);
+        assert_eq!(tree.held_commit_count(child), 1);
+        assert!(tree.pending_uploads.snapshot().is_empty());
+        assert!(!b.buffer().is_released());
+
+        writer.write_all(&[1]).unwrap();
+        tree.apply_ready_commits();
+        assert_eq!(tree.held_commit_count(child), 0);
+        assert!(
+            tree.pending_uploads.snapshot().is_empty(),
+            "cached, not applied"
+        );
+        attach(&mut tree, parent, &a);
+        tree.commit(parent);
+        assert_eq!(tree.pending_uploads.snapshot(), [parent, child]);
+        consume(&mut tree, parent);
+        assert_eq!(tree.pending_uploads.snapshot(), [child]);
+        consume(&mut tree, child);
+        assert!(tree.pending_uploads.snapshot().is_empty());
+        assert!(a.buffer().is_released());
+        assert!(b.buffer().is_released());
+
+        // A callback-only commit is still paced by the existing frame
+        // machinery, but must not become a texture transaction.
+        let callback = Rc::new(Cell::new(None));
+        let result = callback.clone();
+        tree.surface_mut(parent)
+            .unwrap()
+            .request_frame_callback(move |time| result.set(time));
+        tree.commit(parent);
+        assert_eq!(
+            tree.surface(parent)
+                .unwrap()
+                .committed_frame_callback_count(),
+            1
+        );
+        assert!(tree.pending_uploads.snapshot().is_empty());
+        tree.frame_submitted(parent, 0);
+        tree.surface_mut(parent).unwrap().frame_drawn(42, 0);
+        assert_eq!(callback.get(), Some(42));
+
+        tree.surface_mut(child)
+            .unwrap()
+            .attach(None, Point::default());
+        tree.commit(child);
+        assert!(tree.pending_uploads.snapshot().is_empty());
+        tree.commit(parent);
+        assert_eq!(tree.pending_uploads.snapshot(), [child]);
+        assert!(matches!(
+            tree.surface_mut(child).unwrap().begin_texture_update(),
+            TextureUpdate::Clear
+        ));
+        assert!(tree.pending_uploads.snapshot().is_empty());
+    }
+
+    #[test]
+    fn pending_index_latest_hidden_attachment_removed_before_destroy_observers() {
+        struct Observer {
+            seen: Cell<bool>,
+            current: Rc<dyn SurfaceBuffer>,
+        }
+        impl SurfaceObserver for Observer {
+            fn on_surface_destroying(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+                assert!(tree.surface(id).is_none());
+                assert!(!tree.pending_uploads.snapshot().contains(&id));
+                assert!(
+                    !self.current.buffer().is_released(),
+                    "claim survives to Surface drop"
+                );
+                self.seen.set(true);
+            }
+        }
+
+        let scene = crate::scene::scene::Scene::default();
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let hidden = tree.create_surface();
+        tree.set_hidden(hidden, true);
+        let first = shm(0x21);
+        let last = shm(0x43);
+        attach(&mut tree, hidden, &first);
+        tree.commit(hidden);
+        assert!(tree.can_defer_texture_upload(hidden));
+        tree.surface_mut(hidden).unwrap().defer_texture_upload();
+        assert_eq!(tree.pending_uploads.snapshot(), [hidden]);
+        attach(&mut tree, hidden, &last);
+        tree.commit(hidden);
+        assert!(first.buffer().is_released());
+        assert!(!last.buffer().is_released());
+        assert_eq!(tree.pending_uploads.snapshot(), [hidden]);
+
+        let observer = Rc::new(Observer {
+            seen: Cell::new(false),
+            current: last.clone(),
+        });
+        let registration: Rc<dyn SurfaceObserver> = observer.clone();
+        tree.add_surface_observer(hidden, &registration).unwrap();
+        tree.destroy_surface(hidden);
+        assert!(observer.seen.get());
+        assert!(last.buffer().is_released());
+        assert!(tree.pending_uploads.snapshot().is_empty());
     }
 }
