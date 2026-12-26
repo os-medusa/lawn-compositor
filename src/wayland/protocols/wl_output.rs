@@ -408,7 +408,26 @@ impl OutputRegistry {
     }
     pub(super) fn clear(&self) {
         let outputs = std::mem::take(&mut self.0.borrow_mut().outputs);
+        // Source destroyState: retained color/capture references must become
+        // inert even when the display is destroyed without individual output
+        // withdrawals. Seal every output before notifying any observer.
+        let retired = outputs
+            .values()
+            .filter_map(|output| {
+                output.active.set(false);
+                output.color.active.set(false);
+                output
+                    .capture
+                    .active
+                    .replace(false)
+                    .then(|| output.capture.clone())
+            })
+            .collect::<Vec<_>>();
+        // Cancel outstanding removal timers and release bindings first.
         drop(outputs);
+        for capture in retired {
+            capture.changed.emit(());
+        }
     }
     pub fn contains(&self, id: OutputId) -> bool {
         self.get(id).is_some()

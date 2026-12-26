@@ -1893,6 +1893,103 @@ fn original_native_output_membership_moved_surface_and_withdrawal_grace() {
     client.join().unwrap();
 }
 
+#[test]
+fn original_native_output_display_teardown_retires_retained_capture_sources() {
+    use lawn_compositor::compositor::output::Output;
+    use std::cell::Cell;
+
+    let fixture = Fixture::new(false);
+    let registry = fixture.server.with_state(|s| s.outputs.clone()).unwrap();
+    let outputs = (0..3)
+        .map(|i| Output {
+            name: format!("teardown-{i}"),
+            pixel_size: Size::new(100, 100),
+            ..Output::default()
+        })
+        .collect::<Vec<_>>();
+    let ids = outputs
+        .iter()
+        .map(|output| {
+            registry.create(
+                &fixture.server.handle(),
+                output.clone(),
+                fixture._main.event_loop(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let (s, peer) = UnixStream::pair().unwrap();
+    let client_id = fixture.server.insert_client(s).unwrap().id();
+    let (ready, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let bound = globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+            .map(|g| {
+                globals
+                    .registry()
+                    .bind::<wl_output::WlOutput, _, _>(g.name, 4, &q.handle(), ())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bound.len(), 3);
+        q.roundtrip(&mut ClientState::default()).unwrap();
+        ready.send(()).unwrap();
+        permit.recv().unwrap();
+    });
+    fixture.recv(&rx);
+    let sources = outputs
+        .iter()
+        .map(|output| {
+            let mut source = None;
+            registry.for_each_output_binding(&client_id, &output.presentation, |resource| {
+                source = registry.capture_source(&resource);
+            });
+            source.unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert!(sources.iter().all(|s| s.active.get()));
+    let removed_count = Rc::new(Cell::new(0));
+    let _removed = sources[0].changed.connect({
+        let count = removed_count.clone();
+        move |_| count.set(count.get() + 1)
+    });
+    assert!(registry.remove(&fixture.server.handle(), ids[0]).unwrap());
+    assert!(!sources[0].active.get());
+    assert_eq!(removed_count.get(), 1);
+
+    let retired_count = Rc::new(Cell::new(0));
+    let subscriptions = sources[1..]
+        .iter()
+        .map(|source| {
+            let all = sources.iter().map(Rc::downgrade).collect::<Vec<_>>();
+            let registry = registry.clone();
+            let ids = ids.clone();
+            let count = retired_count.clone();
+            source.changed.connect(move |_| {
+                assert!(all.iter().all(|s| !s.upgrade().unwrap().active.get()));
+                assert!(ids.iter().all(|id| !registry.contains(*id)));
+                count.set(count.get() + 1);
+            })
+        })
+        .collect::<Vec<_>>();
+    // Destroy the actual native server while the client still holds its
+    // wl_output objects and the host retains the output capture references.
+    drop(fixture.server);
+    assert!(
+        sources.iter().all(|s| !s.active.get()),
+        "display teardown leaves no active capture source"
+    );
+    assert_eq!(retired_count.get(), 2);
+    assert_eq!(removed_count.get(), 1, "withdrawal is not notified twice");
+    drop(subscriptions);
+    go.send(()).unwrap();
+    client.join().unwrap();
+}
+
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 empty_dispatch!(
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
