@@ -5314,10 +5314,10 @@ fn output_frame_binding_preserves_prepared_backend_plane_promotion_policy() {
         };
         let requests = Rc::new(RefCell::new(Vec::new()));
         let (f, _binding) = NativeRuntimeFixture::new_with(main, config(0), |mut driver, loop_| {
-            // This is the same pre-binding policy set by the actual Vulkan
-            // factory. The legacy GLES constructor defaults to enabled.
+            // Same permanent capability restriction as the actual Vulkan
+            // factory. The legacy GLES constructor defaults to supported.
             if !allowed {
-                driver.set_direct_scanout(false);
+                driver = driver.without_plane_promotion();
             }
             let runtime = DrmOutputRuntime::new(
                 driver,
@@ -5345,6 +5345,16 @@ fn output_frame_binding_preserves_prepared_backend_plane_promotion_policy() {
         assert!(f.runtime.enable().unwrap());
         f.flip(1, 1);
         assert!(requests.borrow().is_empty());
+        // NativeOutputPublisher sets this same topology policy at publish/
+        // hotplug. An initially unsupported backend must stay unsupported
+        // after a sole-primary topology flips the requested policy true.
+        f.runtime.update(|d| d.set_direct_scanout(false)).unwrap();
+        assert!(!f.runtime.inspect(|d| d.plane_promotion_enabled()).unwrap());
+        f.runtime.update(|d| d.set_direct_scanout(true)).unwrap();
+        assert_eq!(
+            f.runtime.inspect(|d| d.plane_promotion_enabled()).unwrap(),
+            allowed
+        );
         f.runtime.schedule_frame(Reason::Scene, false);
         f.drive_to_commit(2);
         assert_eq!(*requests.borrow(), [allowed]);
@@ -9430,7 +9440,7 @@ fn actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger() {
         NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
             // Match the native Vulkan prepared-head policy before the typed
             // scene/frame binding. Software Vulkan does not prove KMS readers.
-            driver.set_direct_scanout(false);
+            driver = driver.without_plane_promotion();
             let bound = SceneOutputBinding::new(
                 driver,
                 target(),
@@ -9448,12 +9458,16 @@ fn actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger() {
                 false,
             )
             .expect("shared typed native scene/frame binding");
+            bound
+                .runtime
+                .update(|d| d.set_direct_scanout(true))
+                .unwrap();
             assert!(
                 !bound
                     .runtime
                     .inspect(|d| d.plane_promotion_enabled())
                     .unwrap(),
-                "typed Vulkan output binding must retain disabled promotion"
+                "typed Vulkan output binding/topology cannot grant disabled backend promotion"
             );
             (bound.runtime.clone(), bound)
         });

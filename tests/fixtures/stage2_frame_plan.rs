@@ -409,7 +409,7 @@ fn workload<R: NativeFrameRenderer, T: CompositedTarget<R> + 'static>(
     let bind = |main, index: usize| {
         NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
             // Compare composition, not promotion/native scanout support.
-            driver.set_direct_scanout(false);
+            driver = driver.without_plane_promotion();
             let bound = SceneOutputBinding::new(
                 driver,
                 target(observations[index].clone()),

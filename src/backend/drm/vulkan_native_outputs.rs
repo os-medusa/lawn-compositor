@@ -167,7 +167,8 @@ impl VulkanNativeOwner {
                 native.monotonic_presentation_clock,
                 native.driver == "nvidia-drm",
                 move || fd.session_active(),
-            );
+            )
+            .without_plane_promotion();
             driver.install_cursor(DrmCursor::create(
                 native.cursor_device.clone(),
                 config.scanout.crtc_id,
@@ -176,8 +177,8 @@ impl VulkanNativeOwner {
             // the renderer, but that is not sufficient direct-scanout
             // admission: unrelated exporter aliases and displayed-source
             // demotion (e.g. capture/lock) still need a safe handoff.
-            // Keep native Vulkan on its actual composited queue until then.
-            driver.set_direct_scanout(false);
+            // The permanent factory capability keeps native Vulkan on
+            // its actual composited queue through subsequent topology publication.
             heads.push(PreparedNativeHead {
                 output: PreparedNativeSceneOutput::from_target(
                     driver,

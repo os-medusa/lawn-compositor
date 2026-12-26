@@ -361,6 +361,9 @@ pub struct DrmOutputFrames {
     retry_full_repaint: bool,
     compositor_change: bool,
     last_deadline_pressure: bool,
+    // Backend support is a one-way construction restriction; topology
+    // publication may only change the requested direct/overlay policy.
+    backend_plane_promotion: bool,
     direct_scanout: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
@@ -436,6 +439,7 @@ impl DrmOutputFrames {
             retry_full_repaint: false,
             compositor_change: false,
             last_deadline_pressure: false,
+            backend_plane_promotion: true,
             direct_scanout: true,
             secure_scanout: false,
             color_transform: ColorTransform::default(),
@@ -946,13 +950,25 @@ impl DrmOutputFrames {
     pub fn set_presentation_output(&mut self, output: Option<Rc<PresentationOutput>>) {
         self.presentation_output = output;
     }
+    /// A backend factory may permanently restrict client-plane promotion
+    /// before binding this driver to the output. No topology/settings
+    /// setter can grant an unavailable backend ownership capability.
+    pub fn without_plane_promotion(mut self) -> Self {
+        self.backend_plane_promotion = false;
+        self
+    }
     pub fn set_direct_scanout(&mut self, enabled: bool) {
+        // Mutable topology policy, not a backend capability declaration.
         self.direct_scanout = enabled;
     }
-    /// Prepared backend policy for both direct and overlay promotion.
-    /// Per-frame capture, color, secure and geometry restrictions still apply.
+    /// Effective backend AND topology policy for direct and overlay
+    /// promotion. Per-frame color, secure, capture and geometry still apply.
     pub fn plane_promotion_enabled(&self) -> bool {
-        self.direct_scanout
+        self.backend_plane_promotion && self.direct_scanout
+    }
+    fn backend_allows_planes(&self, planes: &[PlaneContent]) -> bool {
+        // Client-backed primary or overlays both require backend support.
+        self.backend_plane_promotion || !planes.iter().any(PlaneContent::is_direct_scanout)
     }
     /// Runtime experiment, bounded by actual native monotonic timing and
     /// the existing two-frame capacity. Secure surfaces retain the source
@@ -1130,7 +1146,10 @@ impl DrmOutputFrames {
     fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
         // A nested seat-disable or permanent renderer withdrawal can
         // occur during a render callback. Never issue another KMS commit.
-        if !self.renderer_issue.get() || !(self.session_active)() {
+        if !self.renderer_issue.get()
+            || !(self.session_active)()
+            || !self.backend_allows_planes(planes)
+        {
             return None;
         }
         let mut fence = SyncFence::default();
@@ -1315,6 +1334,12 @@ impl DrmOutputFrames {
             host.finish_attempt();
             return false;
         };
+        if !self.backend_allows_planes(&result.planes) {
+            // Never accept or queue even a misclassified backend-unsupported
+            // client plane. Keep actual GPU retirement independent.
+            host.finish_attempt();
+            return false;
+        }
         let queue = !modeset && self.frames.pending_frame().is_some();
         let fence = if queue {
             SyncFence::default()
@@ -1369,11 +1394,12 @@ impl DrmOutputFrames {
         host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
         let mut prepared = false;
-        let promotion = self.direct_scanout && !self.hdr_active() && !self.secure_scanout;
+        let promotion =
+            self.plane_promotion_enabled() && !self.hdr_active() && !self.secure_scanout;
         if self.attempt(frame, modeset, promotion, false, &mut prepared, host) {
             return true;
         }
-        if !self.direct_scanout
+        if !self.plane_promotion_enabled()
             || self.hdr_active()
             || !self.enabled
             || host.fatal_error().is_some()
@@ -1662,15 +1688,16 @@ impl DrmOutputFrames {
         // without manufacturing a page-flip timestamp. Retain all possible
         // owners even on error. Retry only while an actual fault is pending.
         let recovered = retained.as_ref().is_some_and(|planes| {
-            self.controller.commit(
-                planes,
-                true,
-                None,
-                self.mode_blob,
-                None,
-                self.secure_scanout,
-                self.hdr_metadata,
-            )
+            self.backend_allows_planes(planes)
+                && self.controller.commit(
+                    planes,
+                    true,
+                    None,
+                    self.mode_blob,
+                    None,
+                    self.secure_scanout,
+                    self.hdr_metadata,
+                )
         });
         if recovered {
             if let Some(frame) = self.frames.pending_frame() {
