@@ -446,7 +446,7 @@ impl OutputFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, rc::Rc};
 
     fn fixed_presentation() -> PresentationCommitState {
         PresentationCommitState::new(crate::render::refresh_mode::RefreshMode::Fixed, 60., None)

@@ -365,6 +365,10 @@ pub(crate) struct VulkanImage {
     format: vk::Format,
     usage: vk::ImageUsageFlags,
     levels: u32,
+    allocation_bytes: u64,
+    // Permanent provenance of an internal disposable Gaussian intermediate.
+    // A previous accepted layout is never permission to sample its old pixels.
+    private_blur_scratch: bool,
     layout: Cell<vk::ImageLayout>,
     // CPU-side immutable RGBA version. It is independent of any output or
     // unsubmitted command. Only a positively accepted same-queue upload
@@ -529,6 +533,8 @@ impl VulkanImage {
             format,
             usage,
             levels,
+            allocation_bytes: 0,
+            private_blur_scratch: false,
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
             pending_upload: RefCell::default(),
         };
@@ -544,6 +550,7 @@ impl VulkanImage {
             .allocation_size(req.size)
             .memory_type_index(index);
         result.memory = owner.check_vk(unsafe { device.allocate_memory(&allocate, None) })?;
+        result.allocation_bytes = req.size;
         owner.check_vk(unsafe { device.bind_image_memory(image, result.memory, 0) })?;
         let mut components = vk::ComponentMapping::default();
         if opaque_sample {
@@ -581,6 +588,12 @@ impl VulkanImage {
     }
     pub(crate) fn set_submitted_layout(&self, layout: vk::ImageLayout) {
         self.layout.set(layout);
+    }
+    pub(crate) fn allocation_bytes(&self) -> u64 {
+        self.allocation_bytes
+    }
+    pub(crate) fn is_private_blur_scratch(&self) -> bool {
+        self.private_blur_scratch
     }
     pub(crate) fn has_pending_upload(&self) -> bool {
         self.pending_upload.borrow().is_some()
@@ -758,15 +771,25 @@ impl VulkanTarget {
         size: Size,
         format: vk::Format,
     ) -> Result<Rc<Self>> {
-        let image = VulkanImage::with_format(
-            owner,
-            size,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::SAMPLED,
-            format,
-        )?;
+        let image = VulkanImage::with_format(owner, size, Self::image_usage(), format)?;
+        Ok(Rc::new(Self {
+            image,
+            busy: Cell::new(false),
+        }))
+    }
+    pub(crate) fn image_usage() -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED
+    }
+    /// Only a freshly allocated local target can acquire this provenance.
+    /// Imported, wrapped, retained and output images never enter the pool.
+    pub(crate) fn private_blur_scratch(owner: &Rc<VulkanDevice>, size: Size) -> Result<Rc<Self>> {
+        let mut image = VulkanImage::new(owner, size, Self::image_usage())?;
+        Rc::get_mut(&mut image)
+            .expect("fresh private scratch image")
+            .private_blur_scratch = true;
         Ok(Rc::new(Self {
             image,
             busy: Cell::new(false),

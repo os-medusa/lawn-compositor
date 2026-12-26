@@ -50,6 +50,9 @@ pub trait NativeFrameRenderer: Renderer + TextureUploader + 'static {
     fn cancel_frame(&mut self);
     fn invalidate_frame(&mut self);
     fn tint_frame(&mut self, transform: ColorTransform);
+    /// Optional ordinary-root private intermediate reuse. A backend must
+    /// still prove its own storage retirement and exact scratch scope.
+    fn configure_private_blur_scratch(&mut self, _ordinary: bool, _scene: &Scene) {}
     fn uses_native_readiness() -> bool
     where
         Self: Sized,
@@ -608,6 +611,10 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                         &[],
                     );
                 }
+                renderer.configure_private_blur_scratch(
+                    !req.secure_scanout && !auth_ui_required && capture_idle,
+                    &self.scene,
+                );
                 binding.render_scene(&self.scene, &mut *renderer);
                 if auth_ui_required && !renderer.state().auth_ui_painted {
                     // A complete credential panel must actually have

@@ -57,6 +57,11 @@ use crate::{
         dmabuf_buffer::{ImportedTexture, PreparedSample, capture_write_ready},
         surface::SurfaceBuffer,
     },
+    scene::{
+        node::{Node, NodeView},
+        preview_privacy,
+        scene::Scene,
+    },
 };
 use ash::vk;
 use lawn_toolkit::{
@@ -71,7 +76,7 @@ use smithay::backend::allocator::Fourcc;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::BorrowedFd,
     rc::{Rc, Weak},
 };
@@ -85,6 +90,11 @@ const MAX_VERTICES: usize = 1_048_576;
 const MAX_NESTED_PASSES: usize = 256;
 const MAX_NESTED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_NESTING: usize = 16;
+// Match the bounded source scratch-cache size, and cap the actual Vulkan
+// allocation sizes (including tiling/alignment), independently of the live
+// recording's existing nested target budget.
+const MAX_BLUR_SCRATCH_TARGETS: usize = 8;
+const MAX_BLUR_SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 const TRANSPARENT: Color = Color {
     r: 0.,
     g: 0.,
@@ -932,6 +942,10 @@ pub struct VulkanRenderer {
     total_vertices: usize,
     total_passes: usize,
     nested_bytes: usize,
+    blur_scratch: VecDeque<Rc<VulkanTarget>>,
+    // The native source owner authorizes the ordinary root paint, not a
+    // retained image/capture. Both actual scene/privacy epochs must hold.
+    blur_scratch_epoch: Option<(u64, u64)>,
     outline: RoundedShape,
     outline_width: f64,
 }
@@ -955,6 +969,8 @@ impl VulkanRenderer {
             total_vertices: 0,
             total_passes: 0,
             nested_bytes: 0,
+            blur_scratch: VecDeque::new(),
+            blur_scratch_epoch: None,
             outline: Default::default(),
             outline_width: 0.,
         })
@@ -1187,6 +1203,7 @@ impl VulkanRenderer {
         self.total_vertices = 0;
         self.total_passes = 1;
         self.nested_bytes = 0;
+        self.blur_scratch_epoch = None;
         let ctx = self.state.output_context();
         let transform = ctx.transform;
         let p = ctx.logical_viewport.top_left();
@@ -1734,6 +1751,99 @@ impl VulkanRenderer {
     fn nested_target(&mut self, size: Size) -> Result<Rc<VulkanTarget>> {
         self.reserve_nested(size)?;
         VulkanTarget::new(&self.device, size)
+    }
+    fn configure_blur_scratch_scope(&mut self, ordinary: bool, scene: &Scene) {
+        // This only restricts cache lifetime. Existing capture and scene
+        // owners retain their own eligibility/visibility rules. Inactive
+        // excluded leaf effects which paint nothing do not veto reuse.
+        fn protected_paint(node: &NodeView, wrapped: bool) -> bool {
+            if !wrapped && !node.is_visible() && !node.paints_when_hidden() {
+                return false;
+            }
+            if node.is_excluded_from_capture() {
+                // A wrapper may reveal a hidden child or paint its
+                // retained image rather than call an inert leaf directly.
+                return wrapped || !node.is_idle_render_leaf();
+            }
+            let wrapped = wrapped || node.paints_subtree();
+            node.children().iter().any(|child| {
+                child
+                    .with(|node| protected_paint(node, wrapped))
+                    .unwrap_or(true)
+            })
+        }
+        let epoch = Node::mutations();
+        let privacy = preview_privacy::current();
+        self.blur_scratch_epoch = if ordinary
+            && !self.state.capturing
+            && self.nested_depth == 0
+            && !protected_paint(scene.root(), false)
+            && Node::mutations() == epoch
+            && preview_privacy::current() == privacy
+        {
+            privacy.map(|privacy| (epoch, privacy))
+        } else {
+            None
+        };
+        if self.blur_scratch_epoch.is_none() {
+            // Only the optional cache references retire. Actual recordings
+            // and in-flight/failed commands independently retain their images.
+            self.blur_scratch.clear();
+        }
+    }
+    fn ordinary_blur_scratch_scope(&self) -> bool {
+        self.nested_depth == 0
+            && !self.state.capturing
+            && !self.state.auth_ui_painted
+            && !self.device.is_poisoned()
+            && self.blur_scratch_epoch.is_some_and(|(scene, privacy)| {
+                Node::mutations() == scene && preview_privacy::current() == Some(privacy)
+            })
+    }
+    fn ordinary_blur_scratch_target(&mut self, size: Size) -> Result<Rc<VulkanTarget>> {
+        self.reserve_nested(size)?;
+        if let Some(index) = self.blur_scratch.iter().position(|target| {
+            // Every Recording pins its target and sampled images; the
+            // submitted command retains both until the exact fence, or
+            // quarantines them on unproved completion. Unique ownership
+            // here therefore excludes aliases in the live graph, wrapper
+            // owners and still-retained submissions without polling/waiting.
+            Rc::strong_count(target) == 1
+                && Rc::strong_count(&target.image) == 1
+                && !target.busy()
+                && target.size() == size
+                && target.image.belongs_to(&self.device)
+                && target.image.format() == TARGET_FORMAT
+                && target.image.usage() == VulkanTarget::image_usage()
+                && target.image.levels() == 1
+                && target.image.is_private_blur_scratch()
+                && !target.image.has_pending_upload()
+                && matches!(
+                    target.image.layout(),
+                    vk::ImageLayout::UNDEFINED | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                )
+        }) {
+            let target = self.blur_scratch.remove(index).expect("matched scratch");
+            self.blur_scratch.push_front(target.clone());
+            return Ok(target);
+        }
+        let target = VulkanTarget::private_blur_scratch(&self.device, size)?;
+        let bytes = target.image.allocation_bytes();
+        if bytes <= MAX_BLUR_SCRATCH_BYTES {
+            while self.blur_scratch.len() >= MAX_BLUR_SCRATCH_TARGETS
+                || self
+                    .blur_scratch
+                    .iter()
+                    .map(|t| t.image.allocation_bytes())
+                    .sum::<u64>()
+                    + bytes
+                    > MAX_BLUR_SCRATCH_BYTES
+            {
+                self.blur_scratch.pop_back();
+            }
+            self.blur_scratch.push_front(target.clone());
+        }
+        Ok(target)
     }
     fn record_texture_pass(
         &mut self,
@@ -2532,7 +2642,7 @@ impl VulkanRenderer {
         size: Size,
         paint: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Box<dyn Texture>> {
-        let (child, texture) = self.physical_sample_recording(size, paint)?;
+        let (child, texture) = self.physical_sample_recording(size, false, paint)?;
         self.recording
             .as_mut()
             .ok_or(VulkanError::Invalid("missing shadow parent"))?
@@ -2543,9 +2653,14 @@ impl VulkanRenderer {
     fn physical_sample_recording(
         &mut self,
         size: Size,
+        gaussian_horizontal: bool,
         paint: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<(Recording, Box<dyn Texture>)> {
-        let target = self.nested_target(size)?;
+        let target = if gaussian_horizontal && self.ordinary_blur_scratch_scope() {
+            self.ordinary_blur_scratch_target(size)?
+        } else {
+            self.nested_target(size)?
+        };
         let image = target.image.clone();
         let mut output = self.state.output_context().clone();
         output.transform = 0;
@@ -2672,7 +2787,7 @@ impl VulkanRenderer {
             f64::from(input_valid.width) / f64::from(source.width),
             f64::from(input_valid.height) / f64::from(source.height),
         );
-        let (recording, texture) = self.physical_sample_recording(output, |r| {
+        let (recording, texture) = self.physical_sample_recording(output, horizontal, |r| {
             r.record_clamped_blur(
                 input,
                 RectF::from(Rect::from(output_valid)),
@@ -3097,7 +3212,7 @@ impl VulkanRenderer {
         if layers.is_empty() {
             return Err(VulkanError::Invalid("backdrop has no copied source"));
         }
-        let (composition, texture) = self.physical_sample_recording(allocated, |r| {
+        let (composition, texture) = self.physical_sample_recording(allocated, false, |r| {
             for layer in &layers {
                 if let Some(mapping) = &layer.mapping {
                     r.texture_quad(
@@ -4419,6 +4534,9 @@ impl NativeFrameRenderer for VulkanRenderer {
     }
     fn tint_frame(&mut self, transform: super::color_transform::ColorTransform) {
         Self::tint_frame(self, transform);
+    }
+    fn configure_private_blur_scratch(&mut self, ordinary: bool, scene: &Scene) {
+        self.configure_blur_scratch_scope(ordinary, scene);
     }
     fn before_target_finish(&mut self) -> DrawCompletion {
         // Vulkan commands have not been submitted yet. The native target
@@ -6094,6 +6212,22 @@ fn record_pass(
     let pipelines = recording.pipelines;
     let size = target.size();
     let preserve = recording.preserve_current_contents;
+    let private_blur =
+        matches!(&target, RecordingTarget::Local(target) if target.image.is_private_blur_scratch());
+    if private_blur
+        && (!recording.publish_sample
+            || recording.prefix_root
+            || preserve
+            || recording.previous.is_some()
+            || recording.content != Rect::from(size)
+            || recording.scissor != Rect::from(size)
+            || recording.operations.iter().any(|op| !matches!(op, Operation::Clear(_))
+                && !matches!(op, Operation::Draw(draw) if matches!(draw.program, Program::Blur) && matches!(draw.blend, Blend::Copy))))
+    {
+        return Err(VulkanError::Invalid(
+            "private blur scratch requires full clear producer",
+        ));
+    }
     if matches!(&target, RecordingTarget::Scanout(slot) if slot.preserves_contents() != preserve) {
         return Err(VulkanError::Invalid(
             "native LOAD requires exact slot content receipt",
@@ -6341,6 +6475,10 @@ fn record_pass(
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                     vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 ),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL if private_blur => (
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                ),
                 _ => return Err(VulkanError::Invalid("unexpected render target layout")),
             };
             unsafe {
@@ -6566,7 +6704,10 @@ fn record_pass(
                 Operation::Draw(draw) => {
                     for source in &draw.textures {
                         if let Some(image) = source.local_image() {
-                            if (image.has_pending_upload()
+                            // A recycled scratch's old accepted layout is
+                            // not its current graph's Gaussian producer.
+                            if (image.is_private_blur_scratch()
+                                || image.has_pending_upload()
                                 || image.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                                 && !produced.iter().any(|done| Rc::ptr_eq(done, image))
                             {
@@ -7588,6 +7729,174 @@ mod import_alias_tests {
         drop(fallback_owner);
         assert!(aliases.lookup(fallback, descriptor).unwrap().is_none());
         assert!(aliases.entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod blur_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn actual_private_blur_scratch_reuses_only_retired_storage_and_current_pixels() {
+        let size = Size::new(32, 24);
+        let device = VulkanDevice::open_offscreen().expect("actual Mesa Vulkan device");
+        let mut renderer = VulkanRenderer::new(device.clone()).unwrap();
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let scene = Scene::default();
+        scene.set_size(size);
+        renderer.set_output_context(OutputRenderContext {
+            native_target_size: size,
+            logical_viewport: Rect::from(size),
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        let material = GlassParams {
+            plain_sigma: 3.,
+            opacity: 0.9,
+            ..Default::default()
+        };
+        let blur = |r: &mut VulkanRenderer| {
+            r.draw_background_blur(
+                Rect::new(5, 4, 22, 16),
+                4,
+                Rect::from(size),
+                &material,
+                &Path::new(),
+                0,
+            );
+        };
+        let paint = |r: &mut VulkanRenderer, alternate: bool| {
+            let red = if alternate { 0. } else { 1. };
+            let green = if alternate { 1. } else { 0. };
+            r.clear(Color {
+                r: red,
+                g: green,
+                b: 0.,
+                a: 1.,
+            });
+            r.fill_rect(
+                Rect::new(16, 0, 16, 24),
+                Color {
+                    r: green,
+                    g: 0.,
+                    b: red,
+                    a: 1.,
+                },
+            );
+            blur(r);
+            // Foreground follows the sampled prefix, not vice versa.
+            r.fill_rect(
+                Rect::new(12, 10, 3, 3),
+                Color {
+                    r: 1.,
+                    g: 0.,
+                    b: 1.,
+                    a: 1.,
+                },
+            );
+        };
+        let begin_ordinary = |r: &mut VulkanRenderer| {
+            assert!(r.begin_frame(target.clone()));
+            r.configure_private_blur_scratch(true, &scene);
+            assert!(r.ordinary_blur_scratch_scope());
+        };
+        assert!(renderer.begin_frame(target.clone()));
+        paint(&mut renderer, false);
+        let reference = renderer.finish_frame_readback().unwrap();
+        assert!(renderer.blur_scratch.is_empty(), "no ordinary source grant");
+        assert_eq!(reference.pixel(0, 0), 0xffff0000);
+        assert_ne!(
+            reference.pixel(15, 8),
+            0xffff0000,
+            "actual Gaussian filtered pixels"
+        );
+        assert_eq!(reference.pixel(12, 10), 0xffff00ff);
+
+        begin_ordinary(&mut renderer);
+        paint(&mut renderer, true);
+        assert_eq!(renderer.blur_scratch.len(), 1);
+        let first = renderer.blur_scratch[0].image.raw();
+        let alternate = renderer.finish_frame_readback().unwrap();
+        assert_ne!(alternate.bits(), reference.bits());
+        assert_eq!(
+            renderer.blur_scratch[0].image.layout(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(Rc::strong_count(&renderer.blur_scratch[0]), 1);
+        assert_eq!(Rc::strong_count(&renderer.blur_scratch[0].image), 1);
+        begin_ordinary(&mut renderer);
+        paint(&mut renderer, false);
+        assert_eq!(renderer.blur_scratch.len(), 1);
+        assert_eq!(
+            renderer.blur_scratch[0].image.raw(),
+            first,
+            "actual retired Vulkan allocation reused"
+        );
+        let reused = renderer.finish_frame_readback().unwrap();
+        assert_eq!(
+            reused.bits(),
+            reference.bits(),
+            "no stale alternate prefix or padding"
+        );
+
+        // Two writes in the same live graph must acquire distinct scratch
+        // storage. Even a positively completed submission keeps its exact
+        // retained resources until that owner is discharged.
+        begin_ordinary(&mut renderer);
+        paint(&mut renderer, true);
+        assert_eq!(renderer.blur_scratch[0].image.raw(), first);
+        blur(&mut renderer);
+        assert_eq!(renderer.blur_scratch.len(), 2);
+        let second = renderer.blur_scratch[0].image.raw();
+        assert_ne!(second, first);
+        let mut held = renderer.finish_frame().unwrap();
+        held.wait_for_completion().unwrap();
+        assert!(
+            renderer
+                .blur_scratch
+                .iter()
+                .all(|t| Rc::strong_count(t) > 1)
+        );
+        begin_ordinary(&mut renderer);
+        paint(&mut renderer, false);
+        assert_eq!(renderer.blur_scratch.len(), 3);
+        let third = renderer.blur_scratch[0].image.raw();
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().bits(),
+            reference.bits()
+        );
+        drop(held);
+        assert!(
+            renderer
+                .blur_scratch
+                .iter()
+                .all(|t| Rc::strong_count(t) == 1 && Rc::strong_count(&t.image) == 1)
+        );
+        assert!(
+            renderer
+                .blur_scratch
+                .iter()
+                .map(|t| t.image.allocation_bytes())
+                .sum::<u64>()
+                <= MAX_BLUR_SCRATCH_BYTES
+        );
+
+        // The actual privacy provenance is independent of scene damage.
+        // An excluded source revokes eligibility without manufacturing a
+        // paint or changing the output. No private scratch is exposed there.
+        begin_ordinary(&mut renderer);
+        scene.root().set_excluded_from_capture(true);
+        assert!(!renderer.ordinary_blur_scratch_scope());
+        renderer.configure_private_blur_scratch(true, &scene);
+        assert!(renderer.blur_scratch.is_empty());
+        paint(&mut renderer, false);
+        assert!(renderer.blur_scratch.is_empty());
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().bits(),
+            reference.bits()
+        );
     }
 }
 

@@ -518,6 +518,18 @@ impl NodeView {
     pub fn requires_full_repaint(&self) -> bool {
         self.virtual_behavior().requires_full_repaint()
     }
+    fn idle_render_leaf_with(&self, behavior: &dyn NodeBehavior) -> bool {
+        behavior.idle_render_noop()
+            && !behavior.paints_subtree()
+            && !behavior.paints_when_hidden()
+            && self.children().is_empty()
+    }
+    /// The existing explicit source no-paint proof, also usable for
+    /// conservative private scratch retention (never a capture grant).
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn is_idle_render_leaf(&self) -> bool {
+        self.idle_render_leaf_with(self.virtual_behavior().as_ref())
+    }
     pub(super) fn sparse_repaint_safe(&self, regional: &mut bool) -> bool {
         if !self.is_visible() && !self.paints_when_hidden() {
             return true;
@@ -527,11 +539,7 @@ impl NodeView {
         // while its actual render entry point is completely idle. Only an
         // explicitly inert leaf may leave both repaint proofs unchanged.
         // Geometry/history and capture/presentation policy are not skipped.
-        if behavior.idle_render_noop()
-            && !behavior.paints_subtree()
-            && !behavior.paints_when_hidden()
-            && self.children().is_empty()
-        {
+        if self.idle_render_leaf_with(behavior.as_ref()) {
             return true;
         }
         // This stricter proof is separate from the existing sparse-scissor

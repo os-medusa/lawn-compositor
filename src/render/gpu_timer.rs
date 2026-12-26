@@ -220,10 +220,13 @@ mod tests {
     use super::*;
     use crate::{
         backend::drm::{
+            presentation_tracker::PresentationCommitState,
             scanout_controller::PlaneContent,
             submitted_frame::{OutputFrames, SubmittedFrame},
         },
-        render::{presentation::PresentationSubmission, sync_fence::SyncFence},
+        render::{
+            presentation::PresentationSubmission, refresh_mode::RefreshMode, sync_fence::SyncFence,
+        },
     };
     use std::cell::Cell;
     #[derive(Default)]
@@ -320,7 +323,11 @@ mod tests {
         frame.set_drawn(None, SyncFence::default());
         frame.set_drawn_mark(mark);
         let mut frames = OutputFrames::default();
-        frames.committed(frame, SyncFence::default());
+        frames.committed(
+            frame,
+            SyncFence::default(),
+            PresentationCommitState::new(RefreshMode::Fixed, 60., None),
+        );
         assert_eq!(frames.pending_drawn_time(41), None);
         assert_eq!(record.reads.get(), 0);
         record.ready.set(true);
