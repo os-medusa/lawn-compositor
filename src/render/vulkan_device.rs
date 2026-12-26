@@ -18,6 +18,11 @@ pub enum VulkanError {
     Instance(String),
     Unsupported(&'static str),
     NotReady(&'static str),
+    /// An actual retained KMS client-plane claim, not a pending GPU
+    /// dependency. Native promotion is currently disabled, so a normal
+    /// composition encountering this must fail closed instead of retrying
+    /// until a nonexistent GPU readiness fence appears.
+    ForeignPlaneOwned,
     Invalid(&'static str),
     Poisoned,
     Timeout,
@@ -29,10 +34,21 @@ impl fmt::Display for VulkanError {
             Self::Instance(error) => write!(f, "Vulkan instance: {error}"),
             Self::Unsupported(reason) => write!(f, "Vulkan unsupported: {reason}"),
             Self::NotReady(reason) => write!(f, "Vulkan not ready: {reason}"),
+            Self::ForeignPlaneOwned => {
+                f.write_str("Vulkan foreign storage remains owned by a retained KMS client plane")
+            }
             Self::Invalid(reason) => write!(f, "Vulkan invalid operation: {reason}"),
             Self::Poisoned => f.write_str("Vulkan device has no trustworthy completion proof"),
             Self::Timeout => f.write_str("Vulkan submission completion timed out"),
         }
+    }
+}
+impl VulkanError {
+    /// Only an unsubmitted GPU/acquire dependency may use native renderer
+    /// retry scheduling. A displayed KMS owner requires an actual distinct
+    /// retirement handoff, not a render readiness retry.
+    pub(crate) fn is_retryable_gpu_dependency(&self) -> bool {
+        matches!(self, Self::NotReady(_))
     }
 }
 impl std::error::Error for VulkanError {}
@@ -603,6 +619,12 @@ mod foreign_storage_tests {
         // Neither memfd is admitted as physical DMA-BUF by this fixture.
         let graphics = device.claim_foreign_storage_with_gem(key, gem).unwrap();
         assert!(claims.acquire_plane(key, route).is_err());
+        let gpu_busy = match device.claim_foreign_storage_with_gem(alias_key, gem) {
+            Err(error) => error,
+            Ok(_) => panic!("concurrent graphics claim entered the same GEM"),
+        };
+        assert!(matches!(gpu_busy, VulkanError::NotReady(_)));
+        assert!(gpu_busy.is_retryable_gpu_dependency());
         let assert_alias_held = || {
             let mut plane = claims.acquire_plane(alias_key, route).unwrap();
             assert!(plane.bind_gem(gem).is_err());
@@ -627,7 +649,16 @@ mod foreign_storage_tests {
         assert!(released.get(), "actual owner retirement after proof");
         let mut plane = claims.acquire_plane(alias_key, route).unwrap();
         plane.bind_gem(gem).unwrap();
-        assert!(device.claim_foreign_storage_with_gem(key, gem).is_err());
+        let plane_busy = match device.claim_foreign_storage_with_gem(key, gem) {
+            Err(error) => error,
+            Ok(_) => panic!("graphics entered an actually retained plane alias"),
+        };
+        assert!(matches!(plane_busy, VulkanError::ForeignPlaneOwned));
+        assert!(!plane_busy.is_retryable_gpu_dependency());
+        assert!(matches!(
+            device.claim_foreign_storage(alias_key),
+            Err(VulkanError::ForeignPlaneOwned)
+        ));
         // Dual-key graphics admission was atomic: no partial inode charge
         // remains after the contained existing GEM alias refused it.
         assert!(device.claim_foreign_storage(key).is_ok());

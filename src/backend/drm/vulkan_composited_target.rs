@@ -301,12 +301,16 @@ impl VulkanCompositedTarget {
         let _guard = ReapGuard(&self.coordinator.reaping);
         let mut issued = match renderer.finish_scanout_frame() {
             Ok(issued) => issued,
-            Err(ScanoutError::Vulkan(VulkanError::NotReady(_))) => {
+            Err(ScanoutError::Vulkan(error)) if error.is_retryable_gpu_dependency() => {
                 // No native command was issued. A fresh scene attempt may
                 // retry when the actual source/storage dependency completes.
                 return rejected_frame();
             }
             Err(error) => {
+                // A retained KMS-owned client plane is impossible under
+                // the current composition-only native capability. It is
+                // not a GPU-fence retry. No command was authorized for that
+                // storage; let the existing terminal route owner retire it.
                 self.coordinator
                     .fail(VulkanRouteFault::NativeSubmission(error.to_string()));
                 return rejected_frame();

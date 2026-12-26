@@ -905,7 +905,11 @@ impl VulkanRenderer {
     /// Only an unsubmitted readiness failure may be retried on actual
     /// dependency/completion readiness. Unknown GPU proof is never retryable.
     pub fn retryable_frame_failure(&self) -> bool {
-        !self.device.is_poisoned() && matches!(self.failure, Some(VulkanError::NotReady(_)))
+        !self.device.is_poisoned()
+            && self
+                .failure
+                .as_ref()
+                .is_some_and(VulkanError::is_retryable_gpu_dependency)
     }
     pub fn failure(&self) -> Option<&VulkanError> {
         self.failure.as_ref()
@@ -6675,6 +6679,20 @@ mod private_capture_tests {
         );
         assert_eq!(prior.3, 6);
         let operation_count = renderer.recording.as_ref().unwrap().operations.len();
+        use crate::render::{foreign_storage::ForeignPlaneRoute, scanout::ScanoutDeviceId};
+        use std::os::fd::AsFd;
+        // Controlled actual arbiter claim, not a real native FB. The
+        // isolated painter must reject the known KMS-owner conflict without
+        // publishing a private image or retiring the unrelated owner.
+        let fd =
+            rustix::fs::memfd_create("capture-plane-conflict", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
+        assert!(ForeignStorageKey::validated_dma_buf(fd.as_fd()).is_err());
+        let claims = renderer.device.foreign_storage_claims().clone();
+        let plane = claims
+            .acquire_plane(key, ForeignPlaneRoute::new(ScanoutDeviceId::new(), 7))
+            .unwrap();
         assert!(
             renderer
                 .record_capture_in_frame(&output, size, false, &mut |r| {
@@ -6684,7 +6702,13 @@ mod private_capture_tests {
                     );
                     r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));
                     assert_eq!(r.total_vertices, prior.3 + 6);
-                    r.fail_frame();
+                    let conflict = match r.device.claim_foreign_storage(key) {
+                        Err(error) => error,
+                        Ok(_) => panic!("capture entered retained plane storage"),
+                    };
+                    assert!(matches!(&conflict, VulkanError::ForeignPlaneOwned));
+                    assert!(!conflict.is_retryable_gpu_dependency());
+                    r.fail(conflict);
                 })
                 .is_err()
         );
@@ -6702,6 +6726,12 @@ mod private_capture_tests {
             renderer.recording.as_ref().unwrap().operations.len()
         );
         assert!(!renderer.frame_failed());
+        assert!(matches!(
+            renderer.device.claim_foreign_storage(key),
+            Err(VulkanError::ForeignPlaneOwned)
+        ));
+        drop(plane); // never-issued controlled reservation, not fake KMS retirement
+        assert!(renderer.device.claim_foreign_storage(key).is_ok());
         let pending = renderer
             .record_capture_in_frame(&output, size, false, &mut |r| {
                 r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));

@@ -113,7 +113,21 @@ impl ForeignStorageClaims {
         let alias = gem.map(StorageIdentity::Gem);
         // Single ledger/borrow: either every positively known identity is
         // vacant, or the failed admission leaves no partial reservation.
-        if active.contains_key(&inode) || alias.is_some_and(|alias| active.contains_key(&alias)) {
+        let inode_owner = active.get(&inode);
+        let alias_owner = alias.and_then(|alias| active.get(&alias));
+        if inode_owner.is_some() || alias_owner.is_some() {
+            if access == Access::Graphics
+                && inode_owner
+                    .into_iter()
+                    .chain(alias_owner)
+                    .any(|owner| matches!(owner, Access::Plane(_)))
+            {
+                // A KMS client-plane lease has no renderer completion
+                // fence. Do not represent it as GPU readiness or let an
+                // ordinary native draw retry indefinitely. The existing
+                // display ledger still owns that exact retirement.
+                return Err(VulkanError::ForeignPlaneOwned);
+            }
             return Err(VulkanError::NotReady(
                 "foreign storage still exclusively owned",
             ));
