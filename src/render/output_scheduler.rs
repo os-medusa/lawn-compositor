@@ -69,6 +69,7 @@ struct Pending {
     full_repaint: bool,
     budget: Duration,
     period: Duration,
+    timing_epoch: u64,
     known_vblank: bool,
     compositor_work: bool,
     took: Option<Duration>,
@@ -94,6 +95,10 @@ pub struct OutputScheduler {
     vblank: Option<Time>,
     punctual: bool,
     frame_budget: Duration,
+    frame_period: Duration,
+    frame_timing_epoch: u64,
+    frame_known_vblank: bool,
+    timing_epoch: u64,
     late_budget: Duration,
     drawn_budget: Duration,
     draw_times: VecDeque<Duration>,
@@ -129,6 +134,10 @@ impl OutputScheduler {
             vblank: None,
             punctual: true,
             frame_budget: 0,
+            frame_period: period,
+            frame_timing_epoch: 0,
+            frame_known_vblank: false,
+            timing_epoch: 0,
             late_budget: period / 3,
             drawn_budget: period / 3,
             draw_times: VecDeque::new(),
@@ -186,12 +195,26 @@ impl OutputScheduler {
             return false;
         }
         self.period = period;
-        self.draw_times.clear();
-        self.drawn_budget = period / 3;
-        self.late_budget = period / 3;
-        self.vblank = None;
-        self.reset_adaptive_queue();
+        // Even the same nominal rate can denote a new clock/route.
+        self.invalidate_timing();
+        if self.state == State::Scheduled {
+            self.state = State::Idle;
+            self.settle();
+        }
         true
+    }
+    fn invalidate_timing(&mut self) {
+        self.timing_epoch = self
+            .timing_epoch
+            .checked_add(1)
+            .expect("output timing epoch exhaustion");
+        self.vblank = None;
+        self.landed = None;
+        self.draw_times.clear();
+        self.full_draw_times.clear();
+        self.drawn_budget = self.period / 3;
+        self.late_budget = self.period / 3;
+        self.reset_adaptive_queue();
     }
     fn draw_point(&self, slot: Time) -> Time {
         if self.vblank.is_some() {
@@ -358,15 +381,9 @@ impl OutputScheduler {
         self.state = State::Suspended;
         self.frame = 0;
         self.pending.clear();
-        self.landed = None;
-        self.vblank = None;
-        self.draw_times.clear();
-        self.full_draw_times.clear();
         self.full_demand = false;
         self.full_frame = false;
-        self.drawn_budget = self.period / 3;
-        self.late_budget = self.period / 3;
-        self.reset_adaptive_queue();
+        self.invalidate_timing();
     }
     pub fn deadline(&self) -> Option<Time> {
         (self.state == State::Scheduled).then_some(self.deadline)
@@ -401,6 +418,9 @@ impl OutputScheduler {
         self.punctual =
             self.vblank.is_none() || now <= self.draw_point(self.frame_time) + K_WAKEUP_SLACK;
         self.frame_budget = self.budget();
+        self.frame_period = self.period;
+        self.frame_timing_epoch = self.timing_epoch;
+        self.frame_known_vblank = self.vblank.is_some();
         self.full_frame = self.full_demand;
         self.full_demand = false;
         self.next = self.frame_time + self.period;
@@ -425,8 +445,9 @@ impl OutputScheduler {
             punctual: self.punctual,
             full_repaint: self.full_frame,
             budget: self.frame_budget,
-            period: self.period,
-            known_vblank: self.vblank.is_some(),
+            period: self.frame_period,
+            timing_epoch: self.frame_timing_epoch,
+            known_vblank: self.frame_known_vblank,
             compositor_work,
             took: None,
         });
@@ -436,6 +457,23 @@ impl OutputScheduler {
         self.state = State::Idle;
         self.settle();
         true
+    }
+    /// The accepted flip cookie retires the frame regardless of whether
+    /// its reported timestamp is suitable for pacing. A backwards,
+    /// repeated, pre-draw, zero or future monotonic stamp cannot reseed
+    /// the current vblank clock or qualify adaptive/deadline evidence.
+    fn pacing_stamp(&self, p: &Pending, presented: Option<Time>, now: Time) -> Option<Time> {
+        // DRM's sec/usec timestamp truncates nanoseconds toward the
+        // preceding microsecond. Permit precisely that representation
+        // loss (at most 999ns), never a scheduling-slack-sized rewind.
+        let earliest = p.began.saturating_sub(p.began.rem_euclid(1_000));
+        presented.filter(|stamp| {
+            p.timing_epoch == self.timing_epoch
+                && *stamp > 0
+                && *stamp >= earliest
+                && *stamp <= now
+                && self.vblank.is_none_or(|previous| *stamp > previous)
+        })
     }
     /// Observe only a matching, punctual nonqueued compositor frame with
     /// measured draw completion that was too late for its intended vblank,
@@ -465,7 +503,7 @@ impl OutputScheduler {
         let Some(done) = p.began.checked_add(took) else {
             return false;
         };
-        let Some(stamp) = presented.filter(|stamp| *stamp > 0 && *stamp <= (self.now)()) else {
+        let Some(stamp) = self.pacing_stamp(p, presented, (self.now)()) else {
             return false;
         };
         done <= stamp
@@ -481,8 +519,17 @@ impl OutputScheduler {
             return false;
         }
         let front = *self.pending.front().expect("matched front");
+        if front.timing_epoch != self.timing_epoch {
+            // The native caller still retires this exact accepted storage
+            // and preserves its feedback. It belongs to the old timing
+            // generation, not the replacement clock's pacing/history.
+            self.pending.pop_front();
+            self.observe_adaptive_present(None);
+            self.settle();
+            return true;
+        }
         let now = (self.now)();
-        let stamp = presented.filter(|p| *p <= now);
+        let stamp = self.pacing_stamp(&front, presented, now);
         let landed = stamp.unwrap_or(now);
         let mut expected = front.aimed;
         if front.queued {
@@ -504,8 +551,7 @@ impl OutputScheduler {
             && !missed
         {
             stamp.filter(|stamp| {
-                *stamp > 0
-                    && self.vblank.is_some_and(|previous| *stamp > previous)
+                self.vblank.is_some()
                     && *stamp >= expected.saturating_sub(K_WAKEUP_SLACK)
                     && now.saturating_sub(*stamp) <= K_WAKEUP_SLACK
                     && front.took.is_some_and(|took| {
@@ -548,16 +594,22 @@ impl OutputScheduler {
         true
     }
     pub fn drawn(&mut self, frame: u64, done: Time) {
-        let Some(pending) = self.pending.iter_mut().find(|p| p.frame == frame) else {
+        let epoch = self.timing_epoch;
+        let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.frame == frame && p.timing_epoch == epoch && p.took.is_none())
+        else {
             return;
         };
         if done < pending.began {
             return;
         }
         let took = done - pending.began;
-        if pending.took.is_none() {
-            self.stats.timed_draws = self.stats.timed_draws.saturating_add(1);
-        }
+        // Renderer cost is independently measured, even if the later
+        // KMS pacing stamp is absent. Admit it once only for this frame
+        // and timing epoch; duplicate/retired route evidence is ignored.
+        self.stats.timed_draws = self.stats.timed_draws.saturating_add(1);
         pending.took = Some(took);
         self.draw_times.push_back(took);
         if self.draw_times.len() > K_DRAW_TIME_WINDOW {

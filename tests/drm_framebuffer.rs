@@ -3079,14 +3079,16 @@ impl OutputFixture {
         self.driver.wakeup(&mut self.host);
     }
     fn send(&mut self, token: u64, sequence: u32) {
-        let now = self.now.get();
+        self.send_with_stamp(token, sequence, self.now.get());
+    }
+    fn send_with_stamp(&mut self, token: u64, sequence: u32, stamp: i64) {
         let mut bytes = Vec::new();
         bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
         bytes.extend(32u32.to_ne_bytes());
         bytes.extend(token.to_ne_bytes());
         for value in [
-            (now / NS_SECOND) as u32,
-            ((now % NS_SECOND) / 1000) as u32,
+            (stamp / NS_SECOND) as u32,
+            ((stamp % NS_SECOND) / 1000) as u32,
             sequence,
             CRTC,
         ] {
@@ -3183,6 +3185,126 @@ fn adaptive_queue_native_measured_flips_keep_source_feedback_and_secure_bound() 
         2,
         "fresh proof required"
     );
+
+    // Reestablish a healthy window after secure withdrawal. An actual
+    // matching cookie can carry a bad clock sample: retire feedback and
+    // storage, return to the source queue bound, but keep the prior phase.
+    for _ in 0..K_ADAPTIVE_QUEUE_WINDOW {
+        f.request();
+        let due = f.driver.scheduler().deadline().unwrap();
+        f.host.drawn_at = Some(due + MILLISECOND);
+        f.draw_due();
+        let frame = f.driver.frames().pending_frame().unwrap();
+        f.now
+            .set(f.driver.scheduler().frame_time() + f.driver.scheduler().period());
+        f.flip(frame, frame as u32);
+    }
+    assert_eq!(f.driver.statistics().pending_limit, 1);
+    let anchor = f.now.get();
+    let period = f.driver.scheduler().period();
+    let before = f.driver.statistics();
+    let result = f.feedback();
+    f.request();
+    f.host.drawn_at = Some(f.driver.scheduler().deadline().unwrap() + MILLISECOND);
+    f.draw_due();
+    let frame = f.driver.frames().pending_frame().unwrap();
+    let token = f.driver.token_for_frame(frame).unwrap();
+    f.request();
+    assert!(f.driver.scheduler().deadline().is_none());
+    let aimed = f.driver.scheduler().frame_time() + period;
+    f.now.set(aimed);
+    // Same cookie, regressive off-phase clock. The raw client feedback
+    // contract is unchanged; this stamp is not an accepted pacing anchor.
+    let backwards = anchor - 2 * MILLISECOND;
+    f.send_with_stamp(token, frame as u32, backwards);
+    let invalid = f.driver.statistics();
+    assert_eq!(invalid.unique_completions, before.unique_completions + 1);
+    assert_eq!(invalid.pending_current, 0);
+    assert_eq!(invalid.pending_limit, 2);
+    assert_eq!(invalid.adaptive_upshifts, before.adaptive_upshifts + 1);
+    assert_eq!(
+        invalid.adaptive_healthy_samples,
+        before.adaptive_healthy_samples
+    );
+    assert_eq!(invalid.timed_draws, before.timed_draws + 1);
+    assert_eq!(result.borrow().len(), 1);
+    assert_eq!(result.borrow()[0].seconds, (backwards / NS_SECOND) as u64);
+    assert_eq!(
+        result.borrow()[0].nanoseconds,
+        (backwards % NS_SECOND) as u32
+    );
+    assert_eq!(
+        f.driver.scheduler().deadline(),
+        Some(aimed + period - f.driver.scheduler().draw_budget())
+    );
+
+    // A valid newer flip restores phase evidence without another timer
+    // or a fake completion. The next invalid zero stamp cannot qualify
+    // as a healthy sample either.
+    f.host.drawn_at = Some(f.driver.scheduler().deadline().unwrap() + MILLISECOND);
+    f.draw_due();
+    let frame = f.driver.frames().pending_frame().unwrap();
+    let aimed = f.driver.scheduler().frame_time() + period;
+    f.now.set(aimed);
+    f.flip(frame, frame as u32);
+    let valid = f.driver.statistics();
+    assert_eq!(
+        valid.adaptive_healthy_samples,
+        invalid.adaptive_healthy_samples + 1
+    );
+    f.request();
+    f.host.drawn_at = Some(f.driver.scheduler().deadline().unwrap() + MILLISECOND);
+    f.draw_due();
+    let frame = f.driver.frames().pending_frame().unwrap();
+    let token = f.driver.token_for_frame(frame).unwrap();
+    let aimed = f.driver.scheduler().frame_time() + period;
+    f.now.set(aimed);
+    f.send_with_stamp(token, frame as u32, 0);
+    f.request();
+    assert_eq!(
+        f.driver.statistics().unique_completions,
+        valid.unique_completions + 1
+    );
+    assert_eq!(
+        f.driver.statistics().adaptive_healthy_samples,
+        valid.adaptive_healthy_samples
+    );
+    assert_eq!(
+        f.driver.scheduler().deadline(),
+        Some(aimed + period - f.driver.scheduler().draw_budget())
+    );
+
+    // The driver's actual unsynchronised-clock detection resets the
+    // scheduler before retiring this already accepted frame. Its draw
+    // sample is from the old timing epoch and must not hydrate the new
+    // budget (the ownership and client-feedback ledger still retire).
+    let mut reset = OutputFixture::new(true, false);
+    reset.driver.set_adaptive_queue_depth(true);
+    reset.enable();
+    reset.now.set(10 * MILLISECOND);
+    reset.flip(1, 0);
+    let old = reset.driver.statistics();
+    let result = reset.feedback();
+    reset.request();
+    reset.host.drawn_at = Some(reset.driver.scheduler().deadline().unwrap() + 8 * MILLISECOND);
+    reset.draw_due();
+    let frame = reset.driver.frames().pending_frame().unwrap();
+    reset
+        .now
+        .set(reset.driver.scheduler().frame_time() + reset.driver.scheduler().period());
+    reset.flip(frame, 0);
+    let switched = reset.driver.statistics();
+    assert_eq!(reset.driver.pacing_rate(), 60.);
+    assert_eq!(switched.unique_completions, old.unique_completions + 1);
+    assert_eq!(switched.pending_current, 0);
+    assert_eq!(switched.pending_limit, 2);
+    assert!(!switched.adaptive_queue_enabled);
+    assert_eq!(switched.timed_draws, old.timed_draws);
+    assert_eq!(
+        reset.driver.scheduler().draw_budget(),
+        reset.driver.scheduler().period() / 3
+    );
+    assert_eq!(result.borrow().len(), 1);
 }
 #[test]
 fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time() {
