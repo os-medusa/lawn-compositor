@@ -257,35 +257,6 @@ fn explicit_renderer_admission_does_not_silently_select_another_backend() {
     let gles = parse(&["--renderer=gles"]).unwrap();
     assert_eq!(gles.renderer, RendererBackend::Gles);
     assert!(gles.validate_renderer().is_ok());
-    let native = parse(&["--renderer=vulkan"]).unwrap();
-    assert_eq!(native.renderer, RendererBackend::Vulkan);
-    assert_eq!(native.validate_renderer().is_ok(), cfg!(feature = "vulkan"));
-    let unavailable = parse(&[
-        "--renderer=vulkan",
-        "--drm-device",
-        "/nonexistent/lawn-card",
-    ])
-    .unwrap();
-    assert!(unavailable.validate_renderer().is_err());
-    let native_login = parse(&["--renderer=vulkan", "--login"]).unwrap();
-    assert!(
-        native_login
-            .validate_renderer()
-            .unwrap_err()
-            .to_string()
-            .contains("secure login")
-    );
-    let login = parse(&["--no-drm", "--renderer=vulkan", "--login"]).unwrap();
-    assert!(
-        login
-            .validate_renderer()
-            .unwrap_err()
-            .to_string()
-            .contains("secure login")
-    );
-    let offscreen = parse(&["--no-drm", "--renderer=vulkan"]).unwrap();
-    assert_eq!(
-        offscreen.validate_renderer().is_ok(),
-        cfg!(feature = "vulkan")
-    );
+    assert!(parse(&["--renderer=vulkan"]).is_none());
+    assert!(parse(&["--no-drm", "--renderer=vulkan"]).is_none());
 }

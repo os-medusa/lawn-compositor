@@ -100,7 +100,7 @@ impl NativeWaylandGlobals {
             &backend.runtime.outputs,
             manager,
             windows,
-            !backend.backend.renderer.is_vulkan(),
+            true,
         )?;
         if backend.experimental_hdr_requested {
             let registered = backend

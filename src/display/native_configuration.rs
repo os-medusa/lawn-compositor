@@ -112,34 +112,6 @@ impl NativeBackendSession {
         let (w, h) = change.mode.size();
         let size = Size::new(i32::from(w), i32::from(h));
         config.scanout.mode_size = size;
-        #[cfg(feature = "vulkan")]
-        if let crate::backend::drm::native_backend_startup::NativeRendererOwner::Vulkan(owner) =
-            &self.backend.renderer
-        {
-            if change.hdr || head.device.foreign_renderer {
-                return Err(PreparationFailed);
-            }
-            let mut target = owner
-                .create_target(device, &config, head.device.format, options.linear_buffers)
-                .map_err(|_| PreparationFailed)?;
-            let buffer = owner
-                .fill_black(&mut target, &config.name, size)
-                .map_err(|_| PreparationFailed)?;
-            let driver = runtime
-                .inspect(|driver| driver.complete_configuration(reservation, Some(buffer)))
-                .ok()
-                .flatten()
-                .ok_or(PreparationFailed)?;
-            return Ok(PreparedNativeMode {
-                driver: Some(driver),
-                target: Some(PreparedCompositedTarget::typed(
-                    &owner.renderer,
-                    Box::new(target),
-                )),
-                carried: None,
-                park,
-            });
-        }
         let gbm = self.backend.primary.gbm.as_ref().ok_or(PreparationFailed)?;
         let formats = if change.hdr {
             hdr.ok_or(PreparationFailed)?.formats.clone()

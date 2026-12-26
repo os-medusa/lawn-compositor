@@ -25,13 +25,11 @@ const DESKTOP: &str = "Lawn:Cutefish";
 enum SessionRenderer {
     #[default]
     Gles,
-    Vulkan,
 }
 impl SessionRenderer {
     fn argument(self) -> &'static str {
         match self {
             Self::Gles => "--renderer=gles",
-            Self::Vulkan => "--renderer=vulkan",
         }
     }
 }
@@ -108,8 +106,12 @@ fn parse_launcher_args(args: impl IntoIterator<Item = OsString>) -> io::Result<L
             "--renderer" if renderer.is_none() => {
                 renderer = Some(match value {
                     "gles" => SessionRenderer::Gles,
-                    "vulkan" => SessionRenderer::Vulkan,
-                    _ => return Err(invalid_option("renderer must be gles or vulkan")),
+                    "vulkan" => {
+                        return Err(invalid_option(
+                            "Vulkan renderer is available only in the vulkan development branch",
+                        ));
+                    }
+                    _ => return Err(invalid_option("renderer must be gles")),
                 });
             }
             "--drm-device" if drm_device.is_none() => {
@@ -154,12 +156,6 @@ impl SessionOptions {
     }
 
     fn validate_renderer(&self) -> io::Result<()> {
-        if self.renderer == SessionRenderer::Vulkan && !cfg!(feature = "vulkan") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Vulkan renderer was not compiled; rebuild with --features vulkan",
-            ));
-        }
         Ok(())
     }
 
@@ -626,14 +622,12 @@ fn main() -> ExitCode {
         Ok(LauncherAction::Help) => {
             println!("lawn-session — display-manager entry for the native Lawn Wayland desktop");
             println!(
-                "Usage: lawn-session [--renderer=gles|vulkan] [--drm-device=/dev/dri/cardN] [--vrr-output=<persistent-display-key>]..."
+                "Usage: lawn-session [--renderer=gles] [--drm-device=/dev/dri/cardN] [--vrr-output=<persistent-display-key>]..."
             );
             println!(
                 "Fixed refresh is the default; --vrr-output is repeatable and experimental for selected physical monitors."
             );
-            println!(
-                "EGL/GLES is the default. Vulkan is experimental; only ordinary native sessions are supported."
-            );
+            println!("EGL/GLES is the native renderer.");
             ExitCode::SUCCESS
         }
         Ok(LauncherAction::Launch(options)) => match launch(options) {
@@ -669,32 +663,24 @@ mod tests {
         assert_eq!(parse(&["--renderer", "gles"]).unwrap(), default);
         assert_eq!(parse(&["--help"]).unwrap(), LauncherAction::Help);
         let expected = LauncherAction::Launch(SessionOptions {
-            renderer: SessionRenderer::Vulkan,
+            renderer: SessionRenderer::Gles,
             drm_device: Some(PathBuf::from("/dev/dri/card12")),
             ..Default::default()
         });
         assert_eq!(
-            parse(&["--renderer=vulkan", "--drm-device=/dev/dri/card12"]).unwrap(),
+            parse(&["--renderer=gles", "--drm-device=/dev/dri/card12"]).unwrap(),
             expected
         );
         assert_eq!(
-            parse(&["--drm-device", "/dev/dri/card12", "--renderer", "vulkan"]).unwrap(),
+            parse(&["--drm-device", "/dev/dri/card12", "--renderer", "gles"]).unwrap(),
             expected
         );
     }
 
     #[test]
-    fn compiled_renderer_gate_preserves_gles_and_never_silently_falls_back() {
+    fn compiled_renderer_gate_preserves_gles_and_rejects_deferred_backend() {
         assert!(SessionOptions::default().validate_renderer().is_ok());
-        let options = SessionOptions {
-            renderer: SessionRenderer::Vulkan,
-            ..Default::default()
-        };
-        assert_eq!(
-            options.validate_renderer().is_ok(),
-            cfg!(feature = "vulkan")
-        );
-        assert_eq!(options.arguments(), [OsString::from("--renderer=vulkan")]);
+        assert!(parse(&["--renderer=vulkan"]).is_err());
     }
 
     #[test]
@@ -878,14 +864,14 @@ mod tests {
     #[test]
     fn both_dbus_reexec_routes_and_the_compositor_receive_same_canonical_choices() {
         let LauncherAction::Launch(options) =
-            parse(&["--drm-device", "/dev/dri/card2", "--renderer", "vulkan"]).unwrap()
+            parse(&["--drm-device", "/dev/dri/card2", "--renderer", "gles"]).unwrap()
         else {
             panic!("expected launch options");
         };
         let launcher = Path::new("/usr/bin/lawn-session");
         let runtime = Path::new("/run/user/1000");
         let typed = [
-            OsString::from("--renderer=vulkan"),
+            OsString::from("--renderer=gles"),
             OsString::from("--drm-device=/dev/dri/card2"),
         ];
         let existing = launcher_reexec(
@@ -924,7 +910,7 @@ mod tests {
         assert_eq!(
             values(&compositor),
             [
-                "--renderer=vulkan",
+                "--renderer=gles",
                 "--drm-device=/dev/dri/card2",
                 "--socket",
                 "lawn-0",

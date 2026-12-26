@@ -4,9 +4,9 @@
 # Strict package qualification: fail if Cargo was not built using build-env.sh.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-[[ ( $# = 1 || $# = 2 ) && "$1" = /* && "$1" != / ]] || { echo "Usage: $0 /absolute/staged/package [gles|vulkan]" >&2; exit 2; }
+[[ ( $# = 1 || $# = 2 ) && "$1" = /* && "$1" != / ]] || { echo "Usage: $0 /absolute/staged/package [gles]" >&2; exit 2; }
 renderer=${2:-gles}
-[[ "$renderer" = gles || "$renderer" = vulkan ]] || { echo "Invalid renderer build profile" >&2; exit 2; }
+[[ "$renderer" = gles ]] || { echo "Invalid renderer build profile" >&2; exit 2; }
 dest=$(realpath -e "$1")
 [[ "$dest" != / ]]
 source "$root/packaging/build-env.sh"
@@ -25,16 +25,7 @@ test "$(stat -c %a "$dest/etc/pam.d/lawn-auth")" = 644
 test -f "$dest/usr/share/wayland-sessions/lawn.desktop"
 bash "$root/packaging/validate-session-desktop.sh" "$dest/usr/share/wayland-sessions/lawn.desktop"
 cmp "$root/packaging/lawn.desktop" "$dest/usr/share/wayland-sessions/lawn.desktop"
-vulkan_desktop="$dest/usr/share/wayland-sessions/lawn-vulkan.desktop"
-license="$dest/usr/share/licenses/lawn-compositor"
-if [[ "$renderer" = vulkan ]]; then
-    test -f "$vulkan_desktop" && test ! -L "$vulkan_desktop"
-    cmp "$root/packaging/lawn-vulkan.desktop" "$vulkan_desktop"
-    bash "$root/packaging/validate-session-desktop.sh" "$vulkan_desktop" vulkan
-    python3 "$root/packaging/vulkan-notices.py" verify "$license"
-else
-    test ! -e "$vulkan_desktop" && test ! -L "$vulkan_desktop"
-fi
+test ! -e "$dest/usr/share/wayland-sessions/lawn-vulkan.desktop" && test ! -L "$dest/usr/share/wayland-sessions/lawn-vulkan.desktop"
 for app in cutefish-overview.desktop cutefish-screenshot.desktop; do
     bash "$root/packaging/validate-private-desktop.sh" "$dest/usr/share/lawn-compositor/applications/$app"
 done

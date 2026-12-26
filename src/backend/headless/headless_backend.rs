@@ -68,7 +68,7 @@ impl HeadlessBackend {
     /// Install an actual offscreen render owner before the virtual output
     /// accepts any client frame. The initial successful GPU render is a
     /// readiness prerequisite, not a presentation or callback credit.
-    #[cfg(any(feature = "vulkan", test))]
+    #[cfg(test)]
     pub(crate) fn install_render_hook(&self, render: RenderFrame) -> io::Result<()> {
         if self.generation.get() != 0 || self.render.borrow().is_some() {
             return Err(io::Error::new(

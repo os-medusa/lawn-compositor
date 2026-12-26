@@ -22,6 +22,14 @@ recognized DMA-BUF plane ownership and DRM FourCC types. Smithay's
 wayland-rs transport (pinned 0.31.11; [MIT license](LICENSE.wayland-rs))
 provides the native server and client lifetime. Native EGL/GLES rendering and grouped DRM state are exercised with Mesa software and controlled KMS; physical GPU, live named-socket startup and the embedded GPUI shell remain unverified or incomplete. Reuse Smithay components where they preserve the original behavior.
 
+## Renderer policy
+
+The main branch is EGL/OpenGL ES only. The experimental Vulkan backend, its
+session entry, dependencies, shaders and dedicated qualification workflows are
+preserved in the [vulkan development branch](https://github.com/os-medusa/lawn-compositor/tree/vulkan).
+Shared DRM/KMS, Wayland, damage tracking and output scheduling remain in main.
+Historical port documents may describe the deferred Vulkan implementation.
+
 ## Experimental no-DRM entry point
 
 Build and use the headless source startup on a normal Linux host:

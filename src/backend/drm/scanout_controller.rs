@@ -14,22 +14,12 @@
 //! Original hardware plane validation, not a replacement compositor.
 //! Native commit and active-plane state; TEST_ONLY never changes the display.
 //! Native CRTC color transform and driver rejection fallback.
-#[cfg(feature = "vulkan")]
-use super::drm_framebuffer::{FramebufferInfo, NativeGemAlias};
 use super::{
     drm_device_api::{AtomicCommitRequest, AtomicRequest, AtomicTestRequest},
     drm_framebuffer::{DrmFramebufferImporter, PropertyBlob},
     drm_plane::DrmPlane,
     drm_properties::{DrmHdrProperties, DrmPropertyMap, DrmVrrProperties},
     plane_assignment::{PlaneRequest, assign_planes},
-};
-#[cfg(feature = "vulkan")]
-use crate::render::{
-    dmabuf::DmaBufAttributes,
-    foreign_storage::{
-        ForeignPlaneClaim, ForeignPlaneRoute, ForeignStorageClaims, ForeignStorageKey,
-    },
-    vulkan_sync_fd::{ReservationAccess, reservation_dependencies},
 };
 use crate::{
     compositor::surface::SurfaceBuffer,
@@ -52,8 +42,6 @@ use drm_ffi::{
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
 use std::rc::Rc;
-#[cfg(feature = "vulkan")]
-use std::rc::Weak;
 
 /// A validated candidate can survive compositor callbacks before submission.
 /// Retain the client's storage, not just its Rust object/fds; snapshot feedback
@@ -64,12 +52,6 @@ pub struct PlaneReservation {
     // client scanout count, as before, and an independent storage receipt.
     buffer: Option<Rc<dyn SurfaceBuffer>>,
     presentation: Option<Rc<PresentationContent>>,
-    #[cfg(feature = "vulkan")]
-    foreign_storage: Option<Rc<ForeignPlaneClaim>>,
-    #[cfg(feature = "vulkan")]
-    foreign_source: Option<Weak<dyn SurfaceBuffer>>,
-    #[cfg(feature = "vulkan")]
-    foreign_gem: Option<NativeGemAlias>,
 }
 impl PlaneReservation {
     fn reserve(candidate: &OverlayCandidate) -> Self {
@@ -85,67 +67,13 @@ impl PlaneReservation {
         Self {
             buffer: Some(buffer),
             presentation,
-            #[cfg(feature = "vulkan")]
-            foreign_storage: None,
-            #[cfg(feature = "vulkan")]
-            foreign_source: None,
-            #[cfg(feature = "vulkan")]
-            foreign_gem: None,
         }
-    }
-    #[cfg(feature = "vulkan")]
-    fn with_foreign_storage(mut self, claim: ForeignPlaneClaim, gem: NativeGemAlias) -> Self {
-        // Inode identity excludes exact-object concurrent GPU access, but
-        // cannot authenticate a substitute wl_buffer/acquire descriptor.
-        // Retain the exact source identity without a second scanout count.
-        self.foreign_source = self.buffer.as_ref().map(Rc::downgrade);
-        self.foreign_storage = Some(Rc::new(claim));
-        self.foreign_gem = Some(gem);
-        self
     }
     /// Accepted native planes retain only their exact existing arbiter
     /// receipt. Keep no extra provisional buffer count or presentation
     /// snapshot; the current SubmittedFrame owns these independently.
     pub(super) fn accepted_receipt(&self) -> Option<Rc<Self>> {
-        #[cfg(feature = "vulkan")]
-        if let Some(claim) = &self.foreign_storage {
-            return Some(Rc::new(Self {
-                buffer: None,
-                presentation: None,
-                foreign_storage: Some(claim.clone()),
-                foreign_source: self.foreign_source.clone(),
-                foreign_gem: self.foreign_gem.clone(),
-            }));
-        }
         None
-    }
-    #[cfg(all(test, feature = "vulkan"))]
-    pub(super) fn test_foreign_receipt(claim: ForeignPlaneClaim) -> Rc<Self> {
-        // Controlled lifetime fixture, no DMA-BUF import or native KMS proof.
-        Rc::new(Self {
-            buffer: None,
-            presentation: None,
-            foreign_storage: Some(Rc::new(claim)),
-            // This fixture owns a kernel identity only, never actual native
-            // source admission. It cannot satisfy foreign_plane_ready.
-            foreign_source: None,
-            foreign_gem: None,
-        })
-    }
-    #[cfg(all(test, feature = "vulkan"))]
-    pub(super) fn test_foreign_gem_receipt(
-        claim: ForeignPlaneClaim,
-        gem: NativeGemAlias,
-    ) -> Rc<Self> {
-        // Controlled resolved importer/ledger fixture, not real DMA-BUF
-        // admission. No native source so it still cannot commit a plane.
-        Rc::new(Self {
-            buffer: None,
-            presentation: None,
-            foreign_storage: Some(Rc::new(claim)),
-            foreign_source: None,
-            foreign_gem: Some(gem),
-        })
     }
 }
 impl Drop for PlaneReservation {
@@ -240,8 +168,6 @@ struct ColorPipeline {
 pub struct ScanoutController {
     importer: DrmFramebufferImporter,
     config: ScanoutConfig,
-    #[cfg(feature = "vulkan")]
-    foreign_storage: Option<Rc<ForeignStorageClaims>>,
     primary_plane: Option<u32>,
     overlay_planes: Vec<u32>,
     cursor_planes: Vec<u32>,
@@ -273,8 +199,6 @@ impl ScanoutController {
         Self {
             importer,
             config,
-            #[cfg(feature = "vulkan")]
-            foreign_storage: None,
             primary_plane,
             overlay_planes,
             cursor_planes,
@@ -286,91 +210,6 @@ impl ScanoutController {
             test_failures: 0,
             import_failures: 0,
         }
-    }
-    /// Exact shared Vulkan owner across every native controller on this
-    /// DRM device. This only adds a safety prerequisite; the backend still
-    /// disables client planes until alias coverage and demotion qualify.
-    #[cfg(feature = "vulkan")]
-    pub(crate) fn with_foreign_storage_claims(mut self, claims: Rc<ForeignStorageClaims>) -> Self {
-        self.foreign_storage = Some(claims);
-        self
-    }
-    #[cfg(feature = "vulkan")]
-    fn foreign_plane_route(&self) -> ForeignPlaneRoute {
-        ForeignPlaneRoute::new(self.importer.device_id(), self.config.crtc_id)
-    }
-    /// Initially accept only validated packed explicit, one-memory-plane
-    /// DMA-BUF identity; this is not a universal physical alias proof.
-    #[cfg(feature = "vulkan")]
-    fn foreign_plane_key(attrs: &DmaBufAttributes) -> Option<ForeignStorageKey> {
-        use smithay::backend::allocator::Modifier;
-        if attrs.plane_count() != 1
-            || attrs.modifier() == u64::from(Modifier::Invalid)
-            || attrs.y_inverted()
-            || !is_unconverted_sdr_scanout_format(attrs.format())
-        {
-            return None;
-        }
-        ForeignStorageKey::validated_dma_buf(attrs.planes().next()?.fd).ok()
-    }
-    #[cfg(feature = "vulkan")]
-    fn foreign_plane_ready(&self, plane: &PlaneContent, claims: &Rc<ForeignStorageClaims>) -> bool {
-        let Some(source) = plane.buffer.as_ref() else {
-            return false;
-        };
-        let Some(scanout) = source.scanout_buffer() else {
-            return false;
-        };
-        let attrs = scanout.scanout_attributes();
-        let Some(key) = Self::foreign_plane_key(attrs) else {
-            return false;
-        };
-        let Some(reservation) = plane.reservation.as_ref() else {
-            return false;
-        };
-        // The exact resolved buffer, not another wrapper around the same
-        // kernel object, owns the validated acquire and native import.
-        if !reservation
-            .foreign_source
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|original| Rc::ptr_eq(&original, source))
-        {
-            return false;
-        }
-        // Revalidate both the exact cached framebuffer and the still-pinned
-        // per-file GEM receipt. A raw handle number or alternate import
-        // cannot supply permission by itself. Never PRIME-import here.
-        let Some(gem) = reservation.foreign_gem.as_ref() else {
-            return false;
-        };
-        let Some(cached) = self.importer.cached_native_gem_alias(
-            scanout,
-            FramebufferInfo {
-                id: plane.framebuffer_id,
-                size: attrs.size(),
-                format: plane.format,
-                modifier: plane.modifier,
-            },
-        ) else {
-            return false;
-        };
-        gem.same_receipt(&cached)
-            && reservation.foreign_storage.as_ref().is_some_and(|claim| {
-                claim.matches(claims, key, self.foreign_plane_route(), Some(cached.key()))
-            })
-            && attrs.format() == plane.format
-            && attrs.modifier() == plane.modifier
-            && self
-                .plane_by_id(plane.plane_id)
-                .and_then(|native| native.formats.get(&plane.format))
-                .is_some_and(|modifiers| modifiers.contains(&plane.modifier))
-            && plane
-                .acquire_fence
-                .as_ref()
-                .is_none_or(|fence| fence.is_signaled())
-            && reservation_dependencies(attrs, ReservationAccess::Read)
-                .is_ok_and(|fence| fence.is_signaled())
     }
     /// Source mode blob uses the native drmModeModeInfo ABI. Serialize the
     /// typed drm-rs mode with all raw flags and name bytes, without an unsafe
@@ -446,40 +285,10 @@ impl ScanoutController {
             _ => return None,
         };
         let reservation = PlaneReservation::reserve(candidate);
-        #[cfg(feature = "vulkan")]
-        let foreign_claim = if let Some(claims) = &self.foreign_storage {
-            let attrs = buffer.scanout_attributes();
-            let key = Self::foreign_plane_key(attrs)?;
-            // Pin the shared storage before PRIME/TEST_ONLY and before any
-            // deferred callback. Deny rather than wait while KMS owns the
-            // same key. Promotion itself remains disabled by the backend.
-            let claim = claims.acquire_plane(key, self.foreign_plane_route()).ok()?;
-            if !candidate.acquire_fence.is_signaled()
-                || !reservation_dependencies(attrs, ReservationAccess::Read)
-                    .is_ok_and(|fence| fence.is_signaled())
-            {
-                return None;
-            }
-            Some(claim)
-        } else {
-            None
-        };
         let previous = self.importer.import_failures();
         let imported = self.importer.framebuffer_for(buffer);
         self.import_failures += self.importer.import_failures() - previous;
         let fb = imported?;
-        #[cfg(feature = "vulkan")]
-        let reservation = if let Some(mut claim) = foreign_claim {
-            // The inode claim was held during import. Before test/actual
-            // KMS admission, bind the same arbiter lease to the existing
-            // cached GEM guard as one atomic alias extension. No second
-            // PRIME call or separate storage ledger; conflict falls back.
-            let gem = self.importer.cached_native_gem_alias(buffer, fb)?;
-            claim.bind_gem(gem.key()).ok()?;
-            reservation.with_foreign_storage(claim, gem)
-        } else {
-            reservation
-        };
         Some(PlaneContent {
             plane_id: 0,
             framebuffer_id: fb.id,
@@ -552,16 +361,6 @@ impl ScanoutController {
                         continue;
                     };
                     let props = &plane.properties;
-                    #[cfg(feature = "vulkan")]
-                    if self.foreign_storage.is_some()
-                        && c.is_direct_scanout()
-                        && !plane
-                            .formats
-                            .get(&c.format)
-                            .is_some_and(|modifiers| modifiers.contains(&c.modifier))
-                    {
-                        compatible = false;
-                    }
                     if c.acquire_fence_fd() >= 0 && props.id("IN_FENCE_FD") == 0 {
                         compatible = false;
                     }
@@ -882,17 +681,6 @@ impl ScanoutController {
         refresh: Option<RefreshMode>,
         valid: impl Fn() -> bool,
     ) -> bool {
-        #[cfg(feature = "vulkan")]
-        if let Some(claims) = &self.foreign_storage
-            && planes.iter().any(|plane| {
-                plane.is_direct_scanout()
-                    && (secure
-                        || hdr_metadata.unwrap_or(0) != 0
-                        || !self.foreign_plane_ready(plane, claims))
-            })
-        {
-            return false;
-        }
         if planes.iter().any(|plane| {
             plane
                 .acquire_fence
@@ -1048,130 +836,5 @@ impl ScanoutController {
         }
         self.active_planes.clear();
         true
-    }
-}
-
-#[cfg(all(test, feature = "vulkan"))]
-mod foreign_storage_tests {
-    use super::*;
-    use crate::{
-        backend::drm::drm_device_api::{DrmFramebufferDevice, FramebufferParams},
-        compositor::shm_pool::ShmPool,
-        render::texture::PixelFormat,
-    };
-    use smithay::backend::allocator::{Fourcc, Modifier};
-    use std::{cell::Cell, os::fd::AsFd};
-
-    struct RejectPlane {
-        storage: Rc<ForeignStorageClaims>,
-        key: ForeignStorageKey,
-        called: Cell<u32>,
-    }
-    impl DrmFramebufferDevice for RejectPlane {
-        fn prime_fd_to_handle(&self, _: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
-            None
-        }
-        fn close_handle(&self, _: u32) -> bool {
-            true
-        }
-        fn add_framebuffer(&self, _: &FramebufferParams) -> Option<u32> {
-            None
-        }
-        fn remove_framebuffer(&self, _: u32) -> bool {
-            true
-        }
-        fn commit_atomic(&self, _: AtomicCommitRequest<'_>) -> Option<SyncFence> {
-            panic!("unproved native client plane reached real commit");
-        }
-        fn test_atomic(&self, _: AtomicTestRequest<'_>) -> bool {
-            // The actual controller calls TEST_ONLY with its provisional
-            // frame reservation still alive. The GPU cannot take its key.
-            assert!(self.storage.acquire(self.key).is_err());
-            self.called.set(self.called.get() + 1);
-            false
-        }
-    }
-
-    #[test]
-    fn rejected_test_only_plane_returns_exact_provisional_storage_receipt() {
-        // Controlled resolved-plane fixture: a local SHM buffer and real
-        // kernel inode stand in for a candidate ALREADY resolved by an
-        // importer. Production foreign_plane_key rejects this descriptor;
-        // this test exercises actual plane assignment/TEST_ONLY/drop logic,
-        // not a fake successful DRM import or a new native capability.
-        let fd =
-            rustix::fs::memfd_create("plane-rejection", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
-        rustix::fs::ftruncate(&fd, 4).unwrap();
-        let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
-        assert!(ForeignStorageKey::validated_dma_buf(fd.as_fd()).is_err());
-        let pool = ShmPool::create(fd, 4).unwrap();
-        let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
-            pool.create_buffer(Size::new(1, 1), 0, 4, PixelFormat::Bgra8888)
-                .unwrap(),
-        );
-        let storage = Rc::new(ForeignStorageClaims::default());
-        let device = Rc::new(RejectPlane {
-            storage: storage.clone(),
-            key,
-            called: Cell::new(0),
-        });
-        let format = Fourcc::Xrgb8888 as u32;
-        let modifier = u64::from(Modifier::Linear);
-        let config = ScanoutConfig {
-            crtc_id: 7,
-            crtc_index: 0,
-            planes: vec![DrmPlane {
-                id: 5,
-                plane_type: DRM_PLANE_TYPE_PRIMARY,
-                possible_crtcs: 1,
-                formats: [(format, vec![modifier])].into(),
-                ..Default::default()
-            }],
-            mode_size: Size::new(1, 1),
-            ..Default::default()
-        };
-        let mut controller =
-            ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config)
-                .with_foreign_storage_claims(storage.clone());
-        let route = controller.foreign_plane_route();
-        let claim = storage.acquire_plane(key, route).unwrap();
-        let content = PlaneContent {
-            framebuffer_id: 42,
-            format,
-            modifier,
-            buffer: Some(buffer),
-            display_rect: Rect::new(0, 0, 1, 1),
-            source_rect: Rect::new(0, 0, 1, 1),
-            reservation: Some(PlaneReservation::test_foreign_receipt(claim)),
-            ..Default::default()
-        };
-        let fallback = PlaneContent {
-            plane_id: 5,
-            framebuffer_id: 55,
-            format,
-            modifier,
-            ..Default::default()
-        };
-        assert!(storage.acquire(key).is_err());
-        // A typed receipt cannot turn synthetic SHM into native KMS
-        // admission. Exercise the real normal/queued commit boundary first.
-        assert!(!controller.commit(
-            std::slice::from_ref(&content),
-            false,
-            Some(123),
-            0,
-            None,
-            false,
-            None,
-        ));
-        assert_eq!(device.called.get(), 0);
-        assert!(storage.acquire(key).is_err());
-        let tested = controller.validate_resolved(vec![content], vec![fallback]);
-        assert_eq!(device.called.get(), 1);
-        assert_eq!(controller.test_failures(), 1);
-        assert_eq!(tested.len(), 1);
-        assert_eq!(tested[0].framebuffer_id, 55);
-        assert!(tested[0].reservation.is_none());
-        assert!(storage.acquire(key).is_ok());
     }
 }

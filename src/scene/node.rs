@@ -528,12 +528,6 @@ impl NodeView {
             && !behavior.paints_when_hidden()
             && self.children().is_empty()
     }
-    /// The existing explicit source no-paint proof, also usable for
-    /// conservative private scratch retention (never a capture grant).
-    #[cfg(feature = "vulkan")]
-    pub(crate) fn is_idle_render_leaf(&self) -> bool {
-        self.idle_render_leaf_with(self.virtual_behavior().as_ref())
-    }
     pub(super) fn sparse_repaint_safe(&self, regional: &mut bool) -> bool {
         if !self.is_visible() && !self.paints_when_hidden() {
             return true;
