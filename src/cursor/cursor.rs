@@ -26,7 +26,7 @@ use lawn_toolkit::{
         signal::Signal,
         timer::Timer,
     },
-    ui::bitmap::Format,
+    ui::bitmap::{Bitmap, Format},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -162,9 +162,12 @@ impl ImageNode {
             if changed {
                 state.fractional_offset = remainder;
             }
-            let hotspot = state.frames.first().map_or(Point::default(), |frame| {
-                (PointF::from(frame.hotspot) / f64::from(state.density)).to_point()
-            });
+            let hotspot = state
+                .frames
+                .get(state.frame)
+                .map_or(Point::default(), |frame| {
+                    (PointF::from(frame.hotspot) / f64::from(state.density)).to_point()
+                });
             (changed, hotspot)
         };
         if changed {
@@ -178,6 +181,9 @@ impl ImageNode {
     }
     fn density(&self) -> i32 {
         self.state.borrow().density
+    }
+    fn nominal_size(&self) -> i32 {
+        self.state.borrow().size
     }
     fn wants_display(&self) -> bool {
         let state = self.state.borrow();
@@ -372,16 +378,27 @@ impl Cursor {
         let Some(frame) = self.image.current_frame() else {
             return Point::default();
         };
+        if let Some((_, hotspot)) =
+            frame.exact_vector(f64::from(self.image.nominal_size()) * self.scale.get())
+        {
+            return hotspot;
+        }
+        // A legacy hotspot lookup must not allocate or resample a bitmap.
         let ratio = self.scale.get() / f64::from(self.image.density());
         Point::new(
             (f64::from(frame.hotspot.x) * ratio).floor() as i32,
             (f64::from(frame.hotspot.y) * ratio).floor() as i32,
         )
     }
-    fn push_to_sink(&self, sink: &dyn CursorSink) -> bool {
-        let Some(frame) = self.image.current_frame() else {
-            return false;
-        };
+    fn hardware_frame(&self) -> Option<(Bitmap<'static>, Point)> {
+        let frame = self.image.current_frame()?;
+        // SVG is rendered directly at the real device scale, not resampled
+        // from the software cursor's integer-density image.
+        if let Some(exact) =
+            frame.exact_vector(f64::from(self.image.nominal_size()) * self.scale.get())
+        {
+            return Some(exact);
+        }
         let mut image = frame.image.converted(Format::Argb32Premultiplied);
         let ratio = self.scale.get() / f64::from(self.image.density());
         let size = Size::new(
@@ -389,19 +406,26 @@ impl Cursor {
             (f64::from(image.height()) * ratio).floor() as i32,
         );
         if size.is_empty() {
-            return false;
+            return None;
         }
         if size != image.size() {
             image = image.scaled(size.width, size.height, true);
         }
-        if image.is_null() {
+        let hotspot = Point::new(
+            (f64::from(frame.hotspot.x) * ratio).floor() as i32,
+            (f64::from(frame.hotspot.y) * ratio).floor() as i32,
+        );
+        (!image.is_null()).then_some((image, hotspot))
+    }
+    fn push_to_sink(&self, sink: &dyn CursorSink) -> bool {
+        let Some((image, hotspot)) = self.hardware_frame() else {
             return false;
-        }
+        };
         sink.set_cursor_image(CursorImage {
             pixels: image.bits(),
             size: image.size(),
             stride: image.stride() as i32,
-            hotspot: self.device_hotspot(),
+            hotspot,
         })
     }
     fn update_presentation(&self) {
@@ -475,6 +499,11 @@ impl Cursor {
         }
         self.update_presentation();
         self.node.with(|node| {
+            if let Some(frame) = self.image.current_frame() {
+                let size =
+                    (SizeF::from(frame.image.size()) / f64::from(self.image.density())).to_size();
+                node.set_geometry(Rect::from_origin_size(node.position(), size));
+            }
             if node.is_visible() {
                 self.image
                     .set_pointer_position(node, self.seat.cursor_position());

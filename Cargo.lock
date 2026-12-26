@@ -2261,6 +2261,7 @@ dependencies = [
  "libseat",
  "linesweeper",
  "linux-raw-sys 0.12.1",
+ "resvg",
  "rustix 1.1.7",
  "serde",
  "smithay",

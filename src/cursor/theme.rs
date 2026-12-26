@@ -17,6 +17,7 @@ use std::{
     io::Read,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 const IMAGE_TYPE: u32 = 0xfffd0002;
@@ -26,6 +27,12 @@ pub struct Frame {
     pub image: Bitmap<'static>,
     pub hotspot: Point,
     pub delay_ms: i32,
+    pub(super) scalable: Option<Rc<super::scalable::ScalableFrame>>,
+}
+impl Frame {
+    pub(super) fn exact_vector(&self, pixels: f64) -> Option<(Bitmap<'static>, Point)> {
+        self.scalable.as_ref()?.exact(pixels)
+    }
 }
 #[derive(Default)]
 pub struct LoadedCursor {
@@ -166,6 +173,7 @@ pub fn read_xcursor(bytes: &[u8], size: i32) -> LoadedCursor {
             image,
             hotspot: Point::new(xhot as i32, yhot as i32),
             delay_ms: delay.clamp(1, 60000) as i32,
+            scalable: None,
         });
     }
     LoadedCursor {
@@ -207,6 +215,9 @@ pub fn theme_paths() -> Vec<PathBuf> {
     paths
 }
 fn read_cursor_file(path: &Path) -> Option<Vec<u8>> {
+    read_cursor_file_limit(path, MAX_FILE)
+}
+pub(super) fn read_cursor_file_limit(path: &Path, maximum: u64) -> Option<Vec<u8>> {
     // A raced replacement cannot turn a read into a FIFO block or exceed the
     // source's cap. Symlinks to normal theme files remain allowed.
     let file = OpenOptions::new()
@@ -215,12 +226,12 @@ fn read_cursor_file(path: &Path) -> Option<Vec<u8>> {
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
+    if !meta.is_file() || meta.len() > maximum {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_FILE).then_some(bytes)
+    file.take(maximum + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= maximum).then_some(bytes)
 }
 fn collect_themes(
     paths: &[PathBuf],
@@ -290,6 +301,15 @@ pub fn load_in_paths(
         for theme in &themes {
             for name in candidates {
                 for path in paths {
+                    // Prefer the scalable shape in the same theme/path;
+                    // aliases, inheritance and legacy files remain valid.
+                    if let Some(mut loaded) = super::scalable::load(
+                        &path.join(theme).join("cursors_scalable").join(name),
+                        size,
+                    ) {
+                        loaded.provider = Some(theme.clone());
+                        return Some(loaded);
+                    }
                     if let Some(bytes) =
                         read_cursor_file(&path.join(theme).join("cursors").join(name))
                     {
@@ -337,6 +357,7 @@ pub fn load_in_paths(
             image,
             hotspot: Point::new(pixels / 24, pixels / 24),
             delay_ms: 0,
+            scalable: None,
         }],
         nominal: Some(pixels),
         provider: None,

@@ -60,6 +60,8 @@ async-io = "=2.7.0"
 futures-lite = "=2.7.0"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 serde = "1"
+# Same SVG renderer already locked by Lawn Toolkit.
+resvg = { version = "=0.49.0", default-features = false }
 
 [dev-dependencies]
 zbus = { version = "=5.19.0", default-features = false, features = ["bus-impl", "p2p"] }
