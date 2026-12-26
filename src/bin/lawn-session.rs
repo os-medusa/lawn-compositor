@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::{
-    fs::MetadataExt,
+    fs::{FileTypeExt, MetadataExt},
     process::{CommandExt, ExitStatusExt},
 };
 use std::path::{Path, PathBuf};
@@ -19,6 +19,186 @@ const SOCKET: &str = "lawn-0";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const DESKTOP: &str = "Lawn:Cutefish";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SessionRenderer {
+    #[default]
+    Gles,
+    Vulkan,
+}
+impl SessionRenderer {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Gles => "--renderer=gles",
+            Self::Vulkan => "--renderer=vulkan",
+        }
+    }
+}
+
+/// The launcher owns the socket, readiness fd and activation environment.
+/// Only these two typed choices can cross either re-exec into the compositor.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SessionOptions {
+    renderer: SessionRenderer,
+    drm_device: Option<PathBuf>,
+}
+#[derive(Debug, Eq, PartialEq)]
+enum LauncherAction {
+    Help,
+    Launch(SessionOptions),
+}
+fn invalid_option(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Only primary DRM card nodes are selectable here. Render nodes, device
+/// aliases, relative/arbitrary paths and option-shaped values cannot reach
+/// the child. The native backend still independently validates the seat-
+/// loaned FD and the actual renderer/physical device.
+fn primary_drm_path(value: &str) -> Option<PathBuf> {
+    let card = value.strip_prefix("/dev/dri/card")?;
+    if card.is_empty()
+        || !card.bytes().all(|byte| byte.is_ascii_digit())
+        || (card.len() > 1 && card.starts_with('0'))
+        || card.parse::<u32>().is_err()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+fn parse_launcher_args(args: impl IntoIterator<Item = OsString>) -> io::Result<LauncherAction> {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == "--help") {
+        args.next();
+        return if args.next().is_none() {
+            Ok(LauncherAction::Help)
+        } else {
+            Err(invalid_option("--help must be used on its own"))
+        };
+    }
+    let mut renderer = None;
+    let mut drm_device = None;
+    while let Some(arg) = args.next() {
+        let arg = arg
+            .to_str()
+            .ok_or_else(|| invalid_option("invalid launcher argument encoding"))?;
+        let (option, value) = match arg.split_once('=') {
+            Some((option, value)) => (option, OsString::from(value)),
+            None if matches!(arg, "--renderer" | "--drm-device") => (
+                arg,
+                args.next()
+                    .ok_or_else(|| invalid_option("missing launcher option value"))?,
+            ),
+            _ => {
+                return Err(invalid_option(
+                    "unsupported launcher option; only renderer and primary DRM device are configurable",
+                ));
+            }
+        };
+        let value = value
+            .to_str()
+            .ok_or_else(|| invalid_option("invalid launcher option value encoding"))?;
+        match option {
+            "--renderer" if renderer.is_none() => {
+                renderer = Some(match value {
+                    "gles" => SessionRenderer::Gles,
+                    "vulkan" => SessionRenderer::Vulkan,
+                    _ => return Err(invalid_option("renderer must be gles or vulkan")),
+                });
+            }
+            "--drm-device" if drm_device.is_none() => {
+                drm_device = Some(primary_drm_path(value).ok_or_else(|| {
+                    invalid_option("DRM device must be a primary /dev/dri/cardN node")
+                })?);
+            }
+            "--renderer" | "--drm-device" => {
+                return Err(invalid_option("duplicate launcher option"));
+            }
+            _ => {
+                return Err(invalid_option(
+                    "unsupported launcher option; only renderer and primary DRM device are configurable",
+                ));
+            }
+        }
+    }
+    Ok(LauncherAction::Launch(SessionOptions {
+        renderer: renderer.unwrap_or_default(),
+        drm_device,
+    }))
+}
+impl SessionOptions {
+    /// Canonical, typed arguments only; no original argv is retained.
+    fn arguments(&self) -> Vec<OsString> {
+        let mut args = vec![self.renderer.argument().into()];
+        if let Some(device) = &self.drm_device {
+            let mut arg = OsString::from("--drm-device=");
+            arg.push(device);
+            args.push(arg);
+        }
+        args
+    }
+
+    fn validate_renderer(&self) -> io::Result<()> {
+        if self.renderer == SessionRenderer::Vulkan && !cfg!(feature = "vulkan") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Vulkan renderer was not compiled; rebuild with --features vulkan",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_device(&self) -> io::Result<()> {
+        if let Some(device) = &self.drm_device
+            && !fs::metadata(device).is_ok_and(|meta| meta.file_type().is_char_device())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "requested primary DRM device is unavailable",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn launcher_reexec(
+    launcher: &Path,
+    options: &SessionOptions,
+    existing_bus: Option<OsString>,
+) -> Command {
+    let mut command = if let Some(bus) = existing_bus {
+        let mut command = Command::new(launcher);
+        command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        command
+    } else {
+        let mut command = Command::new("/usr/bin/dbus-run-session");
+        command.arg("--").arg(launcher);
+        command
+    };
+    command.args(options.arguments());
+    command
+}
+
+fn compositor_command(
+    bin: &Path,
+    runtime: &Path,
+    ready_fd: i32,
+    options: &SessionOptions,
+) -> Command {
+    let mut command = Command::new(bin.join("lawn-compositor"));
+    command
+        .args(options.arguments())
+        .args([
+            "--socket",
+            SOCKET,
+            "--ready-fd",
+            &ready_fd.to_string(),
+            "--xwayland-ready-file",
+        ])
+        .arg(runtime.join("lawn-xwayland.json"));
+    command
+}
 
 fn session_environment(
     private_bin: &Path,
@@ -162,10 +342,10 @@ mod supervisor {
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    if let Some(fd) = ready {
-                        if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                            return Err(io::Error::last_os_error());
-                        }
+                    if let Some(fd) = ready
+                        && libc::fcntl(fd, libc::F_SETFD, 0) == -1
+                    {
+                        return Err(io::Error::last_os_error());
                     }
                     Ok(())
                 });
@@ -359,7 +539,11 @@ mod supervisor {
     }
 }
 
-fn launch() -> io::Result<ExitCode> {
+fn launch(options: SessionOptions) -> io::Result<ExitCode> {
+    // Reject an unavailable explicit backend before starting a session bus
+    // or examining any runtime/seat path; the compositor independently
+    // checks its own compiled feature and actual device support.
+    options.validate_renderer()?;
     let launcher = std::env::current_exe()?;
     let bin = launcher
         .parent()
@@ -376,25 +560,18 @@ fn launch() -> io::Result<ExitCode> {
             "Lawn must run as an ordinary graphical session user",
         ));
     }
+    options.validate_device()?;
     runtime_dir(&runtime, uid)?;
 
     // PAM/logind normally exports a session bus. On a standalone login without
     // one, start a private bus for this session, then re-enter this launcher.
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
-        use std::os::unix::fs::FileTypeExt;
         if fs::metadata(runtime.join("bus")).is_ok_and(|m| m.file_type().is_socket()) {
             let mut bus = OsString::from("unix:path=");
             bus.push(runtime.join("bus"));
-            let err = Command::new(&launcher)
-                .env("DBUS_SESSION_BUS_ADDRESS", bus)
-                .exec();
-            return Err(err);
+            return Err(launcher_reexec(&launcher, &options, Some(bus)).exec());
         }
-        let err = Command::new("/usr/bin/dbus-run-session")
-            .arg("--")
-            .arg(&launcher)
-            .exec();
-        return Err(err);
+        return Err(launcher_reexec(&launcher, &options, None).exec());
     }
     let variables = session_environment(
         &prefix.join("lib/lawn-compositor/bin"),
@@ -404,16 +581,7 @@ fn launch() -> io::Result<ExitCode> {
     )?;
     let signals = supervisor::Signals::new()?;
     let (read, write) = supervisor::ready_pipe()?;
-    let mut command = Command::new(bin.join("lawn-compositor"));
-    command
-        .args([
-            "--socket",
-            SOCKET,
-            "--ready-fd",
-            &write.as_raw_fd().to_string(),
-            "--xwayland-ready-file",
-        ])
-        .arg(runtime.join("lawn-xwayland.json"));
+    let mut command = compositor_command(bin, &runtime, write.as_raw_fd(), &options);
     configure_child(&mut command, &variables);
     signals.watch_child(&mut command, Some(write.as_raw_fd()));
     let mut child = command.spawn()?;
@@ -440,21 +608,24 @@ fn launch() -> io::Result<ExitCode> {
     result
 }
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    match (args.next(), args.next()) {
-        (Some(help), None) if help == "--help" => {
+    match parse_launcher_args(std::env::args_os().skip(1)) {
+        Ok(LauncherAction::Help) => {
             println!("lawn-session — display-manager entry for the native Lawn Wayland desktop");
+            println!("Usage: lawn-session [--renderer=gles|vulkan] [--drm-device=/dev/dri/cardN]");
+            println!(
+                "EGL/GLES is the default. Vulkan is experimental; only ordinary native sessions are supported."
+            );
             ExitCode::SUCCESS
         }
-        (None, None) => match launch() {
+        Ok(LauncherAction::Launch(options)) => match launch(options) {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("lawn-session: {error}");
                 ExitCode::FAILURE
             }
         },
-        _ => {
-            eprintln!("lawn-session: does not accept compositor or privilege options");
+        Err(error) => {
+            eprintln!("lawn-session: {error}");
             ExitCode::FAILURE
         }
     }
@@ -463,6 +634,192 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(args: &[&str]) -> io::Result<LauncherAction> {
+        parse_launcher_args(args.iter().map(OsString::from))
+    }
+    fn values(command: &Command) -> Vec<OsString> {
+        command.get_args().map(OsStr::to_owned).collect()
+    }
+
+    #[test]
+    fn renderer_is_explicitly_typed_and_default_is_gles() {
+        let default = LauncherAction::Launch(SessionOptions::default());
+        assert_eq!(parse(&[]).unwrap(), default);
+        assert_eq!(parse(&["--renderer=gles"]).unwrap(), default);
+        assert_eq!(parse(&["--renderer", "gles"]).unwrap(), default);
+        assert_eq!(parse(&["--help"]).unwrap(), LauncherAction::Help);
+        let expected = LauncherAction::Launch(SessionOptions {
+            renderer: SessionRenderer::Vulkan,
+            drm_device: Some(PathBuf::from("/dev/dri/card12")),
+        });
+        assert_eq!(
+            parse(&["--renderer=vulkan", "--drm-device=/dev/dri/card12"]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse(&["--drm-device", "/dev/dri/card12", "--renderer", "vulkan"]).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn compiled_renderer_gate_preserves_gles_and_never_silently_falls_back() {
+        assert!(SessionOptions::default().validate_renderer().is_ok());
+        let options = SessionOptions {
+            renderer: SessionRenderer::Vulkan,
+            drm_device: None,
+        };
+        assert_eq!(
+            options.validate_renderer().is_ok(),
+            cfg!(feature = "vulkan")
+        );
+        assert_eq!(options.arguments(), [OsString::from("--renderer=vulkan")]);
+    }
+
+    #[test]
+    fn no_compositor_authority_or_ambiguous_arguments_can_pass_through() {
+        for args in [
+            vec!["--login"],
+            vec!["--no-drm"],
+            vec!["--ready-fd=4"],
+            vec!["--socket", "attacker"],
+            vec!["--xwayland-ready-file=/tmp/forged"],
+            vec!["--capture-client=/tmp/client"],
+            vec!["--clipboard-client=anything"],
+            vec!["--computer-control-client=anything"],
+            vec!["--shell-control-socket=anything"],
+            vec!["--display-config-service=anything"],
+            vec!["--renderer=vulkan", "--"],
+            vec!["--renderer=vulkan", "--renderer=gles"],
+            vec![
+                "--drm-device=/dev/dri/card0",
+                "--drm-device",
+                "/dev/dri/card1",
+            ],
+            vec!["--renderer"],
+            vec!["--renderer="],
+            vec!["--renderer=software"],
+            vec!["--renderer", "--login"],
+            vec!["--drm-device"],
+            vec!["--drm-device", "--login"],
+            vec!["--help", "--renderer=vulkan"],
+            vec!["--renderer=vulkan", "--help"],
+            vec!["gles"],
+        ] {
+            assert!(parse(&args).is_err(), "unexpectedly accepted {args:?}");
+        }
+        use std::os::unix::ffi::OsStringExt;
+        assert!(parse_launcher_args([OsString::from_vec(b"--renderer=\xff".to_vec())]).is_err());
+    }
+
+    #[test]
+    fn only_canonical_primary_drm_nodes_are_selectable_without_accessing_devices() {
+        for value in [
+            "",
+            "card0",
+            "./dev/dri/card0",
+            "/tmp/card0",
+            "/dev/null",
+            "/dev/dri/renderD128",
+            "/dev/dri/controlD64",
+            "/dev/dri/card",
+            "/dev/dri/card00",
+            "/dev/dri/card-1",
+            "/dev/dri/card4294967296",
+            "/dev/dri/by-path/pci-card",
+            "/dev/dri/../card0",
+            "/dev/dri/card0/../card1",
+            "/dev/dri/card0=--login",
+        ] {
+            assert!(parse(&["--drm-device", value]).is_err(), "{value}");
+        }
+        for value in ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card123"] {
+            assert!(parse(&["--drm-device", value]).is_ok(), "{value}");
+        }
+    }
+
+    #[test]
+    fn both_dbus_reexec_routes_and_the_compositor_receive_same_canonical_choices() {
+        let LauncherAction::Launch(options) =
+            parse(&["--drm-device", "/dev/dri/card2", "--renderer", "vulkan"]).unwrap()
+        else {
+            panic!("expected launch options");
+        };
+        let launcher = Path::new("/usr/bin/lawn-session");
+        let runtime = Path::new("/run/user/1000");
+        let typed = [
+            OsString::from("--renderer=vulkan"),
+            OsString::from("--drm-device=/dev/dri/card2"),
+        ];
+        let existing = launcher_reexec(
+            launcher,
+            &options,
+            Some("unix:path=/run/user/1000/bus".into()),
+        );
+        assert_eq!(existing.get_program(), launcher);
+        assert_eq!(values(&existing), typed);
+        assert!(existing.get_envs().any(|(key, value)| {
+            key == "DBUS_SESSION_BUS_ADDRESS"
+                && value == Some(OsStr::new("unix:path=/run/user/1000/bus"))
+        }));
+        let private = launcher_reexec(launcher, &options, None);
+        assert_eq!(private.get_program(), "/usr/bin/dbus-run-session");
+        assert_eq!(
+            values(&private),
+            [
+                OsString::from("--"),
+                launcher.as_os_str().to_owned(),
+                typed[0].clone(),
+                typed[1].clone()
+            ]
+        );
+        // Reparse precisely what the re-exec will receive, not the user argv.
+        assert_eq!(
+            parse_launcher_args(values(&existing)).unwrap(),
+            LauncherAction::Launch(options.clone())
+        );
+        assert_eq!(
+            parse_launcher_args(values(&private).into_iter().skip(2)).unwrap(),
+            LauncherAction::Launch(options.clone())
+        );
+        let compositor = compositor_command(Path::new("/usr/bin"), runtime, 19, &options);
+        assert_eq!(compositor.get_program(), "/usr/bin/lawn-compositor");
+        assert_eq!(
+            values(&compositor),
+            [
+                "--renderer=vulkan",
+                "--drm-device=/dev/dri/card2",
+                "--socket",
+                "lawn-0",
+                "--ready-fd",
+                "19",
+                "--xwayland-ready-file",
+                "/run/user/1000/lawn-xwayland.json"
+            ]
+            .map(OsString::from)
+        );
+        let default = compositor_command(
+            Path::new("/usr/bin"),
+            runtime,
+            20,
+            &SessionOptions::default(),
+        );
+        assert_eq!(
+            values(&default),
+            [
+                "--renderer=gles",
+                "--socket",
+                "lawn-0",
+                "--ready-fd",
+                "20",
+                "--xwayland-ready-file",
+                "/run/user/1000/lawn-xwayland.json"
+            ]
+            .map(OsString::from)
+        );
+    }
+
     #[test]
     fn fixed_session_environment_does_not_inherit_other_display_or_relative_path() {
         let env = session_environment(
