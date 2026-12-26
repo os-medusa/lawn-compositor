@@ -37,6 +37,8 @@ pub mod sync_fence;
 pub mod texture;
 
 #[cfg(feature = "vulkan")]
+pub(crate) mod foreign_storage;
+#[cfg(feature = "vulkan")]
 pub mod vulkan_device;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_image;

@@ -153,7 +153,8 @@ impl VulkanNativeOwner {
         for config in discovery.outputs {
             let target = self.create_target(native, &config, discovery.format, false)?;
             let controller =
-                ScanoutController::new(native.importer.clone(), config.scanout.clone());
+                ScanoutController::new(native.importer.clone(), config.scanout.clone())
+                    .with_foreign_storage_claims(self.device.foreign_storage_claims().clone());
             if !controller.has_primary_plane() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -171,8 +172,11 @@ impl VulkanNativeOwner {
                 native.cursor_device.clone(),
                 config.scanout.crtc_id,
             ));
-            // No shared foreign ownership proof with KMS plane sampling yet.
-            // Native Vulkan composes every client texture on its one queue.
+            // The controllers share exact-object FOREIGN ownership with
+            // the renderer, but that is not sufficient direct-scanout
+            // admission: unrelated exporter aliases and displayed-source
+            // demotion (e.g. capture/lock) still need a safe handoff.
+            // Keep native Vulkan on its actual composited queue until then.
             driver.set_direct_scanout(false);
             heads.push(PreparedNativeHead {
                 output: PreparedNativeSceneOutput::from_target(

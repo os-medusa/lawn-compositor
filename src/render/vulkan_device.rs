@@ -5,17 +5,12 @@
 //! images, and synchronization in this backend belong to one logical device.
 //! The offscreen constructor is not a native DRM-device fallback.
 #![allow(unsafe_code)]
+use super::foreign_storage::ForeignStorageClaims;
+pub(crate) use super::foreign_storage::{ForeignStorageClaim, ForeignStorageKey};
 use ash::vk;
 use lawn_toolkit::base::signal::Signal;
 use smithay::backend::vulkan::{Instance, PhysicalDevice, version::Version};
-use std::{
-    any::Any,
-    cell::{Cell, RefCell},
-    collections::HashSet,
-    ffi::CStr,
-    fmt,
-    rc::Rc,
-};
+use std::{any::Any, cell::Cell, ffi::CStr, fmt, rc::Rc};
 
 #[derive(Clone, Debug)]
 pub enum VulkanError {
@@ -47,58 +42,6 @@ impl From<vk::Result> for VulkanError {
     }
 }
 pub type Result<T> = std::result::Result<T, VulkanError>;
-
-/// Exact kernel inode identity for a validated single-plane DMA-BUF. The
-/// importer rejects non-DMA-BUF descriptors before such a key can be used.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct ForeignStorageKey {
-    device: u64,
-    inode: u64,
-}
-impl ForeignStorageKey {
-    pub(crate) fn from_fd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Self> {
-        let stat =
-            rustix::fs::fstat(fd).map_err(|_| VulkanError::Invalid("DMA-BUF storage identity"))?;
-        if stat.st_ino == 0 {
-            return Err(VulkanError::Invalid("DMA-BUF has no storage inode"));
-        }
-        Ok(Self {
-            device: stat.st_dev,
-            inode: stat.st_ino,
-        })
-    }
-}
-/// Exclusive storage gate for this one native logical device and all its
-/// output renderers. Never release by frame serial or request alone; keep a
-/// claim in the actual submission through positive VkFence completion. Initial
-/// native integration must additionally exclude KMS/direct/capture access and
-/// multiple native logical devices until a shared authority spans them.
-#[derive(Default)]
-struct ForeignStorageClaims {
-    active: RefCell<HashSet<ForeignStorageKey>>,
-}
-impl ForeignStorageClaims {
-    fn acquire(self: &Rc<Self>, key: ForeignStorageKey) -> Result<ForeignStorageClaim> {
-        if !self.active.borrow_mut().insert(key) {
-            return Err(VulkanError::NotReady(
-                "foreign storage still exclusively owned",
-            ));
-        }
-        Ok(ForeignStorageClaim {
-            owner: self.clone(),
-            key,
-        })
-    }
-}
-pub(crate) struct ForeignStorageClaim {
-    owner: Rc<ForeignStorageClaims>,
-    key: ForeignStorageKey,
-}
-impl Drop for ForeignStorageClaim {
-    fn drop(&mut self) {
-        self.owner.active.borrow_mut().remove(&self.key);
-    }
-}
 
 /// Device-wide CPU staging charge across all outputs, copied surfaces and
 /// compositor-owned textures. Unused/hidden surfaces must not accumulate
@@ -318,6 +261,9 @@ impl VulkanDevice {
         }
         self.foreign_storage.acquire(key)
     }
+    pub(crate) fn foreign_storage_claims(&self) -> &Rc<ForeignStorageClaims> {
+        &self.foreign_storage
+    }
     pub fn physical(&self) -> &PhysicalDevice {
         &self.physical
     }
@@ -344,6 +290,7 @@ impl VulkanDevice {
     }
     pub fn poison(&self) {
         if !self.poisoned.replace(true) {
+            self.foreign_storage.withdraw();
             self.poisoned_signal.emit(());
         }
     }
@@ -624,9 +571,22 @@ mod foreign_storage_tests {
         let device = VulkanDevice::open_offscreen().expect("actual Vulkan device");
         let released = Rc::new(Cell::new(false));
         let storage = Rc::new(DropProbe(released.clone()));
+        use crate::render::{foreign_storage::ForeignPlaneRoute, scanout::ScanoutDeviceId};
+        use std::os::fd::AsFd;
+        // Actual GPU command retention uses the same shared arbiter that
+        // installed native KMS controllers consult. A memfd supplies only
+        // kernel-object identity, never a real foreign Vulkan image/KMS FB.
+        let fd = rustix::fs::memfd_create("shared-storage-queue", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
+        assert!(ForeignStorageKey::validated_dma_buf(fd.as_fd()).is_err());
+        let route = ForeignPlaneRoute::new(ScanoutDeviceId::new(), 7);
+        let claims = device.foreign_storage_claims().clone();
+        let graphics = device.claim_foreign_storage(key).unwrap();
+        assert!(claims.acquire_plane(key, route).is_err());
         let command = device.command().unwrap();
         let mut owner = command
-            .submit(vec![storage.clone() as Rc<dyn Any>])
+            .submit(vec![storage.clone() as Rc<dyn Any>, Rc::new(graphics)])
             .unwrap();
         drop(storage);
         let revoked = owner.proof();
@@ -637,8 +597,13 @@ mod foreign_storage_tests {
         assert!(reader.wait(5_000_000_000).unwrap(), "exact GPU proof");
         assert!(owner.poll().unwrap());
         assert!(!released.get(), "proof reader cannot retire owner storage");
+        assert!(claims.acquire_plane(key, route).is_err());
         drop(owner);
         assert!(released.get(), "actual owner retirement after proof");
+        let plane = claims.acquire_plane(key, route).unwrap();
+        assert!(device.claim_foreign_storage(key).is_err());
+        drop(plane);
+        assert!(device.claim_foreign_storage(key).is_ok());
         assert!(
             reader.poll().unwrap(),
             "proved fence survives independent reader"
@@ -664,13 +629,26 @@ mod foreign_storage_tests {
         ));
         assert!(device.is_poisoned());
         assert!(matches!(device.command(), Err(VulkanError::Poisoned)));
+        let key = ForeignStorageKey {
+            device: 3,
+            inode: 8,
+        };
         assert!(matches!(
-            device.claim_foreign_storage(ForeignStorageKey {
-                device: 3,
-                inode: 8
-            }),
+            device.claim_foreign_storage(key),
             Err(VulkanError::Poisoned)
         ));
+        // The same device's actual poison edge also closes future native
+        // KMS admissions, not merely Vulkan command/sampling setup.
+        let route = super::super::foreign_storage::ForeignPlaneRoute::new(
+            super::super::scanout::ScanoutDeviceId::new(),
+            1,
+        );
+        assert!(
+            device
+                .foreign_storage_claims()
+                .acquire_plane(key, route)
+                .is_err()
+        );
     }
     #[test]
     fn descriptor_alias_identity_is_kernel_storage_not_raw_fd_number() {

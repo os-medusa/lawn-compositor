@@ -127,7 +127,11 @@ impl SubmittedFrame {
                 // callbacks ran. Actual scanout now owns its own claim.
                 buffer.on_scanout_acquired();
             }
-            content.reservation.take();
+            let prepared = content.reservation.take();
+            // Legacy presentation reservations are dropped as before. A
+            // native client plane carries its *existing* arbiter claim alone
+            // across queue/commit/display/quarantine, without a claim gap.
+            content.reservation = prepared.as_ref().and_then(|r| r.accepted_receipt());
         }
         Self {
             frame,
@@ -479,5 +483,114 @@ mod tests {
         assert_eq!(drops.get(), 2);
         replacement.confirm_route_dark();
         assert_eq!(drops.get(), 4);
+    }
+
+    #[cfg(feature = "vulkan")]
+    mod foreign_storage_tests {
+        use super::*;
+        use crate::{
+            backend::drm::scanout_controller::PlaneReservation,
+            render::foreign_storage::{ForeignPlaneRoute, ForeignStorageClaims, ForeignStorageKey},
+        };
+        use std::os::fd::{AsFd, OwnedFd};
+
+        fn storage_keys() -> ([OwnedFd; 4], [ForeignStorageKey; 4]) {
+            // Live kernel identity receipts, not native DMA-BUF admission.
+            // Keep all descriptors alive through every modeled KMS owner.
+            let fds = std::array::from_fn(|_| {
+                rustix::fs::memfd_create("native-plane", rustix::fs::MemfdFlags::CLOEXEC).unwrap()
+            });
+            let keys = std::array::from_fn(|i| ForeignStorageKey::from_fd(fds[i].as_fd()).unwrap());
+            (fds, keys)
+        }
+        fn frame(
+            number: u64,
+            owner: &Rc<ForeignStorageClaims>,
+            key: ForeignStorageKey,
+            route: ForeignPlaneRoute,
+        ) -> SubmittedFrame {
+            let claim = owner.acquire_plane(key, route).unwrap();
+            let plane = PlaneContent {
+                reservation: Some(PlaneReservation::test_foreign_receipt(claim)),
+                ..Default::default()
+            };
+            let accepted = SubmittedFrame::accepted(
+                number,
+                vec![plane],
+                PresentationSubmission::default(),
+                None,
+                false,
+            );
+            // The real Accepted path strips provisional presentation state,
+            // but retains the same native claim for actual KMS storage.
+            assert!(accepted.planes()[0].prepared_presentation().is_none());
+            assert!(accepted.planes()[0].reservation.is_some());
+            assert!(owner.acquire(key).is_err());
+            accepted
+        }
+
+        #[test]
+        fn native_foreign_plane_receipts_follow_queue_and_matching_replacement() {
+            let (_fds, keys) = storage_keys();
+            let owner = Rc::new(ForeignStorageClaims::default());
+            let device = ScanoutDeviceId::new();
+            let route = ForeignPlaneRoute::new(device, 7);
+            let mut ledger = OutputFrames::for_route(device, 7);
+            ledger.modeset_committed(frame(1, &owner, keys[0], route));
+            // Same displayed A cannot be sampled to compose its own
+            // replacement. Do not make this a new retry/timeout path yet.
+            assert!(owner.acquire(keys[0]).is_err());
+            assert!(owner.acquire_plane(keys[0], route).is_err());
+            assert!(owner.acquire(keys[1]).is_ok());
+            ledger.committed(frame(2, &owner, keys[1], route), SyncFence::default());
+            ledger.queue(frame(3, &owner, keys[2], route));
+            assert!(owner.acquire(keys[2]).is_err());
+            assert_eq!(ledger.queue(frame(4, &owner, keys[3], route)), Some(3));
+            assert!(owner.acquire(keys[2]).is_ok());
+            assert!(owner.acquire(keys[3]).is_err());
+            assert_eq!(ledger.discard_queued(), Some(4));
+            assert!(owner.acquire(keys[3]).is_ok());
+            assert!(!ledger.advance_scanout(99));
+            assert!(owner.acquire(keys[0]).is_err());
+            assert!(owner.acquire(keys[1]).is_err());
+            assert!(ledger.advance_scanout(2)); // matching replacement proof
+            assert!(owner.acquire(keys[0]).is_ok());
+            assert!(owner.acquire(keys[1]).is_err()); // new current is still read
+            ledger.release_scanout_buffers(); // separately confirmed retirement
+            assert!(owner.acquire(keys[1]).is_ok());
+        }
+
+        #[test]
+        fn unknown_native_foreign_plane_receipts_require_exact_confirmed_dark_route() {
+            let (_fds, keys) = storage_keys();
+            let owner = Rc::new(ForeignStorageClaims::default());
+            let device = ScanoutDeviceId::new();
+            let route = ForeignPlaneRoute::new(device, 7);
+            {
+                let mut ledger = OutputFrames::for_route(device, 7);
+                ledger.modeset_committed(frame(1, &owner, keys[0], route));
+                ledger.committed(frame(2, &owner, keys[1], route), SyncFence::default());
+                ledger.queue(frame(3, &owner, keys[2], route));
+            }
+            // Drop of uncommitted queue is proof only that it never issued.
+            assert!(owner.acquire(keys[2]).is_ok());
+            assert!(owner.acquire(keys[0]).is_err());
+            assert!(owner.acquire(keys[1]).is_err());
+            OutputFrames::for_route(device, 8).confirm_route_dark();
+            OutputFrames::for_route(ScanoutDeviceId::new(), 7).confirm_route_dark();
+            assert!(owner.acquire(keys[0]).is_err());
+            assert!(owner.acquire(keys[1]).is_err());
+            let mut replacement = OutputFrames::for_route(device, 7);
+            replacement.modeset_committed(frame(4, &owner, keys[3], route));
+            // An unrelated replacement may not have removed all orphaned
+            // old planes. Do not release their claims on adoption alone.
+            assert!(owner.acquire(keys[0]).is_err());
+            assert!(owner.acquire(keys[1]).is_err());
+            replacement.release_scanout_buffers();
+            assert!(owner.acquire(keys[3]).is_ok());
+            replacement.confirm_route_dark();
+            assert!(owner.acquire(keys[0]).is_ok());
+            assert!(owner.acquire(keys[1]).is_ok());
+        }
     }
 }
