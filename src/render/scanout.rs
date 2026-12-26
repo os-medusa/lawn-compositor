@@ -17,7 +17,7 @@ use std::{
 
 /// Stable identity for the lifetime of a native importer, rather than a raw
 /// device pointer which could be reused by a new device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScanoutDeviceId(u64);
 
 impl ScanoutDeviceId {

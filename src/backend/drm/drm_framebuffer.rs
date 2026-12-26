@@ -70,6 +70,26 @@ impl Importer {
     }
 }
 
+/// Positive identity from this exact importer-owned PRIME handle. Clone
+/// the existing guard, never import the fd again or manufacture a handle
+/// from a framebuffer number. The guard prevents kernel handle reuse while
+/// a provisional/accepted/unknown native plane owns this alias.
+#[cfg(feature = "vulkan")]
+#[derive(Clone)]
+pub(super) struct NativeGemAlias {
+    key: crate::render::foreign_storage::ForeignGemKey,
+    handle: Rc<GemHandle>,
+}
+#[cfg(feature = "vulkan")]
+impl NativeGemAlias {
+    pub(super) fn key(&self) -> crate::render::foreign_storage::ForeignGemKey {
+        self.key
+    }
+    pub(super) fn same_receipt(&self, other: &Self) -> bool {
+        self.key == other.key && Rc::ptr_eq(&self.handle, &other.handle)
+    }
+}
+
 /// KMS framebuffer is dropped before the last GEM handle; the device lives
 /// as long as any cached framebuffer or GEM handle references it.
 pub struct DrmFramebuffer {
@@ -89,6 +109,26 @@ impl DrmFramebuffer {
     }
     pub fn is_dumb(&self) -> bool {
         self.dumb.is_some()
+    }
+    #[cfg(feature = "vulkan")]
+    fn native_gem_alias(&self) -> Option<NativeGemAlias> {
+        // Only the exact unshared single-memory-plane native import owns
+        // this PRIME handle. Mesa shared GBM, dumb and multi-plane storage
+        // keep their existing paths and are not this identity proof.
+        let [handle] = self._handles.as_slice() else {
+            return None;
+        };
+        if self._shared_bo.is_some()
+            || self.dumb.is_some()
+            || !Rc::ptr_eq(&handle.owner, &self.owner)
+        {
+            return None;
+        }
+        let key = crate::render::foreign_storage::ForeignGemKey::new(self.owner.id, handle.handle)?;
+        Some(NativeGemAlias {
+            key,
+            handle: handle.clone(),
+        })
     }
     /// Refill only after the previous scanout using this buffer is retired.
     pub fn fill(&mut self, pixels: &[u8], stride: u32) -> bool {
@@ -401,6 +441,21 @@ impl DrmFramebufferImporter {
         let fb = self.from_pixels(size, pixels, stride, format)?;
         Some((fb.info(), Some(fb)))
     }
+    /// Consult only the previously resolved framebuffer cache on this exact
+    /// DRM file. This is read-only and performs no PRIME/AddFB2 ioctl.
+    #[cfg(feature = "vulkan")]
+    pub(super) fn cached_native_gem_alias(
+        &self,
+        buffer: &dyn ScanoutBuffer,
+        expected: FramebufferInfo,
+    ) -> Option<NativeGemAlias> {
+        let import = buffer.scanout_imports().scanout_import(self.device_id())?;
+        let framebuffer = import.downcast_ref::<DrmFramebuffer>()?;
+        if framebuffer.info() != expected || !Rc::ptr_eq(&framebuffer.owner, &self.0) {
+            return None;
+        }
+        framebuffer.native_gem_alias()
+    }
     /// Source ScanoutController::framebufferFor: failed imports are cached
     /// as well as successful ones, and never disturb the renderer import.
     pub fn framebuffer_for(&self, buffer: &dyn ScanoutBuffer) -> Option<FramebufferInfo> {
@@ -423,5 +478,185 @@ impl DrmFramebufferImporter {
             result.map(|fb| Box::new(fb) as Box<dyn ScanoutImport>),
         );
         info
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod foreign_storage_alias_tests {
+    use super::*;
+    use crate::{
+        backend::drm::{
+            scanout_controller::{PlaneContent, PlaneReservation},
+            submitted_frame::{OutputFrames, SubmittedFrame},
+        },
+        render::{
+            dmabuf::DmaBufPlane,
+            foreign_storage::{ForeignPlaneRoute, ForeignStorageClaims, ForeignStorageKey},
+            presentation::PresentationSubmission,
+            scanout::ScanoutImports,
+        },
+    };
+    use smithay::backend::allocator::Modifier;
+    use std::os::fd::AsFd;
+
+    #[derive(Default)]
+    struct AliasDevice {
+        primes: Cell<u32>,
+        adds: Cell<u32>,
+        removes: Cell<u32>,
+        closes: Cell<u32>,
+    }
+    impl DrmFramebufferDevice for AliasDevice {
+        fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
+            self.primes.set(self.primes.get() + 1);
+            // Controlled kernel response: two distinct DMA-BUF object
+            // identities can resolve to the same GEM handle on this file.
+            Some(42)
+        }
+        fn close_handle(&self, handle: u32) -> bool {
+            assert_eq!(handle, 42);
+            self.closes.set(self.closes.get() + 1);
+            true
+        }
+        fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32> {
+            assert_eq!(params.plane_count, 1);
+            assert_eq!(params.handles[0], 42);
+            self.adds.set(self.adds.get() + 1);
+            Some(100 + self.adds.get())
+        }
+        fn remove_framebuffer(&self, _: u32) -> bool {
+            self.removes.set(self.removes.get() + 1);
+            true
+        }
+    }
+
+    struct Client {
+        attrs: DmaBufAttributes,
+        imports: ScanoutImports,
+    }
+    impl ScanoutBuffer for Client {
+        fn scanout_attributes(&self) -> &DmaBufAttributes {
+            &self.attrs
+        }
+        fn scanout_imports(&self) -> &ScanoutImports {
+            &self.imports
+        }
+    }
+    fn client(name: &str) -> (Client, ForeignStorageKey) {
+        let fd = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&fd, 4).unwrap();
+        let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
+        // Actual inode witness only. The controlled importer response does
+        // not make memfd a valid native DMA-BUF or enable native promotion.
+        assert!(ForeignStorageKey::validated_dma_buf(fd.as_fd()).is_err());
+        (
+            Client {
+                attrs: DmaBufAttributes::new(
+                    Size::new(1, 1),
+                    Fourcc::Xrgb8888 as u32,
+                    u64::from(Modifier::Linear),
+                    false,
+                    vec![DmaBufPlane {
+                        fd,
+                        offset: 0,
+                        stride: 4,
+                    }],
+                ),
+                imports: ScanoutImports::default(),
+            },
+            key,
+        )
+    }
+
+    #[test]
+    fn native_gem_alias_receipt_uses_cached_prime_handle_and_survives_kms_retirement() {
+        let device = Rc::new(AliasDevice::default());
+        let importer = DrmFramebufferImporter::new(device.clone());
+        let (a, inode_a) = client("alias-a");
+        let (b, inode_b) = client("alias-b");
+        assert_ne!(inode_a, inode_b);
+
+        let fb_a = importer.framebuffer_for(&a).unwrap();
+        let fb_b = importer.framebuffer_for(&b).unwrap();
+        assert_ne!(fb_a.id, fb_b.id);
+        let alias_a = importer.cached_native_gem_alias(&a, fb_a).unwrap();
+        let alias_b = importer.cached_native_gem_alias(&b, fb_b).unwrap();
+        assert!(alias_a.same_receipt(&alias_b));
+        let gem = alias_a.key();
+        assert_eq!(gem, alias_b.key());
+        assert!(importer.cached_native_gem_alias(&a, fb_b).is_none());
+        assert!(
+            DrmFramebufferImporter::new(Rc::new(AliasDevice::default()))
+                .cached_native_gem_alias(&a, fb_a)
+                .is_none()
+        );
+        assert_eq!(device.primes.get(), 2);
+        assert_eq!(device.adds.get(), 2);
+
+        let claims = Rc::new(ForeignStorageClaims::default());
+        let route_a = ForeignPlaneRoute::new(importer.device_id(), 7);
+        let route_b = ForeignPlaneRoute::new(importer.device_id(), 8);
+        let mut claim_a = claims.acquire_plane(inode_a, route_a).unwrap();
+        claim_a.bind_gem(gem).unwrap();
+        assert!(claim_a.matches(&claims, inode_a, route_a, Some(gem)));
+        assert!(!claim_a.matches(&claims, inode_a, route_a, None));
+        let mut claim_b = claims.acquire_plane(inode_b, route_b).unwrap();
+        // Same positive GEM alias excludes a competing plane across CRTCs
+        // even when its DMA-BUF inode was distinct. Failed extension keeps
+        // the exact provisional inode reservation until normal rollback.
+        assert!(claim_b.bind_gem(alias_b.key()).is_err());
+        assert!(claim_b.matches(&claims, inode_b, route_b, None));
+        assert!(claims.acquire(inode_b).is_err());
+        drop(claim_b);
+        let mut wrong = claims
+            .acquire_plane(inode_b, ForeignPlaneRoute::new(ScanoutDeviceId::new(), 7))
+            .unwrap();
+        assert!(wrong.bind_gem(gem).is_err());
+        drop(wrong);
+
+        let frame = SubmittedFrame::accepted(
+            1,
+            vec![PlaneContent {
+                reservation: Some(PlaneReservation::test_foreign_gem_receipt(claim_a, alias_a)),
+                ..Default::default()
+            }],
+            PresentationSubmission::default(),
+            None,
+            false,
+        );
+        let mut ledger = OutputFrames::for_route(importer.device_id(), 7);
+        ledger.modeset_committed(frame);
+        // Model a confirmed native KMS owner. Removing either cached FB
+        // and every external alias reference cannot close/reuse its handle
+        // while this exact accepted plane receipt is retained.
+        drop(a);
+        drop(b);
+        drop(alias_b);
+        assert_eq!(device.removes.get(), 2);
+        assert_eq!(device.closes.get(), 0);
+        let mut retry = claims.acquire_plane(inode_b, route_b).unwrap();
+        assert!(retry.bind_gem(gem).is_err());
+        drop(retry);
+        assert!(claims.acquire(inode_a).is_err());
+        ledger.release_scanout_buffers();
+        assert_eq!(device.closes.get(), 1);
+        assert!(claims.acquire(inode_a).is_ok());
+        // No alias-only GPU admission is asserted. GPU canonicalization
+        // must bind its own actual GEM receipt before promotion can qualify.
+        assert_eq!(device.primes.get(), 2);
+        // A new actual mocked import may reuse this handle number only
+        // after the previous receipt closes. The old GEM index is gone.
+        let (next, inode_next) = client("alias-reused");
+        let next_fb = importer.framebuffer_for(&next).unwrap();
+        let next_gem = importer.cached_native_gem_alias(&next, next_fb).unwrap();
+        assert_eq!(next_gem.key(), gem);
+        let mut next_claim = claims.acquire_plane(inode_next, route_b).unwrap();
+        next_claim.bind_gem(next_gem.key()).unwrap();
+        assert!(next_claim.matches(&claims, inode_next, route_b, Some(next_gem.key())));
+        drop(next_claim);
+        drop(next_gem);
+        drop(next);
+        assert_eq!(device.closes.get(), 2);
+        assert_eq!(device.primes.get(), 3);
     }
 }

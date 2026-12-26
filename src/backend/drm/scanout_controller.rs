@@ -14,6 +14,8 @@
 //! Original hardware plane validation, not a replacement compositor.
 //! Native commit and active-plane state; TEST_ONLY never changes the display.
 //! Native CRTC color transform and driver rejection fallback.
+#[cfg(feature = "vulkan")]
+use super::drm_framebuffer::{FramebufferInfo, NativeGemAlias};
 use super::{
     drm_device_api::{AtomicCommitRequest, AtomicRequest, AtomicTestRequest},
     drm_framebuffer::{DrmFramebufferImporter, PropertyBlob},
@@ -65,6 +67,8 @@ pub struct PlaneReservation {
     foreign_storage: Option<Rc<ForeignPlaneClaim>>,
     #[cfg(feature = "vulkan")]
     foreign_source: Option<Weak<dyn SurfaceBuffer>>,
+    #[cfg(feature = "vulkan")]
+    foreign_gem: Option<NativeGemAlias>,
 }
 impl PlaneReservation {
     fn reserve(candidate: &OverlayCandidate) -> Self {
@@ -84,15 +88,18 @@ impl PlaneReservation {
             foreign_storage: None,
             #[cfg(feature = "vulkan")]
             foreign_source: None,
+            #[cfg(feature = "vulkan")]
+            foreign_gem: None,
         }
     }
     #[cfg(feature = "vulkan")]
-    fn with_foreign_storage(mut self, claim: ForeignPlaneClaim) -> Self {
+    fn with_foreign_storage(mut self, claim: ForeignPlaneClaim, gem: NativeGemAlias) -> Self {
         // Inode identity excludes exact-object concurrent GPU access, but
         // cannot authenticate a substitute wl_buffer/acquire descriptor.
         // Retain the exact source identity without a second scanout count.
         self.foreign_source = self.buffer.as_ref().map(Rc::downgrade);
         self.foreign_storage = Some(Rc::new(claim));
+        self.foreign_gem = Some(gem);
         self
     }
     /// Accepted native planes retain only their exact existing arbiter
@@ -106,6 +113,7 @@ impl PlaneReservation {
                 presentation: None,
                 foreign_storage: Some(claim.clone()),
                 foreign_source: self.foreign_source.clone(),
+                foreign_gem: self.foreign_gem.clone(),
             }));
         }
         None
@@ -120,6 +128,22 @@ impl PlaneReservation {
             // This fixture owns a kernel identity only, never actual native
             // source admission. It cannot satisfy foreign_plane_ready.
             foreign_source: None,
+            foreign_gem: None,
+        })
+    }
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(super) fn test_foreign_gem_receipt(
+        claim: ForeignPlaneClaim,
+        gem: NativeGemAlias,
+    ) -> Rc<Self> {
+        // Controlled resolved importer/ledger fixture, not real DMA-BUF
+        // admission. No native source so it still cannot commit a plane.
+        Rc::new(Self {
+            buffer: None,
+            presentation: None,
+            foreign_storage: Some(Rc::new(claim)),
+            foreign_source: None,
+            foreign_gem: Some(gem),
         })
     }
 }
@@ -290,8 +314,6 @@ impl ScanoutController {
     }
     #[cfg(feature = "vulkan")]
     fn foreign_plane_ready(&self, plane: &PlaneContent, claims: &Rc<ForeignStorageClaims>) -> bool {
-        use super::drm_framebuffer::DrmFramebuffer;
-
         let Some(source) = plane.buffer.as_ref() else {
             return false;
         };
@@ -312,31 +334,31 @@ impl ScanoutController {
             .as_ref()
             .and_then(Weak::upgrade)
             .is_some_and(|original| Rc::ptr_eq(&original, source))
-            || !reservation
-                .foreign_storage
-                .as_ref()
-                .is_some_and(|claim| claim.matches(claims, key, self.foreign_plane_route()))
         {
             return false;
         }
-        // Revalidate the actual previously imported framebuffer in this
-        // exact device cache. A substituted framebuffer ID or descriptor
-        // cannot acquire authority from an unrelated provisional claim.
-        // Never PRIME-import a replacement at the commit boundary.
-        let cached = scanout
-            .scanout_imports()
-            .scanout_import(self.importer.device_id())
-            .and_then(|import| {
-                import
-                    .downcast_ref::<DrmFramebuffer>()
-                    .map(DrmFramebuffer::info)
-            });
-        cached.is_some_and(|fb| {
-            fb.id == plane.framebuffer_id
-                && fb.size == attrs.size()
-                && fb.format == plane.format
-                && fb.modifier == plane.modifier
-        }) && attrs.format() == plane.format
+        // Revalidate both the exact cached framebuffer and the still-pinned
+        // per-file GEM receipt. A raw handle number or alternate import
+        // cannot supply permission by itself. Never PRIME-import here.
+        let Some(gem) = reservation.foreign_gem.as_ref() else {
+            return false;
+        };
+        let Some(cached) = self.importer.cached_native_gem_alias(
+            scanout,
+            FramebufferInfo {
+                id: plane.framebuffer_id,
+                size: attrs.size(),
+                format: plane.format,
+                modifier: plane.modifier,
+            },
+        ) else {
+            return false;
+        };
+        gem.same_receipt(&cached)
+            && reservation.foreign_storage.as_ref().is_some_and(|claim| {
+                claim.matches(claims, key, self.foreign_plane_route(), Some(cached.key()))
+            })
+            && attrs.format() == plane.format
             && attrs.modifier() == plane.modifier
             && self
                 .plane_by_id(plane.plane_id)
@@ -424,7 +446,7 @@ impl ScanoutController {
         };
         let reservation = PlaneReservation::reserve(candidate);
         #[cfg(feature = "vulkan")]
-        let reservation = if let Some(claims) = &self.foreign_storage {
+        let foreign_claim = if let Some(claims) = &self.foreign_storage {
             let attrs = buffer.scanout_attributes();
             let key = Self::foreign_plane_key(attrs)?;
             // Pin the shared storage before PRIME/TEST_ONLY and before any
@@ -437,14 +459,26 @@ impl ScanoutController {
             {
                 return None;
             }
-            reservation.with_foreign_storage(claim)
+            Some(claim)
         } else {
-            reservation
+            None
         };
         let previous = self.importer.import_failures();
         let imported = self.importer.framebuffer_for(buffer);
         self.import_failures += self.importer.import_failures() - previous;
         let fb = imported?;
+        #[cfg(feature = "vulkan")]
+        let reservation = if let Some(mut claim) = foreign_claim {
+            // The inode claim was held during import. Before test/actual
+            // KMS admission, bind the same arbiter lease to the existing
+            // cached GEM guard as one atomic alias extension. No second
+            // PRIME call or separate storage ledger; conflict falls back.
+            let gem = self.importer.cached_native_gem_alias(buffer, fb)?;
+            claim.bind_gem(gem.key()).ok()?;
+            reservation.with_foreign_storage(claim, gem)
+        } else {
+            reservation
+        };
         Some(PlaneContent {
             plane_id: 0,
             framebuffer_id: fb.id,

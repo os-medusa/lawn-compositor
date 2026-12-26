@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! One conservative access arbiter for a native Vulkan device and its KMS
 //! controllers. This is an ownership prerequisite, NOT direct-scanout
-//! admission. Alias coverage beyond a validated DMA-BUF inode and safe
-//! displayed-source demotion still need qualification before enabling planes.
+//! admission. The native KMS side adds positive same-file GEM alias
+//! identity to the same arbiter. GPU alias canonicalization, coverage of
+//! distinct exporter objects and displayed-source demotion still need
+//! qualification before enabling planes.
 use super::{
     scanout::ScanoutDeviceId,
     vulkan_device::{Result, VulkanError},
@@ -12,6 +14,7 @@ use super::{
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, hash_map::Entry},
+    num::NonZeroU32,
     os::fd::BorrowedFd,
     rc::Rc,
 };
@@ -45,6 +48,30 @@ impl ForeignStorageKey {
     }
 }
 
+/// Positive alias identity obtained from the existing per-file PRIME
+/// cache. The caller must pin that exact GEM handle receipt for the whole
+/// claim. Different handles or importer lifetimes do not prove disjoint
+/// physical storage across arbitrary DMA-BUF exporters.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ForeignGemKey {
+    device: ScanoutDeviceId,
+    handle: NonZeroU32,
+}
+impl ForeignGemKey {
+    pub(crate) fn new(device: ScanoutDeviceId, handle: u32) -> Option<Self> {
+        Some(Self {
+            device,
+            handle: NonZeroU32::new(handle)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum StorageIdentity {
+    DmaBuf(ForeignStorageKey),
+    Gem(ForeignGemKey),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ForeignPlaneRoute {
     device: ScanoutDeviceId,
@@ -67,7 +94,7 @@ enum Access {
 /// readers, or speculate that a displayed image can be demoted immediately.
 #[derive(Default)]
 pub(crate) struct ForeignStorageClaims {
-    active: RefCell<HashMap<ForeignStorageKey, Access>>,
+    active: RefCell<HashMap<StorageIdentity, Access>>,
     withdrawn: Cell<bool>,
 }
 impl ForeignStorageClaims {
@@ -75,7 +102,7 @@ impl ForeignStorageClaims {
         if self.withdrawn.get() {
             return Err(VulkanError::Invalid("foreign storage owner withdrawn"));
         }
-        match self.active.borrow_mut().entry(key) {
+        match self.active.borrow_mut().entry(StorageIdentity::DmaBuf(key)) {
             Entry::Occupied(_) => {
                 return Err(VulkanError::NotReady(
                     "foreign storage still exclusively owned",
@@ -88,6 +115,7 @@ impl ForeignStorageClaims {
         Ok(StorageLease {
             owner: self.clone(),
             key,
+            gem: None,
             access,
         })
     }
@@ -116,14 +144,21 @@ impl ForeignStorageClaims {
 struct StorageLease {
     owner: Rc<ForeignStorageClaims>,
     key: ForeignStorageKey,
+    gem: Option<ForeignGemKey>,
     access: Access,
 }
 impl Drop for StorageLease {
     fn drop(&mut self) {
-        // Non-cloneable underlying lease; only its lifetime owner can remove
-        // this entry. Rc clones of an outer receipt never create another read.
-        let removed = self.owner.active.borrow_mut().remove(&self.key);
+        // The same non-cloneable lease owns both indices. Removing one
+        // cannot return an alias to another owner before the other index
+        // is removed, and an outer Rc clone never creates another access.
+        let mut active = self.owner.active.borrow_mut();
+        let removed = active.remove(&StorageIdentity::DmaBuf(self.key));
         debug_assert_eq!(removed, Some(self.access));
+        if let Some(gem) = self.gem {
+            let removed = active.remove(&StorageIdentity::Gem(gem));
+            debug_assert_eq!(removed, Some(self.access));
+        }
     }
 }
 
@@ -134,6 +169,39 @@ pub(crate) struct ForeignPlaneClaim {
     lease: StorageLease,
 }
 impl ForeignPlaneClaim {
+    /// Extend the exact provisional inode reservation with a positive,
+    /// pinned same-file GEM identity discovered by PRIME import. Nothing
+    /// may reach TEST_ONLY or real KMS before both indices are owned. A
+    /// conflict leaves the original inode claim intact for normal rollback.
+    pub(crate) fn bind_gem(&mut self, gem: ForeignGemKey) -> Result<()> {
+        let Access::Plane(route) = self.lease.access else {
+            return Err(VulkanError::Invalid("foreign plane claim access"));
+        };
+        if gem.device != route.device || self.lease.owner.withdrawn.get() {
+            return Err(VulkanError::Invalid("foreign GEM alias owner"));
+        }
+        if let Some(existing) = self.lease.gem {
+            return if existing == gem {
+                Ok(())
+            } else {
+                Err(VulkanError::Invalid("foreign GEM alias changed"))
+            };
+        }
+        let mut active = self.lease.owner.active.borrow_mut();
+        if active.get(&StorageIdentity::DmaBuf(self.lease.key)) != Some(&self.lease.access) {
+            return Err(VulkanError::Invalid("missing provisional foreign claim"));
+        }
+        match active.entry(StorageIdentity::Gem(gem)) {
+            Entry::Occupied(_) => {
+                return Err(VulkanError::NotReady("foreign GEM alias still owned"));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(self.lease.access);
+            }
+        }
+        self.lease.gem = Some(gem);
+        Ok(())
+    }
     /// Revalidation at the real (including queued) commit, not permission
     /// merely because this framebuffer passed TEST_ONLY.
     pub(crate) fn matches(
@@ -141,11 +209,20 @@ impl ForeignPlaneClaim {
         owner: &Rc<ForeignStorageClaims>,
         key: ForeignStorageKey,
         route: ForeignPlaneRoute,
+        gem: Option<ForeignGemKey>,
     ) -> bool {
-        Rc::ptr_eq(&self.lease.owner, owner)
-            && !owner.withdrawn.get()
-            && self.lease.key == key
-            && self.lease.access == Access::Plane(route)
+        let access = Access::Plane(route);
+        if !Rc::ptr_eq(&self.lease.owner, owner)
+            || owner.withdrawn.get()
+            || self.lease.key != key
+            || self.lease.gem != gem
+            || self.lease.access != access
+        {
+            return false;
+        }
+        let active = owner.active.borrow();
+        active.get(&StorageIdentity::DmaBuf(key)) == Some(&access)
+            && gem.is_none_or(|gem| active.get(&StorageIdentity::Gem(gem)) == Some(&access))
     }
 }
 
@@ -178,10 +255,10 @@ mod tests {
         drop(graphics);
         let plane = Rc::new(owner.acquire_plane(alias, a).unwrap());
         let pending = plane.clone();
-        assert!(plane.matches(&owner, key, a));
-        assert!(!plane.matches(&owner, key, b));
-        assert!(!plane.matches(&owner, other, a));
-        assert!(!plane.matches(&Rc::default(), key, a));
+        assert!(plane.matches(&owner, key, a, None));
+        assert!(!plane.matches(&owner, key, b, None));
+        assert!(!plane.matches(&owner, other, a, None));
+        assert!(!plane.matches(&Rc::default(), key, a, None));
         assert!(owner.acquire(key).is_err());
         assert!(owner.acquire_plane(key, a).is_err());
         assert!(owner.acquire_plane(key, b).is_err());
@@ -205,10 +282,10 @@ mod tests {
         };
         let gpu = owner.acquire(gpu_key).unwrap();
         let plane = owner.acquire_plane(plane_key, route).unwrap();
-        assert!(plane.matches(&owner, plane_key, route));
+        assert!(plane.matches(&owner, plane_key, route, None));
         owner.withdraw();
         assert_eq!(owner.active.borrow().len(), 2);
-        assert!(!plane.matches(&owner, plane_key, route));
+        assert!(!plane.matches(&owner, plane_key, route, None));
         assert!(owner.acquire(plane_key).is_err());
         assert!(owner.acquire_plane(gpu_key, route).is_err());
         drop(gpu);
