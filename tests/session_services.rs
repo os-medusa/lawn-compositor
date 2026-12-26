@@ -211,6 +211,114 @@ fn output(name: &str, x: i32) -> SecureOutput {
         pixel_size: Size::new(16, 16),
     }
 }
+
+#[test]
+fn input_method_override_does_not_export_persistent_settings_service() {
+    use lawn_compositor::{
+        compositor::fence_watch::SurfaceDispatcher,
+        core::{
+            compositor_options::CompositorOptions,
+            session_services_runtime::SessionServicesRuntime,
+            wayland_initialization::{WaylandDependencies, WaylandInitialization},
+        },
+        display::display_manager::DisplayManager,
+        input::{
+            input_manager::InputManager, input_method_settings::InputMethodSettings, seat::Seat,
+        },
+        wm::window_manager::WindowManager,
+    };
+    let f = Fixture::new(SessionState::Active);
+    let temp =
+        lawn_toolkit::base::file::temporary_directory(&std::env::temp_dir(), "lawn-ime-owner-")
+            .unwrap();
+    std::fs::write(temp.path().join("fixture.desktop"), "[Desktop Entry]\nType=Application\nName=Fixture\nExec=/bin/true\nX-KDE-Wayland-VirtualKeyboard=true\n").unwrap();
+    let set_method = || {
+        let (tx, rx) = mpsc::channel();
+        let peer = f.peer.clone();
+        thread::spawn(move || {
+            let result = async_io::block_on(
+                peer.proxy(
+                    ":1.10",
+                    "/org/cutefish/InputMethod1",
+                    "org.cutefish.InputMethod1",
+                )
+                .call::<_, bool>("setInputMethod", &("fixture.desktop",)),
+            );
+            tx.send(result).unwrap();
+        });
+        f.wait(&rx)
+    };
+    for (index, (args, configurable)) in [
+        (&["lawn"][..], true),
+        (&["lawn", "--no-drm"][..], false),
+        (&["lawn", "--input-method=fixture.desktop"][..], false),
+        (
+            &["lawn", "--no-drm", "--input-method=fixture.desktop"][..],
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let options = CompositorOptions::parse(args, false).unwrap();
+        let path = temp.path().join(format!("compositor-{index}.conf"));
+        let settings = Rc::new(InputMethodSettings::new(
+            Some(path.clone()),
+            vec![temp.path().to_owned()],
+        ));
+        let scene = Scene::default();
+        let ev = f.main.event_loop();
+        let tree = SurfaceDispatcher::with_surface_container(ev.clone(), scene.root());
+        let seat = Seat::new();
+        let windows = WindowManager::new(tree.clone(), ev.clone(), Some(seat.clone()));
+        let input = InputManager::new(seat.clone(), tree.clone(), ev.clone());
+        let popup = scene.root().add_child(Node::new("ime-popup")).unwrap();
+        let display = Rc::new(DisplayManager::default());
+        let wayland = WaylandInitialization::new(WaylandDependencies {
+            options: &options,
+            event_loop: ev,
+            compositor: &tree,
+            seat: &seat,
+            input: &input,
+            window_manager: &windows,
+            display_manager: &display,
+            input_method_popup_layer: popup,
+            input_method_settings: settings.clone(),
+            dependency_bindir: temp.path(),
+            portal_backend: &temp.path().join("portal"),
+            packed_rgb10_shm: false,
+        })
+        .unwrap();
+        let saver = ScreenSaverService::new(ev, f.session.clone(), None);
+        let runtime =
+            SessionServicesRuntime::new(ev, Some(f.host.clone()), temp.path(), false, false);
+        runtime
+            .bind(&wayland, &windows, &f.session, &tree, &saver)
+            .unwrap();
+        // Exercise the real service owner over its private D-Bus peer. No
+        // Wayland listener or input-method process is ever started.
+        if configurable {
+            assert!(set_method().unwrap());
+            assert_eq!(settings.input_method(), "fixture.desktop");
+            assert!(path.is_file());
+        } else {
+            assert!(
+                set_method().is_err(),
+                "explicit input method override must not export selection settings"
+            );
+            assert!(settings.input_method().is_empty());
+            assert!(!path.exists());
+        }
+        assert!(!wayland.restricted.input_method.launcher().is_running());
+        runtime.stop();
+        assert!(
+            set_method().is_err(),
+            "stopped settings service must be inert"
+        );
+        wayland.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn screensaver_two_paths_two_outputs_and_rebuild_barrier() {
     let f = Fixture::new(SessionState::Active);

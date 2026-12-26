@@ -318,7 +318,6 @@ impl SessionServicesRuntime {
         session: &Rc<SessionController>,
         tree: &SurfaceDispatcher,
         screensaver: &Rc<ScreenSaverService>,
-        launch_input_method: bool,
     ) -> io::Result<()> {
         if self.stopped.get() {
             return Err(io::ErrorKind::NotConnected.into());
@@ -402,10 +401,12 @@ impl SessionServicesRuntime {
             self.debug.replace(Some(debug));
         }
 
-        if launch_input_method && let Some(bus) = self.bus.clone() {
-            let settings = wayland.restricted.input_method.settings().clone();
+        if let (Some(settings), Some(bus)) = (
+            wayland.restricted.input_method.configurable_settings(),
+            self.bus.clone(),
+        ) {
             if settings.register_with_bus(&self.ev, bus) {
-                self.input_method.replace(Some(settings));
+                self.input_method.replace(Some(settings.clone()));
             }
         }
         if self.native && !self.login {

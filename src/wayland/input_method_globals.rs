@@ -133,6 +133,12 @@ impl InputMethodGlobals {
     pub fn settings(&self) -> &Rc<InputMethodSettings> {
         &self.settings
     }
+    /// Source startInputMethod: an explicit development override is not a
+    /// configurable or persistent selection, so it must not export settings.
+    pub(crate) fn configurable_settings(&self) -> Option<&Rc<InputMethodSettings>> {
+        (self.launch_input_method && self.input_method_override.is_empty() && !self.stopped.get())
+            .then_some(&self.settings)
+    }
     pub fn start_input_method(self: &Rc<Self>) {
         if !self.launch_input_method || self.stopped.get() || self.started.replace(true) {
             return;
@@ -149,8 +155,8 @@ impl InputMethodGlobals {
             self.settings
                 .override_input_method(&self.input_method_override);
         }
-        // Source registerService() remains pending the Toolkit D-Bus
-        // dependencies; the local persisted selection is still real.
+        // SessionServicesRuntime exports configurable settings only; an
+        // explicit override deliberately has no D-Bus selection service.
         let weak = Rc::downgrade(self);
         let command = self.settings.command_changed.connect(move |_| {
             if let Some(globals) = weak.upgrade() {

@@ -367,7 +367,6 @@ impl SessionRuntime {
             &session,
             &compositor,
             &interaction.screen_saver,
-            super::session_security::launch_input_method(d.options),
         )?;
         Ok(Self {
             wayland,
