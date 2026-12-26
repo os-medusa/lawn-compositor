@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_dock_preview_v1">
+  <copyright>Copyright 2026 Lawn contributors. SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <interface name="lawn_dock_preview_manager_v1" version="1">
+    <description summary="minimized task thumbnails for the supervised dock">
+      Not an image-capture grant. The target must be one of the calling
+      Dock's current task handles on the same output as its mapped layer.
+      No output, live, cursor or arbitrary surface capture is provided.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="show">
+      <description summary="express a visible minimized slot's interest">
+        Destroy when the slot, layer or assigned output is no longer visible.
+        An unavailable bitmap is represented by the application's own icon.
+      </description>
+      <arg name="id" type="new_id" interface="lawn_dock_preview_v1"/>
+      <arg name="handle" type="object" interface="ext_foreign_toplevel_handle_v1"/>
+      <arg name="layer" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="lawn_dock_preview_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <event name="image">
+      <description summary="a sealed single-frame snapshot of only this window">
+        Premultiplied RGBA8, top down, tightly packed. Width and height at
+        most 192. Read from offset zero. Never persist or reuse across slots.
+        At most one image is delivered per visibility interval.
+      </description>
+      <arg name="pixels" type="fd"/><arg name="width" type="uint"/><arg name="height" type="uint"/>
+    </event>
+    <event name="withdrawn">
+      <description summary="forget the image immediately; retain the slot">
+        A compositor-hidden Dock receives no image. A new image may follow
+        when the very same slot is visible again. Never poll.
+      </description>
+    </event>
+    <event name="closed">
+      <description summary="forget received pixels and destroy the subscription"/>
+    </event>
+  </interface>
+</protocol>

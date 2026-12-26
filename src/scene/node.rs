@@ -715,7 +715,11 @@ impl NodeView {
         self.inner.borrow().excluded_from_capture
     }
     pub fn set_excluded_from_capture(&self, excluded: bool) {
-        self.inner.borrow_mut().excluded_from_capture = excluded;
+        let mut inner = self.inner.borrow_mut();
+        if inner.excluded_from_capture != excluded {
+            super::preview_privacy::invalidate();
+            inner.excluded_from_capture = excluded;
+        }
     }
 }
 

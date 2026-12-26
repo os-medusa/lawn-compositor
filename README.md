@@ -62,3 +62,12 @@ cargo check --locked
 ```
 
 See [port status](docs/port-status.md) and the [source inventory](docs/source-inventory.tsv).
+
+### Application launcher shortcut
+In the native user session the application-launcher shortcut uses the same
+Classic/FullScreen preference as Lawn Dock (Lawn Settings → Dock & Desktop).
+The provider opens an ordinary Wayland window, not a privileged compositor
+overlay. Outstanding activation is rechecked against the lock, seat, sleep
+and session generation. An explicitly chosen provider is never replaced with
+the old Launchpad. With no saved preference and no Classic activation service,
+the compositor can still toggle an already-owned legacy Launchpad service.

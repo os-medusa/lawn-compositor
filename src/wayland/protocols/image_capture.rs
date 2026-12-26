@@ -1297,7 +1297,7 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for ProtocolState {
     }
 }
 
-fn window_capture_excluded(node: &NodeRef) -> bool {
+pub(crate) fn window_capture_excluded(node: &NodeRef) -> bool {
     fn subtree(n: &NodeView) -> bool {
         n.is_excluded_from_capture()
             || n.children()

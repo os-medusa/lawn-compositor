@@ -21,7 +21,7 @@ EXECUTABLES = {
 LICENSE_DIR = "usr/share/licenses/lawn-compositor"
 BASE_NOTICES = {
     "LICENSE", "LICENSE.apsl", "LICENSE.chromium", "LICENSE.drm-rs",
-    "LICENSE.gbm", "LICENSE.gpui-fast-linux", "LICENSE.smithay",
+    "LICENSE.gbm", "LICENSE.gpui-fast-linux", "LICENSE.lawn-launcher", "LICENSE.smithay",
     "LICENSE.sommelier", "LICENSE.wayland-rs",
 }
 VULKAN_NOTICES = {

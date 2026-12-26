@@ -5,6 +5,9 @@ use crate::wm::desks::DesksObserver;
 use std::{collections::HashSet, time::Instant};
 use wayland_server::protocol::wl_surface;
 
+#[path = "toplevel_task_application.rs"]
+mod application;
+
 pub mod task_protocol {
     #![allow(
         dead_code,
@@ -65,6 +68,14 @@ pub(super) fn protected_family(w: &Window) -> bool {
 struct ManagerBinding {
     resource: WlWeak<manager::LawnToplevelTaskManagerV1>,
     available: Cell<bool>,
+    edge: RefCell<Option<Weak<crate::wayland::protocols::layer_shell::LayerSurface>>>,
+}
+impl ManagerBinding {
+    fn release_edge(&self, id: &ObjectId) {
+        if let Some(layer) = self.edge.take().and_then(|weak| weak.upgrade()) {
+            layer.withdraw_edge(id);
+        }
+    }
 }
 #[derive(PartialEq, Eq, Clone)]
 struct Snapshot {
@@ -73,6 +84,8 @@ struct Snapshot {
     output: String,
 }
 struct TaskBinding {
+    identity_since: Cell<Instant>,
+    application: application::ApplicationBinding,
     resource: WlWeak<task::LawnToplevelTaskV1>,
     handle: ObjectId,
     entry: Weak<Entry>,
@@ -95,6 +108,9 @@ impl TaskRuntime {
             epoch: Cell::new(Instant::now()),
         }
     }
+    pub(super) fn has_handle(&self, id: &ObjectId) -> bool {
+        self.tasks.borrow().values().any(|b| &b.handle == id)
+    }
     pub(super) fn enabled(&self) -> bool {
         self.grant.is_some()
     }
@@ -113,7 +129,7 @@ impl TaskRuntime {
                 server
                     .handle()
                     .create_global::<ProtocolState, manager::LawnToplevelTaskManagerV1, _>(
-                        1,
+                        2,
                         GlobalData {
                             id: owner.id,
                             authorize,
@@ -130,7 +146,8 @@ impl TaskRuntime {
                 server.handle().remove_global::<ProtocolState>(global);
             }
         }
-        for (_, b) in self.managers.borrow_mut().drain() {
+        for (id, b) in self.managers.borrow_mut().drain() {
+            b.release_edge(&id);
             if let Ok(r) = b.resource.upgrade() {
                 r.available(0);
             }
@@ -153,9 +170,12 @@ impl TaskRuntime {
         self.close_matching(|b| &b.handle == id);
     }
     pub(super) fn refresh(&self, owner: &ForeignToplevelList) {
-        for b in self.managers.borrow().values() {
+        for (id, b) in self.managers.borrow().iter() {
             if let Ok(r) = b.resource.upgrade() {
                 let available = r.client().is_some_and(|c| owner.dock_authorized(&c));
+                if !available {
+                    b.release_edge(id);
+                }
                 if b.available.replace(available) != available {
                     r.available(u32::from(available));
                 }
@@ -172,6 +192,19 @@ impl TaskRuntime {
     pub(super) fn session_transition(&self, owner: &ForeignToplevelList) {
         self.epoch.set(Instant::now());
         self.refresh(owner);
+    }
+    pub(super) fn identity_changed(&self, w: &Window) {
+        let now = Instant::now();
+        for task in self.tasks.borrow().values() {
+            if task
+                .entry
+                .upgrade()
+                .and_then(|e| e.window.upgrade())
+                .is_some_and(|member| member.id() == w.id())
+            {
+                task.identity_since.set(now);
+            }
+        }
     }
     pub(super) fn send_window(&self, owner: &ForeignToplevelList, w: &Window) {
         if let Some(e) = owner.entry(w) {
@@ -285,6 +318,7 @@ impl GlobalDispatch<manager::LawnToplevelTaskManagerV1, GlobalData> for Protocol
             ManagerBinding {
                 resource: r.downgrade(),
                 available: Cell::new(available),
+                edge: Default::default(),
             },
         );
         r.available(u32::from(available));
@@ -294,12 +328,72 @@ impl Dispatch<manager::LawnToplevelTaskManagerV1, u64> for ProtocolState {
     fn request(
         s: &mut Self,
         client: &Client,
-        _: &manager::LawnToplevelTaskManagerV1,
+        resource: &manager::LawnToplevelTaskManagerV1,
         request: manager::Request,
         id: &u64,
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        if let manager::Request::SetEdgePolicy {
+            surface,
+            mode,
+            rest_thickness,
+            edge_reach,
+            hold_open,
+        } = &request
+        {
+            use crate::wm::dock_layout_manager::DockAutoHideBehavior;
+            let Some(owner) = owner_from(s, id).filter(|o| o.dock_authorized(client)) else {
+                return;
+            };
+            if !surface.client().is_some_and(|c| c.id() == client.id())
+                || !(1..=4096).contains(rest_thickness)
+                || *edge_reach > 4096
+                || *hold_open > 1
+            {
+                return;
+            }
+            let behavior = match mode {
+                0 => DockAutoHideBehavior::Never,
+                1 => DockAutoHideBehavior::Always,
+                2 => DockAutoHideBehavior::WhenObstructed,
+                _ => return,
+            };
+            let Some(root) = s.surface_resources.surface_from_resource(surface) else {
+                return;
+            };
+            let Some(layer) = s.layer_surfaces.values().find(|l| l.is_root(root)).cloned() else {
+                return;
+            };
+            let key = resource.id();
+            // One live target per manager. A client must not leave another
+            // output's old policy hanging when its physical role is replaced.
+            let prior = owner
+                .tasks
+                .managers
+                .borrow()
+                .get(&key)
+                .and_then(|b| b.edge.borrow().as_ref().and_then(Weak::upgrade));
+            if s.mutate_surfaces(|t| {
+                layer.set_edge_policy(
+                    t,
+                    key.clone(),
+                    behavior,
+                    *rest_thickness as i32,
+                    *edge_reach as i32,
+                    *hold_open != 0,
+                )
+            }) == Some(true)
+            {
+                if let Some(old) = prior.filter(|l| !Rc::ptr_eq(l, &layer)) {
+                    old.withdraw_edge(&key);
+                }
+                if let Some(b) = owner.tasks.managers.borrow().get(&key) {
+                    b.edge.replace(Some(Rc::downgrade(&layer)));
+                }
+            }
+            return;
+        }
         if let manager::Request::GetTask { id: new, toplevel } = request {
             let r = init.init(new, *id);
             let Some(owner) = owner_from(s, id).filter(|o| o.dock_authorized(client)) else {
@@ -325,30 +419,39 @@ impl Dispatch<manager::LawnToplevelTaskManagerV1, u64> for ProtocolState {
                 r.closed();
                 return;
             };
-            owner.tasks.tasks.borrow_mut().insert(
-                r.id(),
-                Rc::new(TaskBinding {
-                    resource: r.downgrade(),
-                    handle: toplevel.id(),
-                    entry: Rc::downgrade(&e),
-                    last: Default::default(),
-                }),
-            );
+            let binding = Rc::new(TaskBinding {
+                identity_since: Cell::new(Instant::now()),
+                application: Default::default(),
+                resource: r.downgrade(),
+                handle: toplevel.id(),
+                entry: Rc::downgrade(&e),
+                last: Default::default(),
+            });
+            owner
+                .tasks
+                .tasks
+                .borrow_mut()
+                .insert(r.id(), binding.clone());
+            application::attach(s, &owner, &binding, &e);
             owner.tasks.send_entry(&owner, &e);
         }
     }
     fn destroyed(s: &mut Self, _: ClientId, r: &manager::LawnToplevelTaskManagerV1, id: &u64) {
         if let Some(owner) = owner_from(s, id) {
-            owner.tasks.managers.borrow_mut().remove(&r.id());
+            let binding = owner.tasks.managers.borrow_mut().remove(&r.id());
+            if let Some(b) = binding {
+                b.release_edge(&r.id());
+            }
         }
     }
 }
-#[derive(Clone, Copy)]
 enum Action {
     Activate,
     Minimize,
     Restore,
     Close,
+    CloseGroup(Vec<u8>),
+    AppMenu(Option<(u32, i32)>),
 }
 fn apply_action(
     s: &ProtocolState,
@@ -390,10 +493,14 @@ fn apply_action(
         if !wm.has_window(&w) || !task_listable(t, &w) {
             return false;
         }
-        if !wm
-            .window_for_surface(t, origin)
-            .is_some_and(|w| w.role() == WindowRole::Layer && w.is_visible())
-        {
+        if !wm.window_for_surface(t, origin).is_some_and(|w| {
+            w.role() == WindowRole::Layer
+                && w.is_visible()
+                && !w.is_presentation_hidden()
+                && (w.native_dock_policy().is_none()
+                    || wm.dock_layout().auto_hide_state(&w)
+                        != crate::wm::dock_layout_manager::DockAutoHideState::Hidden)
+        }) {
             return false;
         }
         if !tracker.consume_activation_serial(serial, client) {
@@ -432,6 +539,10 @@ fn apply_action(
                 w.state_type() != WindowStateType::Minimized
             }
             Action::Close => w.request_graceful_close(),
+            Action::CloseGroup(ref ids) => {
+                application::close_group(s, owner, client, &w, t, ids, serial)
+            }
+            Action::AppMenu(payload) => application::menu_action(b, &w, t, payload),
         }
     })
     .unwrap_or(false)
@@ -450,6 +561,20 @@ impl Dispatch<task::LawnToplevelTaskV1, u64> for ProtocolState {
             task::Request::Activate { serial, cookie } => (Action::Activate, serial, cookie),
             task::Request::Minimize { serial, cookie } => (Action::Minimize, serial, cookie),
             task::Request::Restore { serial, cookie } => (Action::Restore, serial, cookie),
+            task::Request::CloseGroup {
+                serial,
+                cookie,
+                members,
+            } => (Action::CloseGroup(members), serial, cookie),
+            task::Request::ActivateMenu {
+                serial,
+                cookie,
+                revision,
+                item,
+            } => (Action::AppMenu(Some((revision, item))), serial, cookie),
+            task::Request::PrepareMenu { serial, cookie } => {
+                (Action::AppMenu(None), serial, cookie)
+            }
             task::Request::Close { serial, cookie } => (Action::Close, serial, cookie),
             _ => return,
         };
@@ -478,7 +603,9 @@ impl Dispatch<task::LawnToplevelTaskV1, u64> for ProtocolState {
     }
     fn destroyed(s: &mut Self, _: ClientId, r: &task::LawnToplevelTaskV1, id: &u64) {
         if let Some(owner) = owner_from(s, id) {
-            owner.tasks.tasks.borrow_mut().remove(&r.id());
+            if let Some(b) = owner.tasks.tasks.borrow_mut().remove(&r.id()) {
+                owner.previews.close_handle(&b.handle);
+            }
         }
     }
 }

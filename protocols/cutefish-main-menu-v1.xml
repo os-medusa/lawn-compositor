@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="cutefish_main_menu_v1">
-  <interface name="cutefish_main_menu_manager_v1" version="1">
+  <interface name="cutefish_main_menu_manager_v1" version="2">
     <description summary="the menus an application shows in the menu bar">
       An application's main menu is a menu whose items are the entries the
       menu bar shows after the application's name while one of its windows
@@ -52,6 +52,14 @@
       </description>
       <arg name="surface" type="object" interface="wl_surface"/>
       <arg name="menu" type="object" interface="cutefish_menu_v1" allow-null="true"/>
+    </request>
+    <request name="set_dock_badge" since="2">
+      <description summary="set a badge on the sending client's own application toplevel">
+        Zero hides the badge. Values above 99 are shown as 99+. The badge has
+        the lifetime of the surface, independent of the manager resource; it
+        is not looked up by a client-supplied application ID or a process ID.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/><arg name="count" type="uint"/>
     </request>
   </interface>
 

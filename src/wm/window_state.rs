@@ -399,7 +399,11 @@ impl WindowState {
                                             .and_then(|h| h.window_by_id(id))
                                             .filter(|w| w.state().is_minimized())
                                         {
-                                            window.set_minimized_snapshot(t, copy);
+                                            window.set_snapshot_with_provenance(
+                                                t,
+                                                copy,
+                                                receipt.preview_epoch,
+                                            );
                                         }
                                     }),
                                 );

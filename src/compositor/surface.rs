@@ -371,6 +371,9 @@ pub struct Surface {
     gtk_menu_address: GtkMenuAddress,
     main_menu: Option<Rc<dyn MenuModel>>,
     dock_menu: Option<Rc<dyn MenuModel>>,
+    dock_badge: u32,
+    pub(crate) dock_metadata_changed:
+        lawn_toolkit::base::signal::Signal<(Option<Rc<dyn MenuModel>>, u32)>,
     skip_taskbar: bool,
     level: WindowLevel,
     resize_anchor: ResizeAnchor,
@@ -423,6 +426,8 @@ impl Default for Surface {
             gtk_menu_address: GtkMenuAddress::default(),
             main_menu: None,
             dock_menu: None,
+            dock_badge: 0,
+            dock_metadata_changed: Default::default(),
             skip_taskbar: false,
             level: WindowLevel::Normal,
             resize_anchor: ResizeAnchor::TopLeft,
@@ -540,9 +545,22 @@ impl Surface {
             return false;
         }
         self.dock_menu = menu;
+        self.dock_metadata_changed
+            .emit((self.dock_menu.clone(), self.dock_badge));
         true
     }
 
+    pub(crate) fn dock_badge(&self) -> u32 {
+        self.dock_badge
+    }
+    pub(crate) fn set_dock_badge(&mut self, count: u32) {
+        let count = count.min(100);
+        if self.dock_badge != count {
+            self.dock_badge = count;
+            self.dock_metadata_changed
+                .emit((self.dock_menu.clone(), count));
+        }
+    }
     pub fn skip_taskbar(&self) -> bool {
         self.skip_taskbar
     }

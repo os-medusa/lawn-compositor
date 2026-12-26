@@ -801,11 +801,17 @@ impl WindowManager {
         self.notify(t, |o, t| o.on_outputs_changed(t));
     }
     pub fn set_dock_hidden(&self, dock: &Window, hidden: bool) {
-        if hidden {
-            self.hidden_docks.borrow_mut().insert(dock.id());
+        let changed = if hidden {
+            self.hidden_docks.borrow_mut().insert(dock.id())
         } else {
-            self.hidden_docks.borrow_mut().remove(&dock.id());
+            self.hidden_docks.borrow_mut().remove(&dock.id())
+        };
+        if changed {
+            dock.notify_dock_preview_visibility();
         }
+    }
+    pub(crate) fn dock_hidden_for_preview(&self, dock: &Window) -> bool {
+        self.hidden_docks.borrow().contains(&dock.id())
     }
     pub(crate) fn has_maximized_window(&self, output: Rect) -> bool {
         self.windows().iter().any(|w| {

@@ -19,3 +19,5 @@ pub mod window_visual_node;
 
 pub mod wallpaper_node;
 pub mod wallpaper_picture;
+
+pub(crate) mod preview_privacy;

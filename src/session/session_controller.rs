@@ -46,7 +46,7 @@ pub struct SessionController {
     observers: RefCell<Vec<Observer>>,
     next_observer: Cell<u64>,
     presented: RefCell<BTreeSet<String>>,
-    transition_epoch: Cell<u64>,
+    transition_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     lock_available: Cell<bool>,
     auth_ui_presented: Cell<bool>,
     state: Cell<SessionState>,
@@ -69,7 +69,7 @@ impl SessionController {
             observers: RefCell::default(),
             next_observer: Cell::new(1),
             presented: RefCell::default(),
-            transition_epoch: Cell::new(0),
+            transition_epoch: Default::default(),
             lock_available: Cell::new(true),
             auth_ui_presented: Cell::new(false),
             state: Cell::new(initial),
@@ -146,15 +146,28 @@ impl SessionController {
         ));
     }
     pub fn transition_epoch(&self) -> u64 {
-        self.transition_epoch.get()
+        self.transition_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Read-only, revocable snapshot for asynchronous ordinary launcher IPC.
+    /// It cannot mutate, retain or reconstruct the session or its authority.
+    pub(crate) fn launcher_epoch_guard(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+        let epoch = self.transition_epoch();
+        let source = std::sync::Arc::downgrade(&self.transition_epoch);
+        move || {
+            source
+                .upgrade()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == epoch)
+        }
     }
     fn advance_transition_epoch(&self) {
-        self.transition_epoch.set(
-            self.transition_epoch
-                .get()
-                .checked_add(1)
-                .expect("secure transition epoch exhausted"),
-        );
+        // The session thread remains the sole writer.
+        let next = self
+            .transition_epoch()
+            .checked_add(1)
+            .expect("secure transition epoch exhausted");
+        self.transition_epoch
+            .store(next, std::sync::atomic::Ordering::Release);
     }
     pub fn state(&self) -> SessionState {
         self.state.get()

@@ -88,6 +88,9 @@ impl WaylandInitialization {
             launch_input_method: launch_input_method(d.options),
             input_method_override: d.options.input_method_id.clone(),
         })?;
+        server.with_state_mut(|state| {
+            state.set_shell_layer_placement_gate(restricted.privileged.gate())
+        })?;
         Ok(Self {
             server,
             core,

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use super::ProtocolState;
+#[path = "dock_preview.rs"]
+mod dock_preview;
 #[path = "toplevel_task.rs"]
 mod tasks;
 use crate::{
@@ -60,6 +62,7 @@ pub struct ForeignToplevelList {
     this: Weak<Self>,
     authorize: Authorize,
     tasks: TaskRuntime,
+    previews: dock_preview::Previews,
     session: RefCell<
         Option<(
             Rc<crate::session::session_controller::SessionController>,
@@ -114,6 +117,7 @@ impl ForeignToplevelList {
     /// revoked, rather than relying on a client to destroy its resources.
     pub fn refresh_authorization(&self) {
         self.tasks.refresh(self);
+        self.previews.revoke_unauthorized(self);
         self.revoke_matching(|client| !self.authorized(client));
     }
     fn revoke_matching(&self, revoked: impl Fn(&Client) -> bool) {
@@ -133,6 +137,7 @@ impl ForeignToplevelList {
                 if let Ok(resource) = weak.upgrade() {
                     if resource.client().is_some_and(|client| revoked(&client)) {
                         self.handles.borrow_mut().remove(&resource.id());
+                        self.previews.close_handle(&resource.id());
                         self.tasks.close_handle(&resource.id());
                         resource.closed();
                         return false;
@@ -152,6 +157,8 @@ impl ForeignToplevelList {
         let observer: Rc<dyn crate::session::session_state::SessionObserver> = self.clone();
         let id = session.add_observer(&observer);
         self.session.replace(Some((session, id)));
+        crate::scene::preview_privacy::invalidate();
+        self.previews.clear();
         self.tasks.session_transition(self);
         self.refresh_authorization();
     }
@@ -257,6 +264,7 @@ impl ForeignToplevelList {
                 };
                 if r.client().is_some_and(|c| self.tasks.granted(&c)) {
                     self.handles.borrow_mut().remove(&r.id());
+                    self.previews.close_handle(&r.id());
                     self.tasks.close_handle(&r.id());
                     r.closed();
                     false
@@ -281,6 +289,7 @@ impl ForeignToplevelList {
         for r in entry.handles.borrow_mut().drain(..) {
             if let Ok(r) = r.upgrade() {
                 self.handles.borrow_mut().remove(&r.id());
+                self.previews.close_handle(&r.id());
                 self.tasks.close_handle(&r.id());
                 r.closed();
             }
@@ -372,6 +381,7 @@ impl ForeignToplevelList {
             self.update_geometry(t, &e);
             self.tasks.send_entry(self, &e);
         }
+        self.previews.refresh(self, t);
     }
     pub fn set_shadow_bounds(&self, t: &SurfaceHierarchy, bounds: Option<ShadowBounds>) {
         *self.shadow_bounds.borrow_mut() = bounds;
@@ -415,6 +425,7 @@ impl ForeignToplevelList {
         let Some(global) = self.global.borrow_mut().take() else {
             return;
         };
+        self.previews.stop(self);
         self.tasks.shutdown(self);
         self.output_observer.borrow_mut().take();
         if let Some(server) = self.server.upgrade() {
@@ -466,6 +477,7 @@ impl ForeignToplevelList {
         }
     }
     fn remove_handle(&self, r: &handle::ExtForeignToplevelHandleV1) {
+        self.previews.close_handle(&r.id());
         self.tasks.close_handle(&r.id());
         let e = self
             .handles
@@ -479,6 +491,8 @@ impl ForeignToplevelList {
 }
 impl crate::session::session_state::SessionObserver for ForeignToplevelList {
     fn on_session_state_changed(&self, state: crate::session::session_state::SessionState) {
+        crate::scene::preview_privacy::invalidate();
+        self.previews.clear();
         self.tasks.session_transition(self);
         if state.is_blocked() {
             self.revoke_matching(|_| true);
@@ -487,10 +501,14 @@ impl crate::session::session_state::SessionObserver for ForeignToplevelList {
         }
     }
     fn on_session_seat_active_changed(&self, _: bool) {
+        crate::scene::preview_privacy::invalidate();
+        self.previews.clear();
         self.tasks.session_transition(self);
         self.refresh_authorization();
     }
     fn on_session_sleeping_changed(&self, _: bool) {
+        crate::scene::preview_privacy::invalidate();
+        self.previews.clear();
         self.tasks.session_transition(self);
         self.refresh_authorization();
     }
@@ -516,16 +534,24 @@ impl WindowManagerObserver for ForeignToplevelList {
             }
         }
     }
-    fn on_window_removed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+    fn on_window_removed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.remove(w.id());
+        self.previews.refresh(self, t);
     }
 }
 impl WindowObserver for ForeignToplevelList {
+    fn on_dock_preview_visibility_changed(&self, t: &mut SurfaceHierarchy, _: &Window) {
+        self.previews.refresh(self, t);
+    }
+    fn on_window_minimized_snapshot_changed(&self, t: &mut SurfaceHierarchy, _: &Window) {
+        self.previews.refresh(self, t);
+    }
     fn on_window_bounds_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: Rect) {
         if let Some(e) = self.entry(w) {
             self.update_geometry(t, &e);
             self.tasks.send_entry(self, &e);
         }
+        self.previews.refresh(self, t);
     }
     fn on_window_state_type_changed(
         &self,
@@ -537,9 +563,11 @@ impl WindowObserver for ForeignToplevelList {
             self.update_geometry(t, &e);
             self.tasks.send_entry(self, &e);
         }
+        self.previews.refresh(self, t);
     }
     fn on_window_task_eligibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.reconcile_all_dock(t);
+        self.previews.refresh(self, t);
         self.tasks.send_window(self, w);
     }
     fn on_window_transient_parent_changed(
@@ -554,10 +582,12 @@ impl WindowObserver for ForeignToplevelList {
         self.refresh_shadow_geometry(t, w);
         self.tasks.send_window(self, w);
     }
-    fn on_window_hidden_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+    fn on_window_hidden_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.previews.refresh(self, t);
         self.tasks.send_window(self, w);
     }
-    fn on_window_desk_hidden_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
+    fn on_window_desk_hidden_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.previews.refresh(self, t);
         self.tasks.send_window(self, w);
     }
     fn on_window_responsive_changed(&self, _: &mut SurfaceHierarchy, w: &Window) {
@@ -565,6 +595,7 @@ impl WindowObserver for ForeignToplevelList {
     }
     fn on_window_visibility_changed(&self, t: &mut SurfaceHierarchy, w: &Window, _: bool) {
         self.refresh_shadow_geometry(t, w);
+        self.previews.refresh(self, t);
     }
     fn on_window_content_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
         self.refresh_shadow_geometry(t, w);
@@ -579,6 +610,7 @@ impl WindowObserver for ForeignToplevelList {
         self.refresh_shadow_geometry(t, w);
     }
     fn on_window_application_id_changed(&self, t: &mut SurfaceHierarchy, w: &Window) {
+        self.tasks.identity_changed(w);
         self.reconcile_dock(t, w);
         self.send_metadata(w, false);
     }
@@ -613,6 +645,7 @@ pub fn create_foreign_toplevel_list_with_tasks(
             this: this.clone(),
             authorize: authorize.clone(),
             tasks: TaskRuntime::new(dock.clone()),
+            previews: Default::default(),
             session: RefCell::default(),
             id,
             server: Rc::downgrade(server),
@@ -642,12 +675,15 @@ pub fn create_foreign_toplevel_list_with_tasks(
             },
         );
     *binding.global.borrow_mut() = Some(global.clone());
+    binding.previews.register(server, binding.id, dock.clone());
     binding.tasks.register(server, manager, &binding, dock);
     let obs: Rc<dyn WindowManagerObserver> = binding.clone();
     binding.observer.set(Some(manager.add_observer(&obs)));
     let weak = Rc::downgrade(&binding);
     let output_observer: Rc<OutputViewsObserver> = Rc::new(move |t| {
         if let Some(b) = weak.upgrade().filter(|b| b.global.borrow().is_some()) {
+            crate::scene::preview_privacy::invalidate();
+            b.previews.clear();
             b.update_all_geometry(t);
         }
     });

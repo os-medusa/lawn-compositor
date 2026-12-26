@@ -6,7 +6,7 @@
     SPDX-License-Identifier: BSD-3-Clause
   </copyright>
   <description summary="restricted desktop task state and actions"/>
-  <interface name="lawn_toplevel_task_manager_v1" version="1">
+  <interface name="lawn_toplevel_task_manager_v1" version="2">
     <description summary="session-owned dock task interface">
       This optional interface is restricted to the compositor-supervised
       Dock's own connection. It neither grants access to screen capture nor
@@ -39,8 +39,31 @@
       </description>
       <arg name="available" type="uint"/>
     </event>
+    <request name="set_edge_policy" since="2">
+      <description summary="delegate this mapped dock layer's edge to the compositor">
+        Applies only to the supervised client's own mapped top layer-shell
+        surface, on its compositor-assigned output, with bottom/left/right
+        anchors and no keyboard grab. Mode 0 is always show; 1 is auto-hide;
+        2 yields to maximized windows. All modes yield to fullscreen. The WM
+        owns pointer tracking, reveal, timing, presentation and work-area
+        reservation. No pointer, screen contents or window geometry is sent.
+        Thickness is the unmagnified dock's logical reservation, 1..4096.
+        Reach is the logical rest-window extent used for magnification
+        (1..4096), or zero to use the complete surface. Hold is one only
+        while a menu or drag is active; it cannot override
+        session or fullscreen pointer constraints. A layer using this request
+        should commit a regular exclusive_zone of zero. The capability ends
+        on manager destruction, unmap or authorization loss. Older servers
+        never receive this request.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="mode" type="uint"/>
+      <arg name="rest_thickness" type="uint"/>
+      <arg name="edge_reach" type="uint"/>
+      <arg name="hold_open" type="uint"/>
+    </request>
   </interface>
-  <interface name="lawn_toplevel_task_v1" version="1">
+  <interface name="lawn_toplevel_task_v1" version="2">
     <description summary="state and restricted actions for one existing toplevel">
       Every action must present the serial of a recent, unused actual input
       press delivered to the Dock's own mapped layer surface. Compositor
@@ -99,6 +122,37 @@
       <description summary="the task is no longer available">
         No state or actions are valid after this event. Only destroy is valid.
       </description>
+    </event>
+    <request name="close_group" since="2">
+      <description summary="request graceful closure of exactly the displayed group">
+        Members is an array of two to 64 little-endian uint32 task object IDs on
+        this same connection, including this object. The compositor rejects stale,
+        incomplete, mixed-owner, duplicate, protected or non-closeable groups.
+        A single actual press is used exactly once for the whole transaction.
+      </description>
+      <arg name="serial" type="uint"/><arg name="cookie" type="uint"/><arg name="members" type="array"/>
+    </request>
+    <request name="activate_menu" since="2">
+      <arg name="serial" type="uint"/><arg name="cookie" type="uint"/>
+      <arg name="revision" type="uint"/><arg name="item" type="int"/>
+    </request>
+    <request name="prepare_menu" since="2">
+      <description summary="prepare this task's owned application menu once per physical press"/>
+      <arg name="serial" type="uint"/><arg name="cookie" type="uint"/>
+    </request>
+    <event name="application" since="2">
+      <description summary="atomic metadata for this exact task">
+        Owner is an opaque nonzero connection identity (not a PID or authority).
+        Badge is zero when hidden and saturates at 100 for 99+. Rows is an
+        at-most 3000-byte sequence of at most 32 records: little-endian int32
+        id and parent (root is zero), uint8 flags (enabled 1, checked 2,
+        separator 4, submenu 8), little-endian uint16 UTF-8 label length, and
+        label bytes. Text is plain, never executable. Revision is scoped to
+        this task and must be echoed for activation. Discard on task closure.
+      </description>
+      <arg name="owner_hi" type="uint"/><arg name="owner_lo" type="uint"/>
+      <arg name="badge" type="uint"/><arg name="revision" type="uint"/>
+      <arg name="has_menu" type="uint"/><arg name="rows" type="array"/>
     </event>
   </interface>
 </protocol>

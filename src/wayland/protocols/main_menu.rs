@@ -229,7 +229,12 @@ impl MenuObject {
             return;
         };
         let serial = server.serial_tracker().next_serial(EventType::OtherEvent);
-        self.pending.borrow_mut().insert(serial);
+        let mut pending = self.pending.borrow_mut();
+        if pending.len() >= 16 {
+            return;
+        } // An application may never acknowledge will_open.
+        pending.insert(serial);
+        drop(pending);
         r.will_open(serial);
         let _ = server.flush_client(&client.id());
     }
@@ -483,7 +488,7 @@ pub fn create_main_menu_global(
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "seat global not registered"))?;
     Ok(server
         .handle()
-        .create_global::<ProtocolState, manager::CutefishMainMenuManagerV1, _>(1, seat))
+        .create_global::<ProtocolState, manager::CutefishMainMenuManagerV1, _>(2, seat))
 }
 impl GlobalDispatch<manager::CutefishMainMenuManagerV1, SeatId> for ProtocolState {
     fn bind(
@@ -505,6 +510,22 @@ impl ProtocolState {
         menu: Option<menu::CutefishMenuV1>,
         dock: bool,
     ) {
+        let Some(sender) = r.client() else {
+            return;
+        };
+        if !surface
+            .client()
+            .is_some_and(|client| client.id() == sender.id())
+            || menu
+                .as_ref()
+                .is_some_and(|m| !m.client().is_some_and(|client| client.id() == sender.id()))
+        {
+            r.post_error(
+                manager::Error::InvalidSurface,
+                "menu and surface must belong to the publisher",
+            );
+            return;
+        }
         let id = self
             .surface_resources
             .surface_from_resource(surface)
@@ -594,6 +615,24 @@ impl Dispatch<manager::CutefishMainMenuManagerV1, SeatId> for ProtocolState {
             }
             manager::Request::SetMainMenu { surface, menu } => {
                 state.attach_menu(r, &surface, menu, false)
+            }
+            manager::Request::SetDockBadge { surface, count } => {
+                if surface.client().map(|c| c.id()) != r.client().map(|c| c.id())
+                    || state.toplevel_shell_surface_for_surface(&surface).is_none()
+                {
+                    r.post_error(
+                        manager::Error::InvalidSurface,
+                        "badge requires own toplevel",
+                    );
+                    return;
+                }
+                if let Some(id) = state.surface_resources.surface_from_resource(&surface) {
+                    state.mutate_surfaces(|t| {
+                        if let Some(s) = t.surface_mut(id) {
+                            s.set_dock_badge(count);
+                        }
+                    });
+                }
             }
             manager::Request::SetDockMenu { surface, menu } => {
                 state.attach_menu(r, &surface, menu, true)

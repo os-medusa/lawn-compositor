@@ -17,7 +17,7 @@ use super::{
 use crate::compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy};
 use lawn_toolkit::base::{
     geometry::{Point, PointF, Rect},
-    signal::Subscription,
+    signal::{Signal, Subscription},
     timer::Timer,
 };
 use std::{
@@ -57,8 +57,19 @@ pub enum WorkspaceState {
     Fullscreen,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeDockPolicy {
+    pub edge: ScreenEdge,
+    pub behavior: DockAutoHideBehavior,
+    pub rest_thickness: i32,
+    pub reach: i32,
+    pub hold_open: bool,
+}
+
 fn is_edge_surface(w: &Window) -> bool {
-    matches!(w.role(), WindowRole::Dock | WindowRole::Panel) && !w.is_popup()
+    !w.is_popup()
+        && (matches!(w.role(), WindowRole::Dock | WindowRole::Panel)
+            || w.native_dock_policy().is_some())
 }
 fn is_workspace_window(w: &Window) -> bool {
     w.role() == WindowRole::Normal && !w.is_popup() && w.is_visible()
@@ -91,7 +102,9 @@ fn edge_for(bounds: Rect, output: Rect) -> ScreenEdge {
 }
 fn reached_bounds(dock: &Window, edge: ScreenEdge) -> Rect {
     let mut bounds = dock.bounds();
-    let reach = dock.edge_reach();
+    let reach = dock
+        .native_dock_policy()
+        .map_or_else(|| dock.edge_reach(), |p| p.reach);
     if reach <= 0 {
         return bounds;
     }
@@ -203,6 +216,7 @@ pub struct DockLayoutManager {
     session_starting: Cell<bool>,
     session_ending: Cell<bool>,
     docks: RefCell<BTreeMap<u64, Rc<Dock>>>,
+    pub(crate) native_work_area_changed: Signal<()>,
     pointer: Cell<Option<PointF>>,
     overview_progress: Cell<f64>,
     observer: Cell<Option<ManagerObserverId>>,
@@ -221,6 +235,7 @@ impl DockLayoutManager {
             session_starting: Cell::default(),
             session_ending: Cell::default(),
             docks: RefCell::default(),
+            native_work_area_changed: Default::default(),
             pointer: Cell::new(manager.seat().map(|seat| seat.pointer_location())),
             overview_progress: Cell::default(),
             observer: Cell::default(),
@@ -268,6 +283,43 @@ impl DockLayoutManager {
     }
     fn dock_for(&self, w: &Window) -> Option<Rc<Dock>> {
         self.docks.borrow().get(&w.id()).cloned()
+    }
+    /// Reuse the WM's seat, timers, fullscreen constraints and presentation
+    /// offsets without changing the layer-shell role or creating a second window.
+    pub(crate) fn set_native_policy(
+        &self,
+        t: &mut SurfaceHierarchy,
+        window: &Window,
+        next: Option<NativeDockPolicy>,
+    ) {
+        if !window.replace_native_dock_policy(next) {
+            return;
+        }
+        if next.is_none() {
+            if let Some(entry) = self.docks.borrow_mut().remove(&window.id()) {
+                entry.timer.stop();
+            }
+            window.set_presentation_offset(t, Point::default());
+            window.set_presentation_offset_target(t, Point::default());
+            window.set_presentation_hidden(false);
+            if let Some(node) = window.node() {
+                node.with(|n| n.set_event_targeting_blocked(false));
+            }
+            if let Some(wm) = self.manager.upgrade() {
+                wm.set_dock_hidden(window, false);
+            }
+        }
+        self.update(t);
+    }
+    pub(crate) fn native_reserves(&self, behavior: DockAutoHideBehavior, output: Rect) -> bool {
+        if self.is_away_for_session() {
+            return false;
+        }
+        match self.workspace_state_for(output) {
+            WorkspaceState::Fullscreen => false,
+            WorkspaceState::Maximized => behavior == DockAutoHideBehavior::Never,
+            WorkspaceState::Default => behavior != DockAutoHideBehavior::Always,
+        }
     }
     pub fn behavior(&self) -> DockAutoHideBehavior {
         self.behavior.get()
@@ -373,7 +425,10 @@ impl DockLayoutManager {
         if dock.role() == WindowRole::Panel {
             return DockVisibilityState::Visible;
         }
-        match self.behavior() {
+        match dock
+            .native_dock_policy()
+            .map_or_else(|| self.behavior(), |p| p.behavior)
+        {
             DockAutoHideBehavior::Never => DockVisibilityState::Visible,
             DockAutoHideBehavior::Always => DockVisibilityState::AutoHide,
             DockAutoHideBehavior::WhenObstructed => {
@@ -405,6 +460,16 @@ impl DockLayoutManager {
         }
         if self.is_away_for_session() {
             return Hidden;
+        }
+        // An external layer must not steal a constrained fullscreen pointer,
+        // even if it still has a menu or drag hold from the preceding frame.
+        if let Some(policy) = dock.native_dock_policy() {
+            if Self::fullscreen_captures_pointer(manager, t, output) {
+                return Hidden;
+            }
+            if policy.hold_open {
+                return Shown;
+            }
         }
         if Self::is_launchpad_showing(manager, output) {
             return Shown;
@@ -517,7 +582,10 @@ impl DockLayoutManager {
         if output.is_empty() {
             return;
         }
-        entry.edge.set(edge_for(dock.bounds(), output));
+        entry.edge.set(
+            dock.native_dock_policy()
+                .map_or_else(|| edge_for(dock.bounds(), output), |p| p.edge),
+        );
         entry.visibility.set(self.compute_visibility(dock, output));
         entry
             .auto_hide
@@ -565,8 +633,15 @@ impl DockLayoutManager {
         if output.is_empty() {
             return;
         }
-        entry.edge.set(edge_for(dock.bounds(), output));
-        entry.visibility.set(self.compute_visibility(dock, output));
+        entry.edge.set(
+            dock.native_dock_policy()
+                .map_or_else(|| edge_for(dock.bounds(), output), |p| p.edge),
+        );
+        let visibility = self.compute_visibility(dock, output);
+        if entry.visibility.replace(visibility) != visibility && dock.native_dock_policy().is_some()
+        {
+            self.native_work_area_changed.emit(());
+        }
         let pointer_over = self.pointer.get().is_some_and(|p| {
             let p = p.to_point();
             shown_region(

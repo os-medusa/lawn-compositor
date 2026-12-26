@@ -141,6 +141,10 @@ impl AcceleratorDelegate for SessionDelegate {
         if action.is_screenshot() {
             return;
         }
+        if action == ToggleAppList {
+            owner.toggle_selected_launcher();
+            return;
+        }
         let media: Option<fn(&MprisPlayer)> = match action {
             MediaPlayPause => Some(MprisPlayer::play_pause),
             MediaPause => Some(MprisPlayer::pause),
@@ -215,6 +219,7 @@ pub struct SessionServicesRuntime {
     launch: Rc<LaunchContext>,
     launcher: Rc<ApplicationLauncher>,
     external: Rc<ExternalShell>,
+    launcher_request: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     global_menu: RefCell<Option<Rc<GlobalMenuRuntime>>>,
     mpris: RefCell<Option<Rc<MprisManager>>>,
     screenshot: RefCell<Option<Rc<dyn Fn(Action)>>>,
@@ -261,6 +266,7 @@ impl SessionServicesRuntime {
             launch,
             launcher,
             external: Rc::new(ExternalShell::default()),
+            launcher_request: RefCell::new(Some(Default::default())),
             global_menu: Default::default(),
             mpris: Default::default(),
             screenshot: Default::default(),
@@ -308,6 +314,90 @@ impl SessionServicesRuntime {
             owner: Rc::downgrade(self),
             legacy,
         })
+    }
+    /// Super uses the same preference and D-Bus routing as the Dock. Only an
+    /// active native user session may initiate this ordinary (unprivileged)
+    /// window; neither the input thread nor the renderer waits for D-Bus.
+    fn toggle_selected_launcher(&self) {
+        use lawn_launcher_selection::{self as prefs, bus::Dispatch};
+        use std::sync::{Arc, atomic::Ordering};
+        if !self.native || self.login || self.stopped.get() {
+            return;
+        }
+        let Some(session) = self
+            .launch
+            .session
+            .borrow()
+            .upgrade()
+            .filter(|s| s.allows_supervised_shell() && self.launch.admitted())
+        else {
+            return;
+        };
+        let (Some(bus), Some(lifetime)) =
+            (self.bus.clone(), self.launcher_request.borrow().clone())
+        else {
+            return;
+        };
+        if lifetime.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let gate = session.launcher_epoch_guard();
+        let live = Arc::downgrade(&lifetime);
+        bus.clone()
+            .native()
+            .executor()
+            .spawn(
+                async move {
+                    let allowed = || live.strong_count() != 0 && gate();
+                    let outcome: Result<(), String> = async {
+                        if !allowed() {
+                            return Ok(());
+                        }
+                        let selected = prefs::read().map_err(|e| e.to_string())?;
+                        match prefs::bus::toggle(bus.native(), selected, &allowed)
+                            .await
+                            .map_err(|e| e.to_string())?
+                        {
+                            Dispatch::Sent => Ok(()),
+                            Dispatch::UninstalledDefault => {
+                                // Transitional only: never auto-start Cutefish or turn an
+                                // explicit selection, timeout or broken provider into a
+                                // second UI. Address only an already registered owner.
+                                let daemon = bus.proxy(
+                                    "org.freedesktop.DBus",
+                                    "/org/freedesktop/DBus",
+                                    "org.freedesktop.DBus",
+                                );
+                                let unique = daemon
+                                    .call::<_, String>("GetNameOwner", &("org.cutefish.Launchpad",))
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                if !allowed() {
+                                    return Ok(());
+                                }
+                                if !unique.starts_with(':') {
+                                    return Err("invalid legacy launcher owner".into());
+                                }
+                                bus.proxy(&unique, "/Launchpad", "org.cutefish.Launchpad")
+                                    .call::<_, ()>("toggle", &())
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            }
+                        }
+                    }
+                    .await;
+                    if let Some(done) = live.upgrade() {
+                        done.store(false, Ordering::Release);
+                    }
+                    if let Err(error) = outcome
+                        && allowed()
+                    {
+                        warn(&format!("Selected Lawn launcher unavailable: {error}"));
+                    }
+                },
+                "lawn-selected-launcher",
+            )
+            .detach();
     }
     /// Register source services against the already-existing owner graph.
     /// None of these registrations advertises UI which cannot be shown.
@@ -508,6 +598,7 @@ impl SessionServicesRuntime {
         if self.stopped.replace(true) {
             return;
         }
+        self.launcher_request.take();
         self.launch.socket.take();
         self.launch.x11.take();
         self.launch.activation.take();

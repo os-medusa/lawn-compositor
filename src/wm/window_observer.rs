@@ -5,6 +5,7 @@ use super::{types::WindowStateType, window::Window};
 use crate::compositor::sub_surface::SurfaceHierarchy;
 use lawn_toolkit::base::geometry::Rect;
 pub trait WindowObserver {
+    fn on_dock_preview_visibility_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_bounds_changed(&self, _: &mut SurfaceHierarchy, _: &Window, _: Rect) {}
     fn on_window_fullscreen_bars_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {}
     fn on_window_state_type_changed(

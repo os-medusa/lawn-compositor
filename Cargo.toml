@@ -24,6 +24,7 @@ gpui-content-test = ["gpui-content", "gpui/test-support"]
 vulkan = ["dep:ash", "smithay/backend_vulkan"]
 
 [dependencies]
+lawn-launcher-selection = { git = "https://github.com/os-medusa/lawn-launcher", rev = "f995796cc854313271f74624aa1cb93cc513f188", features = ["bus"] }
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
 ash = { version = "=0.38.0", default-features = false, features = ["loaded"], optional = true }
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false, features = ["dbus", "native-locale"] }

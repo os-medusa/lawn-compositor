@@ -6,6 +6,7 @@ use super::{
     wl_output::{OutputId, OutputRegistry},
     xdg_shell::ParentlessPopupResult,
 };
+use crate::wm::dock_layout_manager::{DockAutoHideBehavior, NativeDockPolicy};
 use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
@@ -35,6 +36,7 @@ use std::{
     io,
     rc::{Rc, Weak},
 };
+use wayland_server::backend::ObjectId;
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     Weak as WlWeak,
@@ -80,6 +82,9 @@ pub(super) struct LayerRegistry {
     observer: Cell<Option<ManagerObserverId>>,
     reflowing: Cell<bool>,
     keyboard_owner: Cell<Option<u64>>,
+    placement_gate: RefCell<Option<PrivilegeGate>>,
+    dock_reflow: RefCell<lawn_toolkit::base::signal::Subscription>,
+    dock_reflow_pending: Cell<bool>,
 }
 
 struct ReflowGuard<'a>(&'a Cell<bool>);
@@ -103,6 +108,9 @@ impl LayerRegistry {
             observer: Cell::new(None),
             reflowing: Cell::new(false),
             keyboard_owner: Cell::new(None),
+            placement_gate: RefCell::new(None),
+            dock_reflow: RefCell::default(),
+            dock_reflow_pending: Cell::new(false),
         });
         let erased: Rc<dyn WindowManagerObserver> = this.clone();
         this.observer.set(Some(manager.add_observer(&erased)));
@@ -117,6 +125,29 @@ impl LayerRegistry {
                     }
                 });
             })));
+        let weak = Rc::downgrade(&this);
+        let dispatcher = manager.surface_dispatcher();
+        this.dock_reflow
+            .replace(
+                manager
+                    .dock_layout()
+                    .native_work_area_changed
+                    .connect(move |_| {
+                        let Some(registry) = weak.upgrade() else {
+                            return;
+                        };
+                        if registry.dock_reflow_pending.replace(true) {
+                            return;
+                        }
+                        let weak = weak.clone();
+                        dispatcher.mutate_when_idle(move |t| {
+                            if let Some(registry) = weak.upgrade() {
+                                registry.dock_reflow_pending.set(false);
+                                registry.reflow(t);
+                            }
+                        });
+                    }),
+            );
         this
     }
     fn entries(&self) -> Vec<Rc<LayerSurface>> {
@@ -137,6 +168,11 @@ impl LayerRegistry {
             return;
         };
         let outputs = manager.output_areas();
+        // An unapplied display layout produces an empty output_areas snapshot.
+        let primary = outputs
+            .iter()
+            .find(|o| o.primary)
+            .or_else(|| outputs.first());
         let mut entries = self.entries();
         // Stable within each band; topmost reserving surfaces arrange first.
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.band));
@@ -149,14 +185,33 @@ impl LayerRegistry {
                 entry.close(t);
                 continue;
             }
+            // Source Shell sorts primary first and its single DockWindow uses
+            // output({}). Only an authenticated Dock requesting *no* wl_output
+            // follows that policy. Ordinary panels/clients and explicit output
+            // targets keep their original placement semantics.
+            if entry.follows_primary
+                && let Some(primary) = primary
+            {
+                let changed = entry
+                    .output
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|name| name != &primary.name);
+                if changed {
+                    // End old popup/input authority before another role can
+                    // reserve the new primary, even for two equal-size mirrors.
+                    entry.close(t);
+                    continue;
+                }
+            }
             if entry.output.borrow().is_none() {
-                let target = manager.output_for_new_window();
-                if let Some(output) = outputs
-                    .iter()
-                    .find(|o| o.bounds == target)
-                    .or_else(|| outputs.iter().find(|o| o.primary))
-                    .or_else(|| outputs.first())
-                {
+                let output = if entry.follows_primary {
+                    primary
+                } else {
+                    let target = manager.output_for_new_window();
+                    outputs.iter().find(|o| o.bounds == target).or(primary)
+                };
+                if let Some(output) = output {
                     entry.output.replace(Some(output.name.clone()));
                     entry.output_id.set(self.outputs.id_by_name(&output.name));
                 }
@@ -197,7 +252,7 @@ impl LayerRegistry {
                 .collect();
             let mut margins = Margins::default();
             for entry in &living {
-                let Some((edge, amount)) = entry.spec.get().reservation() else {
+                let Some((edge, amount)) = entry.reservation(&manager, output.bounds) else {
                     continue;
                 };
                 entry.arrange(t, &manager, output, area);
@@ -213,7 +268,7 @@ impl LayerRegistry {
                 }
             }
             for entry in living {
-                if entry.spec.get().reservation().is_some() {
+                if entry.reservation(&manager, output.bounds).is_some() {
                     continue;
                 }
                 let placement = if entry.spec.get().zone == -1 {
@@ -310,6 +365,7 @@ pub(super) struct LayerSurface {
     output: RefCell<Option<String>>,
     output_id: Cell<Option<OutputId>>,
     had_output: Cell<bool>,
+    follows_primary: bool,
     handshake: RefCell<Handshake>,
     requested: Cell<Option<Commit>>,
     committed: Cell<Option<Commit>>,
@@ -318,9 +374,92 @@ pub(super) struct LayerSurface {
     initialized: Cell<bool>,
     mapped: Cell<bool>,
     closed: Cell<bool>,
+    edge_owner: RefCell<Option<ObjectId>>,
+    // Once delegated, never resurrect an old layer-shell strut on revocation.
+    delegated_this_mapping: Cell<bool>,
+    edge_policy: Cell<Option<NativeDockPolicy>>,
     pub(super) status_host_invalidated: lawn_toolkit::base::signal::Signal<()>,
 }
 impl LayerSurface {
+    pub(super) fn is_root(&self, surface: SurfaceId) -> bool {
+        self.root.get() == Some(surface)
+    }
+    fn edge(&self) -> Option<ScreenEdge> {
+        if self.band != LayerBand::Top || self.spec.get().exclusive_keyboard {
+            return None;
+        }
+        match self.spec.get().anchors {
+            14 | 2 => Some(ScreenEdge::Bottom),
+            7 | 4 => Some(ScreenEdge::Left),
+            11 | 8 => Some(ScreenEdge::Right),
+            _ => None,
+        }
+    }
+    fn reservation(&self, wm: &WindowManager, output: Rect) -> Option<(ScreenEdge, i32)> {
+        if let Some(policy) = self.edge_policy.get() {
+            return (self.mapped.get()
+                && self.edge() == Some(policy.edge)
+                && wm.dock_layout().native_reserves(policy.behavior, output))
+            .then_some((policy.edge, policy.rest_thickness));
+        }
+        if self.delegated_this_mapping.get() {
+            return None;
+        }
+        self.spec.get().reservation()
+    }
+    pub(super) fn set_edge_policy(
+        &self,
+        t: &mut SurfaceHierarchy,
+        owner: ObjectId,
+        behavior: DockAutoHideBehavior,
+        thickness: i32,
+        reach: i32,
+        hold_open: bool,
+    ) -> bool {
+        let Some(edge) = self.edge() else {
+            return false;
+        };
+        if !self.mapped.get()
+            || self.closed.get()
+            || self.host.window().is_none()
+            || self.output.borrow().is_none()
+            || self
+                .edge_owner
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| current != &owner)
+        {
+            return false;
+        }
+        let policy = NativeDockPolicy {
+            edge,
+            behavior,
+            rest_thickness: thickness,
+            reach,
+            hold_open,
+        };
+        self.delegated_this_mapping.set(true);
+        self.edge_owner.replace(Some(owner));
+        if self.edge_policy.replace(Some(policy)) != Some(policy) {
+            if let Some(registry) = self.registry.upgrade() {
+                registry.reflow(t);
+            }
+        }
+        true
+    }
+    pub(super) fn withdraw_edge(&self, owner: &ObjectId) {
+        if self.edge_owner.borrow().as_ref() != Some(owner) {
+            return;
+        }
+        self.edge_owner.take();
+        self.edge_policy.set(None);
+        let weak = self.registry.clone();
+        self.dispatcher.mutate_when_idle(move |t| {
+            if let Some(registry) = weak.upgrade() {
+                registry.reflow(t);
+            }
+        });
+    }
     /// Read-only diagnostic identity from the same gate as privileged shell
     /// protocols. Never infer identity from namespace, application ID, or PID.
     fn supervised_window(&self, gate: &PrivilegeGate) -> Option<(u64, ShellComponent)> {
@@ -353,6 +492,7 @@ impl LayerSurface {
         registry: &Rc<LayerRegistry>,
         root: SurfaceId,
         output: Option<(String, OutputId)>,
+        follows_primary: bool,
         band: LayerBand,
         resource: &surface::ZwlrLayerSurfaceV1,
     ) -> Option<Rc<Self>> {
@@ -374,6 +514,7 @@ impl LayerSurface {
             output: RefCell::new(output.as_ref().map(|(name, _)| name.clone())),
             output_id: Cell::new(output.as_ref().map(|(_, id)| *id)),
             had_output: Cell::new(output.is_some()),
+            follows_primary,
             handshake: RefCell::default(),
             requested: Cell::default(),
             committed: Cell::default(),
@@ -382,6 +523,9 @@ impl LayerSurface {
             initialized: Cell::new(false),
             mapped: Cell::new(false),
             closed: Cell::new(false),
+            edge_owner: Default::default(),
+            delegated_this_mapping: Cell::new(false),
+            edge_policy: Default::default(),
             status_host_invalidated: Default::default(),
         });
         let erased: Rc<dyn SurfaceObserver> = this.clone();
@@ -500,8 +644,16 @@ impl LayerSurface {
         if window.bounds() != bounds {
             window.set_bounds(t, bounds);
         }
+        let policy = self
+            .edge_policy
+            .get()
+            .filter(|p| self.edge() == Some(p.edge));
+        manager.dock_layout().set_native_policy(t, &window, policy);
     }
     fn release_mapping(&self, t: &mut SurfaceHierarchy) {
+        self.delegated_this_mapping.set(false);
+        self.edge_policy.set(None);
+        self.edge_owner.take();
         self.status_host_invalidated.emit(());
         self.host.unmap_layer_host(t);
         if let Some((registry, root)) = self.registry.upgrade().zip(self.root.get()) {
@@ -604,6 +756,14 @@ impl Drop for LayerSurface {
     }
 }
 impl ProtocolState {
+    /// Installed once before exposing the listening socket. This gate is
+    /// consulted only for the normal layer-shell default-output decision,
+    /// never to grant a client access to input, capture or another surface.
+    pub(crate) fn set_shell_layer_placement_gate(&self, gate: PrivilegeGate) {
+        for registry in self.layer_shell_globals.values() {
+            registry.placement_gate.replace(Some(gate.clone()));
+        }
+    }
     /// No new protocol authority: report only current mapped layer windows on
     /// live supervised connections while the shell is admitted by the session.
     pub(crate) fn supervised_layer_windows(
@@ -724,9 +884,17 @@ impl Dispatch<shell::ZwlrLayerShellV1, GlobalData> for ProtocolState {
                 native.closed();
                 return;
             };
-            if let Some(Some(binding)) = state
-                .mutate_surfaces(|t| LayerSurface::new(t, &registry, root, output, band, &native))
-            {
+            let follows_primary = !invalid_output
+                && output.is_none()
+                && band == LayerBand::Top
+                && registry
+                    .placement_gate
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|gate| gate.is_supervised_shell(client, ShellComponent::Dock));
+            if let Some(Some(binding)) = state.mutate_surfaces(|t| {
+                LayerSurface::new(t, &registry, root, output, follows_primary, band, &native)
+            }) {
                 registry.entries.borrow_mut().push(Rc::downgrade(&binding));
                 if invalid_output {
                     let _ = state.mutate_surfaces(|t| binding.close(t));

@@ -166,6 +166,7 @@ pub struct Window {
     client_position: Cell<Point>,
     minimized_geometry: Cell<Rect>,
     minimized_panel_id: Cell<Option<u64>>,
+    preview_epoch: Cell<Option<u64>>,
     minimized_snapshot: RefCell<Bitmap<'static>>,
     minimize_handoff: Cell<u64>,
     close_callback: RefCell<Option<Callback>>,
@@ -203,6 +204,7 @@ pub struct Window {
     responsive: Cell<bool>,
     protected_from_control: Cell<bool>,
     edge_reach: Cell<i32>,
+    native_dock_policy: Cell<Option<super::dock_layout_manager::NativeDockPolicy>>,
     always_on_top: Cell<bool>,
     surface_always_on_top: Cell<bool>,
     surface_above_dock: Cell<bool>,
@@ -275,6 +277,7 @@ impl Window {
             client_position: Cell::default(),
             minimized_geometry: Cell::default(),
             minimized_panel_id: Cell::new(None),
+            preview_epoch: Cell::new(None),
             minimized_snapshot: RefCell::default(),
             minimize_handoff: Cell::new(0),
             close_callback: RefCell::default(),
@@ -312,6 +315,7 @@ impl Window {
             responsive: Cell::new(true),
             protected_from_control: Cell::new(false),
             edge_reach: Cell::new(0),
+            native_dock_policy: Cell::new(None),
             always_on_top: Cell::new(false),
             surface_always_on_top: Cell::new(always),
             surface_above_dock: Cell::new(above),
@@ -632,9 +636,20 @@ impl Window {
     pub fn is_presentation_hidden(&self) -> bool {
         self.presentation_hidden.get()
     }
+    pub(super) fn notify_dock_preview_visibility(&self) {
+        let weak = self.reference();
+        self.dispatcher.mutate_when_idle(move |tree| {
+            if let Some(window) = weak.upgrade() {
+                window.notify(tree, |o, t| {
+                    o.on_dock_preview_visibility_changed(t, &window)
+                });
+            }
+        });
+    }
     pub fn set_presentation_hidden(&self, hidden: bool) {
         if self.presentation_hidden.replace(hidden) != hidden {
             self.update_node_visibility();
+            self.notify_dock_preview_visibility();
         }
     }
     fn update_node_visibility(&self) {
@@ -956,6 +971,7 @@ impl Window {
     }
     pub fn set_protected_from_control(&self, value: bool) {
         if self.protected_from_control.replace(value) != value {
+            crate::scene::preview_privacy::invalidate();
             let weak = self.reference();
             self.dispatcher.mutate_when_idle(move |tree| {
                 if let Some(window) = weak.upgrade() {
@@ -968,8 +984,20 @@ impl Window {
     }
     pub fn set_protected_from_control_in_tree(&self, tree: &mut SurfaceHierarchy, value: bool) {
         if self.protected_from_control.replace(value) != value {
+            crate::scene::preview_privacy::invalidate();
             self.notify(tree, |o, t| o.on_window_task_eligibility_changed(t, self));
         }
+    }
+    pub(crate) fn native_dock_policy(
+        &self,
+    ) -> Option<super::dock_layout_manager::NativeDockPolicy> {
+        self.native_dock_policy.get()
+    }
+    pub(crate) fn replace_native_dock_policy(
+        &self,
+        policy: Option<super::dock_layout_manager::NativeDockPolicy>,
+    ) -> bool {
+        self.native_dock_policy.replace(policy) != policy
     }
     pub fn edge_reach(&self) -> i32 {
         self.edge_reach.get()
@@ -1066,6 +1094,18 @@ impl Window {
         self.minimized_snapshot.borrow().clone()
     }
     pub fn set_minimized_snapshot(&self, tree: &mut SurfaceHierarchy, bitmap: Bitmap<'static>) {
+        self.set_snapshot_with_provenance(tree, bitmap, None);
+    }
+    pub(crate) fn preview_epoch(&self) -> Option<u64> {
+        self.preview_epoch.get()
+    }
+    pub(super) fn set_snapshot_with_provenance(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        bitmap: Bitmap<'static>,
+        epoch: Option<u64>,
+    ) {
+        self.preview_epoch.set(epoch);
         if bitmap.is_null() && self.minimized_snapshot.borrow().is_null() {
             return;
         }

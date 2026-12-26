@@ -292,6 +292,7 @@ struct TargetAdjustment {
     progress: f64,
 }
 struct TextureSlot {
+    preview_epoch: Option<u64>,
     texture: Option<Box<dyn Texture>>,
     blur_suppressed: bool,
     mipmapped: bool,
@@ -307,6 +308,7 @@ struct TextureSlot {
 impl Default for TextureSlot {
     fn default() -> Self {
         Self {
+            preview_epoch: None,
             texture: None,
             blur_suppressed: false,
             mipmapped: false,
@@ -363,6 +365,7 @@ struct SnapshotGeneration {
 /// animation from authorizing a delayed result.
 #[derive(Clone)]
 pub struct AnimationSnapshotReceipt {
+    pub(crate) preview_epoch: Option<u64>,
     owner: Weak<Cell<SnapshotGeneration>>,
     generation: u64,
     rank: u8,
@@ -404,6 +407,7 @@ fn snapshot_delivery(
             delivered_rank: rank,
         });
         let receipt = AnimationSnapshotReceipt {
+            preview_epoch: None,
             owner: owner.clone(),
             generation,
             rank,
@@ -1695,6 +1699,13 @@ impl WindowAnimation {
         let minification = (texture.size().width as f64 / target.width())
             .min(texture.size().height as f64 / target.height());
         let level = minification.max(1.).log2().floor() as i32;
+        let provenance = c.current.preview_epoch;
+        let callback = Rc::new(
+            move |image: &Bitmap<'_>, mut receipt: AnimationSnapshotReceipt| {
+                receipt.preview_epoch = provenance;
+                callback(image, receipt);
+            },
+        );
         let ready = snapshot_delivery(
             &self.snapshot_generation,
             if landing { 2 } else { 1 },
@@ -2578,6 +2589,21 @@ impl NodeBehavior for WindowAnimation {
                 c.current.mipmapped = false;
                 c.current.scale = scale;
                 c.current.viewport = output;
+                // Only a complete, isolated window repaint can establish provenance.
+                // A partial repaint can retain it but never sanitize older pixels.
+                let privacy = super::preview_privacy::current();
+                let clean = (repaint.is_empty() || c.current.preview_epoch == privacy)
+                    && !reads_background_blurs(node)
+                    && !has_background_blurs(node)
+                    && !has_promoted_surface(node)
+                    && !node.subtree_has_color_tags()
+                    && !crate::wayland::protocols::image_capture::window_capture_excluded(
+                        &node.reference(),
+                    )
+                    && renderer.state().output_context().color_mode
+                        == crate::render::color_description::OutputColorMode::Sdr
+                    && !renderer.state().output_context().has_hdr_content;
+                c.current.preview_epoch = if clean { privacy } else { None };
                 c.current.root_revision = root_revision(node);
             }
             c.current.coverage = coverage;
