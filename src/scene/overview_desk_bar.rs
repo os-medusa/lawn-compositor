@@ -797,6 +797,9 @@ impl OverviewDeskBarNode {
     }
 }
 impl NodeBehavior for OverviewDeskBarNode {
+    fn idle_render_noop(&self) -> bool {
+        !self.overview().is_some_and(|overview| overview.is_active())
+    }
     fn render(&self, n: &NodeView, r: &mut dyn Renderer) {
         let Some(o) = self.overview().filter(|o| o.is_active() && n.is_visible()) else {
             return;

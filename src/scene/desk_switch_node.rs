@@ -705,6 +705,9 @@ impl DeskSwitchNode {
     }
 }
 impl NodeBehavior for DeskSwitchNode {
+    fn idle_render_noop(&self) -> bool {
+        !self.is_active()
+    }
     fn render(&self, n: &NodeView, r: &mut dyn Renderer) {
         if !self.is_active() || !n.is_visible() {
             return;

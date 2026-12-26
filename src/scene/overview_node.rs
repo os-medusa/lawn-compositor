@@ -741,6 +741,9 @@ fn covers(n: &NodeView, v: Rect) -> bool {
                 .any(|c| c.with(|n| covers(n, v)).unwrap_or(false)))
 }
 impl NodeBehavior for OverviewNode {
+    fn idle_render_noop(&self) -> bool {
+        !self.is_active()
+    }
     fn render(&self, n: &NodeView, r: &mut dyn Renderer) {
         if !self.is_active() || !n.is_visible() {
             return;

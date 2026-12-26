@@ -73,6 +73,9 @@ impl SlideOutNode {
     }
 }
 impl NodeBehavior for SlideOutNode {
+    fn idle_render_noop(&self) -> bool {
+        !self.is_active()
+    }
     fn render(&self, node: &NodeView, renderer: &mut dyn Renderer) {
         if !self.is_active() || !node.is_visible() {
             return;

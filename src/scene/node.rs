@@ -523,6 +523,17 @@ impl NodeView {
             return true;
         }
         let behavior = self.virtual_behavior();
+        // A source effect can stay attached (including its capture exclusion)
+        // while its actual render entry point is completely idle. Only an
+        // explicitly inert leaf may leave both repaint proofs unchanged.
+        // Geometry/history and capture/presentation policy are not skipped.
+        if behavior.idle_render_noop()
+            && !behavior.paints_subtree()
+            && !behavior.paints_when_hidden()
+            && self.children().is_empty()
+        {
+            return true;
+        }
         // This stricter proof is separate from the existing sparse-scissor
         // opt-in. Retained animation snapshots may change their footprint
         // even after settling; only the explicit direct style is admitted.

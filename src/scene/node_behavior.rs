@@ -46,6 +46,12 @@ pub trait NodeBehavior: Downcast {
     fn sparse_repaint_safe(&self) -> bool {
         false
     }
+    /// Opt in only when the actual render entry point immediately returns:
+    /// no pixels, subtree sampling, animation advance or frame callback.
+    /// This is a current-state paint fact, not a visibility/capture grant.
+    fn idle_render_noop(&self) -> bool {
+        false
+    }
     fn paints_when_hidden(&self) -> bool {
         false
     }
