@@ -143,7 +143,10 @@ run_tests(){
 # Explicit hardware-free Vulkan and existing software EGL/recording-device
 # fixtures. The native pool tests are ownership-state policy tests; no actual
 # external GPU image export/DRM framebuffer/KMS success is claimed here.
-run_tests renderer-real "$render_test" 23 0
+run_tests renderer-real "$render_test" 27 0
+if ! report visual-dual-pixel-compare python3 ci/verify-vulkan-visual-frames.py "$evidence/vulkan-pixels" "$evidence/visual-comparison.json"; then
+ failures+=("actual dual production visual pixel mismatch or absent raw fixture")
+fi
 # Actual per-level GPU copies are emitted by the mip chain unit test.
 # Run it before independent mandatory 29-frame comparison, never accept
 # missing level evidence or a CPU approximation of mip generation.
