@@ -41,8 +41,9 @@ allocation, 16384 draws) fails the frame without partial publication. Later
 qualified source paths include [ordered enclosing backdrop](vulkan-backdrop-source-stack.md),
 SDR output tint, [same-submit private native capture](vulkan-foreign-capture.md)
 and [texture mesh/Genie](vulkan-grid.md) with its own aggregate vertex bound.
-Mipmap filtering, private native animation readback and managed/HDR resolve
-remain separate work. No physical Vulkan/KMS proof follows from local
+[Mipmap filtering](vulkan-mipmap.md) and [owned native animation readback](vulkan-animation-snapshot.md)
+are qualified separately; managed/HDR resolve remains separate work. No
+physical Vulkan/KMS proof follows from local
 optimal-tiling tests.
 
 Actual software-qualified tests: ordered same-frame old/new nested

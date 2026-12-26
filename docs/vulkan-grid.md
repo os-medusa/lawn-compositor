@@ -30,7 +30,7 @@ errors. The source oracle compiles the actual original Genie geometry using the
 locked build's unique Toolkit artifact, generates actual GLES pixels and checks
 the exact dimensions and per-channel tolerance, not a stored reference image.
 
-This is the texture mesh primitive, not the entire minimize/restore workflow.
-Trilinear mipmap generation/LOD, private owned animation thumbnail/landing
-readback on native frames and managed/HDR output remain separate work. No
-physical DRM/native GPU or KMS qualification is inferred; GLES remains default.
+The texture mesh primitive now also participates in the separately qualified
+[trilinear mipmap](vulkan-mipmap.md) and [owned animation thumbnail/landing](vulkan-animation-snapshot.md)
+software workflows. Managed/HDR output remains separate work. No physical
+DRM/native GPU or KMS qualification is inferred; GLES remains default.

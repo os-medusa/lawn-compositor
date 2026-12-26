@@ -8,7 +8,7 @@ use super::{
     vulkan_shaders as shader,
 };
 use ash::vk;
-use std::rc::Rc;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Blend {
@@ -110,6 +110,7 @@ pub(crate) struct Pipelines {
     mask: vk::Pipeline,
     glass: vk::Pipeline,
     sampler: vk::Sampler,
+    mip_samplers: RefCell<BTreeMap<u32, vk::Sampler>>,
 }
 impl Pipelines {
     pub(crate) fn new(owner: &Rc<VulkanDevice>, format: vk::Format) -> Result<Rc<Self>> {
@@ -141,6 +142,7 @@ impl Pipelines {
             mask: vk::Pipeline::null(),
             glass: vk::Pipeline::null(),
             sampler: vk::Sampler::null(),
+            mip_samplers: RefCell::new(BTreeMap::new()),
         };
         let device = owner.device();
         let ubo = vk::DescriptorSetLayoutBinding::default()
@@ -387,6 +389,37 @@ impl Pipelines {
     pub(crate) fn sampler(&self) -> vk::Sampler {
         self.sampler
     }
+    /// Exact source GL_LINEAR_MIPMAP_LINEAR / TEXTURE_MAX_LOD. The
+    /// per-draw immutable sampler identity survives later LOD changes; this
+    /// pipeline owner (including the bounded cache) is retained by the GPU.
+    pub(crate) fn mip_sampler(&self, last: u32) -> Result<vk::Sampler> {
+        if last == 0 {
+            return Ok(self.sampler);
+        }
+        if self.owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        if last > 30 {
+            return Err(VulkanError::Invalid("mip sampler level"));
+        }
+        if let Some(sampler) = self.mip_samplers.borrow().get(&last).copied() {
+            return Ok(sampler);
+        }
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .min_lod(0.)
+            .max_lod(last as f32);
+        let sampler = self
+            .owner
+            .check_vk(unsafe { self.owner.device().create_sampler(&info, None) })?;
+        self.mip_samplers.borrow_mut().insert(last, sampler);
+        Ok(sampler)
+    }
 }
 impl Drop for Pipelines {
     fn drop(&mut self) {
@@ -410,6 +443,9 @@ impl Drop for Pipelines {
                 if pipeline != vk::Pipeline::null() {
                     device.destroy_pipeline(pipeline, None);
                 }
+            }
+            for sampler in self.mip_samplers.get_mut().values() {
+                device.destroy_sampler(*sampler, None);
             }
             if self.sampler != vk::Sampler::null() {
                 device.destroy_sampler(self.sampler, None);

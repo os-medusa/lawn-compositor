@@ -13,12 +13,16 @@ use super::{
     sync_fence::SyncFence,
     texture::{PixelFormat, Texture},
 };
-use lawn_toolkit::base::{
-    geometry::{Point, PointF, Rect, RectF, Size, SizeF},
-    region::Region,
-    transform::AffineTransform,
+use lawn_toolkit::{
+    base::{
+        geometry::{Point, PointF, Rect, RectF, Size, SizeF},
+        region::Region,
+        transform::AffineTransform,
+    },
+    ui::bitmap::Bitmap,
 };
 use std::{
+    cell::Cell,
     collections::VecDeque,
     rc::{Rc, Weak},
     sync::Mutex,
@@ -80,6 +84,60 @@ impl Default for WindowCorners {
             radius_scale: SizeF::new(1.0, 1.0),
         }
     }
+}
+
+/// Internal minimized-window thumbnail request. It describes one existing
+/// compositor-owned animation image, not an arbitrary capture painter.
+#[derive(Clone, Copy)]
+pub struct AnimationSnapshotRequest {
+    pub size: Size,
+    pub target: RectF,
+    pub body: RoundedShape,
+    pub landing: bool,
+}
+/// Return false when the precise animation request has been superseded.
+pub type AnimationSnapshotCallback = Rc<dyn Fn(&Bitmap<'_>) -> bool>;
+/// An independently generated landing image. Deferred renderers may use its
+/// exact ordered producer within the issuing frame, but may not carry it to
+/// later frames until actual presentation and GPU readback proof succeed.
+pub struct AnimationLandingTexture {
+    texture: Box<dyn Texture>,
+    accepted: Rc<Cell<Option<bool>>>,
+}
+impl AnimationLandingTexture {
+    pub(crate) fn proved(texture: Box<dyn Texture>) -> Self {
+        Self {
+            texture,
+            accepted: Rc::new(Cell::new(Some(true))),
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn pending(texture: Box<dyn Texture>) -> (Self, Rc<Cell<Option<bool>>>) {
+        let accepted = Rc::new(Cell::new(None));
+        (
+            Self {
+                texture,
+                accepted: accepted.clone(),
+            },
+            accepted,
+        )
+    }
+    pub fn texture_if_ready(&self, renderer: &dyn Renderer) -> Option<&dyn Texture> {
+        let issuing_frame_only = match self.accepted.get() {
+            Some(false) => return None,
+            Some(true) => false,
+            None => true,
+        };
+        renderer
+            .animation_snapshot_texture_ready(self.texture.as_ref(), issuing_frame_only)
+            .then_some(self.texture.as_ref())
+    }
+}
+/// Immediate bitmap on the original synchronous backend, or a deferred
+/// delivery bound to the actual accepting frame on the native Vulkan backend.
+pub struct AnimationSnapshot {
+    pub immediate: Option<Bitmap<'static>>,
+    pub landing: Option<AnimationLandingTexture>,
 }
 
 pub type TextureSet = Vec<Option<Rc<dyn Texture>>>;
@@ -361,6 +419,42 @@ pub trait Renderer {
         _paint: &mut dyn FnMut(&mut dyn Renderer),
     ) -> lawn_toolkit::ui::bitmap::Bitmap<'static> {
         lawn_toolkit::ui::bitmap::Bitmap::default()
+    }
+    /// A separate native capture owner is still required for screen capture.
+    /// This path is only the existing internal minimized-window snapshot.
+    fn animation_snapshot_available(&self) -> bool {
+        true
+    }
+    fn animation_snapshot_texture_ready(
+        &self,
+        _texture: &dyn Texture,
+        issuing_frame_only: bool,
+    ) -> bool {
+        !issuing_frame_only
+    }
+    fn snapshot_animation_texture(
+        &mut self,
+        texture: &dyn Texture,
+        request: AnimationSnapshotRequest,
+        _on_ready: AnimationSnapshotCallback,
+    ) -> Option<AnimationSnapshot> {
+        // Preserve the original synchronous EGL/mocks path, including the
+        // exact body and previously selected texture LOD. The caller invokes
+        // the returned bitmap callback only after releasing its cache borrow.
+        let image = self.render_to_image(request.size, &mut |r| {
+            r.push_rounded_clip(request.body);
+            r.draw_texture_f(texture, request.target, 1.);
+            r.pop_rounded_clip();
+        });
+        if image.is_null() {
+            return None;
+        }
+        // The original caller restores source LOD before uploading the
+        // immediate landing bitmap; that order remains at the caller.
+        Some(AnimationSnapshot {
+            immediate: Some(image),
+            landing: None,
+        })
     }
     fn enable_trilinear_filtering(&mut self, _texture: &dyn Texture) {}
     fn limit_mipmap_level(&mut self, _texture: &dyn Texture, _level: i32) {}

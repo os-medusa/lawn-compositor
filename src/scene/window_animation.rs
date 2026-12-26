@@ -27,7 +27,10 @@ use super::{
 use crate::render::{
     damage::cover_samples,
     output_scheduler::monotonic_now,
-    renderer::{BackdropPass, Renderer, WindowCorners},
+    renderer::{
+        AnimationLandingTexture, AnimationSnapshotCallback, AnimationSnapshotRequest, BackdropPass,
+        Renderer, WindowCorners,
+    },
     rounded_shape::RoundedShape,
     texture::{PixelFormat, Texture},
 };
@@ -44,7 +47,7 @@ use lawn_toolkit::{
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -345,18 +348,79 @@ struct Cache {
     old_bounds: Rect,
     visual: WindowVisualState,
     old_visual: WindowVisualState,
-    landing_texture: Option<Box<dyn Texture>>,
+    landing_texture: Option<AnimationLandingTexture>,
     below: BTreeMap<String, BelowTexture>,
 }
 type SnapshotCallback = Rc<dyn Fn(&Bitmap<'_>)>;
+type SnapshotReceiptCallback = Rc<dyn Fn(&Bitmap<'_>, AnimationSnapshotReceipt)>;
+#[derive(Clone, Copy, Default)]
+struct SnapshotGeneration {
+    generation: u64,
+    delivered_rank: u8,
+}
+/// Current animation request and initial/landing rank, rechecked by the WM
+/// after posting its thumbnail update. Weak ownership prevents a retired
+/// animation from authorizing a delayed result.
+#[derive(Clone)]
+pub struct AnimationSnapshotReceipt {
+    owner: Weak<Cell<SnapshotGeneration>>,
+    generation: u64,
+    rank: u8,
+}
+impl AnimationSnapshotReceipt {
+    pub fn is_current(&self) -> bool {
+        self.owner.upgrade().is_some_and(|owner| {
+            let current = owner.get();
+            current.generation == self.generation && current.delivered_rank == self.rank
+        })
+    }
+}
+fn next_snapshot_generation(owner: &Cell<SnapshotGeneration>) {
+    owner.set(SnapshotGeneration {
+        generation: owner.get().generation.wrapping_add(1),
+        delivered_rank: 0,
+    });
+}
+fn snapshot_delivery(
+    owner: &Rc<Cell<SnapshotGeneration>>,
+    rank: u8,
+    callback: SnapshotReceiptCallback,
+) -> AnimationSnapshotCallback {
+    let generation = owner.get().generation;
+    let owner = Rc::downgrade(owner);
+    Rc::new(move |image| {
+        if image.is_null() {
+            return false;
+        }
+        let Some(live) = owner.upgrade() else {
+            return false;
+        };
+        let before = live.get();
+        if before.generation != generation || before.delivered_rank >= rank {
+            return false;
+        }
+        live.set(SnapshotGeneration {
+            generation,
+            delivered_rank: rank,
+        });
+        let receipt = AnimationSnapshotReceipt {
+            owner: owner.clone(),
+            generation,
+            rank,
+        };
+        callback(image, receipt.clone());
+        receipt.is_current()
+    })
+}
 pub struct WindowAnimation {
     timing: Cell<Timing>,
     cache: RefCell<Cache>,
     clock: Box<dyn Fn() -> f64>,
     minimize_adjustments: RefCell<Vec<TargetAdjustment>>,
     genie_frame: RefCell<GenieFrame>,
-    snapshot: RefCell<Option<SnapshotCallback>>,
-    landing_snapshot: RefCell<Option<SnapshotCallback>>,
+    snapshot: RefCell<Option<SnapshotReceiptCallback>>,
+    landing_snapshot: RefCell<Option<SnapshotReceiptCallback>>,
+    snapshot_generation: Rc<Cell<SnapshotGeneration>>,
     snapshot_pixels: Cell<i32>,
     finished: RefCell<Option<Rc<dyn Fn()>>>,
     above_panels_changed: RefCell<Option<Rc<dyn Fn()>>>,
@@ -373,6 +437,7 @@ impl WindowAnimation {
                 genie_frame: RefCell::default(),
                 snapshot: RefCell::default(),
                 landing_snapshot: RefCell::default(),
+                snapshot_generation: Rc::new(Cell::new(SnapshotGeneration::default())),
                 snapshot_pixels: Cell::new(0),
                 finished: RefCell::default(),
                 above_panels_changed: RefCell::default(),
@@ -554,6 +619,7 @@ impl WindowAnimation {
         c.old_texture = None;
         c.landing_texture = None;
         drop(c);
+        next_snapshot_generation(&self.snapshot_generation);
         self.snapshot.borrow_mut().take();
         self.landing_snapshot.borrow_mut().take();
         Self::changed(node);
@@ -618,6 +684,7 @@ impl WindowAnimation {
         s.genie_rise = 0.;
         s.genie_rise_known = false;
         self.minimize_adjustments.borrow_mut().clear();
+        next_snapshot_generation(&self.snapshot_generation);
         self.snapshot.borrow_mut().take();
         self.landing_snapshot.borrow_mut().take();
         if ty == AnimationType::Minimize {
@@ -697,7 +764,20 @@ impl WindowAnimation {
         *self.above_panels_changed.borrow_mut() = callback;
     }
     pub fn request_snapshot(node: &NodeView, callback: SnapshotCallback, maximum_pixels: i32) {
+        Self::request_snapshot_with_receipt(
+            node,
+            Rc::new(move |image, _| callback(image)),
+            maximum_pixels,
+        );
+    }
+    pub fn request_snapshot_with_receipt(
+        node: &NodeView,
+        callback: SnapshotReceiptCallback,
+        maximum_pixels: i32,
+    ) {
         if let Some(a) = node.behavior::<Self>() {
+            next_snapshot_generation(&a.snapshot_generation);
+            a.cache.borrow_mut().landing_texture = None;
             *a.snapshot.borrow_mut() = Some(callback.clone());
             *a.landing_snapshot.borrow_mut() = Some(callback);
             a.snapshot_pixels.set(maximum_pixels.max(1));
@@ -1565,7 +1645,10 @@ impl WindowAnimation {
         c: &mut Cache,
         s: Timing,
         landing: bool,
-    ) -> Option<(SnapshotCallback, Bitmap<'static>)> {
+    ) -> Option<(AnimationSnapshotCallback, Bitmap<'static>)> {
+        if !renderer.animation_snapshot_available() {
+            return None;
+        }
         let callback = if landing {
             self.landing_snapshot.borrow_mut().take()
         } else {
@@ -1612,30 +1695,42 @@ impl WindowAnimation {
         let minification = (texture.size().width as f64 / target.width())
             .min(texture.size().height as f64 / target.height());
         let level = minification.max(1.).log2().floor() as i32;
+        let ready = snapshot_delivery(
+            &self.snapshot_generation,
+            if landing { 2 } else { 1 },
+            callback,
+        );
         renderer.limit_mipmap_level(texture, level);
-        let image = renderer.render_to_image(size, &mut |r| {
-            r.push_rounded_clip(body_shape(
-                &c.visual,
-                c.current.bounds,
-                RectF::from(Rect::from(size)),
-            ));
-            r.draw_texture_f(texture, target, 1.);
-            r.pop_rounded_clip();
-        });
+        let image = renderer.snapshot_animation_texture(
+            texture,
+            AnimationSnapshotRequest {
+                size,
+                target,
+                body: body_shape(&c.visual, c.current.bounds, RectF::from(Rect::from(size))),
+                landing,
+            },
+            ready.clone(),
+        );
         renderer.limit_mipmap_level(texture, -1);
-        if image.is_null() {
-            return None;
-        }
+        let image = image?;
         if landing {
-            let rgba = image.converted(Format::Rgba8888Premultiplied);
-            c.landing_texture = renderer.create_owned_texture(
-                rgba.size(),
-                rgba.bits(),
-                rgba.stride() as i32,
-                PixelFormat::Rgba8888,
-            );
+            c.landing_texture = if let Some(bitmap) = &image.immediate {
+                // Original synchronous source: restore LOD, then create the
+                // landing texture from the completed RGBA bitmap.
+                let rgba = bitmap.converted(Format::Rgba8888Premultiplied);
+                renderer
+                    .create_owned_texture(
+                        rgba.size(),
+                        rgba.bits(),
+                        rgba.stride() as i32,
+                        PixelFormat::Rgba8888,
+                    )
+                    .map(AnimationLandingTexture::proved)
+            } else {
+                image.landing
+            };
         }
-        Some((callback, image))
+        image.immediate.map(|bitmap| (ready, bitmap))
     }
     fn draws_directly(&self, s: Timing, node: &NodeView, content_changed: bool) -> bool {
         if s.style == AnimationStyle::Popup {
@@ -2198,6 +2293,28 @@ impl NodeBehavior for WindowAnimation {
             }
         }
         let mut c = self.cache.borrow_mut();
+        // Native recorded images are only reusable after their exact issuing
+        // graph is accepted (or from a producer in this recording). A dropped
+        // previous frame can leave an unissued wrapper in the animation
+        // cache. Neither a frozen minimize/close nor a held crossfade may
+        // sample that image: use the existing missing-cache/recapture paths,
+        // preserving every still-proved frozen image and synchronous
+        // renderer behavior across color-context changes.
+        if c.current
+            .texture
+            .as_deref()
+            .is_some_and(|t| !renderer.animation_snapshot_texture_ready(t, false))
+        {
+            c.current.texture = None;
+            c.current.reusable = false;
+            c.current.direct_backdrop = false;
+        }
+        if c.old_texture
+            .as_deref()
+            .is_some_and(|t| !renderer.animation_snapshot_texture_ready(t, false))
+        {
+            c.old_texture = None;
+        }
         if s.running && s.ty.is_cross_fade() && !s.bounds_content_ready && c.old_texture.is_some() {
             let mut held = s.presented;
             held.opacity *= s.opacity;
@@ -2233,6 +2350,7 @@ impl NodeBehavior for WindowAnimation {
         self.timing.set(s);
         let frozen = (s.closing || s.ty == AnimationType::Minimize) && !s.is_presented_hidden(node);
         if frozen && c.current.texture.is_none() {
+            next_snapshot_generation(&self.snapshot_generation);
             self.snapshot.borrow_mut().take();
             self.landing_snapshot.borrow_mut().take();
             s.holding = false;
@@ -2577,14 +2695,13 @@ impl NodeBehavior for WindowAnimation {
         } else if (s.running || s.holding)
             && s.ty == AnimationType::Minimize
             && value.progress >= 1.
-            && c.landing_texture.is_some()
             && !s.is_presented_hidden(node)
+            && let Some(texture) = c
+                .landing_texture
+                .as_ref()
+                .and_then(|landing| landing.texture_if_ready(renderer))
         {
-            renderer.draw_texture_f(
-                c.landing_texture.as_deref().unwrap(),
-                value.bounds,
-                value.opacity,
-            );
+            renderer.draw_texture_f(texture, value.bounds, value.opacity);
         } else if !frozen || s.running || s.holding {
             let dissolved = (value.progress / CROSS_FADE_CONTENT_SHARE).min(1.);
             let blend = if s.running && s.ty.is_cross_fade() {
@@ -2654,5 +2771,53 @@ impl NodeBehavior for WindowAnimation {
             }
             Self::changed(node);
         }
+    }
+}
+
+#[cfg(test)]
+mod animation_snapshot_generation_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_thumbnail_receipt_requires_exact_generation_and_latest_landing_rank() {
+        let owner = Rc::new(Cell::new(SnapshotGeneration::default()));
+        next_snapshot_generation(&owner);
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let callback: SnapshotReceiptCallback = Rc::new({
+            let delivered = delivered.clone();
+            move |_, receipt| delivered.borrow_mut().push(receipt)
+        });
+        let initial = snapshot_delivery(&owner, 1, callback.clone());
+        let landing = snapshot_delivery(&owner, 2, callback.clone());
+        let image = Bitmap::new(1, 1, Format::Rgba8888Premultiplied);
+        assert!(initial(&image));
+        let posted_initial = delivered.borrow()[0].clone();
+        assert!(posted_initial.is_current());
+        assert!(landing(&image));
+        let posted_landing = delivered.borrow()[1].clone();
+        assert!(
+            !posted_initial.is_current(),
+            "late initial cannot overwrite landing"
+        );
+        assert!(posted_landing.is_current());
+        assert!(!initial(&image));
+        next_snapshot_generation(&owner);
+        assert!(
+            !posted_landing.is_current(),
+            "new minimize invalidates posted thumbnail"
+        );
+        assert!(
+            !landing(&image),
+            "old frame callback cannot acquire new generation"
+        );
+        let new_initial = snapshot_delivery(&owner, 1, callback);
+        assert!(new_initial(&image));
+        let posted_new = delivered.borrow()[2].clone();
+        assert!(posted_new.is_current());
+        drop(owner);
+        assert!(
+            !posted_new.is_current(),
+            "destroyed animation revokes receipt"
+        );
     }
 }

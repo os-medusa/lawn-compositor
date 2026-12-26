@@ -32,6 +32,25 @@ pub(crate) fn byte_len(size: Size) -> Result<usize> {
         .filter(|&n| n != 0 && n <= 256 * 1024 * 1024)
         .ok_or(VulkanError::Invalid("image byte range"))
 }
+/// Original GL mip geometry: floor halve each odd dimension, clamp to one.
+pub(crate) fn mip_levels(size: Size) -> Result<Vec<Size>> {
+    byte_len(size)?;
+    let mut size = size;
+    let mut levels = vec![size];
+    while size.width > 1 || size.height > 1 {
+        size = Size::new((size.width / 2).max(1), (size.height / 2).max(1));
+        levels.push(size);
+    }
+    Ok(levels)
+}
+pub(crate) fn mip_chain_bytes(size: Size) -> Result<usize> {
+    mip_levels(size)?
+        .into_iter()
+        .try_fold(0usize, |sum, level| {
+            sum.checked_add(byte_len(level)?)
+                .ok_or(VulkanError::Invalid("mip image byte range"))
+        })
+}
 pub(crate) fn extent(size: Size) -> vk::Extent3D {
     vk::Extent3D {
         width: size.width as u32,
@@ -195,6 +214,8 @@ pub(crate) struct VulkanImage {
     view: vk::ImageView,
     size: Size,
     format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    levels: u32,
     layout: Cell<vk::ImageLayout>,
 }
 impl VulkanImage {
@@ -211,7 +232,7 @@ impl VulkanImage {
         usage: vk::ImageUsageFlags,
         format: vk::Format,
     ) -> Result<Rc<Self>> {
-        Self::create(owner, size, usage, format, false)
+        Self::create(owner, size, usage, format, false, 1)
     }
     /// Private GPU-only parent-prefix capture. The source native XRGB
     /// attachment has no meaningful alpha channel; sample its captured RGB
@@ -227,6 +248,31 @@ impl VulkanImage {
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             TARGET_FORMAT,
             opaque,
+            1,
+        )
+    }
+    /// Distinct immutable mip version of a local rendered SDR image. No
+    /// output/sampled foreign usage and no storage alias with the base image.
+    pub(crate) fn mip_chain(owner: &Rc<VulkanDevice>, base: &VulkanImage) -> Result<Rc<Self>> {
+        if !base.belongs_to(owner)
+            || !base.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+            || base.levels != 1
+        {
+            return Err(VulkanError::Unsupported("local mip source usage"));
+        }
+        let levels = mip_levels(base.size)?.len() as u32;
+        if levels < 2 {
+            return Err(VulkanError::Unsupported("single-level mip source"));
+        }
+        Self::create(
+            owner,
+            base.size,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            base.format,
+            false,
+            levels,
         )
     }
     fn create(
@@ -235,6 +281,7 @@ impl VulkanImage {
         usage: vk::ImageUsageFlags,
         format: vk::Format,
         opaque_sample: bool,
+        levels: u32,
     ) -> Result<Rc<Self>> {
         if owner.is_poisoned() {
             return Err(VulkanError::Poisoned);
@@ -246,6 +293,9 @@ impl VulkanImage {
             return Err(VulkanError::Unsupported("SDR image format"));
         }
         byte_len(size)?;
+        if levels == 0 || (levels > 1 && levels > mip_levels(size)?.len() as u32) {
+            return Err(VulkanError::Invalid("image mip level count"));
+        }
         let limits = owner.physical().limits();
         if size.width as u32 > limits.max_image_dimension2_d
             || size.height as u32 > limits.max_image_dimension2_d
@@ -274,6 +324,31 @@ impl VulkanImage {
         if usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
             required |= vk::FormatFeatureFlags::TRANSFER_DST;
         }
+        if levels > 1 {
+            // glGenerateMipmap fallback is linear base sampling if the actual
+            // selected local format cannot support a linear blit chain.
+            required |= vk::FormatFeatureFlags::BLIT_SRC
+                | vk::FormatFeatureFlags::BLIT_DST
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+            let image_properties = owner.check_vk(unsafe {
+                owner
+                    .instance()
+                    .get_physical_device_image_format_properties(
+                        owner.physical_handle(),
+                        format,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        vk::ImageCreateFlags::empty(),
+                    )
+            })?;
+            if image_properties.max_mip_levels < levels
+                || image_properties.max_extent.width < size.width as u32
+                || image_properties.max_extent.height < size.height as u32
+            {
+                return Err(VulkanError::Unsupported("optimal mip image extent/levels"));
+            }
+        }
         if !properties.optimal_tiling_features.contains(required) {
             return Err(VulkanError::Unsupported(
                 "required SDR optimal image format features",
@@ -283,7 +358,7 @@ impl VulkanImage {
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(extent(size))
-            .mip_levels(1)
+            .mip_levels(levels)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -299,6 +374,8 @@ impl VulkanImage {
             view: vk::ImageView::null(),
             size,
             format,
+            usage,
+            levels,
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
         };
         let req = unsafe { device.get_image_memory_requirements(image) };
@@ -323,7 +400,7 @@ impl VulkanImage {
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
             .components(components)
-            .subresource_range(color_range());
+            .subresource_range(color_range().level_count(levels));
         result.view = owner.check_vk(unsafe { device.create_image_view(&view_info, None) })?;
         Ok(Rc::new(result))
     }
@@ -338,6 +415,12 @@ impl VulkanImage {
     }
     pub(crate) fn format(&self) -> vk::Format {
         self.format
+    }
+    pub(crate) fn levels(&self) -> u32 {
+        self.levels
+    }
+    pub(crate) fn usage(&self) -> vk::ImageUsageFlags {
+        self.usage
     }
     pub(crate) fn layout(&self) -> vk::ImageLayout {
         self.layout.get()
@@ -521,6 +604,8 @@ pub(crate) struct VulkanTexture {
     metadata: TextureMetadata,
     content_pixels: RectF,
     rendered: bool,
+    mips: RefCell<Option<Rc<VulkanImage>>>,
+    max_lod: Cell<i32>,
 }
 impl VulkanTexture {
     pub(crate) fn rendered(image: Rc<VulkanImage>, content_pixels: RectF) -> Box<Self> {
@@ -530,7 +615,31 @@ impl VulkanTexture {
             metadata: Default::default(),
             content_pixels,
             rendered: true,
+            mips: RefCell::new(None),
+            max_lod: Cell::new(-1),
         })
+    }
+    pub(crate) fn mip_image(&self) -> Option<Rc<VulkanImage>> {
+        self.mips.borrow().clone()
+    }
+    pub(crate) fn install_mips(&self, chain: Rc<VulkanImage>) {
+        self.mips.replace(Some(chain));
+        self.max_lod.set(-1);
+    }
+    pub(crate) fn clear_mips(&self) {
+        self.mips.replace(None);
+        self.max_lod.set(-1);
+    }
+    pub(crate) fn limit_mips(&self, level: i32) {
+        self.max_lod.set(level);
+    }
+    pub(crate) fn mip_max_lod(&self, chain: &VulkanImage) -> u32 {
+        let last = chain.levels() - 1;
+        if self.max_lod.get() < 0 {
+            last
+        } else {
+            (self.max_lod.get() as u32).min(last)
+        }
     }
     pub(crate) fn rendered_target(&self) -> bool {
         self.rendered
@@ -558,6 +667,8 @@ impl VulkanTexture {
             metadata: Default::default(),
             content_pixels: RectF::default(),
             rendered: false,
+            mips: RefCell::new(None),
+            max_lod: Cell::new(-1),
         });
         texture.metadata().content_opaque.set(!format.has_alpha());
         Ok(texture)
@@ -586,9 +697,13 @@ impl VulkanTexture {
             upload_rgba(owner, &replacement, &rgba)?;
             drop(current);
             self.image.replace(replacement);
+            self.clear_mips();
             Ok(())
         } else {
-            upload_rgba(owner, &current, &rgba)
+            upload_rgba(owner, &current, &rgba)?;
+            drop(current);
+            self.clear_mips();
+            Ok(())
         }
     }
     pub(crate) fn image(&self) -> Rc<VulkanImage> {

@@ -1147,3 +1147,231 @@ fn native_window_animation_blur_snapshot_matches_direct_scene() {
         }
     }
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn actual_vulkan_default_minimize_genie_landing_and_cancelled_cache() {
+    use lawn_compositor::{
+        backend::drm::scene_output_host::NativeFrameRenderer,
+        render::{
+            presentation::PresentationResult, vulkan_device::VulkanDevice,
+            vulkan_image::VulkanTarget, vulkan_renderer::VulkanRenderer,
+        },
+        scene::window_animation::AnimationSnapshotReceipt,
+    };
+    use std::cell::RefCell;
+    let size = Size::new(320, 240);
+    let bounds = Rect::new(50, 30, 160, 120);
+    let dock = Rect::new(100, 190, 120, 50);
+    let slot = Rect::new(140, 200, 40, 30);
+    // Real synthetic client pixel upload, SurfaceNode and source animation
+    // behavior. Only the test display acknowledgement is modeled; every
+    // frame, local image, mip, mesh, landing and readback uses actual Vulkan.
+    let setup = || {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut renderer = VulkanRenderer::new(device).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        let mut scene = Scene::default();
+        scene.set_background(BLACK);
+        scene.set_size(size);
+        let now = Rc::new(Cell::new(0.));
+        let clock = now.clone();
+        let node = Animation::create(Some(Box::new(move || clock.get())));
+        node.set_geometry(bounds);
+        let client = SurfaceNode::create("actual uploaded animation client");
+        client.set_geometry(Rect::from(bounds.size()));
+        let texture: Rc<dyn Texture> = Rc::from(
+            renderer
+                .create_owned_texture(
+                    bounds.size(),
+                    &[255, 0, 0, 255].repeat((bounds.width() * bounds.height()) as usize),
+                    bounds.width() * 4,
+                    PixelFormat::Rgba8888,
+                )
+                .unwrap(),
+        );
+        SurfaceNode::set_texture(&client, Some(SurfaceTexture::Texture(texture)));
+        // A captured client is drawn through the real compositor-owned
+        // window texture, not the direct opaque bypass.
+        node.add_child(client).unwrap();
+        Animation::finish(&node);
+        let window = scene.root().add_child(node).unwrap();
+        (renderer, target, scene, window, now)
+    };
+    for genie in [false, true] {
+        let (mut renderer, target, scene, window, now) = setup();
+        let snapshots = Rc::new(RefCell::new(Vec::<(
+            Bitmap<'static>,
+            AnimationSnapshotReceipt,
+        )>::new()));
+        let paint = |r: &mut VulkanRenderer, present: bool| {
+            assert!(r.begin_frame(target.clone()));
+            r.state_mut().frame_time = now.get();
+            r.state_mut().frame_period = 16.;
+            r.state_mut().presentation_submission = Some(PresentationSubmission::default());
+            let previous = snapshots.borrow().len();
+            scene.render(r);
+            assert!(
+                !r.frame_failed(),
+                "actual source minimize frame failed at {} (genie={genie}): {:?}",
+                now.get(),
+                r.fatal_error()
+            );
+            let image = r
+                .finish_frame_readback()
+                .expect("actual submitted WindowAnimation frame");
+            assert_eq!(
+                snapshots.borrow().len(),
+                previous,
+                "GPU completion alone is not thumbnail presentation"
+            );
+            let mut submission = r.state_mut().presentation_submission.take().unwrap();
+            submission.complete(PresentationResult {
+                presented: present,
+                nanoseconds: 1,
+                ..Default::default()
+            });
+            image
+        };
+        let initial = paint(&mut renderer, true);
+        assert_eq!(initial.pixel(130, 90), 0xffff0000);
+        assert_eq!(initial.pixel(20, 20), 0xff000000);
+        let animation = window.with(|n| n.behavior::<Animation>().unwrap()).unwrap();
+        animation.set_genie(genie, 400., 30., Rect::from(size), dock);
+        animation.set_hold_at_end(true);
+        window.with(|n| {
+            n.set_visible(false);
+            Animation::start(n, Type::Minimize, bounds, slot, true);
+            Animation::request_snapshot_with_receipt(
+                n,
+                Rc::new({
+                    let snapshots = snapshots.clone();
+                    move |bitmap, receipt| {
+                        snapshots.borrow_mut().push((
+                            Bitmap::copy_of(
+                                bitmap.bits(),
+                                bitmap.width(),
+                                bitmap.height(),
+                                bitmap.stride(),
+                                bitmap.format(),
+                            ),
+                            receipt,
+                        ))
+                    }
+                }),
+                256,
+            );
+        });
+        paint(&mut renderer, true);
+        assert_eq!(
+            snapshots.borrow().len(),
+            1,
+            "actual first minimize thumbnail"
+        );
+        assert_eq!(snapshots.borrow()[0].0.pixel(60, 60), 0xffff0000);
+        let first = snapshots.borrow()[0].1.clone();
+        assert!(first.is_current());
+        assert!(animation.is_running());
+        assert_eq!(animation.uses_genie(), genie);
+        let mut steps = 0;
+        while animation.is_running() && steps < 80 {
+            now.set(now.get() + 16.);
+            paint(&mut renderer, true);
+            steps += 1;
+        }
+        assert!(
+            steps > 1 && steps < 80,
+            "real source animation reached its landing"
+        );
+        assert!(animation.is_holding());
+        assert_eq!(
+            snapshots.borrow().len(),
+            2,
+            "actual final landing thumbnail"
+        );
+        let snapshots_now = snapshots.borrow();
+        assert_eq!(snapshots_now[1].0.size(), slot.size());
+        assert_eq!(snapshots_now[1].0.pixel(20, 15), 0xffff0000);
+        assert!(
+            !first.is_current(),
+            "old posted initial thumbnail superseded by actual landing"
+        );
+        let landing = snapshots_now[1].1.clone();
+        assert!(landing.is_current());
+        drop(snapshots_now);
+        let held = paint(&mut renderer, true);
+        assert_eq!(
+            held.pixel(160, 215),
+            0xffff0000,
+            "actual proved landing texture on held frame"
+        );
+        window.with(Animation::release_hold);
+        let hidden = paint(&mut renderer, true);
+        assert_eq!(hidden.pixel(160, 215), 0xff000000);
+        window.with(|n| {
+            n.set_visible(true);
+            Animation::start(n, Type::Restore, slot, bounds, true);
+        });
+        assert!(
+            !landing.is_current(),
+            "restored/new animation invalidates delayed thumbnail"
+        );
+        paint(&mut renderer, true);
+        assert!(!renderer.device().is_poisoned());
+    }
+    // A previous visible recording may have returned a texture wrapper to
+    // the animation before it was accepted by the actual queue. No-pixel
+    // cancellation must take the original unavailable-cache completion
+    // path on minimize or close and never attempt to sample that wrapper.
+    for ty in [Type::Minimize, Type::Close] {
+        let (mut renderer, target, scene, window, now) = setup();
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.state_mut().presentation_submission = Some(PresentationSubmission::default());
+        scene.render(&mut renderer);
+        assert!(!renderer.frame_failed());
+        renderer.cancel_frame();
+        drop(renderer.state_mut().presentation_submission.take());
+        let called = Rc::new(Cell::new(false));
+        window.with(|n| {
+            n.set_visible(false);
+            if ty == Type::Close {
+                Animation::close(n);
+            } else {
+                Animation::start(n, Type::Minimize, bounds, slot, true);
+                Animation::request_snapshot(
+                    n,
+                    Rc::new({
+                        let called = called.clone();
+                        move |_| called.set(true)
+                    }),
+                    256,
+                );
+            }
+        });
+        now.set(16.);
+        assert!(renderer.begin_frame(target));
+        renderer.state_mut().presentation_submission = Some(PresentationSubmission::default());
+        scene.render(&mut renderer);
+        assert!(
+            !renderer.frame_failed(),
+            "unissued animation cache was sampled: {:?}",
+            renderer.fatal_error()
+        );
+        let image = renderer.finish_frame_readback().unwrap();
+        assert_eq!(image.pixel(130, 90), 0xff000000);
+        renderer
+            .state_mut()
+            .presentation_submission
+            .take()
+            .unwrap()
+            .complete(PresentationResult::default());
+        assert!(!called.get());
+        assert!(!renderer.device().is_poisoned());
+    }
+}

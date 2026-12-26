@@ -376,9 +376,9 @@ impl WindowState {
                         true,
                     );
                     let weak = weak_host.clone();
-                    WindowAnimation::request_snapshot(
+                    WindowAnimation::request_snapshot_with_receipt(
                         node,
-                        Rc::new(move |bitmap| {
+                        Rc::new(move |bitmap, receipt| {
                             if let Some(host) = weak.as_ref().and_then(Weak::upgrade) {
                                 let copy: Bitmap<'static> = Bitmap::copy_of(
                                     bitmap.bits(),
@@ -391,6 +391,9 @@ impl WindowState {
                                 host.run_later(
                                     Duration::ZERO,
                                     Box::new(move |t| {
+                                        if !receipt.is_current() {
+                                            return;
+                                        }
                                         if let Some(window) = weak
                                             .upgrade()
                                             .and_then(|h| h.window_by_id(id))

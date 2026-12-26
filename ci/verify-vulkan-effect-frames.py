@@ -29,6 +29,19 @@ EFFECTS = {
     "grid-deformed": (32, 24),
     "grid-rotated": (24, 32),
     "grid-genie": (32, 24),
+    "mipmap-draw-linear": (32, 24),
+    "mipmap-draw-lod0": (32, 24),
+    "mipmap-draw-lod1": (32, 24),
+    "mipmap-draw-unlimited": (32, 24),
+    "mipmap-ordered-versions": (32, 24),
+    "mipmap-private-lod1": (5, 4),
+    "mipmap-private-lod1-square": (5, 4),
+    "mipmap-fractional-final": (27, 21),
+    "mipmap-level-0": (17, 13),
+    "mipmap-level-1": (8, 6),
+    "mipmap-level-2": (4, 3),
+    "mipmap-level-3": (2, 1),
+    "mipmap-level-4": (1, 1),
 }
 
 

@@ -78,10 +78,10 @@ report format cargo fmt --check
 # One locked source compile, explicit artifacts rather than guessing a binary
 # or rebuilding shared Rust dependencies once per test. Integration tests
 # cause Cargo to build the actual compositor bin too.
-bash ci/with-toolkit-source.sh test --locked --features vulkan --lib --test vulkan_renderer --test layer_shell_protocol --test drm_framebuffer --test linux_dmabuf_protocol --test image_capture --test compositor_options --test headless_backend --no-run --message-format=json  > "$evidence/build.jsonl" 2> >(tee "$evidence/build.stderr" >&2)
+bash ci/with-toolkit-source.sh test --locked --features vulkan --lib --test vulkan_renderer --test layer_shell_protocol --test drm_framebuffer --test linux_dmabuf_protocol --test image_capture --test window_animation --test overview_node --test compositor_options --test headless_backend --no-run --message-format=json  > "$evidence/build.jsonl" 2> >(tee "$evidence/build.stderr" >&2)
 python3 - "$evidence/build.jsonl" "$scratch/executables.json" <<'PY'
 import hashlib,json,pathlib,sys
-wanted={"lawn_compositor":("lib",True),"vulkan_renderer":("test",True),"layer_shell_protocol":("test",True),"drm_framebuffer":("test",True),"linux_dmabuf_protocol":("test",True),"image_capture":("test",True),"compositor_options":("test",True),"headless_backend":("test",True),"lawn-compositor":("bin",False)}
+wanted={"lawn_compositor":("lib",True),"vulkan_renderer":("test",True),"layer_shell_protocol":("test",True),"drm_framebuffer":("test",True),"linux_dmabuf_protocol":("test",True),"image_capture":("test",True),"window_animation":("test",True),"overview_node":("test",True),"compositor_options":("test",True),"headless_backend":("test",True),"lawn-compositor":("bin",False)}
 found={}
 completed=False
 for line in open(sys.argv[1]):
@@ -118,6 +118,8 @@ layer_test=$(artifact layer_shell_protocol)
 drm_test=$(artifact drm_framebuffer)
 wire_test=$(artifact linux_dmabuf_protocol)
 capture_test=$(artifact image_capture)
+animation_test=$(artifact window_animation)
+overview_test=$(artifact overview_node)
 options_test=$(artifact compositor_options)
 headless_test=$(artifact headless_backend)
 compositor=$(artifact lawn-compositor)
@@ -138,7 +140,11 @@ run_tests(){
 # Explicit hardware-free Vulkan and existing software EGL/recording-device
 # fixtures. The native pool tests are ownership-state policy tests; no actual
 # external GPU image export/DRM framebuffer/KMS success is claimed here.
-run_tests renderer-real "$render_test" 21 0
+run_tests renderer-real "$render_test" 23 0
+# Actual per-level GPU copies are emitted by the mip chain unit test.
+# Run it before independent mandatory 29-frame comparison, never accept
+# missing level evidence or a CPU approximation of mip generation.
+run_tests actual-vulkan-mipmap-chain "$libtest" 2 0 render::vulkan_renderer::mipmap_tests::
 if ! report source-pixel-compare python3 ci/compare-vulkan-gles.py "$evidence/gles-source-sdr.rgba" "$evidence/vulkan-pixels/vulkan-source-sdr.rgba"; then
  failures+=("canonical SDR source pixel mismatch")
 fi
@@ -167,6 +173,10 @@ run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_
 run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_device::foreign_storage_tests::
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 run_tests grid-geometry-policy "$libtest" 2 0 render::vulkan_renderer::grid_geometry_tests::
+run_tests actual-owned-animation-snapshot "$libtest" 2 0 render::vulkan_renderer::animation_snapshot_tests::
+run_tests animation-snapshot-generation-rank "$libtest" 1 0 scene::window_animation::animation_snapshot_generation_tests::
+run_tests existing-window-animation "$animation_test" 22 0
+run_tests existing-overview-node "$overview_test" 17 0
 run_tests actual-vulkan-private-capture "$libtest" 7 0 render::vulkan_renderer::private_capture_tests::
 run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::image_capture::private_capture_proof_tests::private_capture_proof_rechecks_generation_and_authority_before_publication --exact
 run_tests capture-real-wire-and-authority "$capture_test" 8 0

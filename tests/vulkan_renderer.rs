@@ -304,10 +304,36 @@ fn actual_vulkan_bgra_stride_and_unsupported_frame_fail_closed() {
     assert_eq!(image.pixel(1, 0), 0xff0000ff);
     assert!(renderer.begin_frame(target.clone()));
     renderer.clear(color(0., 0., 0., 1.));
-    renderer.enable_trilinear_filtering(texture.as_ref()); // unported required mipmaps
+    // Source GL preserves linear sampling if a texture cannot generate a
+    // mip chain. Non-rendered uploads are outside the native mip admission,
+    // so verify real unchanged fallback pixels rather than failing a frame.
+    renderer.enable_trilinear_filtering(texture.as_ref());
+    renderer.limit_mipmap_level(texture.as_ref(), 1);
+    renderer.draw_texture(texture.as_ref(), Rect::new(0, 0, 2, 1), 1.);
+    assert!(!renderer.frame_failed());
+    let fallback = renderer.finish_frame_readback().unwrap();
+    assert_eq!(fallback.bits(), image.bits());
+
+    // A genuinely still unsupported operation must invalidate the whole
+    // active frame, never publish a fake SDR interpretation of tagged HDR.
+    use lawn_compositor::render::color_description::{
+        ColorDescription, ColorPrimaries, ColorTransfer,
+    };
+    assert!(renderer.begin_frame(target.clone()));
+    renderer
+        .state_mut()
+        .set_source_color_description(ColorDescription {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::Pq,
+            ..Default::default()
+        });
+    renderer.draw_texture(texture.as_ref(), Rect::new(0, 0, 2, 1), 1.);
     assert!(renderer.frame_failed());
     assert!(renderer.finish_frame().is_err());
     assert!(renderer.frame_failed());
+    renderer
+        .state_mut()
+        .set_source_color_description(ColorDescription::default());
     assert!(renderer.begin_frame(target));
     renderer.clear(color(0., 1., 0., 1.));
     assert_eq!(
@@ -1059,4 +1085,213 @@ fn actual_vulkan_texture_mesh_deformation_rotation_and_source_genie() {
     let image = renderer.finish_frame_readback().unwrap();
     assert_eq!(image.pixel(0, 0), 0xffff0000);
     assert_eq!(image.pixel(2, 2), 0xff00ff00);
+}
+
+// Exact independent source GLES mip oracle (RGBA premultiplied odd extent).
+fn mip_pixels(rotated_channels: bool) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    for y in 0..13_u32 {
+        for x in 0..17_u32 {
+            let a = 64 + (x * 17 + y * 29) % 192;
+            let rgb = [
+                ((x * 43 + y * 7) % 256) * a / 255,
+                ((x * 11 + y * 53) % 256) * a / 255,
+                if (x + y) % 2 != 0 { a } else { 20 * a / 255 },
+            ];
+            let rgb = if rotated_channels {
+                [rgb[2], rgb[0], rgb[1]]
+            } else {
+                rgb
+            };
+            pixels.extend([rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, a as u8]);
+        }
+    }
+    pixels
+}
+fn mip_rendered_source(
+    renderer: &mut VulkanRenderer,
+    result: &mut Option<Box<dyn lawn_compositor::render::texture::Texture>>,
+    bounds: Rect,
+    rotated_channels: bool,
+) {
+    let pixels = mip_pixels(rotated_channels);
+    let input = renderer
+        .create_owned_texture(Size::new(17, 13), &pixels, 17 * 4, PixelFormat::Rgba8888)
+        .unwrap();
+    assert!(
+        renderer.render_to_texture(result, bounds, Rect::default(), &mut |r| {
+            r.draw_texture_f(input.as_ref(), RectF::from(bounds), 1.);
+        })
+    );
+}
+fn mip_clear(renderer: &mut VulkanRenderer) {
+    renderer.clear(color(16. / 255., 32. / 255., 64. / 255., 1.));
+}
+fn mip_draw(
+    renderer: &mut VulkanRenderer,
+    texture: &dyn lawn_compositor::render::texture::Texture,
+    x: i32,
+    y: i32,
+) {
+    renderer.draw_texture_f(texture, RectF::from(Rect::new(x, y, 5, 4)), 0.8);
+}
+#[test]
+fn actual_vulkan_odd_mipmap_lod_and_immutable_ordered_versions_and_private_snapshot() {
+    use lawn_compositor::render::{
+        presentation::{PresentationResult, PresentationSubmission},
+        renderer::AnimationSnapshotRequest,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    let size = Size::new(32, 24);
+    let bounds = Rect::new(0, 0, 17, 13);
+    let (mut renderer, target) = setup(size);
+    let mut texture = None;
+    let mut values = Vec::new();
+    for (name, level) in [
+        ("mipmap-draw-linear", None),
+        ("mipmap-draw-lod0", Some(0)),
+        ("mipmap-draw-lod1", Some(1)),
+        ("mipmap-draw-unlimited", Some(-1)),
+    ] {
+        assert!(renderer.begin_frame(target.clone()));
+        mip_clear(&mut renderer);
+        if texture.is_none() {
+            mip_rendered_source(&mut renderer, &mut texture, bounds, false);
+        }
+        let texture = texture.as_deref().unwrap();
+        if let Some(level) = level {
+            renderer.enable_trilinear_filtering(texture);
+            renderer.limit_mipmap_level(texture, level);
+        }
+        mip_draw(&mut renderer, texture, 2, 2);
+        renderer.draw_texture_f(texture, RectF::from(Rect::new(9, 2, 17, 13)), 0.8);
+        assert!(!renderer.frame_failed());
+        let image = renderer.finish_frame_readback().unwrap();
+        compare_effect(name, &image);
+        values.push(image.converted(Format::Rgba8888Premultiplied));
+    }
+    assert_eq!(
+        values[0].bits(),
+        values[1].bits(),
+        "source base-equivalent max LOD zero"
+    );
+    assert_ne!(
+        values[1].bits(),
+        values[2].bits(),
+        "actual LOD1 changes minification"
+    );
+    assert_ne!(
+        values[2].bits(),
+        values[3].bits(),
+        "actual unlimited trilinear selection differs"
+    );
+
+    // A fresh texture has a pending local base producer and pending mip chain
+    // in this issuing graph. Distinct LODs must be snapshotted per draw, and
+    // later wrapper replacement must not alter earlier recorded versions.
+    assert!(renderer.begin_frame(target));
+    mip_clear(&mut renderer);
+    renderer.state_mut().presentation_submission = Some(PresentationSubmission::default());
+    mip_rendered_source(&mut renderer, &mut texture, bounds, false);
+    let old = texture.as_deref().unwrap();
+    renderer.enable_trilinear_filtering(old);
+    for (x, lod) in [(2, 0), (10, 1), (18, -1)] {
+        renderer.limit_mipmap_level(old, lod);
+        mip_draw(&mut renderer, old, x, 2);
+    }
+    renderer.limit_mipmap_level(old, 1);
+    set_continuous_corners(true);
+    let mut private = Vec::new();
+    for (name, radius) in [
+        ("mipmap-private-lod1", 1.),
+        ("mipmap-private-lod1-square", 0.),
+    ] {
+        let result: Rc<RefCell<Option<Bitmap<'static>>>> = Rc::new(RefCell::new(None));
+        let snapshot = renderer
+            .snapshot_animation_texture(
+                old,
+                AnimationSnapshotRequest {
+                    size: Size::new(5, 4),
+                    target: RectF::from(Rect::new(0, 0, 5, 4)),
+                    body: shape(0, 0, 5, 4, radius),
+                    landing: false,
+                },
+                Rc::new({
+                    let result = result.clone();
+                    move |bitmap| {
+                        assert!(result.borrow().is_none());
+                        result.replace(Some(Bitmap::copy_of(
+                            bitmap.bits(),
+                            bitmap.width(),
+                            bitmap.height(),
+                            bitmap.stride(),
+                            bitmap.format(),
+                        )));
+                        true
+                    }
+                }),
+            )
+            .expect("actual root-owned mip snapshot");
+        assert!(snapshot.immediate.is_none() && snapshot.landing.is_none());
+        private.push((name, result));
+    }
+    renderer.limit_mipmap_level(old, -1);
+    mip_rendered_source(&mut renderer, &mut texture, bounds, true);
+    let new = texture.as_deref().unwrap();
+    mip_draw(&mut renderer, new, 2, 10); // newly rendered version is linear
+    renderer.enable_trilinear_filtering(new);
+    renderer.limit_mipmap_level(new, -1);
+    mip_draw(&mut renderer, new, 10, 10);
+    renderer.limit_mipmap_level(new, 0);
+    mip_draw(&mut renderer, new, 18, 10);
+    drop(texture);
+    assert!(!renderer.frame_failed());
+    let final_image = renderer.finish_frame_readback().unwrap();
+    compare_effect("mipmap-ordered-versions", &final_image);
+    assert!(private.iter().all(|(_, image)| image.borrow().is_none()));
+    // Actual local GPU submission plus explicitly modeled presentation
+    // acknowledgment, not a fake physical KMS event.
+    renderer
+        .state_mut()
+        .presentation_submission
+        .take()
+        .unwrap()
+        .complete(PresentationResult {
+            presented: true,
+            nanoseconds: 1,
+            ..Default::default()
+        });
+    for (name, image) in private {
+        let image = image.borrow();
+        compare_effect(
+            name,
+            image.as_ref().expect("matching actual snapshot proof"),
+        );
+    }
+}
+#[test]
+fn actual_vulkan_fractional_rendered_mipmap_content_mapping() {
+    let size = Size::new(27, 21);
+    let (mut renderer, target) = setup(size);
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: Rect::new(0, 0, 18, 14),
+        native_target_size: size,
+        native_content_rect: Rect::from(size),
+        scale: 1.5,
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target));
+    mip_clear(&mut renderer);
+    let mut source = None;
+    mip_rendered_source(&mut renderer, &mut source, Rect::new(1, 1, 11, 8), false);
+    let source = source.as_deref().unwrap();
+    assert_eq!(source.size(), Size::new(18, 13));
+    renderer.enable_trilinear_filtering(source);
+    for (x, y, lod) in [(1, 1, 0), (7, 1, 1), (1, 7, -1)] {
+        renderer.limit_mipmap_level(source, lod);
+        mip_draw(&mut renderer, source, x, y);
+    }
+    assert!(!renderer.frame_failed());
+    let image = renderer.finish_frame_readback().unwrap();
+    compare_effect("mipmap-fractional-final", &image);
 }

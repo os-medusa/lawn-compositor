@@ -13,10 +13,11 @@ use super::{
     gaussian_kernel::GaussianKernel,
     glass::{BackdropItem, GlassParams, GlassRim},
     output_render_context::OutputRenderContext,
-    presentation::PresentationSubmission,
+    presentation::{PresentationContent, PresentationSubmission},
     renderer::{
-        Color, MappedRect, RenderState, Renderer, ShadowLobe, TextureUploader, WindowCorners,
-        opaque_backdrop,
+        AnimationLandingTexture, AnimationSnapshot, AnimationSnapshotCallback,
+        AnimationSnapshotRequest, Color, MappedRect, RenderState, Renderer, ShadowLobe,
+        TextureUploader, WindowCorners, opaque_backdrop,
     },
     rounded_shape::{RoundedShape, continuous_corners},
     shape_mask::{ShapeRaster, rasterize_shape},
@@ -32,7 +33,7 @@ use super::{
     },
     vulkan_image::{
         LocalImageBarrier, TARGET_FORMAT, VulkanBuffer, VulkanImage, VulkanTarget, VulkanTexture,
-        bitmap_from_rgba, byte_len, record_readback, transition_image,
+        bitmap_from_rgba, byte_len, mip_chain_bytes, mip_levels, record_readback, transition_image,
     },
     vulkan_pipeline::{Blend, DescriptorPool, Pipelines, Program},
     vulkan_shaders as shader,
@@ -263,19 +264,37 @@ impl Texture for VulkanImportedTexture {
     }
 }
 enum SampledImage {
-    Local(Rc<super::vulkan_image::VulkanImage>),
+    Local(Rc<VulkanImage>),
+    /// Exact mip image version and actual immutable LOD sampler selected at
+    /// draw recording, not the texture wrapper's later mutable LOD hint.
+    Mipped {
+        image: Rc<VulkanImage>,
+        sampler: vk::Sampler,
+    },
     Foreign(Rc<ExternalImage>),
 }
 impl SampledImage {
     fn view(&self) -> Option<vk::ImageView> {
         match self {
-            Self::Local(image) => Some(image.view()),
+            Self::Local(image) | Self::Mipped { image, .. } => Some(image.view()),
             Self::Foreign(image) => image.sample_view(),
+        }
+    }
+    fn local_image(&self) -> Option<&Rc<VulkanImage>> {
+        match self {
+            Self::Local(image) | Self::Mipped { image, .. } => Some(image),
+            Self::Foreign(_) => None,
+        }
+    }
+    fn sampler(&self, pipelines: &Pipelines) -> vk::Sampler {
+        match self {
+            Self::Mipped { sampler, .. } => *sampler,
+            _ => pipelines.sampler(),
         }
     }
     fn retain(&self, owners: &mut Vec<Rc<dyn Any>>) {
         match self {
-            Self::Local(image) => owners.push(image.clone()),
+            Self::Local(image) | Self::Mipped { image, .. } => owners.push(image.clone()),
             Self::Foreign(image) => owners.push(image.clone()),
         }
     }
@@ -364,11 +383,28 @@ struct MaterialDraw<'a> {
     circular: bool,
     aura: &'a [AuraRegion],
 }
+/// The existing privacy-filtered capture path never publishes a sampleable
+/// texture. Only the fixed compositor-owned animation snapshot may retain its
+/// own independent landing image as an ordered local producer.
+#[derive(Clone, Copy)]
+enum PrivateReadbackKind {
+    Capture,
+    Animation { landing: bool },
+}
 enum Operation {
     Clear(Color),
     Draw(Box<Draw>),
     Child(Box<Recording>),
-    Capture(Box<Recording>, Rc<VulkanPendingCapture>),
+    /// Ordered immutable mip generation after its exact base producer.
+    Mipmaps {
+        base: Rc<VulkanImage>,
+        chain: Rc<VulkanImage>,
+    },
+    Capture(
+        Box<Recording>,
+        Rc<VulkanPendingCapture>,
+        PrivateReadbackKind,
+    ),
     Prefix(Box<PrefixCapture>),
 }
 /// Actual read of the already-rendered prefix, never attachment feedback.
@@ -1391,7 +1427,7 @@ impl VulkanRenderer {
         spec: NestedSpec,
         paint: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Recording> {
-        let mut guard = NestedGuard::new(self, spec)?;
+        let mut guard = NestedGuard::new(self, spec, false)?;
         guard.renderer.clear(TRANSPARENT);
         paint(guard.renderer)?;
         guard.finish()
@@ -1529,7 +1565,11 @@ impl VulkanRenderer {
                 .as_mut()
                 .expect("live capture parent")
                 .operations
-                .push(Operation::Capture(Box::new(recording), pending.clone()));
+                .push(Operation::Capture(
+                    Box::new(recording),
+                    pending.clone(),
+                    PrivateReadbackKind::Capture,
+                ));
             Ok(pending)
         })();
         if result.is_ok() {
@@ -1586,6 +1626,199 @@ impl VulkanRenderer {
             },
         )
     }
+    /// Internal minimized-window readback only. The painter is deliberately
+    /// fixed to one admitted compositor-owned rendered image, not to an
+    /// arbitrary scene closure, output framebuffer, foreign surface or
+    /// public capture destination. Its preceding local producer may live in
+    /// this same root command; no parent attachment ancestor is readable.
+    fn record_animation_snapshot(
+        &mut self,
+        texture: &dyn Texture,
+        request: AnimationSnapshotRequest,
+        on_ready: AnimationSnapshotCallback,
+    ) -> Result<AnimationSnapshot> {
+        if !<Self as Renderer>::animation_snapshot_available(self) {
+            return Err(VulkanError::Invalid(
+                "animation snapshot outside presented root",
+            ));
+        }
+        let local = texture
+            .downcast_ref::<VulkanTexture>()
+            .filter(|texture| texture.rendered_target())
+            .ok_or(VulkanError::Invalid(
+                "animation snapshot requires compositor render target",
+            ))?;
+        let image = local.image();
+        if !image.belongs_to(&self.device) || !self.sample_ready(&image) {
+            return Err(VulkanError::Invalid("unproven animation snapshot source"));
+        }
+        let mut isolated = CaptureIsolation::new(self, true);
+        let result = (|| -> Result<AnimationSnapshot> {
+            let size = request.size;
+            let bytes = byte_len(size)?;
+            let r = &mut *isolated.renderer;
+            r.nested_bytes = r
+                .nested_bytes
+                .checked_add(bytes)
+                .filter(|n| *n <= MAX_NESTED_BYTES)
+                .ok_or(VulkanError::Invalid("animation readback byte budget"))?;
+            let buffer = VulkanBuffer::host(&r.device, bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let target = r.nested_target(size)?;
+            let landing_image = target.image.clone();
+            let mut output = r.state.output_context().clone();
+            output.transform = 0;
+            output.scale = 1.;
+            output.logical_viewport = Rect::from(size);
+            output.native_target_size = size;
+            output.native_content_rect = Rect::from(size);
+            let child = {
+                let mut guard = NestedGuard::new(
+                    r,
+                    NestedSpec {
+                        target,
+                        output,
+                        content: Rect::from(size),
+                        texture_content: None,
+                        origin: PointF::new(0., 0.),
+                        scissor: Rect::from(size),
+                        clip: None,
+                        previous: None,
+                        publish_sample: false,
+                        isolated: true,
+                        share_foreign: false,
+                        clear_clips: true,
+                    },
+                    true,
+                )?;
+                guard.renderer.clear(TRANSPARENT);
+                guard.renderer.push_rounded_clip(request.body);
+                guard.renderer.draw_texture_f(texture, request.target, 1.);
+                guard.renderer.pop_rounded_clip();
+                guard.finish()?
+            };
+            let pending = Rc::new(VulkanPendingCapture::new(buffer, size));
+            // The native root will bind this exact private buffer to only
+            // the actual accepted root VkFence. The landing version is
+            // sampleable in this issuing graph only until matching present.
+            let (landing, acceptance) = if request.landing {
+                let texture =
+                    VulkanTexture::rendered(landing_image.clone(), RectF::from(Rect::from(size)));
+                let (landing, acceptance) = AnimationLandingTexture::pending(texture);
+                r.pending_images.push(landing_image);
+                (Some(landing), Some(acceptance))
+            } else {
+                (None, None)
+            };
+            r.recording
+                .as_mut()
+                .expect("animation snapshot root")
+                .operations
+                .push(Operation::Capture(
+                    Box::new(child),
+                    pending.clone(),
+                    PrivateReadbackKind::Animation {
+                        landing: request.landing,
+                    },
+                ));
+            let participation = Rc::new(PresentationContent::default());
+            participation.add(move |result| {
+                // Invalid/discarded KMS generation must never map or publish
+                // this private buffer. Valid presentation alone is not GPU
+                // proof: take checks the exact accepted issuing VkFence.
+                let delivered = if result.valid() {
+                    let image = pending.take();
+                    !image.is_null() && on_ready(&image)
+                } else {
+                    false
+                };
+                if let Some(acceptance) = acceptance {
+                    acceptance.set(Some(delivered));
+                }
+            });
+            r.state
+                .presentation_submission
+                .as_mut()
+                .expect("animation snapshot presentation owner")
+                .add(Some(&participation), false);
+            Ok(AnimationSnapshot {
+                immediate: None,
+                landing,
+            })
+        })();
+        if result.is_ok() {
+            isolated.keep_budget = true;
+        }
+        result
+    }
+    /// The current source only requests mipmaps for compositor-owned window
+    /// render targets (minimize/scale/landing). Uploaded/foreign textures
+    /// retain their linear base rather than fabricating external mip support.
+    fn mip_mutation_allowed(&self) -> bool {
+        self.in_frame()
+            && !self.frame_failed()
+            && !self.state.capturing
+            && !(self.nested_depth > 0
+                && self.recording.as_ref().is_some_and(|pass| pass.prefix_root))
+    }
+    fn generate_local_mips(&mut self, texture: &dyn Texture) -> Result<()> {
+        // An isolated private graph has its own pending producer set. It
+        // must never clear a chain merely because an ordinary parent marker
+        // is deliberately invisible, or change the parent's selected LOD.
+        if !self.mip_mutation_allowed() {
+            return Ok(());
+        }
+        let Some(local) = texture
+            .downcast_ref::<VulkanTexture>()
+            .filter(|t| t.rendered_target())
+        else {
+            return Ok(());
+        };
+        let base = local.image();
+        if !base.belongs_to(&self.device)
+            || !self.sample_ready(&base)
+            || base.levels() != 1
+            || !base.usage().contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        {
+            return Ok(());
+        }
+        if let Some(existing) = local.mip_image() {
+            if self.sample_ready(&existing) {
+                return Ok(());
+            }
+            // A canceled/unissued marker never published shader-read layout.
+            // The original base remains valid; a fresh request may rebuild.
+            local.clear_mips();
+        }
+        let levels = mip_levels(base.size())?;
+        if levels.len() < 2 {
+            return Ok(()); // GL one-pixel chain equals base linear sampling.
+        }
+        if self.total_passes >= MAX_NESTED_PASSES || self.nested_depth >= MAX_NESTING {
+            return Err(VulkanError::Invalid("mip generation pass budget"));
+        }
+        let bytes = self
+            .nested_bytes
+            .checked_add(mip_chain_bytes(base.size())?)
+            .filter(|bytes| *bytes <= MAX_NESTED_BYTES)
+            .ok_or(VulkanError::Invalid("mip generation byte budget"))?;
+        let chain = VulkanImage::mip_chain(&self.device, &base)?;
+        let recording = self
+            .recording
+            .as_mut()
+            .ok_or(VulkanError::Invalid("mip generation without frame"))?;
+        // Prove an actual trilinear sampler before admitting the marker. A
+        // later draw selects/clamps its own immutable maximum LOD sampler.
+        recording.pipelines.mip_sampler(chain.levels() - 1)?;
+        recording.operations.push(Operation::Mipmaps {
+            base,
+            chain: chain.clone(),
+        });
+        self.total_passes += 1;
+        self.nested_bytes = bytes;
+        self.pending_images.push(chain.clone());
+        local.install_mips(chain);
+        Ok(())
+    }
     fn sampled_texture(&self, texture: &dyn Texture) -> Result<(SampledImage, bool)> {
         if let Some(local) = texture.downcast_ref::<VulkanTexture>() {
             let image = local.image();
@@ -1593,6 +1826,27 @@ impl VulkanRenderer {
                 return Err(VulkanError::Invalid(
                     "texture owner or shader-readable layout",
                 ));
+            }
+            if let Some(chain) = local
+                .mip_image()
+                .filter(|chain| chain.belongs_to(&self.device) && self.sample_ready(chain))
+            {
+                if let Some(recording) = &self.recording {
+                    match recording.pipelines.mip_sampler(local.mip_max_lod(&chain)) {
+                        Ok(sampler) => {
+                            return Ok((
+                                SampledImage::Mipped {
+                                    image: chain,
+                                    sampler,
+                                },
+                                false,
+                            ));
+                        }
+                        Err(_) if self.device.is_poisoned() => return Err(VulkanError::Poisoned),
+                        // Source generate/filter failure leaves linear base.
+                        Err(_) => (),
+                    }
+                }
             }
             Ok((SampledImage::Local(image), false))
         } else if let Some(imported) = texture.downcast_ref::<VulkanImportedTexture>() {
@@ -3434,12 +3688,64 @@ impl Renderer for VulkanRenderer {
             true
         }
     }
-    fn enable_trilinear_filtering(&mut self, _: &dyn Texture) {
-        self.unsupported("mipmap generation");
+    fn animation_snapshot_available(&self) -> bool {
+        self.in_frame()
+            && !self.frame_failed()
+            && self.nested_depth == 0
+            && !self.state.capturing
+            && self.state.presentation_submission.is_some()
     }
-    fn limit_mipmap_level(&mut self, _: &dyn Texture, level: i32) {
-        if level != 0 {
-            self.unsupported("mipmap levels");
+    fn animation_snapshot_texture_ready(
+        &self,
+        texture: &dyn Texture,
+        issuing_frame_only: bool,
+    ) -> bool {
+        if self.device.is_poisoned() {
+            return false;
+        }
+        let Some(local) = texture
+            .downcast_ref::<VulkanTexture>()
+            .filter(|texture| texture.rendered_target())
+        else {
+            return false;
+        };
+        let image = local.image();
+        image.belongs_to(&self.device)
+            && if issuing_frame_only {
+                self.pending_images
+                    .iter()
+                    .any(|pending| Rc::ptr_eq(pending, &image))
+            } else {
+                self.sample_ready(&image)
+            }
+    }
+    fn snapshot_animation_texture(
+        &mut self,
+        texture: &dyn Texture,
+        request: AnimationSnapshotRequest,
+        on_ready: AnimationSnapshotCallback,
+    ) -> Option<AnimationSnapshot> {
+        self.record_animation_snapshot(texture, request, on_ready)
+            .ok()
+    }
+    fn enable_trilinear_filtering(&mut self, texture: &dyn Texture) {
+        // Exact source fallback on unavailable/failed mip generation is its
+        // original base with linear filtering, not a failed ordinary frame.
+        // Device-lost still poisons the shared owner at the checked Vk call.
+        let _ = self.generate_local_mips(texture);
+    }
+    fn limit_mipmap_level(&mut self, texture: &dyn Texture, level: i32) {
+        if !self.mip_mutation_allowed() {
+            return;
+        }
+        if let Some(local) = texture
+            .downcast_ref::<VulkanTexture>()
+            .filter(|texture| texture.rendered_target())
+            && local
+                .mip_image()
+                .is_some_and(|chain| chain.belongs_to(&self.device) && self.sample_ready(&chain))
+        {
+            local.limit_mips(level);
         }
     }
 }
@@ -3675,7 +3981,18 @@ struct NestedGuard<'a> {
     kept_child: bool,
 }
 impl<'a> NestedGuard<'a> {
-    fn new(renderer: &'a mut VulkanRenderer, spec: NestedSpec) -> Result<Self> {
+    fn new(
+        renderer: &'a mut VulkanRenderer,
+        spec: NestedSpec,
+        allow_owned_parent_samples: bool,
+    ) -> Result<Self> {
+        if allow_owned_parent_samples
+            && (!spec.isolated || spec.share_foreign || spec.publish_sample)
+        {
+            return Err(VulkanError::Invalid(
+                "owned snapshot must isolate foreign and ancestor state",
+            ));
+        }
         let pipelines = renderer.pipeline_for(spec.target.image.format())?;
         let mut parent = renderer
             .recording
@@ -3701,8 +4018,11 @@ impl<'a> NestedGuard<'a> {
         } else {
             (false, Vec::new())
         };
-        let separate_pending = spec
-            .isolated
+        // Ordinary private capture retains an independent pending producer
+        // graph. Only the fixed owned-animation painter may sample its one
+        // preceding parent-local version; the ancestor attachment stack is
+        // still isolated, and the original FOREIGN ledger never moves.
+        let separate_pending = (spec.isolated && !allow_owned_parent_samples)
             .then(|| std::mem::take(&mut renderer.pending_images));
         let prior_pending_len = renderer.pending_images.len();
         let prior_ancestor_len = renderer.ancestors.len();
@@ -4544,6 +4864,193 @@ fn copy_prefix(
     produced.push(copy.image);
     Ok(())
 }
+/// Record a distinct immutable, optimal local mip chain after a real
+/// preceding base producer. Individual subresources have separate layouts
+/// until the chain is complete; no view samples an active attachment or
+/// partially generated chain. Accepted submission publishes all levels.
+fn record_mip_chain(
+    device: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    base: Rc<VulkanImage>,
+    chain: Rc<VulkanImage>,
+    retained: &mut Vec<Rc<dyn Any>>,
+    produced: &mut Vec<Rc<VulkanImage>>,
+) -> Result<()> {
+    let sizes = mip_levels(base.size())?;
+    let levels = sizes.len() as u32;
+    if levels < 2
+        || base.levels() != 1
+        || chain.levels() != levels
+        || !base.belongs_to(device)
+        || !chain.belongs_to(device)
+        || Rc::ptr_eq(&base, &chain)
+        || chain.size() != base.size()
+        || chain.format() != base.format()
+        || !base.usage().contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        || !chain.usage().contains(
+            vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
+        )
+        || chain.layout() != vk::ImageLayout::UNDEFINED
+        || (base.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            && !produced.iter().any(|done| Rc::ptr_eq(done, &base)))
+    {
+        return Err(VulkanError::Invalid("unproven local mip source or target"));
+    }
+    let raw = device.device();
+    let transfer_barrier = |level: u32, count: u32, old, new, src, dst, dst_stage| {
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(if old == vk::ImageLayout::UNDEFINED {
+                vk::PipelineStageFlags2::NONE
+            } else {
+                vk::PipelineStageFlags2::TRANSFER
+            })
+            .src_access_mask(src)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst)
+            .old_layout(old)
+            .new_layout(new)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(chain.raw())
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(level)
+                    .level_count(count)
+                    .layer_count(1),
+            )
+    };
+    let submit_barrier = |barrier| unsafe {
+        raw.cmd_pipeline_barrier2(
+            command.handle(),
+            &vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
+        );
+    };
+    let layer = |mip_level| {
+        vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(mip_level)
+            .layer_count(1)
+    };
+    let offsets = |size: Size| {
+        [
+            vk::Offset3D::default(),
+            vk::Offset3D {
+                x: size.width,
+                y: size.height,
+                z: 1,
+            },
+        ]
+    };
+    unsafe {
+        transition_image(
+            device,
+            command,
+            &base,
+            LocalImageBarrier {
+                old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                new: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                src_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                dst_access: vk::AccessFlags2::TRANSFER_READ,
+            },
+        );
+    }
+    submit_barrier(transfer_barrier(
+        0,
+        levels,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::AccessFlags2::NONE,
+        vk::AccessFlags2::TRANSFER_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+    ));
+    let size = base.size();
+    let copy = [vk::ImageCopy::default()
+        .src_subresource(layer(0))
+        .dst_subresource(layer(0))
+        .extent(vk::Extent3D {
+            width: size.width as u32,
+            height: size.height as u32,
+            depth: 1,
+        })];
+    unsafe {
+        raw.cmd_copy_image(
+            command.handle(),
+            base.raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            chain.raw(),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &copy,
+        );
+        transition_image(
+            device,
+            command,
+            &base,
+            LocalImageBarrier {
+                old: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                src_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+            },
+        );
+    }
+    for i in 1..levels {
+        let prior = i - 1;
+        submit_barrier(transfer_barrier(
+            prior,
+            1,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::AccessFlags2::TRANSFER_READ,
+            vk::PipelineStageFlags2::TRANSFER,
+        ));
+        let blit = [vk::ImageBlit::default()
+            .src_subresource(layer(prior))
+            .dst_subresource(layer(i))
+            .src_offsets(offsets(sizes[prior as usize]))
+            .dst_offsets(offsets(sizes[i as usize]))];
+        unsafe {
+            raw.cmd_blit_image(
+                command.handle(),
+                chain.raw(),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                chain.raw(),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &blit,
+                vk::Filter::LINEAR,
+            );
+        }
+        submit_barrier(transfer_barrier(
+            prior,
+            1,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        ));
+    }
+    submit_barrier(transfer_barrier(
+        levels - 1,
+        1,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        vk::AccessFlags2::TRANSFER_WRITE,
+        vk::AccessFlags2::SHADER_SAMPLED_READ,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER,
+    ));
+    retained.push(base);
+    retained.push(chain.clone());
+    produced.push(chain);
+    Ok(())
+}
 fn record_prefix(
     device: &Rc<VulkanDevice>,
     command: &VulkanCommand,
@@ -4684,7 +5191,7 @@ fn record_pass(
             unsafe { device.device().update_descriptor_sets(&[ubo], &[]) };
             for (index, texture) in draw.textures.iter().enumerate() {
                 let images = [vk::DescriptorImageInfo::default()
-                    .sampler(pipelines.sampler())
+                    .sampler(texture.sampler(&pipelines))
                     .image_view(
                         texture
                             .view()
@@ -4901,7 +5408,26 @@ fn record_pass(
                         vertices.as_deref(),
                     );
                 }
-                Operation::Capture(child, pending) => {
+                Operation::Mipmaps { base, chain } => {
+                    if matches!(&target, RecordingTarget::Local(target) if Rc::ptr_eq(&target.image, &base))
+                    {
+                        return Err(VulkanError::Invalid("active attachment mip source"));
+                    }
+                    raw.cmd_end_rendering(command.handle());
+                    record_mip_chain(device, command, base, chain, retained, produced)?;
+                    continue_color_attachment(device, command, &target);
+                    begin_color_pass(
+                        raw,
+                        command,
+                        view,
+                        size,
+                        content,
+                        recording.scissor,
+                        vk::AttachmentLoadOp::LOAD,
+                        vertices.as_deref(),
+                    );
+                }
+                Operation::Capture(child, pending, kind) => {
                     if child.publish_sample
                         || !child.prefix_root
                         || !child.foreign_reads.is_empty()
@@ -4934,6 +5460,28 @@ fn record_pass(
                         },
                     );
                     record_readback(device, command, &captured.image, &pending.buffer);
+                    if matches!(kind, PrivateReadbackKind::Animation { landing: true }) {
+                        // The local landing image is produced by this exact
+                        // private pass, never from a mapped CPU bitmap or
+                        // parent attachment. Its recorded sample use follows
+                        // the actual transfer and explicit shader layout.
+                        transition_image(
+                            device,
+                            command,
+                            &captured.image,
+                            LocalImageBarrier {
+                                old: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                                    | vk::PipelineStageFlags2::TRANSFER,
+                                src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                                    | vk::AccessFlags2::TRANSFER_READ,
+                                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                            },
+                        );
+                        produced.push(captured.image.clone());
+                    }
                     // Actual queue owner independently holds the private
                     // destination even when client authorization revokes.
                     retained.push(pending.buffer.clone());
@@ -4971,7 +5519,7 @@ fn record_pass(
                 }
                 Operation::Draw(draw) => {
                     for source in &draw.textures {
-                        if let SampledImage::Local(image) = source {
+                        if let Some(image) = source.local_image() {
                             if image.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                                 && !produced.iter().any(|done| Rc::ptr_eq(done, image))
                             {
@@ -5505,5 +6053,469 @@ mod grid_geometry_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod animation_snapshot_tests {
+    use super::*;
+    use crate::render::presentation::PresentationResult;
+
+    fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r, g, b, a }
+    }
+    fn frame() -> (VulkanRenderer, Rc<VulkanTarget>) {
+        let device = VulkanDevice::open_offscreen().expect("actual animation Vulkan ICD");
+        let size = Size::new(8, 6);
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut renderer = VulkanRenderer::new(device).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(color(1., 0., 0., 1.));
+        renderer.state.presentation_submission = Some(PresentationSubmission::default());
+        (renderer, target)
+    }
+    fn owned_source(renderer: &mut VulkanRenderer) -> Box<dyn Texture> {
+        let mut texture = None;
+        let rect = Rect::new(0, 0, 4, 4);
+        assert!(
+            renderer.render_to_texture(&mut texture, rect, Rect::default(), &mut |r| {
+                r.fill_rect(Rect::new(0, 0, 4, 2), color(0., 0., 1., 1.));
+                r.fill_rect(Rect::new(0, 2, 4, 2), color(0., 1., 0., 1.));
+            })
+        );
+        let texture = texture.unwrap();
+        let local = texture.downcast_ref::<VulkanTexture>().unwrap();
+        assert!(local.rendered_target());
+        assert_eq!(
+            local.image().layout(),
+            vk::ImageLayout::UNDEFINED,
+            "source is a preceding unsubmitted local producer"
+        );
+        texture
+    }
+    fn request() -> AnimationSnapshotRequest {
+        let size = Size::new(4, 4);
+        let rect = RectF::from(Rect::from(size));
+        AnimationSnapshotRequest {
+            size,
+            target: rect,
+            body: RoundedShape {
+                bounds: rect,
+                ..Default::default()
+            },
+            landing: true,
+        }
+    }
+    #[test]
+    fn actual_owned_animation_snapshot_samples_preceding_producer_and_requires_matching_present() {
+        let (mut renderer, _) = frame();
+        let texture = owned_source(&mut renderer);
+        let delivered: Rc<RefCell<Option<Bitmap<'static>>>> = Rc::new(RefCell::new(None));
+        let snapshot = renderer
+            .snapshot_animation_texture(
+                texture.as_ref(),
+                request(),
+                Rc::new({
+                    let delivered = delivered.clone();
+                    move |image| {
+                        assert!(delivered.borrow().is_none());
+                        delivered.replace(Some(Bitmap::copy_of(
+                            image.bits(),
+                            image.width(),
+                            image.height(),
+                            image.stride(),
+                            image.format(),
+                        )));
+                        true
+                    }
+                }),
+            )
+            .expect("actual same-submit owned animation snapshot");
+        assert!(snapshot.immediate.is_none());
+        assert!(delivered.borrow().is_none());
+        let landing = snapshot.landing.unwrap();
+        let image = landing
+            .texture_if_ready(&renderer)
+            .expect("exact issuing frame producer");
+        renderer.draw_texture(image, Rect::new(4, 2, 4, 4), 1.);
+        let output = renderer.finish_frame_readback().unwrap();
+        assert_eq!(output.pixel(1, 2), 0xffff0000);
+        assert_eq!(output.pixel(5, 2), 0xff0000ff);
+        assert_eq!(output.pixel(5, 5), 0xff00ff00);
+        assert!(
+            delivered.borrow().is_none(),
+            "actual GPU alone cannot publish thumbnail"
+        );
+        assert!(
+            landing.texture_if_ready(&renderer).is_none(),
+            "not yet matching presentation"
+        );
+        // The independent local GPU fixture explicitly models presentation
+        // acknowledgement; it does not manufacture a physical KMS receipt.
+        let mut presented = renderer.state.presentation_submission.take().unwrap();
+        presented.complete(PresentationResult {
+            presented: true,
+            nanoseconds: 1,
+            ..Default::default()
+        });
+        let image = delivered.borrow().as_ref().unwrap().clone();
+        assert_eq!(image.pixel(1, 0), 0xff0000ff);
+        assert_eq!(image.pixel(1, 3), 0xff00ff00);
+        assert!(landing.texture_if_ready(&renderer).is_some());
+    }
+    #[test]
+    fn actual_owned_animation_snapshot_rejects_uploaded_source_and_discarded_or_unissued_landing() {
+        // Canceled before issue, issued but discarded, issued/presented
+        // after the owning animation request became stale.
+        for (issue, stale) in [(false, false), (true, false), (true, true)] {
+            let (mut renderer, _) = frame();
+            let uploaded = renderer
+                .create_owned_texture(
+                    Size::new(1, 1),
+                    &[255, 255, 255, 255],
+                    4,
+                    PixelFormat::Rgba8888,
+                )
+                .unwrap();
+            let denied = renderer.snapshot_animation_texture(
+                uploaded.as_ref(),
+                request(),
+                Rc::new(|_| panic!("unowned snapshot delivered")),
+            );
+            assert!(denied.is_none());
+            assert!(!renderer.frame_failed());
+            let texture = owned_source(&mut renderer);
+            let checked = Rc::new(Cell::new(false));
+            let snapshot = renderer
+                .snapshot_animation_texture(
+                    texture.as_ref(),
+                    request(),
+                    Rc::new({
+                        let checked = checked.clone();
+                        move |image| {
+                            assert!(stale, "unissued or discarded bitmap reached callback");
+                            assert_eq!(image.pixel(1, 0), 0xff0000ff);
+                            checked.set(true);
+                            // Generation guard rejected this late result: no
+                            // thumbnail publication and no accepted landing.
+                            false
+                        }
+                    }),
+                )
+                .unwrap();
+            let landing = snapshot.landing.unwrap();
+            assert!(landing.texture_if_ready(&renderer).is_some());
+            if issue {
+                // Actual GPU completion plus discarded display generation is
+                // not enough for the thumbnail or a later landing texture.
+                renderer.finish_frame_readback().unwrap();
+            } else {
+                renderer.cancel_frame();
+            }
+            assert!(landing.texture_if_ready(&renderer).is_none());
+            renderer
+                .state
+                .presentation_submission
+                .take()
+                .unwrap()
+                .complete(PresentationResult {
+                    presented: stale,
+                    nanoseconds: 1,
+                    ..Default::default()
+                });
+            assert_eq!(checked.get(), stale);
+            assert!(landing.texture_if_ready(&renderer).is_none());
+            assert!(!renderer.device.is_poisoned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod mipmap_tests {
+    use super::*;
+
+    fn frame() -> (VulkanRenderer, Rc<VulkanTarget>) {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan mip ICD");
+        let size = Size::new(32, 24);
+        let target = VulkanTarget::new(&device, size).unwrap();
+        let mut renderer = VulkanRenderer::new(device).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_content_rect: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        (renderer, target)
+    }
+    fn base(renderer: &mut VulkanRenderer) -> Box<dyn Texture> {
+        let mut pixels = Vec::new();
+        for y in 0..13_u32 {
+            for x in 0..17_u32 {
+                let a = 64 + (x * 17 + y * 29) % 192;
+                pixels.extend([
+                    (((x * 43 + y * 7) % 256) * a / 255) as u8,
+                    (((x * 11 + y * 53) % 256) * a / 255) as u8,
+                    (if (x + y) % 2 != 0 { a } else { 20 * a / 255 }) as u8,
+                    a as u8,
+                ]);
+            }
+        }
+        let input = renderer
+            .create_owned_texture(Size::new(17, 13), &pixels, 17 * 4, PixelFormat::Rgba8888)
+            .unwrap();
+        let rect = Rect::new(0, 0, 17, 13);
+        let mut texture = None;
+        assert!(
+            renderer.render_to_texture(&mut texture, rect, Rect::default(), &mut |r| {
+                r.draw_texture_f(input.as_ref(), RectF::from(rect), 1.);
+            })
+        );
+        texture.unwrap()
+    }
+    fn exact_chain(texture: &dyn Texture) -> Rc<VulkanImage> {
+        texture
+            .downcast_ref::<VulkanTexture>()
+            .unwrap()
+            .mip_image()
+            .expect("actual selected mip chain")
+    }
+    fn compare_level(name: &str, bytes: &[u8]) {
+        use std::path::PathBuf;
+        if let Some(path) = std::env::var_os("LAWN_VULKAN_EVIDENCE_DIR").map(PathBuf::from) {
+            assert!(path.is_absolute());
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(format!("vulkan-{name}.rgba")), bytes).unwrap();
+        }
+        if let Some(path) =
+            std::env::var_os("LAWN_VULKAN_GLES_EFFECTS_ORACLE_DIR").map(PathBuf::from)
+        {
+            let expected = std::fs::read(path.join(format!("{name}.rgba"))).unwrap();
+            assert_eq!(expected.len(), bytes.len());
+            let max = expected
+                .iter()
+                .zip(bytes)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max <= 1,
+                "{name}: actual GLES/Vulkan max observable level difference {max}"
+            );
+            eprintln!("{name}: actual source GLES/Vulkan max={max}");
+        }
+    }
+    #[test]
+    fn actual_mip_chain_odd_extent_each_independent_source_level() {
+        let (mut renderer, target) = frame();
+        assert!(renderer.begin_frame(target));
+        renderer.clear(TRANSPARENT);
+        let texture = base(&mut renderer);
+        renderer.enable_trilinear_filtering(texture.as_ref());
+        let chain = exact_chain(texture.as_ref());
+        let sizes = mip_levels(chain.size()).unwrap();
+        assert_eq!(
+            sizes,
+            vec![
+                Size::new(17, 13),
+                Size::new(8, 6),
+                Size::new(4, 3),
+                Size::new(2, 1),
+                Size::new(1, 1)
+            ]
+        );
+        assert_eq!(chain.levels(), 5);
+        assert_eq!(chain.layout(), vk::ImageLayout::UNDEFINED);
+        renderer.finish_frame_readback().unwrap();
+        assert_eq!(chain.layout(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // Independent test-only actual GPU copy from each known shader-read
+        // subresource after positive first submission proof. Restore layouts.
+        let device = renderer.device.clone();
+        let raw = device.device();
+        let command = device.command().unwrap();
+        let mut retained: Vec<Rc<dyn Any>> = vec![chain.clone()];
+        let mut buffers = Vec::new();
+        for (level, size) in sizes.into_iter().enumerate() {
+            let level = level as u32;
+            let buffer = VulkanBuffer::host(
+                &device,
+                byte_len(size).unwrap(),
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .unwrap();
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(level)
+                .level_count(1)
+                .layer_count(1);
+            let before = [vk::ImageMemoryBarrier2::default()
+                .image(chain.raw())
+                .subresource_range(range)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(level)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: size.width as u32,
+                    height: size.height as u32,
+                    depth: 1,
+                })];
+            let after = [before[0]
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
+            let host = [vk::BufferMemoryBarrier2::default()
+                .buffer(buffer.raw())
+                .offset(0)
+                .size(vk::WHOLE_SIZE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            unsafe {
+                raw.cmd_pipeline_barrier2(
+                    command.handle(),
+                    &vk::DependencyInfo::default().image_memory_barriers(&before),
+                );
+                raw.cmd_copy_image_to_buffer(
+                    command.handle(),
+                    chain.raw(),
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer.raw(),
+                    &region,
+                );
+                raw.cmd_pipeline_barrier2(
+                    command.handle(),
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(&after)
+                        .buffer_memory_barriers(&host),
+                );
+            }
+            retained.push(buffer.clone());
+            buffers.push(buffer);
+        }
+        let mut submitted = command.submit(retained).unwrap();
+        submitted.wait_for_proof().unwrap();
+        for (level, buffer) in buffers.iter().enumerate() {
+            let bytes = unsafe { buffer.read_after_proof() }.unwrap();
+            compare_level(&format!("mipmap-level-{level}"), &bytes);
+        }
+    }
+    #[test]
+    fn actual_cancelled_mip_marker_falls_back_and_rebuilds_immutable_version_after_budget() {
+        let (mut renderer, target) = frame();
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(TRANSPARENT);
+        let texture = base(&mut renderer);
+        let uploaded = renderer
+            .create_owned_texture(Size::new(2, 2), &[255; 16], 8, PixelFormat::Rgba8888)
+            .unwrap();
+        renderer.enable_trilinear_filtering(uploaded.as_ref());
+        renderer.limit_mipmap_level(uploaded.as_ref(), 1);
+        assert!(
+            uploaded
+                .downcast_ref::<VulkanTexture>()
+                .unwrap()
+                .mip_image()
+                .is_none()
+        );
+        assert!(!renderer.frame_failed());
+        renderer.finish_frame_readback().unwrap();
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.enable_trilinear_filtering(texture.as_ref());
+        let cancelled = exact_chain(texture.as_ref());
+        assert_eq!(cancelled.layout(), vk::ImageLayout::UNDEFINED);
+        renderer.cancel_frame();
+        assert_eq!(cancelled.layout(), vk::ImageLayout::UNDEFINED);
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(TRANSPARENT);
+        assert!(matches!(
+            renderer.sampled_texture(texture.as_ref()).unwrap().0,
+            SampledImage::Local(_)
+        ));
+        renderer.nested_bytes = MAX_NESTED_BYTES;
+        renderer.enable_trilinear_filtering(texture.as_ref());
+        assert!(
+            texture
+                .downcast_ref::<VulkanTexture>()
+                .unwrap()
+                .mip_image()
+                .is_none()
+        );
+        assert!(!renderer.frame_failed(), "source linear budget fallback");
+        renderer.draw_texture(texture.as_ref(), Rect::new(2, 2, 5, 4), 1.);
+        renderer.finish_frame_readback().unwrap();
+        assert!(renderer.begin_frame(target));
+        renderer.clear(TRANSPARENT);
+        renderer.enable_trilinear_filtering(texture.as_ref());
+        let next = exact_chain(texture.as_ref());
+        assert!(!Rc::ptr_eq(&next, &cancelled));
+        renderer.limit_mipmap_level(texture.as_ref(), 0);
+        let SampledImage::Mipped { sampler: first, .. } =
+            renderer.sampled_texture(texture.as_ref()).unwrap().0
+        else {
+            panic!("actual mip sampler");
+        };
+        renderer.draw_texture(texture.as_ref(), Rect::new(2, 2, 5, 4), 1.);
+        renderer.limit_mipmap_level(texture.as_ref(), 1);
+        let SampledImage::Mipped {
+            sampler: second, ..
+        } = renderer.sampled_texture(texture.as_ref()).unwrap().0
+        else {
+            panic!("actual mip sampler");
+        };
+        assert_ne!(first, second);
+        let output = renderer.state.output_context().clone();
+        let pending = renderer
+            .record_capture_in_frame(&output, Size::new(32, 24), false, &mut |r| {
+                assert!(r.state.capturing);
+                // Its separate producer set cannot see the ordinary parent's
+                // unissued chain. Sampling an accepted base is safe, but these
+                // requests must not mutate the ordinary texture wrapper.
+                r.enable_trilinear_filtering(texture.as_ref());
+                r.limit_mipmap_level(texture.as_ref(), 0);
+                assert!(matches!(
+                    r.sampled_texture(texture.as_ref()).unwrap().0,
+                    SampledImage::Local(_)
+                ));
+                r.draw_texture(texture.as_ref(), Rect::new(1, 1, 5, 4), 1.);
+            })
+            .unwrap();
+        assert!(Rc::ptr_eq(&next, &exact_chain(texture.as_ref())));
+        let SampledImage::Mipped {
+            sampler: after_capture,
+            ..
+        } = renderer.sampled_texture(texture.as_ref()).unwrap().0
+        else {
+            panic!("parent mip sampler")
+        };
+        assert_eq!(second, after_capture);
+        drop(pending);
+        renderer.draw_texture(texture.as_ref(), Rect::new(10, 2, 5, 4), 1.);
+        renderer.finish_frame_readback().unwrap();
+        assert_eq!(next.layout(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(cancelled.layout(), vk::ImageLayout::UNDEFINED);
+        assert!(!renderer.device.is_poisoned());
     }
 }

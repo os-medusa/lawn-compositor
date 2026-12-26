@@ -637,3 +637,160 @@ fn source_preview_lifetime_follows_desk_and_output_identity() {
     set_bars(&n, moved);
     assert_eq!(live.get(), 0);
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn actual_vulkan_overview_live_window_and_nested_desk_preview() {
+    use lawn_compositor::{
+        backend::drm::scene_output_host::NativeFrameRenderer,
+        render::{
+            presentation::{PresentationResult, PresentationSubmission},
+            vulkan_device::VulkanDevice,
+            vulkan_image::VulkanTarget,
+            vulkan_renderer::VulkanRenderer,
+        },
+        scene::{
+            overview_node::desk_bar::DeskContent,
+            surface_node::{SurfaceNode, SurfaceTexture},
+        },
+    };
+    let size = Size::new(320, 240);
+    let viewport = Rect::from(size);
+    let f = Fixture::new(
+        viewport,
+        Rect::new(50, 50, 160, 120),
+        RectF::new(190., 100., 80., 60.),
+    );
+    let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+    let target = VulkanTarget::new(&device, size).unwrap();
+    let mut renderer = VulkanRenderer::new(device).unwrap();
+    let context = OutputRenderContext {
+        output_id: "out".into(),
+        logical_viewport: viewport,
+        native_target_size: size,
+        native_content_rect: viewport,
+        ..Default::default()
+    };
+    renderer.set_output_context(context.clone());
+    // Actual uploaded synthetic client, mapped by the real WindowAnimation
+    // behavior both in Overview and inside the DeskBar nested preview.
+    let pixels = [255, 0, 0, 255].repeat((f.window.width() * f.window.height()) as usize);
+    let texture: Rc<dyn Texture> = Rc::from(
+        renderer
+            .create_owned_texture(
+                f.window.size(),
+                &pixels,
+                f.window.width() * 4,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap(),
+    );
+    f.win.with(|w| {
+        let client = SurfaceNode::create("real overview synthetic client");
+        client.set_geometry(Rect::from(f.window.size()));
+        SurfaceNode::set_texture(&client, Some(SurfaceTexture::Texture(texture)));
+        w.add_child(client).unwrap();
+    });
+    let desk_bar = f
+        .scene
+        .root()
+        .add_child(DeskBar::create(f.n.clone()))
+        .unwrap();
+    desk_bar.with(|n| {
+        let s = n.behavior::<DeskBar>().unwrap();
+        s.set_content(
+            n,
+            vec![f.desktop.clone()],
+            vec![DeskContent {
+                id: 1,
+                windows: vec![f.win.clone()],
+            }],
+        );
+        s.set_bars(
+            n,
+            vec![Bar {
+                output: viewport,
+                bounds: RectF::new(0., 0., 320., 90.),
+                desks: vec![Desk {
+                    id: 1,
+                    active: true,
+                    bounds: RectF::new(20., 12., 96., 72.),
+                    ..Default::default()
+                }],
+                new_desk: RectF::new(126., 12., 40., 72.),
+                ..Default::default()
+            }],
+        );
+    });
+    let paint = |renderer: &mut VulkanRenderer| {
+        renderer.set_output_context(context.clone());
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(blue());
+        renderer.state_mut().frame_time = f.time();
+        renderer.state_mut().frame_period = 16.;
+        renderer.state_mut().presentation_submission = Some(PresentationSubmission::default());
+        f.scene.root().render(renderer);
+        assert!(
+            !renderer.frame_failed(),
+            "actual Overview scene failed: {:?}",
+            renderer.fatal_error()
+        );
+        let output = renderer
+            .finish_frame_readback()
+            .expect("actual Vulkan Overview scene submission");
+        renderer
+            .state_mut()
+            .presentation_submission
+            .take()
+            .unwrap()
+            .complete(PresentationResult {
+                presented: true,
+                nanoseconds: 1,
+                ..Default::default()
+            });
+        output
+    };
+    let normal = paint(&mut renderer);
+    assert_eq!(normal.pixel(130, 110), 0xffff0000);
+    assert_eq!(normal.pixel(300, 220), 0xff0000ff);
+    f.node(|s, n| s.animate_to(n, 1.));
+    let mut last = paint(&mut renderer);
+    for _ in 0..30 {
+        if f.s.is_settled() {
+            break;
+        }
+        f.tick(16);
+        last = paint(&mut renderer);
+    }
+    assert!(f.s.is_settled() && f.s.is_active());
+    // Main window is reduced by 1/2, desk thumbnail by .3; both source
+    // WindowAnimation paths exercise trilinear at less than .75. Desk
+    // preview really contains the mapped red client, not an empty card.
+    assert_eq!(last.pixel(230, 130), 0xffff0000);
+    let preview = last.pixel(59, 45);
+    assert_eq!(preview >> 24, 255);
+    assert!(
+        (preview >> 16 & 255) > 200 && (preview >> 8 & 255) < 60 && (preview & 255) < 60,
+        "actual nested desk preview missing mapped red client: {preview:08x}"
+    );
+    let dim = last.pixel(300, 220);
+    assert!(
+        (dim & 255) > 0 && (dim & 255) < 255,
+        "actual dimmed desktop"
+    );
+    f.tick(16);
+    let reused = paint(&mut renderer);
+    assert_eq!(reused.pixel(230, 130), 0xffff0000);
+    assert_eq!(reused.pixel(59, 45), preview);
+    f.node(|s, n| s.animate_to(n, 0.));
+    for _ in 0..30 {
+        f.tick(16);
+        last = paint(&mut renderer);
+        if !f.s.is_active() {
+            break;
+        }
+    }
+    assert!(!f.s.is_active());
+    assert_eq!(last.pixel(130, 110), 0xffff0000);
+    assert!(!renderer.device().is_poisoned());
+}
