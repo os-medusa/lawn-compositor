@@ -587,6 +587,9 @@ impl DockLayoutManager {
                 .map_or_else(|| edge_for(dock.bounds(), output), |p| p.edge),
         );
         entry.visibility.set(self.compute_visibility(dock, output));
+        if self.ensure_native_visible(manager, t, dock, entry, true) {
+            return;
+        }
         entry
             .auto_hide
             .set(self.compute_auto_hide_state(manager, t, dock, entry, output, false));
@@ -653,6 +656,9 @@ impl DockLayoutManager {
                 || reveal_strip(output, entry.edge.get()).contains(p)
         });
         let was_pointer_over = entry.pointer_over.replace(pointer_over);
+        if self.ensure_native_visible(manager, t, dock, entry, false) {
+            return;
+        }
         if entry.visibility.get() == DockVisibilityState::AutoHide
             && entry.auto_hide.get() == Shown
             && was_pointer_over
@@ -701,6 +707,48 @@ impl DockLayoutManager {
             self.apply_auto_hide_state(manager, t, dock, entry, auto_hide);
         }
     }
+    /// An already mapped external layer with a visible policy needs its
+    /// actual presentation at the configured origin, not a parked first
+    /// frame outside the output. Native DRM may not paint an offscreen
+    /// layer, so a slide from that position can strand it indefinitely.
+    /// Keep the slide for genuine auto-hide/reveal and respect fullscreen
+    /// and session transitions (which select AutoHide above).
+    fn ensure_native_visible(
+        &self,
+        manager: &WindowManager,
+        t: &mut SurfaceHierarchy,
+        dock: &Window,
+        entry: &Dock,
+        entering: bool,
+    ) -> bool {
+        if dock.native_dock_policy().is_none()
+            || entry.visibility.get() != DockVisibilityState::Visible
+        {
+            return false;
+        }
+        let changed = entry.auto_hide.get() != DockAutoHideState::Shown
+            || entry.offset.get() != Point::default()
+            || entry.parked.get()
+            || entry.sliding.get()
+            || dock.presentation_offset() != Point::default()
+            || dock.presentation_offset_target() != Point::default()
+            || dock.is_presentation_hidden();
+        entry.timer.stop();
+        entry.auto_hide.set(DockAutoHideState::Shown);
+        entry.offset.set(Point::default());
+        entry.slide_from.set(Point::default());
+        entry.slide_to.set(Point::default());
+        entry.slide_started.set(None);
+        entry.parked.set(false);
+        entry.sliding.set(false);
+        manager.set_dock_hidden(dock, false);
+        if entering || changed {
+            self.present(manager, t, dock, entry);
+            manager.schedule_repaint();
+        }
+        true
+    }
+
     fn apply_auto_hide_state(
         &self,
         manager: &WindowManager,
