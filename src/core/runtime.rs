@@ -250,6 +250,9 @@ impl NativeShell {
             PathBuf::new(),
             d.options.login,
         )?;
+        controller
+            .publisher
+            .set_vrr_selection(d.options.vrr_outputs.clone());
         let wallpaper = common.wallpaper.as_ref().map(Rc::downgrade);
         controller.publisher.attach_rotation_transition(
             &capture,

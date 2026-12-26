@@ -103,3 +103,23 @@ changes. These are scheduling facts, not physical energy or guaranteed
 latency measurements. Run the original fixed-depth workload first and
 then the identical workload with the opt-in on the same display, refresh
 and power profile before drawing any laptop-performance conclusion.
+
+## Optional per-output VRR selection
+
+The native VRR request is explicit and repeatable: `--vrr-output
+<persistent-display-key>`. Omit the option for the established fixed-refresh
+default. The key is the exact physical monitor identity already stored under
+`monitors` in `${XDG_CONFIG_HOME:-$HOME/.config}/cutefish/display.json`,
+such as an `edid:` SHA-256 key, an `edid:…@port` disambiguated key, or a
+`port:` key. Copy the complete saved key and quote it in the launch command;
+a session's `output-…` UUID or a connector name such as `DP-1` is not a
+persistent key. Multiple instances of the option request only those monitors.
+
+A missing/unplugged or ambiguous key stays unselected; the selection is
+resolved against each current validated hardware snapshot without aliases or
+wildcards. No automatic/all-output request, virtual output, headless mode or
+login-session activation is supported. Matching identity alone does not prove
+a supported, unmirrored, active route or a successful KMS commit: the native
+owner must admit the actual accepted state, and secure/unknown routes remain
+fixed or withdrawn. Software checks are not physical VRR, energy or latency
+qualification.

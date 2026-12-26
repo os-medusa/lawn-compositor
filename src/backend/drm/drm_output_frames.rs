@@ -320,6 +320,91 @@ struct OutputCounters {
 struct FlipToken {
     cookie: u64,
     acquires: Vec<Rc<SyncFence>>,
+    topology_epoch: u64,
+    clock_epoch: u64,
+    issued_at: Time,
+}
+/// Actual monotonic evidence on this exact native route, not a fixed-period
+/// prediction. The scheduler's own timing journal still owns pacing.
+#[derive(Clone, Copy)]
+struct VrrClockProof {
+    topology_epoch: u64,
+    clock_epoch: u64,
+    timestamp: Time,
+}
+
+/// Shared synchronous issue admission. A deferred runtime callback cannot
+/// leave an old request eligible after sleep, a topology invalidation or a
+/// clone/mapping change. This is policy only, never accepted KMS state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct VrrAdmission {
+    pub(crate) requested: bool,
+    pub(crate) session: bool,
+    pub(crate) topology: bool,
+    pub(crate) mapping: bool,
+    pub(crate) secure: bool,
+    topology_epoch: u64,
+    request_epoch: u64,
+    revision: u64,
+}
+impl VrrAdmission {
+    fn allowed(self) -> bool {
+        self.requested && self.session && self.topology && self.mapping && !self.secure
+    }
+    fn route_request(self) -> (u64, u64) {
+        (self.topology_epoch, self.request_epoch)
+    }
+    fn revise(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("VRR admission revision");
+    }
+    pub(crate) fn set_requested(&mut self, requested: bool) {
+        if self.requested != requested {
+            self.requested = requested;
+            self.request_epoch = self
+                .request_epoch
+                .checked_add(1)
+                .expect("VRR request epoch");
+            self.revise();
+        }
+    }
+    pub(crate) fn set_topology(&mut self, allowed: bool) {
+        if self.topology != allowed {
+            if !allowed {
+                self.topology_epoch = self
+                    .topology_epoch
+                    .checked_add(1)
+                    .expect("VRR topology epoch");
+            }
+            self.topology = allowed;
+            self.revise();
+        }
+    }
+    pub(crate) fn set_session(&mut self, allowed: bool) {
+        if self.session != allowed {
+            self.session = allowed;
+            self.revise();
+        }
+    }
+    pub(crate) fn set_mapping(&mut self, allowed: bool) {
+        if self.mapping != allowed {
+            self.mapping = allowed;
+            self.revise();
+        }
+    }
+    pub(crate) fn set_secure(&mut self, blocked: bool) {
+        if self.secure != blocked {
+            self.secure = blocked;
+            self.revise();
+        }
+    }
+}
+
+struct CommitReceipt {
+    fence: SyncFence,
+    presentation: PresentationCommitState,
 }
 
 pub struct DrmOutputFrames {
@@ -358,6 +443,13 @@ pub struct DrmOutputFrames {
     // The last actual atomic acknowledgement, never a connector
     // capability or a requested mode. Unknown before initial ownership.
     accepted_refresh_mode: Option<RefreshMode>,
+    accepted_refresh_epoch: u64,
+    vrr_clock_epoch: u64,
+    vrr_clock_proof: Option<VrrClockProof>,
+    vrr_admission: Rc<Cell<VrrAdmission>>,
+    vrr_rejected: Option<(u64, u64)>,
+    vrr_drain: bool,
+    vrr_force_frame: bool,
     recovering_flip: bool,
     configuring: bool,
     retiring: bool,
@@ -437,6 +529,13 @@ impl DrmOutputFrames {
             blanked: false,
             route_proof: RouteProof::Unknown,
             accepted_refresh_mode: None,
+            accepted_refresh_epoch: 0,
+            vrr_clock_epoch: 0,
+            vrr_clock_proof: None,
+            vrr_admission: Rc::new(Cell::new(VrrAdmission::default())),
+            vrr_rejected: None,
+            vrr_drain: false,
+            vrr_force_frame: false,
             recovering_flip: false,
             configuring: false,
             retiring: false,
@@ -514,6 +613,9 @@ impl DrmOutputFrames {
     }
     pub(crate) fn renderer_issue_gate(&self) -> Rc<Cell<bool>> {
         self.renderer_issue.clone()
+    }
+    pub(crate) fn vrr_admission_gate(&self) -> Rc<Cell<VrrAdmission>> {
+        self.vrr_admission.clone()
     }
     /// A real flip cannot authorize pixels from an unproved acquire. This
     /// check runs only for matching incoming cookies on the asynchronous
@@ -678,14 +780,184 @@ impl DrmOutputFrames {
         {
             return None;
         }
+        self.known_refresh_mode()
+    }
+    pub fn vrr_requested(&self) -> bool {
+        self.vrr_admission.get().requested
+    }
+    pub fn vrr_session_allowed(&self) -> bool {
+        self.vrr_admission.get().session
+    }
+    pub fn vrr_topology_allowed(&self) -> bool {
+        self.vrr_admission.get().topology
+    }
+    pub fn vrr_mapping_allowed(&self) -> bool {
+        self.vrr_admission.get().mapping
+    }
+
+    fn known_refresh_mode(&self) -> Option<RefreshMode> {
+        // An absent CRTC control is legacy fixed, not a variable-capable
+        // route whose last acknowledgement can be carried across topology.
+        if self.controller.has_vrr_control()
+            && self.accepted_refresh_epoch != self.vrr_admission.get().topology_epoch
+        {
+            return None;
+        }
         self.accepted_refresh_mode
     }
-    /// The shared scheduler follows only an acknowledged property. On an
-    /// unknown route its conservative fixed pacing is internal, not a
-    /// claim that the driver is physically producing fixed refresh.
+    fn vrr_eligible(&self) -> bool {
+        self.vrr_admission.get().allowed()
+            && self.supports_vrr_route()
+            && self.monotonic
+            && !self.unsynced
+            && self.vrr_clock_proof.is_some_and(|proof| {
+                proof.topology_epoch == self.vrr_admission.get().topology_epoch
+                    && proof.clock_epoch == self.vrr_clock_epoch
+            })
+            && !self.hdr_active()
+            && !self.secure_scanout
+            && self.refresh_hz.is_finite()
+            && self.refresh_hz > 0.0
+            && self.enabled
+            && !self.blanked
+            && !self.retiring
+            && !self.recovering_flip
+            && self.renderer_issue.get()
+            && (self.session_active)()
+            && self.route_proof == RouteProof::Configured
+    }
+    fn refresh_transition(&self) -> Option<RefreshMode> {
+        if !self.enabled
+            || self.blanked
+            || self.retiring
+            || self.recovering_flip
+            || !self.renderer_issue.get()
+            || !(self.session_active)()
+            || self.route_proof != RouteProof::Configured
+        {
+            return None;
+        }
+        let known = self.known_refresh_mode();
+        let gate = self.vrr_admission.get();
+        if self.accepted_refresh_mode == Some(RefreshMode::Variable)
+            && (known != Some(RefreshMode::Variable) || !self.vrr_eligible())
+        {
+            return Some(RefreshMode::Fixed);
+        }
+        if known.is_none() && gate.topology && self.controller.has_vrr_control() {
+            // A retained route cannot re-enable from unknown authority:
+            // first acknowledge the same source fixed modeset.
+            return Some(RefreshMode::Fixed);
+        }
+        (known == Some(RefreshMode::Fixed)
+            && self.vrr_eligible()
+            && self.vrr_rejected != Some(gate.route_request()))
+        .then_some(RefreshMode::Variable)
+    }
+    fn optional_topology_current(&self, topology: Option<u64>) -> bool {
+        topology.is_none_or(|epoch| {
+            let gate = self.vrr_admission.get();
+            gate.topology && gate.topology_epoch == epoch
+        })
+    }
+    fn refresh_drained(&self) -> bool {
+        self.tokens.is_empty()
+            && self.frames.pending_frame().is_none()
+            && self.frames.queued_frame().is_none()
+    }
+    fn set_vrr_drain(&mut self, drain: bool) {
+        if self.vrr_drain != drain {
+            self.vrr_drain = drain;
+            // Reuse the source queue's non-destructive capacity shrink.
+            // No accepted frame or feedback token is discarded to switch
+            // refresh mode; restore the source bound/adaptive policy once
+            // the transition is acknowledged or no longer requested.
+            self.scheduler
+                .set_max_pending_frames(if drain { 1 } else { 2 });
+            self.sync_adaptive_queue_depth();
+        }
+    }
+    pub(crate) fn reconcile_vrr_admission(&mut self) {
+        let transition = self.refresh_transition();
+        self.set_vrr_drain(transition.is_some());
+        if self.known_refresh_mode().is_none() {
+            // Unknown is not a hardware fixed acknowledgement. Fixed is
+            // only the conservative internal pacing fallback.
+            self.scheduler.set_refresh_mode(RefreshMode::Fixed);
+        }
+        if transition.is_none() || !self.vrr_admission.get().topology {
+            // An invalidated route cannot owe a new optional modeset.
+            // Already-posted scene work can still reach ordinary source
+            // planning; don't force pixels solely for stale VRR demand.
+            self.vrr_force_frame = false;
+        } else if !self.vrr_force_frame {
+            self.vrr_force_frame = true;
+            self.schedule_frame(Reason::Scene, false);
+        }
+    }
+    fn invalidate_vrr_clock(&mut self) {
+        self.vrr_clock_epoch = self
+            .vrr_clock_epoch
+            .checked_add(1)
+            .expect("VRR native clock epoch");
+        self.vrr_clock_proof = None;
+    }
+    fn observe_vrr_clock(&mut self, token: &FlipToken, event: PageFlipEvent, stamp: Option<Time>) {
+        let gate = self.vrr_admission.get();
+        if token.topology_epoch != gate.topology_epoch || token.clock_epoch != self.vrr_clock_epoch
+        {
+            // A matching old token still retires its own feedback/storage,
+            // but cannot authorize a newly configured native route.
+            return;
+        }
+        // Kernel seconds/useconds are truncated to the preceding usec.
+        // Require real matching positive monotonic time; non-NVIDIA
+        // counters prove refresh with positive sequence, while known
+        // mark-refresh drivers also permit a zero sequence.
+        let earliest = token
+            .issued_at
+            .saturating_sub(token.issued_at.rem_euclid(1_000));
+        let previous = self.vrr_clock_proof.filter(|proof| {
+            proof.topology_epoch == gate.topology_epoch && proof.clock_epoch == self.vrr_clock_epoch
+        });
+        let valid = stamp.filter(|stamp| {
+            !self.unsynced
+                && (self.flip_times_mark_refresh || event.sequence != 0)
+                && *stamp > 0
+                && *stamp >= earliest
+                && *stamp <= (self.now)()
+                && previous.is_none_or(|proof| *stamp > proof.timestamp)
+        });
+        self.vrr_clock_proof = valid.map(|timestamp| VrrClockProof {
+            topology_epoch: gate.topology_epoch,
+            clock_epoch: self.vrr_clock_epoch,
+            timestamp,
+        });
+        if valid.is_none() && self.accepted_refresh_mode == Some(RefreshMode::Variable) {
+            // A variable-capable control without current presentation
+            // clock proof is not a usable route. Fall back once; a real
+            // new route or explicit request is required to try again.
+            self.vrr_rejected = Some(gate.route_request());
+        }
+    }
+    fn acknowledge_refresh(&mut self, mode: Option<RefreshMode>, epoch: u64) {
+        self.accepted_refresh_mode = mode;
+        self.accepted_refresh_epoch = epoch;
+        self.scheduler
+            .set_refresh_mode(self.known_refresh_mode().unwrap_or(RefreshMode::Fixed));
+        self.set_vrr_drain(false);
+        self.vrr_force_frame = false;
+    }
+    /// A successful fixed property acknowledgement, including grouped
+    /// rollback/park. Merely testing/requesting does not call this.
     pub(crate) fn acknowledge_fixed_refresh(&mut self) {
-        self.accepted_refresh_mode = self.controller.fixed_refresh_after_modeset();
-        self.scheduler.set_refresh_mode(RefreshMode::Fixed);
+        // The existing tokenless configuration/rollback/recovery owner
+        // reasserted a physical mode; old clock evidence cannot cross it.
+        self.invalidate_vrr_clock();
+        self.acknowledge_refresh(
+            self.controller.fixed_refresh_after_modeset(),
+            self.vrr_admission.get().topology_epoch,
+        );
     }
     pub fn configuration_route(&self) -> ConfigurationRoute {
         let (device, connector, crtc, primary_plane) = self.controller.configuration_identity();
@@ -811,6 +1083,8 @@ impl DrmOutputFrames {
         debug_assert!(self.configuring);
         self.timeout_deadline = None;
         self.scheduler.suspend();
+        self.set_vrr_drain(false);
+        self.vrr_force_frame = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });
@@ -1029,16 +1303,27 @@ impl DrmOutputFrames {
                 && self.monotonic
                 && !self.unsynced
                 && !self.secure_scanout
+                && !self.vrr_drain
                 && self.refresh_hz.is_finite()
                 && self.refresh_hz > 0.0,
         );
     }
     pub fn set_secure_scanout(&mut self, enabled: bool) {
+        let mut gate = self.vrr_admission.get();
+        gate.set_secure(enabled);
+        self.vrr_admission.set(gate);
+        self.apply_secure_scanout(enabled);
+    }
+    /// Runtime has already latched the latest secure issue policy before
+    /// queuing source changes. Draining older visual states must not
+    /// overwrite that current shared admission bit.
+    pub(crate) fn apply_secure_scanout(&mut self, enabled: bool) {
         if self.secure_scanout == enabled {
             return;
         }
         self.secure_scanout = enabled;
         self.sync_adaptive_queue_depth();
+        self.reconcile_vrr_admission();
         self.withdraw_secure_presentation();
     }
     pub fn withdraw_secure_presentation(&mut self) {
@@ -1083,6 +1368,7 @@ impl DrmOutputFrames {
             // desired transform on its scanout controller.
             self.controller.set_color_transform(self.color_transform);
         }
+        self.reconcile_vrr_admission();
     }
     pub fn supports_color_transform(&self) -> bool {
         self.controller.supports_color_transform()
@@ -1186,36 +1472,75 @@ impl DrmOutputFrames {
             }
         }
     }
-    /// Snapshot the just-acknowledged native route before a subsequent
-    /// config/model replacement or deferred page flip can change it.
-    fn presentation_commit_state(&self) -> PresentationCommitState {
-        PresentationCommitState::from_accepted(
-            self.accepted_refresh_mode,
-            self.refresh_hz,
-            self.presentation_output.clone(),
-        )
-    }
     fn aimed_ns(&self) -> u64 {
         // Variable/unknown refresh cannot promise a predicted presentation
         // timestamp. Source capture already treats zero as waiting for the
         // matching actual flip.
-        if self.accepted_refresh_mode != Some(RefreshMode::Fixed) {
+        if self.known_refresh_mode() != Some(RefreshMode::Fixed) {
             return 0;
         }
         self.scheduler.aimed_presentation_time().unwrap_or(0) as u64
     }
-    fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
-        // A nested seat-disable or permanent renderer withdrawal can
-        // occur during a render callback. Never issue another KMS commit.
-        if !self.renderer_issue.get()
+    fn commit(
+        &mut self,
+        planes: &[PlaneContent],
+        modeset: bool,
+        frame: u64,
+        optional_topology: Option<u64>,
+    ) -> Option<CommitReceipt> {
+        if !self.optional_topology_current(optional_topology)
+            || !self.renderer_issue.get()
             || !(self.session_active)()
             || !self.backend_allows_planes(planes)
         {
             return None;
         }
+        let transition = self.refresh_transition();
+        // Policy may be revoked inside render callbacks. Never issue an
+        // ordinary stale-variable commit; the next real drained source
+        // modeset clears the property in the same frame (including secure).
+        if !modeset
+            && self.accepted_refresh_mode == Some(RefreshMode::Variable)
+            && transition == Some(RefreshMode::Fixed)
+        {
+            self.reconcile_vrr_admission();
+            return None;
+        }
+        let refresh = if modeset && optional_topology.is_some() && self.refresh_drained() {
+            transition
+        } else {
+            None
+        };
+        let expected = self.vrr_admission.get();
+        let mut accepted_mode = if modeset {
+            self.controller.fixed_refresh_after_modeset()
+        } else {
+            self.known_refresh_mode()
+        };
+        let mut accepted_epoch = expected.topology_epoch;
+        let output = self.presentation_output.clone();
+        let nominal_hz = self.refresh_hz;
+        let issue = self.renderer_issue.clone();
+        let admission = self.vrr_admission.clone();
+        let session_active = &self.session_active;
+        // Optional topology proof remains current through both candidate
+        // TEST_ONLY and native issue, including the same-prepared fixed
+        // fallback. Mandatory startup/recovery modesets carry None.
+        let alive = || {
+            issue.get()
+                && session_active()
+                && optional_topology.is_none_or(|epoch| {
+                    let gate = admission.get();
+                    gate.topology && gate.topology_epoch == epoch
+                })
+        };
+        let variable_allowed = || {
+            alive() && admission.get().allowed() && admission.get().revision == expected.revision
+        };
         let mut fence = SyncFence::default();
         let incoming = self.incoming.clone();
         let ready = self.event_ready.clone();
+        let issued_at = (self.now)();
         let token = self.source.submit(
             move |event| {
                 incoming.borrow_mut().push_back((frame, event));
@@ -1224,7 +1549,7 @@ impl DrmOutputFrames {
                 }
             },
             |token| {
-                self.controller.commit(
+                let rejected = !self.controller.commit_for_refresh(
                     planes,
                     modeset,
                     Some(token),
@@ -1232,12 +1557,48 @@ impl DrmOutputFrames {
                     if modeset { None } else { Some(&mut fence) },
                     self.secure_scanout,
                     self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
+                    refresh,
+                    || alive() && (refresh != Some(RefreshMode::Variable) || variable_allowed()),
+                );
+                if !rejected {
+                    if refresh == Some(RefreshMode::Variable) {
+                        accepted_mode = Some(RefreshMode::Variable);
+                    }
+                    return true;
+                }
+                if refresh != Some(RefreshMode::Variable) || !alive() {
+                    return false;
+                }
+                // Optional variable TEST_ONLY or actual commit was refused.
+                // Same prepared source planes/token retry the known fixed
+                // route. Do not repeatedly test a rejected native route.
+                if variable_allowed() {
+                    self.vrr_rejected = Some(expected.route_request());
+                }
+                accepted_epoch = admission.get().topology_epoch;
+                accepted_mode = self.controller.fixed_refresh_after_modeset();
+                self.controller.commit_for_refresh(
+                    planes,
+                    true,
+                    Some(token),
+                    self.mode_blob,
+                    None,
+                    self.secure_scanout,
+                    self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
+                    None,
+                    alive,
                 )
             },
         )?;
         self.counters.kms_commits = self.counters.kms_commits.saturating_add(1);
         if !modeset {
             self.counters.normal_commits = self.counters.normal_commits.saturating_add(1);
+        }
+        if modeset && refresh.is_none() {
+            // Ordinary startup/retained/dark recovery modeset establishes
+            // a new native clock. A pure property transition uses the same
+            // CRTC/mode, but still needs its exact new flip for pacing.
+            self.invalidate_vrr_clock();
         }
         self.tokens.insert(
             frame,
@@ -1247,6 +1608,9 @@ impl DrmOutputFrames {
                     .iter()
                     .filter_map(|plane| plane.acquire_fence.clone())
                     .collect(),
+                topology_epoch: accepted_epoch,
+                clock_epoch: self.vrr_clock_epoch,
+                issued_at,
             },
         );
         if let Some(cursor) = &self.cursor {
@@ -1256,10 +1620,7 @@ impl DrmOutputFrames {
             self.timeout_deadline = Some((self.now)() + self.flip_timeout);
         }
         if modeset {
-            // Native blocking modeset used the fixed request and has
-            // actually succeeded. An ordinary flip cannot establish an
-            // optional property that was not written by that request.
-            self.acknowledge_fixed_refresh();
+            self.acknowledge_refresh(accepted_mode, accepted_epoch);
             self.clear_inherited_hdr = false;
             if self.hdr_metadata == Some(0) {
                 self.hdr_metadata = None;
@@ -1268,7 +1629,12 @@ impl DrmOutputFrames {
         if self.hdr_active() {
             self.hdr_failures = 0;
         }
-        Some(fence)
+        Some(CommitReceipt {
+            fence,
+            // Exactly this actual accepted request, even if an invalidation
+            // raced after issue. Future route authority is separate.
+            presentation: PresentationCommitState::from_accepted(accepted_mode, nominal_hz, output),
+        })
     }
     pub fn enable(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) -> bool {
         if self.retiring || !self.renderer_issue.get() {
@@ -1288,11 +1654,14 @@ impl DrmOutputFrames {
         {
             self.scheduler.resume();
             let frame = self.scheduler.begin();
-            if frame == 0 || self.commit(&retained, true, frame).is_none() {
+            let receipt = (frame != 0)
+                .then(|| self.commit(&retained, true, frame, None))
+                .flatten();
+            let Some(receipt) = receipt else {
                 self.scheduler.suspend();
                 return false;
-            }
-            let presentation = self.presentation_commit_state();
+            };
+            let presentation = receipt.presentation;
             self.retire_previous_tokens(Some(frame));
             self.frames.resumed_modeset(frame, presentation);
             self.route_proof = RouteProof::Configured;
@@ -1306,7 +1675,7 @@ impl DrmOutputFrames {
         self.enabled = true;
         self.scheduler.resume();
         let frame = self.scheduler.begin();
-        if frame == 0 || !self.render_frame(frame, true, host) {
+        if frame == 0 || !self.render_frame(frame, true, None, host) {
             if frame != 0 {
                 self.discard(frame);
             }
@@ -1339,12 +1708,18 @@ impl DrmOutputFrames {
         &mut self,
         frame: u64,
         modeset: bool,
+        optional_topology: Option<u64>,
         allow_promotion: bool,
         retry: bool,
         prepared: &mut bool,
         host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
-        if !self.enabled || self.blanked || !self.renderer_issue.get() || !(self.session_active)() {
+        if !self.optional_topology_current(optional_topology)
+            || !self.enabled
+            || self.blanked
+            || !self.renderer_issue.get()
+            || !(self.session_active)()
+        {
             return false;
         }
         let blended = self.blends_color_transform();
@@ -1407,18 +1782,18 @@ impl DrmOutputFrames {
             return false;
         }
         let queue = !modeset && self.frames.pending_frame().is_some();
-        let fence = if queue {
-            SyncFence::default()
+        let receipt = if queue {
+            None
         } else {
-            let Some(fence) = self.commit(&result.planes, modeset, frame) else {
+            let Some(receipt) = self.commit(&result.planes, modeset, frame, optional_topology)
+            else {
                 host.finish_attempt();
                 return false;
             };
-            fence
+            Some(receipt)
         };
-        // Capture the exact atomic acknowledgement before external host
-        // callbacks. A queued frame gets no snapshot until its own commit.
-        let presentation = (!queue).then(|| self.presentation_commit_state());
+        // Exact atomic receipt is frozen before external host callbacks.
+        // A queued frame obtains no presentation state until its own commit.
         // Source counts accepted render plans, including accepted queue
         // reservations. A later discard does not fabricate a completion.
         if matches!(route, PresentRoute::DirectScanout { .. }) {
@@ -1451,14 +1826,14 @@ impl DrmOutputFrames {
             self.retire_previous_tokens(Some(frame));
             self.frames.modeset_committed(
                 submitted,
-                presentation.expect("accepted modeset owns presentation state"),
+                receipt
+                    .expect("accepted modeset owns presentation state")
+                    .presentation,
             );
         } else {
-            self.frames.committed(
-                submitted,
-                fence,
-                presentation.expect("accepted flip owns presentation state"),
-            );
+            let receipt = receipt.expect("accepted flip owns presentation state");
+            self.frames
+                .committed(submitted, receipt.fence, receipt.presentation);
         }
         host.finish_attempt();
         true
@@ -1467,15 +1842,25 @@ impl DrmOutputFrames {
         &mut self,
         frame: u64,
         modeset: bool,
+        optional_topology: Option<u64>,
         host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
         let mut prepared = false;
         let promotion =
             self.plane_promotion_enabled() && !self.hdr_active() && !self.secure_scanout;
-        if self.attempt(frame, modeset, promotion, false, &mut prepared, host) {
+        if self.attempt(
+            frame,
+            modeset,
+            optional_topology,
+            promotion,
+            false,
+            &mut prepared,
+            host,
+        ) {
             return true;
         }
-        if !self.plane_promotion_enabled()
+        if !self.optional_topology_current(optional_topology)
+            || !self.plane_promotion_enabled()
             || self.hdr_active()
             || !self.enabled
             || host.fatal_error().is_some()
@@ -1483,18 +1868,31 @@ impl DrmOutputFrames {
         {
             return false;
         }
-        self.attempt(frame, modeset, false, true, &mut prepared, host)
+        self.attempt(
+            frame,
+            modeset,
+            optional_topology,
+            false,
+            true,
+            &mut prepared,
+            host,
+        )
     }
     pub fn wakeup(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) {
         if !self.renderer_issue.get() {
             return;
         }
+        self.reconcile_vrr_admission();
         let frame = self.scheduler.begin();
         if frame == 0 {
             return;
         }
         let compositor_change = std::mem::take(&mut self.compositor_change);
         let sample_time = self.scheduler.sample_time();
+        let gate = self.vrr_admission.get();
+        let optional_topology =
+            (gate.topology && self.refresh_transition().is_some() && self.refresh_drained())
+                .then_some(gate.topology_epoch);
         let mut plan = host.plan_frame(sample_time);
         if !self.renderer_issue.get()
             || (host.requires_native_readiness() && host.fatal_error().is_some())
@@ -1503,7 +1901,16 @@ impl DrmOutputFrames {
             self.scheduler.failed(frame);
             return;
         }
-        if self.force_frame {
+        if self.vrr_force_frame && optional_topology.is_none() {
+            // An accepted older cookie still owns the transition drain.
+            // Its matching retirement will rearm this optional demand.
+            self.vrr_force_frame = false;
+        }
+        if self.force_frame
+            || (self.vrr_force_frame
+                && optional_topology.is_some()
+                && self.optional_topology_current(optional_topology))
+        {
             if !matches!(plan, FramePlan::Present(_)) {
                 self.counters.frame_plans.forced_upgrade =
                     self.counters.frame_plans.forced_upgrade.saturating_add(1);
@@ -1534,11 +1941,21 @@ impl DrmOutputFrames {
             }
             FramePlan::Present(_) => {}
         }
+        if self.accepted_refresh_mode == Some(RefreshMode::Variable)
+            && !self.vrr_admission.get().topology
+        {
+            // This previously variable route is no longer known-current.
+            // Do not relight it merely because a source hint arrived;
+            // rebind requests a genuine fixed image from the new authority.
+            self.report_deadline_pressure(false);
+            self.scheduler.skipped(frame);
+            return;
+        }
         self.counters.frame_plans.record_present(plan);
-        // A positively dark route is a valid secure recovery result, but
-        // the next image must establish a new KMS mode (not re-use old FBs).
-        let modeset = self.route_proof == RouteProof::ConfirmedDark;
-        if self.render_frame(frame, modeset, host) {
+        // A positively dark route is a mandatory source recovery modeset.
+        // Optional transitions instead retain their captured binding proof.
+        let modeset = self.route_proof == RouteProof::ConfirmedDark || optional_topology.is_some();
+        if self.render_frame(frame, modeset, optional_topology, host) {
             self.route_proof = RouteProof::Configured;
             self.force_frame = false;
             self.retry_full_repaint = false;
@@ -1553,6 +1970,16 @@ impl DrmOutputFrames {
             }
         } else {
             self.discard(frame);
+            if !self.optional_topology_current(optional_topology) {
+                // An already prepared target may need future repair, but
+                // the withdrawn optional request cannot retry-force KMS
+                // on an unbound route. A fresh actual binding may rearm.
+                self.scheduler.skipped(frame);
+                self.retry_full_repaint = true;
+                self.vrr_force_frame = false;
+                self.reconcile_vrr_admission();
+                return;
+            }
             self.scheduler.failed(frame);
             // Rendering may already have updated the renderer's repair
             // history before the KMS commit failed; the display still owes
@@ -1568,14 +1995,14 @@ impl DrmOutputFrames {
             return;
         };
         let frame = queued.frame;
-        let fence = if self.enabled && !self.blanked {
-            self.commit(queued.planes(), false, frame)
+        let receipt = if self.enabled && !self.blanked {
+            self.commit(queued.planes(), false, frame, None)
         } else {
             None
         };
-        if let Some(fence) = fence {
-            let presentation = self.presentation_commit_state();
-            self.frames.committed(queued, fence, presentation);
+        if let Some(receipt) = receipt {
+            self.frames
+                .committed(queued, receipt.fence, receipt.presentation);
         } else {
             drop(queued);
             self.discard(frame);
@@ -1625,7 +2052,10 @@ impl DrmOutputFrames {
         {
             return;
         }
-        self.tokens.remove(&frame);
+        let token = self
+            .tokens
+            .remove(&frame)
+            .expect("matching native flip owner");
         if !self.unsynced
             && event.sequence == 0
             && self.last_sequence == 0
@@ -1636,6 +2066,9 @@ impl DrmOutputFrames {
             self.scheduler.set_period(frame_period(self.pacing_rate()));
             self.sync_adaptive_queue_depth();
         }
+        let presented = (self.monotonic && event.microseconds < 1_000_000)
+            .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
+        self.observe_vrr_clock(&token, event, presented);
         self.frames
             .complete_presentation(frame, event, self.monotonic, self.unsynced);
         self.completions = self.completions.saturating_add(1);
@@ -1645,8 +2078,6 @@ impl DrmOutputFrames {
             .wrapping_mul(1000)
             .wrapping_add(event.microseconds / 1000);
         self.counters.last_kernel_time_ms = time_ms;
-        let presented = (self.monotonic && event.microseconds < 1_000_000)
-            .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
         if !self.renderer_issue.get() {
             // Actual feedback may synchronously withdraw the session. This
             // already-qualified matching flip can retire previous storage,
@@ -1702,6 +2133,7 @@ impl DrmOutputFrames {
             self.events
                 .push(OutputFrameEvent::Presented { frame, time_ms });
         }
+        self.reconcile_vrr_admission();
     }
     /// Only the explicit source timer can abandon a lost flip. Ordinary
     /// elapsed time or an unrelated cookie must never finish another frame.
@@ -1721,6 +2153,7 @@ impl DrmOutputFrames {
         if !self.recovering_flip {
             self.report_deadline_pressure(false);
             self.recovering_flip = true;
+            self.invalidate_vrr_clock();
             self.route_proof = RouteProof::Unknown;
             self.frames.withdraw_secure();
             self.scheduler.suspend();
@@ -1813,7 +2246,11 @@ impl DrmOutputFrames {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.retiring = true;
+        self.invalidate_vrr_clock();
         self.accepted_refresh_mode = None;
+        self.scheduler.set_refresh_mode(RefreshMode::Fixed);
+        self.set_vrr_drain(false);
+        self.vrr_force_frame = false;
         self.timeout_deadline = None;
         self.scheduler.suspend();
         self.hide_cursor();
@@ -1843,7 +2280,11 @@ impl DrmOutputFrames {
     /// resource enumeration. No KMS request is valid or necessary now.
     pub fn retire_removed_device(&mut self) {
         self.retiring = true;
+        self.invalidate_vrr_clock();
         self.accepted_refresh_mode = None;
+        self.scheduler.set_refresh_mode(RefreshMode::Fixed);
+        self.set_vrr_drain(false);
+        self.vrr_force_frame = false;
         self.timeout_deadline = None;
         self.scheduler.suspend();
         if let Some(cursor) = &self.cursor {
@@ -1874,6 +2315,7 @@ impl DrmOutputFrames {
     }
     pub fn disable(&mut self) {
         self.report_deadline_pressure(false);
+        self.invalidate_vrr_clock();
         let session_active = (self.session_active)();
         if !session_active {
             self.accepted_refresh_mode = None;
@@ -1881,6 +2323,8 @@ impl DrmOutputFrames {
         }
         self.timeout_deadline = None;
         self.scheduler.suspend();
+        self.set_vrr_drain(false);
+        self.vrr_force_frame = false;
         self.frames.discard_queued();
         for frame in std::mem::take(&mut self.outstanding) {
             self.events.push(OutputFrameEvent::Discarded { frame });

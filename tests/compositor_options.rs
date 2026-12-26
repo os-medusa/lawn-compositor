@@ -89,6 +89,123 @@ fn source_rejects_invalid_options() {
     assert!(parse(&["--headless-outputs", "0"]).is_some());
 }
 #[test]
+fn exact_vrr_output_options_follow_persistent_physical_identity() {
+    use lawn_compositor::display::{
+        display_identity::DisplayIdentity,
+        display_types::{DisplayConnectionType, DisplayMode, DisplaySnapshot, HardwareSnapshot},
+    };
+    use lawn_toolkit::base::geometry::Size;
+    let digest = "ab".repeat(32);
+    let edid = format!("edid:{digest}");
+    let port = "port:/sys/devices/pci0000:00/0000:00:02.0/DP-2";
+    let qualified = format!("{edid}@/sys/devices/pci0000:00/0000:00:02.0/DP-1");
+    assert!(parse(&[]).unwrap().vrr_outputs.is_empty());
+    let args = format!("--vrr-output={edid}");
+    let selected = parse(&["--vrr-output", port, &args, "--vrr-output", port])
+        .unwrap()
+        .vrr_outputs;
+    assert_eq!(selected.keys().len(), 2);
+    assert!(selected.keys().contains(&edid));
+    assert!(selected.keys().contains(port));
+    for invalid in [
+        "",
+        "all",
+        "auto",
+        "DP-1",
+        "output-6c689a47-013f-4f20-8054-88f48b0fb7f8",
+        "virtual:card0/DP-1",
+        "edid:bad",
+        "port:",
+        "port:DP-1",
+        "port:*/DP-1",
+        " port:/dev/dri/card0/DP-1",
+    ] {
+        assert!(parse(&["--vrr-output", invalid]).is_none());
+    }
+    for mode in ["--no-drm", "--login"] {
+        assert!(parse(&[mode, "--vrr-output", &edid]).is_none());
+    }
+
+    // Use the source identity allocator, not invented stable session IDs.
+    let display = |port_key: &str, edid_key: &str| {
+        let mode = DisplayMode {
+            pixel_size: Size::new(1920, 1080),
+            refresh_millihz: 60_000,
+            horizontal_total: 2200,
+            vertical_total: 1125,
+            ..Default::default()
+        };
+        DisplaySnapshot {
+            port_key: port_key.into(),
+            edid_key: edid_key.into(),
+            connector_name: port_key.rsplit('/').next().unwrap().into(),
+            device_path: "/dev/dri/card0".into(),
+            physical_size_mm: Size::new(600, 340),
+            connection_type: DisplayConnectionType::External,
+            modes: vec![mode.clone()],
+            current_mode: Some(mode),
+            ..Default::default()
+        }
+    };
+    let dp1 = "/sys/devices/pci0000:00/0000:00:02.0/DP-1";
+    let dp2 = "/sys/devices/pci0000:00/0000:00:02.0/DP-2";
+    let dp3 = "/sys/devices/pci0000:00/0000:00:02.0/DP-3";
+    let snapshot = |mut displays: Vec<DisplaySnapshot>| {
+        DisplayIdentity::default().assign(&mut displays);
+        HardwareSnapshot {
+            compositor_instance_id: "instance".into(),
+            seat_id: "seat0".into(),
+            topology_generation: 1,
+            displays,
+        }
+    };
+    let first = snapshot(vec![display(dp1, &digest), display(dp2, "")]);
+    let second = snapshot(vec![
+        display(dp1, &digest),
+        display(dp2, ""),
+        display(dp3, ""),
+    ]);
+    assert!(first.is_valid() && second.is_valid());
+    let old_id = first.displays[0].session_id.clone();
+    let current = second
+        .displays
+        .iter()
+        .find(|d| d.persistent_key == edid)
+        .unwrap();
+    let current_id = current.session_id.clone();
+    assert_ne!(old_id, current_id);
+    assert!(selected.matches(&second, &current_id));
+    assert!(!selected.matches(&second, &old_id));
+    assert!(selected.matches(&second, &second.displays[1].session_id));
+    assert!(!selected.matches(&second, &second.displays[2].session_id));
+
+    let single = parse(&["--vrr-output", &edid]).unwrap().vrr_outputs;
+    let unplugged = snapshot(vec![display(dp2, "")]);
+    assert!(!single.matches(&unplugged, &unplugged.displays[0].session_id));
+
+    let duplicates = snapshot(vec![display(dp1, &digest), display(dp2, &digest)]);
+    assert!(duplicates.is_valid());
+    assert!(
+        duplicates
+            .displays
+            .iter()
+            .all(|d| !single.matches(&duplicates, &d.session_id))
+    );
+    let one_port = parse(&["--vrr-output", &qualified]).unwrap().vrr_outputs;
+    assert!(one_port.matches(&duplicates, &duplicates.displays[0].session_id));
+    assert!(!one_port.matches(&duplicates, &duplicates.displays[1].session_id));
+
+    // Fail closed even if a supplied snapshot has duplicate persistent
+    // keys but otherwise distinct valid port/session identities.
+    let mut ambiguous = second.clone();
+    ambiguous.displays[1].persistent_key = edid.clone();
+    assert!(ambiguous.is_valid());
+    assert!(!single.matches(&ambiguous, &current_id));
+    let mut virtualized = second;
+    virtualized.displays[0].connection_type = DisplayConnectionType::Virtual;
+    assert!(!single.matches(&virtualized, &current_id));
+}
+#[test]
 fn source_ready_descriptor_sets_cloexec_without_taking_it() {
     let (_r, w) = rustix::pipe::pipe().unwrap();
     let fd = w.as_raw_fd();

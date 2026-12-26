@@ -62,6 +62,7 @@ struct FakeDevice {
     framebuffers: Cell<u32>,
     fail_add: Cell<bool>,
     test_results: RefCell<VecDeque<bool>>,
+    test_hook: RefCell<Option<Box<dyn FnOnce()>>>,
     real_results: RefCell<VecDeque<bool>>,
     next_blob: Cell<u32>,
     fail_blob: Cell<bool>,
@@ -175,7 +176,12 @@ impl DrmFramebufferDevice for FakeDevice {
         self.events
             .borrow_mut()
             .push(Event::Test(request.properties().to_vec(), request.flags()));
-        self.test_results.borrow_mut().pop_front().unwrap_or(true)
+        let accepted = self.test_results.borrow_mut().pop_front().unwrap_or(true);
+        let hook = self.test_hook.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        accepted
     }
     fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
         self.events.borrow_mut().push(Event::Commit(
@@ -3839,6 +3845,18 @@ impl NativeRuntimeFixture {
             Rc<lawn_toolkit::base::event_loop::EventLoop>,
         ) -> (DrmOutputRuntime, T),
     ) -> (Self, T) {
+        Self::new_with_clock_marks(main, config, monotonic, true, build)
+    }
+    fn new_with_clock_marks<T>(
+        main: MainLoop,
+        config: ScanoutConfig,
+        monotonic: bool,
+        marks: bool,
+        build: impl FnOnce(
+            DrmOutputFrames,
+            Rc<lawn_toolkit::base::event_loop::EventLoop>,
+        ) -> (DrmOutputRuntime, T),
+    ) -> (Self, T) {
         let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
         let controller =
             ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config);
@@ -3853,7 +3871,7 @@ impl NativeRuntimeFixture {
             100.,
             monotonic_now,
             monotonic,
-            true,
+            marks,
             || true,
         );
         let (runtime, bound) = build(driver, main.event_loop().clone());
@@ -3923,6 +3941,242 @@ impl NativeRuntimeFixture {
         panic!("native wakeup did not commit");
     }
 }
+#[test]
+fn native_vrr_opt_in_drains_old_cookies_and_keeps_fixed_sibling_on_rejection() {
+    use lawn_compositor::{
+        backend::drm::{drm_properties::Property, frame_plan::FramePlan},
+        render::refresh_mode::RefreshMode,
+    };
+    const VRR: u32 = 333;
+    struct WitnessHost {
+        inner: DrawHost,
+        next: Rc<RefCell<Option<Rc<PresentationContent>>>>,
+        demand: Rc<Cell<bool>>,
+    }
+    impl OutputDrawHost for WitnessHost {
+        fn plan_frame(&mut self, time: i64) -> FramePlan {
+            if self.demand.get() {
+                self.inner.plan_frame(time)
+            } else {
+                FramePlan::Idle
+            }
+        }
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            if !*prepared {
+                self.inner.next_presentation = self.next.borrow_mut().take();
+            }
+            self.inner.render_attempt(req, prepared, controller)
+        }
+    }
+    let new_head = |sequence| {
+        let mut config = commit_config();
+        config.crtc_properties.insert_property(
+            "VRR_ENABLED",
+            Property {
+                id: VRR,
+                value: 1,
+                flags: drm_ffi::DRM_MODE_PROP_RANGE,
+                range: Some((0, 1)),
+                ..Default::default()
+            },
+        );
+        config.connector_properties.insert_property(
+            "vrr_capable",
+            Property {
+                id: 334,
+                value: 1,
+                flags: drm_ffi::DRM_MODE_PROP_RANGE | drm_ffi::DRM_MODE_PROP_IMMUTABLE,
+                range: Some((0, 1)),
+                ..Default::default()
+            },
+        );
+        let next = Rc::new(RefCell::new(None));
+        let demand = Rc::new(Cell::new(true));
+        let host = WitnessHost {
+            inner: DrawHost::default(),
+            next: next.clone(),
+            demand: demand.clone(),
+        };
+        let (f, ()) = NativeRuntimeFixture::new_with_clock_marks(
+            MainLoop::new().unwrap(),
+            config,
+            true,
+            false,
+            |driver, loop_| (DrmOutputRuntime::new(driver, host, loop_), ()),
+        );
+        f.runtime.set_vrr_session_allowed(true);
+        f.runtime.set_vrr_topology_allowed(true);
+        f.runtime.set_vrr_mapping_allowed(true);
+        assert!(f.runtime.enable().unwrap());
+        assert_eq!(prop(&commits(&f.device)[0].0, CRTC, VRR), Some(0));
+        f.raw_flip(commits(&f.device)[0].2, sequence);
+        (f, next, demand)
+    };
+    let track = |slot: &Rc<RefCell<Option<Rc<PresentationContent>>>>| {
+        let result = Rc::new(RefCell::new(Vec::<PresentationResult>::new()));
+        let content = Rc::new(PresentationContent::default());
+        content.add({
+            let result = result.clone();
+            move |value| result.borrow_mut().push(value.clone())
+        });
+        *slot.borrow_mut() = Some(content);
+        result
+    };
+    let mode = |fixture: &NativeRuntimeFixture| {
+        fixture
+            .runtime
+            .inspect(|d| d.accepted_refresh_mode())
+            .unwrap()
+    };
+    let (variable, next, _) = new_head(1);
+    let (fixed, _, fixed_demand) = new_head(1);
+    let (unknown, _, _) = new_head(0);
+    unknown.runtime.set_vrr_requested(true);
+    unknown.main.event_loop().dispatch().unwrap();
+    assert_eq!(mode(&unknown), Some(RefreshMode::Fixed));
+    assert_eq!(commits(&unknown.device).len(), 1);
+    // Its earlier invalid zero-sequence cookie cannot become new clock
+    // evidence if a later stale duplicate has a positive number.
+    unknown.raw_flip(commits(&unknown.device)[0].2, 99);
+    assert_eq!(commits(&unknown.device).len(), 1);
+    assert!(
+        tests(&unknown.device)
+            .iter()
+            .all(|t| prop(t, CRTC, VRR) != Some(1))
+    );
+    assert_eq!(mode(&variable), Some(RefreshMode::Fixed));
+    assert_eq!(mode(&fixed), Some(RefreshMode::Fixed));
+
+    let old_feedback = track(&next);
+    variable.runtime.schedule_frame(Reason::Scene, false);
+    variable.drive_to_commit(2);
+    let old = commits(&variable.device)[1].2;
+    assert_eq!(prop(&commits(&variable.device)[1].0, CRTC, VRR), None);
+    // Selecting an output while an actual old fixed cookie is outstanding
+    // must drain that frame, not discard it or retime its Wayland feedback.
+    variable.runtime.set_vrr_requested(true);
+    variable.main.event_loop().dispatch().unwrap();
+    assert_eq!(commits(&variable.device).len(), 2);
+    assert_eq!(mode(&variable), Some(RefreshMode::Fixed));
+    assert_eq!(
+        variable
+            .runtime
+            .inspect(|d| d.scheduler().max_pending_frames())
+            .unwrap(),
+        1
+    );
+    let variable_feedback = track(&next);
+    variable.raw_flip(old, 2);
+    assert_eq!(old_feedback.borrow().len(), 1);
+    assert_eq!(old_feedback.borrow()[0].refresh, 10_000_000);
+    variable.drive_to_commit(3);
+    let active = commits(&variable.device)[2].clone();
+    assert_eq!(
+        prop(&tests(&variable.device).last().unwrap(), CRTC, VRR),
+        Some(1)
+    );
+    assert_eq!(prop(&active.0, CRTC, VRR), Some(1));
+    assert_eq!(active.1, ALLOW_MODESET | FLIP_EVENT);
+    assert_ne!(active.2, 0);
+    assert_eq!(mode(&variable), Some(RefreshMode::Variable));
+    assert_eq!(mode(&fixed), Some(RefreshMode::Fixed));
+    assert_eq!(commits(&fixed.device).len(), 1);
+    assert_eq!(
+        variable
+            .runtime
+            .inspect(|d| d.scheduler().max_pending_frames())
+            .unwrap(),
+        1
+    );
+    assert!(variable_feedback.borrow().is_empty());
+
+    // Reassign the established topology with a still-outstanding accepted
+    // variable cookie. Session/secure withdrawal must close issue now,
+    // but the old token keeps its accepted variable presentation identity.
+    variable.runtime.set_vrr_topology_allowed(false);
+    assert_eq!(mode(&variable), None);
+    assert_eq!(commits(&variable.device).len(), 3);
+    variable.runtime.set_vrr_session_allowed(false);
+    variable.runtime.set_vrr_topology_allowed(true);
+    variable.runtime.set_secure_scanout(true);
+    let secure_feedback = track(&next);
+    assert_eq!(commits(&variable.device).len(), 3);
+    variable.raw_flip(active.2, 3);
+    assert_eq!(variable_feedback.borrow().len(), 1);
+    assert_eq!(variable_feedback.borrow()[0].refresh, 0);
+    variable.drive_to_commit(4);
+    let secure = commits(&variable.device)[3].clone();
+    assert_eq!(prop(&secure.0, CRTC, VRR), Some(0));
+    assert_eq!(secure.1, ALLOW_MODESET | FLIP_EVENT);
+    assert_eq!(mode(&variable), Some(RefreshMode::Fixed));
+    variable.raw_flip(secure.2, 4);
+    assert_eq!(secure_feedback.borrow().len(), 1);
+    assert_eq!(secure_feedback.borrow()[0].refresh, 10_000_000);
+    assert!(variable.runtime.last_presented_secure());
+
+    // A different exact route can reject the optional TEST_ONLY or actual
+    // commit without disrupting fixed display or retrying every frame.
+    fixed.device.test_results.borrow_mut().push_back(false);
+    fixed.runtime.set_vrr_requested(true);
+    fixed.drive_to_commit(2);
+    assert_eq!(
+        prop(&tests(&fixed.device).last().unwrap(), CRTC, VRR),
+        Some(1)
+    );
+    assert_eq!(prop(&commits(&fixed.device)[1].0, CRTC, VRR), Some(0));
+    assert_eq!(mode(&fixed), Some(RefreshMode::Fixed));
+    fixed.raw_flip(commits(&fixed.device)[1].2, 2);
+    let tested = tests(&fixed.device).len();
+    fixed.runtime.schedule_frame(Reason::Scene, false);
+    fixed.drive_to_commit(3);
+    assert_eq!(tests(&fixed.device).len(), tested);
+    assert_eq!(prop(&commits(&fixed.device)[2].0, CRTC, VRR), None);
+    fixed.raw_flip(commits(&fixed.device)[2].2, 3);
+    // A fresh explicit request is allowed to try again. Successful TEST_ONLY
+    // followed by a real rejected property1 must use the same prepared
+    // source cookie for the actual fixed modeset; no fabricated completion.
+    fixed.runtime.set_vrr_requested(false);
+    fixed.device.real_results.borrow_mut().push_back(false);
+    fixed.runtime.set_vrr_requested(true);
+    fixed.drive_to_commit(5);
+    let records = commits(&fixed.device);
+    assert_eq!(prop(&records[3].0, CRTC, VRR), Some(1));
+    assert_eq!(prop(&records[4].0, CRTC, VRR), Some(0));
+    assert_eq!(records[3].2, records[4].2);
+    assert_eq!(mode(&fixed), Some(RefreshMode::Fixed));
+    fixed.raw_flip(records[4].2, 4);
+    assert_eq!(mode(&variable), Some(RefreshMode::Fixed));
+    assert_eq!(commits(&variable.device).len(), 4);
+
+    // Withdraw the exact topology inside a successful variable TEST_ONLY.
+    // This is pure optional demand on an otherwise idle output: neither
+    // the tested property1 nor a same-prepared property0 fallback is valid
+    // on the revoked route, and there must be no retry-forced frame.
+    fixed_demand.set(false);
+    let tested = tests(&fixed.device).len();
+    let runtime = fixed.runtime.clone();
+    *fixed.device.test_hook.borrow_mut() = Some(Box::new(move || {
+        runtime.set_vrr_topology_allowed(false);
+    }));
+    fixed.runtime.set_vrr_requested(false);
+    fixed.runtime.set_vrr_requested(true);
+    readiness_until(&fixed, || tests(&fixed.device).len() > tested);
+    assert_eq!(tests(&fixed.device).len(), tested + 1);
+    assert_eq!(
+        prop(&tests(&fixed.device).last().unwrap(), CRTC, VRR),
+        Some(1)
+    );
+    assert_eq!(mode(&fixed), None);
+    assert_eq!(commits(&fixed.device).len(), 5);
+    assert_eq!(fixed.runtime.wakeup_armed(), None);
+    assert_eq!(fixed.runtime.timeout_armed(), None);
+}
+
 #[test]
 fn common_local_demand_hints_do_not_arm_unaffected_mock_output() {
     use lawn_compositor::backend::drm::frame_plan::{FrameDemand, FramePlan};
@@ -5684,6 +5938,7 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         backend::drm::{
             composited_buffer::CompositedBuffer,
             drm_output_discovery::NativeOutputConfig,
+            drm_properties::Property,
             scene_output_host::{CompositedTarget, SceneDrawCallbacks, SceneDrawSettings},
             submitted_frame::CompositedFrameStorage,
         },
@@ -5698,6 +5953,7 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         input::{input_manager::InputManager, seat::Seat},
         render::{
             egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+            refresh_mode::RefreshMode,
         },
         scene::scene::Scene,
         session::{session_controller::SessionController, session_state::SessionState},
@@ -5734,7 +5990,30 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
     )));
     let renderer = Rc::new(RefCell::new(EglRenderer::new(egl)));
-    let config = commit_config();
+    // A capable route with an inherited variable property must still
+    // start fixed: admission bits are not a request or accepted KMS mode.
+    const VRR_ENABLED: u32 = 333;
+    let mut config = commit_config();
+    config.crtc_properties.insert_property(
+        "VRR_ENABLED",
+        Property {
+            id: VRR_ENABLED,
+            value: 1,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE,
+            range: Some((0, 1)),
+            ..Default::default()
+        },
+    );
+    config.connector_properties.insert_property(
+        "vrr_capable",
+        Property {
+            id: 334,
+            value: 1,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE | drm_ffi::DRM_MODE_PROP_IMMUTABLE,
+            range: Some((0, 1)),
+            ..Default::default()
+        },
+    );
     let (f, bound) = NativeRuntimeFixture::new_with(main, config.clone(), |driver, event_loop| {
         let bound = SceneOutputBinding::new(
             driver,
@@ -5794,10 +6073,13 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     let seat = Seat::new();
     let native_seat = Rc::new(ControlledNativeSeat::new());
     let session = SessionController::new(None, None, SessionState::Active);
+    // The real observer registration seeds only SessionState. The native
+    // policy must also read the already-current sleep flag on attach.
+    session.set_sleeping(true);
     let owner = NativeSessionRuntime::attach(
         outputs,
         NativeSessionContext {
-            seat: native_seat,
+            seat: native_seat.clone(),
             session: session.clone(),
             manager,
             compositor: compositor.clone(),
@@ -5813,15 +6095,51 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         },
         None,
     );
+    let gate = || {
+        f.runtime
+            .inspect(|driver| (driver.vrr_session_allowed(), driver.vrr_topology_allowed()))
+            .unwrap()
+    };
+    let accepted = || {
+        f.runtime
+            .inspect(|driver| driver.accepted_refresh_mode())
+            .unwrap()
+    };
+    assert!(
+        f.runtime
+            .inspect(|driver| driver.supports_vrr_route())
+            .unwrap()
+    );
+    assert!(!f.runtime.inspect(|driver| driver.vrr_requested()).unwrap());
+    assert_eq!(gate(), (false, true));
+    assert_eq!(accepted(), None);
+    session.set_sleeping(false);
+    assert_eq!(gate(), (true, true));
     assert!(f.runtime.enable().unwrap());
     f.flip(1, 1);
+    assert_eq!(prop(&commits(&f.device)[0].0, CRTC, VRR_ENABLED), Some(0));
+    assert_eq!(accepted(), Some(RefreshMode::Fixed));
+
+    // Monitor-only suspend has no lock/service dependency. It withdraws
+    // admission without inventing a property change or needless fixed draw.
+    let fixed_commits = commits(&f.device).len();
+    session.set_sleeping(true);
+    assert_eq!(gate(), (false, true));
+    assert_eq!(accepted(), Some(RefreshMode::Fixed));
+    session.set_sleeping(false);
+    assert_eq!(gate(), (true, true));
+    assert_eq!(commits(&f.device).len(), fixed_commits);
     assert!(session.request_lock());
+    assert_eq!(gate(), (false, true));
     f.drive_to_commit(2);
     assert!(!f.runtime.last_presented_secure());
     // Monitor invalidation precedes coalesced reprobe: the actual old-route
     // secure page flip must not inherit the new session/topology epoch.
     owner.invalidate_outputs();
+    assert_eq!(gate(), (false, false));
+    assert_eq!(accepted(), None);
     readiness_flip_current(&f, 2);
+    assert_eq!(accepted(), None);
     assert_eq!(native_receipts.get(), 1);
     assert!(f.runtime.last_presented_visible_secure());
     assert_eq!(session.state(), SessionState::Locking);
@@ -5831,11 +6149,20 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     // The new binding of the same retained native head withdraws the old
     // frame proof and requests a fresh secure frame; locking still completes.
     owner.rebind_head_subscriptions();
+    assert_eq!(gate(), (false, true));
+    assert_eq!(accepted(), None);
     assert!(!f.runtime.last_presented_secure());
     f.drive_to_commit(3);
-    readiness_flip_current(&f, 3);
+    let reset = commits(&f.device)[2].clone();
+    assert_eq!(prop(&reset.0, CRTC, VRR_ENABLED), Some(0));
+    assert_eq!(reset.1, ALLOW_MODESET | FLIP_EVENT);
+    // Actual blocking reset already owns scanout; its matching event
+    // proves the new secure binding, never a nonexistent pending FB.
+    f.raw_flip(reset.2, 3);
     assert_eq!(native_receipts.get(), 2);
     assert_eq!(session.state(), SessionState::Locked);
+    assert_eq!(gate(), (false, true));
+    assert_eq!(accepted(), Some(RefreshMode::Fixed));
 
     // A genuinely dark output cannot flip. The fresh source binding may
     // acknowledge confirmed KMS darkness, but never the invalidated one.
@@ -5848,6 +6175,20 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     owner.rebind_head_subscriptions();
     assert_eq!(session.state(), SessionState::Active);
     assert!(!session.auth_ui_presented());
+    assert_eq!(gate(), (true, true));
+
+    // Test the real native-seat callback on the already-confirmed-dark
+    // fixture route, without a host VT switch or an extra native ioctl.
+    let dark_commits = commits(&f.device).len();
+    native_seat.set_active(false);
+    assert_eq!(gate(), (false, false));
+    assert_eq!(accepted(), None);
+    native_seat.set_active(true);
+    assert_eq!(gate(), (true, false));
+    assert_eq!(accepted(), None);
+    assert_eq!(commits(&f.device).len(), dark_commits);
+    owner.rebind_head_subscriptions();
+    assert_eq!(gate(), (true, true));
 
     // A deferred acknowledgment of that dark route is no longer valid if
     // the actual output owner retires before the dispatcher can drain it.
@@ -5865,6 +6206,12 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         .unwrap();
     assert_eq!(session.state(), SessionState::Locking);
     assert!(!session.auth_ui_presented());
+    assert_eq!(accepted(), None);
+    assert!(
+        commits(&f.device)
+            .iter()
+            .all(|(req, _, _, _)| prop(req, CRTC, VRR_ENABLED) != Some(1))
+    );
 }
 
 #[test]
@@ -7721,7 +8068,14 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             device: NativeOutputDevice {
                 key: format!("/sys/devices/gpu{index}"),
                 path: format!("/dev/dri/card{index}"),
-                driver: "virtio_gpu".into(),
+                // Controlled native physical connector identity for selection;
+                // renderer and KMS still use isolated software/recording owners.
+                driver: if index == 0 {
+                    "fixture-native"
+                } else {
+                    "virtio_gpu"
+                }
+                .into(),
                 foreign_renderer: index == 1,
                 format: XRGB,
             },
@@ -8030,6 +8384,37 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert_eq!(publisher.globals(), [None, None]);
     publisher.publish().unwrap();
     assert!(transition_captures.borrow().is_empty());
+    // The CLI selection's exact persistent physical identity is actually
+    // consumed by the native publisher, not just parsed. Independent
+    // heads on distinct importers may share numeric CRTC IDs.
+    let hardware = manager.hardware().unwrap();
+    let first_key = hardware
+        .displays
+        .iter()
+        .find(|d| d.session_id.value() == models[0].display_id)
+        .unwrap()
+        .persistent_key
+        .clone();
+    let virtual_key = hardware
+        .displays
+        .iter()
+        .find(|d| d.session_id.value() == models[1].display_id)
+        .unwrap()
+        .persistent_key
+        .clone();
+    use lawn_compositor::display::vrr_output_selection::VrrOutputSelection;
+    assert!(VrrOutputSelection::from_keys(&[virtual_key]).is_err());
+    publisher.set_vrr_selection(VrrOutputSelection::from_keys(&[first_key]).unwrap());
+    publisher.publish().unwrap();
+    let vrr_gate = |index: usize| {
+        bound.heads()[index]
+            .output
+            .runtime
+            .inspect(|d| (d.vrr_requested(), d.vrr_mapping_allowed()))
+            .unwrap()
+    };
+    assert_eq!(vrr_gate(0), (true, true));
+    assert_eq!(vrr_gate(1), (false, false));
     // The production publisher must capture only changed heads using the
     // old model, after its native route exists, before new model publication.
     let red = layers
@@ -8153,6 +8538,20 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         native_scanout_formats(&manager, &bound),
         bound.heads()[0].config.borrow().scanout.planes[0].formats
     );
+    assert_eq!(vrr_gate(0), (true, true));
+    // Exact source clone mapping never enables VRR, even with selected
+    // persistent identity and independent physical CRTC owners.
+    let mut cloned = single.clone();
+    cloned.revision += 1;
+    cloned.logical_displays[0]
+        .destinations
+        .push(DisplayId::new(&models[1].display_id));
+    assert!(manager.install_applied(cloned.clone(), None));
+    assert_eq!(vrr_gate(0), (true, false));
+    assert_eq!(vrr_gate(1), (false, false));
+    single.revision = cloned.revision + 1;
+    assert!(manager.install_applied(single.clone(), None));
+    assert_eq!(vrr_gate(0), (true, true));
     bound.heads()[0]
         .output
         .runtime

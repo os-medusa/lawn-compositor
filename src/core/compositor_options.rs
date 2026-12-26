@@ -1,7 +1,9 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use crate::compositor::output_scale::OutputScale;
+use crate::{
+    compositor::output_scale::OutputScale, display::vrr_output_selection::VrrOutputSelection,
+};
 use lawn_toolkit::base::{
     command_line::{CommandLineOption, CommandLineParser},
     logging::{LogCategory, LogLevel},
@@ -22,6 +24,8 @@ pub struct CompositorOptions {
     pub drm_device: String,
     pub no_drm: bool,
     pub renderer: RendererBackend,
+    /// Explicit persistent physical output selection, not accepted KMS state.
+    pub vrr_outputs: VrrOutputSelection,
     pub headless_outputs: i32,
     pub wm_demo: bool,
     pub wm_demo_script: bool,
@@ -71,6 +75,12 @@ impl CompositorOptions {
             "Render backend: gles (default), vulkan (experimental; native requires exact DRM/driver support, no DRM uses offscreen qualification).",
             "backend",
             "gles",
+        );
+        add(
+            "vrr-output",
+            "Request experimental VRR for an exact persistent physical display key (repeatable, default fixed refresh).",
+            "persistent-display-key",
+            "",
         );
         add(
             "headless-outputs",
@@ -195,6 +205,13 @@ impl CompositorOptions {
             });
             None
         }
+        let vrr_outputs = match VrrOutputSelection::from_keys(parser.values("vrr-output")) {
+            Ok(selection) => selection,
+            Err(message) => return invalid(message),
+        };
+        if !vrr_outputs.is_empty() && (parser.is_set("no-drm") || parser.is_set("login")) {
+            return invalid("--vrr-output requires a native non-login desktop session");
+        }
         let Some(scale) = OutputScale::parse(parser.value("scale")) else {
             return invalid("Invalid output scale; expected a decimal from 1.0 through 4.0");
         };
@@ -236,6 +253,7 @@ impl CompositorOptions {
             drm_device: value("drm-device"),
             no_drm,
             renderer,
+            vrr_outputs,
             headless_outputs,
             wm_demo: is_set("wm-demo"),
             wm_demo_script: is_set("wm-demo-script"),

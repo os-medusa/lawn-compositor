@@ -9,6 +9,7 @@ use super::{
     native_exact_configuration::NativeColorPowerPolicy,
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
     native_rotation_transition::{NativeRotationTransition, RotationDependencies},
+    vrr_output_selection::VrrOutputSelection,
 };
 use crate::{
     backend::drm::drm_output_frames::RouteProof,
@@ -82,6 +83,8 @@ pub struct NativeOutputPublisher {
     startup_cover: RefCell<Option<NodeRef>>,
     startup_dock: Cell<bool>,
     rotation: RefCell<Option<Rc<NativeRotationTransition>>>,
+    vrr_selection: RefCell<VrrOutputSelection>,
+    vrr_reported_generation: Cell<Option<u64>>,
 }
 impl NativeOutputPublisher {
     /// Install after native heads exist; caller publishes the first successful
@@ -109,6 +112,8 @@ impl NativeOutputPublisher {
             startup_cover: RefCell::default(),
             startup_dock: Cell::new(false),
             rotation: RefCell::default(),
+            vrr_selection: RefCell::default(),
+            vrr_reported_generation: Cell::new(None),
         });
         let weak = Rc::downgrade(&this);
         this.manager.set_publisher(Some(Rc::new(move || {
@@ -272,6 +277,12 @@ impl NativeOutputPublisher {
             ));
         }
         let mut kept = vec![None; replacements.len()];
+        // Replacing the exact native owner invalidates the old logical
+        // mapping before registry/cursor callbacks. The next successful
+        // applied publication may grant a fresh independent route.
+        for head in old.iter().chain(&replacements) {
+            head.output.runtime.set_vrr_mapping_allowed(false);
+        }
         self.withdraw_cursor();
         for (index, (head, global)) in old.iter().zip(original).enumerate() {
             let Some(global) = global else { continue };
@@ -448,6 +459,85 @@ impl NativeOutputPublisher {
             }
         }
     }
+    /// Startup selection is resolved against every actual hardware snapshot
+    /// and only granted after a successful applied layout publication.
+    pub fn set_vrr_selection(&self, selection: VrrOutputSelection) {
+        if *self.vrr_selection.borrow() != selection {
+            for head in self.outputs.heads() {
+                head.output.runtime.set_vrr_requested(false);
+                head.output.runtime.set_vrr_mapping_allowed(false);
+            }
+        }
+        self.vrr_selection.replace(selection);
+        self.vrr_reported_generation.set(None);
+    }
+    fn vrr_routes(
+        &self,
+        applied: Option<&AppliedConfiguration>,
+        heads: &[Rc<NativeBoundHead>],
+    ) -> Vec<(bool, bool)> {
+        let selection = self.vrr_selection.borrow();
+        let Some(hardware) = self.manager.hardware().filter(|_| !selection.is_empty()) else {
+            return vec![(false, false); heads.len()];
+        };
+        if self
+            .vrr_reported_generation
+            .replace(Some(hardware.topology_generation))
+            != Some(hardware.topology_generation)
+        {
+            for key in selection.keys() {
+                if !hardware.displays.iter().any(|display| {
+                    &display.persistent_key == key
+                        && selection.matches(&hardware, &display.session_id)
+                }) {
+                    crate::core::logging::cf_drm().log(
+                        crate::core::logging::LogLevel::Warning,
+                        |log| {
+                            log.append(&format!("VRR output key unmatched or ambiguous: {key}"));
+                        },
+                    );
+                }
+            }
+        }
+        let applied = applied.filter(|layout| {
+            layout.topology_generation == hardware.topology_generation
+                && layout.compositor_instance_id == hardware.compositor_instance_id
+        });
+        let routes: Vec<_> = heads
+            .iter()
+            .map(|head| head.output.runtime.vrr_route_identity())
+            .collect();
+        let complete = routes.iter().all(Option::is_some);
+        heads
+            .iter()
+            .enumerate()
+            .map(|(index, head)| {
+                let id = DisplayId::new(&head.output.binding.model().display_id);
+                let requested = selection.matches(&hardware, &id);
+                let independent = requested
+                    && complete
+                    && routes[index].is_some_and(|route| {
+                        routes.iter().filter(|other| **other == Some(route)).count() == 1
+                    })
+                    && applied.is_some_and(|layout| {
+                        layout
+                            .physical_displays
+                            .iter()
+                            .any(|p| p.session_id == id && p.current_mode.is_some())
+                            && layout
+                                .logical_displays
+                                .iter()
+                                .filter(|l| l.has_destination(&id))
+                                .count()
+                                == 1
+                            && layout.logical_displays.iter().any(|l| {
+                                l.destinations.len() == 1 && l.destinations.first() == Some(&id)
+                            })
+                    });
+                (requested, independent)
+            })
+            .collect()
+    }
     pub fn publish(&self) -> io::Result<()> {
         let server = self.server.upgrade().ok_or(io::ErrorKind::NotConnected)?;
         if !self.compositor.can_mutate_now() {
@@ -459,6 +549,18 @@ impl NativeOutputPublisher {
         self.scene_sync.set_updating_output(true);
         let _publishing = ScopeGuard::new(|| self.scene_sync.set_updating_output(false));
         let heads = self.outputs.heads();
+        let vrr_routes = self.vrr_routes(applied.as_ref(), &heads);
+        // Withdraw a no-longer-independent head before any geometry/color
+        // callback can reenter another head's draw. Grants are deferred
+        // until the entire applied native publication succeeds.
+        for (head, (requested, independent)) in heads.iter().zip(&vrr_routes) {
+            if !*requested {
+                head.output.runtime.set_vrr_requested(false);
+            }
+            if !*independent {
+                head.output.runtime.set_vrr_mapping_allowed(false);
+            }
+        }
         let mut models =
             self.update_lit_and_colors(&server, &registry, applied.as_ref(), &heads)?;
         let rotation = self.rotation.borrow().clone();
@@ -582,11 +684,33 @@ impl NativeOutputPublisher {
         for global in globals.into_iter().flatten() {
             registry.update_membership(global, &self.compositor, &resources);
         }
+        // Re-resolve after callbacks: no stale snapshot may grant a new
+        // native owner access, even when numeric CRTC IDs were reused.
+        let current = self.manager.applied();
+        let current_heads = self.outputs.heads();
+        if current.as_ref().is_some_and(|layout| {
+            layout.revision == applied.revision
+                && layout.topology_generation == applied.topology_generation
+        }) && current_heads.len() == heads.len()
+            && current_heads
+                .iter()
+                .zip(&heads)
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+        {
+            let grants = self.vrr_routes(current.as_ref(), &current_heads);
+            for (head, (requested, independent)) in current_heads.iter().zip(grants) {
+                head.output.runtime.set_vrr_requested(requested);
+                head.output.runtime.set_vrr_mapping_allowed(independent);
+            }
+        }
         Ok(())
     }
 }
 impl Drop for NativeOutputPublisher {
     fn drop(&mut self) {
+        for head in self.outputs.heads() {
+            head.output.runtime.set_vrr_mapping_allowed(false);
+        }
         self.manager.set_publisher(None);
         self.cursor.set_sink(None);
         self.outputs.cursor_router.set_targets(Vec::new());

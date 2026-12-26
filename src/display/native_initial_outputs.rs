@@ -109,6 +109,11 @@ impl SecurePresentationRuntime for NativeInitialOutputs {
             head.output.runtime.withdraw_secure_presentation();
         }
     }
+    fn set_vrr_session_allowed(&self, allowed: bool) {
+        for head in self.heads() {
+            head.output.runtime.set_vrr_session_allowed(allowed);
+        }
+    }
 }
 impl NativeInitialOutputs {
     pub fn new(heads: Vec<NativeBoundHead>) -> Self {

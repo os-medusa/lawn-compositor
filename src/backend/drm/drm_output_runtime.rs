@@ -8,6 +8,7 @@
 use super::{
     drm_output_frames::{
         DrmOutputFrames, OutputDrawHost, OutputFrameEvent, PreparedDriverConfiguration,
+        VrrAdmission,
     },
     frame_plan::FramePlan,
     scene_output_host::{
@@ -106,6 +107,9 @@ struct Inner {
     configuration_release_pending: Cell<bool>,
     native_readiness: bool,
     renderer_issue: Rc<Cell<bool>>,
+    vrr_admission: Rc<Cell<VrrAdmission>>,
+    vrr_changed: Cell<bool>,
+    vrr_reconcile_posted: Cell<bool>,
     terminal_disable_attempted: Cell<bool>,
     render_waits: RefCell<RenderWaits>,
     render_ready: Cell<bool>,
@@ -261,7 +265,7 @@ impl Inner {
         let changed = !changes.is_empty();
         for change in changes {
             match change {
-                SecureChange::Policy(secure) => driver.set_secure_scanout(secure),
+                SecureChange::Policy(secure) => driver.apply_secure_scanout(secure),
                 SecureChange::Withdraw => driver.withdraw_secure_presentation(),
             }
         }
@@ -496,6 +500,7 @@ impl Inner {
                 self.pending_requests.borrow_mut().clear();
                 self.demand_hints.take();
                 self.secure_changes.borrow_mut().clear();
+                self.vrr_changed.set(false);
                 self.color_changes.borrow_mut().clear();
                 self.cursor_changes.borrow_mut().clear();
                 break;
@@ -538,6 +543,9 @@ impl Inner {
             if self.must_stop_before_issue() {
                 continue;
             }
+            if self.vrr_changed.replace(false) {
+                driver.reconcile_vrr_admission();
+            }
             self.drain_secure_changes(&mut driver);
             if self.must_stop_before_flip(&driver) {
                 continue;
@@ -565,6 +573,9 @@ impl Inner {
                 }
             }
             self.drain_secure_changes(&mut driver);
+            if self.vrr_changed.replace(false) {
+                driver.reconcile_vrr_admission();
+            }
             if self.must_stop_before_issue() {
                 continue;
             }
@@ -654,6 +665,9 @@ impl Inner {
             // A secure phase may change in a render callback. Withdraw
             // accepted/pending/queued frame security before processing flips
             // and before emitting any presentation event to the session.
+            if self.vrr_changed.replace(false) {
+                driver.reconcile_vrr_admission();
+            }
             self.drain_secure_changes(&mut driver);
             if self.must_stop_before_flip(&driver) {
                 continue;
@@ -691,6 +705,7 @@ impl Inner {
                 && self.pending_requests.borrow().is_empty()
                 && self.pending_probe_counts.get() == (0, 0, 0)
                 && self.secure_changes.borrow().is_empty()
+                && !self.vrr_changed.get()
                 && self.color_changes.borrow().is_empty()
                 && self.cursor_changes.borrow().is_empty()
             {
@@ -783,6 +798,7 @@ impl DrmOutputRuntime {
     ) -> Self {
         let native_readiness = host.requires_native_readiness();
         let renderer_issue = driver.renderer_issue_gate();
+        let vrr_admission = driver.vrr_admission_gate();
         let inner = Rc::new(Inner {
             driver: RefCell::new(driver),
             host: RefCell::new(Box::new(host)),
@@ -796,6 +812,9 @@ impl DrmOutputRuntime {
             configuration_release_pending: Cell::new(false),
             native_readiness,
             renderer_issue,
+            vrr_admission,
+            vrr_changed: Cell::new(false),
+            vrr_reconcile_posted: Cell::new(false),
             terminal_disable_attempted: Cell::new(false),
             render_waits: RefCell::default(),
             render_ready: Cell::new(false),
@@ -955,7 +974,51 @@ impl DrmOutputRuntime {
         self.0.color_changes.borrow_mut().push_back(transform);
         self.0.service();
     }
+    /// Update the exact native issue latch synchronously, but do not enter
+    /// a single head's renderer/event callbacks during a cross-head policy
+    /// transition. Reconcile using the existing source event loop.
+    fn update_vrr_admission(&self, update: impl FnOnce(&mut VrrAdmission)) {
+        let old = self.0.vrr_admission.get();
+        let mut next = old;
+        update(&mut next);
+        if old == next {
+            return;
+        }
+        self.0.vrr_admission.set(next);
+        self.0.vrr_changed.set(true);
+        if !self.0.vrr_reconcile_posted.replace(true) {
+            let weak = Rc::downgrade(&self.0);
+            self.0.event_loop.post(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.vrr_reconcile_posted.set(false);
+                    inner.service();
+                }
+            });
+        }
+    }
+    pub fn set_vrr_requested(&self, requested: bool) {
+        self.update_vrr_admission(|gate| gate.set_requested(requested));
+    }
+    pub fn set_vrr_session_allowed(&self, allowed: bool) {
+        self.update_vrr_admission(|gate| gate.set_session(allowed));
+    }
+    pub fn set_vrr_topology_allowed(&self, allowed: bool) {
+        self.update_vrr_admission(|gate| gate.set_topology(allowed));
+    }
+    pub fn set_vrr_mapping_allowed(&self, allowed: bool) {
+        self.update_vrr_admission(|gate| gate.set_mapping(allowed));
+    }
+    /// Publication must close all mapping gates before any driver service
+    /// callback. Read the exact importer/CRTC identity without servicing it.
+    pub(crate) fn vrr_route_identity(
+        &self,
+    ) -> Option<(crate::render::scanout::ScanoutDeviceId, u32)> {
+        let driver = self.0.driver.try_borrow().ok()?;
+        let route = driver.configuration_route();
+        (!route.retiring && route.crtc != 0).then_some((route.device, route.crtc))
+    }
     pub fn set_secure_scanout(&self, secure: bool) {
+        self.update_vrr_admission(|gate| gate.set_secure(secure));
         self.0
             .secure_changes
             .borrow_mut()

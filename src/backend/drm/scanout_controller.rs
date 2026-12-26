@@ -642,6 +642,9 @@ impl ScanoutController {
     /// A successful fixed modeset either acknowledged an explicit zero or
     /// is on a legacy CRTC without that property. A malformed advertised
     /// control is not proof of its actual value.
+    pub(crate) fn has_vrr_control(&self) -> bool {
+        DrmVrrProperties::from_crtc(&self.config.crtc_properties).is_some()
+    }
     pub(crate) fn fixed_refresh_after_modeset(&self) -> Option<RefreshMode> {
         (!self.config.crtc_properties.contains("VRR_ENABLED")
             || DrmVrrProperties::from_crtc(&self.config.crtc_properties).is_some())
@@ -728,8 +731,8 @@ impl ScanoutController {
     /// separate ioctl or a second DrmSurface. The default modeset path
     /// explicitly clears known writable VRR_ENABLED, including inherited
     /// enablement. Normal fixed flips need no repeated property write.
-    /// Variable is only an internal modeset candidate until the scheduler,
-    /// presentation hand-off and per-output request owner are integrated.
+    /// Variable is admitted only on a tested, independent native modeset
+    /// with an authoritative per-output request owner.
     pub(crate) fn build_request_for_refresh(
         &self,
         contents: &[PlaneContent],
@@ -851,6 +854,34 @@ impl ScanoutController {
         secure: bool,
         hdr_metadata: Option<u32>,
     ) -> bool {
+        self.commit_for_refresh(
+            planes,
+            modeset,
+            event_token,
+            mode_blob_id,
+            release_fence,
+            secure,
+            hdr_metadata,
+            None,
+            || true,
+        )
+    }
+
+    /// One atomic request and its exact event cookie. An explicit refresh
+    /// transition is tested with the very same plane/mode request; validate
+    /// the shared policy again after TEST_ONLY and before the real ioctl.
+    pub(crate) fn commit_for_refresh(
+        &mut self,
+        planes: &[PlaneContent],
+        modeset: bool,
+        event_token: Option<u64>,
+        mode_blob_id: u32,
+        release_fence: Option<&mut SyncFence>,
+        secure: bool,
+        hdr_metadata: Option<u32>,
+        refresh: Option<RefreshMode>,
+        valid: impl Fn() -> bool,
+    ) -> bool {
         #[cfg(feature = "vulkan")]
         if let Some(claims) = &self.foreign_storage
             && planes.iter().any(|plane| {
@@ -894,20 +925,27 @@ impl ScanoutController {
         let out_fence = (release_fence.is_some() && fence_property != 0)
             .then_some((self.config.crtc_id, fence_property));
         let attempt = |controller: &Self| {
-            let request = controller.build_request(
+            if !valid() {
+                return None;
+            }
+            let request = controller.build_request_for_refresh(
                 planes,
                 modeset,
                 mode_blob_id,
                 false,
                 secure,
                 hdr_metadata,
-            );
+                refresh,
+            )?;
             if modeset
-                && hdr_metadata.is_some()
+                && (hdr_metadata.is_some() || refresh.is_some())
                 && !controller
                     .importer
                     .test_atomic(AtomicTestRequest::with_modeset(&request))
             {
+                return None;
+            }
+            if !valid() {
                 return None;
             }
             controller
@@ -917,7 +955,8 @@ impl ScanoutController {
         let fence = if let Some(fence) = attempt(self) {
             fence
         } else {
-            if hdr_metadata.unwrap_or(0) != 0
+            if refresh == Some(RefreshMode::Variable)
+                || hdr_metadata.unwrap_or(0) != 0
                 || !(modeset || self.color_pending)
                 || self.color.transform.is_identity()
             {

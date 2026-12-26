@@ -237,9 +237,47 @@ impl NativeSessionRuntime {
         }));
         Ok(())
     }
+    fn revoke_vrr_bound_topology(&self) {
+        // Logical withdrawal only; monitor/VT edges may have made KMS
+        // unavailable already. The driver must not perform an extra ioctl
+        // here or claim that an inherited property is now physically off.
+        for head in self.outputs.heads() {
+            head.output.runtime.set_vrr_topology_allowed(false);
+        }
+    }
+    fn vrr_bound_head_current(&self, head: &Rc<NativeBoundHead>, topology: u64) -> bool {
+        !self.is_stopped()
+            && self.secure_bound_topology.get() == Some(topology)
+            && self.topology_epoch.get() == topology
+            && self.context.session.seat_active()
+            && self.context.seat.is_active()
+            && self
+                .outputs
+                .heads()
+                .iter()
+                .any(|current| Rc::ptr_eq(current, head))
+    }
+    fn seed_vrr_bound_topology(&self, topology: u64) {
+        for head in self.outputs.heads() {
+            if !self.vrr_bound_head_current(&head, topology) {
+                return;
+            }
+            // Newly bound native heads also need the current source sleep,
+            // secure and seat admission. The independent native mapping
+            // and acknowledged fixed-route proof remain driver-owned.
+            head.output
+                .runtime
+                .set_vrr_session_allowed(self.context.session.allows_supervised_shell());
+            if !self.vrr_bound_head_current(&head, topology) {
+                return;
+            }
+            head.output.runtime.set_vrr_topology_allowed(true);
+        }
+    }
     /// Source bindFrames subscriptions track the actual head lifetime.
     pub fn rebind_head_subscriptions(self: &Rc<Self>) {
         self.secure_bound_topology.set(None);
+        self.revoke_vrr_bound_topology();
         self.context.session.withdraw_route_presentations();
         self.head_subscriptions.borrow_mut().clear();
         if self.is_stopped() {
@@ -376,6 +414,7 @@ impl NativeSessionRuntime {
         }
         if !self.is_stopped() && self.topology_epoch.get() == topology {
             self.secure_bound_topology.set(Some(topology));
+            self.seed_vrr_bound_topology(topology);
             // A positively dark retained head cannot produce a page flip.
             // Admit that current proof after the new binding, not before.
             self.acknowledge_secure_dark_outputs();
@@ -482,6 +521,7 @@ impl NativeSessionRuntime {
     }
     pub fn invalidate_outputs(&self) {
         self.secure_bound_topology.set(None);
+        self.revoke_vrr_bound_topology();
         // The immediate monitor edge must invalidate even if the coalesced
         // reprobe ultimately restores exactly the same output name/geometry.
         self.invalidate_capture_outputs();
@@ -602,6 +642,8 @@ impl NativeSessionRuntime {
         if self.stopped.replace(true) {
             return;
         }
+        self.secure_bound_topology.set(None);
+        self.revoke_vrr_bound_topology();
         #[cfg(feature = "vulkan")]
         if self.native_vulkan.borrow().is_some() {
             // Native Vulkan shutdown is permanent (including a VT loss),
@@ -642,6 +684,10 @@ impl NativeSessionRuntime {
         if self.is_stopped() || self.context.session.seat_active() == active {
             return;
         }
+        // On resume, an awake session alone does not prove its old route.
+        // Withdraw before notifying observers on either physical seat edge.
+        self.secure_bound_topology.set(None);
+        self.revoke_vrr_bound_topology();
         #[cfg(feature = "vulkan")]
         if !active {
             let native_event_loop = self
