@@ -94,7 +94,7 @@ impl NativePreparedReprobe {
         session: &NativeBackendSession,
         device: &NativeBackendDevice,
         foreign: bool,
-        previous: &NativeInitialOutputs,
+        previous: Option<&NativeInitialOutputs>,
     ) -> io::Result<()> {
         if session.runtime.is_stopped()
             || !session.backend.session.is_active()
@@ -104,9 +104,16 @@ impl NativePreparedReprobe {
                 "native topology invalidated while preparing replacement",
             ));
         }
+        if device.page_flips.is_removed() {
+            return Err(io::Error::from(io::ErrorKind::NotConnected));
+        }
         let path = device.path.to_string_lossy().into_owned();
+        // A freshly opened secondary is not the old DRM file, even if
+        // the kernel reused its primary node name. Its CRTC/plane IDs,
+        // format and inherited HDR cap must be discovered afresh.
         let previous_heads = previous
-            .heads()
+            .map(NativeInitialOutputs::heads)
+            .unwrap_or_default()
             .into_iter()
             .filter(|head| head.device.path == path)
             .collect::<Vec<_>>();
@@ -171,9 +178,9 @@ impl NativePreparedReprobe {
             secondary_devices: vec![],
         };
         let previous = &session.runtime.outputs;
-        result.append_device(session, &session.backend.primary, false, previous)?;
+        result.append_device(session, &session.backend.primary, false, Some(previous))?;
         for device in &refresh.retained {
-            result.append_device(session, device, true, previous)?;
+            result.append_device(session, device, true, Some(previous))?;
             result.secondary_devices.push(device.clone());
         }
         for path in &refresh.added {
@@ -185,7 +192,7 @@ impl NativePreparedReprobe {
             )
             .map(Rc::new)
             .and_then(|device| {
-                result.append_device(session, &device, true, previous)?;
+                result.append_device(session, &device, true, None)?;
                 Ok(device)
             });
             match created {

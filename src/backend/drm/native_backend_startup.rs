@@ -233,12 +233,15 @@ pub struct SecondaryPathPlan {
     pub added: Vec<PathBuf>,
 }
 /// Source existing order is retained; newly discovered primary paths are
-/// visited in lexical order. An explicit renderer never adds devices.
+/// visited in lexical order. A positively retired DRM file remains a
+/// removed owner even if its pathname has returned. An explicit renderer
+/// never adds devices.
 pub fn plan_secondary_paths(
     automatic: bool,
     primary: &Path,
     current: &[PathBuf],
     discovered: &[PathBuf],
+    retired: &[PathBuf],
 ) -> SecondaryPathPlan {
     if !automatic {
         return SecondaryPathPlan {
@@ -248,12 +251,14 @@ pub fn plan_secondary_paths(
     }
     let removed = current
         .iter()
-        .filter(|path| !discovered.contains(path))
+        .filter(|path| retired.contains(path) || !discovered.contains(path))
         .cloned()
         .collect();
     let added = discovered
         .iter()
-        .filter(|path| path.as_path() != primary && !current.contains(path))
+        .filter(|path| {
+            path.as_path() != primary && (!current.contains(path) || retired.contains(path))
+        })
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -283,7 +288,21 @@ impl NativeBackendStartup {
             validate_vulkan_automatic_topology(&self.primary.path, &discovered)?;
         }
         let paths: Vec<_> = current.iter().map(|device| device.path.clone()).collect();
-        let plan = plan_secondary_paths(self.automatic, &self.primary.path, &paths, &discovered);
+        // Reprobe is fallible after a confirmed physical retirement. The
+        // old device list may still own its stopped reader and storage,
+        // but it must not be reused as a live device on the next attempt.
+        let retired: Vec<_> = current
+            .iter()
+            .filter(|device| device.page_flips.is_removed())
+            .map(|device| device.path.clone())
+            .collect();
+        let plan = plan_secondary_paths(
+            self.automatic,
+            &self.primary.path,
+            &paths,
+            &discovered,
+            &retired,
+        );
         let (removed, retained) = current
             .into_iter()
             .partition(|device| plan.removed.contains(&device.path));
@@ -515,14 +534,14 @@ mod secondary_refresh_tests {
         let current = paths(&["card2", "card1"]);
         let discovered = paths(&["card4", "card1", "card0", "card3", "card4"]);
         assert_eq!(
-            plan_secondary_paths(true, primary, &current, &discovered),
+            plan_secondary_paths(true, primary, &current, &discovered, &[]),
             SecondaryPathPlan {
                 removed: paths(&["card2"]),
                 added: paths(&["card3", "card4"])
             }
         );
         assert_eq!(
-            plan_secondary_paths(false, primary, &current, &discovered),
+            plan_secondary_paths(false, primary, &current, &discovered, &[]),
             SecondaryPathPlan {
                 removed: vec![],
                 added: vec![]

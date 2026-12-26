@@ -8034,6 +8034,108 @@ fn source_physical_device_removal_does_not_submit_another_kms_request() {
 }
 
 #[test]
+fn source_reprobe_reappeared_path_reopens_after_retired_owner_survives_failed_publication() {
+    use lawn_compositor::backend::drm::native_backend_startup::{
+        SecondaryPathPlan, plan_secondary_paths,
+    };
+    use std::path::{Path, PathBuf};
+
+    let primary = Path::new("/dev/dri/card0");
+    let returning = PathBuf::from("/dev/dri/card1");
+    let retained = PathBuf::from("/dev/dri/card2");
+    let current = [returning.clone(), retained.clone()];
+    let absent = [primary.to_owned(), retained.clone()];
+    let initial = plan_secondary_paths(true, primary, &current, &absent, &[]);
+    assert_eq!(initial.removed, [returning.clone()]);
+    assert!(initial.added.is_empty());
+
+    // Actual old source reader and recording KMS route. A failed subsequent
+    // target preparation/publication leaves this owner in the old list.
+    let old = NativeRuntimeFixture::new(DrawHost::default());
+    assert!(old.runtime.enable().unwrap());
+    old.flip(1, 1);
+    old.runtime.schedule_frame(Reason::Scene, false);
+    old.drive_to_commit(2);
+    let cookie = old
+        .runtime
+        .inspect(|driver| driver.token_for_frame(2).unwrap())
+        .unwrap();
+    let before = commits(&old.device).len();
+    old._source.stop_removed_device();
+    old.runtime.retire_removed_device().unwrap();
+    assert!(old._source.is_removed());
+    assert_eq!(
+        commits(&old.device).len(),
+        before,
+        "no KMS request on vanished device"
+    );
+    assert_eq!(old._source.pending(), 0);
+    assert!(
+        old._source
+            .submit(
+                |_| panic!("removed callback"),
+                |_| panic!("removed KMS commit")
+            )
+            .is_none()
+    );
+    assert!(!old.runtime.inspect(|driver| driver.enabled()).unwrap());
+
+    // The same pathname reappears while the prior failed publication
+    // still retains the old native owner. Use its actual stopped reader
+    // as the irreversible retirement proof, not pathname presence alone.
+    let retired = current
+        .iter()
+        .filter(|path| **path == returning && old._source.is_removed())
+        .cloned()
+        .collect::<Vec<_>>();
+    let discovered = [primary.to_owned(), returning.clone(), retained];
+    assert_eq!(
+        plan_secondary_paths(true, primary, &current, &discovered, &retired),
+        SecondaryPathPlan {
+            removed: vec![returning.clone()],
+            added: vec![returning],
+        }
+    );
+
+    // Positive replacement proof uses a new file/reader and new KMS
+    // cookie. A delayed event from the old card cannot advance it, even
+    // though the recording fixture intentionally reuses the same CRTC ID.
+    let replacement = NativeRuntimeFixture::new(DrawHost::default());
+    assert!(!replacement._source.is_removed());
+    assert!(replacement.runtime.enable().unwrap());
+    let fresh = replacement
+        .runtime
+        .inspect(|driver| driver.token_for_frame(1).unwrap())
+        .unwrap();
+    assert_ne!(fresh, cookie);
+    old.raw_flip(cookie, 2);
+    replacement.raw_flip(cookie, 2);
+    assert_eq!(
+        old.runtime
+            .inspect(|driver| driver.statistics().unique_completions)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        replacement
+            .runtime
+            .inspect(|driver| driver.statistics().unique_completions)
+            .unwrap(),
+        0
+    );
+    assert_eq!(replacement._source.pending(), 1);
+    replacement.flip(1, 1);
+    assert_eq!(
+        replacement
+            .runtime
+            .inspect(|driver| driver.statistics().unique_completions)
+            .unwrap(),
+        1
+    );
+    assert_eq!(replacement._source.pending(), 0);
+}
+
+#[test]
 fn source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announces_screenshot() {
     use lawn_compositor::{
         accelerators::actions::Action,

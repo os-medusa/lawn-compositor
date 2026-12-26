@@ -255,6 +255,12 @@ impl NativeBackendDevice {
         alternative: i32,
         allow_hdr: bool,
     ) -> io::Result<DrmDiscoveryResult> {
+        // Retirement belongs to the native DRM file, not the card path.
+        // In particular route-alternative retries cannot probe a stopped
+        // reader's device while a failed reprobe still owns its storage.
+        if self.page_flips.is_removed() {
+            return Err(io::Error::from(io::ErrorKind::NotConnected));
+        }
         let snapshot = read_drm_snapshot(&self.fd)?;
         Ok(discover_outputs(
             &snapshot,

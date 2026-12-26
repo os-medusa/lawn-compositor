@@ -240,6 +240,11 @@ impl DrmPageFlipSource {
         }
         self.0.completions.borrow_mut().clear();
     }
+    /// Removal is permanent for this exact reader/DRM file, even if the
+    /// same device-node pathname appears again before recovery completes.
+    pub fn is_removed(&self) -> bool {
+        self.0.removed.get()
+    }
     pub fn pending(&self) -> usize {
         self.0.completions.borrow().len()
     }
