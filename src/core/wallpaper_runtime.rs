@@ -75,6 +75,7 @@ pub struct WallpaperRuntime {
     panel_watch: RefCell<Option<FileWatch>>,
     panel_state: RefCell<BTreeMap<String, PanelAppearance>>,
     panel_revision: Cell<u64>,
+    panel_admission_epoch: Cell<Option<u64>>,
     pub panel_appearance_changed: Signal<()>,
     manager_observer: Cell<Option<ManagerObserverId>>,
     session_observer: Cell<Option<SessionObserverId>>,
@@ -116,6 +117,7 @@ impl WallpaperRuntime {
             panel_watch: RefCell::default(),
             panel_state: RefCell::default(),
             panel_revision: Cell::default(),
+            panel_admission_epoch: Cell::new(None),
             panel_appearance_changed: Signal::default(),
             manager_observer: Cell::new(None),
             session_observer: Cell::new(None),
@@ -270,11 +272,32 @@ impl WallpaperRuntime {
     pub fn panel_appearance_snapshot(&self) -> (u64, BTreeMap<String, PanelAppearance>) {
         (self.panel_revision.get(), self.panel_state.borrow().clone())
     }
-    fn publish_panel_appearance(&self, states: BTreeMap<String, PanelAppearance>) {
-        if *self.panel_state.borrow() == states {
+    fn publish_panel_appearance(
+        &self,
+        states: BTreeMap<String, PanelAppearance>,
+        admission: Option<u64>,
+    ) {
+        let session = self.session.upgrade();
+        let epoch = session.as_ref().map(|session| session.transition_epoch());
+        if admission.is_some_and(|expected| {
+            epoch != Some(expected)
+                || session
+                    .as_ref()
+                    .is_none_or(|session| !session.allows_supervised_shell())
+        }) {
+            return;
+        }
+        // Panel hosts are retired on an admission epoch change even when
+        // the new layout has identical colors and the same output name.
+        // Re-send the full current snapshot after a legitimate retirement,
+        // not after a same-epoch rejected area or unauthorized request.
+        let new_admission = !states.is_empty()
+            && admission.is_some_and(|epoch| self.panel_admission_epoch.get() != Some(epoch));
+        if *self.panel_state.borrow() == states && !new_admission {
             return;
         }
         self.panel_state.replace(states);
+        self.panel_admission_epoch.set(epoch);
         self.panel_revision.set(
             self.panel_revision
                 .get()
@@ -284,13 +307,27 @@ impl WallpaperRuntime {
         self.panel_appearance_changed.emit(());
     }
     fn refresh_panel_appearance(&self) {
+        self.refresh_panel_appearance_impl(None);
+    }
+    /// An external host may reacquire only after the source admission
+    /// changes. The visual values can be identical; the revision cannot.
+    pub(crate) fn refresh_panel_admission(&self, epoch: u64) {
+        if !self.stopped.get()
+            && self.session.upgrade().is_some_and(|session| {
+                session.allows_supervised_shell() && session.transition_epoch() == epoch
+            })
+        {
+            self.refresh_panel_appearance_impl(Some(epoch));
+        }
+    }
+    fn refresh_panel_appearance_impl(&self, admission: Option<u64>) {
         if self.stopped.get()
             || !self
                 .session
                 .upgrade()
                 .is_some_and(|s| s.allows_supervised_shell())
         {
-            self.publish_panel_appearance(BTreeMap::new());
+            self.publish_panel_appearance(BTreeMap::new(), None);
             return;
         }
         let Some(manager) = self.windows.upgrade() else {
@@ -336,7 +373,7 @@ impl WallpaperRuntime {
                 ),
             );
         }
-        self.publish_panel_appearance(states);
+        self.publish_panel_appearance(states, admission);
     }
     fn refresh(&self, tree: &mut SurfaceHierarchy) {
         if self.stopped.get() || self.refreshing.replace(true) {
@@ -377,7 +414,7 @@ impl WallpaperRuntime {
         self.display_subscription.borrow_mut().take();
         self.appearance_subscriptions.borrow_mut().clear();
         self.panel_watch.borrow_mut().take();
-        self.publish_panel_appearance(BTreeMap::new());
+        self.publish_panel_appearance(BTreeMap::new(), None);
         if let Some((manager, id)) = self.windows.upgrade().zip(self.manager_observer.take()) {
             manager.remove_observer(id);
         }

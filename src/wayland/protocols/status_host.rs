@@ -52,6 +52,7 @@ use protocol::{lawn_status_host_manager_v1 as manager, lawn_status_host_v1 as ho
 #[derive(Clone)]
 pub struct GlobalData(PrivilegeGate);
 pub struct StatusHostRegistry {
+    this: Weak<Self>,
     gate: PrivilegeGate,
     items: Rc<StatusItems>,
     dispatcher: SurfaceDispatcher,
@@ -120,8 +121,20 @@ impl StatusHostRegistry {
         let active = self.active.borrow().upgrade();
         if let Some(active) = active {
             if !active.allowed() {
-                active.revoke();
+                active.revoke_admission();
             }
+        }
+    }
+    fn refresh_admission(&self, epoch: u64) {
+        if self.stopped.get()
+            || !self.session.allows_supervised_shell()
+            || epoch != self.session.transition_epoch()
+        {
+            return;
+        }
+        let appearance = self.appearance.borrow().upgrade();
+        if let Some(appearance) = appearance {
+            appearance.refresh_panel_admission(epoch);
         }
     }
 }
@@ -137,6 +150,17 @@ impl SessionObserver for StatusHostRegistry {
     }
     fn on_session_outputs_changed(&self) {
         self.check_epoch();
+        // A legitimate output/admission change also permits a previous
+        // denied host to retry. Wait behind any old lease's queued detach,
+        // including retirement already triggered by the layer unmapping.
+        let weak = self.this.clone();
+        self.dispatcher.mutate_when_idle(move |_| {
+            if let Some(registry) = weak.upgrade()
+                && registry.active.borrow().ptr_eq(&Weak::new())
+            {
+                registry.refresh_admission(registry.session.transition_epoch());
+            }
+        });
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -234,7 +258,7 @@ impl StatusHost {
     }
     fn snapshot(&self) {
         if !self.allowed() {
-            self.revoke();
+            self.revoke_admission();
             return;
         }
         let Some(registry) = self.registry.upgrade() else {
@@ -311,6 +335,27 @@ impl StatusHost {
         self.flush(&resource);
     }
     fn revoke(&self) {
+        self.retire(None);
+    }
+    /// Only an otherwise authorized live host whose admission epoch changed
+    /// can receive a fresh attempt revision. Invalid areas, dead connections
+    /// and ordinary destruction do not schedule retries.
+    fn revoke_admission(&self) {
+        let rebind = self.registry.upgrade().and_then(|registry| {
+            let epoch = registry.session.transition_epoch();
+            let client = self.resource.upgrade().ok()?.client()?;
+            (epoch != self.epoch
+                && registry.allowed(&client, Some(epoch))
+                && self
+                    .layer
+                    .upgrade()
+                    .and_then(|layer| layer.status_host_shell())
+                    .is_some_and(|shell| shell.root_surface() == Some(self.root)))
+            .then_some(client)
+        });
+        self.retire(rebind);
+    }
+    fn retire(&self, rebind: Option<Client>) {
         if self.retired.replace(true) {
             return;
         }
@@ -327,6 +372,8 @@ impl StatusHost {
         let weak = Rc::downgrade(&registry);
         let owner = self.this.clone();
         let root = self.root;
+        let layer = self.layer.clone();
+        let old_epoch = self.epoch;
         // Retain exclusive ownership through deferred teardown. A stale
         // destroy cannot clear a new lease for the same live layer surface.
         registry.dispatcher.mutate_when_idle(move |t| {
@@ -334,6 +381,21 @@ impl StatusHost {
                 if registry.active.borrow().ptr_eq(&owner) {
                     registry.items.detach_external_bar(t, root);
                     registry.active.replace(Weak::new());
+                    // Publish only after the exact old lease releases its
+                    // ownership. A second topology edge may have advanced
+                    // the admission since revocation was queued. Read the
+                    // latest live epoch, never revive an intermediate one.
+                    let epoch = registry.session.transition_epoch();
+                    if let Some(client) = rebind
+                        && epoch != old_epoch
+                        && registry.allowed(&client, Some(epoch))
+                        && layer
+                            .upgrade()
+                            .and_then(|layer| layer.status_host_shell())
+                            .is_some_and(|shell| shell.root_surface() == Some(root))
+                    {
+                        registry.refresh_admission(epoch);
+                    }
                 }
             }
         });
@@ -349,7 +411,8 @@ pub fn create_status_host_global(
         .manager()
         .ok_or(io::ErrorKind::NotConnected)?
         .surface_dispatcher();
-    let registry = Rc::new(StatusHostRegistry {
+    let registry = Rc::new_cyclic(|weak| StatusHostRegistry {
+        this: weak.clone(),
         gate: gate.clone(),
         items: items.clone(),
         dispatcher,
@@ -465,7 +528,7 @@ impl Dispatch<host::LawnStatusHostV1, ()> for ProtocolState {
         } = request
         {
             if !binding.allowed() {
-                binding.revoke();
+                binding.revoke_admission();
                 return;
             }
             let Some((registry, shell)) = binding
@@ -583,6 +646,9 @@ mod tests {
         status_items: Vec<(u32, i32, i32, i32, i32, i32, u32)>,
         status_done: Vec<u32>,
         revoked: u32,
+        appearance_pending: Vec<(String, u32, u32, u32)>,
+        appearance: Vec<(String, u32, u32, u32)>,
+        appearance_revision: u64,
     }
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         fn event(
@@ -827,6 +893,250 @@ mod tests {
             }
         }
     }
+    mod appearance_wire {
+        #![allow(
+            dead_code,
+            non_camel_case_types,
+            unused_unsafe,
+            unused_variables,
+            non_upper_case_globals,
+            non_snake_case,
+            unused_imports,
+            missing_docs,
+            clippy::all
+        )]
+        use wayland_client;
+        use wayland_client::protocol::*;
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocols/cutefish-panel-appearance-v1.xml");
+        }
+        use self::__interfaces::*;
+        wayland_scanner::generate_client_code!("protocols/cutefish-panel-appearance-v1.xml");
+    }
+    use appearance_wire::cutefish_panel_appearance_v1 as ap;
+    impl Dispatch<ap::CutefishPanelAppearanceV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &ap::CutefishPanelAppearanceV1,
+            event: ap::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ap::Event::State {
+                    output,
+                    flags,
+                    fill_argb,
+                    gradient_argb,
+                } => {
+                    state
+                        .appearance_pending
+                        .push((output, flags.into(), fill_argb, gradient_argb));
+                }
+                ap::Event::Done {
+                    revision_hi,
+                    revision_lo,
+                } => {
+                    state.appearance_revision =
+                        (u64::from(revision_hi) << 32) | u64::from(revision_lo);
+                    state.appearance = std::mem::take(&mut state.appearance_pending);
+                }
+            }
+        }
+    }
+    #[test]
+    fn supervised_status_host_rebinds_after_unchanged_visual_admission_revision() {
+        use crate::{
+            compositor::output_scale::OutputScale,
+            core::wallpaper_runtime::{WallpaperDependencies, WallpaperRuntime},
+            decoration::decoration_theme::Theme,
+            display::display_manager::DisplayManager,
+            scene::node::Node,
+            session::secure_container::{SecureContainer, SecureOutput},
+            wayland::{
+                privileged_client::PrivilegedClients,
+                protocols::panel_appearance::PanelAppearanceRuntime,
+            },
+        };
+        let f = Fixture::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "lawn-status-admission-{}",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        ));
+        std::fs::create_dir(&tmp).unwrap();
+        let secure_root = f
+            ._scene
+            .root()
+            .add_child(Node::new("secure-fixture"))
+            .unwrap();
+        let secure =
+            SecureContainer::with_settings(secure_root, f._main.event_loop(), tmp.join("services"));
+        let session = SessionController::new(Some(secure), None, SessionState::Active);
+        let mut output = SecureOutput {
+            name: Output::default().name,
+            bounds: Rect::new(0, 0, 1000, 800),
+            primary: true,
+            pixel_size: Size::new(1000, 800),
+            ..Default::default()
+        };
+        session.set_outputs(vec![output.clone()]);
+        let theme = Rc::new(Theme::default());
+        let display = Rc::new(DisplayManager::default());
+        let wallpaper = WallpaperRuntime::attach(WallpaperDependencies {
+            event_loop: f._main.event_loop(),
+            compositor: f.dispatcher.clone(),
+            windows: f.manager.clone(),
+            display: display.clone(),
+            session: session.clone(),
+            theme: theme.clone(),
+            appearance_bus: None,
+            cache_directory: tmp.join("cache"),
+            services_settings: tmp.join("services"),
+            shell_settings: tmp.join("shell"),
+            managed_root: tmp.join("heic"),
+            location_settings: tmp.join("wallpaper"),
+        })
+        .unwrap();
+        let privileges = PrivilegedClients::new(&f.server);
+        let appearance =
+            PanelAppearanceRuntime::register(&f.server, &wallpaper, &session, privileges.gate())
+                .unwrap();
+        create_status_host_global(
+            &f.server,
+            f.manager.status_items(),
+            &session,
+            privileges.gate(),
+        )
+        .unwrap();
+        f.server
+            .with_state(|state| state.status_host_global.clone().unwrap())
+            .unwrap()
+            .follow_appearance(&wallpaper);
+        let (peer, lease) = privileges
+            .supervised_shell_connections()
+            .create(ShellComponent::Panel)
+            .unwrap();
+        lease.activate(std::process::id()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (go, run) = mpsc::channel();
+        let panel = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let qh = q.handle();
+            let mut state = State::default();
+            let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+            let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+            let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+            let output: wl_output::WlOutput = globals.bind(&qh, 4..=4, ()).unwrap();
+            let manager: sm::LawnStatusHostManagerV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+            let _appearance: ap::CutefishPanelAppearanceV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+            let bar = co.create_surface(&qh, ());
+            let layer = ls.get_layer_surface(
+                &bar,
+                Some(&output),
+                shell::Layer::Top,
+                "Panel".into(),
+                &qh,
+                (),
+            );
+            init_panel(&layer, &bar);
+            q.roundtrip(&mut state).unwrap();
+            layer.ack_configure(state.configs.pop().unwrap().1);
+            let image = buffer(&shm, &qh, 1000, 32);
+            bar.attach(Some(&image), 0, 0);
+            bar.commit();
+            q.roundtrip(&mut state).unwrap();
+            let host = manager.get_host(&layer, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.status_done.len(), 1);
+            assert_eq!(state.revoked, 0);
+            let visual = state.appearance.clone();
+            assert!(!visual.is_empty());
+            let revision = state.appearance_revision;
+            tx.send(1).unwrap();
+            run.recv().unwrap();
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 1);
+            assert_eq!(state.appearance, visual);
+            assert!(state.appearance_revision > revision);
+            host.destroy();
+            q.roundtrip(&mut state).unwrap();
+            let fresh = manager.get_host(&layer, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 1);
+            assert_eq!(state.status_done.len(), 2);
+            let revision = state.appearance_revision;
+            tx.send(2).unwrap();
+            run.recv().unwrap();
+            // A same-name native route withdrawal has no output-geometry
+            // event; an old resource operation notices the new admission.
+            fresh.set_area(800, 0, 100, 32);
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 2);
+            assert_eq!(state.appearance, visual);
+            assert!(state.appearance_revision > revision);
+            fresh.destroy();
+            q.roundtrip(&mut state).unwrap();
+            let host = manager.get_host(&layer, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.status_done.len(), 3);
+            assert_eq!(state.revoked, 2);
+            let revision = state.appearance_revision;
+            host.set_area(-1, 0, 100, 32);
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 3);
+            assert_eq!(
+                state.appearance_revision, revision,
+                "invalid same-epoch area never enables a retry"
+            );
+            host.destroy();
+            layer.destroy();
+            bar.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(3).unwrap();
+        });
+        assert_eq!(f.recv(&rx), 1);
+        let before = wallpaper.panel_appearance_snapshot();
+        let root = f.manager.status_items().external_host_surface().unwrap();
+        // Actual WM scale + secure output update, same output name and
+        // identical theme fallback. Retire while the source tree is borrowed.
+        output.scale = 1.5;
+        f.dispatcher
+            .mutate(|tree| {
+                f.manager
+                    .set_output_scale(tree, OutputScale::from_numerator(180).unwrap());
+                session.set_outputs_in_tree(tree, vec![output]);
+                // The old host's retirement is still queued. Another silent
+                // route invalidation before detach must not strand its retry
+                // at the intermediate epoch.
+                session.withdraw_route_presentations();
+            })
+            .unwrap();
+        let after = wallpaper.panel_appearance_snapshot();
+        assert_eq!(before.1, after.1);
+        assert!(after.0 > before.0);
+        assert_eq!(f.manager.status_items().external_host_surface(), None);
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 2);
+        assert_eq!(f.manager.status_items().external_host_surface(), Some(root));
+        session.withdraw_route_presentations();
+        assert_eq!(
+            wallpaper.panel_appearance_snapshot(),
+            after,
+            "no invented visual/output event"
+        );
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 3);
+        assert_eq!(f.manager.status_items().external_host_surface(), None);
+        panel.join().unwrap();
+        appearance.shutdown();
+        wallpaper.shutdown();
+        drop(lease);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     #[test]
     fn supervised_status_host_confines_slots_and_revokes_on_seat_loss() {
         use crate::{
