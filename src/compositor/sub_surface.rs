@@ -277,6 +277,31 @@ impl SurfaceHierarchy {
             && self.is_mapped(id)
     }
 
+    fn should_defer_texture_upload(
+        &self,
+        id: SurfaceId,
+        extra_visibility: Option<&dyn Fn(&NodeRef) -> bool>,
+    ) -> bool {
+        self.can_defer_texture_upload(id)
+            && !self.surface_node(id).as_ref().is_some_and(|node| {
+                extra_visibility.is_some_and(|visible| visible(node))
+                    || self.visible_extra(node, VisibilityUse::TextureUpload)
+            })
+    }
+
+    /// Early native direct scanout bypasses renderer preparation. It may
+    /// do so only when the original shared upload pass owes no required
+    /// copied attachment (and consequently no client buffer release).
+    /// This is the same dirty index/deferral policy as the actual upload,
+    /// not another visibility model or another output repaint request.
+    pub(crate) fn has_required_texture_copy(&self) -> bool {
+        self.pending_uploads.snapshot().into_iter().any(|id| {
+            self.surface(id)
+                .is_some_and(Surface::has_pending_copy_claim)
+                && !self.should_defer_texture_upload(id, None)
+        })
+    }
+
     /// Original Compositor::updateSurfaceTextures. Only hidden, mapped,
     /// single-client copied storage can be deferred. Optional extra output
     /// visibility (animation/capture) can override deferral. As in the
@@ -300,12 +325,7 @@ impl SurfaceHierarchy {
             {
                 continue;
             }
-            if self.can_defer_texture_upload(id)
-                && !self.surface_node(id).as_ref().is_some_and(|node| {
-                    extra_visibility.is_some_and(|visible| visible(node))
-                        || self.visible_extra(node, VisibilityUse::TextureUpload)
-                })
-            {
+            if self.should_defer_texture_upload(id, extra_visibility) {
                 if let Some(surface) = self.surface_mut(id) {
                     surface.defer_texture_upload();
                     self.pending_uploads.deferred();

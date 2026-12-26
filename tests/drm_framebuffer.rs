@@ -9567,19 +9567,23 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
         compositor::{
             fence_watch::SurfaceDispatcher,
             output::{Output, OutputView},
+            shm_pool::ShmPool,
         },
         display::output_frame_binding::{FrameTokens, OutputFrameBinding},
         render::{
             egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+            texture::PixelFormat,
         },
-        scene::{overlay_candidate::propose_overlays, scene::Scene},
+        scene::{overlay_candidate::propose_overlays, scene::Scene, surface_node::SurfaceNode},
     };
-    use lawn_toolkit::base::geometry::Point;
+    use lawn_toolkit::base::geometry::{Point, Rect};
+    use std::io::Write;
     struct Storage;
     impl CompositedFrameStorage for Storage {}
     struct CountingTarget {
         target: Rc<RefCell<EglRenderTarget>>,
         begins: Rc<Cell<usize>>,
+        finishes: Rc<Cell<usize>>,
     }
     impl CompositedTarget for CountingTarget {
         fn capture_transition(
@@ -9598,6 +9602,9 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
         }
         fn finish(&mut self, r: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
             let ok = r.end_frame(&self.target);
+            if ok {
+                self.finishes.set(self.finishes.get() + 1);
+            }
             (
                 ok,
                 ok.then(|| CompositedBuffer {
@@ -9620,7 +9627,7 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
         pixel_size: SIZE,
         ..Default::default()
     };
-    let id = tree
+    let (under, hidden, id) = tree
         .mutate(|tree| {
             tree.set_output_views(vec![OutputView {
                 id: model.display_id.clone(),
@@ -9628,7 +9635,13 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
                 scale: model.scale,
                 bounds: model.logical_bounds(),
             }]);
-            tree.create_surface()
+            let under = tree.create_surface();
+            let hidden = tree.create_surface();
+            tree.set_hidden(hidden, true);
+            let fullscreen = tree.create_surface();
+            // New un-managed surfaces get staggered source positions.
+            tree.set_surface_position(fullscreen, Point::default());
+            (under, hidden, fullscreen)
         })
         .unwrap();
     let egl = EglContext::create_surfaceless(8).unwrap();
@@ -9637,6 +9650,7 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
         EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
     ));
     let begins = Rc::new(Cell::new(0));
+    let finishes = Rc::new(Cell::new(0));
     let slot = Rc::new(RefCell::new(None));
     let (f, binding) = NativeRuntimeFixture::new_with(main, config(0), |driver, loop_| {
         let host = SceneOutputDrawHost::new(
@@ -9644,6 +9658,7 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
             CountingTarget {
                 target,
                 begins: begins.clone(),
+                finishes: finishes.clone(),
             },
             scene.clone(),
             slot.clone(),
@@ -9738,6 +9753,91 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     );
     assert!(!binding.begin_frame(&scene, monotonic_now(), false, false));
 
+    // Independently committed, covered SHM still has a real source upload
+    // and wl_buffer release claim. The source prepares it even on a frame
+    // whose fullscreen hardware primary stays direct. A genuinely hidden
+    // mapped copy may remain deferred, including on later pure scanout.
+    let make_shm = || -> Rc<dyn SurfaceBuffer> {
+        let mut file = std::fs::File::from(
+            rustix::fs::memfd_create("direct-copy-debt", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        let pixels = [0, 0, 255, 255].repeat(8 * 8);
+        file.write_all(&pixels).unwrap();
+        let pool = ShmPool::create(file.into(), pixels.len() as i32).unwrap();
+        Rc::new(
+            pool.create_buffer(Size::new(8, 8), 0, 32, PixelFormat::Bgra8888)
+                .unwrap(),
+        )
+    };
+    let visible_copy = make_shm();
+    let hidden_copy = make_shm();
+    tree.mutate(|tree| {
+        for (surface, buffer) in [(under, &visible_copy), (hidden, &hidden_copy)] {
+            let s = tree.surface_mut(surface).unwrap();
+            s.attach(Some(buffer), Point::default());
+            s.damage_buffer(Rect::new(0, 0, 8, 8));
+            tree.commit(surface);
+        }
+        assert!(tree.effectively_visible(under));
+        assert!(tree.can_defer_texture_upload(hidden));
+        tree.surface_mut(id)
+            .unwrap()
+            .request_presentation_callback(|_| {});
+        tree.commit(id);
+    })
+    .unwrap();
+    assert!(!visible_copy.buffer().is_released());
+    assert!(!hidden_copy.buffer().is_released());
+    assert!(propose_overlays(scene.root(), SIZE, 0, 1.).has_direct_scanout());
+    f.drive_to_commit(3);
+    assert_eq!(
+        begins.get(),
+        2,
+        "required source copy prepares the existing target"
+    );
+    assert_eq!(
+        finishes.get(),
+        1,
+        "late direct validation cancels without a swap"
+    );
+    assert!(visible_copy.buffer().is_released());
+    assert!(!hidden_copy.buffer().is_released());
+    assert!(tree.read(|tree| {
+        tree.surface_node(under)
+            .unwrap()
+            .with(|n| n.behavior::<SurfaceNode>().unwrap().texture().is_some())
+            .unwrap()
+    }));
+    assert_eq!(
+        f.runtime
+            .inspect(|d| d.statistics().direct_scanout_frames)
+            .unwrap(),
+        2
+    );
+    f.flip(3, 3);
+    tree.mutate(|tree| {
+        tree.surface_mut(id)
+            .unwrap()
+            .request_presentation_callback(|_| {});
+        tree.commit(id);
+    })
+    .unwrap();
+    f.drive_to_commit(4);
+    assert_eq!(
+        begins.get(),
+        2,
+        "hidden copied debt alone must not acquire EGL"
+    );
+    assert_eq!(finishes.get(), 1);
+    assert!(!hidden_copy.buffer().is_released());
+    assert_eq!(
+        f.runtime
+            .inspect(|d| d.statistics().direct_scanout_frames)
+            .unwrap(),
+        3
+    );
+    f.flip(4, 4);
+
     // Leaving direct scanout cannot reuse the older EGL contents as if they
     // had just been displayed. The first composed frame reacquires target.
     tree.mutate(|tree| {
@@ -9745,10 +9845,11 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
         tree.commit(id);
     })
     .unwrap();
-    f.drive_to_commit(3);
-    assert_eq!(begins.get(), 2);
-    assert_eq!(f.runtime.inspect(|d| d.statistics().renders).unwrap(), 2);
-    f.flip(3, 3);
+    f.drive_to_commit(5);
+    assert_eq!(begins.get(), 3);
+    assert_eq!(finishes.get(), 2);
+    assert_eq!(f.runtime.inspect(|d| d.statistics().renders).unwrap(), 3);
+    f.flip(5, 5);
 }
 
 /// An actual Vulkan local target and the shared native FramePlan/Scene host,

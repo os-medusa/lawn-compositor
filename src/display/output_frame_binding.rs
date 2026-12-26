@@ -418,6 +418,14 @@ impl OutputFrameBinding {
             tree.frame_submitted_for_output(model.logical_bounds(), token)
         })
     }
+    /// A busy hierarchy cannot certify that renderer preparation is free
+    /// of outstanding copied-buffer release debt.
+    pub(crate) fn requires_copy_prepare(&self) -> bool {
+        self.compositor
+            .try_read(SurfaceHierarchy::has_required_texture_copy)
+            .unwrap_or(true)
+    }
+
     /// Early direct path has already validated plane geometry and content.
     /// Stage its scene snapshot while the compositor transaction is held,
     /// before any deferred edits/callbacks can publish newer damage.

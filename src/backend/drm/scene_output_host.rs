@@ -431,7 +431,11 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                 // the renderer. Avoid constructing a validator fallback for
                 // an empty direct-only plan; overlays are considered below
                 // after applied content preparation.
-                let planes = if candidate.has_direct_scanout() {
+                // A hardware primary can coexist with covered but still
+                // visible copied client attachments. The source prepare
+                // must consume their copy/release claims; later validation
+                // can still choose this direct route without a GPU swap.
+                let planes = if candidate.has_direct_scanout() && !binding.requires_copy_prepare() {
                     controller.validate(&candidate, &req.previous_composited, req.mode_blob)
                 } else {
                     Vec::new()

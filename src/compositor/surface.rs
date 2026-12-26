@@ -1328,6 +1328,17 @@ impl Surface {
         self.texture_dirty.pending()
     }
 
+    /// An applied attachment still owns a queued client-copy claim.
+    /// Imported/direct buffers have independent storage lifetime and need
+    /// no renderer acquisition merely to settle such a claim.
+    pub(super) fn has_pending_copy_claim(&self) -> bool {
+        self.texture_update_pending()
+            && self
+                .upload_buffer
+                .as_ref()
+                .is_some_and(|buffer| !buffer.buffer().retains_client_storage())
+    }
+
     /// Original canDeferTextureUpload's buffer-only conditions. The actual
     /// scene node mapping/visibility is evaluated by the owning hierarchy.
     pub(super) fn can_defer_copy(&self) -> bool {
