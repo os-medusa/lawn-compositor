@@ -28,6 +28,7 @@ pub mod hdr_color;
 pub mod output_render_context;
 pub mod output_scheduler;
 pub mod presentation;
+pub mod refresh_mode;
 pub mod renderer;
 pub mod rounded_shape;
 pub mod scanout;

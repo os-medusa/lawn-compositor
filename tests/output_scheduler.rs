@@ -302,6 +302,125 @@ fn shrinking_limit_cancels_already_scheduled_extra_wake_without_losing_demand() 
     assert_eq!(f.s.state(), State::Idle);
 }
 #[test]
+fn accepted_variable_refresh_retires_exact_frames_and_wakes_only_on_demand() {
+    use lawn_compositor::render::refresh_mode::RefreshMode;
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.s.set_adaptive_queue_depth(true);
+    f.start();
+    assert_eq!(f.s.refresh_mode(), RefreshMode::Fixed);
+    // An acknowledged mode change cannot revoke already accepted storage.
+    f.request();
+    f.due();
+    f.submit();
+    let first = std::mem::take(&mut f.pending);
+    f.request();
+    f.due();
+    f.submit();
+    let second = std::mem::take(&mut f.pending);
+    f.request();
+    assert_eq!(f.s.pending_frames(), 2);
+    assert!(f.s.set_refresh_mode(RefreshMode::Variable));
+    assert!(!f.s.set_refresh_mode(RefreshMode::Variable));
+    assert_eq!(f.s.max_pending_frames(), 1);
+    assert!(!f.s.adaptive_queue_enabled());
+    assert_eq!(f.s.deadline(), None);
+    let before = f.s.stats().clone();
+    // Old clock-generation observations retire, but cannot qualify a
+    // replacement phase, draw sample or deadline/adaptive pressure.
+    f.advance(37 * MS);
+    f.s.drawn(first, f.now.get());
+    assert!(f.s.complete(first, Some(f.now.get())));
+    assert_eq!(f.s.pending_frames(), 1);
+    assert_eq!(f.s.deadline(), None);
+    f.advance(53 * MS);
+    assert!(f.s.complete(second, Some(f.now.get())));
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(f.s.stats().timed_draws, before.timed_draws);
+    assert_eq!(f.s.deadline(), Some(f.now.get()));
+
+    let began = f.now.get();
+    f.pending = f.s.begin();
+    assert_ne!(f.pending, 0);
+    assert!(f.s.submitted_with_compositor_work(f.pending, true));
+    assert_eq!(f.s.frame_time(), began);
+    assert_eq!(f.s.sample_time(), began);
+    assert_eq!(f.s.aimed_presentation_time(), None);
+    f.s.drawn(f.pending, began + 9 * MS);
+    f.request();
+    f.request();
+    assert_eq!(f.s.state(), State::FlipPending);
+    assert_eq!(f.s.deadline(), None);
+    f.at(began + 137 * MS);
+    let stamp = began + 123 * MS;
+    assert!(!f.s.compositor_deadline_pressure(f.pending, Some(stamp)));
+    assert!(f.s.complete(f.pending, Some(stamp)));
+    f.pending = 0;
+    assert_eq!(
+        f.s.deadline(),
+        Some(f.now.get()),
+        "demand resumes on actual retirement, not nominal slot"
+    );
+    assert_eq!(f.s.stats().missed, before.missed);
+    assert_eq!(f.s.stats().late_demand, before.late_demand);
+    assert_eq!(
+        f.s.stats().adaptive_healthy_samples,
+        before.adaptive_healthy_samples
+    );
+
+    // A regressive timestamp retires its own matching frame without
+    // predicting another vblank or arming any idle repeat.
+    f.submit();
+    f.advance(51 * MS);
+    assert!(f.s.complete(f.pending, Some(stamp)));
+    f.pending = 0;
+    f.advance(2 * SECOND);
+    assert_eq!(f.s.deadline(), None);
+    assert_eq!(f.s.begin(), 0);
+    assert_eq!(f.s.stats().missed, before.missed);
+    f.request();
+    assert_eq!(f.s.deadline(), Some(f.now.get()));
+    let failed = f.s.begin();
+    assert_ne!(failed, 0);
+    f.s.failed(failed);
+    assert!(
+        f.deadline() >= f.now.get() + 50 * MS,
+        "source retry backoff survives variable pacing"
+    );
+    f.due();
+    f.submit();
+
+    // Return to the source's configured fixed depth and fresh adaptive
+    // proof, but preserve the accepted old Variable frame until its flip.
+    let old = std::mem::take(&mut f.pending);
+    let samples = f.s.stats().timed_draws;
+    f.request();
+    assert!(f.s.set_refresh_mode(RefreshMode::Fixed));
+    assert_eq!(f.s.refresh_mode(), RefreshMode::Fixed);
+    assert_eq!(f.s.max_pending_frames(), 2);
+    assert!(f.s.adaptive_queue_enabled());
+    assert_eq!(f.s.pending_frames(), 1);
+    f.advance(20 * MS);
+    f.s.drawn(old, f.now.get());
+    assert!(f.s.complete(old, Some(f.now.get())));
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(f.s.stats().timed_draws, samples);
+    assert_eq!(
+        f.s.stats().adaptive_healthy_samples,
+        before.adaptive_healthy_samples
+    );
+    // The fixed demand was armed before old storage retired. Never
+    // rewind the controlled monotonic clock merely to meet that deadline.
+    f.at(f.now.get().max(f.deadline()));
+    f.submit();
+    assert_eq!(
+        f.s.aimed_presentation_time(),
+        Some(f.s.frame_time() + PERIOD)
+    );
+    f.stamp_aimed();
+    assert_eq!(f.s.deadline(), None);
+}
+#[test]
 fn adaptive_queue_requires_measured_local_presents_and_preserves_demand_on_pressure() {
     let mut f = Fixture::new();
     f.s.set_max_pending_frames(2);

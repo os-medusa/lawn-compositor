@@ -5,6 +5,7 @@
 //! Original render/output_scheduler.{h,cpp}. Integer nanoseconds are the
 //! exact Linux steady_clock duration and CLOCK_MONOTONIC epoch, including
 //! signed arithmetic for early wakeups and slot division.
+use super::refresh_mode::RefreshMode;
 use std::collections::VecDeque;
 pub type Time = i64;
 pub type Duration = i64;
@@ -85,6 +86,7 @@ pub fn monotonic_now() -> Time {
 
 pub struct OutputScheduler {
     period: Duration,
+    refresh_mode: RefreshMode,
     now: Box<dyn Fn() -> Time>,
     state: State,
     next: Time,
@@ -96,6 +98,7 @@ pub struct OutputScheduler {
     punctual: bool,
     frame_budget: Duration,
     frame_period: Duration,
+    frame_refresh_mode: RefreshMode,
     frame_timing_epoch: u64,
     frame_known_vblank: bool,
     timing_epoch: u64,
@@ -112,6 +115,7 @@ pub struct OutputScheduler {
     frame: u64,
     pending: VecDeque<Pending>,
     landed: Option<Time>,
+    fixed_pending_limit: usize,
     max_pending: usize,
     adaptive_queue: Option<AdaptiveQueue>,
     failures: u32,
@@ -124,6 +128,7 @@ impl OutputScheduler {
         }
         Ok(Self {
             period,
+            refresh_mode: RefreshMode::Fixed,
             now: Box::new(now),
             state: State::Suspended,
             next: 0,
@@ -135,6 +140,7 @@ impl OutputScheduler {
             punctual: true,
             frame_budget: 0,
             frame_period: period,
+            frame_refresh_mode: RefreshMode::Fixed,
             frame_timing_epoch: 0,
             frame_known_vblank: false,
             timing_epoch: 0,
@@ -151,6 +157,7 @@ impl OutputScheduler {
             frame: 0,
             pending: VecDeque::new(),
             landed: None,
+            fixed_pending_limit: 1,
             max_pending: 1,
             adaptive_queue: None,
             failures: 0,
@@ -166,11 +173,43 @@ impl OutputScheduler {
     pub fn state(&self) -> State {
         self.state
     }
+    pub fn refresh_mode(&self) -> RefreshMode {
+        self.refresh_mode
+    }
+    /// Only the acknowledged native route may select Variable. The
+    /// scheduler cannot infer that capability from a requested property
+    /// or from one fast/slow flip. Preserve accepted storage and demand
+    /// while invalidating all old timing evidence.
+    pub fn set_refresh_mode(&mut self, mode: RefreshMode) -> bool {
+        if mode == self.refresh_mode {
+            return false;
+        }
+        // Fixed adaptive admission is dormant in Variable mode, not a
+        // second queue or a preserved low-depth proof.
+        let adaptive = self.adaptive_queue.take().is_some();
+        self.refresh_mode = mode;
+        self.invalidate_timing();
+        self.adaptive_queue = adaptive.then(AdaptiveQueue::default);
+        self.next = (self.now)();
+        if self.state == State::Scheduled {
+            self.state = State::Idle;
+        }
+        self.apply_pending_limit(self.fixed_pending_limit);
+        true
+    }
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
     pub fn frame_time(&self) -> Time {
         self.frame_time
+    }
+    /// A known fixed-mode aim, not a predicted VRR scanout time. Native
+    /// draw notifications use None to defer capture to the real flip.
+    pub fn aimed_presentation_time(&self) -> Option<Time> {
+        (self.serial != 0
+            && self.frame_timing_epoch == self.timing_epoch
+            && self.frame_refresh_mode == RefreshMode::Fixed)
+            .then(|| self.frame_time.saturating_add(self.frame_period))
     }
     pub fn sample_time(&self) -> Time {
         self.sample_time
@@ -182,7 +221,7 @@ impl OutputScheduler {
         self.max_pending
     }
     pub fn adaptive_queue_enabled(&self) -> bool {
-        self.adaptive_queue.is_some()
+        self.refresh_mode == RefreshMode::Fixed && self.adaptive_queue.is_some()
     }
     pub fn draw_budget(&self) -> Duration {
         self.late_budget.max(self.drawn_budget)
@@ -258,7 +297,9 @@ impl OutputScheduler {
             self.state = State::Idle;
         }
         self.full_demand |= full_repaint;
-        if let Some(policy) = &self.adaptive_queue {
+        if self.refresh_mode == RefreshMode::Fixed
+            && let Some(policy) = &self.adaptive_queue
+        {
             let stale = policy
                 .last_sample
                 .is_some_and(|stamp| (self.now)().saturating_sub(stamp) > K_FULL_REPAINT_MEMORY);
@@ -279,6 +320,14 @@ impl OutputScheduler {
             return;
         }
         let now = (self.now)();
+        if self.refresh_mode == RefreshMode::Variable {
+            // The accepted hardware state owns its actual cadence/range.
+            // Demand may draw immediately after retirement; next also
+            // preserves the source's existing failure retry backoff.
+            self.deadline = now.max(self.next);
+            self.state = State::Scheduled;
+            return;
+        }
         self.deadline = now.max(self.draw_point(self.next));
         if self.vblank.is_some()
             && self.full_demand
@@ -304,10 +353,15 @@ impl OutputScheduler {
         // A caller explicitly selecting a fixed bound owns that decision.
         // The opt-in policy only controls a positively available bound of 2.
         self.adaptive_queue = None;
-        self.apply_pending_limit(count);
+        self.fixed_pending_limit = count.max(1);
+        self.apply_pending_limit(self.fixed_pending_limit);
     }
     fn apply_pending_limit(&mut self, count: usize) {
-        self.max_pending = count.max(1);
+        self.max_pending = if self.refresh_mode == RefreshMode::Variable {
+            1
+        } else {
+            count.max(1)
+        };
         // A previously armed wake can be waiting with one accepted frame
         // when a 2->1 policy change occurs. Do not start another frame above
         // the new bound, or discard any already submitted storage.
@@ -321,7 +375,7 @@ impl OutputScheduler {
     /// the non-opt-in scheduler. Unknown timing retains the original bound.
     pub fn set_adaptive_queue_depth(&mut self, enabled: bool) {
         if enabled {
-            if self.adaptive_queue.is_none() && self.max_pending == 2 {
+            if self.adaptive_queue.is_none() && self.fixed_pending_limit == 2 {
                 self.adaptive_queue = Some(AdaptiveQueue::default());
             }
         } else if self.adaptive_queue.is_some() {
@@ -332,14 +386,14 @@ impl OutputScheduler {
     fn reset_adaptive_queue(&mut self) {
         if let Some(policy) = &mut self.adaptive_queue {
             *policy = AdaptiveQueue::default();
-            if self.max_pending == 1 {
+            if self.refresh_mode == RefreshMode::Fixed && self.max_pending == 1 {
                 self.stats.adaptive_upshifts = self.stats.adaptive_upshifts.saturating_add(1);
                 self.apply_pending_limit(2);
             }
         }
     }
     fn observe_adaptive_present(&mut self, healthy_stamp: Option<Time>) {
-        if self.adaptive_queue.is_none() {
+        if !self.adaptive_queue_enabled() {
             return;
         }
         let Some(stamp) = healthy_stamp.filter(|_| self.budget() <= self.period / 2) else {
@@ -389,6 +443,9 @@ impl OutputScheduler {
         (self.state == State::Scheduled).then_some(self.deadline)
     }
     fn behind_pending_frame(&self, now: Time) -> bool {
+        if self.refresh_mode == RefreshMode::Variable {
+            return !self.pending.is_empty();
+        }
         self.vblank.is_some()
             && self
                 .pending
@@ -409,21 +466,31 @@ impl OutputScheduler {
         self.serial += 1;
         self.frame = self.serial;
         self.state = State::Rendering;
-        self.frame_time = if self.vblank.is_some() {
-            self.slot_at(now.max(self.deadline))
+        self.frame_refresh_mode = self.refresh_mode;
+        if self.refresh_mode == RefreshMode::Variable {
+            // No fabricated nominal slots: tick the scene on the actual
+            // draw clock, and let the matching flip govern further work.
+            self.frame_time = now;
+            self.sample_time = now;
+            self.punctual = false;
+            self.next = now;
         } else {
-            self.deadline + ((now - self.deadline) / self.period) * self.period
-        };
-        self.sample_time = self.draw_point(self.frame_time).min(now.max(self.deadline));
-        self.punctual =
-            self.vblank.is_none() || now <= self.draw_point(self.frame_time) + K_WAKEUP_SLACK;
+            self.frame_time = if self.vblank.is_some() {
+                self.slot_at(now.max(self.deadline))
+            } else {
+                self.deadline + ((now - self.deadline) / self.period) * self.period
+            };
+            self.sample_time = self.draw_point(self.frame_time).min(now.max(self.deadline));
+            self.punctual =
+                self.vblank.is_none() || now <= self.draw_point(self.frame_time) + K_WAKEUP_SLACK;
+            self.next = self.frame_time + self.period;
+        }
         self.frame_budget = self.budget();
         self.frame_period = self.period;
         self.frame_timing_epoch = self.timing_epoch;
-        self.frame_known_vblank = self.vblank.is_some();
+        self.frame_known_vblank = self.refresh_mode == RefreshMode::Fixed && self.vblank.is_some();
         self.full_frame = self.full_demand;
         self.full_demand = false;
-        self.next = self.frame_time + self.period;
         self.frame
     }
     pub fn submitted(&mut self, frame: u64) -> bool {
@@ -439,7 +506,7 @@ impl OutputScheduler {
         self.consumed = self.snapshot;
         self.pending.push_back(Pending {
             frame,
-            aimed: self.frame_time + self.period,
+            aimed: self.aimed_presentation_time().unwrap_or(self.frame_time),
             queued: !self.pending.is_empty(),
             began: self.began,
             punctual: self.punctual,
@@ -485,6 +552,7 @@ impl OutputScheduler {
             return false;
         };
         if self.state == State::Suspended
+            || self.refresh_mode == RefreshMode::Variable
             || self.vblank.is_none()
             || !p.known_vblank
             || p.period != self.period
@@ -531,6 +599,20 @@ impl OutputScheduler {
         let now = (self.now)();
         let stamp = self.pacing_stamp(&front, presented, now);
         let landed = stamp.unwrap_or(now);
+        if self.refresh_mode == RefreshMode::Variable {
+            // Matching actual retirement releases the single in-flight
+            // frame. A valid monotonic stamp is the latest observed flip,
+            // not a base for extrapolating another fixed slot. Unknown
+            // timing may retire storage but cannot create a phase estimate.
+            self.landed = Some(landed);
+            if let Some(stamp) = stamp {
+                self.vblank = Some(stamp);
+            }
+            self.next = self.next.max(landed);
+            self.pending.pop_front();
+            self.settle();
+            return true;
+        }
         let mut expected = front.aimed;
         if front.queued {
             if let Some(last) = self.landed {
