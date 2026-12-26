@@ -33,6 +33,7 @@ use lawn_toolkit::base::{
     region::Region,
 };
 use std::{
+    any::{Any, TypeId},
     cell::{Cell, RefCell},
     os::fd::AsFd,
     rc::Rc,
@@ -48,6 +49,18 @@ pub trait NativeFrameRenderer: Renderer + TextureUploader + 'static {
     fn cancel_frame(&mut self);
     fn invalidate_frame(&mut self);
     fn tint_frame(&mut self, transform: ColorTransform);
+    fn uses_native_readiness() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    fn take_pending_acquires(&mut self) -> Vec<SyncFence> {
+        Vec::new()
+    }
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
     /// Capture a draw-completion observation before a legacy target finishes.
     /// A command-buffer backend can instead return its actual completion from
     /// `CompositedTarget::finish_with_completion` after successful submission.
@@ -93,6 +106,16 @@ impl NativeFrameRenderer for EglRenderer {
     }
 }
 
+/// Real GPU/external readiness only, never a presentation token. A pending
+/// fence suppresses a retry only when the actual draw could not proceed;
+/// successfully submitted frames still use ordinary output scheduling.
+#[derive(Default)]
+pub struct FrameReadiness {
+    pub fences: Vec<SyncFence>,
+    pub needs_recheck: bool,
+    pub blocked_on_kms: bool,
+}
+
 /// One actual target submission result. Buffer storage remains owned by the
 /// existing KMS frame ledger; a swapped/submitted target is not necessarily
 /// a successful framebuffer acquisition or page flip.
@@ -117,6 +140,14 @@ pub trait CompositedTarget<R: NativeFrameRenderer = EglRenderer> {
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
         None
     }
+    /// A native ownership/device failure requiring orderly session shutdown,
+    /// distinct from a recoverable no-free-buffer draw attempt.
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
+    fn readiness(&self) -> FrameReadiness {
+        FrameReadiness::default()
+    }
     fn begin(&mut self, renderer: &mut R) -> bool;
     /// Successful native swap is reported independently of BO acquisition.
     fn finish(&mut self, renderer: &mut R) -> (bool, Option<CompositedBuffer>);
@@ -132,7 +163,65 @@ pub trait CompositedTarget<R: NativeFrameRenderer = EglRenderer> {
             completion,
         }
     }
+    /// Secure scanout must never gain credential/cover presentation credit
+    /// from an unproved GPU submission. A native asynchronous backend overrides
+    /// this with its exact issuing-frame proof; the established EGL path is
+    /// unchanged. Ordinary compositor frames keep asynchronous submission.
+    fn finish_secure_with_completion(&mut self, renderer: &mut R) -> FrameFinish {
+        self.finish_with_completion(renderer)
+    }
 }
+/// An output configuration transaction may prepare different native renderer
+/// targets, but it must never install one on another renderer type. The
+/// type-erased envelope retains the real target owner; the exact downcast is
+/// checked under the same host lock *before* the grouped KMS transaction.
+pub struct PreparedCompositedTarget {
+    target: Box<dyn Any>,
+    // Keep the actual renderer owner alive; comparing only a Rust type or
+    // pointer address after owner destruction cannot prove device identity.
+    owner: Option<Box<dyn Any>>,
+}
+impl PreparedCompositedTarget {
+    pub fn typed<R: NativeFrameRenderer>(
+        renderer: &Rc<RefCell<R>>,
+        target: Box<dyn CompositedTarget<R>>,
+    ) -> Self {
+        Self {
+            target: Box::new(target),
+            owner: Some(Box::new(renderer.clone())),
+        }
+    }
+    /// Compatibility for the existing explicit EGL target injection API.
+    /// Actual native factory transactions use `typed` with their owner.
+    pub fn egl(target: Box<dyn CompositedTarget>) -> Self {
+        Self {
+            target: Box::new(target),
+            owner: None,
+        }
+    }
+    pub fn is_legacy_egl(&self) -> bool {
+        self.owner.is_none() && self.target.is::<Box<dyn CompositedTarget<EglRenderer>>>()
+    }
+    pub fn belongs_to<R: NativeFrameRenderer>(&self, renderer: &Rc<RefCell<R>>) -> bool {
+        self.target.is::<Box<dyn CompositedTarget<R>>>()
+            && match &self.owner {
+                Some(owner) => owner
+                    .downcast_ref::<Rc<RefCell<R>>>()
+                    .is_some_and(|owner| Rc::ptr_eq(owner, renderer)),
+                None => TypeId::of::<R>() == TypeId::of::<EglRenderer>(),
+            }
+    }
+    pub(crate) fn into_typed<R: NativeFrameRenderer>(
+        self,
+    ) -> Result<Box<dyn CompositedTarget<R>>, Self> {
+        let Self { target, owner } = self;
+        target
+            .downcast::<Box<dyn CompositedTarget<R>>>()
+            .map(|target| *target)
+            .map_err(|target| Self { target, owner })
+    }
+}
+
 pub struct GbmCompositedTarget<D: AsFd + 'static> {
     target: Rc<RefCell<EglGbmTarget<D>>>,
     importer: DrmFramebufferImporter,
@@ -229,6 +318,7 @@ pub struct SceneOutputDrawHost<R: NativeFrameRenderer = EglRenderer> {
     renderer_began: bool,
     early_scanout_prepared: Option<u64>,
     force_full_after_direct: bool,
+    last_attempt_failed: bool,
 }
 impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
     pub fn new<T: CompositedTarget<R> + 'static>(
@@ -252,6 +342,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
             renderer_began: false,
             early_scanout_prepared: None,
             force_full_after_direct: false,
+            last_attempt_failed: false,
         }
     }
     fn clear_promotions(&mut self) {
@@ -514,7 +605,11 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                 if blended {
                     renderer.tint_frame(tint);
                 }
-                let finished = self.target.finish_with_completion(&mut renderer);
+                let finished = if req.secure_scanout {
+                    self.target.finish_secure_with_completion(&mut renderer)
+                } else {
+                    self.target.finish_with_completion(&mut renderer)
+                };
                 completion = finished.completion;
                 self.composited_swapped = finished.swapped;
                 if finished.swapped {
@@ -605,14 +700,15 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
         self.clear_promotions();
     }
 }
-// The legacy grouped configuration and desk-transition contracts still
-// accept the concrete EGL target. Keep those methods at this thin adapter;
-// the shared host above has no EGL-specific scene or planning decision.
-impl OutputDrawHost for SceneOutputDrawHost<EglRenderer> {
+// The one output planner serves every actual renderer. Legacy EGL callers
+// retain their exact typed target API; grouped native transactions use the
+// type-checked owner envelope below before committing anything to KMS.
+impl<R: NativeFrameRenderer> OutputDrawHost for SceneOutputDrawHost<R> {
     fn begin_frame(&mut self, sample_time: i64) -> bool {
         SceneOutputDrawHost::begin_frame(self, sample_time)
     }
     fn plan_frame(&mut self, sample_time: i64) -> super::frame_plan::FramePlan {
+        self.last_attempt_failed = false;
         SceneOutputDrawHost::plan_frame(self, sample_time)
     }
     fn dispatch_callbacks_only(&mut self, sample_time: i64) -> bool {
@@ -624,16 +720,51 @@ impl OutputDrawHost for SceneOutputDrawHost<EglRenderer> {
         prepared: &mut bool,
         controller: &mut ScanoutController,
     ) -> Option<PreparedFrame> {
-        SceneOutputDrawHost::render_attempt(self, req, prepared, controller)
+        let result = SceneOutputDrawHost::render_attempt(self, req, prepared, controller);
+        self.last_attempt_failed = result.is_none();
+        result
     }
     fn presentation_submitted(&mut self, submission: &PresentationSubmission) {
         SceneOutputDrawHost::presentation_submitted(self, submission);
     }
     fn can_replace_composited_target(&self) -> bool {
-        true
+        TypeId::of::<R>() == TypeId::of::<EglRenderer>()
     }
     fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
-        self.replace_target(target);
+        self.replace_prepared_target(PreparedCompositedTarget::egl(target));
+    }
+    fn can_replace_prepared_target(&self, target: &PreparedCompositedTarget) -> bool {
+        target.belongs_to(&self.renderer)
+    }
+    fn replace_prepared_target(&mut self, target: PreparedCompositedTarget) {
+        // The caller validated the exact type while holding this same host
+        // lock, before KMS. No cross-device/renderer target cast or fallback.
+        self.replace_target(
+            target.into_typed::<R>().unwrap_or_else(|_| {
+                unreachable!("prevalidated native renderer target changed type")
+            }),
+        );
+    }
+    fn fatal_error(&self) -> Option<String> {
+        self.target.fatal_error().or_else(|| {
+            self.renderer
+                .try_borrow()
+                .ok()
+                .and_then(|renderer| renderer.fatal_error())
+        })
+    }
+    fn take_readiness(&mut self) -> FrameReadiness {
+        let mut readiness = self.target.readiness();
+        if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
+            readiness.fences.extend(renderer.take_pending_acquires());
+        }
+        readiness
+    }
+    fn requires_native_readiness(&self) -> bool {
+        R::uses_native_readiness()
+    }
+    fn retry_waiting(&self) -> bool {
+        self.requires_native_readiness() && self.last_attempt_failed
     }
     fn set_reference_white(&mut self, reference_white: i32) {
         SceneOutputDrawHost::set_reference_white(self, reference_white);
@@ -643,9 +774,9 @@ impl OutputDrawHost for SceneOutputDrawHost<EglRenderer> {
     }
     fn capture_transition(
         &mut self,
-        paint: &mut dyn FnMut(&mut EglRenderer),
+        paint: &mut dyn FnMut(&mut dyn NativeFrameRenderer),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
-        SceneOutputDrawHost::capture_transition(self, paint)
+        SceneOutputDrawHost::capture_transition(self, &mut |renderer| paint(renderer))
     }
     fn take_renderer_begin(&mut self) -> bool {
         SceneOutputDrawHost::take_renderer_begin(self)

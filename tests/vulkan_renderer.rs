@@ -55,8 +55,12 @@ fn setup(size: Size) -> (VulkanRenderer, std::rc::Rc<VulkanTarget>) {
     (renderer, target)
 }
 fn render_vector() -> Bitmap<'static> {
+    render_vector_with_format(ash::vk::Format::R8G8B8A8_UNORM)
+}
+fn render_vector_with_format(format: ash::vk::Format) -> Bitmap<'static> {
     let size = Size::new(32, 24);
-    let (mut renderer, target) = setup(size);
+    let (mut renderer, _) = setup(size);
+    let target = VulkanTarget::with_format(renderer.device(), size, format).unwrap();
     assert!(renderer.begin_frame(target));
     renderer.clear(color(16. / 255., 32. / 255., 64. / 255., 1.));
     renderer.fill_rect(Rect::new(2, 2, 12, 10), color(1., 0., 0., 1.));
@@ -84,6 +88,121 @@ fn render_vector() -> Bitmap<'static> {
     assert!(!renderer.frame_failed());
     renderer.finish_frame_readback().unwrap()
 }
+#[test]
+fn actual_vulkan_bgra_attachment_matches_rgba_pixels() {
+    // Real dynamic-rendering pipeline with a B8G8R8A8 attachment (native
+    // XRGB/ARGB DRM images use this VkFormat). This local optimal image
+    // proves the graphics format independently of physical DMA-BUF/KMS.
+    let rgba = render_vector().converted(Format::Rgba8888Premultiplied);
+    let bgra = render_vector_with_format(ash::vk::Format::B8G8R8A8_UNORM)
+        .converted(Format::Rgba8888Premultiplied);
+    assert_eq!(rgba.size(), bgra.size());
+    assert_eq!(rgba.bits(), bgra.bits());
+}
+#[test]
+fn actual_vulkan_source_horizontal_raster_tie_and_texture_affine() {
+    let size = Size::new(9, 9);
+    let (mut renderer, target) = setup(size);
+    let gradient = renderer
+        .create_owned_texture(
+            Size::new(2, 2),
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+            8,
+            PixelFormat::Rgba8888,
+        )
+        .unwrap();
+    assert!(renderer.begin_frame(target));
+    renderer.clear(color(0., 0., 0., 1.));
+    renderer.fill_rect_f(RectF::new(0., 1.5, 4., 4.), color(1., 0., 0., 1.));
+    renderer.draw_texture_f(gradient.as_ref(), RectF::new(5., 1.5, 4., 4.), 1.);
+    renderer.fill_rect_f(RectF::new(0.2, 6.25, 4., 2.), color(0., 1., 1., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    // Both bottom/top raster ties are resolved as source GLES, but the
+    // affine UV plane at the original pixel centers is unchanged.
+    assert_eq!(image.pixel(1, 1), 0xff000000);
+    assert_eq!(image.pixel(1, 2), 0xffff0000);
+    assert_eq!(image.pixel(1, 5), 0xffff0000);
+    assert_eq!(image.pixel(5, 1), 0xff000000);
+    assert_eq!(image.pixel(5, 2), 0xffff0000);
+    assert_eq!(image.pixel(8, 2), 0xff00ff00);
+    assert_eq!(image.pixel(5, 5), 0xff0000ff);
+    assert_eq!(image.pixel(8, 5), 0xffffff00);
+    assert_eq!(image.pixel(1, 6), 0xff00ffff);
+    assert_eq!(image.pixel(1, 7), 0xff00ffff);
+    assert_eq!(image.pixel(1, 8), 0xff000000);
+    compare_effect("raster-tie", &image);
+}
+#[test]
+fn actual_vulkan_rotated_negative_origin_shared_horizontal_edge() {
+    let size = Size::new(8, 8);
+    let (mut renderer, target) = setup(size);
+    let mut context = OutputRenderContext {
+        logical_viewport: Rect::new(-4, -3, 8, 8),
+        native_target_size: size,
+        native_content_rect: Rect::from(size),
+        ..Default::default()
+    };
+    renderer.set_output_context(context.clone());
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(color(0., 0., 0., 1.));
+    // Adjacent half-center horizontal edges, with alpha to detect both
+    // overlapping draws and gaps. Negative logical origin is intentional.
+    renderer.fill_rect_f(RectF::new(-3., -1.5, 4., 2.), color(1., 0., 0., 0.5));
+    renderer.fill_rect_f(RectF::new(-3., 0.5, 4., 2.), color(0., 1., 0., 0.5));
+    // Integral and non-center fractional edges must not be moved.
+    renderer.fill_rect(Rect::new(2, -3, 2, 1), color(0., 1., 1., 1.));
+    renderer.fill_rect_f(RectF::new(2., -0.75, 2., 2.), color(1., 1., 0., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    let red = image.pixel(2, 2);
+    let green = image.pixel(2, 4);
+    assert!((127..=128).contains(&((red >> 16) & 255)) && red & 0xffff == 0 && red >> 24 == 255);
+    assert!(
+        (127..=128).contains(&((green >> 8) & 255)) && green & 0xff00ff == 0 && green >> 24 == 255
+    );
+    for x in 1..5 {
+        assert_eq!(image.pixel(x, 1), 0xff000000);
+        assert_eq!(image.pixel(x, 2), red);
+        assert_eq!(
+            image.pixel(x, 3),
+            red,
+            "source shared edge belongs to upper quad"
+        );
+        assert_eq!(image.pixel(x, 4), green);
+        assert_eq!(image.pixel(x, 5), green);
+        assert_eq!(image.pixel(x, 6), 0xff000000);
+    }
+    assert_eq!(image.pixel(6, 0), 0xff00ffff);
+    assert_eq!(image.pixel(6, 1), 0xff000000);
+    assert_eq!(image.pixel(6, 2), 0xffffff00);
+    assert_eq!(image.pixel(6, 3), 0xffffff00);
+    assert_eq!(image.pixel(6, 4), 0xff000000);
+    // Rotate the actual native projection. Logical horizontal/vertical
+    // axes now exchange: source physical horizontal edge ownership still
+    // chooses lower sample center, without moving X or unrelated geometry.
+    context.transform = 1;
+    renderer.set_output_context(context);
+    assert!(renderer.begin_frame(target));
+    renderer.clear(color(0., 0., 0., 1.));
+    renderer.fill_rect_f(RectF::new(-2.5, -2., 4., 3.), color(1., 1., 0., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = if (1..4).contains(&x) && (3..7).contains(&y) {
+                0xffffff00
+            } else {
+                0xff000000
+            };
+            assert_eq!(
+                image.pixel(x, y),
+                expected,
+                "rotated source coverage at ({x},{y})"
+            );
+        }
+    }
+}
+
 #[test]
 fn actual_vulkan_source_sdr_geometry_premultiplied_texture_and_clips() {
     let image = render_vector();
@@ -265,4 +384,500 @@ fn actual_vulkan_unproven_acquire_cannot_publish_partial_scene() {
     assert!(!renderer.wait_fence(&SyncFence::uncertain()));
     assert!(renderer.frame_failed());
     assert!(renderer.finish_frame().is_err());
+}
+
+#[test]
+fn actual_vulkan_unsubmitted_pending_acquire_has_exact_retry_fence() {
+    use lawn_compositor::render::sync_fence::SyncFence;
+    let (mut renderer, target) = setup(Size::new(4, 4));
+    let fd = rustix::event::eventfd(
+        0,
+        rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+    )
+    .unwrap();
+    let writer = fd.try_clone().unwrap();
+    // The generic renderer wait contract also covers local timeline event
+    // notifications. This fixture is not an external SYNC_FD import.
+    let acquire = SyncFence::new(fd);
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(color(1., 0., 0., 1.));
+    assert!(!renderer.wait_fence(&acquire));
+    assert!(renderer.retryable_frame_failure());
+    assert!(renderer.finish_frame().is_err());
+    assert!(!target.busy());
+    let pending = renderer.take_pending_acquires();
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].is_signaled());
+    assert_eq!(rustix::io::write(&writer, &1u64.to_ne_bytes()).unwrap(), 8);
+    assert!(pending[0].is_signaled());
+    assert!(renderer.begin_frame(target));
+    assert!(renderer.wait_fence(&acquire));
+    renderer.clear(color(0., 1., 0., 1.));
+    let pixels = renderer.finish_frame_readback().unwrap();
+    assert_eq!(pixels.pixel(2, 2), 0xff00ff00);
+    assert!(!renderer.retryable_frame_failure());
+    assert!(renderer.take_pending_acquires().is_empty());
+}
+
+#[test]
+fn actual_vulkan_ordered_nested_versions_and_partial_repaint_preserve_pixels() {
+    let size = Size::new(8, 4);
+    let (mut renderer, target) = setup(size);
+    let bounds = Rect::new(0, 0, 4, 4);
+    let mut nested = None;
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.clear(color(0., 0., 0., 1.));
+    assert!(
+        renderer.render_to_texture(&mut nested, bounds, Rect::default(), &mut |r| {
+            r.fill_rect(bounds, color(1., 0., 0., 1.));
+        })
+    );
+    assert!(renderer.can_reuse_texture(nested.as_deref().unwrap()));
+    renderer.draw_texture(nested.as_deref().unwrap(), bounds, 1.);
+    // Update a new texture version while the first draw still references
+    // the original same-frame deferred GPU image. Outside partial scissor
+    // the exact previous image is copied, not cleared or repainted.
+    assert!(
+        renderer.render_to_texture(&mut nested, bounds, Rect::new(1, 1, 2, 2), &mut |r| {
+            r.fill_rect(bounds, color(0., 1., 0., 1.));
+        })
+    );
+    renderer.draw_texture(nested.as_deref().unwrap(), Rect::new(4, 0, 4, 4), 1.);
+    let image = renderer.finish_frame_readback().unwrap();
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(image.pixel(x, y), 0xffff0000);
+            let expected = if (1..3).contains(&x) && (1..3).contains(&y) {
+                0xff00ff00
+            } else {
+                0xffff0000
+            };
+            assert_eq!(image.pixel(x + 4, y), expected);
+        }
+    }
+    // Prior GPU proof survives into another frame and a new partial version.
+    assert!(renderer.begin_frame(target));
+    assert!(
+        renderer.render_to_texture(&mut nested, bounds, Rect::new(0, 0, 1, 1), &mut |r| {
+            r.fill_rect(bounds, color(0., 0., 1., 1.));
+        })
+    );
+    renderer.draw_texture(nested.as_deref().unwrap(), bounds, 1.);
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(0, 0), 0xff0000ff);
+    assert_eq!(image.pixel(1, 1), 0xff00ff00);
+    assert_eq!(image.pixel(3, 3), 0xffff0000);
+}
+#[test]
+fn actual_vulkan_fractional_nested_allocation_and_private_readback_restore_parent() {
+    let size = Size::new(9, 9);
+    let (mut renderer, target) = setup(size);
+    let output = OutputRenderContext {
+        logical_viewport: Rect::new(7, 11, 6, 6),
+        native_target_size: size,
+        native_content_rect: Rect::from(size),
+        scale: 1.5,
+        ..Default::default()
+    };
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target));
+    renderer.clear(color(1., 0., 0., 1.));
+    let mut texture = None;
+    let bounds = Rect::new(8, 12, 3, 3);
+    assert!(
+        renderer.render_to_texture(&mut texture, bounds, Rect::default(), &mut |r| {
+            assert_eq!(r.viewport_size(), Size::new(6, 6));
+            r.fill_rect(bounds, color(0., 1., 0., 1.));
+            // Private nested credential painting is intentionally not parent
+            // visibility or presentation proof.
+            r.state_mut().auth_ui_painted = true;
+        })
+    );
+    assert_eq!(texture.as_deref().unwrap().size(), Size::new(6, 6));
+    assert_eq!(renderer.state().output_context(), &output);
+    assert!(!renderer.state().auth_ui_painted);
+    let image = renderer.render_to_image(Size::new(3, 2), &mut |r| {
+        r.fill_rect(Rect::new(0, 0, 3, 1), color(0., 0., 1., 1.));
+        r.fill_rect(Rect::new(0, 1, 3, 1), color(1., 1., 0., 1.));
+        r.state_mut().auth_ui_painted = true;
+    });
+    assert_eq!(image.size(), Size::new(3, 2));
+    assert_eq!(image.pixel(1, 0), 0xff0000ff);
+    assert_eq!(image.pixel(1, 1), 0xffffff00);
+    compare_effect("fractional-nested-private-readback", &image);
+    assert_eq!(renderer.state().output_context(), &output);
+    assert!(!renderer.state().auth_ui_painted);
+    renderer.draw_texture(texture.as_deref().unwrap(), bounds, 1.);
+    let parent = renderer.finish_frame_readback().unwrap();
+    assert_eq!(parent.pixel(0, 0), 0xffff0000);
+    assert_eq!(parent.pixel(3, 3), 0xff00ff00);
+    assert_eq!(parent.pixel(8, 8), 0xffff0000);
+    compare_effect("fractional-nested", &parent);
+}
+#[test]
+fn actual_vulkan_cancelled_nested_image_cannot_be_reused_or_published() {
+    let (mut renderer, target) = setup(Size::new(4, 4));
+    let bounds = Rect::new(0, 0, 4, 4);
+    let mut texture = None;
+    assert!(renderer.begin_frame(target.clone()));
+    assert!(
+        renderer.render_to_texture(&mut texture, bounds, Rect::default(), &mut |r| {
+            r.fill_rect(bounds, color(1., 0., 0., 1.));
+        })
+    );
+    renderer.cancel_frame();
+    assert!(!renderer.can_reuse_texture(texture.as_deref().unwrap()));
+    assert!(renderer.begin_frame(target.clone()));
+    renderer.draw_texture(texture.as_deref().unwrap(), bounds, 1.);
+    assert!(renderer.frame_failed());
+    assert!(renderer.finish_frame().is_err());
+    // Fresh actual pass, not a reused undefined stale version.
+    assert!(renderer.begin_frame(target));
+    assert!(
+        renderer.render_to_texture(&mut texture, bounds, Rect::new(1, 1, 1, 1), &mut |r| {
+            r.fill_rect(bounds, color(0., 1., 0., 1.));
+        })
+    );
+    renderer.draw_texture(texture.as_deref().unwrap(), bounds, 1.);
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(0, 0), 0xff00ff00);
+    assert_eq!(image.pixel(3, 3), 0xff00ff00);
+}
+fn compare_effect(name: &str, image: &Bitmap<'static>) {
+    let rgba = image.converted(Format::Rgba8888Premultiplied);
+    if let Some(path) = std::env::var_os("LAWN_VULKAN_EVIDENCE_DIR").map(std::path::PathBuf::from) {
+        assert!(path.is_absolute());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(format!("vulkan-{name}.rgba")), rgba.bits()).unwrap();
+    }
+    if let Some(path) =
+        std::env::var_os("LAWN_VULKAN_GLES_EFFECTS_ORACLE_DIR").map(std::path::PathBuf::from)
+    {
+        let expected = std::fs::read(path.join(format!("{name}.rgba"))).unwrap();
+        assert_eq!(expected.len(), rgba.bits().len());
+        let max = expected
+            .iter()
+            .zip(rgba.bits())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            max <= 1,
+            "{name}: actual GLES/Vulkan max observable channel difference {max}"
+        );
+        eprintln!("{name}: actual source GLES/Vulkan max={max}");
+    }
+}
+#[test]
+fn actual_vulkan_source_crossfade_two_premultiplied_images() {
+    let (mut renderer, target) = setup(Size::new(32, 24));
+    let from = renderer
+        .create_owned_texture(
+            Size::new(2, 2),
+            &[255, 0, 0, 255, 0, 128, 0, 128, 0, 0, 255, 255, 0, 0, 0, 0],
+            8,
+            PixelFormat::Rgba8888,
+        )
+        .unwrap();
+    let to = renderer
+        .create_owned_texture(
+            Size::new(2, 2),
+            &[
+                0, 0, 0, 0, 128, 0, 128, 128, 0, 255, 255, 255, 100, 100, 0, 128,
+            ],
+            8,
+            PixelFormat::Rgba8888,
+        )
+        .unwrap();
+    for (name, clear) in [
+        (
+            "crossfade-over",
+            color(16. / 255., 32. / 255., 64. / 255., 1.),
+        ),
+        ("crossfade-copy", color(0., 0., 0., 0.)),
+    ] {
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(clear);
+        renderer.draw_cross_fade(
+            from.as_ref(),
+            RectF::new(3., 2., 14., 10.),
+            to.as_ref(),
+            RectF::new(11., 6., 15., 12.),
+            0.4,
+            0.75,
+        );
+        let image = renderer.finish_frame_readback().unwrap();
+        let outside = if clear.a == 0. { 0 } else { 0xff102040 };
+        assert_eq!(image.pixel(0, 0), outside);
+        assert_ne!(image.pixel(4, 3), outside);
+        assert_ne!(image.pixel(23, 16), outside);
+        // Source-over on transparent is the same premultiplied color as
+        // source copy; the independent GLES oracle uses an actual copy pass.
+        compare_effect(name, &image);
+    }
+}
+#[test]
+fn actual_vulkan_source_shadow_odd_extent_gaussian_outer_subtraction() {
+    use lawn_compositor::render::renderer::ShadowLobe;
+    use lawn_toolkit::base::geometry::Point;
+    let size = Size::new(13, 9);
+    let (mut renderer, target) = setup(size);
+    assert!(renderer.begin_frame(target));
+    renderer.clear(color(0., 0., 0., 0.));
+    let shadow = renderer
+        .render_shadow(
+            size,
+            &[
+                ShadowLobe {
+                    sigma: 1.5,
+                    offset: Point::new(-2, 1),
+                    opacity: 0.6,
+                },
+                ShadowLobe {
+                    sigma: 10.,
+                    offset: Point::new(1, -2),
+                    opacity: 0.4,
+                },
+            ],
+            &mut |r| {
+                for y in 1..6 {
+                    for x in 3..9 {
+                        if x == 3 && y == 1 {
+                            continue;
+                        }
+                        let alpha = if x == 3 || y == 5 { 128. / 255. } else { 1. };
+                        r.fill_rect(Rect::new(x, y, 1, 1), color(0., 0., 0., alpha));
+                    }
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(shadow.size(), size);
+    renderer.draw_texture(shadow.as_ref(), Rect::from(size), 1.);
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(5, 3), 0, "opaque caster subtraction");
+    assert_ne!(image.pixel(2, 5), 0, "outer Gaussian shadow");
+    let rgba = image.converted(Format::Rgba8888Premultiplied);
+    assert!(rgba.bits().chunks_exact(4).all(|p| p[..3] == [0, 0, 0]));
+    compare_effect("shadow-final", &image);
+}
+
+fn paint_prefix(renderer: &mut VulkanRenderer) {
+    renderer.clear(color(16. / 255., 32. / 255., 64. / 255., 1.));
+    renderer.fill_rect(Rect::new(0, 0, 13, 12), color(1., 0., 0., 1.));
+    renderer.fill_rect(Rect::new(10, 8, 12, 10), color(0., 1., 0., 0.5));
+    renderer.fill_rect(Rect::new(20, 0, 12, 8), color(0., 0., 1., 1.));
+}
+fn check_prefix_result(image: &Bitmap<'static>) {
+    assert_eq!(image.size(), Size::new(32, 24));
+    assert_eq!(image.pixel(0, 0), 0xffff0000);
+    assert_eq!(image.pixel(31, 0), 0xff0000ff);
+    assert_eq!(image.pixel(31, 23), 0xff102040);
+    for y in 10..13 {
+        for x in 12..15 {
+            assert_eq!(image.pixel(x, y), 0xffff00ff);
+        }
+    }
+    assert_eq!(image.pixel(4, 10), 0xffff0000);
+}
+#[test]
+fn actual_vulkan_root_prefix_plain_blur_and_glass_store_load() {
+    use lawn_compositor::render::glass::GlassParams;
+    use lawn_toolkit::ui::path::Path;
+    let size = Size::new(32, 24);
+    let (mut renderer, target) = setup(size);
+    let bounds = Rect::new(5, 4, 22, 16);
+    let plain = GlassParams {
+        plain_sigma: 3.,
+        fill_tint: [0.08, 0.04, 0.02, 0.10],
+        opacity: 0.8,
+        ..Default::default()
+    };
+    let glass = GlassParams {
+        enabled: true,
+        opacity: 0.8,
+        ..Default::default()
+    };
+    for (name, material) in [("prefix-plain-final", plain), ("prefix-glass-final", glass)] {
+        assert!(renderer.begin_frame(target.clone()));
+        paint_prefix(&mut renderer);
+        renderer.draw_background_blur(bounds, 4, Rect::from(size), &material, &Path::new(), 0);
+        // This foreground must not be present in the sampled source prefix.
+        renderer.fill_rect(Rect::new(12, 10, 3, 3), color(1., 0., 1., 1.));
+        let image = renderer.finish_frame_readback().unwrap();
+        check_prefix_result(&image);
+        assert_ne!(image.pixel(8, 8), 0xffff0000);
+        compare_effect(name, &image);
+    }
+}
+#[test]
+fn actual_vulkan_root_prefix_items_aura_frost_and_foreground() {
+    use lawn_compositor::render::glass::{BackdropItem, GlassParams};
+    let size = Size::new(32, 24);
+    let (mut renderer, target) = setup(size);
+    let material = GlassParams {
+        enabled: true,
+        opacity: 0.8,
+        aura_sigma: 7.,
+        aura_spread: 3.,
+        aura_tint: [0.3, 0.15, 0.1, 0.25],
+        aura_opacity: 0.75,
+        aura_joined: false,
+        items_read_aura: true,
+        ..Default::default()
+    };
+    let items = [
+        BackdropItem {
+            rect: RectF::new(7., 6., 8., 9.),
+            radius: 3.,
+            opacity: 0.9,
+            ..Default::default()
+        },
+        BackdropItem {
+            rect: RectF::new(16., 9., 8., 8.),
+            radius: 4.,
+            opacity: 0.55,
+            circular: true,
+            clip: RectF::new(17., 10., 6., 6.),
+            ..Default::default()
+        },
+    ];
+    assert!(renderer.begin_frame(target));
+    paint_prefix(&mut renderer);
+    renderer.draw_background_blur_items(
+        Rect::new(5, 4, 22, 16),
+        &items,
+        Rect::from(size),
+        &material,
+        0,
+    );
+    renderer.fill_rect(Rect::new(12, 10, 3, 3), color(1., 0., 1., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    check_prefix_result(&image);
+    assert_ne!(image.pixel(9, 8), 0xffff0000);
+    compare_effect("prefix-frost-final", &image);
+}
+#[test]
+fn actual_vulkan_root_custom_backdrop_shape_and_nested_prefix_fail_closed() {
+    use lawn_compositor::render::glass::GlassParams;
+    use lawn_toolkit::ui::path::Path;
+    let size = Size::new(32, 24);
+    let (mut renderer, target) = setup(size);
+    let bounds = Rect::new(5, 4, 22, 16);
+    let mut ellipse = Path::new();
+    ellipse.add_ellipse(RectF::from(bounds).into());
+    let material = GlassParams {
+        plain_sigma: 3.,
+        ..Default::default()
+    };
+    assert!(renderer.begin_frame(target.clone()));
+    paint_prefix(&mut renderer);
+    let original = renderer.finish_frame_readback().unwrap();
+    assert!(renderer.begin_frame(target.clone()));
+    paint_prefix(&mut renderer);
+    renderer.draw_background_blur(bounds, 0, Rect::from(size), &material, &ellipse, 0);
+    let image = renderer.finish_frame_readback().unwrap();
+    // Corner outside the actual custom mask is unchanged; interior differs.
+    assert_eq!(image.pixel(5, 4), original.pixel(5, 4));
+    assert_ne!(image.pixel(10, 10), original.pixel(10, 10));
+    // The source nested backdrop needs all real ancestor prefixes. Until
+    // that path exists, no wrong-child-only approximation may be published.
+    assert!(renderer.begin_frame(target));
+    let mut nested = None;
+    assert!(!renderer.render_to_texture(
+        &mut nested,
+        Rect::from(size),
+        Rect::default(),
+        &mut |r| {
+            r.draw_background_blur(bounds, 0, Rect::from(size), &material, &ellipse, 0);
+        }
+    ));
+    assert!(renderer.frame_failed());
+    assert!(renderer.finish_frame().is_err());
+}
+
+#[test]
+fn actual_vulkan_sdr_tint_full_attachment_preserves_alpha_and_clips() {
+    use lawn_compositor::render::color_transform::ColorTransform;
+    let size = Size::new(9, 9);
+    let gains = ColorTransform {
+        red: 0.5,
+        green: 0.75,
+        blue: 0.25,
+    };
+    for clipped in [false, true] {
+        let (mut renderer, target) = setup(size);
+        // Inset native content for the un-clipped case demonstrates that
+        // the tint also reaches pixels outside the logical viewport.
+        if !clipped {
+            renderer.set_output_context(OutputRenderContext {
+                logical_viewport: Rect::new(0, 0, 7, 7),
+                native_content_rect: Rect::new(1, 1, 7, 7),
+                native_target_size: size,
+                ..Default::default()
+            });
+        }
+        assert!(renderer.begin_frame(target));
+        renderer.clear(color(64. / 255., 128. / 255., 192. / 255., 0.5));
+        renderer.fill_rect(
+            if clipped {
+                Rect::new(1, 1, 3, 3)
+            } else {
+                Rect::new(0, 0, 3, 3)
+            },
+            color(0.8, 0.4, 0.2, 1.),
+        );
+        set_continuous_corners(true);
+        if clipped {
+            renderer.push_rounded_clip(shape(1, 1, 7, 7, 2.));
+        }
+        renderer.tint_frame(gains);
+        if clipped {
+            renderer.pop_rounded_clip();
+        }
+        assert!(!renderer.frame_failed());
+        let image = renderer.finish_frame_readback().unwrap();
+        compare_effect(
+            if clipped {
+                "tint-clipped"
+            } else {
+                "tint-final"
+            },
+            &image,
+        );
+        let rgba = image.converted(Format::Rgba8888Premultiplied);
+        let at = |x: usize, y: usize| &rgba.bits()[(y * 9 + x) * 4..(y * 9 + x + 1) * 4];
+        assert_eq!(at(8, 8)[3], 128);
+        assert_eq!(at(2, 2)[3], 255);
+        assert_eq!(
+            at(8, 8),
+            if clipped {
+                &[0, 0, 0, 128]
+            } else {
+                &[32, 96, 48, 128]
+            }
+        );
+        assert!(
+            at(2, 2)
+                .iter()
+                .zip([102_u8, 76, 13, 255])
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        );
+    }
+    // A subsequent ordinary draw must use the original content viewport,
+    // not the full native viewport from the tint command.
+    let (mut renderer, target) = setup(size);
+    renderer.set_output_context(OutputRenderContext {
+        logical_viewport: Rect::new(0, 0, 7, 7),
+        native_content_rect: Rect::new(1, 1, 7, 7),
+        native_target_size: size,
+        ..Default::default()
+    });
+    assert!(renderer.begin_frame(target));
+    renderer.clear(color(1., 1., 1., 1.));
+    renderer.tint_frame(gains);
+    renderer.fill_rect(Rect::new(0, 0, 1, 1), color(1., 0., 0., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.pixel(1, 1), 0xffff0000);
+    assert_ne!(image.pixel(0, 0), 0xffff0000);
 }

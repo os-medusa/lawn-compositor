@@ -9,20 +9,24 @@ use super::{
     drm_output_frames::{
         DrmOutputFrames, OutputDrawHost, OutputFrameEvent, PreparedDriverConfiguration,
     },
-    scene_output_host::CompositedTarget,
+    scene_output_host::{
+        CompositedTarget, FrameReadiness, NativeFrameRenderer, PreparedCompositedTarget,
+    },
 };
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::{CursorImage, CursorSink},
     output_scheduler::{MILLISECOND, Reason, Time},
+    sync_fence::FenceStatus,
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::PointF, signal::Signal};
 use std::{
     cell::{Cell, RefCell, RefMut},
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io,
+    os::fd::AsRawFd,
     rc::{Rc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 enum CursorChange {
@@ -32,6 +36,44 @@ enum CursorChange {
 enum SecureChange {
     Policy(bool),
     Withdraw,
+}
+/// A draw that could not proceed may wait on real external/GPU readiness or
+/// an actual KMS retirement. Successful asynchronous frames also arm proof
+/// watchers to retire native reads, but do not suppress the normal clock.
+#[derive(Default)]
+struct RenderWaits {
+    generation: u64,
+    watches: Vec<u64>,
+    recheck: Option<u64>,
+    recheck_deadline: Option<Instant>,
+    posted_recheck: bool,
+    retry: bool,
+    kms: bool,
+}
+impl RenderWaits {
+    fn blocks_retry(&self) -> bool {
+        self.retry
+            && (!self.watches.is_empty()
+                || self.recheck.is_some()
+                || self.posted_recheck
+                || self.kms)
+    }
+    fn cancel_watches(&mut self, event_loop: &EventLoop) {
+        for id in self.watches.drain(..) {
+            event_loop.unwatch(id);
+        }
+        if let Some(id) = self.recheck.take() {
+            event_loop.stop_timer(id);
+        }
+        self.posted_recheck = false;
+    }
+    fn clear(&mut self, event_loop: &EventLoop) {
+        self.cancel_watches(event_loop);
+        self.generation = self.generation.wrapping_add(1);
+        self.recheck_deadline = None;
+        self.retry = false;
+        self.kms = false;
+    }
 }
 struct Inner {
     driver: RefCell<DrmOutputFrames>,
@@ -44,11 +86,18 @@ struct Inner {
     disable_requested: Cell<bool>,
     compositor_change_pending: Cell<bool>,
     configuration_release_pending: Cell<bool>,
+    native_readiness: bool,
+    render_waits: RefCell<RenderWaits>,
+    render_ready: Cell<bool>,
+    fatal_render: Cell<bool>,
+    pending_render_fault: RefCell<Option<String>>,
+    render_prepare_hook: Cell<Option<u64>>,
     pending_requests: RefCell<Vec<(Reason, bool)>>,
     secure_changes: RefCell<VecDeque<SecureChange>>,
     color_changes: RefCell<VecDeque<ColorTransform>>,
     cursor_changes: RefCell<VecDeque<CursorChange>>,
     events: Signal<OutputFrameEvent>,
+    fatal_renderer_withdrawn: Signal<()>,
     event_queue: RefCell<VecDeque<OutputFrameEvent>>,
     emitting: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
@@ -120,13 +169,176 @@ impl Inner {
             Err(error) => *self.last_error.borrow_mut() = Some(error),
         }
     }
-    fn drain_secure_changes(&self, driver: &mut DrmOutputFrames) {
+    fn drain_secure_changes(self: &Rc<Self>, driver: &mut DrmOutputFrames) {
         let changes = std::mem::take(&mut *self.secure_changes.borrow_mut());
+        let changed = !changes.is_empty();
         for change in changes {
             match change {
                 SecureChange::Policy(secure) => driver.set_secure_scanout(secure),
                 SecureChange::Withdraw => driver.withdraw_secure_presentation(),
             }
+        }
+        if changed
+            && self.native_readiness
+            && self.render_waits.borrow().retry
+            && !self.fatal_render.get()
+        {
+            // Every deferred secure edge, including ones arriving while a
+            // frame is recorded, invalidates old source retry debt. The new
+            // secure scene gets a fresh FramePlan, while actual GPU reads
+            // remain retained by the coordinator until proof.
+            self.refresh_retired_route_gpu_work();
+        }
+    }
+    fn render_ready(self: &Rc<Self>, generation: u64) {
+        {
+            let mut waits = self.render_waits.borrow_mut();
+            if waits.generation != generation || self.fatal_render.get() {
+                return;
+            }
+            // Level-triggered fd: discard all old registrations before the
+            // next exact proof query. No repeatedly watching a readable fd.
+            waits.cancel_watches(&self.event_loop);
+            waits.generation = waits.generation.wrapping_add(1);
+        }
+        self.render_ready.set(true);
+        self.service();
+    }
+    fn record_render_fault(&self, fault: impl Into<String>) {
+        if self.native_readiness
+            && !self.fatal_render.get()
+            && self.pending_render_fault.borrow().is_none()
+        {
+            self.pending_render_fault.replace(Some(fault.into()));
+        }
+    }
+    fn refresh_render_waits(
+        self: &Rc<Self>,
+        readiness: FrameReadiness,
+        retry: bool,
+    ) -> io::Result<()> {
+        let mut waits = self.render_waits.borrow_mut();
+        waits.cancel_watches(&self.event_loop);
+        waits.generation = waits
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("native render watch generation exhausted"))?;
+        let generation = waits.generation;
+        waits.retry = retry;
+        waits.kms = retry && readiness.blocked_on_kms;
+        let mut seen = BTreeSet::new();
+        let mut proof_ready = false;
+        for fence in &readiness.fences {
+            match fence.status() {
+                FenceStatus::Failed => {
+                    return Err(io::Error::other("native render dependency failed"));
+                }
+                FenceStatus::Signaled => {
+                    proof_ready = true;
+                    continue;
+                }
+                FenceStatus::Pending => {}
+            }
+            // Already-signaled members of a multi-fd dependency must not
+            // continually rearm. Any pending member that signals between
+            // observation and watch registration triggers level readiness.
+            // Recheck the *whole* proof after registration to cover a fence
+            // that signaled before pending_fds() yielded its last member.
+            for fd in fence.pending_fds() {
+                if !seen.insert(fd.as_raw_fd()) {
+                    continue;
+                }
+                let weak = Rc::downgrade(self);
+                let id = self
+                    .event_loop
+                    .watch(fd, libc::EPOLLIN as u32, move |_, _| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.render_ready(generation);
+                        }
+                    })?;
+                waits.watches.push(id);
+            }
+            match fence.status() {
+                FenceStatus::Failed => {
+                    return Err(io::Error::other(
+                        "native render dependency failed while arming",
+                    ));
+                }
+                FenceStatus::Signaled => proof_ready = true,
+                FenceStatus::Pending => {}
+            }
+        }
+        if proof_ready {
+            waits.posted_recheck = true;
+            let weak = Rc::downgrade(self);
+            self.event_loop.post(move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.render_ready(generation);
+                }
+            });
+        }
+        if readiness.needs_recheck {
+            // Only an actual outstanding VkFence with already-ready/no
+            // exported fd can request this short, bounded proof follow-up.
+            // Never rearm an idle timer or invent completion on timeout.
+            let now = Instant::now();
+            let deadline = *waits
+                .recheck_deadline
+                .get_or_insert_with(|| now + Duration::from_millis(100));
+            if now >= deadline {
+                return Err(io::Error::other("native GPU completion remained unproved"));
+            }
+            let weak = Rc::downgrade(self);
+            let delay = Duration::from_millis(1).min(deadline.saturating_duration_since(now));
+            waits.recheck = Some(self.event_loop.start_timer(delay, false, move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.render_ready(generation);
+                }
+            })?);
+        } else {
+            waits.recheck_deadline = None;
+        }
+        Ok(())
+    }
+    fn refresh_retired_route_gpu_work(self: &Rc<Self>) {
+        {
+            let mut waits = self.render_waits.borrow_mut();
+            let deadline = waits.recheck_deadline;
+            waits.clear(&self.event_loop);
+            // A new scene/route must not reset the bound on the same still
+            // unproved GPU submission. Actual proof snapshot below resets
+            // it only once no unresolved ready/no-export VkFence remains.
+            waits.recheck_deadline = deadline;
+        }
+        if let Ok(mut host) = self.host.try_borrow_mut() {
+            let readiness = host.take_readiness();
+            let fault = host.fatal_error();
+            drop(host);
+            // Route disable/reconfiguration can leave GPU work on a retired
+            // pool. Keep real completion observers even if this output will
+            // never request another draw; KMS storage remains independent.
+            if let Err(error) = self.refresh_render_waits(readiness, false) {
+                self.record_render_fault(error.to_string());
+            }
+            if let Some(fault) = fault {
+                self.record_render_fault(fault);
+            }
+        } else {
+            self.render_ready.set(true);
+        }
+    }
+    fn check_idle_render_fault(self: &Rc<Self>) {
+        if self.fatal_render.get() {
+            return;
+        }
+        let fault = self
+            .host
+            .try_borrow()
+            .ok()
+            .and_then(|host| host.fatal_error());
+        if let Some(fault) = fault {
+            self.record_render_fault(fault);
+            self.service();
         }
     }
     fn service(self: &Rc<Self>) {
@@ -136,15 +348,64 @@ impl Inner {
         let Ok(mut driver) = self.driver.try_borrow_mut() else {
             return;
         };
+        let mut fatal = None;
         loop {
             if self.configuration_release_pending.replace(false) {
                 driver.finish_configuration();
+                if self.native_readiness && !self.fatal_render.get() {
+                    self.refresh_retired_route_gpu_work();
+                }
             }
             if self.disable_requested.replace(false) {
                 driver.disable();
+                if self.native_readiness && !self.fatal_render.get() {
+                    self.refresh_retired_route_gpu_work();
+                }
+            }
+            if self.native_readiness && self.render_ready.replace(false) && !self.fatal_render.get()
+            {
+                // Reap every actual shared-I/O completion even when this head
+                // is idle. Source waits are re-evaluated only by a fresh draw.
+                if let Ok(mut host) = self.host.try_borrow_mut() {
+                    let retry = self.render_waits.borrow().retry;
+                    let readiness = host.take_readiness();
+                    let fault = host.fatal_error();
+                    drop(host);
+                    if let Err(error) = self.refresh_render_waits(readiness, retry) {
+                        self.record_render_fault(error.to_string());
+                    }
+                    if let Some(fault) = fault {
+                        self.record_render_fault(fault);
+                    }
+                    if retry && !self.render_waits.borrow().blocks_retry() {
+                        self.wakeup_due.set(true);
+                    }
+                } else {
+                    self.render_ready.set(true);
+                    break;
+                }
+            }
+            let pending_fault = self.pending_render_fault.borrow_mut().take();
+            if let Some(fault) = pending_fault {
+                self.fatal_render.set(true);
+                self.render_waits.borrow_mut().clear(&self.event_loop);
+                self.wakeup_due.set(false);
+                // Existing KMS disable is the only dark proof; if it fails
+                // SubmittedFrame keeps the committed storage quarantined.
+                driver.disable();
+                fatal = Some(fault);
+                break;
             }
             self.drain_secure_changes(&mut driver);
+            let previous_completed = driver.confirmed_flip_count();
             driver.dispatch_events();
+            if self.native_readiness && driver.confirmed_flip_count() != previous_completed {
+                let mut waits = self.render_waits.borrow_mut();
+                if waits.kms {
+                    waits.kms = false;
+                    self.wakeup_due.set(true);
+                }
+            }
             self.drain_secure_changes(&mut driver);
             let colors = std::mem::take(&mut *self.color_changes.borrow_mut());
             for color in colors {
@@ -152,6 +413,16 @@ impl Inner {
             }
             if self.timeout_due.replace(false) {
                 driver.on_flip_timeout();
+                if self.native_readiness {
+                    let mut waits = self.render_waits.borrow_mut();
+                    // Actual timeout/recovery may retire a KMS owner through
+                    // synchronous reassertion instead of a page-flip token.
+                    // Recheck availability once, never infer retirement.
+                    if waits.kms {
+                        waits.kms = false;
+                        self.wakeup_due.set(true);
+                    }
+                }
             }
             let cursors = std::mem::take(&mut *self.cursor_changes.borrow_mut());
             for change in cursors {
@@ -164,12 +435,41 @@ impl Inner {
                 driver.note_compositor_change();
             }
             let requests = std::mem::take(&mut *self.pending_requests.borrow_mut());
-            for (reason, full) in requests {
-                driver.schedule_frame(reason, full);
+            if self.native_readiness
+                && !requests.is_empty()
+                && self.render_waits.borrow().retry
+                && !self.fatal_render.get()
+            {
+                // A new scene transaction can replace/unmap the old source
+                // dependency. Re-evaluate instead of freezing a stale frame
+                // behind a client fence that no longer belongs to the scene.
+                // The coordinator still owns in-flight GPU storage and
+                // re-arms its actual proof in the replacement snapshot.
+                self.refresh_retired_route_gpu_work();
             }
-            if self.wakeup_due.replace(false) {
+            if !self.fatal_render.get() {
+                for (reason, full) in requests {
+                    driver.schedule_frame(reason, full);
+                }
+            }
+            if self.wakeup_due.replace(false)
+                && !self.fatal_render.get()
+                && !self.render_waits.borrow().blocks_retry()
+            {
                 if let Ok(mut host) = self.host.try_borrow_mut() {
                     driver.wakeup(host.as_mut());
+                    if self.native_readiness {
+                        let retry = host.retry_waiting();
+                        let readiness = host.take_readiness();
+                        let fault = host.fatal_error();
+                        drop(host);
+                        if let Err(error) = self.refresh_render_waits(readiness, retry) {
+                            self.record_render_fault(error.to_string());
+                        }
+                        if let Some(fault) = fault {
+                            self.record_render_fault(fault);
+                        }
+                    }
                 } else {
                     // The caller holding the host will service again on release.
                     self.wakeup_due.set(true);
@@ -180,8 +480,18 @@ impl Inner {
             // accepted/pending/queued frame security before processing flips
             // and before emitting any presentation event to the session.
             self.drain_secure_changes(&mut driver);
+            let previous_completed = driver.confirmed_flip_count();
             driver.dispatch_events();
+            if self.native_readiness && driver.confirmed_flip_count() != previous_completed {
+                let mut waits = self.render_waits.borrow_mut();
+                if waits.kms {
+                    waits.kms = false;
+                    self.wakeup_due.set(true);
+                }
+            }
             if !self.disable_requested.get()
+                && !self.render_ready.get()
+                && self.pending_render_fault.borrow().is_none()
                 && !self.timeout_due.get()
                 && !self.wakeup_due.get()
                 && !self.compositor_change_pending.get()
@@ -195,12 +505,33 @@ impl Inner {
             }
         }
         let now = driver.now_time();
-        let wake = driver.scheduler().deadline();
-        let timeout = driver.flip_timeout_deadline();
+        let wake = if self.fatal_render.get() || self.render_waits.borrow().blocks_retry() {
+            None
+        } else {
+            driver.scheduler().deadline()
+        };
+        let timeout = if self.fatal_render.get() {
+            None
+        } else {
+            driver.flip_timeout_deadline()
+        };
         let events = driver.take_events();
         drop(driver);
         self.arm_wakeup(wake, now);
         self.arm_timeout(timeout, now);
+        if let Some(fault) = fatal {
+            crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Critical, |log| {
+                log.append(&format!("Native renderer stopped: {fault}"));
+            });
+            self.last_error.replace(Some(io::Error::other(fault)));
+            // The actual native renderer lost its route. Notify the seat/
+            // authentication owner now, not when the event loop eventually
+            // sees quit: other ready callbacks in this dispatch may still run.
+            // Driver and host borrows are released and fatal_render was set
+            // first, so the owner can synchronously stop every output.
+            self.fatal_renderer_withdrawn.emit(());
+            self.event_loop.quit(1);
+        }
         self.event_queue.borrow_mut().extend(events);
         if self.emitting.replace(true) {
             return;
@@ -219,6 +550,10 @@ impl Drop for Inner {
     fn drop(&mut self) {
         self.stop(&self.wakeup);
         self.stop(&self.timeout);
+        self.render_waits.get_mut().clear(&self.event_loop);
+        if let Some(id) = self.render_prepare_hook.take() {
+            self.event_loop.remove_prepare_hook(id);
+        }
         // Driver drops after timer cancellation and safely retires tokens.
     }
 }
@@ -238,6 +573,7 @@ impl DrmOutputRuntime {
         host: impl OutputDrawHost + 'static,
         event_loop: Rc<EventLoop>,
     ) -> Self {
+        let native_readiness = host.requires_native_readiness();
         let inner = Rc::new(Inner {
             driver: RefCell::new(driver),
             host: RefCell::new(Box::new(host)),
@@ -249,11 +585,18 @@ impl DrmOutputRuntime {
             disable_requested: Cell::new(false),
             compositor_change_pending: Cell::new(false),
             configuration_release_pending: Cell::new(false),
+            native_readiness,
+            render_waits: RefCell::default(),
+            render_ready: Cell::new(false),
+            fatal_render: Cell::new(false),
+            pending_render_fault: RefCell::default(),
+            render_prepare_hook: Cell::new(None),
             pending_requests: RefCell::default(),
             secure_changes: RefCell::default(),
             color_changes: RefCell::default(),
             cursor_changes: RefCell::default(),
             events: Signal::default(),
+            fatal_renderer_withdrawn: Signal::default(),
             event_queue: RefCell::default(),
             emitting: Cell::new(false),
             last_error: RefCell::default(),
@@ -267,12 +610,46 @@ impl DrmOutputRuntime {
                     inner.service();
                 }
             })));
+        if native_readiness {
+            let weak = Rc::downgrade(&inner);
+            let id = inner.event_loop.add_prepare_hook(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.check_idle_render_fault();
+                }
+            });
+            inner.render_prepare_hook.set(Some(id));
+        }
         Self(inner)
+    }
+    /// Native startup and readiness must reject a renderer fault even if
+    /// EventLoop::run has not started (a previous quit alone isn't proof).
+    pub fn fatal_renderer_error(&self) -> Option<String> {
+        self.0
+            .pending_render_fault
+            .borrow()
+            .clone()
+            .or_else(|| {
+                if self.0.fatal_render.get() {
+                    Some("native renderer stopped".into())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                self.0
+                    .host
+                    .try_borrow()
+                    .ok()
+                    .and_then(|host| host.fatal_error())
+            })
     }
     pub fn downgrade(&self) -> WeakDrmOutputRuntime {
         WeakDrmOutputRuntime(Rc::downgrade(&self.0))
     }
     pub fn enable(&self) -> io::Result<bool> {
+        if self.0.fatal_render.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let mut driver = self
             .0
             .driver
@@ -284,10 +661,21 @@ impl DrmOutputRuntime {
             .try_borrow_mut()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         let result = driver.enable(host.as_mut());
+        if self.0.native_readiness {
+            let retry = host.retry_waiting();
+            let readiness = host.take_readiness();
+            let fault = host.fatal_error();
+            if let Err(error) = self.0.refresh_render_waits(readiness, retry) {
+                self.0.record_render_fault(error.to_string());
+            }
+            if let Some(fault) = fault {
+                self.0.record_render_fault(fault);
+            }
+        }
         drop(host);
         drop(driver);
         self.0.service();
-        Ok(result)
+        Ok(result && !self.0.fatal_render.get())
     }
     pub fn schedule_scene_change(&self, compositor_change: bool) {
         if compositor_change {
@@ -484,7 +872,7 @@ impl DrmOutputRuntime {
     /// unconfigured or failed lit head aborts the snapshot batch.
     pub fn capture_transition(
         &self,
-        paint: &mut dyn FnMut(&mut crate::render::egl_renderer::EglRenderer),
+        paint: &mut dyn FnMut(&mut dyn NativeFrameRenderer),
     ) -> io::Result<Option<Box<dyn crate::render::texture::Texture>>> {
         use super::drm_output_frames::RouteProof;
         let driver = self
@@ -528,6 +916,12 @@ impl DrmOutputRuntime {
 
     pub fn events(&self) -> &Signal<OutputFrameEvent> {
         &self.0.events
+    }
+    /// One terminal native-renderer edge, delivered before queued frame
+    /// events and before requesting EventLoop exit. Ordinary GLES has no
+    /// native readiness/fatal edge.
+    pub fn fatal_renderer_withdrawn(&self) -> &Signal<()> {
+        &self.0.fatal_renderer_withdrawn
     }
     pub fn take_error(&self) -> Option<io::Error> {
         self.0.last_error.borrow_mut().take()
@@ -584,23 +978,27 @@ pub(crate) struct LockedConfiguration<'a> {
     host: RefMut<'a, Box<dyn OutputDrawHost>>,
 }
 impl LockedConfiguration<'_> {
-    pub(crate) fn can_adopt(&self, enabled: bool, target_present: bool) -> bool {
-        !enabled || (target_present && self.host.can_replace_composited_target())
+    pub(crate) fn can_adopt(
+        &self,
+        enabled: bool,
+        target: Option<&PreparedCompositedTarget>,
+    ) -> bool {
+        !enabled || target.is_some_and(|target| self.host.can_replace_prepared_target(target))
     }
     pub(crate) fn adopt(
         &mut self,
         prepared: PreparedDriverConfiguration,
-        target: Option<Box<dyn CompositedTarget>>,
+        target: Option<PreparedCompositedTarget>,
         successful: bool,
         parked: bool,
     ) {
         let replace = prepared.enabled() && !parked;
-        debug_assert!(self.can_adopt(replace, target.is_some()));
+        debug_assert!(self.can_adopt(replace, target.as_ref()));
         self.driver
             .adopt_configuration(prepared, successful, parked);
         if replace {
             self.host
-                .replace_composited_target(target.expect("native target prevalidated"));
+                .replace_prepared_target(target.expect("native target prevalidated"));
         }
         self.host
             .set_reference_white(self.driver.requested_reference_white());

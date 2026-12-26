@@ -4,14 +4,19 @@
 //! one renderer, each device's actual scanout/import and page-flip owner,
 //! and the source primary-first list of initialized output targets.
 use super::{
+    drm_output_discovery::{DrmDiscoveryResult, NativeOutputConfig},
     native_backend_device::{NativeBackendDevice, SessionDrmFd, primary_node_paths},
     native_renderer_outputs::NativeRendererOutputs,
+    output_hdr_capability::NativeHdrCapability,
     scene_output_host::GbmCompositedTarget,
 };
 use crate::{
     backend::session::{libseat_session::LibseatSession, session::Session},
-    core::logging::{LogLevel, cf_drm},
-    display::native_initial_outputs::PreparedNativeHead,
+    core::{
+        compositor_options::RendererBackend,
+        logging::{LogLevel, cf_drm},
+    },
+    display::native_initial_outputs::{NativeOutputDevice, PreparedNativeHead},
     render::egl_renderer::EglRenderer,
 };
 use lawn_toolkit::base::event_loop::EventLoop;
@@ -61,11 +66,160 @@ fn prepare_secondary<T>(
     Ok(result)
 }
 
+/// Automatic Vulkan startup and refresh use the same exact single-device
+/// authority. A missing selected primary is not a harmless empty secondary
+/// list; a newly discovered second card is not silently omitted.
+fn validate_vulkan_automatic_topology(primary: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if !paths.iter().any(|path| path == primary) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "Native Vulkan primary DRM device disappeared",
+        ));
+    }
+    if paths.iter().any(|path| path != primary) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Native Vulkan requires one DRM device; select --drm-device explicitly",
+        ));
+    }
+    Ok(())
+}
+
+/// Backend dispatch is confined to ownership/construction boundaries. Both
+/// concrete renderers use the shared scene, output planner and DRM ledger.
+pub enum NativeRendererOwner {
+    Egl(Rc<RefCell<EglRenderer>>),
+    #[cfg(feature = "vulkan")]
+    Vulkan(Rc<super::vulkan_native_outputs::VulkanNativeOwner>),
+}
+pub type EglPreparedHead = PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>;
+pub enum PreparedBackendHead {
+    Egl(EglPreparedHead),
+    #[cfg(feature = "vulkan")]
+    Vulkan(super::vulkan_native_outputs::VulkanPreparedHead),
+}
+impl PreparedBackendHead {
+    pub fn config(&self) -> &NativeOutputConfig {
+        match self {
+            Self::Egl(head) => &head.output.config,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(head) => &head.output.config,
+        }
+    }
+    pub fn device(&self) -> &NativeOutputDevice {
+        match self {
+            Self::Egl(head) => &head.device,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(head) => &head.device,
+        }
+    }
+    pub fn hdr(&self) -> &NativeHdrCapability {
+        match self {
+            Self::Egl(head) => &head.output.native_hdr,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(head) => &head.output.native_hdr,
+        }
+    }
+}
+impl NativeRendererOwner {
+    pub fn is_vulkan(&self) -> bool {
+        match self {
+            Self::Egl(_) => false,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => true,
+        }
+    }
+    pub fn egl(&self) -> Option<Rc<RefCell<EglRenderer>>> {
+        match self {
+            Self::Egl(renderer) => Some(renderer.clone()),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => None,
+        }
+    }
+    pub fn dmabuf(&self) -> Rc<RefCell<dyn crate::render::dmabuf::DmaBufDevice>> {
+        match self {
+            Self::Egl(renderer) => renderer.clone(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(owner) => owner.dmabuf.clone(),
+        }
+    }
+    pub fn prepare_reprobe(
+        &self,
+        device: &NativeBackendDevice,
+        primary: &NativeBackendDevice,
+        discovery: DrmDiscoveryResult,
+        foreign: bool,
+    ) -> io::Result<(u32, Vec<PreparedBackendHead>)> {
+        match self {
+            Self::Egl(renderer) => {
+                let prepared = NativeRendererOutputs::prepare_reprobe(
+                    device,
+                    primary,
+                    renderer.clone(),
+                    discovery,
+                    foreign,
+                )?;
+                Ok((
+                    prepared.format,
+                    prepared
+                        .into_heads(device, foreign)
+                        .into_iter()
+                        .map(PreparedBackendHead::Egl)
+                        .collect(),
+                ))
+            }
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(owner) => {
+                if foreign || device.path != primary.path {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Native Vulkan cannot share scanout across DRM devices",
+                    ));
+                }
+                let format = discovery.format;
+                Ok((
+                    format,
+                    owner
+                        .prepare_heads(device, discovery)?
+                        .into_iter()
+                        .map(PreparedBackendHead::Vulkan)
+                        .collect(),
+                ))
+            }
+        }
+    }
+    pub fn fatal_error(&self) -> Option<String> {
+        match self {
+            Self::Egl(_) => None,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(owner) => owner.coordinator.fatal_error().map(|e| e.to_string()),
+        }
+    }
+    pub(crate) fn fail_native_topology(&self, reason: &str) {
+        match self {
+            Self::Egl(_) => {
+                let _ = reason;
+            }
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(owner) => owner.coordinator.fail(
+                super::vulkan_composited_target::VulkanRouteFault::NativeHandoff(reason.into()),
+            ),
+        }
+    }
+    pub fn retire(&self) {
+        match self {
+            Self::Egl(_) => (),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(owner) => owner.coordinator.retire_all(),
+        }
+    }
+}
+
 /// Source initialized backend before CompositorShell installs its display
 /// runtime. Drop output targets before renderer and actual device owners.
 pub struct NativeBackendStartup {
-    pub heads: Vec<PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>>,
-    pub renderer: Rc<RefCell<EglRenderer>>,
+    pub heads: Vec<PreparedBackendHead>,
+    pub renderer: NativeRendererOwner,
     secondary: RefCell<Vec<Rc<NativeBackendDevice>>>,
     event_loop: Rc<EventLoop>,
     pub primary: NativeBackendDevice,
@@ -125,6 +279,9 @@ impl NativeBackendStartup {
         } else {
             vec![]
         };
+        if self.renderer.is_vulkan() && self.automatic {
+            validate_vulkan_automatic_topology(&self.primary.path, &discovered)?;
+        }
         let paths: Vec<_> = current.iter().map(|device| device.path.clone()).collect();
         let plan = plan_secondary_paths(self.automatic, &self.primary.path, &paths, &discovered);
         let (removed, retained) = current
@@ -149,9 +306,52 @@ impl NativeBackendStartup {
         allow_managed: bool,
         event_loop: &Rc<EventLoop>,
     ) -> io::Result<Self> {
+        Self::open_libseat_with_renderer(
+            requested,
+            allow_managed,
+            event_loop,
+            RendererBackend::Gles,
+        )
+    }
+    pub fn open_libseat_with_renderer(
+        requested: Option<&Path>,
+        allow_managed: bool,
+        event_loop: &Rc<EventLoop>,
+        renderer: RendererBackend,
+    ) -> io::Result<Self> {
+        #[cfg(not(feature = "vulkan"))]
+        if renderer == RendererBackend::Vulkan {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Vulkan renderer not compiled",
+            ));
+        }
+        if renderer == RendererBackend::Vulkan
+            && let Some(path) = requested.filter(|path| !path.as_os_str().is_empty())
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_char_device()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Native Vulkan requested DRM device is unavailable",
+                ));
+            }
+        }
+        if renderer == RendererBackend::Vulkan && allow_managed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Native Vulkan managed HDR is not qualified; use SDR or GLES",
+            ));
+        }
         let session = LibseatSession::create(event_loop)
             .ok_or_else(|| io::Error::other("could not create the native seat session"))?;
-        Self::open(session, requested, allow_managed, event_loop)
+        match renderer {
+            RendererBackend::Gles => Self::open(session, requested, allow_managed, event_loop),
+            #[cfg(feature = "vulkan")]
+            RendererBackend::Vulkan => Self::open_vulkan(session, requested, event_loop),
+            #[cfg(not(feature = "vulkan"))]
+            RendererBackend::Vulkan => unreachable!("admission checked before seat open"),
+        }
     }
     pub fn open(
         session: Rc<dyn Session>,
@@ -176,9 +376,51 @@ impl NativeBackendStartup {
             Ok(device)
         })?;
         Ok(Self {
-            heads,
-            renderer,
+            heads: heads.into_iter().map(PreparedBackendHead::Egl).collect(),
+            renderer: NativeRendererOwner::Egl(renderer),
             secondary: RefCell::new(secondary.into_iter().map(Rc::new).collect()),
+            event_loop: event_loop.clone(),
+            primary,
+            selected_format,
+            automatic,
+            session,
+        })
+    }
+    #[cfg(feature = "vulkan")]
+    fn open_vulkan(
+        session: Rc<dyn Session>,
+        requested: Option<&Path>,
+        event_loop: &Rc<EventLoop>,
+    ) -> io::Result<Self> {
+        use lawn_toolkit::base::geometry::Size;
+        use smithay::backend::allocator::Fourcc;
+        let requested = requested.filter(|path| !path.as_os_str().is_empty());
+        let automatic = requested.is_none();
+        // One actual logical device and one shared FOREIGN storage authority.
+        // Never silently omit a secondary GPU in automatic selection.
+        let primary =
+            NativeBackendDevice::open(session.clone(), requested, false, event_loop.clone())?;
+        if automatic {
+            validate_vulkan_automatic_topology(&primary.path, &primary_node_paths()?)?;
+        }
+        let discovery = primary.query_outputs(&[], Fourcc::Xrgb8888 as u32, 0, false)?;
+        let first = discovery.outputs.first().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Native Vulkan requires a connected output",
+            )
+        })?;
+        let (w, h) = first.mode.size();
+        let owner = super::vulkan_native_outputs::VulkanNativeOwner::new(
+            &primary,
+            Size::new(i32::from(w), i32::from(h)),
+        )?;
+        let selected_format = discovery.format;
+        let heads = owner.prepare_heads(&primary, discovery)?;
+        Ok(Self {
+            heads: heads.into_iter().map(PreparedBackendHead::Vulkan).collect(),
+            renderer: NativeRendererOwner::Vulkan(owner),
+            secondary: RefCell::new(vec![]),
             event_loop: event_loop.clone(),
             primary,
             selected_format,
@@ -197,6 +439,21 @@ mod tests {
             .iter()
             .map(|name| Path::new("/dev/dri").join(name))
             .collect()
+    }
+    #[test]
+    fn native_vulkan_automatic_topology_requires_same_single_device() {
+        let primary = Path::new("/dev/dri/card0");
+        assert!(validate_vulkan_automatic_topology(primary, &paths(&["card0"])).is_ok());
+        assert!(validate_vulkan_automatic_topology(primary, &paths(&["card0", "card0"])).is_ok());
+        for discovered in [paths(&[]), paths(&["card1"])] {
+            let error = validate_vulkan_automatic_topology(primary, &discovered).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+            assert!(error.to_string().contains("primary DRM device disappeared"));
+        }
+        let error =
+            validate_vulkan_automatic_topology(primary, &paths(&["card0", "card1"])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("--drm-device"));
     }
     #[test]
     fn source_automatic_secondary_startup_sorted_primary_first_and_skips_failed_devices() {

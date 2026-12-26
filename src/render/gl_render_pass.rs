@@ -320,13 +320,7 @@ impl Drop for GlFramebuffer {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CaptureWriteOutcome {
-    Complete,
-    Rejected,
-    Revoked,
-    Unproven,
-}
+pub(crate) use super::capture_renderer::CaptureWriteOutcome;
 
 /// GL owns an actual imported write target until positive completion. A
 /// failed context retains its native resources (and client buffer claim) in

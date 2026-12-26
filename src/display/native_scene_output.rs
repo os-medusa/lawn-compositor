@@ -16,8 +16,8 @@ use crate::{
         page_flip_events::DrmPageFlipSource,
         scanout_controller::ScanoutController,
         scene_output_host::{
-            CompositedTarget, GbmCompositedTarget, SceneDrawCallbacks, SceneDrawSettings,
-            SceneOutputDrawHost,
+            CompositedTarget, GbmCompositedTarget, NativeFrameRenderer, SceneDrawCallbacks,
+            SceneDrawSettings, SceneOutputDrawHost,
         },
     },
     compositor::{
@@ -107,8 +107,8 @@ pub fn propose_output_overlays(
 
 /// Source runtime dependencies shared between every output of the same
 /// compositor. Each output has its own model, target and frame binding.
-pub struct SceneOutputContext {
-    pub renderer: Rc<RefCell<EglRenderer>>,
+pub struct SceneOutputContext<R: NativeFrameRenderer = EglRenderer> {
+    pub renderer: Rc<RefCell<R>>,
     pub scene: Rc<Scene>,
     pub manager: Rc<DisplayManager>,
     pub compositor: SurfaceDispatcher,
@@ -125,13 +125,13 @@ pub struct SceneOutputBinding {
 impl SceneOutputBinding {
     /// Install the source callbacks before the first modeset. The runtime is
     /// returned disabled; enable is controlled by native display transactions.
-    pub fn new<T: CompositedTarget + 'static>(
+    pub fn new<T: CompositedTarget<R> + 'static, R: NativeFrameRenderer>(
         driver: DrmOutputFrames,
         target: T,
-        context: &SceneOutputContext,
+        context: &SceneOutputContext<R>,
         model: Output,
         settings: Rc<SceneDrawSettings>,
-        mut callbacks: SceneDrawCallbacks,
+        mut callbacks: SceneDrawCallbacks<R>,
         secure_scanout: bool,
     ) -> io::Result<Self> {
         let slot = Rc::new(RefCell::<Option<Rc<OutputFrameBinding>>>::new(None));
@@ -215,14 +215,17 @@ pub struct NativeOutputTiming {
 /// Original native output after target initialization, before the shell
 /// publishes output models or DisplayRuntime installs its frame callbacks.
 /// The owned target/driver must go before the shared renderer.
-pub struct PreparedNativeSceneOutput<T: CompositedTarget + 'static> {
+pub struct PreparedNativeSceneOutput<
+    T: CompositedTarget<R> + 'static,
+    R: NativeFrameRenderer = EglRenderer,
+> {
     driver: DrmOutputFrames,
     target: T,
     pub config: NativeOutputConfig,
     pub native_hdr: NativeHdrCapability,
-    renderer: Rc<RefCell<EglRenderer>>,
+    renderer: Rc<RefCell<R>>,
 }
-impl<T: CompositedTarget + 'static> PreparedNativeSceneOutput<T> {
+impl<T: CompositedTarget<R> + 'static, R: NativeFrameRenderer> PreparedNativeSceneOutput<T, R> {
     /// Source also accepts an initialized target and acquire callback for
     /// controlled renderer tests. Native construction uses the GBM target.
     pub fn from_target(
@@ -230,7 +233,7 @@ impl<T: CompositedTarget + 'static> PreparedNativeSceneOutput<T> {
         target: T,
         config: NativeOutputConfig,
         native_hdr: NativeHdrCapability,
-        renderer: Rc<RefCell<EglRenderer>>,
+        renderer: Rc<RefCell<R>>,
     ) -> Self {
         Self {
             driver,
@@ -242,10 +245,10 @@ impl<T: CompositedTarget + 'static> PreparedNativeSceneOutput<T> {
     }
     pub fn bind(
         self,
-        context: &SceneOutputContext,
+        context: &SceneOutputContext<R>,
         model: Output,
         settings: Rc<SceneDrawSettings>,
-        callbacks: SceneDrawCallbacks,
+        callbacks: SceneDrawCallbacks<R>,
         secure_scanout: bool,
     ) -> io::Result<SceneOutputBinding> {
         if !Rc::ptr_eq(&self.renderer, &context.renderer) {

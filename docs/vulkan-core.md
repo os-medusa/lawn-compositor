@@ -60,8 +60,9 @@ private screenshot export is implied. This mode uses full repaint and a
 bounded synchronous completion wait *only for the offscreen session*; do
 not use its timings as GPU/power estimates for the native backend. A failed
 or unsupported scene operation stops the virtual session rather than exposing
-partial pixels or issuing synthetic success. Native `--renderer=vulkan`,
-secure login, and a build without `vulkan` fail explicitly before ownership;
+partial pixels or issuing synthetic success. In the initial offscreen-only tranche, native `--renderer=vulkan` was explicitly rejected.
+See [native Vulkan](vulkan-native.md) for the later native route. Secure login and
+a build without `vulkan` still fail explicitly before ownership;
 `--renderer=gles` remains the default and native GLES behavior is unchanged.
 
 ## Tests (no host/KMS)
@@ -95,10 +96,10 @@ Vulkan API 1.4.305, Khronos validation and synchronization validation):
   named entrypoint and an independent ordinary layer-shell SHM client.
 
 The software device lacks DRM physical-device identity, explicit image
-modifiers and SYNC_FD export. Native external-memory capability probes and
-strict fd ownership primitives are present, but no native Vulkan scanout
-or automatic fallback is activated. HDR, native capture and full desktop
-effects are separate implementation/qualification gates.
+modifiers and SYNC_FD export. The later [experimental native Vulkan route](vulkan-native.md)
+uses actual external-memory and KMS admission gates, not this software
+device. The initial offscreen proof above is retained and does not establish
+physical native scanout, HDR, or full desktop effects.
 
 Primary specification and actual upstream source:
 - https://docs.vulkan.org/guide/latest/extensions/external.html

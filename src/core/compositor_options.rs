@@ -68,7 +68,7 @@ impl CompositorOptions {
         );
         add(
             "renderer",
-            "Render backend: gles (default), vulkan (experimental offscreen; requires --no-drm and Vulkan build).",
+            "Render backend: gles (default), vulkan (experimental; native requires exact DRM/driver support, no DRM uses offscreen qualification).",
             "backend",
             "gles",
         );
@@ -257,22 +257,18 @@ impl CompositorOptions {
         })
     }
     /// Admission before a compositor runtime, native seat or listener exists.
-    /// The offscreen milestone must not advertise or acquire native DRM.
+    /// Native admission additionally requires the actual DRM-matched device,
+    /// modifier pool, reservation synchronization and a lit KMS route before ready.
+    /// Experimental Vulkan is never used for the privileged login session.
     pub fn validate_renderer(&self) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
         if self.renderer != RendererBackend::Vulkan {
             return Ok(());
         }
-        if !self.no_drm {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "Native DRM Vulkan rendering is not yet available; use --renderer=gles, or --no-drm --renderer=vulkan for offscreen qualification",
-            ));
-        }
         if self.login {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "Experimental offscreen Vulkan rendering cannot present a secure login screen",
+                "Experimental Vulkan rendering cannot present a secure login screen",
             ));
         }
         if !cfg!(feature = "vulkan") {
@@ -280,6 +276,19 @@ impl CompositorOptions {
                 ErrorKind::Unsupported,
                 "Vulkan renderer was not compiled; rebuild with --features vulkan",
             ));
+        }
+        if !self.no_drm && !self.drm_device.is_empty() {
+            use std::os::unix::fs::FileTypeExt;
+            // An absent requested node is rejected before acquiring a seat or
+            // constructing any session. Real admission uses the seat-loaned fd.
+            if !std::fs::metadata(&self.drm_device)
+                .is_ok_and(|meta| meta.file_type().is_char_device())
+            {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "Native Vulkan requested DRM device is unavailable",
+                ));
+            }
         }
         Ok(())
     }

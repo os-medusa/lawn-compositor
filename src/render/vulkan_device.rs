@@ -6,14 +6,23 @@
 //! The offscreen constructor is not a native DRM-device fallback.
 #![allow(unsafe_code)]
 use ash::vk;
+use lawn_toolkit::base::signal::Signal;
 use smithay::backend::vulkan::{Instance, PhysicalDevice, version::Version};
-use std::{any::Any, cell::Cell, ffi::CStr, fmt, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    ffi::CStr,
+    fmt,
+    rc::Rc,
+};
 
 #[derive(Clone, Debug)]
 pub enum VulkanError {
     Vk(vk::Result),
     Instance(String),
     Unsupported(&'static str),
+    NotReady(&'static str),
     Invalid(&'static str),
     Poisoned,
     Timeout,
@@ -24,6 +33,7 @@ impl fmt::Display for VulkanError {
             Self::Vk(error) => write!(f, "Vulkan error {error:?}"),
             Self::Instance(error) => write!(f, "Vulkan instance: {error}"),
             Self::Unsupported(reason) => write!(f, "Vulkan unsupported: {reason}"),
+            Self::NotReady(reason) => write!(f, "Vulkan not ready: {reason}"),
             Self::Invalid(reason) => write!(f, "Vulkan invalid operation: {reason}"),
             Self::Poisoned => f.write_str("Vulkan device has no trustworthy completion proof"),
             Self::Timeout => f.write_str("Vulkan submission completion timed out"),
@@ -38,6 +48,58 @@ impl From<vk::Result> for VulkanError {
 }
 pub type Result<T> = std::result::Result<T, VulkanError>;
 
+/// Exact kernel inode identity for a validated single-plane DMA-BUF. The
+/// importer rejects non-DMA-BUF descriptors before such a key can be used.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ForeignStorageKey {
+    device: u64,
+    inode: u64,
+}
+impl ForeignStorageKey {
+    pub(crate) fn from_fd(fd: std::os::fd::BorrowedFd<'_>) -> Result<Self> {
+        let stat =
+            rustix::fs::fstat(fd).map_err(|_| VulkanError::Invalid("DMA-BUF storage identity"))?;
+        if stat.st_ino == 0 {
+            return Err(VulkanError::Invalid("DMA-BUF has no storage inode"));
+        }
+        Ok(Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        })
+    }
+}
+/// Exclusive storage gate for this one native logical device and all its
+/// output renderers. Never release by frame serial or request alone; keep a
+/// claim in the actual submission through positive VkFence completion. Initial
+/// native integration must additionally exclude KMS/direct/capture access and
+/// multiple native logical devices until a shared authority spans them.
+#[derive(Default)]
+struct ForeignStorageClaims {
+    active: RefCell<HashSet<ForeignStorageKey>>,
+}
+impl ForeignStorageClaims {
+    fn acquire(self: &Rc<Self>, key: ForeignStorageKey) -> Result<ForeignStorageClaim> {
+        if !self.active.borrow_mut().insert(key) {
+            return Err(VulkanError::NotReady(
+                "foreign storage still exclusively owned",
+            ));
+        }
+        Ok(ForeignStorageClaim {
+            owner: self.clone(),
+            key,
+        })
+    }
+}
+pub(crate) struct ForeignStorageClaim {
+    owner: Rc<ForeignStorageClaims>,
+    key: ForeignStorageKey,
+}
+impl Drop for ForeignStorageClaim {
+    fn drop(&mut self) {
+        self.owner.active.borrow_mut().remove(&self.key);
+    }
+}
+
 /// One owner-thread logical device, on the selected actual physical adapter.
 /// A native callers' DRM device identity and extension checks must precede
 /// this constructor; offscreen/testing must explicitly use open_offscreen.
@@ -50,6 +112,8 @@ pub struct VulkanDevice {
     queue_family: u32,
     command_pool: vk::CommandPool,
     poisoned: Cell<bool>,
+    poisoned_signal: Signal<()>,
+    foreign_storage: Rc<ForeignStorageClaims>,
 }
 impl VulkanDevice {
     pub fn enumerate() -> Result<Vec<PhysicalDevice>> {
@@ -151,7 +215,18 @@ impl VulkanDevice {
             queue_family,
             command_pool,
             poisoned: Cell::new(false),
+            poisoned_signal: Signal::default(),
+            foreign_storage: Rc::new(ForeignStorageClaims::default()),
         }))
+    }
+    pub(crate) fn claim_foreign_storage(
+        &self,
+        key: ForeignStorageKey,
+    ) -> Result<ForeignStorageClaim> {
+        if self.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        self.foreign_storage.acquire(key)
     }
     pub fn physical(&self) -> &PhysicalDevice {
         &self.physical
@@ -178,7 +253,23 @@ impl VulkanDevice {
         self.poisoned.get()
     }
     pub fn poison(&self) {
-        self.poisoned.set(true);
+        if !self.poisoned.replace(true) {
+            self.poisoned_signal.emit(());
+        }
+    }
+    pub(crate) fn poisoned_signal(&self) -> &Signal<()> {
+        &self.poisoned_signal
+    }
+    /// Record real VkResult failures at the boundary where they occur.
+    /// In particular a failed allocation or command setup can report device
+    /// loss before queue_submit2; subsequent frames must not reuse it.
+    pub(crate) fn check_vk<T>(&self, result: std::result::Result<T, vk::Result>) -> Result<T> {
+        result.map_err(|error| {
+            if error == vk::Result::ERROR_DEVICE_LOST {
+                self.poison();
+            }
+            VulkanError::Vk(error)
+        })
     }
     pub fn find_memory_type(
         &self,
@@ -204,7 +295,8 @@ impl VulkanDevice {
             .command_pool(self.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let handle = unsafe { self.device.allocate_command_buffers(&allocate) }?
+        let handle = self
+            .check_vk(unsafe { self.device.allocate_command_buffers(&allocate) })?
             .into_iter()
             .next()
             .ok_or(VulkanError::Invalid("no command buffer allocated"))?;
@@ -214,7 +306,7 @@ impl VulkanDevice {
         };
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe { self.device.begin_command_buffer(handle, &begin) }?;
+        self.check_vk(unsafe { self.device.begin_command_buffer(handle, &begin) })?;
         Ok(command)
     }
 }
@@ -237,6 +329,9 @@ pub(crate) struct VulkanCommand {
     handle: vk::CommandBuffer,
 }
 impl VulkanCommand {
+    pub(crate) fn device(&self) -> &Rc<VulkanDevice> {
+        &self.owner
+    }
     pub(crate) fn handle(&self) -> vk::CommandBuffer {
         self.handle
     }
@@ -264,8 +359,11 @@ impl VulkanCommand {
             return Err(VulkanError::Poisoned);
         }
         let device = self.owner.device();
-        unsafe { device.end_command_buffer(self.handle) }?;
-        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+        self.owner
+            .check_vk(unsafe { device.end_command_buffer(self.handle) })?;
+        let fence = self
+            .owner
+            .check_vk(unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) })?;
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(self.handle)];
         let info = [vk::SubmitInfo2::default()
             .wait_semaphore_infos(waits)
@@ -369,5 +467,75 @@ impl Drop for VulkanSubmission {
                 std::mem::forget(retained);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod foreign_storage_tests {
+    use super::*;
+    #[test]
+    fn actual_vulkan_observed_device_loss_blocks_subsequent_command_setup() {
+        let device = VulkanDevice::open_offscreen().expect("real Vulkan ICD required");
+        // Inject the actual VkResult at the common checked boundary; this
+        // intentionally does not damage, reset or hang a live device.
+        let allocation_error = device.check_vk::<()>(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+        assert!(matches!(
+            allocation_error,
+            Err(VulkanError::Vk(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+        ));
+        assert!(!device.is_poisoned());
+        let lost = device.check_vk::<()>(Err(vk::Result::ERROR_DEVICE_LOST));
+        assert!(matches!(
+            lost,
+            Err(VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST))
+        ));
+        assert!(device.is_poisoned());
+        assert!(matches!(device.command(), Err(VulkanError::Poisoned)));
+        assert!(matches!(
+            device.claim_foreign_storage(ForeignStorageKey {
+                device: 3,
+                inode: 8
+            }),
+            Err(VulkanError::Poisoned)
+        ));
+    }
+    #[test]
+    fn descriptor_alias_identity_is_kernel_storage_not_raw_fd_number() {
+        use std::os::fd::AsFd;
+        // Actual inode identity test only, not fake DMA-BUF import: the
+        // production importer rejects memfd at strict sync_file ioctl.
+        let fd = rustix::fs::memfd_create("native-storage-key", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let dup = fd.try_clone().unwrap();
+        let different =
+            rustix::fs::memfd_create("native-storage-key", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
+        assert_eq!(key, ForeignStorageKey::from_fd(dup.as_fd()).unwrap());
+        assert_ne!(key, ForeignStorageKey::from_fd(different.as_fd()).unwrap());
+    }
+    #[test]
+    fn exclusive_storage_claim_survives_independent_owner_and_retires_exactly() {
+        let claims = Rc::new(ForeignStorageClaims::default());
+        let key = ForeignStorageKey {
+            device: 3,
+            inode: 7,
+        };
+        let alias = ForeignStorageKey {
+            device: 3,
+            inode: 7,
+        };
+        let independent = ForeignStorageKey {
+            device: 3,
+            inode: 8,
+        };
+        let actual_submission = Rc::new(claims.acquire(key).unwrap());
+        let recording_owner = actual_submission.clone();
+        assert!(claims.acquire(alias).is_err());
+        assert!(claims.acquire(independent).is_ok());
+        drop(recording_owner);
+        assert!(claims.acquire(alias).is_err());
+        drop(actual_submission);
+        assert!(claims.acquire(alias).is_ok());
     }
 }

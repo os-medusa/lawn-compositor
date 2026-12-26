@@ -36,3 +36,11 @@ pub mod renderer_bo;
 pub mod scanout_controller;
 pub mod scene_output_host;
 pub mod submitted_frame;
+
+#[cfg(feature = "vulkan")]
+pub mod vulkan_composited_target;
+#[cfg(feature = "vulkan")]
+pub mod vulkan_scanout;
+
+#[cfg(feature = "vulkan")]
+pub mod vulkan_native_outputs;

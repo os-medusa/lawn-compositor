@@ -60,10 +60,13 @@ impl PreparedSample {
     pub fn acquire(&self) -> &SyncFence {
         &self.acquire
     }
+    pub fn attributes(&self) -> &DmaBufAttributes {
+        self.imported.attributes()
+    }
 }
 impl Drop for PreparedSample {
     fn drop(&mut self) {
-        // The last retained image is gone and every asynchronous EGL reader
+        // The last retained image is gone and every asynchronous GPU reader
         // has released its independent reference *after* completion proof.
         if let Some(storage) = self.storage.take() {
             storage.complete(SyncFence::default());

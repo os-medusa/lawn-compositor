@@ -7,7 +7,8 @@
 // deliberately do not call this until the complete native shell can use it.
 use crate::{
     backend::{
-        drm::scene_output_host::SceneDrawCallbacks, session::session::Session as NativeSeat,
+        drm::scene_output_host::{NativeFrameRenderer, SceneDrawCallbacks},
+        session::session::Session as NativeSeat,
     },
     compositor::{
         fence_watch::SurfaceDispatcher,
@@ -24,7 +25,7 @@ use crate::{
         seat::Seat,
         seat_observer::{SeatObserver, SeatObserverId},
     },
-    render::{egl_renderer::EglRenderer, renderer::Renderer},
+    render::{capture_renderer::CaptureRenderer, egl_renderer::EglRenderer, renderer::Renderer},
     scene::{
         node::{Content, NodeRef, NodeView},
         scene::Scene,
@@ -625,13 +626,16 @@ impl CaptureRuntime {
             Composited::WithoutCursor
         }
     }
-    fn paint_cursor(&self, renderer: &mut EglRenderer) {
+    fn paint_cursor(&self, renderer: &mut dyn Renderer) {
         self.layers.client_cursors.with(|n| n.render(renderer));
         if let Some(cursor) = &self.cursor {
             cursor.paint_for_capture(renderer);
         }
     }
     pub fn render_pending(&self, renderer: &mut EglRenderer) {
+        self.render_pending_for(renderer);
+    }
+    fn render_pending_for<R: CaptureRenderer>(&self, renderer: &mut R) {
         if !self.allowed() {
             return;
         }
@@ -655,8 +659,8 @@ impl CaptureRuntime {
             self.manager.fail_pending();
             return;
         }
-        let mut cursors = |r: &mut EglRenderer| self.paint_cursor(r);
-        let mut scene = |r: &mut EglRenderer, with_cursor: bool| {
+        let mut cursors = |r: &mut R| self.paint_cursor(r);
+        let mut scene = |r: &mut R, with_cursor: bool| {
             r.clear(self.scene.background());
             self.layers.surface.with(|n| n.render_for_capture(r));
             for layer in [
@@ -670,7 +674,7 @@ impl CaptureRuntime {
                 self.paint_cursor(r);
             }
         };
-        self.manager.render_pending(
+        self.manager.render_pending_for(
             renderer,
             &mut Painters {
                 scene: &mut scene,
@@ -683,7 +687,13 @@ impl CaptureRuntime {
     }
     /// Apply to the actual native SceneDrawCallbacks factory, before
     /// NativeBackendSession::bind creates the initial and hotplug targets.
-    pub fn draw_callbacks(&self, mut callbacks: SceneDrawCallbacks) -> SceneDrawCallbacks {
+    pub fn draw_callbacks(&self, callbacks: SceneDrawCallbacks) -> SceneDrawCallbacks {
+        self.draw_callbacks_for(callbacks)
+    }
+    pub(crate) fn draw_callbacks_for<R: NativeFrameRenderer + CaptureRenderer>(
+        &self,
+        mut callbacks: SceneDrawCallbacks<R>,
+    ) -> SceneDrawCallbacks<R> {
         let weak = self.this.clone();
         let prior = callbacks.capture_pending.take();
         callbacks.capture_pending = Some(Rc::new(move |output| {
@@ -699,7 +709,7 @@ impl CaptureRuntime {
                 prior(renderer);
             }
             if let Some(owner) = weak.upgrade() {
-                owner.render_pending(renderer);
+                owner.render_pending_for(renderer);
             }
         }));
         callbacks
@@ -744,7 +754,10 @@ impl CaptureRuntime {
         self.outputs_repaint.replace(repaint);
     }
     pub fn set_renderer(&self, renderer: Option<&EglRenderer>) {
-        self.manager.set_renderer(renderer);
+        self.set_renderer_for(renderer);
+    }
+    pub(crate) fn set_renderer_for<R: CaptureRenderer>(&self, renderer: Option<&R>) {
+        self.manager.set_renderer_for(renderer);
     }
     pub fn shutdown(&self) {
         if self.stopped.replace(true) {

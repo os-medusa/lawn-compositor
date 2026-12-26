@@ -14,7 +14,7 @@ use super::{
     dmabuf::DmaBufAttributes,
     sync_fence::{FenceStatus, SyncFence},
     vulkan_device::VulkanDevice,
-    vulkan_dmabuf::InteropError,
+    vulkan_dmabuf::{InteropError, checked_native_vk},
 };
 use ash::vk;
 use std::{
@@ -187,6 +187,37 @@ fn export_reservation(fd: BorrowedFd<'_>, access: ReservationAccess) -> Result<S
     Ok(SyncFence::new(owned_sync_fd(args.fd)?))
 }
 
+/// Native startup qualification on a freshly allocated, unpublished
+/// compositor-owned output image only. Exercise both actual Linux DMA-BUF
+/// reservation ioctls with its genuine already-signaled WRITE dependency.
+/// This proves kernel bridge support, not image contents or a Vulkan
+/// submission. Never use this helper on a client's buffer, a live scanout
+/// slot or an allocation with any outstanding access.
+pub(crate) fn preflight_owned_reservation(attrs: &DmaBufAttributes) -> Result<()> {
+    if attrs.plane_count() == 0 {
+        return Err(InteropError::Invalid("DMA-BUF has no planes"));
+    }
+    for plane in attrs.planes() {
+        let proof = export_reservation(plane.fd, ReservationAccess::Write)?;
+        let fd = proof
+            .fd()
+            .ok_or(InteropError::Invalid("missing native reservation proof"))?;
+        if native_sync_status(fd)? != FenceStatus::Signaled {
+            return Err(InteropError::Invalid(
+                "new output allocation has outstanding reservation access",
+            ));
+        }
+        let mut args = DmaBufSyncFile {
+            flags: ReservationAccess::Write.flags(),
+            fd: fd.as_raw_fd(),
+        };
+        // Import the same positively completed native reservation. The
+        // probe owns this fresh allocation and introduces no GPU access.
+        ioctl(plane.fd, IMPORT_SYNC_FILE, &mut args)?;
+    }
+    Ok(())
+}
+
 /// Validate the actual FD kind before passing it to Vulkan's external-memory
 /// property query. Regular files may satisfy lseek/size yet are not dma-bufs.
 /// On kernels without a working export_sync_file ioctl this experimental
@@ -303,11 +334,11 @@ pub fn prepare_waits(
         }
         let duplicate = fd.try_clone_to_owned()?;
         // SAFETY: create ordinary binary semaphore, default type; no timeline.
-        let raw = unsafe {
+        let raw = checked_native_vk(device, unsafe {
             device
                 .device()
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-        }?;
+        })?;
         let semaphore = BinarySemaphore {
             device: device.clone(),
             raw,
@@ -322,7 +353,7 @@ pub fn prepare_waits(
         // SAFETY: real sync_file, a fresh binary semaphore unused by queues,
         // temporary import as required for SYNC_FD. Successful import consumes
         // the duplicated fd; the original SyncFence remains the caller's.
-        unsafe { extension.import_semaphore_fd(&info) }?;
+        checked_native_vk(device, unsafe { extension.import_semaphore_fd(&info) })?;
         let _ = duplicate.into_raw_fd();
         result.push(Rc::new(AcquireSemaphore(semaphore)));
     }
@@ -341,7 +372,9 @@ impl CompletionSemaphore {
         let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FD);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
         // SAFETY: fresh binary semaphore with checked SYNC_FD export capability.
-        let raw = unsafe { device.device().create_semaphore(&info, None) }?;
+        let raw = checked_native_vk(device, unsafe {
+            device.device().create_semaphore(&info, None)
+        })?;
         Ok(Rc::new(Self {
             inner: BinarySemaphore {
                 device: device.clone(),
@@ -384,15 +417,9 @@ impl CompletionSemaphore {
             .semaphore(self.inner.raw)
             .handle_type(SYNC_FD);
         // SAFETY: caller proves valid submitted signal and exclusive ownership.
-        let raw = match unsafe { extension.get_semaphore_fd(&info) } {
-            Ok(raw) => raw,
-            Err(error) => {
-                if error == vk::Result::ERROR_DEVICE_LOST {
-                    self.inner.device.poison();
-                }
-                return Err(error.into());
-            }
-        };
+        let raw = checked_native_vk(&self.inner.device, unsafe {
+            extension.get_semaphore_fd(&info)
+        })?;
         if raw == -1 {
             return Ok(ExportedCompletion {
                 proof: CompletionProof::AlreadySignaled,
@@ -464,6 +491,7 @@ mod tests {
             }],
         );
         assert!(reservation_dependencies(&attrs, ReservationAccess::Read).is_err());
+        assert!(preflight_owned_reservation(&attrs).is_err());
     }
     #[test]
     fn failed_second_plane_never_produces_empty_success() {

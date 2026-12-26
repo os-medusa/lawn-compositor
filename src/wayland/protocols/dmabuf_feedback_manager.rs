@@ -41,21 +41,29 @@ fn blocked(format: u32, modifier: u64) -> bool {
     matches!(modifier,0x0100_0000_0000_0004..=0x0100_0000_0000_0008|0x0100_0000_0000_000a..=0x0100_0000_0000_000c)
         || (format == u32::from_le_bytes(*b"YV12") && modifier == 0x0500_0000_0000_0001)
 }
-fn indexed(formats: &DmaBufFormats) -> (IndexedFormats, Vec<u8>) {
+fn indexed(formats: &DmaBufFormats, implicit: bool) -> (IndexedFormats, Vec<u8>) {
     let mut result = IndexedFormats::new();
     let mut table = Vec::new();
     for (&format, modifiers) in formats {
-        let entries = result.entry(format).or_default();
-        for modifier in std::iter::once(IMPLICIT_MODIFIER).chain(
+        let mut entries = Vec::new();
+        for modifier in implicit.then_some(IMPLICIT_MODIFIER).into_iter().chain(
             modifiers
                 .iter()
                 .copied()
                 .filter(|&m| m != IMPLICIT_MODIFIER && !blocked(format, m)),
         ) {
+            if entries.iter().any(|&(_, existing)| existing == modifier) {
+                continue;
+            }
             entries.push((table.len() / 16, modifier));
             table.extend_from_slice(&format.to_ne_bytes());
             table.extend_from_slice(&0u32.to_ne_bytes());
             table.extend_from_slice(&modifier.to_ne_bytes());
+        }
+        // An explicit-only backend may have no remaining modifier after
+        // applying the source block list. Do not advertise an empty format.
+        if !entries.is_empty() {
+            result.insert(format, entries);
         }
     }
     (result, table)
@@ -96,8 +104,13 @@ fn scanout_indices(formats: &IndexedFormats, planes: &DmaBufFormats) -> Vec<u16>
         let Some(plane) = planes.get(&format) else {
             continue;
         };
-        if entries.len() == 1 || plane.is_empty() {
-            indices.push(entries[0].0 as u16);
+        if plane.is_empty() || entries.iter().all(|(_, m)| *m == IMPLICIT_MODIFIER) {
+            // Preserve the original implicit fallback only if that exact
+            // modifier is advertised. A sole explicit modifier is not a
+            // substitute for a different/unknown primary-plane layout.
+            if let Some((index, _)) = entries.iter().find(|(_, m)| *m == IMPLICIT_MODIFIER) {
+                indices.push(*index as u16);
+            }
         } else {
             indices.extend(
                 entries
@@ -113,6 +126,7 @@ pub struct DmaBufFeedbackManager {
     device: Rc<RefCell<dyn DmaBufDevice>>,
     dispatcher: SurfaceDispatcher,
     formats: IndexedFormats,
+    implicit: bool,
     table: Option<(File, u32)>,
     main_device: libc::dev_t,
     scanout_device: libc::dev_t,
@@ -126,15 +140,16 @@ impl DmaBufFeedbackManager {
         device: Rc<RefCell<dyn DmaBufDevice>>,
         dispatcher: SurfaceDispatcher,
     ) -> Option<Rc<Self>> {
-        let (formats, main_device, scanout_device) = {
+        let (formats, main_device, scanout_device, implicit) = {
             let dev = device.try_borrow().ok()?;
             (
                 dev.dma_buf_formats().clone(),
                 dev.dma_buf_main_device(),
                 dev.dma_buf_scanout_device(),
+                dev.supports_implicit_modifier(),
             )
         };
-        let (formats, table_bytes) = indexed(&formats);
+        let (formats, table_bytes) = indexed(&formats, implicit);
         if formats.is_empty() {
             return None;
         }
@@ -159,6 +174,7 @@ impl DmaBufFeedbackManager {
             device,
             dispatcher,
             formats,
+            implicit,
             table,
             main_device,
             scanout_device: if scanout_device == 0 {
@@ -178,12 +194,28 @@ impl DmaBufFeedbackManager {
     pub fn is_format_supported(&self, format: u32) -> bool {
         self.formats.contains_key(&format)
     }
+    pub(crate) fn is_format_modifier_supported(&self, format: u32, modifier: u64) -> bool {
+        self.formats
+            .get(&format)
+            .is_some_and(|entries| entries.iter().any(|&(_, candidate)| candidate == modifier))
+    }
+    pub(crate) fn supports_implicit_modifier(&self) -> bool {
+        self.implicit
+    }
     pub(crate) fn device(&self) -> &Rc<RefCell<dyn DmaBufDevice>> {
         &self.device
     }
     pub(crate) fn send_formats_and_modifiers(&self, resource: &dmabuf::ZwpLinuxDmabufV1) {
         for (&format, entries) in &self.formats {
-            resource.format(format);
+            // Versions 1/2 have no way to advertise an explicit layout;
+            // emitting a legacy format would mislead such a client. Version
+            // 3 receives the actual modifier events instead.
+            if entries
+                .iter()
+                .any(|&(_, modifier)| modifier == IMPLICIT_MODIFIER)
+            {
+                resource.format(format);
+            }
             if resource.version() >= 3 {
                 for &(_, modifier) in entries {
                     resource.modifier(format, (modifier >> 32) as u32, modifier as u32);
@@ -448,5 +480,50 @@ impl SurfaceObserver for SurfaceFeedback {
     }
     fn on_surface_destroying(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) {
         self.detach(tree);
+    }
+}
+
+#[cfg(test)]
+mod explicit_modifier_tests {
+    use super::*;
+    #[test]
+    fn explicit_index_contains_only_actual_unblocked_pairs_without_duplicates() {
+        let rgb = u32::from_le_bytes(*b"XR24");
+        let yuv = u32::from_le_bytes(*b"YV12");
+        let (formats, table) = indexed(
+            &DmaBufFormats::from([
+                (
+                    rgb,
+                    vec![17, 17, IMPLICIT_MODIFIER, 0x0100_0000_0000_0004, 18],
+                ),
+                (yuv, vec![0x0500_0000_0000_0001]),
+            ]),
+            false,
+        );
+        assert_eq!(
+            formats,
+            IndexedFormats::from([(rgb, vec![(0, 17), (1, 18)])])
+        );
+        assert_eq!(table.len(), 32);
+        assert_eq!(u64::from_ne_bytes(table[8..16].try_into().unwrap()), 17);
+        assert_eq!(u64::from_ne_bytes(table[24..32].try_into().unwrap()), 18);
+    }
+    #[test]
+    fn sole_explicit_modifier_cannot_be_used_for_an_unknown_or_different_kms_layout() {
+        let rgb = u32::from_le_bytes(*b"XR24");
+        let (formats, table) = indexed(&DmaBufFormats::from([(rgb, vec![17])]), false);
+        assert_eq!(table.len(), 16);
+        assert!(scanout_indices(&formats, &DmaBufFormats::from([(rgb, vec![])])).is_empty());
+        assert!(scanout_indices(&formats, &DmaBufFormats::from([(rgb, vec![18])])).is_empty());
+        assert_eq!(
+            scanout_indices(&formats, &DmaBufFormats::from([(rgb, vec![17])])),
+            [0]
+        );
+        // The original GLES-only implicit fallback is retained.
+        let (legacy, _) = indexed(&DmaBufFormats::from([(rgb, vec![])]), true);
+        assert_eq!(
+            scanout_indices(&legacy, &DmaBufFormats::from([(rgb, vec![])])),
+            [0]
+        );
     }
 }

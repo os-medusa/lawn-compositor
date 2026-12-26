@@ -28,11 +28,72 @@ OFFSETS = [
     ("float", "uSwizzle", "", 596),
     ("float", "uHasAlpha", "", 600),
 ]
+CROSSFADE_OFFSETS = OFFSETS[:9] + [
+    ("vec4", "uFromTransform", "", 576),
+    ("vec4", "uToTransform", "", 592),
+    ("vec4", "uFromBounds", "", 608),
+    ("vec4", "uToBounds", "", 624),
+    ("vec4", "uFlags", "", 640),
+    ("float", "uBlend", "", 656),
+    ("float", "uAlpha", "", 660),
+]
+BLUR_OFFSETS = [
+    ("vec2", "uStep", "", 0),
+    ("float", "uCenterWeight", "", 8),
+    ("int", "uTapCount", "", 12),
+    ("vec4", "uClamp", "", 16),
+    ("vec2", "uTaps", "[15]", 32),
+]
+MASK_OFFSETS = OFFSETS[:9] + [
+    ("vec4", "uSampleRect", "", 576),
+    ("vec2", "uSize", "", 592),
+    ("float", "uRadius", "", 600),
+    ("float", "uOpacity", "", 604),
+    ("vec4", "uClamp", "", 608),
+    ("float", "uHasShape", "", 624),
+    ("float", "uFillMode", "", 628),
+    ("vec4", "uFillTint", "", 640),
+    ("vec4", "uFillColor", "", 656),
+    ("int", "uAuraCount", "", 672),
+    ("float", "uAuraSpread", "", 676),
+    ("vec4", "uAuraRects", "[24]", 688),
+    ("vec2", "uAuraParams", "[24]", 1072),
+]
+GLASS_OFFSETS = OFFSETS[:9] + [
+    ("vec4", "uSampleRect", "", 576),
+    ("vec2", "uSampleLimit", "", 592),
+    ("vec2", "uSize", "", 600),
+    ("vec2", "uCoverage", "", 608),
+    ("vec2", "uBackdropSize", "", 616),
+    ("float", "uRadius", "", 624),
+    ("float", "uBevel", "", 628),
+    ("float", "uDepth", "", 632),
+    ("float", "uEta", "", 636),
+    ("float", "uProfile", "", 640),
+    ("float", "uDisplacement", "", 644),
+    ("float", "uChroma", "", 648),
+    ("vec3", "uLight", "", 656),
+    ("vec3", "uSpecular", "", 672),
+    ("vec2", "uAmbient", "", 688),
+    ("float", "uSaturation", "", 696),
+    ("vec2", "uRim", "", 704),
+    ("float", "uRimReflects", "", 712),
+    ("float", "uOpacity", "", 716),
+    ("vec4", "uTint", "", 720),
+    ("vec4", "uLens", "", 736),
+    ("float", "uHasShape", "", 752),
+]
 VERSION = "#version 450\n"
-BLOCK = "layout(std140, set=0, binding=0) uniform DrawUniforms {\n" + "".join(
-    f"    layout(offset={offset}) {kind} {name}{array};\n"
-    for kind, name, array, offset in OFFSETS
-) + "};\n"
+
+
+def uniform_block(name, offsets):
+    return f"layout(std140, set=0, binding=0) uniform {name} {{\n" + "".join(
+        f"    layout(offset={offset}) {kind} {member}{array};\n"
+        for kind, member, array, offset in offsets
+    ) + "};\n"
+
+
+BLOCK = uniform_block("DrawUniforms", OFFSETS)
 UNIFORM = re.compile(r"^uniform\s+(?:highp\s+)?(\w+)\s+(\w+)(\[\d+\])?;\s*$", re.M)
 
 
@@ -115,6 +176,69 @@ def fragment(textured):
     return source
 
 
+def crossfade_fragment():
+    body = ordinary_branch(read("crossfade_fragment_shader.glsl"))
+    body = remove_uniforms(body, [
+        ("sampler2D", "uFromTexture", ""), ("sampler2D", "uToTexture", ""),
+        *((kind, name, array) for kind, name, array, _ in CROSSFADE_OFFSETS[9:]),
+    ])
+    body = body.replace("varying vec2 vTexCoord;", "layout(location=0) in vec2 vTexCoord;")
+    source = (
+        VERSION + uniform_block("CrossfadeUniforms", CROSSFADE_OFFSETS)
+        + "layout(set=0, binding=1) uniform sampler2D uFromTexture;\n"
+        + "layout(set=0, binding=2) uniform sampler2D uToTexture;\n"
+        + "layout(location=0) out vec4 fragmentColor;\n"
+        + clip_math() + body + read("clipped_main.glsl")
+    )
+    return source.replace("texture2D(", "texture(").replace("gl_FragColor", "fragmentColor")
+
+
+def blur_fragment():
+    body = read("blur_fragment_shader.glsl")
+    precision = read("clipped_precision.glsl")
+    if not body.startswith(precision):
+        raise ValueError("canonical blur precision adapter changed")
+    body = remove_uniforms(body[len(precision):], [
+        ("sampler2D", "uTexture", ""),
+        *((kind, name, array) for kind, name, array, _ in BLUR_OFFSETS),
+    ])
+    body = body.replace("varying vec2 vTexCoord;", "layout(location=0) in vec2 vTexCoord;")
+    # The shader receives image-native UV and clamp values. It is independent
+    # of GLES framebuffer texture orientation because passes own those values.
+    source = (
+        VERSION + uniform_block("BlurUniforms", BLUR_OFFSETS)
+        + "layout(set=0, binding=1) uniform sampler2D uTexture;\n"
+        + "layout(location=0) out vec4 fragmentColor;\n" + body
+    )
+    return source.replace("texture2D(", "texture(").replace("gl_FragColor", "fragmentColor")
+
+
+def backdrop_fragment(glass):
+    source_name = "glass_fragment_shader.glsl" if glass else "blur_mask_fragment_shader.glsl"
+    name, offsets = ("GlassUniforms", GLASS_OFFSETS) if glass else ("MaskUniforms", MASK_OFFSETS)
+    body = remove_uniforms(read(source_name), [
+        ("sampler2D", "uTexture", ""), ("sampler2D", "uShape", ""),
+        *((kind, member, array) for kind, member, array, _ in offsets[9:]),
+    ])
+    body = body.replace("varying vec2 vTexCoord;", "layout(location=0) in vec2 vTexCoord;")
+    # Canonical GLES samples a bottom-origin framebuffer capture. The Vulkan
+    # image contract is top-left. Replace exactly that capture read, not the
+    # independent shape UV or the lens/coverage math. Host uClamp (mask) is
+    # already expressed in top-left captured image coordinates.
+    old = "vec2(uv.x, 1.0 - uv.y)"
+    if body.count(old) != 1:
+        raise ValueError("canonical backdrop orientation expression changed")
+    body = body.replace(old, "uv")
+    source = (
+        VERSION + uniform_block(name, offsets)
+        + "layout(set=0, binding=1) uniform sampler2D uTexture;\n"
+        + "layout(set=0, binding=2) uniform sampler2D uShape;\n"
+        + "layout(location=0) out vec4 fragmentColor;\n"
+        + clip_math() + body + read("clipped_main.glsl")
+    )
+    return source.replace("texture2D(", "texture(").replace("gl_FragColor", "fragmentColor")
+
+
 def call(tool, *args):
     executable = os.environ.get(tool.upper().replace("-", "_"), tool)
     return subprocess.check_output([executable, *map(str, args)], text=True)
@@ -129,26 +253,42 @@ def verify(path, name):
     if "OpCapability Shader" not in asm:
         raise ValueError(f"{name}: not a graphics shader")
     if name.endswith("_frag"):
-        for index, (_, member, _, offset) in enumerate(OFFSETS):
-            assert re.search(rf'OpMemberName %DrawUniforms {index} "{member}"', asm), (name, member)
-            assert re.search(rf'OpMemberDecorate %DrawUniforms {index} Offset {offset}\b', asm), (name, offset)
-        # Each array member needs its own std140 array type and stride.
-        block = re.search(r"%DrawUniforms = OpTypeStruct (.+)", asm)
+        if name == "crossfade_frag":
+            block_name, offsets = "CrossfadeUniforms", CROSSFADE_OFFSETS
+            samplers = {"uFromTexture": 1, "uToTexture": 2}
+        elif name == "blur_frag":
+            block_name, offsets = "BlurUniforms", BLUR_OFFSETS
+            samplers = {"uTexture": 1}
+        elif name == "mask_frag":
+            block_name, offsets = "MaskUniforms", MASK_OFFSETS
+            samplers = {"uTexture": 1, "uShape": 2}
+        elif name == "glass_frag":
+            block_name, offsets = "GlassUniforms", GLASS_OFFSETS
+            samplers = {"uTexture": 1, "uShape": 2}
+        else:
+            block_name, offsets = "DrawUniforms", OFFSETS
+            samplers = {"uTexture": 1} if name.startswith("texture") else {}
+        for index, (_, member, _, offset) in enumerate(offsets):
+            assert re.search(rf'OpMemberName %{block_name} {index} "{member}"', asm), (name, member)
+            assert re.search(rf'OpMemberDecorate %{block_name} {index} Offset {offset}\b', asm), (name, offset)
+        block = re.search(rf"%{block_name} = OpTypeStruct (.+)", asm)
         assert block
         members = block.group(1).split()
-        for index in (7, 8):
-            array_type = re.escape(members[index])
-            assert re.search(rf"OpDecorate {array_type} ArrayStride 16\b", asm)
-            assert re.search(rf"{array_type} = OpTypeArray %\w+ %\w+", asm)
+        for index, (_, _, array, _) in enumerate(offsets):
+            if array:
+                array_type = re.escape(members[index])
+                assert re.search(rf"OpDecorate {array_type} ArrayStride 16\b", asm)
+                assert re.search(rf"{array_type} = OpTypeArray %\w+ %\w+", asm)
         assert re.search(r'OpDecorate %\w+ DescriptorSet 0\b', asm)
         assert re.search(r'OpDecorate %\w+ Binding 0\b', asm)
         assert 'OpDecorate %fragmentColor Location 0' in asm
-        if name.startswith("texture"):
-            assert "OpDecorate %uTexture Binding 1" in asm
-            assert "OpDecorate %uTexture DescriptorSet 0" in asm
+        for sampler, binding in samplers.items():
+            assert f"OpDecorate %{sampler} Binding {binding}" in asm
+            assert f"OpDecorate %{sampler} DescriptorSet 0" in asm
+        reflected_bindings = set(map(int, re.findall(r"OpDecorate %\w+ Binding (\d+)\b", asm)))
+        assert reflected_bindings == {0, *samplers.values()}
+        if samplers:
             assert "OpDecorate %vTexCoord Location 0" in asm
-        else:
-            assert " Binding 1" not in asm
         assert re.search(r'OpExecutionMode %\w+ OriginUpperLeft', asm)
     else:
         assert "OpDecorate %aPosition Location 0" in asm
@@ -183,7 +323,9 @@ def main():
     modes.add_argument("--validate-existing", action="store_true")
     args = parser.parse_args()
     shaders = {"color_vert": vertex(False), "color_frag": fragment(False),
-               "texture_vert": vertex(True), "texture_frag": fragment(True)}
+               "texture_vert": vertex(True), "texture_frag": fragment(True),
+               "crossfade_frag": crossfade_fragment(), "blur_frag": blur_fragment(),
+               "mask_frag": backdrop_fragment(False), "glass_frag": backdrop_fragment(True)}
     with tempfile.TemporaryDirectory(prefix="lawn-vulkan-shaders-") as directory:
         tmp = Path(directory)
         for name, source in shaders.items():

@@ -38,6 +38,13 @@ pub struct NativeSessionContext {
     pub input_backend: Option<Rc<LibinputBackend>>,
     pub scene_sync: Option<Rc<SceneSync>>,
 }
+#[cfg(feature = "vulkan")]
+struct NativeVulkanLifetime {
+    coordinator: Weak<crate::backend::drm::vulkan_composited_target::VulkanPoolCoordinator>,
+    event_loop: Weak<lawn_toolkit::base::event_loop::EventLoop>,
+    _terminal: Subscription,
+}
+
 pub struct NativeSessionRuntime {
     pub outputs: Rc<NativeInitialOutputs>,
     pub outputs_invalidated: Signal<()>,
@@ -49,7 +56,10 @@ pub struct NativeSessionRuntime {
     subscriptions: RefCell<Vec<Subscription>>,
     head_subscriptions: RefCell<Vec<Subscription>>,
     capture_owner: RefCell<Option<Weak<crate::core::capture_runtime::CaptureRuntime>>>,
+    #[cfg(feature = "vulkan")]
+    native_vulkan: RefCell<Option<NativeVulkanLifetime>>,
     stopped: Cell<bool>,
+    terminal_pending: Cell<bool>,
 }
 impl NativeSessionRuntime {
     pub fn attach(
@@ -84,7 +94,10 @@ impl NativeSessionRuntime {
             subscriptions: RefCell::default(),
             head_subscriptions: RefCell::default(),
             capture_owner: Default::default(),
+            #[cfg(feature = "vulkan")]
+            native_vulkan: RefCell::default(),
             stopped: Cell::new(false),
+            terminal_pending: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
         this.context
@@ -139,10 +152,63 @@ impl NativeSessionRuntime {
         }
         this
     }
+    #[cfg(feature = "vulkan")]
+    fn attach_native_vulkan_lifetime(
+        self: &Rc<Self>,
+        owner: &crate::backend::drm::vulkan_native_outputs::VulkanNativeOwner,
+        event_loop: &Rc<lawn_toolkit::base::event_loop::EventLoop>,
+    ) -> io::Result<()> {
+        if !self.context.seat.is_active()
+            || self.is_stopped()
+            || owner.coordinator.fatal_error().is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "native Vulkan seat became inactive during initialization",
+            ));
+        }
+        let weak = Rc::downgrade(self);
+        let loop_weak = Rc::downgrade(event_loop);
+        let terminal = owner.coordinator.terminal().connect(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            if this.stopped.get() || this.terminal_pending.replace(true) {
+                return;
+            }
+            // A Wayland DMA-BUF import or candidate configuration can
+            // discover terminal device loss while renderer/driver borrows
+            // are live. Revoke logical authority and old topology receipts
+            // NOW; do not directly acquire any output/renderer lock here.
+            this.topology_epoch
+                .set(this.topology_epoch.get().wrapping_add(1));
+            this.context.session.withdraw_terminal_renderer_authority();
+            // Effective seat/epoch checks reject authentication, capture and
+            // supervised shell immediately. Notify observers and retire the
+            // actual output owners only after the borrowed issuer unwinds.
+            if let Some(event_loop) = loop_weak.upgrade() {
+                let weak = Rc::downgrade(&this);
+                event_loop.post(move |loop_| {
+                    if let Some(this) = weak.upgrade() {
+                        this.stop();
+                        this.invalidate_capture_outputs();
+                    }
+                    loop_.quit(1);
+                });
+            }
+        });
+        self.native_vulkan.replace(Some(NativeVulkanLifetime {
+            coordinator: Rc::downgrade(&owner.coordinator),
+            event_loop: Rc::downgrade(event_loop),
+            _terminal: terminal,
+        }));
+        Ok(())
+    }
     /// Source bindFrames subscriptions track the actual head lifetime.
     pub fn rebind_head_subscriptions(self: &Rc<Self>) {
         self.context.session.withdraw_route_presentations();
         self.head_subscriptions.borrow_mut().clear();
+        if self.is_stopped() {
+            return;
+        }
         if let Some(boost) = self.boost.upgrade() {
             boost.clear_pressure();
         }
@@ -165,8 +231,10 @@ impl NativeSessionRuntime {
                             let Some(this) = weak.upgrade() else {
                                 return;
                             };
-                            if topology != this.topology_epoch.get()
+                            if this.is_stopped()
+                                || topology != this.topology_epoch.get()
                                 || epoch != session.transition_epoch()
+                                || !session.seat_active()
                                 || !this.context.seat.is_active()
                             {
                                 return;
@@ -212,7 +280,23 @@ impl NativeSessionRuntime {
                     _ => {}
                 }
             });
-            self.head_subscriptions.borrow_mut().extend([secure, boost]);
+            let weak = Rc::downgrade(self);
+            let fatal = head
+                .output
+                .runtime
+                .fatal_renderer_withdrawn()
+                .connect(move |_| {
+                    if let Some(this) = weak.upgrade() {
+                        // The emitter has released its driver/host borrows. Stop
+                        // synchronously: quit alone leaves the rest of the ready
+                        // input/Wayland callback batch able to run.
+                        this.stop();
+                        this.invalidate_capture_outputs();
+                    }
+                });
+            self.head_subscriptions
+                .borrow_mut()
+                .extend([secure, boost, fatal]);
         }
         if self.context.session.is_blocked() {
             // Rebinding discards old route credits. Retained heads must also
@@ -345,6 +429,9 @@ impl NativeSessionRuntime {
             }
         }
     }
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.get() || self.terminal_pending.get()
+    }
     pub fn stop(&self) {
         if self.stopped.replace(true) {
             return;
@@ -365,14 +452,59 @@ impl NativeSessionRuntime {
         for head in self.outputs.heads() {
             head.output.runtime.disable();
         }
+        #[cfg(feature = "vulkan")]
+        {
+            let coordinator = self
+                .native_vulkan
+                .borrow()
+                .as_ref()
+                .and_then(|lifetime| lifetime.coordinator.upgrade());
+            if let Some(coordinator) = coordinator {
+                // Stop future issue only after the existing output disable/
+                // retirement path. Unproved KMS storage remains quarantined;
+                // the exact issuing GPU owner still retains uncertain work.
+                coordinator.retire_all();
+                let _ = coordinator.drain_gpu_work();
+            }
+        }
     }
     fn seat_active_changed(&self, active: bool) {
-        if self.context.session.seat_active() == active {
+        if self.is_stopped() || self.context.session.seat_active() == active {
             return;
         }
         // Revoke application controls and authentication proof before the
         // asynchronous output/input reconfiguration of this seat edge.
         self.context.session.set_seat_active(active);
+        #[cfg(feature = "vulkan")]
+        if !active {
+            let native_event_loop = self
+                .native_vulkan
+                .borrow()
+                .as_ref()
+                .map(|lifetime| lifetime.event_loop.clone());
+            if let Some(event_loop) = native_event_loop {
+                // The initial experimental native Vulkan mode does not
+                // re-admit potentially outstanding foreign GPU/KMS storage
+                // across seat generations. Ordinary EGL resume is unchanged.
+                let seat = self.context.input.seat().clone();
+                let scene = self.context.scene.clone();
+                self.context.compositor.mutate_when_idle(move |tree| {
+                    seat.drag().cancel(tree);
+                    scene.retire_closing();
+                });
+                self.stop();
+                crate::core::logging::cf_drm().log(
+                    crate::core::logging::LogLevel::Critical,
+                    |log| {
+                        log.append("Native Vulkan seat withdrawn; ending experimental session");
+                    },
+                );
+                if let Some(event_loop) = event_loop.upgrade() {
+                    event_loop.quit(1);
+                }
+                return;
+            }
+        }
         if let Some(boost) = self.boost.upgrade() {
             boost.set_active(active);
         }
@@ -401,18 +533,57 @@ impl Drop for NativeSessionRuntime {
     }
 }
 
+#[cfg(feature = "vulkan")]
+use crate::{
+    backend::drm::vulkan_native_outputs::VulkanPreparedHead,
+    render::vulkan_renderer::VulkanRenderer,
+};
 /// The source backend is retained until after the output/session runtime.
-type NativeDrawCallbacks = Box<
-    dyn FnMut(
-        &crate::compositor::output::Output,
-    ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks,
->;
+/// A typed callback factory and context travel together for initial,
+// alternative and reprobed outputs. A matching Rust renderer type alone
+// does not authorize an output belonging to a different Rc owner.
+use crate::{
+    backend::drm::{
+        native_backend_device::SessionDrmFd,
+        native_backend_startup::{NativeBackendStartup, NativeRendererOwner, PreparedBackendHead},
+        scene_output_host::{
+            CompositedTarget, GbmCompositedTarget, NativeFrameRenderer, SceneDrawCallbacks,
+        },
+    },
+    compositor::output::Output,
+    core::capture_runtime::CaptureRuntime,
+    display::{
+        native_initial_outputs::{
+            NativeBoundHead, NativeInitialDependencies, PreparedNativeHead,
+            bind_initial_native_outputs, bind_prepared_heads, bind_reprobe_native_outputs,
+        },
+        native_scene_output::SceneOutputContext,
+        output_frame_binding::FrameTokens,
+    },
+    render::{
+        capture_renderer::CaptureRenderer, color_transform::ColorTransform,
+        egl_renderer::EglRenderer,
+    },
+};
+
+type NativeDrawCallbacks<R> = Box<dyn FnMut(&Output) -> SceneDrawCallbacks<R>>;
+type EglPreparedHead = PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>;
+enum NativeDrawState {
+    Egl {
+        context: SceneOutputContext<EglRenderer>,
+        callbacks: RefCell<NativeDrawCallbacks<EglRenderer>>,
+    },
+    #[cfg(feature = "vulkan")]
+    Vulkan {
+        context: SceneOutputContext<VulkanRenderer>,
+        callbacks: RefCell<NativeDrawCallbacks<VulkanRenderer>>,
+    },
+}
 pub struct NativeBackendSession {
     pub runtime: Rc<NativeSessionRuntime>,
-    pub backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+    pub backend: NativeBackendStartup,
     pub experimental_hdr_requested: bool,
-    output_context: crate::display::native_scene_output::SceneOutputContext,
-    callbacks: RefCell<NativeDrawCallbacks>,
+    draw: NativeDrawState,
 }
 pub struct NativeBackendSessionDependencies {
     pub session: Rc<SessionController>,
@@ -425,30 +596,144 @@ pub struct NativeBackendSessionDependencies {
     pub event_loop: Rc<lawn_toolkit::base::event_loop::EventLoop>,
     pub scene_sync: Option<Rc<SceneSync>>,
 }
+
+fn egl_heads(heads: Vec<PreparedBackendHead>) -> io::Result<Vec<EglPreparedHead>> {
+    heads
+        .into_iter()
+        .map(|head| match head {
+            PreparedBackendHead::Egl(head) => Ok(head),
+            #[cfg(feature = "vulkan")]
+            PreparedBackendHead::Vulkan(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Vulkan output cannot be bound to an EGL renderer",
+            )),
+        })
+        .collect()
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan_heads(heads: Vec<PreparedBackendHead>) -> io::Result<Vec<VulkanPreparedHead>> {
+    heads
+        .into_iter()
+        .map(|head| match head {
+            PreparedBackendHead::Vulkan(head) => Ok(head),
+            PreparedBackendHead::Egl(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "EGL output cannot be bound to a Vulkan renderer",
+            )),
+        })
+        .collect()
+}
+
 impl NativeBackendSession {
-    /// Bind the source startup outputs, session and native input. Native
-    /// display transaction/application and global installation are separate
-    /// source phases; this function does not modeset or advertise them.
+    /// Bind the existing native EGL source startup outputs. Renderer
+    /// selection is explicit; a Vulkan backend requires its typed factory.
     pub fn bind(
-        mut backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
+        mut backend: NativeBackendStartup,
         dependencies: NativeBackendSessionDependencies,
         instance: &str,
         persistent_keys: &[String],
         experimental_hdr_enabled: bool,
-        initial_color: crate::render::color_transform::ColorTransform,
-        mut callbacks: impl FnMut(
-            &crate::compositor::output::Output,
-        ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks
-        + 'static,
-    ) -> std::io::Result<Self> {
-        use crate::display::{
-            native_initial_outputs::{NativeInitialDependencies, bind_initial_native_outputs},
-            native_scene_output::SceneOutputContext,
-            output_frame_binding::FrameTokens,
+        initial_color: ColorTransform,
+        callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<EglRenderer> + 'static,
+    ) -> io::Result<Self> {
+        let renderer = match &backend.renderer {
+            NativeRendererOwner::Egl(renderer) => renderer.clone(),
+            #[cfg(feature = "vulkan")]
+            NativeRendererOwner::Vulkan(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Vulkan requires its native typed session binding",
+                ));
+            }
         };
-        let d = dependencies;
+        let heads = egl_heads(std::mem::take(&mut backend.heads))?;
+        let (outputs, context, callbacks) = Self::bind_initial_typed(
+            &dependencies,
+            renderer,
+            heads,
+            instance,
+            persistent_keys,
+            experimental_hdr_enabled,
+            initial_color,
+            Box::new(callbacks),
+        )?;
+        Self::finish_binding(
+            backend,
+            dependencies,
+            outputs,
+            experimental_hdr_enabled,
+            NativeDrawState::Egl {
+                context,
+                callbacks: RefCell::new(callbacks),
+            },
+        )
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn bind_vulkan(
+        mut backend: NativeBackendStartup,
+        dependencies: NativeBackendSessionDependencies,
+        instance: &str,
+        persistent_keys: &[String],
+        initial_color: ColorTransform,
+        callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<VulkanRenderer> + 'static,
+    ) -> io::Result<Self> {
+        let owner = match &backend.renderer {
+            NativeRendererOwner::Vulkan(owner) => owner.clone(),
+            NativeRendererOwner::Egl(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "EGL requires its existing native session binding",
+                ));
+            }
+        };
+        let heads = vulkan_heads(std::mem::take(&mut backend.heads))?;
+        let (outputs, context, callbacks) = Self::bind_initial_typed(
+            &dependencies,
+            owner.renderer.clone(),
+            heads,
+            instance,
+            persistent_keys,
+            false,
+            initial_color,
+            Box::new(callbacks),
+        )?;
+        Self::finish_binding(
+            backend,
+            dependencies,
+            outputs,
+            false,
+            NativeDrawState::Vulkan {
+                context,
+                callbacks: RefCell::new(callbacks),
+            },
+        )
+    }
+
+    /// Common real source scene/runtime binding. No modeset, protocol
+    /// advertisement or logical device selection occurs here.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn bind_initial_typed<R, T>(
+        d: &NativeBackendSessionDependencies,
+        renderer: Rc<RefCell<R>>,
+        heads: Vec<PreparedNativeHead<T, R>>,
+        instance: &str,
+        persistent_keys: &[String],
+        experimental_hdr_enabled: bool,
+        initial_color: ColorTransform,
+        mut callbacks: NativeDrawCallbacks<R>,
+    ) -> io::Result<(
+        Rc<NativeInitialOutputs>,
+        SceneOutputContext<R>,
+        NativeDrawCallbacks<R>,
+    )>
+    where
+        R: NativeFrameRenderer,
+        T: CompositedTarget<R> + 'static,
+    {
         let context = SceneOutputContext {
-            renderer: backend.renderer.clone(),
+            renderer,
             scene: d.scene.clone(),
             manager: d.manager.clone(),
             compositor: d.compositor.clone(),
@@ -460,7 +745,7 @@ impl NativeBackendSession {
             .secure_container()
             .map(|container| Rc::downgrade(&container));
         let session = Rc::downgrade(&d.session);
-        let mut callbacks: NativeDrawCallbacks = Box::new(move |model| {
+        let mut callbacks: NativeDrawCallbacks<R> = Box::new(move |model| {
             let mut callbacks = callbacks(model);
             let ui_session = session.clone();
             callbacks.auth_ui_required = Some(Rc::new(move || {
@@ -479,7 +764,7 @@ impl NativeBackendSession {
             callbacks
         });
         let outputs = Rc::new(bind_initial_native_outputs(
-            std::mem::take(&mut backend.heads),
+            heads,
             NativeInitialDependencies {
                 context: &context,
                 input: &d.input,
@@ -493,6 +778,16 @@ impl NativeBackendSession {
             initial_color,
             &mut callbacks,
         )?);
+        Ok((outputs, context, callbacks))
+    }
+
+    fn finish_binding(
+        backend: NativeBackendStartup,
+        d: NativeBackendSessionDependencies,
+        outputs: Rc<NativeInitialOutputs>,
+        experimental_hdr_requested: bool,
+        draw: NativeDrawState,
+    ) -> io::Result<Self> {
         let input_backend = LibinputBackend::create(
             backend.session.clone(),
             d.input.clone(),
@@ -519,31 +814,22 @@ impl NativeBackendSession {
             },
             backend.primary.boost_handle(),
         );
+        #[cfg(feature = "vulkan")]
+        if let NativeRendererOwner::Vulkan(owner) = &backend.renderer {
+            runtime.attach_native_vulkan_lifetime(owner, &d.event_loop)?;
+        }
         Ok(Self {
             runtime,
             backend,
-            experimental_hdr_requested: experimental_hdr_enabled,
-            output_context: context,
-            callbacks: RefCell::new(callbacks),
+            experimental_hdr_requested,
+            draw,
         })
     }
-    /// Native startup with an explicitly registered source capture owner.
-    /// Keep the owner alive for the shell lifetime. The same callback factory
-    /// is reused for initial and reprobed outputs; set the native renderer's
-    /// advertised DMA-BUF constraints before clients can bind.
-    pub fn bind_with_capture(
-        backend: crate::backend::drm::native_backend_startup::NativeBackendStartup,
-        dependencies: NativeBackendSessionDependencies,
-        instance: &str,
-        persistent_keys: &[String],
-        experimental_hdr_enabled: bool,
-        initial_color: crate::render::color_transform::ColorTransform,
-        capture: &Rc<crate::core::capture_runtime::CaptureRuntime>,
-        mut callbacks: impl FnMut(
-            &crate::compositor::output::Output,
-        ) -> crate::backend::drm::scene_output_host::SceneDrawCallbacks
-        + 'static,
-    ) -> io::Result<Self> {
+
+    fn verify_capture(
+        capture: &CaptureRuntime,
+        dependencies: &NativeBackendSessionDependencies,
+    ) -> io::Result<()> {
         if !capture.matches(
             &dependencies.session,
             &dependencies.scene,
@@ -554,7 +840,36 @@ impl NativeBackendSession {
                 "Capture owner does not belong to the native session",
             ));
         }
+        Ok(())
+    }
+
+    fn capture_callbacks<R: NativeFrameRenderer + CaptureRenderer>(
+        capture: &Rc<CaptureRuntime>,
+        mut callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<R> + 'static,
+    ) -> impl FnMut(&Output) -> SceneDrawCallbacks<R> + 'static {
         let weak = Rc::downgrade(capture);
+        move |model| {
+            let draw = callbacks(model);
+            if let Some(capture) = weak.upgrade() {
+                capture.draw_callbacks_for(draw)
+            } else {
+                draw
+            }
+        }
+    }
+
+    /// Existing EGL capture startup, same privacy gate and native importer.
+    pub fn bind_with_capture(
+        backend: NativeBackendStartup,
+        dependencies: NativeBackendSessionDependencies,
+        instance: &str,
+        persistent_keys: &[String],
+        experimental_hdr_enabled: bool,
+        initial_color: ColorTransform,
+        capture: &Rc<CaptureRuntime>,
+        callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<EglRenderer> + 'static,
+    ) -> io::Result<Self> {
+        Self::verify_capture(capture, &dependencies)?;
         let bound = Self::bind(
             backend,
             dependencies,
@@ -562,89 +877,172 @@ impl NativeBackendSession {
             persistent_keys,
             experimental_hdr_enabled,
             initial_color,
-            move |model| {
-                let draw = callbacks(model);
-                if let Some(capture) = weak.upgrade() {
-                    capture.draw_callbacks(draw)
-                } else {
-                    draw
-                }
-            },
+            Self::capture_callbacks(capture, callbacks),
         )?;
-        capture.set_renderer(Some(&bound.output_context.renderer.borrow()));
+        let context = match &bound.draw {
+            NativeDrawState::Egl { context, .. } => context,
+            #[cfg(feature = "vulkan")]
+            NativeDrawState::Vulkan { .. } => {
+                return Err(io::Error::other("EGL capture bound to another renderer"));
+            }
+        };
+        let renderer = context
+            .renderer
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        capture.set_renderer_for(Some(&*renderer));
+        drop(renderer);
         bound.runtime.attach_capture_owner(Some(capture))?;
         Ok(bound)
     }
+
+    /// Same capture owner, authorization, frame binding and actual selected
+    /// Vulkan renderer; no surrogate GLES target. Native Vulkan remains SDR.
+    #[cfg(feature = "vulkan")]
+    pub fn bind_vulkan_with_capture(
+        backend: NativeBackendStartup,
+        dependencies: NativeBackendSessionDependencies,
+        instance: &str,
+        persistent_keys: &[String],
+        initial_color: ColorTransform,
+        capture: &Rc<CaptureRuntime>,
+        callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<VulkanRenderer> + 'static,
+    ) -> io::Result<Self> {
+        Self::verify_capture(capture, &dependencies)?;
+        let bound = Self::bind_vulkan(
+            backend,
+            dependencies,
+            instance,
+            persistent_keys,
+            initial_color,
+            Self::capture_callbacks(capture, callbacks),
+        )?;
+        let NativeDrawState::Vulkan { context, .. } = &bound.draw else {
+            return Err(io::Error::other("Vulkan capture bound to another renderer"));
+        };
+        let renderer = context
+            .renderer
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        capture.set_renderer_for(Some(&*renderer));
+        drop(renderer);
+        bound.runtime.attach_capture_owner(Some(capture))?;
+        Ok(bound)
+    }
+
     pub fn bind_reprobe_heads(
         &self,
-        heads: Vec<
-            crate::display::native_initial_outputs::PreparedNativeHead<
-                crate::backend::drm::scene_output_host::GbmCompositedTarget<
-                    crate::backend::drm::native_backend_device::SessionDrmFd,
-                >,
-            >,
-        >,
+        heads: Vec<PreparedBackendHead>,
         identity: &mut crate::display::display_identity::DisplayIdentity,
         hardware: &crate::display::display_types::HardwareSnapshot,
         experimental_hdr_enabled: bool,
-        color_transform: crate::render::color_transform::ColorTransform,
+        color_transform: ColorTransform,
     ) -> io::Result<(
-        Vec<Rc<crate::display::native_initial_outputs::NativeBoundHead>>,
+        Vec<Rc<NativeBoundHead>>,
         crate::display::display_types::HardwareSnapshot,
     )> {
-        let mut callbacks = self
-            .callbacks
-            .try_borrow_mut()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
-        crate::display::native_initial_outputs::bind_reprobe_native_outputs(
-            heads,
-            &self.output_context,
-            identity,
-            &hardware.compositor_instance_id,
-            hardware.topology_generation.wrapping_add(1),
-            experimental_hdr_enabled,
-            self.runtime.session_blocked(),
-            color_transform,
-            &mut *callbacks,
-        )
+        match &self.draw {
+            NativeDrawState::Egl { context, callbacks } => {
+                let heads = egl_heads(heads)?;
+                let mut callbacks = callbacks
+                    .try_borrow_mut()
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                bind_reprobe_native_outputs(
+                    heads,
+                    context,
+                    identity,
+                    &hardware.compositor_instance_id,
+                    hardware.topology_generation.wrapping_add(1),
+                    experimental_hdr_enabled,
+                    self.runtime.session_blocked(),
+                    color_transform,
+                    &mut *callbacks,
+                )
+            }
+            #[cfg(feature = "vulkan")]
+            NativeDrawState::Vulkan { context, callbacks } => {
+                if experimental_hdr_enabled {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "native Vulkan HDR unavailable",
+                    ));
+                }
+                let heads = vulkan_heads(heads)?;
+                let mut callbacks = callbacks
+                    .try_borrow_mut()
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                bind_reprobe_native_outputs(
+                    heads,
+                    context,
+                    identity,
+                    &hardware.compositor_instance_id,
+                    hardware.topology_generation.wrapping_add(1),
+                    false,
+                    self.runtime.session_blocked(),
+                    color_transform,
+                    &mut *callbacks,
+                )
+            }
+        }
     }
+
     pub fn bind_alternative_heads(
         &self,
-        heads: Vec<
-            crate::display::native_initial_outputs::PreparedNativeHead<
-                crate::backend::drm::scene_output_host::GbmCompositedTarget<
-                    crate::backend::drm::native_backend_device::SessionDrmFd,
-                >,
-            >,
-        >,
-        models: &[crate::compositor::output::Output],
+        heads: Vec<PreparedBackendHead>,
+        models: &[Output],
         experimental_hdr_enabled: bool,
-        color_transform: crate::render::color_transform::ColorTransform,
-    ) -> io::Result<Vec<Rc<crate::display::native_initial_outputs::NativeBoundHead>>> {
-        let mut callbacks = self
-            .callbacks
-            .try_borrow_mut()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        color_transform: ColorTransform,
+    ) -> io::Result<Vec<Rc<NativeBoundHead>>> {
         if heads.len() != models.len() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        crate::display::native_initial_outputs::bind_prepared_heads(
-            heads,
-            models,
-            &self.output_context,
-            experimental_hdr_enabled,
-            self.runtime.session_blocked(),
-            color_transform,
-            &mut *callbacks,
-        )
-        .map(|heads| heads.into_iter().map(Rc::new).collect())
+        let bound = match &self.draw {
+            NativeDrawState::Egl { context, callbacks } => {
+                let heads = egl_heads(heads)?;
+                let mut callbacks = callbacks
+                    .try_borrow_mut()
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                bind_prepared_heads(
+                    heads,
+                    models,
+                    context,
+                    experimental_hdr_enabled,
+                    self.runtime.session_blocked(),
+                    color_transform,
+                    &mut *callbacks,
+                )
+            }
+            #[cfg(feature = "vulkan")]
+            NativeDrawState::Vulkan { context, callbacks } => {
+                if experimental_hdr_enabled {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "native Vulkan HDR unavailable",
+                    ));
+                }
+                let heads = vulkan_heads(heads)?;
+                let mut callbacks = callbacks
+                    .try_borrow_mut()
+                    .map_err(|_| io::ErrorKind::WouldBlock)?;
+                bind_prepared_heads(
+                    heads,
+                    models,
+                    context,
+                    false,
+                    self.runtime.session_blocked(),
+                    color_transform,
+                    &mut *callbacks,
+                )
+            }
+        }?;
+        Ok(bound.into_iter().map(Rc::new).collect())
     }
+
     pub fn invalidate_route_recovery(&self) {
         self.runtime.invalidate_outputs();
-        if let Some(hardware) = self.output_context.manager.hardware() {
-            self.output_context
-                .manager
-                .clear_applied(hardware.topology_generation);
+        let manager = &self.runtime.context.manager;
+        if let Some(hardware) = manager.hardware() {
+            manager.clear_applied(hardware.topology_generation);
         }
     }
 }

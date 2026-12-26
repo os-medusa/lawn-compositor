@@ -8,11 +8,12 @@ use crate::{
         surface::SurfaceBuffer,
     },
     render::{
+        capture_renderer::{
+            CaptureReadback, CaptureRenderer, CaptureWriteOutcome, PendingCapturePixels,
+        },
         color_description::OutputColorMode,
         dmabuf::DmaBufFormats,
         egl_renderer::EglRenderer,
-        gl_render_pass::{CaptureWriteOutcome, GlPendingImage},
-        renderer::Renderer,
         sync_fence::SyncFence,
         texture::PixelFormat,
     },
@@ -68,10 +69,10 @@ pub enum Composited {
     WithoutCursor,
     WithCursor,
 }
-pub struct Painters<'a> {
-    pub scene: &'a mut dyn FnMut(&mut EglRenderer, bool),
+pub struct Painters<'a, R = EglRenderer> {
+    pub scene: &'a mut dyn FnMut(&mut R, bool),
     pub composited: Option<&'a dyn Fn() -> Composited>,
-    pub cursors: Option<&'a mut dyn FnMut(&mut EglRenderer)>,
+    pub cursors: Option<&'a mut dyn FnMut(&mut R)>,
     pub cursor_bounds: Option<Rect>,
     pub root: Option<NodeRef>,
 }
@@ -257,7 +258,7 @@ struct DrawnState {
     cursor_revision: u64,
     transform: u32,
     damage: Vec<Rect>,
-    pixels: Option<Rc<GlPendingImage>>,
+    pixels: Option<Rc<dyn PendingCapturePixels>>,
     image: Bitmap<'static>,
 }
 struct Frame {
@@ -547,6 +548,9 @@ impl ImageCaptureManager {
         self.toplevel_source.replace(resolver);
     }
     pub fn set_renderer(&self, renderer: Option<&EglRenderer>) {
+        self.set_renderer_for(renderer);
+    }
+    pub(crate) fn set_renderer_for<R: CaptureRenderer>(&self, renderer: Option<&R>) {
         self.formats
             .replace(renderer.map_or_else(Default::default, |r| {
                 (
@@ -1226,21 +1230,23 @@ fn window_capture_excluded(node: &NodeRef) -> bool {
     }
     false
 }
-#[derive(Clone, Default)]
-struct CaptureImage {
-    later: Option<Rc<GlPendingImage>>,
-    image: Bitmap<'static>,
-}
 impl ImageCaptureManager {
     /// Draw only into the supplied already-active compositor frame. A caller
     /// must not use this until the true session gate and source owners are
     /// integrated. Tests use an independent EGL pbuffer scene.
     pub fn render_pending(&self, renderer: &mut EglRenderer, painters: &mut Painters<'_>) {
+        self.render_pending_for(renderer, painters);
+    }
+    pub(crate) fn render_pending_for<R: CaptureRenderer>(
+        &self,
+        renderer: &mut R,
+        painters: &mut Painters<'_, R>,
+    ) {
         let base = renderer.state().output_context().clone();
         if base.frame == 0 {
             return;
         }
-        let mut captures: [CaptureImage; 2] = Default::default();
+        let mut captures: [CaptureReadback; 2] = Default::default();
         let cursor_bounds = painters.cursor_bounds.or(self.cursor_bounds.get());
         let cursor_revision = self.cursor_revision.get();
         let pending = self.pending.borrow().clone();
@@ -1381,7 +1387,7 @@ impl ImageCaptureManager {
                 d.cursor_revision = cursor_revision;
             }
             let comp = painters.composited.map_or(Composited::Unusable, |c| c());
-            let paint = |r: &mut EglRenderer| {
+            let paint = |r: &mut R| {
                 if window {
                     if let Some(n) = &node {
                         n.with(|n| n.render(r));
@@ -1455,11 +1461,11 @@ impl ImageCaptureManager {
                 }
             } else {
                 let capture = if window {
-                    capture_image(renderer, &context, size, true, paint)
+                    renderer.capture_pixels(&context, size, true, paint)
                 } else {
                     let cached = &mut captures[usize::from(s.cursors)];
                     if cached.later.is_none() && cached.image.is_null() {
-                        *cached = capture_image(renderer, &context, size, managed, paint);
+                        *cached = renderer.capture_pixels(&context, size, managed, paint);
                     }
                     cached.clone()
                 };
@@ -1504,25 +1510,4 @@ impl ImageCaptureManager {
         }
         self.sessions.borrow_mut().retain(|s| s.strong_count() > 0);
     }
-}
-fn capture_image(
-    renderer: &mut EglRenderer,
-    context: &crate::render::output_render_context::OutputRenderContext,
-    size: Size,
-    explicit: bool,
-    mut paint: impl FnMut(&mut EglRenderer),
-) -> CaptureImage {
-    let later = if explicit {
-        renderer.capture_image_later(context, size, &mut paint)
-    } else {
-        renderer.capture_frame_later(&mut paint)
-    };
-    let image = if later.is_some() {
-        Bitmap::default()
-    } else if explicit {
-        renderer.capture_image(context, size, &mut paint)
-    } else {
-        renderer.capture_frame(&mut paint)
-    };
-    CaptureImage { later, image }
 }

@@ -16,7 +16,8 @@ use crate::{
         native_backend_device::{NativeBackendDevice, SessionDrmFd},
         native_renderer_outputs::NativeRendererOutputs,
         scene_output_host::{
-            CompositedTarget, GbmCompositedTarget, SceneDrawCallbacks, SceneDrawSettings,
+            CompositedTarget, GbmCompositedTarget, NativeFrameRenderer, SceneDrawCallbacks,
+            SceneDrawSettings,
         },
     },
     compositor::{output::Output, output_scale::OutputScale},
@@ -26,7 +27,7 @@ use crate::{
         output_cursor_router::{OutputCursorRouter, Target},
     },
     input::input_manager::InputManager,
-    render::{color_transform::ColorTransform, cursor_sink::CursorSink, renderer::Renderer},
+    render::{color_transform::ColorTransform, cursor_sink::CursorSink, egl_renderer::EglRenderer},
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::base::geometry::{Point, Rect};
@@ -54,8 +55,11 @@ impl NativeOutputDevice {
         }
     }
 }
-pub struct PreparedNativeHead<T: CompositedTarget + 'static> {
-    pub output: PreparedNativeSceneOutput<T>,
+pub struct PreparedNativeHead<
+    T: CompositedTarget<R> + 'static,
+    R: NativeFrameRenderer = EglRenderer,
+> {
+    pub output: PreparedNativeSceneOutput<T, R>,
     pub device: NativeOutputDevice,
 }
 impl NativeRendererOutputs {
@@ -204,8 +208,8 @@ fn models_and_snapshot(
     let hardware = discover_native(&mut models, descriptions, instance, 1, &mut identity);
     (models, hardware, desktop)
 }
-pub struct NativeInitialDependencies<'a> {
-    pub context: &'a SceneOutputContext,
+pub struct NativeInitialDependencies<'a, R: NativeFrameRenderer = EglRenderer> {
+    pub context: &'a SceneOutputContext<R>,
     pub input: &'a InputManager,
     pub window_manager: &'a WindowManager,
     pub cursor: &'a Cursor,
@@ -213,15 +217,15 @@ pub struct NativeInitialDependencies<'a> {
 /// Bind all initialized outputs before publication; no output modeset occurs
 /// here. The source DisplayRuntime then handles initial display transactions.
 #[allow(clippy::too_many_arguments)]
-pub fn bind_initial_native_outputs<T: CompositedTarget + 'static>(
-    heads: Vec<PreparedNativeHead<T>>,
-    dependencies: NativeInitialDependencies<'_>,
+pub fn bind_initial_native_outputs<T: CompositedTarget<R> + 'static, R: NativeFrameRenderer>(
+    heads: Vec<PreparedNativeHead<T, R>>,
+    dependencies: NativeInitialDependencies<'_, R>,
     instance: &str,
     persistent_keys: &[String],
     experimental_hdr_enabled: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
-    callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
+    callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<R>,
 ) -> io::Result<NativeInitialOutputs> {
     let d = dependencies;
     let descriptions = describe_heads(&heads);
@@ -276,8 +280,8 @@ pub fn bind_initial_native_outputs<T: CompositedTarget + 'static>(
     Ok(runtime)
 }
 
-fn describe_heads<T: CompositedTarget + 'static>(
-    heads: &[PreparedNativeHead<T>],
+fn describe_heads<T: CompositedTarget<R> + 'static, R: NativeFrameRenderer>(
+    heads: &[PreparedNativeHead<T, R>],
 ) -> Vec<NativeOutputDescription<'_>> {
     heads
         .iter()
@@ -294,14 +298,14 @@ fn describe_heads<T: CompositedTarget + 'static>(
         .collect()
 }
 
-pub(crate) fn bind_prepared_heads<T: CompositedTarget + 'static>(
-    heads: Vec<PreparedNativeHead<T>>,
+pub(crate) fn bind_prepared_heads<T: CompositedTarget<R> + 'static, R: NativeFrameRenderer>(
+    heads: Vec<PreparedNativeHead<T, R>>,
     models: &[Output],
-    context: &SceneOutputContext,
+    context: &SceneOutputContext<R>,
     experimental_hdr_enabled: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
-    mut callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
+    mut callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<R>,
 ) -> io::Result<Vec<NativeBoundHead>> {
     let mut bound = Vec::with_capacity(heads.len());
     for (head, model) in heads.into_iter().zip(models) {
@@ -334,16 +338,16 @@ pub(crate) fn bind_prepared_heads<T: CompositedTarget + 'static>(
 /// Source reprobe discovery and frame binding, without mutating the old
 /// DisplayManager/output vector or modesetting. Reuse the initialized
 /// renderer, event loop and frame-token owner of the existing session.
-pub fn bind_reprobe_native_outputs<T: CompositedTarget + 'static>(
-    heads: Vec<PreparedNativeHead<T>>,
-    context: &SceneOutputContext,
+pub fn bind_reprobe_native_outputs<T: CompositedTarget<R> + 'static, R: NativeFrameRenderer>(
+    heads: Vec<PreparedNativeHead<T, R>>,
+    context: &SceneOutputContext<R>,
     identity: &mut DisplayIdentity,
     instance: &str,
     generation: u64,
     experimental_hdr_enabled: bool,
     secure_scanout: bool,
     color_transform: ColorTransform,
-    callbacks: impl FnMut(&Output) -> SceneDrawCallbacks,
+    callbacks: impl FnMut(&Output) -> SceneDrawCallbacks<R>,
 ) -> io::Result<(Vec<Rc<NativeBoundHead>>, HardwareSnapshot)> {
     let descriptions = describe_heads(&heads);
     let mut models = descriptions

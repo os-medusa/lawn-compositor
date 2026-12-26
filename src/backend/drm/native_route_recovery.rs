@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmBackend::tryNextConfigurationResources route alternatives.
 //! The caller has already tried linear buffers and no native head is lit.
-use super::{native_renderer_outputs::NativeRendererOutputs, native_reprobe::previous_output};
+use super::native_reprobe::previous_output;
 use crate::{
     compositor::output::Output,
     core::native_session_runtime::NativeBackendSession,
@@ -33,12 +33,17 @@ impl NativeBackendSession {
         };
         if states.is_empty()
             || states.iter().any(|output| output.enabled)
+            || self.runtime.is_stopped()
             || !self.backend.session.is_active()
         {
             return false;
         }
         let epoch = self.runtime.topology_epoch();
-        let current = || self.backend.session.is_active() && self.runtime.topology_epoch() == epoch;
+        let current = || {
+            !self.runtime.is_stopped()
+                && self.backend.session.is_active()
+                && self.runtime.topology_epoch() == epoch
+        };
         let old = self.runtime.outputs.heads();
         let secondary = self.backend.secondary_devices();
         for (index, device) in std::iter::once(&self.backend.primary)
@@ -77,10 +82,9 @@ impl NativeBackendSession {
             if !discovery.succeeded {
                 continue;
             }
-            let Ok(prepared) = NativeRendererOutputs::prepare_reprobe(
+            let Ok((_, heads)) = self.backend.renderer.prepare_reprobe(
                 device,
                 &self.backend.primary,
-                self.backend.renderer.clone(),
                 discovery,
                 index != 0,
             ) else {
@@ -88,17 +92,16 @@ impl NativeBackendSession {
                 self.invalidate_route_recovery();
                 return false;
             };
-            let heads = prepared.into_heads(device, index != 0);
             let names = heads
                 .iter()
                 .map(|head| {
                     let description = NativeOutputDescription {
-                        config: &head.output.config,
-                        device_key: &head.device.key,
-                        device_path: &head.device.path,
-                        driver_name: &head.device.driver,
-                        foreign_renderer: head.device.foreign_renderer,
-                        supports_hdr: head.output.native_hdr.supported,
+                        config: head.config(),
+                        device_key: &head.device().key,
+                        device_path: &head.device().path,
+                        driver_name: &head.device().driver,
+                        foreign_renderer: head.device().foreign_renderer,
+                        supports_hdr: head.hdr().supported,
                         hdr_active: false,
                         requested_reference_white: 203,
                     };

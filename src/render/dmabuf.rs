@@ -163,6 +163,13 @@ pub type DmaBufFormats = BTreeMap<u32, Vec<u64>>;
 
 pub trait DmaBufDevice {
     fn dma_buf_formats(&self) -> &DmaBufFormats;
+    /// Original EGL import supports an implicit layout for advertised
+    /// formats. Explicit-only importers (e.g. native Vulkan modifier
+    /// images) must opt out: a format event or INVALID modifier must not
+    /// promise an image layout the backend cannot actually import.
+    fn supports_implicit_modifier(&self) -> bool {
+        true
+    }
     fn dma_buf_main_device(&self) -> libc::dev_t;
     fn dma_buf_scanout_device(&self) -> libc::dev_t {
         self.dma_buf_main_device()

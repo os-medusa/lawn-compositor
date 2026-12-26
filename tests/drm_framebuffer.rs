@@ -2702,6 +2702,7 @@ fn output_driver_timeout_with_failed_recovery_retains_owners_and_denies_secure_a
     let mut f = OutputFixture::new(true, true);
     f.enable();
     f.flip(1, 1);
+    assert!(f.driver.configured_composited_output());
     f.driver.set_secure_scanout(true);
     f.draw_due();
     assert_eq!(f.driver.frames().pending_frame(), Some(2));
@@ -2712,6 +2713,8 @@ fn output_driver_timeout_with_failed_recovery_retains_owners_and_denies_secure_a
     f.now.set(f.driver.flip_timeout_deadline().unwrap());
     f.driver.on_flip_timeout();
     assert_eq!(f.driver.route_proof(), RouteProof::Unknown);
+    assert!(f.driver.enabled());
+    assert!(!f.driver.configured_composited_output());
     assert!(!f.driver.last_presented_secure());
     assert_eq!(f.driver.frames().scanout_frame(), Some(1));
     assert_eq!(f.driver.frames().pending_frame(), Some(2));
@@ -2725,6 +2728,7 @@ fn output_driver_timeout_with_failed_recovery_retains_owners_and_denies_secure_a
     f.now.set(f.driver.flip_timeout_deadline().unwrap());
     f.driver.on_flip_timeout();
     assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
+    assert!(!f.driver.configured_composited_output());
     assert_eq!(f.driver.frames().scanout_frame(), None);
     assert_eq!(f.driver.frames().pending_frame(), None);
     assert!(f.driver.token_for_frame(2).is_none());
@@ -3149,6 +3153,399 @@ fn runtime_native_epoll_wakeup_event_completion_and_idle_have_no_manual_dispatch
     assert_eq!(f.runtime.wakeup_armed(), None);
     assert!(f.runtime.take_error().is_none());
 }
+// Actual Toolkit fd/timer loop and the existing recording KMS device.
+// These controlled host dependencies exercise the native retry/watch seam,
+// not a Vulkan or physical KMS completion proof.
+#[derive(Default)]
+struct NativeReadinessState {
+    source: Option<Rc<SyncFence>>,
+    pending_source: Option<SyncFence>,
+    gpu_proof: Option<Rc<SyncFence>>,
+    gpu_reaped: usize,
+    attempts: Vec<(u64, bool)>,
+    readiness_queries: usize,
+    runtime: Option<WeakDrmOutputRuntime>,
+    defer_secure: bool,
+    kms_until_recovery: Option<Rc<FakeDevice>>,
+    blocked_kms: bool,
+}
+impl NativeReadinessState {
+    fn kms_blocked(&self) -> bool {
+        self.kms_until_recovery.as_ref().is_some_and(|device| {
+            !commits(device).iter().any(|(_, flags, token, _)| {
+                flags & drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET != 0 && *token == 0
+            })
+        })
+    }
+}
+struct NativeReadinessHost {
+    state: Rc<RefCell<NativeReadinessState>>,
+    draw: DrawHost,
+    retry: bool,
+}
+impl OutputDrawHost for NativeReadinessHost {
+    fn requires_native_readiness(&self) -> bool {
+        true
+    }
+    fn retry_waiting(&self) -> bool {
+        self.retry
+    }
+    fn take_readiness(
+        &mut self,
+    ) -> lawn_compositor::backend::drm::scene_output_host::FrameReadiness {
+        use lawn_compositor::{
+            backend::drm::scene_output_host::FrameReadiness, render::sync_fence::FenceStatus,
+        };
+        let mut state = self.state.borrow_mut();
+        state.readiness_queries += 1;
+        let mut fences: Vec<_> = state.pending_source.take().into_iter().collect();
+        if let Some(proof) = state.gpu_proof.as_ref() {
+            if proof.status() == FenceStatus::Signaled {
+                // The actual private readiness object completed; retire
+                // this fixture obligation once (no fabricated VkFence).
+                state.gpu_proof.take();
+                state.gpu_reaped += 1;
+            } else {
+                fences.push(proof.duplicate());
+            }
+        }
+        FrameReadiness {
+            fences,
+            needs_recheck: false,
+            blocked_on_kms: state.blocked_kms && state.kms_blocked(),
+        }
+    }
+    fn render_attempt(
+        &mut self,
+        req: DrawRequest,
+        prepared: &mut bool,
+        controller: &mut ScanoutController,
+    ) -> Option<PreparedFrame> {
+        let (blocked, secure) = {
+            let mut state = self.state.borrow_mut();
+            state.attempts.push((req.frame, req.secure_scanout));
+            state.blocked_kms = state.kms_blocked();
+            let source = if req.secure_scanout {
+                None // old desktop source is not part of the secure scene
+            } else {
+                state
+                    .source
+                    .as_ref()
+                    .filter(|source| !source.is_signaled())
+                    .map(|source| source.duplicate())
+            };
+            state.pending_source = source;
+            let blocked = state.pending_source.is_some() || state.blocked_kms;
+            let secure = if blocked && std::mem::take(&mut state.defer_secure) {
+                state.runtime.clone()
+            } else {
+                None
+            };
+            (blocked, secure)
+        };
+        if let Some(runtime) = secure.and_then(|weak| weak.upgrade()) {
+            // Arrives while the outer driver/host is rendering. The actual
+            // runtime queues it and drains after this failed attempt.
+            runtime.set_secure_scanout(true);
+        }
+        self.retry = blocked;
+        if blocked {
+            *prepared = true;
+            return None;
+        }
+        self.draw.render_attempt(req, prepared, controller)
+    }
+}
+fn readiness_fixture() -> (NativeRuntimeFixture, Rc<RefCell<NativeReadinessState>>) {
+    let state = Rc::new(RefCell::new(NativeReadinessState::default()));
+    let fixture = NativeRuntimeFixture::new(NativeReadinessHost {
+        state: state.clone(),
+        draw: DrawHost::default(),
+        retry: false,
+    });
+    state.borrow_mut().runtime = Some(fixture.runtime.downgrade());
+    (fixture, state)
+}
+fn readiness_eventfd() -> (Rc<SyncFence>, std::os::fd::OwnedFd) {
+    let fd = rustix::event::eventfd(
+        0,
+        rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+    )
+    .unwrap();
+    let proof = Rc::new(SyncFence::new(fd.as_fd().try_clone_to_owned().unwrap()));
+    (proof, fd)
+}
+fn readiness_signal(fd: &std::os::fd::OwnedFd) {
+    assert_eq!(rustix::io::write(fd, &1u64.to_ne_bytes()).unwrap(), 8);
+}
+fn readiness_until(f: &NativeRuntimeFixture, mut done: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "native readiness deadline");
+        f.main.event_loop().dispatch().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+fn readiness_flip_current(f: &NativeRuntimeFixture, sequence: u32) {
+    let frame = f
+        .runtime
+        .inspect(|driver| driver.frames().pending_frame().unwrap())
+        .unwrap();
+    f.flip(frame, sequence);
+}
+fn readiness_assert_no_clock(f: &NativeRuntimeFixture) {
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    assert_eq!(f.runtime.timeout_armed(), None);
+}
+#[test]
+fn runtime_native_readiness_real_fence_wakes_retry_once_and_idle_gpu_proof_reaps() {
+    let (f, state) = readiness_fixture();
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    readiness_assert_no_clock(&f);
+
+    let (source, writer) = readiness_eventfd();
+    state.borrow_mut().source = Some(source);
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(&f, || state.borrow().attempts.len() == 2);
+    assert_eq!(commits(&f.device).len(), 1);
+    readiness_assert_no_clock(&f);
+    for _ in 0..8 {
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(state.borrow().attempts.len(), 2);
+
+    // No polling or forced draw: the actual eventfd source wakes the blocked
+    // transaction. Its failed local generation is never reused as a frame.
+    readiness_signal(&writer);
+    readiness_until(&f, || commits(&f.device).len() == 2);
+    readiness_flip_current(&f, 2);
+    assert_eq!(state.borrow().attempts.len(), 3);
+    readiness_assert_no_clock(&f);
+
+    // A successful asynchronous frame still registers an actual proof watch,
+    // independent of retry or the display clock. When it becomes idle, a
+    // real readiness callback must retire the controlled GPU obligation.
+    let (gpu, writer) = readiness_eventfd();
+    state.borrow_mut().gpu_proof = Some(gpu);
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(&f, || commits(&f.device).len() == 3);
+    readiness_flip_current(&f, 3);
+    assert_eq!(state.borrow().gpu_reaped, 0);
+    readiness_assert_no_clock(&f);
+    readiness_signal(&writer);
+    readiness_until(&f, || state.borrow().gpu_reaped == 1);
+    let queries = state.borrow().readiness_queries;
+    let attempts = state.borrow().attempts.len();
+    for _ in 0..8 {
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(state.borrow().readiness_queries, queries);
+    assert_eq!(state.borrow().attempts.len(), attempts);
+    assert_eq!(commits(&f.device).len(), 3);
+    readiness_assert_no_clock(&f);
+    assert!(f.runtime.take_error().is_none());
+}
+
+#[test]
+fn runtime_native_readiness_new_scene_supersedes_never_signaled_source() {
+    let (f, state) = readiness_fixture();
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    let (old, old_writer) = readiness_eventfd();
+    state.borrow_mut().source = Some(old.clone());
+    f.runtime.schedule_frame(Reason::Surface, false);
+    readiness_until(&f, || state.borrow().attempts.len() == 2);
+    readiness_assert_no_clock(&f);
+
+    // The next current scene no longer samples that client buffer. It must
+    // not wait for its abandoned dependency forever.
+    state.borrow_mut().source = None;
+    f.runtime.schedule_frame(Reason::Surface, false);
+    readiness_until(&f, || commits(&f.device).len() == 2);
+    assert!(!old.is_signaled());
+    readiness_flip_current(&f, 2);
+    readiness_assert_no_clock(&f);
+    let queries = state.borrow().readiness_queries;
+    let attempts = state.borrow().attempts.len();
+
+    // Late readiness of the obsolete source cannot revive a stale frame.
+    readiness_signal(&old_writer);
+    for _ in 0..8 {
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(state.borrow().readiness_queries, queries);
+    assert_eq!(state.borrow().attempts.len(), attempts);
+    assert_eq!(commits(&f.device).len(), 2);
+    readiness_assert_no_clock(&f);
+    assert!(f.runtime.take_error().is_none());
+}
+
+#[test]
+fn runtime_native_readiness_deferred_secure_change_withdraws_obsolete_desktop_wait() {
+    let (f, state) = readiness_fixture();
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    let (old, _never_signal) = readiness_eventfd();
+    {
+        let mut state = state.borrow_mut();
+        state.source = Some(old.clone());
+        state.defer_secure = true;
+    }
+    f.runtime.schedule_frame(Reason::Surface, false);
+    // No external scene request after deferred secure edge. The output
+    // driver must itself invalidate the obsolete active-source retry.
+    readiness_until(&f, || commits(&f.device).len() == 2);
+    assert!(!old.is_signaled());
+    assert!(state.borrow().attempts.last().unwrap().1);
+    assert!(!f.runtime.last_presented_visible_secure());
+    readiness_flip_current(&f, 2);
+    assert!(f.runtime.last_presented_visible_secure());
+    readiness_assert_no_clock(&f);
+    assert!(f.runtime.take_error().is_none());
+}
+
+#[test]
+fn runtime_native_readiness_kms_only_block_rechecks_after_real_timeout_reassertion() {
+    let (f, state) = readiness_fixture();
+    f.runtime
+        .update(|driver| driver.set_flip_timeout(500 * MILLISECOND))
+        .unwrap();
+    assert!(f.runtime.enable().unwrap());
+    let first = f
+        .runtime
+        .inspect(|driver| driver.token_for_frame(1).unwrap())
+        .unwrap();
+    // Initial modeset remains without its event. The fixture's KMS-only
+    // condition clears only when the existing timeout recovery actually
+    // issues a successful tokenless blocking reassertion.
+    state.borrow_mut().kms_until_recovery = Some(f.device.clone());
+    f.runtime.schedule_frame(Reason::Surface, false);
+    readiness_until(&f, || state.borrow().attempts.len() == 2);
+    assert_eq!(commits(&f.device).len(), 1);
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    assert!(f.runtime.timeout_armed().is_some());
+    readiness_until(&f, || commits(&f.device).len() >= 3);
+    assert!(commits(&f.device).iter().any(|(_, flags, token, _)| {
+        flags & drm_ffi::DRM_MODE_ATOMIC_ALLOW_MODESET != 0 && *token == 0
+    }));
+    assert!(
+        f.runtime
+            .inspect(|driver| driver.token_for_frame(1).is_none())
+            .unwrap()
+    );
+    // Recovery generated a real fresh commit, not a fake completion
+    // credited to the missing event. Its old cookie cannot retire it.
+    let pending = f
+        .runtime
+        .inspect(|driver| driver.frames().pending_frame())
+        .unwrap();
+    f.raw_flip(first, 2);
+    assert_eq!(
+        f.runtime
+            .inspect(|driver| driver.frames().pending_frame())
+            .unwrap(),
+        pending
+    );
+    readiness_flip_current(&f, 3);
+    readiness_assert_no_clock(&f);
+    assert!(f.runtime.take_error().is_none());
+}
+
+#[test]
+fn runtime_native_readiness_configuration_release_and_disable_keep_idle_gpu_watch() {
+    for disable in [false, true] {
+        let (f, state) = readiness_fixture();
+        assert!(f.runtime.enable().unwrap());
+        f.flip(1, 1);
+        let (gpu, writer) = readiness_eventfd();
+        state.borrow_mut().gpu_proof = Some(gpu);
+        f.runtime.schedule_frame(Reason::Scene, false);
+        readiness_until(&f, || commits(&f.device).len() == 2);
+        readiness_flip_current(&f, 2);
+        readiness_assert_no_clock(&f);
+        assert_eq!(state.borrow().gpu_reaped, 0);
+
+        if disable {
+            f.runtime.disable();
+            assert!(!f.runtime.inspect(|driver| driver.enabled()).unwrap());
+        } else {
+            // Even a discarded grouped-configuration reservation invokes
+            // the actual release hook; it must not lose an idle proof watch.
+            let guard = f.runtime.configuration_guard().unwrap();
+            drop(guard);
+        }
+        readiness_assert_no_clock(&f);
+        let before = commits(&f.device).len();
+        readiness_signal(&writer);
+        readiness_until(&f, || state.borrow().gpu_reaped == 1);
+        assert_eq!(commits(&f.device).len(), before);
+        readiness_assert_no_clock(&f);
+        assert!(f.runtime.take_error().is_none());
+    }
+}
+
+#[test]
+fn runtime_native_readiness_failed_real_descriptor_stops_and_disables_route() {
+    let (f, state) = readiness_fixture();
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    let (read, peer) = UnixStream::pair().unwrap();
+    state.borrow_mut().gpu_proof = Some(Rc::new(SyncFence::new(read.into())));
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(&f, || commits(&f.device).len() == 2);
+    let withdrawn = Rc::new(Cell::new(0));
+    let _withdrawal = f.runtime.fatal_renderer_withdrawn().connect({
+        let withdrawn = withdrawn.clone();
+        let weak = f.runtime.downgrade();
+        move |_| {
+            let runtime = weak.upgrade().unwrap();
+            // The terminal edge runs before queued frame events, with the
+            // driver/host free for the session's synchronous stop.
+            assert_eq!(withdrawn.get(), 0);
+            assert!(!runtime.inspect(|driver| driver.enabled()).unwrap());
+            withdrawn.set(1);
+            runtime.disable();
+        }
+    });
+    let discarded = Rc::new(Cell::new(0));
+    let _events = f.runtime.events().connect({
+        let withdrawn = withdrawn.clone();
+        let discarded = discarded.clone();
+        move |event| {
+            if matches!(event, OutputFrameEvent::Discarded { .. }) {
+                assert_eq!(withdrawn.get(), 1, "withdraw authority before frame events");
+                discarded.set(discarded.get() + 1);
+            }
+        }
+    });
+    // Real HUP/failed fence, not a successful readiness signal.
+    drop(peer);
+    readiness_until(&f, || {
+        f.runtime.inspect(|driver| !driver.enabled()).unwrap()
+    });
+    assert_eq!(withdrawn.get(), 1);
+    assert!(discarded.get() > 0);
+    let error = f.runtime.take_error().expect("native render failure");
+    assert!(
+        error
+            .to_string()
+            .contains("native render dependency failed")
+    );
+    assert_eq!(state.borrow().gpu_reaped, 0);
+    assert_eq!(
+        f.runtime.inspect(|driver| driver.route_proof()).unwrap(),
+        lawn_compositor::backend::drm::drm_output_frames::RouteProof::ConfirmedDark
+    );
+    readiness_assert_no_clock(&f);
+    let committed = commits(&f.device).len();
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(commits(&f.device).len(), committed);
+    assert!(f.runtime.enable().is_err());
+    assert_eq!(withdrawn.get(), 1, "terminal withdrawal is one-shot");
+}
+
 #[test]
 fn runtime_actual_native_timeout_abandons_presentation_and_removes_cookie() {
     let mut host = DrawHost::default();
@@ -4953,7 +5350,25 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             reference_white: 203,
         })
         .collect();
-    for test_only in [true, false] {
+    // An otherwise identical EglRenderer (same actual context and Rust type)
+    // is not the exact renderer owner already attached to these heads. Reject
+    // before either mock device receives even an atomic TEST_ONLY request.
+    for (test_only, foreign_owner) in [(true, true), (true, false), (false, false)] {
+        let target_renderer = if foreign_owner {
+            Rc::new(RefCell::new(EglRenderer::new(egl.clone())))
+        } else {
+            renderer.clone()
+        };
+        let before_atomic: Vec<_> = devices
+            .iter()
+            .map(|device| {
+                device
+                    .events()
+                    .iter()
+                    .filter(|event| matches!(event, Event::Test(..) | Event::Commit(..)))
+                    .count()
+            })
+            .collect();
         let result = configure_output_targets(
             &bound,
             &changes,
@@ -4983,7 +5398,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                     EglRenderTarget::create_pbuffer(&egl, SIZE).map_err(|_| PreparationFailed)?,
                 )));
                 let filled = fill_black_modeset_buffer(
-                    &mut renderer.borrow_mut(),
+                    &mut target_renderer.borrow_mut(),
                     &mut target,
                     ModesetBufferOptions {
                         output_id: &head.config.borrow().name,
@@ -5007,12 +5422,35 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                     .ok_or(PreparationFailed)?;
                 Ok(PreparedNativeMode {
                     driver: Some(driver),
-                    target: Some(Box::new(target)),
+                    target: Some(lawn_compositor::backend::drm::scene_output_host::PreparedCompositedTarget::typed(&target_renderer, Box::new(target))),
                     carried: None,
                     park,
                 })
             },
         );
+        if foreign_owner {
+            use lawn_compositor::backend::drm::drm_commit_coordinator::DrmCommitStatus::PreparationFailed;
+            assert_eq!(result.status, PreparationFailed);
+            assert_eq!(result.detail, "target replacement unavailable");
+            for (index, device) in devices.iter().enumerate() {
+                assert_eq!(
+                    device
+                        .events()
+                        .iter()
+                        .filter(|event| matches!(event, Event::Test(..) | Event::Commit(..)))
+                        .count(),
+                    before_atomic[index]
+                );
+            }
+            assert!(
+                bound.heads().iter().all(|head| !head
+                    .output
+                    .runtime
+                    .inspect(|d| d.enabled())
+                    .unwrap())
+            );
+            continue;
+        }
         assert!(result.succeeded());
         for (head, device) in bound.heads().iter().zip(&devices) {
             assert_eq!(commits(device).len(), usize::from(!test_only));
@@ -6772,7 +7210,6 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     let texture = f
         .runtime
         .capture_transition(&mut |r| {
-            use lawn_compositor::render::renderer::Renderer;
             assert!(r.state().capturing);
             r.clear(lawn_compositor::render::renderer::Color {
                 r: 0.,
@@ -6844,4 +7281,322 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
     assert_eq!(begins.get(), 2);
     assert_eq!(f.runtime.inspect(|d| d.statistics().renders).unwrap(), 2);
     f.flip(3, 3);
+}
+
+/// An actual Vulkan local target and the shared native FramePlan/Scene host,
+/// using the existing *recording* KMS device/event source. This fixture never
+/// constructs NativeInterop, exports or imports a DMA-BUF, manufactures a
+/// SYNC_FD, allocates a native pool, or claims real KMS scanout. Its purpose is
+/// to prove the backend-neutral frame/presentation and storage owner wiring.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires an actual Vulkan ICD; KMS side is deliberately a recording mock"]
+fn actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            scene_output_host::{
+                CompositedTarget, DrawCompletion, FrameFinish, PreparedCompositedTarget,
+                SceneDrawCallbacks, SceneDrawSettings,
+            },
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{
+            fence_watch::SurfaceDispatcher,
+            output::{Output, OutputView},
+            shm_pool::ShmPool,
+        },
+        display::{
+            display_manager::DisplayManager,
+            native_scene_output::{SceneOutputBinding, SceneOutputContext},
+            output_frame_binding::FrameTokens,
+        },
+        render::{
+            texture::PixelFormat, vulkan_device::VulkanDevice, vulkan_image::VulkanTarget,
+            vulkan_renderer::VulkanRenderer,
+        },
+        scene::scene::Scene,
+    };
+    use lawn_toolkit::base::geometry::Point;
+    use std::{io::Write, rc::Weak};
+
+    struct Completed {
+        mock_fb: u32,
+        pixel: u32,
+        target: Weak<VulkanTarget>,
+    }
+    // Retain each exact actual local GPU image in a mock display storage
+    // owner. The mock FB number is intentionally not a DRM registration.
+    struct MockDisplayStorage {
+        mock_fb: u32,
+        _gpu_target: Rc<VulkanTarget>,
+        dropped: Rc<RefCell<Vec<u32>>>,
+    }
+    impl CompositedFrameStorage for MockDisplayStorage {}
+    impl Drop for MockDisplayStorage {
+        fn drop(&mut self) {
+            self.dropped.borrow_mut().push(self.mock_fb);
+        }
+    }
+    struct LocalVulkanMockTarget {
+        device: Rc<VulkanDevice>,
+        recording: Option<Rc<VulkanTarget>>,
+        completed: Rc<RefCell<Vec<Completed>>>,
+        dropped: Rc<RefCell<Vec<u32>>>,
+    }
+    impl LocalVulkanMockTarget {
+        fn complete(&mut self, renderer: &mut VulkanRenderer) -> FrameFinish {
+            let target = self.recording.take().expect("real local recording target");
+            // Actual GPU submission, exact Vk fence wait and host readback.
+            // A mere submission/failed fence cannot enter the mock KMS ledger.
+            let bitmap = renderer
+                .finish_frame_readback()
+                .expect("actual Vulkan GPU completion");
+            assert!(!renderer.in_frame());
+            assert!(!renderer.frame_failed());
+            assert!(
+                !target.busy(),
+                "issuing Vulkan GPU work has actually completed"
+            );
+            let mock_fb = 55 + u32::try_from(self.completed.borrow().len()).unwrap();
+            self.completed.borrow_mut().push(Completed {
+                mock_fb,
+                pixel: bitmap.pixel(6, 5),
+                target: Rc::downgrade(&target),
+            });
+            FrameFinish {
+                swapped: true,
+                buffer: Some(CompositedBuffer {
+                    primary: composed(mock_fb),
+                    storage: Box::new(MockDisplayStorage {
+                        mock_fb,
+                        _gpu_target: target,
+                        dropped: self.dropped.clone(),
+                    }),
+                }),
+                completion: DrawCompletion {
+                    drawn_at: Some(monotonic_now()),
+                    // No invented native fence: local GPU work is already proved.
+                    ..Default::default()
+                },
+            }
+        }
+    }
+    impl CompositedTarget<VulkanRenderer> for LocalVulkanMockTarget {
+        fn begin(&mut self, renderer: &mut VulkanRenderer) -> bool {
+            assert!(Rc::ptr_eq(renderer.device(), &self.device));
+            self.recording.take(); // previous canceled local recording, if any
+            let target = VulkanTarget::new(&self.device, SIZE).expect("actual Vk target");
+            assert!(renderer.begin_frame(target.clone()));
+            self.recording = Some(target);
+            true
+        }
+        fn finish(&mut self, renderer: &mut VulkanRenderer) -> (bool, Option<CompositedBuffer>) {
+            let result = self.complete(renderer);
+            (result.swapped, result.buffer)
+        }
+        fn finish_with_completion(&mut self, renderer: &mut VulkanRenderer) -> FrameFinish {
+            self.complete(renderer)
+        }
+    }
+    fn shm_color(bgra: [u8; 4]) -> Rc<dyn SurfaceBuffer> {
+        let mut file = std::fs::File::from(
+            rustix::fs::memfd_create("lawn-vk-mock-kms-shm", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap(),
+        );
+        let pixels = bgra.repeat(8 * 8);
+        file.write_all(&pixels).unwrap();
+        let pool = ShmPool::create(file.into(), pixels.len() as i32).unwrap();
+        Rc::new(
+            pool.create_buffer(Size::new(8, 8), 0, 32, PixelFormat::Bgra8888)
+                .unwrap(),
+        )
+    }
+
+    let main = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(SIZE);
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let model = Output {
+        name: "real-vulkan-mock-kms".into(),
+        display_id: "real-vulkan-mock-kms".into(),
+        pixel_size: SIZE,
+        ..Default::default()
+    };
+    let id = compositor
+        .mutate(|tree| {
+            tree.set_output_views(vec![OutputView {
+                id: model.display_id.clone(),
+                wayland_name: model.name.clone(),
+                scale: model.scale,
+                bounds: model.logical_bounds(),
+            }]);
+            let id = tree.create_surface();
+            tree.set_surface_position(id, Point::new(6, 5));
+            id
+        })
+        .unwrap();
+    let done = Rc::new(Cell::new(0));
+    let feedback = Rc::new(RefCell::new(Vec::new()));
+    let commit_color = |buffer: &Rc<dyn SurfaceBuffer>| {
+        compositor
+            .mutate(|tree| {
+                let surface = tree.surface_mut(id).unwrap();
+                surface.attach(Some(buffer), Point::default());
+                // A same-sized new SHM attachment does not imply full damage.
+                // This real producer changed every pixel: request it explicitly.
+                surface.damage_buffer(Rect::from(Size::new(8, 8)));
+                let done = done.clone();
+                surface.request_frame_callback(move |time| {
+                    if time.is_some() {
+                        done.set(done.get() + 1);
+                    }
+                });
+                let feedback = feedback.clone();
+                surface.request_presentation_callback(move |result| {
+                    feedback.borrow_mut().push(result.valid());
+                });
+                tree.commit(id);
+                assert!(!tree.surface(id).unwrap().current_commit_damage().is_empty());
+            })
+            .unwrap();
+    };
+    let red = shm_color([0, 0, 255, 255]);
+    let green = shm_color([0, 255, 0, 255]);
+    let blue = shm_color([255, 0, 0, 255]);
+    commit_color(&red);
+    let device = VulkanDevice::open_offscreen().expect("actual Vulkan software device");
+    let renderer = Rc::new(RefCell::new(VulkanRenderer::new(device.clone()).unwrap()));
+    let completed = Rc::new(RefCell::new(Vec::<Completed>::new()));
+    let dropped = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let target = || LocalVulkanMockTarget {
+        device: device.clone(),
+        recording: None,
+        completed: completed.clone(),
+        dropped: dropped.clone(),
+    };
+    // Same VkDevice + same Rust renderer type is not the same renderer owner.
+    let other_owner = Rc::new(RefCell::new(VulkanRenderer::new(device.clone()).unwrap()));
+    let wrong_owner = PreparedCompositedTarget::typed(&other_owner, Box::new(target()));
+    assert!(wrong_owner.belongs_to(&other_owner));
+    assert!(!wrong_owner.belongs_to(&renderer));
+    drop(wrong_owner);
+    drop(other_owner);
+    let (f, _bound) =
+        NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
+            let bound = SceneOutputBinding::new(
+                driver,
+                target(),
+                &SceneOutputContext {
+                    renderer: renderer.clone(),
+                    scene: scene.clone(),
+                    manager: Rc::new(DisplayManager::default()),
+                    compositor: compositor.clone(),
+                    tokens: Rc::new(FrameTokens::default()),
+                    event_loop,
+                },
+                model,
+                Rc::new(SceneDrawSettings::default()),
+                SceneDrawCallbacks::default(),
+                false,
+            )
+            .expect("shared typed native scene/frame binding");
+            (bound.runtime.clone(), bound)
+        });
+    assert!(completed.borrow().is_empty());
+    assert!(f.runtime.enable().unwrap());
+    assert_eq!(completed.borrow().len(), 1);
+    assert_eq!(completed.borrow()[0].pixel, 0xffff0000);
+    assert_eq!(commits(&f.device).len(), 1);
+    assert_eq!(prop(&commits(&f.device)[0].0, PRIMARY, 1), Some(55));
+    assert!(completed.borrow()[0].target.upgrade().is_some());
+    assert!(dropped.borrow().is_empty());
+    // Original wl_surface frame callback is a scheduling hint, not display
+    // proof. wp_presentation must remain pending until the matching flip.
+    assert_eq!(done.get(), 1);
+    assert!(feedback.borrow().is_empty());
+    let first_token = f
+        .runtime
+        .inspect(|d| d.token_for_frame(1))
+        .unwrap()
+        .unwrap();
+    f.flip(1, 1);
+    assert_eq!(*feedback.borrow(), [true]);
+    assert!(
+        completed.borrow()[0].target.upgrade().is_some(),
+        "mock display still owns frame one"
+    );
+
+    commit_color(&green);
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.drive_to_commit(2);
+    assert_eq!(completed.borrow().len(), 2);
+    assert_eq!(completed.borrow()[1].pixel, 0xff00ff00);
+    assert_eq!(completed.borrow()[1].mock_fb, 56);
+    assert_eq!(prop(&commits(&f.device)[1].0, PRIMARY, 1), Some(56));
+    assert!(completed.borrow()[0].target.upgrade().is_some());
+    assert!(completed.borrow()[1].target.upgrade().is_some());
+    assert_eq!(*feedback.borrow(), [true]);
+    // A duplicate stale source cookie must not publish frame two or free frame one.
+    f.raw_flip(first_token, 99);
+    assert_eq!(*feedback.borrow(), [true]);
+    assert!(completed.borrow()[0].target.upgrade().is_some());
+    assert!(
+        f.runtime
+            .inspect(|d| d.token_for_frame(2))
+            .unwrap()
+            .is_some()
+    );
+    f.flip(2, 2);
+    assert_eq!(*feedback.borrow(), [true, true]);
+    assert_eq!(*dropped.borrow(), [55]);
+    assert!(
+        completed.borrow()[0].target.upgrade().is_none(),
+        "retired only after matched replacement"
+    );
+    assert!(completed.borrow()[1].target.upgrade().is_some());
+
+    // Third genuine GPU frame plus deliberately absent recording-KMS flip:
+    // successful Vulkan readback must not promote an unknown KMS presentation.
+    f.runtime
+        .update(|d| d.set_flip_timeout(5 * MILLISECOND))
+        .unwrap();
+    commit_color(&blue);
+    f.runtime.schedule_frame(Reason::Scene, false);
+    f.drive_to_commit(3);
+    assert_eq!(completed.borrow()[2].pixel, 0xff0000ff);
+    assert_eq!(prop(&commits(&f.device)[2].0, PRIMARY, 1), Some(57));
+    let timed_out = f
+        .runtime
+        .inspect(|d| d.token_for_frame(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(*feedback.borrow(), [true, true]);
+    for _ in 0..100 {
+        if feedback.borrow().len() == 3 {
+            break;
+        }
+        assert!(f.runtime.timeout_armed().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(*feedback.borrow(), [true, true, false]);
+    assert!(
+        f.runtime
+            .inspect(|d| d.token_for_frame(3))
+            .unwrap()
+            .is_none()
+    );
+    f.raw_flip(timed_out, 4);
+    assert_eq!(*feedback.borrow(), [true, true, false]);
+    assert!(
+        !f.device
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::Prime | Event::Add(_) | Event::GbmImport(..)))
+    );
+    eprintln!(
+        "actual Vulkan local Scene/SHM pixels and mock KMS ledger/timeout retirement PASS; no real DMA_BUF/FB/SyncFD/KMS claimed"
+    );
 }

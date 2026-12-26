@@ -450,6 +450,31 @@ impl NativeDisplayController {
         );
         Some(self.controller.apply(&request, "topology", -1))
     }
+    /// Native Vulkan has one exact DRM/renderer ownership domain. A current,
+    /// non-retryable reprobe failure cannot leave that owner accepting new
+    /// frames or report the old route as ready. Borrowed/stale configurations
+    /// remain ordinary retries; the GLES policy is unchanged.
+    fn terminal_native_reprobe(&self, epoch: u64, error: &io::Error) -> bool {
+        if !self.backend.backend.renderer.is_vulkan()
+            || self.backend.runtime.is_stopped()
+            || !self.backend.backend.session.is_active()
+            || self.backend.runtime.topology_epoch() != epoch
+            || error.kind() == io::ErrorKind::WouldBlock
+        {
+            return false;
+        }
+        let reason = format!("Native Vulkan reprobe cannot continue: {error}");
+        // No policy/driver/host borrow is held. Revoke the seat and use the
+        // existing native output disable/retirement path before ending the
+        // shared device lifetime; unproved storage stays quarantined.
+        self.backend.runtime.stop();
+        self.backend.backend.renderer.fail_native_topology(&reason);
+        crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Critical, |log| {
+            log.append(&reason);
+        });
+        self.backend.backend.event_loop().quit(1);
+        true
+    }
     /// Source current-device reprobe, invoked by the source topology
     /// coordinator after any pending native configuration completes. All
     /// replacement EGL/GBM targets and callback owners are prepared before
@@ -459,15 +484,24 @@ impl NativeDisplayController {
         let hardware = self.manager.hardware()?;
         if self.controller.busy()
             || self.manager.is_publishing()
+            || self.backend.runtime.is_stopped()
             || !self.backend.backend.session.is_active()
         {
             return None;
         }
         let mut policy = self.policy.try_borrow_mut().ok()?;
+        let epoch = self.backend.runtime.topology_epoch();
+        let refresh = match self.backend.backend.plan_secondary_refresh() {
+            Ok(refresh) => refresh,
+            Err(error) => {
+                drop(policy);
+                self.terminal_native_reprobe(epoch, &error);
+                return None;
+            }
+        };
         policy.linear_buffers = false;
         policy.route_alternatives.clear();
         self.publisher.withdraw_cursor();
-        let refresh = self.backend.backend.plan_secondary_refresh().ok()?;
         let old = self.backend.runtime.outputs.heads();
         let old_hdr = old
             .iter()
@@ -510,8 +544,8 @@ impl NativeDisplayController {
                         log.append(&format!("Native reprobe preparation failed: {error}"));
                     },
                 );
-                if removed_any {
-                    drop(policy);
+                drop(policy);
+                if !self.terminal_native_reprobe(epoch, &error) && removed_any {
                     self.manager.clear_applied(hardware.topology_generation);
                 }
                 return None;
@@ -526,9 +560,9 @@ impl NativeDisplayController {
             policy.color_transform,
         ) {
             Ok(result) => result,
-            Err(_) => {
-                if removed_any {
-                    drop(policy);
+            Err(error) => {
+                drop(policy);
+                if !self.terminal_native_reprobe(prepared.epoch, &error) && removed_any {
                     self.manager.clear_applied(hardware.topology_generation);
                 }
                 return None;
@@ -556,7 +590,8 @@ impl NativeDisplayController {
             }
         };
         let current = || {
-            self.backend.backend.session.is_active()
+            !self.backend.runtime.is_stopped()
+                && self.backend.backend.session.is_active()
                 && self.backend.runtime.topology_epoch() == prepared.epoch
         };
         if !current() {

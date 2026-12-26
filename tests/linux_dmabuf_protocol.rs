@@ -66,6 +66,7 @@ struct Imported {
 }
 struct Device {
     formats: DmaBufFormats,
+    implicit: bool,
     main: libc::dev_t,
     scanout: libc::dev_t,
     fail: bool,
@@ -74,6 +75,9 @@ struct Device {
 impl DmaBufDevice for Device {
     fn dma_buf_formats(&self) -> &DmaBufFormats {
         &self.formats
+    }
+    fn supports_implicit_modifier(&self) -> bool {
+        self.implicit
     }
     fn dma_buf_main_device(&self) -> libc::dev_t {
         self.main
@@ -97,11 +101,17 @@ impl DmaBufDevice for Device {
 fn device(main: libc::dev_t, formats: DmaBufFormats, fail: bool) -> Rc<RefCell<Device>> {
     Rc::new(RefCell::new(Device {
         formats,
+        implicit: true,
         main,
         scanout: 42,
         fail,
         imports: vec![],
     }))
+}
+fn explicit_device(main: libc::dev_t, formats: DmaBufFormats) -> Rc<RefCell<Device>> {
+    let device = device(main, formats, false);
+    device.borrow_mut().implicit = false;
+    device
 }
 fn fixture_formats() -> DmaBufFormats {
     DmaBufFormats::from([
@@ -409,6 +419,151 @@ fn native_dmabuf_platform_versions_and_legacy_format_order() {
         task.join().unwrap();
     }
 }
+#[test]
+fn explicit_only_dmabuf_wire_advertises_exact_modifiers_for_all_supported_versions() {
+    // The native Vulkan importer has no implicit image layout. Include a
+    // stray INVALID, duplication and blocked modifier to prove the factory
+    // never creates an implicit or empty advertised format from them.
+    let fixture = Fixture::new(explicit_device(
+        7,
+        DmaBufFormats::from([
+            (RGB, vec![A, A, IMPLICIT_MODIFIER, CCS, B]),
+            (YUV, vec![QCOM]),
+        ]),
+    ));
+    assert_eq!(
+        fixture
+            .global
+            .as_ref()
+            .unwrap()
+            .manager()
+            .version_supported_by_platform(),
+        4
+    );
+    let unsupported = Fixture::new(explicit_device(
+        7,
+        DmaBufFormats::from([(RGB, vec![IMPLICIT_MODIFIER, CCS])]),
+    ));
+    assert!(unsupported.global.is_none());
+
+    for version in 1..=4 {
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let global: dmabuf::ZwpLinuxDmabufV1 =
+                globals.bind(&q.handle(), version..=version, ()).unwrap();
+            let mut state = State::default();
+            if version == 4 {
+                let compositor: wl_compositor::WlCompositor =
+                    globals.bind(&q.handle(), 4..=4, ()).unwrap();
+                let surface = compositor.create_surface(&q.handle(), ());
+                let default = global.get_default_feedback(&q.handle(), 0);
+                let surface_fb = global.get_surface_feedback(&surface, &q.handle(), 1);
+                q.roundtrip(&mut state).unwrap();
+                default.destroy();
+                surface_fb.destroy();
+                surface.destroy();
+            } else {
+                q.roundtrip(&mut state).unwrap();
+            }
+            tx.send((global.version(), state.events, state.feedback))
+                .unwrap();
+        });
+        let (v, events, feedback) = fixture.recv(&rx);
+        assert_eq!(v, version);
+        assert_eq!(
+            events,
+            if version == 3 {
+                vec![Event::Modifier(RGB, A), Event::Modifier(RGB, B)]
+            } else {
+                vec![]
+            }
+        );
+        let expected = |id| {
+            vec![
+                Event::Main(7),
+                Event::Table(vec![(RGB, 0, A), (RGB, 0, B)]),
+                Event::Target(7),
+                Event::Flags(0),
+                Event::Indices(vec![0, 1]),
+                Event::TrancheDone,
+                Event::Done,
+            ]
+            .into_iter()
+            .map(|event| (id, event))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            feedback,
+            if version == 4 {
+                [expected(0), expected(1)].concat()
+            } else {
+                vec![]
+            }
+        );
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn explicit_only_dmabuf_wire_rejects_unadvertised_layout_before_import() {
+    // The old wire may request a layout after no legacy-format event. Its
+    // async import fails without a fabricated buffer. v4 has the stricter
+    // invalid_format pair contract, even with a compatible FourCC.
+    for (version, modifier, accepted) in [
+        (3, IMPLICIT_MODIFIER, false),
+        (3, B, false),
+        (4, IMPLICIT_MODIFIER, false),
+        (4, B, false),
+        (4, CCS, false),
+        (3, A, true),
+        (4, A, true),
+    ] {
+        let dev = explicit_device(7, DmaBufFormats::from([(RGB, vec![A, CCS])]));
+        let fixture = Fixture::new(dev.clone());
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let global: dmabuf::ZwpLinuxDmabufV1 =
+                globals.bind(&q.handle(), version..=version, ()).unwrap();
+            let params = global.create_params(&q.handle(), ());
+            let f = file(128);
+            add(&params, &f, 0, 0, 16, modifier);
+            params.create(4, 3, RGB, params::Flags::empty());
+            let mut state = State::default();
+            if version == 4 && !accepted {
+                q.roundtrip(&mut state).unwrap_err();
+                let error = conn.protocol_error().unwrap();
+                assert_eq!(error.code, params::Error::InvalidFormat as u32);
+                assert_eq!(error.object_id, params.id().protocol_id());
+                assert_eq!(error.object_interface, "zwp_linux_buffer_params_v1");
+                tx.send(()).unwrap();
+                return;
+            }
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.events.contains(&Event::Created), accepted);
+            assert_eq!(state.events.contains(&Event::Failed), !accepted);
+            if let Some(buffer) = state.created.take() {
+                buffer.destroy();
+            }
+            params.destroy();
+            global.destroy();
+            q.roundtrip(&mut state).unwrap(); // old rejection preserves connection
+            tx.send(()).unwrap();
+        });
+        fixture.recv(&rx);
+        task.join().unwrap();
+        assert_eq!(dev.borrow().imports.len(), usize::from(accepted));
+        if accepted {
+            assert_eq!(dev.borrow().imports[0].modifier, A);
+        }
+    }
+}
+
 #[test]
 fn native_dmabuf_feedback_table_tranches_managed_and_surface_lifecycle() {
     use lawn_compositor::render::color_description::{ColorDescription, ColorPrimaries};

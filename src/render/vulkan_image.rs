@@ -11,7 +11,7 @@ use super::{
 };
 use ash::vk;
 use lawn_toolkit::{
-    base::geometry::Size,
+    base::geometry::{RectF, Size},
     ui::bitmap::{Bitmap, Format},
 };
 use std::{
@@ -76,7 +76,7 @@ impl VulkanBuffer {
             .size(size as vk::DeviceSize)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe { device.create_buffer(&info, None) }?;
+        let buffer = owner.check_vk(unsafe { device.create_buffer(&info, None) })?;
         // Partial construction is also an owner: errors free in reverse order.
         let mut result = Self {
             owner: owner.clone(),
@@ -97,16 +97,19 @@ impl VulkanBuffer {
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(index);
-        result.memory = unsafe { device.allocate_memory(&alloc, None) }?;
+        result.memory = owner.check_vk(unsafe { device.allocate_memory(&alloc, None) })?;
         result.allocation_size = req.size;
         result.flags = flags;
-        unsafe { device.bind_buffer_memory(buffer, result.memory, 0) }?;
+        owner.check_vk(unsafe { device.bind_buffer_memory(buffer, result.memory, 0) })?;
         Ok(Rc::new(result))
     }
     pub(crate) fn raw(&self) -> vk::Buffer {
         self.buffer
     }
     pub(crate) fn write(&self, bytes: &[u8]) -> Result<()> {
+        if self.owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
         if bytes.len() != self.size {
             return Err(VulkanError::Invalid("staging write length"));
         }
@@ -114,14 +117,14 @@ impl VulkanBuffer {
         // SAFETY: This private buffer is newly allocated or otherwise only
         // written before its owner submits a command referencing it. The
         // validated mapping covers size, no GPU/CPU accesses overlap.
-        let mapped = unsafe {
+        let mapped = self.owner.check_vk(unsafe {
             device.map_memory(
                 self.memory,
                 0,
                 self.allocation_size,
                 vk::MemoryMapFlags::empty(),
             )
-        }?;
+        })?;
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len()) };
         let result = if self.flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
             Ok(())
@@ -130,7 +133,8 @@ impl VulkanBuffer {
                 .memory(self.memory)
                 .offset(0)
                 .size(vk::WHOLE_SIZE)];
-            unsafe { device.flush_mapped_memory_ranges(&range) }.map_err(VulkanError::from)
+            self.owner
+                .check_vk(unsafe { device.flush_mapped_memory_ranges(&range) })
         };
         unsafe { device.unmap_memory(self.memory) };
         result
@@ -139,22 +143,26 @@ impl VulkanBuffer {
     /// A real completion proof covers every prior device write to this
     /// buffer, and the caller will not submit another write during the map.
     pub(crate) unsafe fn read_after_proof(&self) -> Result<Vec<u8>> {
+        if self.owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
         let device = self.owner.device();
-        let mapped = unsafe {
+        let mapped = self.owner.check_vk(unsafe {
             device.map_memory(
                 self.memory,
                 0,
                 self.allocation_size,
                 vk::MemoryMapFlags::empty(),
             )
-        }?;
+        })?;
         let result = (|| {
             if !self.flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
                 let ranges = [vk::MappedMemoryRange::default()
                     .memory(self.memory)
                     .offset(0)
                     .size(vk::WHOLE_SIZE)];
-                unsafe { device.invalidate_mapped_memory_ranges(&ranges) }?;
+                self.owner
+                    .check_vk(unsafe { device.invalidate_mapped_memory_ranges(&ranges) })?;
             }
             let mut bytes = vec![0; self.size];
             unsafe {
@@ -186,6 +194,7 @@ pub(crate) struct VulkanImage {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     size: Size,
+    format: vk::Format,
     layout: Cell<vk::ImageLayout>,
 }
 impl VulkanImage {
@@ -194,8 +203,47 @@ impl VulkanImage {
         size: Size,
         usage: vk::ImageUsageFlags,
     ) -> Result<Rc<Self>> {
+        Self::with_format(owner, size, usage, TARGET_FORMAT)
+    }
+    pub(crate) fn with_format(
+        owner: &Rc<VulkanDevice>,
+        size: Size,
+        usage: vk::ImageUsageFlags,
+        format: vk::Format,
+    ) -> Result<Rc<Self>> {
+        Self::create(owner, size, usage, format, false)
+    }
+    /// Private GPU-only parent-prefix capture. The source native XRGB
+    /// attachment has no meaningful alpha channel; sample its captured RGB
+    /// with an alpha-one component mapping, like the source RGB FBO.
+    pub(crate) fn sampled_capture(
+        owner: &Rc<VulkanDevice>,
+        size: Size,
+        opaque: bool,
+    ) -> Result<Rc<Self>> {
+        Self::create(
+            owner,
+            size,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            TARGET_FORMAT,
+            opaque,
+        )
+    }
+    fn create(
+        owner: &Rc<VulkanDevice>,
+        size: Size,
+        usage: vk::ImageUsageFlags,
+        format: vk::Format,
+        opaque_sample: bool,
+    ) -> Result<Rc<Self>> {
         if owner.is_poisoned() {
             return Err(VulkanError::Poisoned);
+        }
+        if !matches!(
+            format,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+        ) {
+            return Err(VulkanError::Unsupported("SDR image format"));
         }
         byte_len(size)?;
         let limits = owner.physical().limits();
@@ -209,7 +257,7 @@ impl VulkanImage {
         let properties = unsafe {
             owner
                 .instance()
-                .get_physical_device_format_properties(owner.physical_handle(), TARGET_FORMAT)
+                .get_physical_device_format_properties(owner.physical_handle(), format)
         };
         let mut required = vk::FormatFeatureFlags::empty();
         if usage.contains(vk::ImageUsageFlags::SAMPLED) {
@@ -228,12 +276,12 @@ impl VulkanImage {
         }
         if !properties.optimal_tiling_features.contains(required) {
             return Err(VulkanError::Unsupported(
-                "required RGBA8 optimal image format features",
+                "required SDR optimal image format features",
             ));
         }
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(TARGET_FORMAT)
+            .format(format)
             .extent(extent(size))
             .mip_levels(1)
             .array_layers(1)
@@ -243,13 +291,14 @@ impl VulkanImage {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let device = owner.device();
-        let image = unsafe { device.create_image(&info, None) }?;
+        let image = owner.check_vk(unsafe { device.create_image(&info, None) })?;
         let mut result = Self {
             owner: owner.clone(),
             image,
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             size,
+            format,
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
         };
         let req = unsafe { device.get_image_memory_requirements(image) };
@@ -263,14 +312,19 @@ impl VulkanImage {
         let allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(index);
-        result.memory = unsafe { device.allocate_memory(&allocate, None) }?;
-        unsafe { device.bind_image_memory(image, result.memory, 0) }?;
+        result.memory = owner.check_vk(unsafe { device.allocate_memory(&allocate, None) })?;
+        owner.check_vk(unsafe { device.bind_image_memory(image, result.memory, 0) })?;
+        let mut components = vk::ComponentMapping::default();
+        if opaque_sample {
+            components.a = vk::ComponentSwizzle::ONE;
+        }
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(TARGET_FORMAT)
+            .format(format)
+            .components(components)
             .subresource_range(color_range());
-        result.view = unsafe { device.create_image_view(&view_info, None) }?;
+        result.view = owner.check_vk(unsafe { device.create_image_view(&view_info, None) })?;
         Ok(Rc::new(result))
     }
     pub(crate) fn raw(&self) -> vk::Image {
@@ -281,6 +335,9 @@ impl VulkanImage {
     }
     pub(crate) fn size(&self) -> Size {
         self.size
+    }
+    pub(crate) fn format(&self) -> vk::Format {
+        self.format
     }
     pub(crate) fn layout(&self) -> vk::ImageLayout {
         self.layout.get()
@@ -384,13 +441,23 @@ pub struct VulkanTarget {
 }
 impl VulkanTarget {
     pub fn new(owner: &Rc<VulkanDevice>, size: Size) -> Result<Rc<Self>> {
-        let image = VulkanImage::new(
+        Self::with_format(owner, size, TARGET_FORMAT)
+    }
+    /// Actual local GPU target for either native packed SDR attachment
+    /// format; this does not create a DMA-BUF or imply scanout capability.
+    pub fn with_format(
+        owner: &Rc<VulkanDevice>,
+        size: Size,
+        format: vk::Format,
+    ) -> Result<Rc<Self>> {
+        let image = VulkanImage::with_format(
             owner,
             size,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST
                 | vk::ImageUsageFlags::SAMPLED,
+            format,
         )?;
         Ok(Rc::new(Self {
             image,
@@ -452,8 +519,25 @@ pub(crate) struct VulkanTexture {
     image: RefCell<Rc<VulkanImage>>,
     format: PixelFormat,
     metadata: TextureMetadata,
+    content_pixels: RectF,
+    rendered: bool,
 }
 impl VulkanTexture {
+    pub(crate) fn rendered(image: Rc<VulkanImage>, content_pixels: RectF) -> Box<Self> {
+        Box::new(Self {
+            image: RefCell::new(image),
+            format: PixelFormat::Rgba8888,
+            metadata: Default::default(),
+            content_pixels,
+            rendered: true,
+        })
+    }
+    pub(crate) fn rendered_target(&self) -> bool {
+        self.rendered
+    }
+    pub(crate) fn content_pixels(&self) -> RectF {
+        self.content_pixels
+    }
     pub(crate) fn upload(
         owner: &Rc<VulkanDevice>,
         size: Size,
@@ -472,6 +556,8 @@ impl VulkanTexture {
             image: RefCell::new(image),
             format,
             metadata: Default::default(),
+            content_pixels: RectF::default(),
+            rendered: false,
         });
         texture.metadata().content_opaque.set(!format.has_alpha());
         Ok(texture)
@@ -484,7 +570,7 @@ impl VulkanTexture {
         format: PixelFormat,
     ) -> Result<()> {
         let current = self.image.borrow();
-        if format != self.format || !current.belongs_to(owner) {
+        if self.rendered || format != self.format || !current.belongs_to(owner) {
             return Err(VulkanError::Invalid("texture owner or format"));
         }
         let rgba = rgba_pixels(current.size(), pixels, stride, format)?;

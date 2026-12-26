@@ -7,14 +7,12 @@
 use super::{
     drm_output_discovery::{NativeOutputConfig, PreviousOutput},
     drm_properties::DrmHdrProperties,
-    native_backend_device::{NativeBackendDevice, SessionDrmFd},
-    native_backend_startup::NativeSecondaryRefresh,
-    native_renderer_outputs::NativeRendererOutputs,
-    scene_output_host::GbmCompositedTarget,
+    native_backend_device::NativeBackendDevice,
+    native_backend_startup::{NativeSecondaryRefresh, PreparedBackendHead},
 };
 use crate::{
     core::native_session_runtime::NativeBackendSession,
-    display::native_initial_outputs::{NativeBoundHead, NativeInitialOutputs, PreparedNativeHead},
+    display::native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
 };
 use smithay::{backend::allocator::Fourcc, reexports::drm::control::Device as _};
 use std::{
@@ -23,7 +21,6 @@ use std::{
     rc::Rc,
 };
 
-type PreparedHead = PreparedNativeHead<GbmCompositedTarget<SessionDrmFd>>;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReprobeRoute {
     pub device_path: String,
@@ -85,7 +82,7 @@ pub(super) fn previous_output(head: &NativeBoundHead) -> io::Result<PreviousOutp
 }
 pub struct NativePreparedReprobe {
     pub epoch: u64,
-    pub heads: Vec<PreparedHead>,
+    pub heads: Vec<PreparedBackendHead>,
     pub connector_ids: BTreeMap<String, BTreeSet<u32>>,
     pub routes: BTreeSet<ReprobeRoute>,
     pub device_formats: BTreeMap<String, u32>,
@@ -99,7 +96,10 @@ impl NativePreparedReprobe {
         foreign: bool,
         previous: &NativeInitialOutputs,
     ) -> io::Result<()> {
-        if !session.backend.session.is_active() || session.runtime.topology_epoch() != self.epoch {
+        if session.runtime.is_stopped()
+            || !session.backend.session.is_active()
+            || session.runtime.topology_epoch() != self.epoch
+        {
             return Err(io::Error::other(
                 "native topology invalidated while preparing replacement",
             ));
@@ -139,19 +139,16 @@ impl NativePreparedReprobe {
                 "native output reprobe failed on {path}"
             )));
         }
-        let prepared = NativeRendererOutputs::prepare_reprobe(
+        let (format, heads) = session.backend.renderer.prepare_reprobe(
             device,
             &session.backend.primary,
-            session.backend.renderer.clone(),
             discovery,
             foreign,
         )?;
-        let format = prepared.format;
-        let heads = prepared.into_heads(device, foreign);
         self.routes.extend(
             heads
                 .iter()
-                .map(|head| ReprobeRoute::from_config(&path, &head.output.config)),
+                .map(|head| ReprobeRoute::from_config(&path, head.config())),
         );
         self.heads.extend(heads);
         self.connector_ids.insert(path.clone(), connectors);
@@ -204,7 +201,9 @@ impl NativePreparedReprobe {
                 ),
             }
         }
-        if !session.backend.session.is_active() || session.runtime.topology_epoch() != result.epoch
+        if session.runtime.is_stopped()
+            || !session.backend.session.is_active()
+            || session.runtime.topology_epoch() != result.epoch
         {
             return Err(io::Error::other(
                 "native topology invalidated while preparing replacement",

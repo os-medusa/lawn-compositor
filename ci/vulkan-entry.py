@@ -11,8 +11,8 @@ import subprocess
 import tempfile
 import time
 
-NATIVE_DIAGNOSTIC = "Native DRM Vulkan rendering is not yet available"
-LOGIN_DIAGNOSTIC = "Experimental offscreen Vulkan rendering cannot present a secure login screen"
+NATIVE_DIAGNOSTIC = "Native Vulkan requested DRM device is unavailable"
+LOGIN_DIAGNOSTIC = "Experimental Vulkan rendering cannot present a secure login screen"
 INITIAL_GPU_MARKER = "Vulkan offscreen initial GPU frame completed; no physical presentation"
 DEVICE_MARKER = "Vulkan offscreen device:"
 

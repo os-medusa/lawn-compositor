@@ -72,6 +72,9 @@ impl Runtime {
                 "experimental Vulkan offscreen, no DRM"
             }
             Self::Headless(_) => "no DRM",
+            Self::Native(runtime) if runtime.controller.backend.backend.renderer.is_vulkan() => {
+                "experimental native DRM Vulkan"
+            }
             Self::Native(_) => "native DRM",
         }
     }
@@ -119,12 +122,21 @@ impl NativeShell {
         }
         SessionRuntime::validate(&d)?;
         let common = SessionRuntime::new(d.clone())?;
+        let hdr_environment = std::env::var_os("CUTEFISH_EXPERIMENTAL_HDR");
+        // EGL preserves the source default managed-color probe. Vulkan is
+        // currently explicitly SDR; only an affirmative experimental HDR
+        // request rejects it, not the ordinary unset environment.
         let hdr_requested =
-            managed_color_allowed(std::env::var_os("CUTEFISH_EXPERIMENTAL_HDR").as_deref());
-        let backend = NativeBackendStartup::open_libseat(
+            if d.options.renderer == super::compositor_options::RendererBackend::Vulkan {
+                hdr_environment.as_deref() == Some(std::ffi::OsStr::new("1"))
+            } else {
+                managed_color_allowed(hdr_environment.as_deref())
+            };
+        let backend = NativeBackendStartup::open_libseat_with_renderer(
             Some(Path::new(&d.options.drm_device)),
             hdr_requested,
             d.event_loop,
+            d.options.renderer,
         )?;
         // A native package must actually resolve its installed source artwork.
         // This happens after real seat/device acquisition, but before initial
@@ -159,26 +171,50 @@ impl NativeShell {
         let inhibition = common.wayland.server.with_state(|s| s.idle_inhibition())?;
         idle_policy.set_inhibition(inhibition.as_ref());
         common.cursor.set_held(true);
-        let backend = Rc::new(NativeBackendSession::bind_with_capture(
-            backend,
-            NativeBackendSessionDependencies {
-                session: common.session.clone(),
-                manager: common.display.clone(),
-                compositor: common.compositor.clone(),
-                scene: common.scene.clone(),
-                window_manager: common.windows.clone(),
-                input: common.input.clone(),
-                cursor: common.cursor.clone(),
-                event_loop: d.event_loop.clone(),
-                scene_sync: Some(scene_sync.clone()),
-            },
-            d.instance,
-            d.persistent_keys,
-            hdr_requested,
-            ColorTransform::default(),
-            &capture,
-            |_| SceneDrawCallbacks::default(),
-        )?);
+        let dependencies = NativeBackendSessionDependencies {
+            session: common.session.clone(),
+            manager: common.display.clone(),
+            compositor: common.compositor.clone(),
+            scene: common.scene.clone(),
+            window_manager: common.windows.clone(),
+            input: common.input.clone(),
+            cursor: common.cursor.clone(),
+            event_loop: d.event_loop.clone(),
+            scene_sync: Some(scene_sync.clone()),
+        };
+        let native_vulkan = backend.renderer.is_vulkan();
+        let backend = Rc::new(if native_vulkan {
+            #[cfg(feature = "vulkan")]
+            {
+                NativeBackendSession::bind_vulkan_with_capture(
+                    backend,
+                    dependencies,
+                    d.instance,
+                    d.persistent_keys,
+                    ColorTransform::default(),
+                    &capture,
+                    |_| SceneDrawCallbacks::default(),
+                )?
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Vulkan renderer not compiled",
+                ));
+            }
+        } else {
+            NativeBackendSession::bind_with_capture(
+                backend,
+                dependencies,
+                d.instance,
+                d.persistent_keys,
+                hdr_requested,
+                ColorTransform::default(),
+                &capture,
+                |_| SceneDrawCallbacks::default(),
+            )?
+        });
         common.windows.desks().set_tree_screenshotter(Some(
             capture.desk_screenshotter(&backend.runtime.outputs, &common.desk_overlays)?,
         ));
@@ -280,6 +316,42 @@ impl NativeShell {
                 "Native login requires a configured display",
             ));
         }
+        // Explicit native Vulkan must qualify an actual lit KMS output,
+        // not merely enumerate a physical device or submit an offscreen frame.
+        if self.controller.backend.backend.renderer.is_vulkan() {
+            let heads = self.controller.backend.runtime.outputs.heads();
+            if let Some(error) = self
+                .controller
+                .backend
+                .backend
+                .renderer
+                .fatal_error()
+                .or_else(|| {
+                    heads
+                        .iter()
+                        .find_map(|head| head.output.runtime.fatal_renderer_error())
+                })
+            {
+                return Err(io::Error::other(format!(
+                    "Native Vulkan readiness failed: {error}"
+                )));
+            }
+            if !self.controller.backend.backend.session.is_active()
+                || self.controller.backend.runtime.is_stopped()
+                || !self.common.session.seat_active()
+                || !heads.iter().any(|head| {
+                    head.output
+                        .runtime
+                        .inspect(|driver| driver.configured_composited_output())
+                        .unwrap_or(false)
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Native Vulkan requires a successfully configured lit output",
+                ));
+            }
+        }
         self.common.cursor.set_held(false);
         self.common.listen_and_start()?;
         if let Some(screenshot) = &self.screenshot
@@ -319,6 +391,7 @@ impl NativeShell {
             wallpaper.shutdown();
         }
         self.controller.backend.runtime.stop();
+        self.controller.backend.backend.renderer.retire();
         detach.and(self.common.shutdown())
     }
 }

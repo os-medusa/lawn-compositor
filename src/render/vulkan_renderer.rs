@@ -8,50 +8,434 @@
 #![allow(unsafe_code)]
 use super::{
     color_description::ColorDescription,
-    glass::{BackdropItem, GlassParams},
-    renderer::{Color, MappedRect, RenderState, Renderer, ShadowLobe, TextureUploader},
-    rounded_shape::{RoundedShape, continuous_corners},
-    texture::{PixelFormat, Texture},
-    vulkan_device::{Result, VulkanDevice, VulkanError, VulkanSubmission},
-    vulkan_image::{
-        LocalImageBarrier, VulkanBuffer, VulkanTarget, VulkanTexture, bitmap_from_rgba, byte_len,
-        record_readback, transition_image,
+    damage::{K_GAUSSIAN_MAX_REACH, backdrop_quality, backdrop_support},
+    dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats},
+    gaussian_kernel::GaussianKernel,
+    glass::{BackdropItem, GlassParams, GlassRim},
+    output_render_context::OutputRenderContext,
+    presentation::PresentationSubmission,
+    renderer::{
+        Color, MappedRect, RenderState, Renderer, ShadowLobe, TextureUploader, WindowCorners,
+        opaque_backdrop,
     },
-    vulkan_pipeline::{Blend, DescriptorPool, Pipelines},
+    rounded_shape::{RoundedShape, continuous_corners},
+    shape_mask::{ShapeRaster, rasterize_shape},
+    sync_fence::{FenceStatus, SyncFence},
+    texture::{PixelFormat, Texture, TextureMetadata},
+    vulkan_device::{
+        ForeignStorageClaim, ForeignStorageKey, Result, VulkanCommand, VulkanDevice, VulkanError,
+        VulkanSubmission,
+    },
+    vulkan_dmabuf::{
+        ExternalDirection, ExternalImage, ImageOrigin, ImageUse, InteropError, NativeInterop,
+        matches_drm_device,
+    },
+    vulkan_image::{
+        LocalImageBarrier, TARGET_FORMAT, VulkanBuffer, VulkanImage, VulkanTarget, VulkanTexture,
+        bitmap_from_rgba, byte_len, record_readback, transition_image,
+    },
+    vulkan_pipeline::{Blend, DescriptorPool, Pipelines, Program},
     vulkan_shaders as shader,
+    vulkan_sync_fd::{ReservationAccess, reservation_dependencies, validate_dma_buf_fd},
+};
+use crate::{
+    backend::drm::{
+        scene_output_host::{DrawCompletion, NativeFrameRenderer},
+        vulkan_scanout::{IssuedSlot, RecordingSlot, ScanoutError},
+    },
+    compositor::dmabuf_buffer::PreparedSample,
 };
 use ash::vk;
 use lawn_toolkit::{
     base::{
-        geometry::{PointF, Rect, RectF, Size},
+        geometry::{Point, PointF, Rect, RectF, Size},
         region::Region,
         transform::AffineTransform,
     },
     ui::{bitmap::Bitmap, path::Path},
 };
-use std::{any::Any, rc::Rc};
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::HashMap,
+    os::fd::BorrowedFd,
+    rc::{Rc, Weak},
+};
 
 type Vertex = [f32; 4];
 const TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
 const MAX_DRAWS: usize = 16384;
+const MAX_NESTED_PASSES: usize = 256;
+const MAX_NESTED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_NESTING: usize = 16;
+const TRANSPARENT: Color = Color {
+    r: 0.,
+    g: 0.,
+    b: 0.,
+    a: 0.,
+};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImportDescriptor {
+    size: Size,
+    fourcc: u32,
+    modifier: u64,
+    offset: u32,
+    stride: u32,
+    y_inverted: bool,
+}
+struct ImportAlias<T> {
+    descriptor: ImportDescriptor,
+    image: Weak<T>,
+}
+/// Retain no extra GPU storage solely for alias admission. Exact descriptor
+/// equality on a validated live kernel DMA-BUF identity permits a single
+/// VkImage ownership stream across separate legitimate wl_buffers.
+struct ImportAliases<T> {
+    entries: HashMap<ForeignStorageKey, ImportAlias<T>>,
+}
+impl<T> Default for ImportAliases<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+impl<T> ImportAliases<T> {
+    fn lookup(
+        &mut self,
+        key: ForeignStorageKey,
+        descriptor: ImportDescriptor,
+    ) -> Result<Option<Rc<T>>> {
+        self.entries
+            .retain(|_, entry| entry.image.strong_count() != 0);
+        let Some(entry) = self.entries.get(&key) else {
+            return Ok(None);
+        };
+        if entry.descriptor != descriptor {
+            return Err(VulkanError::Unsupported(
+                "incompatible live DMA-BUF descriptor alias",
+            ));
+        }
+        Ok(entry.image.upgrade())
+    }
+    fn remember(&mut self, key: ForeignStorageKey, descriptor: ImportDescriptor, image: &Rc<T>) {
+        self.entries.insert(
+            key,
+            ImportAlias {
+                descriptor,
+                image: Rc::downgrade(image),
+            },
+        );
+    }
+}
+/// DmaBufDevice for the exact authorized native DRM/Vulkan adapter. Import
+/// advertises only verified packed, sampled format/modifier tuples and checks
+/// the actual size/stride/planes again for each new buffer. No GLES textures
+/// or offscreen software device can enter this importer.
+pub struct VulkanDmaBufDevice {
+    interop: NativeInterop,
+    formats: DmaBufFormats,
+    main_device: libc::dev_t,
+    scanout_device: libc::dev_t,
+    aliases: ImportAliases<ExternalImage>,
+}
+impl VulkanDmaBufDevice {
+    pub fn new(
+        interop: NativeInterop,
+        drm: BorrowedFd<'_>,
+        probe_size: Size,
+    ) -> std::result::Result<Self, InteropError> {
+        if !matches_drm_device(interop.device().physical(), drm) {
+            return Err(InteropError::Unsupported(
+                "DMA-BUF feedback DRM owner mismatch",
+            ));
+        }
+        let stat = rustix::fs::fstat(drm).map_err(std::io::Error::from)?;
+        let scanout_device = stat.st_rdev;
+        let main_device = interop
+            .device()
+            .physical()
+            .render_node()
+            .ok()
+            .flatten()
+            .map_or(scanout_device, |node| node.dev_id());
+        let formats = interop.formats(
+            probe_size,
+            vk::ImageUsageFlags::SAMPLED,
+            ExternalDirection::Import,
+        )?;
+        if formats.is_empty() {
+            return Err(InteropError::Unsupported(
+                "no native Vulkan sampled DMA-BUF formats",
+            ));
+        }
+        Ok(Self {
+            interop,
+            formats,
+            main_device,
+            scanout_device,
+            aliases: ImportAliases::default(),
+        })
+    }
+}
+impl DmaBufDevice for VulkanDmaBufDevice {
+    fn supports_implicit_modifier(&self) -> bool {
+        false
+    }
+    fn dma_buf_formats(&self) -> &DmaBufFormats {
+        &self.formats
+    }
+    fn dma_buf_main_device(&self) -> libc::dev_t {
+        self.main_device
+    }
+    fn dma_buf_scanout_device(&self) -> libc::dev_t {
+        self.scanout_device
+    }
+    fn import_dma_buf(&mut self, attrs: &DmaBufAttributes) -> Option<Box<dyn Texture>> {
+        if self.interop.device().is_poisoned()
+            || attrs.plane_count() != 1
+            || !self
+                .formats
+                .get(&attrs.format())
+                .is_some_and(|modifiers| modifiers.contains(&attrs.modifier()))
+        {
+            return None;
+        }
+        let plane = attrs.planes().next()?;
+        // A cache hit still must prove this is an actual DMA-BUF, not a
+        // raw FD-number/inode shortcut. Identical description plus a live
+        // imported image pins the same validated kernel storage lifetime.
+        validate_dma_buf_fd(plane.fd).ok()?;
+        let key = ForeignStorageKey::from_fd(plane.fd).ok()?;
+        let descriptor = ImportDescriptor {
+            size: attrs.size(),
+            fourcc: attrs.format(),
+            modifier: attrs.modifier(),
+            offset: plane.offset,
+            stride: plane.stride,
+            y_inverted: attrs.y_inverted(),
+        };
+        match self.aliases.lookup(key, descriptor) {
+            Ok(Some(image)) => return Some(Box::new(VulkanImportedTexture::new(image))),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        let image = match self.interop.import(attrs, vk::ImageUsageFlags::SAMPLED) {
+            Ok(image) => image,
+            Err(error) => {
+                if matches!(error, InteropError::Vk(vk::Result::ERROR_DEVICE_LOST)) {
+                    self.interop.device().poison();
+                }
+                return None;
+            }
+        };
+        self.aliases.remember(key, descriptor, &image);
+        Some(Box::new(VulkanImportedTexture::new(image)))
+    }
+}
+struct VulkanImportedTexture {
+    image: Rc<ExternalImage>,
+    // SurfaceNode may mutate opacity/label independently for each
+    // committed buffer. The shared actual VkImage is storage, not surface
+    // metadata, especially for aliased wl_buffer objects.
+    metadata: TextureMetadata,
+}
+impl VulkanImportedTexture {
+    fn new(image: Rc<ExternalImage>) -> Self {
+        let metadata = TextureMetadata::default();
+        metadata.content_opaque.set(!image.format().has_alpha());
+        Self { image, metadata }
+    }
+}
+impl Texture for VulkanImportedTexture {
+    fn metadata(&self) -> &TextureMetadata {
+        &self.metadata
+    }
+    fn size(&self) -> Size {
+        self.image.size()
+    }
+    fn format(&self) -> PixelFormat {
+        self.image.format()
+    }
+}
+enum SampledImage {
+    Local(Rc<super::vulkan_image::VulkanImage>),
+    Foreign(Rc<ExternalImage>),
+}
+impl SampledImage {
+    fn view(&self) -> Option<vk::ImageView> {
+        match self {
+            Self::Local(image) => Some(image.view()),
+            Self::Foreign(image) => image.sample_view(),
+        }
+    }
+    fn retain(&self, owners: &mut Vec<Rc<dyn Any>>) {
+        match self {
+            Self::Local(image) => owners.push(image.clone()),
+            Self::Foreign(image) => owners.push(image.clone()),
+        }
+    }
+}
+/// Every accepted committed attachment retains its exact PreparedSample
+/// (including client storage lease). Multiple aliases must never acquire
+/// competing VkImage layouts for one DMA-BUF at once.
+struct ForeignRead {
+    key: ForeignStorageKey,
+    image: Rc<ExternalImage>,
+    samples: Vec<Rc<PreparedSample>>,
+    _claim: ForeignStorageClaim,
+}
+fn prove_ready(
+    fence: &SyncFence,
+    pending: &mut Vec<SyncFence>,
+    reason: &'static str,
+) -> Result<()> {
+    match fence.status() {
+        FenceStatus::Signaled => Ok(()),
+        FenceStatus::Failed => Err(VulkanError::Invalid(reason)),
+        FenceStatus::Pending => {
+            pending.push(fence.duplicate());
+            Err(VulkanError::NotReady(reason))
+        }
+    }
+}
+fn prove_sample(sample: &PreparedSample, pending: &mut Vec<SyncFence>) -> Result<()> {
+    prove_ready(sample.acquire(), pending, "applied DMA-BUF acquire")?;
+    let dependencies = reservation_dependencies(sample.attributes(), ReservationAccess::Write)
+        .map_err(|_| VulkanError::Invalid("unproven exclusive DMA-BUF reservation"))?;
+    prove_ready(&dependencies, pending, "exclusive DMA-BUF reservation")
+}
+impl ForeignRead {
+    fn validate(&self, pending: &mut Vec<SyncFence>) -> Result<()> {
+        for sample in &self.samples {
+            prove_sample(sample, pending)?;
+        }
+        Ok(())
+    }
+}
 struct Draw {
     vertices: [Vertex; 6],
-    uniforms: [u8; shader::DRAW_UNIFORM_SIZE],
+    program: Program,
+    uniforms: Vec<u8>,
     // VulkanTexture's owned image remains alive across submission. The
     // trait-object wrapper's caller is free to drop it after recording.
-    texture: Option<Rc<super::vulkan_image::VulkanImage>>,
+    textures: Vec<SampledImage>,
     blend: Blend,
     factor: f32,
+    scissor: Option<Rect>,
+}
+#[derive(Clone, Copy)]
+struct AuraRegion {
+    rect: RectF,
+    radius: f32,
+    opacity: f32,
+}
+struct MaterialDraw<'a> {
+    rect: RectF,
+    lens: RectF,
+    radius: f32,
+    coverage: Rect,
+    valid: Size,
+    scissor: Rect,
+    glass: &'a GlassParams,
+    opacity: f32,
+    shape: Option<&'a dyn Texture>,
+    circular: bool,
+    aura: &'a [AuraRegion],
 }
 enum Operation {
     Clear(Color),
     Draw(Box<Draw>),
+    Prefix(Box<PrefixCapture>),
+}
+/// Actual read of the already-rendered prefix, never attachment feedback.
+/// The command recorder suspends rendering, writes a distinct captured
+/// image, executes its ordered filter graph, and resumes with LOAD.
+struct PrefixCapture {
+    source: Rect,
+    reduced: Size,
+    image: Rc<VulkanImage>,
+    passes: Vec<Recording>,
+}
+enum RecordingTarget {
+    Local(Rc<VulkanTarget>),
+    Scanout(RecordingSlot),
+}
+impl RecordingTarget {
+    fn size(&self) -> Size {
+        match self {
+            Self::Local(target) => target.size(),
+            Self::Scanout(slot) => slot.image().size(),
+        }
+    }
+    fn format(&self) -> vk::Format {
+        match self {
+            Self::Local(target) => target.image.format(),
+            Self::Scanout(slot) => slot.image().vk_format(),
+        }
+    }
+    fn image(&self) -> vk::Image {
+        match self {
+            Self::Local(target) => target.image.raw(),
+            Self::Scanout(slot) => slot.image().image(),
+        }
+    }
+    fn opaque_alpha(&self) -> bool {
+        matches!(self, Self::Scanout(slot) if !slot.image().format().has_alpha())
+    }
+    fn supports_linear_blit_source(&self, device: &VulkanDevice) -> bool {
+        match self {
+            Self::Local(target) => {
+                let props = unsafe {
+                    device.instance().get_physical_device_format_properties(
+                        device.physical_handle(),
+                        target.image.format(),
+                    )
+                };
+                props.optimal_tiling_features.contains(
+                    vk::FormatFeatureFlags::TRANSFER_SRC
+                        | vk::FormatFeatureFlags::BLIT_SRC
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+                )
+            }
+            Self::Scanout(slot) => slot.image().supports_linear_blit_source(),
+        }
+    }
+    fn view(&self) -> Option<vk::ImageView> {
+        match self {
+            Self::Local(target) => Some(target.image.view()),
+            Self::Scanout(slot) => slot.image().attachment_view(),
+        }
+    }
+    fn available(&self, device: &Rc<VulkanDevice>) -> bool {
+        match self {
+            Self::Local(target) => target.image.belongs_to(device) && !target.busy.get(),
+            Self::Scanout(slot) => {
+                Rc::ptr_eq(slot.image().device(), device) && self.view().is_some()
+            }
+        }
+    }
+    fn release_unsubmitted(&self) {
+        if let Self::Local(target) = self {
+            target.busy.set(false);
+        }
+        // Scanout RecordingSlot's Drop cancels its exact unsubmitted ticket.
+    }
 }
 struct Recording {
-    target: Rc<VulkanTarget>,
+    target: RecordingTarget,
+    pipelines: Rc<Pipelines>,
     content: Rect,
     operations: Vec<Operation>,
+    children: Vec<Recording>,
+    origin: PointF,
+    scissor: Rect,
+    previous: Option<Rc<VulkanImage>>,
+    publish_sample: bool,
+    native_route: bool,
+    prefix_root: bool,
+    foreign_reads: Vec<Rc<ForeignRead>>,
     draws: usize,
 }
 
@@ -59,22 +443,34 @@ struct Recording {
 /// interfaces. No window-system ownership or KMS success is implied.
 pub struct VulkanRenderer {
     device: Rc<VulkanDevice>,
-    pipelines: Rc<Pipelines>,
+    pipelines: Vec<(vk::Format, Rc<Pipelines>)>,
     state: RenderState,
     recording: Option<Recording>,
     failure: Option<VulkanError>,
+    pending_acquires: Vec<SyncFence>,
+    pending_images: Vec<Rc<VulkanImage>>,
+    nested_depth: usize,
+    total_draws: usize,
+    total_passes: usize,
+    nested_bytes: usize,
     outline: RoundedShape,
     outline_width: f64,
 }
 impl VulkanRenderer {
     pub fn new(device: Rc<VulkanDevice>) -> Result<Self> {
-        let pipelines = Pipelines::new(&device)?;
+        let pipelines = vec![(TARGET_FORMAT, Pipelines::new(&device, TARGET_FORMAT)?)];
         Ok(Self {
             device,
             pipelines,
             state: Default::default(),
             recording: None,
             failure: None,
+            pending_acquires: Vec::new(),
+            pending_images: Vec::new(),
+            nested_depth: 0,
+            total_draws: 0,
+            total_passes: 0,
+            nested_bytes: 0,
             outline: Default::default(),
             outline_width: 0.,
         })
@@ -88,10 +484,77 @@ impl VulkanRenderer {
     pub fn frame_failed(&self) -> bool {
         self.failure.is_some() || self.device.is_poisoned()
     }
+    /// Only an unsubmitted readiness failure may be retried on actual
+    /// dependency/completion readiness. Unknown GPU proof is never retryable.
+    pub fn retryable_frame_failure(&self) -> bool {
+        !self.device.is_poisoned() && matches!(self.failure, Some(VulkanError::NotReady(_)))
+    }
+    pub fn failure(&self) -> Option<&VulkanError> {
+        self.failure.as_ref()
+    }
+    /// The owner registers these exact existing fences (and any outstanding
+    /// native pool completions) before retrying. No periodic wait/poll loop.
+    pub fn take_pending_acquires(&mut self) -> Vec<SyncFence> {
+        std::mem::take(&mut self.pending_acquires)
+    }
     pub fn tint_frame(&mut self, transform: super::color_transform::ColorTransform) {
-        if !transform.is_identity() {
-            self.unsupported("output color tint");
+        // Source tint_sdr_frame acts on the complete encoded native target,
+        // not the logical content viewport, and multiplies RGB without
+        // touching destination alpha. The caller must fully repaint first.
+        if transform.is_identity() || !self.in_frame() || self.frame_failed() {
+            return;
         }
+        if self.reject_if_invalid() {
+            return;
+        }
+        if self.nested_depth != 0 {
+            self.unsupported("nested output color tint");
+            return;
+        }
+        if ![transform.red, transform.green, transform.blue]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            self.fail(VulkanError::Invalid("non-finite SDR output tint"));
+            return;
+        }
+        let recording = self.recording.as_ref().expect("active tint frame");
+        if recording.previous.is_some() {
+            self.unsupported("partial output color tint");
+            return;
+        }
+        let size = recording.target.size();
+        let Some(mut uniforms) = self.uniforms() else {
+            self.fail(VulkanError::Invalid("SDR tint rounded clips"));
+            return;
+        };
+        // EGL changes the actual GL viewport before applying current clips.
+        // The Vulkan command executor mirrors that per-draw viewport.
+        floats_at(
+            &mut uniforms,
+            shader::VIEWPORT_RECT,
+            &[0., 0., size.width as f32, size.height as f32],
+        );
+        floats_at(
+            &mut uniforms,
+            shader::COLOR,
+            &[transform.red, transform.green, transform.blue, 1.],
+        );
+        let corners = [
+            [-1., -1., 0., 0.],
+            [1., -1., 0., 0.],
+            [-1., 1., 0., 0.],
+            [1., 1., 0., 0.],
+        ];
+        self.record_draw(Draw {
+            vertices: TRIANGLES.map(|i| corners[i]),
+            program: Program::Color,
+            uniforms: uniforms.to_vec(),
+            textures: Vec::new(),
+            blend: Blend::Multiply,
+            factor: 1.,
+            scissor: Some(Rect::from(size)),
+        });
     }
     pub fn invalidate_frame(&mut self) {
         // NativeFrameRenderer's existing invalidate means the target must
@@ -103,13 +566,17 @@ impl VulkanRenderer {
         // Nothing in a Recording has been submitted; owned texture uploads
         // have their own checked completion, so cancelling it is safe.
         if let Some(recording) = self.recording.take() {
-            recording.target.busy.set(false);
+            recording.target.release_unsubmitted();
         }
+        self.pending_images.clear();
         self.state.paint_clip = None;
         self.state.replace_rounded_clips(Vec::new());
         self.outline_width = 0.;
     }
     fn fail(&mut self, error: VulkanError) {
+        if matches!(error, VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST)) {
+            self.device.poison();
+        }
         if self.failure.is_none() {
             self.failure = Some(error);
         }
@@ -118,20 +585,50 @@ impl VulkanRenderer {
         self.fail(VulkanError::Unsupported(reason));
     }
     pub fn begin_frame(&mut self, target: Rc<VulkanTarget>) -> bool {
+        self.begin_recording(RecordingTarget::Local(target))
+    }
+    /// Record directly into the exact reserved native output image. There
+    /// is no EGL swap, WSI surface, readback or intermediate CPU copy.
+    /// The caller still owns the route and KMS/presentation ledger; this
+    /// operation does not select Vulkan as a running desktop backend.
+    pub fn begin_scanout_frame(&mut self, slot: RecordingSlot) -> bool {
+        self.begin_recording(RecordingTarget::Scanout(slot))
+    }
+    fn pipeline_for(&mut self, format: vk::Format) -> Result<Rc<Pipelines>> {
+        if let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == format) {
+            return Ok(pipeline.clone());
+        }
+        if !matches!(
+            format,
+            vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+        ) {
+            return Err(VulkanError::Unsupported("native SDR attachment format"));
+        }
+        let pipeline = Pipelines::new(&self.device, format)?;
+        self.pipelines.push((format, pipeline.clone()));
+        Ok(pipeline)
+    }
+    fn begin_recording(&mut self, target: RecordingTarget) -> bool {
         if self.in_frame() {
             self.fail(VulkanError::Invalid("nested begin_frame"));
             return false;
         }
         self.failure = None;
+        self.pending_acquires.clear();
+        self.pending_images.clear();
+        self.total_draws = 0;
+        self.total_passes = 1;
+        self.nested_bytes = 0;
         let ctx = self.state.output_context();
+        let p = ctx.logical_viewport.top_left();
+        let origin = PointF::new(f64::from(p.x), f64::from(p.y));
         let size = target.size();
         let content = if ctx.native_content_rect.is_empty() {
             Rect::from(size)
         } else {
             ctx.native_content_rect
         };
-        if self.device.is_poisoned() || !target.image.belongs_to(&self.device) || target.busy.get()
-        {
+        if self.device.is_poisoned() || !target.available(&self.device) {
             self.fail(VulkanError::Invalid(
                 "target unavailable or device poisoned",
             ));
@@ -155,11 +652,30 @@ impl VulkanRenderer {
         self.state.paint_clip = None;
         self.state.replace_rounded_clips(Vec::new());
         self.outline_width = 0.;
-        target.busy.set(true);
+        let pipelines = match self.pipeline_for(target.format()) {
+            Ok(pipelines) => pipelines,
+            Err(error) => {
+                self.fail(error);
+                return false;
+            }
+        };
+        if let RecordingTarget::Local(target) = &target {
+            target.busy.set(true);
+        }
+        let native_route = matches!(&target, RecordingTarget::Scanout(_));
         self.recording = Some(Recording {
             target,
+            pipelines,
             content,
             operations: Vec::new(),
+            children: Vec::new(),
+            origin,
+            scissor: content,
+            previous: None,
+            publish_sample: false,
+            native_route,
+            prefix_root: true,
+            foreign_reads: Vec::new(),
             draws: 0,
         });
         true
@@ -180,7 +696,13 @@ impl VulkanRenderer {
             .ok_or(VulkanError::Invalid("missing readback"))?;
         // SAFETY: wait_for_completion proved this exact GPU submission's
         // final transfer. The readback buffer is private to this submission.
-        let bytes = unsafe { buffer.read_after_proof() }?;
+        let mut bytes = unsafe { buffer.read_after_proof() }?;
+        if submitted.target.image.format() == vk::Format::B8G8R8A8_UNORM {
+            // Readback is canonical RGBA for both real attachment formats.
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
         let bitmap = bitmap_from_rgba(submitted.target.size(), &bytes);
         if bitmap.is_null() {
             Err(VulkanError::Invalid("readback bitmap"))
@@ -188,11 +710,11 @@ impl VulkanRenderer {
             Ok(bitmap)
         }
     }
-    fn submit(&mut self, readback: bool) -> Result<VulkanRenderedFrame> {
+    fn take_recording(&mut self) -> Result<Recording> {
         let Some(recording) = self.recording.take() else {
             return Err(VulkanError::Invalid("no active frame"));
         };
-        let target = recording.target.clone();
+        self.pending_images.clear();
         self.state.paint_clip = None;
         // Unbalanced clips indicate an invalid scene owner, not permission to
         // present an unmodified or incompletely clipped desktop.
@@ -202,10 +724,20 @@ impl VulkanRenderer {
         }
         if self.frame_failed() {
             // No commands from this Recording have been queued.
-            target.busy.set(false);
+            recording.target.release_unsubmitted();
             return Err(self.failure.clone().unwrap_or(VulkanError::Poisoned));
         }
-        match execute(&self.device, &self.pipelines, recording, readback) {
+        Ok(recording)
+    }
+    fn submit(&mut self, readback: bool) -> Result<VulkanRenderedFrame> {
+        let recording = self.take_recording()?;
+        let RecordingTarget::Local(target) = &recording.target else {
+            return Err(VulkanError::Invalid(
+                "scanout recording requires native submit",
+            ));
+        };
+        let target = target.clone();
+        match execute(&self.device, recording, readback) {
             Ok(frame) => Ok(frame),
             Err(error) => {
                 // A failed queue submission poisons the device and
@@ -213,10 +745,59 @@ impl VulkanRenderer {
                 if !self.device.is_poisoned() {
                     target.busy.set(false);
                 }
-                self.fail(VulkanError::Invalid("Vulkan frame submission failed"));
+                self.fail(error.clone());
                 Err(error)
             }
         }
+    }
+    /// Actual native submit transfers the unique slot into the output
+    /// owner's independent GPU/KMS ledger. The issued slot may require
+    /// asynchronous completion before its primary plane can be prepared.
+    pub fn finish_scanout_frame(&mut self) -> std::result::Result<IssuedSlot, ScanoutError> {
+        let recording = self.take_recording()?;
+        if !matches!(&recording.target, RecordingTarget::Scanout(_)) {
+            recording.target.release_unsubmitted();
+            return Err(VulkanError::Invalid("local recording requires local submit").into());
+        }
+        let result = (|| -> std::result::Result<IssuedSlot, ScanoutError> {
+            // Validate before consuming the recording and again immediately
+            // before issuing its exact command. A rejected batch has never
+            // entered the queue and its local claims retire normally.
+            for read in &recording.foreign_reads {
+                read.validate(&mut self.pending_acquires)?;
+            }
+            let recorded = record_commands(&self.device, recording)?;
+            for read in &recorded.foreign_reads {
+                read.validate(&mut self.pending_acquires)?;
+            }
+
+            let RecordingTarget::Scanout(slot) = recorded.target else {
+                unreachable!("checked exact target kind");
+            };
+            // SAFETY: the shared recorder drew the complete extent,
+            // acquired and released this exact FOREIGN image, and
+            // retained all descriptors, textures and pipeline owners.
+            // No other target or queue receives this command.
+            let attrs: Vec<_> = recorded
+                .foreign_reads
+                .iter()
+                .flat_map(|read| read.samples.iter().map(|sample| sample.attributes()))
+                .collect();
+            let issued = unsafe { slot.submit(recorded.command, &[], &attrs, recorded.retained) }?;
+            for image in recorded.produced {
+                image.set_submitted_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            }
+            Ok(issued)
+        })();
+        if let Err(error) = &result {
+            // Preserve the typed safe retry reason only when nothing was
+            // submitted; unknown/interoperability errors stay terminal.
+            match error {
+                ScanoutError::Vulkan(error) => self.fail(error.clone()),
+                _ => self.fail(VulkanError::Invalid("native frame submission failed")),
+            }
+        }
+        result
     }
     fn reject_if_invalid(&mut self) -> bool {
         if self.frame_failed() {
@@ -233,8 +814,9 @@ impl VulkanRenderer {
         false
     }
     fn origin(&self) -> PointF {
-        let p = self.state.output_context().logical_viewport.top_left();
-        PointF::new(f64::from(p.x), f64::from(p.y))
+        self.recording
+            .as_ref()
+            .map_or(PointF::default(), |recording| recording.origin)
     }
     fn quad(
         &self,
@@ -284,7 +866,103 @@ impl VulkanRenderer {
                 return None;
             }
         }
+        Self::preserve_source_horizontal_ties(
+            &mut verts,
+            size,
+            self.device.physical().limits().sub_pixel_precision_bits,
+        )?;
         Some(TRIANGLES.map(|i| verts[i]))
+    }
+    /// The source GLES framebuffer convention includes a horizontal edge
+    /// at the physical *bottom* sample center, while a positive-height
+    /// Vulkan viewport uses the physical *top* edge rule. This is observable
+    /// for exact fractional-pixel boundaries (e.g. y=1.5), not for ordinary
+    /// geometry. Move only such a raster-quantized horizontal tie to the next
+    /// physical Y subpixel and maintain the original affine UV plane. Never
+    /// translate the whole scene or change its non-tied sample coordinates.
+    fn preserve_source_horizontal_ties(
+        vertices: &mut [Vertex; 4],
+        size: Size,
+        precision_bits: u32,
+    ) -> Option<()> {
+        let width = f64::from(size.width);
+        let height = f64::from(size.height);
+        if width <= 0. || height <= 0. {
+            return None;
+        }
+        // Vulkan's actual raster precision, bounded by our f32 vertex
+        // representation. Framebuffer origin is an integer pixel offset.
+        let grid = 2f64.powi(precision_bits.clamp(4, 24) as i32);
+        let physical = vertices.map(|v| {
+            [
+                (f64::from(v[0]) + 1.) * width * 0.5,
+                (f64::from(v[1]) + 1.) * height * 0.5,
+                f64::from(v[2]),
+                f64::from(v[3]),
+            ]
+        });
+        let snapped = physical.map(|v| (v[1] * grid).round());
+        let mut tied = [false; 4];
+        for (a, b) in [(0, 1), (1, 3), (3, 2), (2, 0)] {
+            if snapped[a] == snapped[b] && snapped[a].rem_euclid(grid) == grid * 0.5 {
+                tied[a] = true;
+                tied[b] = true;
+            }
+        }
+        if !tied.into_iter().any(|v| v) {
+            return Some(());
+        }
+        let dx1 = physical[1][0] - physical[0][0];
+        let dy1 = physical[1][1] - physical[0][1];
+        let dx2 = physical[2][0] - physical[0][0];
+        let dy2 = physical[2][1] - physical[0][1];
+        let determinant = dx1 * dy2 - dx2 * dy1;
+        if determinant == 0. {
+            // A degenerate quad has no covered sample, and no unique UV plane.
+            return Some(());
+        }
+        let slope = |component: usize| {
+            (dx1 * (physical[2][component] - physical[0][component])
+                - dx2 * (physical[1][component] - physical[0][component]))
+                / determinant
+        };
+        let du_dy = slope(2);
+        let dv_dy = slope(3);
+        for i in 0..4 {
+            if !tied[i] {
+                continue;
+            }
+            let desired = (snapped[i] + 1.) / grid;
+            let mut y = (2. * desired / height - 1.) as f32;
+            // f32 encoding may collapse extremely fine subpixel steps.
+            // Find the smallest next representable value that genuinely
+            // crosses the tie; reject rather than shifting another row.
+            for _ in 0..4 {
+                let actual = (f64::from(y) + 1.) * height * 0.5;
+                if (actual * grid).round() > snapped[i] {
+                    break;
+                }
+                y = y.next_up();
+            }
+            let actual = (f64::from(y) + 1.) * height * 0.5;
+            let delta = actual - physical[i][1];
+            if !delta.is_finite()
+                || delta <= 0.
+                || delta >= 0.5
+                || (actual * grid).round() <= snapped[i]
+            {
+                return None;
+            }
+            vertices[i][1] = y;
+            // Affine UV value at the moved vertex, so interpolation at
+            // every original physical sample center remains unchanged.
+            vertices[i][2] = (physical[i][2] + du_dy * delta) as f32;
+            vertices[i][3] = (physical[i][3] + dv_dy * delta) as f32;
+            if !vertices[i].iter().all(|f| f.is_finite()) {
+                return None;
+            }
+        }
+        Some(())
     }
     fn uniforms(&self) -> Option<[u8; shader::DRAW_UNIFORM_SIZE]> {
         let recording = self.recording.as_ref()?;
@@ -362,13 +1040,14 @@ impl VulkanRenderer {
     }
     fn record_draw(&mut self, draw: Draw) {
         if let Some(recording) = &mut self.recording {
-            if recording.draws >= MAX_DRAWS {
+            if self.total_draws >= MAX_DRAWS {
                 self.fail(VulkanError::Invalid(
                     "too many draws in a single unsubmitted frame",
                 ));
                 return;
             }
             recording.draws += 1;
+            self.total_draws += 1;
             recording.operations.push(Operation::Draw(Box::new(draw)));
         }
     }
@@ -413,11 +1092,1379 @@ impl VulkanRenderer {
             };
         self.record_draw(Draw {
             vertices,
-            uniforms,
-            texture: None,
+            program: Program::Color,
+            uniforms: uniforms.to_vec(),
+            textures: Vec::new(),
             blend,
             factor: 1.,
+            scissor: None,
         });
+    }
+    fn sample_ready(&self, image: &Rc<VulkanImage>) -> bool {
+        image.layout() == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            || self
+                .pending_images
+                .iter()
+                .any(|pending| Rc::ptr_eq(pending, image))
+    }
+    fn content_mapping(&self, texture: &dyn Texture) -> AffineTransform {
+        if let Some(texture) = texture.downcast_ref::<VulkanTexture>() {
+            let content = texture.content_pixels();
+            if !content.is_empty() {
+                let size = texture.size();
+                return AffineTransform::new(
+                    content.width() / f64::from(size.width),
+                    0.,
+                    0.,
+                    content.height() / f64::from(size.height),
+                    content.x() / f64::from(size.width),
+                    content.y() / f64::from(size.height),
+                );
+            }
+        }
+        AffineTransform::default()
+    }
+    fn reserve_nested(&mut self, size: Size) -> Result<()> {
+        if self.total_passes >= MAX_NESTED_PASSES || self.nested_depth >= MAX_NESTING {
+            return Err(VulkanError::Invalid("nested pass count/depth"));
+        }
+        let total = self
+            .nested_bytes
+            .checked_add(byte_len(size)?)
+            .filter(|n| *n <= MAX_NESTED_BYTES)
+            .ok_or(VulkanError::Invalid("nested target byte budget"))?;
+        self.total_passes += 1;
+        self.nested_bytes = total;
+        Ok(())
+    }
+    fn nested_target(&mut self, size: Size) -> Result<Rc<VulkanTarget>> {
+        self.reserve_nested(size)?;
+        VulkanTarget::new(&self.device, size)
+    }
+    fn record_texture_pass(
+        &mut self,
+        texture: &mut Option<Box<dyn Texture>>,
+        bounds: Rect,
+        repaint: Rect,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> Result<()> {
+        if self.reject_if_invalid() || bounds.is_empty() {
+            return Err(VulkanError::Invalid("invalid nested texture bounds"));
+        }
+        let scale = self.state.raster_scale();
+        if !scale.is_finite() || scale <= 0. {
+            return Err(VulkanError::Invalid("nested raster scale"));
+        }
+        // Source GlRenderPass fractional allocation and pixel-aligned
+        // coverage, independent of current native output transform.
+        let origin = self.state.output_context().logical_viewport.top_left();
+        let origin = PointF::new(f64::from(origin.x), f64::from(origin.y));
+        let device_rect = RectF::new(
+            (f64::from(bounds.x()) - origin.x) * scale,
+            (f64::from(bounds.y()) - origin.y) * scale,
+            f64::from(bounds.width()) * scale,
+            f64::from(bounds.height()) * scale,
+        );
+        let coverage = device_rect.to_enclosing_rect();
+        let fractional = i32::from(scale != scale.floor());
+        let size = Size::new(
+            ((f64::from(bounds.width()) * scale).ceil() as i32)
+                .checked_add(fractional)
+                .ok_or(VulkanError::Invalid("nested texture width"))?,
+            ((f64::from(bounds.height()) * scale).ceil() as i32)
+                .checked_add(fractional)
+                .ok_or(VulkanError::Invalid("nested texture height"))?,
+        );
+        let mut scissor = Rect::from(size);
+        let mut previous = None;
+        if !repaint.is_empty()
+            && let Some(old) = texture
+                .as_deref()
+                .and_then(|t| t.downcast_ref::<VulkanTexture>())
+            && old.rendered_target()
+            && old.size() == size
+            && old.image().belongs_to(&self.device)
+            && self.sample_ready(&old.image())
+        {
+            let partial = RectF::new(
+                (f64::from(repaint.x()) - origin.x) * scale,
+                (f64::from(repaint.y()) - origin.y) * scale,
+                f64::from(repaint.width()) * scale,
+                f64::from(repaint.height()) * scale,
+            )
+            .to_enclosing_rect()
+            .translated(-coverage.x(), -coverage.y())
+            .intersected(scissor);
+            if !partial.is_empty() && partial != scissor {
+                scissor = partial;
+                previous = Some(old.image());
+            }
+        }
+        let target = self.nested_target(size)?;
+        let image = target.image.clone();
+        let mut output = self.state.output_context().clone();
+        output.transform = 0;
+        output.scale = scale;
+        let clip = if previous.is_none() {
+            bounds
+        } else {
+            bounds.intersected(repaint.adjusted(-1, -1, 1, 1))
+        };
+        let spec = NestedSpec {
+            target,
+            output,
+            content: Rect::from(size),
+            origin: origin
+                + PointF::new(
+                    f64::from(coverage.x()) / scale,
+                    f64::from(coverage.y()) / scale,
+                ),
+            scissor,
+            clip: Some(clip),
+            previous,
+            publish_sample: true,
+            isolated: false,
+            clear_clips: false,
+        };
+        let child = self.record_nested(spec, |r| {
+            paint(r);
+            Ok(())
+        })?;
+        self.recording
+            .as_mut()
+            .ok_or(VulkanError::Invalid("lost parent pass"))?
+            .children
+            .push(child);
+        self.pending_images.push(image.clone());
+        *texture = Some(VulkanTexture::rendered(
+            image,
+            device_rect.translated(-f64::from(coverage.x()), -f64::from(coverage.y())),
+        ));
+        Ok(())
+    }
+    fn record_nested(
+        &mut self,
+        spec: NestedSpec,
+        paint: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Recording> {
+        let mut guard = NestedGuard::new(self, spec)?;
+        guard.renderer.clear(TRANSPARENT);
+        paint(guard.renderer)?;
+        guard.finish()
+    }
+    fn read_nested_image(
+        &mut self,
+        size: Size,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> Result<Bitmap<'static>> {
+        if self.reject_if_invalid() {
+            return Err(VulkanError::Invalid("invalid private nested image"));
+        }
+        // Synchronous bitmap API: execute only an independent private GPU
+        // graph. Do not flush or read the parent attachment, and never import
+        // foreign client storage through this otherwise unscoped API.
+        if self.recording.as_ref().is_some_and(|p| p.native_route) {
+            return Err(VulkanError::Unsupported(
+                "native capture requires the authorized capture owner",
+            ));
+        }
+        let target = self.nested_target(size)?;
+        let mut output = self.state.output_context().clone();
+        output.transform = 0;
+        output.scale = 1.;
+        output.logical_viewport = Rect::from(size);
+        output.native_target_size = size;
+        output.native_content_rect = Rect::from(size);
+        let recording = self.record_nested(
+            NestedSpec {
+                target,
+                output,
+                content: Rect::from(size),
+                origin: PointF::new(0., 0.),
+                scissor: Rect::from(size),
+                clip: None,
+                previous: None,
+                publish_sample: false,
+                isolated: true,
+                clear_clips: true,
+            },
+            |r| {
+                paint(r);
+                Ok(())
+            },
+        )?;
+        let mut frame = execute(&self.device, recording, true)?;
+        frame.wait_for_completion()?;
+        let buffer = frame
+            .readback
+            .as_ref()
+            .ok_or(VulkanError::Invalid("missing nested image readback"))?;
+        let bytes = unsafe { buffer.read_after_proof() }?;
+        let bitmap = bitmap_from_rgba(size, &bytes);
+        if bitmap.is_null() {
+            Err(VulkanError::Invalid("nested image readback bitmap"))
+        } else {
+            Ok(bitmap)
+        }
+    }
+    /// Capture owner entry: independent private GPU graph of the caller's
+    /// already privacy-filtered painter. Never copy/export the parent output
+    /// (which might contain excluded content), and never write a client
+    /// destination. Initial contract is SHM/internal textures only: native
+    /// foreign samples need an independently retained issuing completion/
+    /// reservation bridge before this private route can support them.
+    pub(crate) fn capture_owned_image_later(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        explicit: bool,
+        mut paint: impl FnMut(&mut Self),
+    ) -> Option<Rc<VulkanPendingCapture>> {
+        if !self.in_frame() || self.frame_failed() || self.nested_depth != 0 {
+            return None;
+        }
+        let native = self.recording.as_ref().is_some_and(|p| p.native_route);
+        let isolated = CaptureIsolation::new(self);
+        let result = isolated
+            .renderer
+            .capture_owned_recording(output, size, explicit, &mut paint)
+            .and_then(|mut frame| {
+                // A revocable protocol handle cannot be the last owner of
+                // an in-flight Vulkan command. Until the capture owner has
+                // a nonblocking retirement tracker, prove actual completion
+                // here on explicit demand; native main-thread bound 250ms,
+                // isolated software qualification bound 5s. Mapping the
+                // private readback remains deferred to authorized delivery.
+                let limit = if native { 250_000_000 } else { 5_000_000_000 };
+                if !frame.wait(limit)? {
+                    return Err(VulkanError::Timeout);
+                }
+                Ok(frame)
+            });
+        result.ok().map(|frame| {
+            Rc::new(VulkanPendingCapture {
+                frame: RefCell::new(Some(frame)),
+                image: RefCell::new(Bitmap::default()),
+            })
+        })
+    }
+    fn capture_owned_recording(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        explicit: bool,
+        paint: &mut dyn FnMut(&mut Self),
+    ) -> Result<VulkanRenderedFrame> {
+        let content = if output.native_content_rect.is_empty() {
+            Rect::from(size)
+        } else {
+            output.native_content_rect
+        };
+        if size.is_empty()
+            || content.is_empty()
+            || !Rect::from(size).contains_rect(content)
+            || (!output.native_target_size.is_empty() && output.native_target_size != size)
+            || !output.scale.is_finite()
+            || output.scale <= 0.
+            || output.transform > 3
+            || output.has_hdr_content
+            || output.color_mode != super::color_description::OutputColorMode::Sdr
+        {
+            return Err(VulkanError::Unsupported("private capture output context"));
+        }
+        let target = self.nested_target(size)?;
+        let origin = output.logical_viewport.top_left();
+        let recording = self.record_nested(
+            NestedSpec {
+                target,
+                output: output.clone(),
+                content,
+                origin: PointF::new(f64::from(origin.x), f64::from(origin.y)),
+                scissor: content,
+                clip: None,
+                previous: None,
+                publish_sample: false,
+                isolated: true,
+                clear_clips: explicit,
+            },
+            |r| {
+                r.state.capturing = true;
+                paint(r);
+                Ok(())
+            },
+        )?;
+        // Submit actual private pixels now. The owner will prove this
+        // exact completion before a revocable private handle can escape.
+        execute(&self.device, recording, true)
+    }
+    fn sampled_texture(&self, texture: &dyn Texture) -> Result<(SampledImage, bool)> {
+        if let Some(local) = texture.downcast_ref::<VulkanTexture>() {
+            let image = local.image();
+            if !image.belongs_to(&self.device) || !self.sample_ready(&image) {
+                return Err(VulkanError::Invalid(
+                    "texture owner or shader-readable layout",
+                ));
+            }
+            Ok((SampledImage::Local(image), false))
+        } else if let Some(imported) = texture.downcast_ref::<VulkanImportedTexture>() {
+            if !self.recording.as_ref().is_some_and(|recording| {
+                recording
+                    .foreign_reads
+                    .iter()
+                    .any(|read| Rc::ptr_eq(&read.image, &imported.image))
+            }) {
+                return Err(VulkanError::Invalid(
+                    "external draw without applied sample claim",
+                ));
+            }
+            Ok((
+                SampledImage::Foreign(imported.image.clone()),
+                imported.image.y_inverted(),
+            ))
+        } else {
+            Err(VulkanError::Unsupported(
+                "texture not owned by Vulkan backend",
+            ))
+        }
+    }
+    fn local_sample(&self, texture: &dyn Texture) -> Result<Rc<VulkanImage>> {
+        let local = texture
+            .downcast_ref::<VulkanTexture>()
+            .ok_or(VulkanError::Unsupported(
+                "effect requires local sampled texture",
+            ))?;
+        let image = local.image();
+        if !image.belongs_to(&self.device) || !self.sample_ready(&image) {
+            return Err(VulkanError::Invalid("effect sampled image has no producer"));
+        }
+        Ok(image)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_crossfade(
+        &mut self,
+        from: &dyn Texture,
+        from_target: RectF,
+        to: &dyn Texture,
+        to_target: RectF,
+        blend: f32,
+        alpha: f32,
+        blend_mode: Blend,
+    ) -> Result<()> {
+        if self.reject_if_invalid()
+            || self.state.source_color_description() != ColorDescription::default()
+        {
+            return Err(VulkanError::Unsupported("managed or invalid crossfade"));
+        }
+        if !blend.is_finite()
+            || !alpha.is_finite()
+            || from_target.is_empty()
+            || to_target.is_empty()
+        {
+            return Err(VulkanError::Invalid("crossfade parameters"));
+        }
+        let (from_image, from_inverted) = self.sampled_texture(from)?;
+        let (to_image, to_inverted) = self.sampled_texture(to)?;
+        let bounds = from_target.united(to_target);
+        let vertices = self
+            .quad(
+                bounds,
+                &AffineTransform::default(),
+                &AffineTransform::default(),
+            )
+            .ok_or(VulkanError::Invalid("crossfade geometry"))?;
+        let rounded = self
+            .uniforms()
+            .ok_or(VulkanError::Invalid("crossfade rounded clips"))?;
+        let mut uniforms = vec![0; shader::CROSSFADE_UNIFORM_SIZE];
+        uniforms[..shader::FROM_TRANSFORM].copy_from_slice(&rounded[..shader::FROM_TRANSFORM]);
+        let layer = |texture: &dyn Texture, target: RectF, inverted: bool| {
+            let size = texture.size();
+            let content = texture
+                .downcast_ref::<VulkanTexture>()
+                .map(|t| t.content_pixels())
+                .unwrap_or_default();
+            let (cx, cy, cw, ch) = if content.is_empty() {
+                (0., 0., 1., 1.)
+            } else {
+                (
+                    content.x() / f64::from(size.width),
+                    content.y() / f64::from(size.height),
+                    content.width() / f64::from(size.width),
+                    content.height() / f64::from(size.height),
+                )
+            };
+            let sx = (bounds.width() / target.width() * cw) as f32;
+            let sy = (bounds.height() / target.height() * ch) as f32;
+            let ox = ((bounds.x() - target.x()) / target.width() * cw + cx) as f32;
+            let oy = ((bounds.y() - target.y()) / target.height() * ch + cy) as f32;
+            if inverted {
+                (
+                    [sx, -sy, ox, 1. - oy],
+                    [
+                        cx as f32,
+                        (1. - cy - ch) as f32,
+                        (cx + cw) as f32,
+                        (1. - cy) as f32,
+                    ],
+                )
+            } else {
+                (
+                    [sx, sy, ox, oy],
+                    [cx as f32, cy as f32, (cx + cw) as f32, (cy + ch) as f32],
+                )
+            }
+        };
+        let (ft, fb) = layer(from, from_target, from_inverted);
+        let (tt, tb) = layer(to, to_target, to_inverted);
+        if ft
+            .iter()
+            .chain(fb.iter())
+            .chain(tt.iter())
+            .chain(tb.iter())
+            .any(|f| !f.is_finite())
+        {
+            return Err(VulkanError::Invalid("crossfade layer geometry"));
+        }
+        floats_at(&mut uniforms, shader::FROM_TRANSFORM, &ft);
+        floats_at(&mut uniforms, shader::TO_TRANSFORM, &tt);
+        floats_at(&mut uniforms, shader::FROM_BOUNDS, &fb);
+        floats_at(&mut uniforms, shader::TO_BOUNDS, &tb);
+        floats_at(
+            &mut uniforms,
+            shader::CROSSFADE_FLAGS,
+            &[
+                0.,
+                f32::from(from.format().has_alpha() && !from.metadata().content_opaque.get()),
+                0.,
+                f32::from(to.format().has_alpha() && !to.metadata().content_opaque.get()),
+            ],
+        );
+        f32_at(&mut uniforms, shader::CROSSFADE_BLEND, blend.clamp(0., 1.));
+        f32_at(&mut uniforms, shader::CROSSFADE_ALPHA, alpha);
+        self.record_draw(Draw {
+            vertices,
+            program: Program::Crossfade,
+            uniforms,
+            textures: vec![from_image, to_image],
+            blend: blend_mode,
+            factor: 1.,
+            scissor: None,
+        });
+        Ok(())
+    }
+    fn physical_sample_pass(
+        &mut self,
+        size: Size,
+        paint: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Box<dyn Texture>> {
+        let (child, texture) = self.physical_sample_recording(size, paint)?;
+        self.recording
+            .as_mut()
+            .ok_or(VulkanError::Invalid("missing shadow parent"))?
+            .children
+            .push(child);
+        Ok(texture)
+    }
+    fn physical_sample_recording(
+        &mut self,
+        size: Size,
+        paint: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<(Recording, Box<dyn Texture>)> {
+        let target = self.nested_target(size)?;
+        let image = target.image.clone();
+        let mut output = self.state.output_context().clone();
+        output.transform = 0;
+        output.scale = 1.;
+        output.logical_viewport = Rect::from(size);
+        output.native_target_size = size;
+        output.native_content_rect = Rect::from(size);
+        let child = self.record_nested(
+            NestedSpec {
+                target,
+                output,
+                content: Rect::from(size),
+                origin: PointF::new(0., 0.),
+                scissor: Rect::from(size),
+                clip: Some(Rect::from(size)),
+                previous: None,
+                publish_sample: true,
+                isolated: false,
+                clear_clips: true,
+            },
+            paint,
+        )?;
+        self.pending_images.push(image.clone());
+        Ok((
+            child,
+            VulkanTexture::rendered(image, RectF::from(Rect::from(size))),
+        ))
+    }
+    fn record_blur(
+        &mut self,
+        texture: &dyn Texture,
+        rect: RectF,
+        extent: PointF,
+        kernel: &GaussianKernel,
+        step: [f32; 2],
+        blend: Blend,
+    ) -> Result<()> {
+        let mapping = AffineTransform::new(extent.x, 0., 0., extent.y, 0., 1. - extent.y);
+        self.record_clamped_blur(
+            texture,
+            rect,
+            &mapping,
+            kernel,
+            step,
+            [0., 0., 1., 1.],
+            blend,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_clamped_blur(
+        &mut self,
+        texture: &dyn Texture,
+        rect: RectF,
+        mapping: &AffineTransform,
+        kernel: &GaussianKernel,
+        step: [f32; 2],
+        clamp: [f32; 4],
+        blend: Blend,
+    ) -> Result<()> {
+        if self.reject_if_invalid()
+            || rect.is_empty()
+            || kernel.count > 15
+            || !kernel.center.is_finite()
+            || step.iter().any(|v| !v.is_finite())
+        {
+            return Err(VulkanError::Invalid("invalid Gaussian pass"));
+        }
+        let image = self.local_sample(texture)?;
+        let vertices = self
+            .quad(rect, &AffineTransform::default(), mapping)
+            .ok_or(VulkanError::Invalid("Gaussian pass geometry"))?;
+        let mut uniforms = vec![0; shader::BLUR_UNIFORM_SIZE];
+        floats_at(&mut uniforms, shader::BLUR_STEP, &step);
+        f32_at(&mut uniforms, shader::BLUR_CENTER_WEIGHT, kernel.center);
+        i32_at(&mut uniforms, shader::BLUR_TAP_COUNT, kernel.count as i32);
+        floats_at(&mut uniforms, shader::BLUR_CLAMP, &clamp);
+        for (i, tap) in kernel.taps[..2 * kernel.count].chunks_exact(2).enumerate() {
+            floats_at(
+                &mut uniforms,
+                shader::BLUR_TAPS + i * shader::BLUR_TAP_STRIDE,
+                tap,
+            );
+        }
+        self.record_draw(Draw {
+            vertices,
+            program: Program::Blur,
+            uniforms,
+            textures: vec![SampledImage::Local(image)],
+            blend,
+            factor: 1.,
+            scissor: None,
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prefix_filter(
+        &mut self,
+        input: &dyn Texture,
+        input_valid: Size,
+        output: Size,
+        output_valid: Size,
+        sigma: f32,
+        horizontal: bool,
+        passes: &mut Vec<Recording>,
+    ) -> Result<Box<dyn Texture>> {
+        let source = input.size();
+        if !Rect::from(source).contains_rect(Rect::from(input_valid))
+            || !Rect::from(output).contains_rect(Rect::from(output_valid))
+        {
+            return Err(VulkanError::Invalid("backdrop valid filter extent"));
+        }
+        let step = if horizontal {
+            [1. / source.width as f32, 0.]
+        } else {
+            [0., 1. / source.height as f32]
+        };
+        let kernel = GaussianKernel::new(sigma, K_GAUSSIAN_MAX_REACH);
+        // Source GL valid rectangle is at the physical top of allocation;
+        // canonical Vulkan images already use that top-left convention.
+        let clamp = super::gaussian_kernel::gaussian_clamp(Rect::from(input_valid), source);
+        let mapping = AffineTransform::from_scale(
+            f64::from(input_valid.width) / f64::from(source.width),
+            f64::from(input_valid.height) / f64::from(source.height),
+        );
+        let (recording, texture) = self.physical_sample_recording(output, |r| {
+            r.record_clamped_blur(
+                input,
+                RectF::from(Rect::from(output_valid)),
+                &mapping,
+                &kernel,
+                step,
+                clamp,
+                Blend::Copy,
+            )
+        })?;
+        passes.push(recording);
+        Ok(texture)
+    }
+    fn prefix_frost(
+        &mut self,
+        capture: &dyn Texture,
+        reduced: Size,
+        texel_sigma: f32,
+        passes: &mut Vec<Recording>,
+    ) -> Result<Box<dyn Texture>> {
+        let factor = 2.max((texel_sigma / 6.).ceil() as i32);
+        let ceil_div = |n: i32| 1 + (n - 1) / factor;
+        let size = Size::new(ceil_div(reduced.width), ceil_div(reduced.height));
+        let wide = Size::new(size.width, reduced.height);
+        let prefilter = factor as f32 / 2.;
+        let rest = (texel_sigma * texel_sigma - prefilter * prefilter)
+            .max(0.)
+            .sqrt()
+            / factor as f32;
+        let h = self.prefix_filter(capture, reduced, wide, wide, prefilter, true, passes)?;
+        let v = self.prefix_filter(h.as_ref(), wide, size, size, prefilter, false, passes)?;
+        let rh = self.prefix_filter(v.as_ref(), size, size, size, rest, true, passes)?;
+        self.prefix_filter(rh.as_ref(), size, size, size, rest, false, passes)
+    }
+    fn record_material(&mut self, source: &dyn Texture, spec: MaterialDraw<'_>) -> Result<()> {
+        if spec.rect.is_empty() || spec.scissor.is_empty() {
+            return Ok(());
+        }
+        let scale = self.state.raster_scale();
+        let image = self.local_sample(source)?;
+        let shape = match spec.shape {
+            Some(shape) => self.local_sample(shape)?,
+            None => image.clone(),
+        };
+        let size = source.size();
+        if spec.valid.is_empty()
+            || !Rect::from(size).contains_rect(Rect::from(spec.valid))
+            || !finite_glass(spec.glass)
+        {
+            return Err(VulkanError::Invalid(
+                "invalid backdrop material image/parameters",
+            ));
+        }
+        let rect = spec.rect.scaled(1. / scale);
+        let vertices = self
+            .quad(
+                rect,
+                &AffineTransform::default(),
+                &AffineTransform::default(),
+            )
+            .ok_or(VulkanError::Invalid("backdrop geometry"))?;
+        // Source adds rounded geometry for glass only when no custom shape
+        // is present; mask shader handles its own plain rounded coverage.
+        let added_clip = spec.glass.enabled && spec.shape.is_none();
+        if added_clip {
+            self.push_rounded_clip(RoundedShape {
+                bounds: rect,
+                radius: f64::from(spec.radius) / scale,
+                ..Default::default()
+            });
+        }
+        let clip_uniforms = self.uniforms();
+        if added_clip {
+            self.pop_rounded_clip();
+        }
+        let clip_uniforms = clip_uniforms.ok_or(VulkanError::Invalid("backdrop rounded clips"))?;
+        let material = spec.glass;
+        let share = [
+            spec.valid.width as f32 / size.width as f32,
+            spec.valid.height as f32 / size.height as f32,
+        ];
+        let sample = [
+            ((spec.rect.x() - f64::from(spec.coverage.x())) as f32 / spec.coverage.width() as f32)
+                * share[0],
+            ((spec.rect.y() - f64::from(spec.coverage.y())) as f32 / spec.coverage.height() as f32)
+                * share[1],
+            spec.rect.width() as f32 / spec.coverage.width() as f32 * share[0],
+            spec.rect.height() as f32 / spec.coverage.height() as f32 * share[1],
+        ];
+        let program = if material.enabled {
+            Program::Glass
+        } else {
+            Program::Mask
+        };
+        let mut uniforms = vec![0; program.uniform_size()];
+        uniforms[..shader::MASK_SAMPLE_RECT]
+            .copy_from_slice(&clip_uniforms[..shader::MASK_SAMPLE_RECT]);
+        if spec.circular {
+            f32_at(&mut uniforms, shader::CONTINUOUS_CORNERS, 0.);
+        }
+        let shape_flag = f32::from(spec.shape.is_some());
+        let dims = [spec.rect.width() as f32, spec.rect.height() as f32];
+        if material.enabled {
+            floats_at(&mut uniforms, shader::GLASS_SAMPLE_RECT, &sample);
+            floats_at(&mut uniforms, shader::GLASS_SAMPLE_LIMIT, &share);
+            floats_at(&mut uniforms, shader::GLASS_SIZE, &dims);
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_COVERAGE,
+                &[spec.coverage.width() as f32, spec.coverage.height() as f32],
+            );
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_BACKDROP_SIZE,
+                &[spec.valid.width as f32, spec.valid.height as f32],
+            );
+            f32_at(&mut uniforms, shader::GLASS_RADIUS, spec.radius);
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_BEVEL,
+                (f64::from(material.bevel.max(0.)) * scale) as f32,
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_DEPTH,
+                (f64::from(material.depth.max(0.)) * scale) as f32,
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_ETA,
+                1. / material.ior.max(1.001),
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_PROFILE,
+                material.profile.max(1.01),
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_DISPLACEMENT,
+                (f64::from(material.displacement) * scale) as f32,
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_CHROMA,
+                material.chroma.clamp(0., 1.),
+            );
+            let angle = (f64::from(material.light_angle) * std::f64::consts::PI / 180.) as f32;
+            let light = [angle.cos(), angle.sin(), 0.38];
+            let length = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt();
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_LIGHT,
+                &[light[0] / length, light[1] / length, light[2] / length],
+            );
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_SPECULAR,
+                &[
+                    material.specular_intensity.max(0.),
+                    material.shininess.max(1.),
+                    material.sheen.max(0.),
+                ],
+            );
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_AMBIENT,
+                &[
+                    material.ambient_occlusion.clamp(0., 1.),
+                    (f64::from(material.ambient_occlusion_radius.max(0.001)) * scale) as f32,
+                ],
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_SATURATION,
+                material.saturation.max(0.),
+            );
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_RIM,
+                &[material.rim.clamp(0., 1.), 1f32.max(scale as f32)],
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_RIM_REFLECTS,
+                f32::from(material.rim_style == GlassRim::Reflection),
+            );
+            f32_at(
+                &mut uniforms,
+                shader::GLASS_OPACITY,
+                spec.opacity.clamp(0., 1.),
+            );
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_TINT,
+                &[
+                    material.tint_red,
+                    material.tint_green,
+                    material.tint_blue,
+                    material.tint_alpha.clamp(0., 1.),
+                ],
+            );
+            floats_at(
+                &mut uniforms,
+                shader::GLASS_LENS,
+                &[
+                    (spec.lens.x() - spec.rect.x()) as f32,
+                    (spec.lens.y() - spec.rect.y()) as f32,
+                    spec.lens.width() as f32,
+                    spec.lens.height() as f32,
+                ],
+            );
+            f32_at(&mut uniforms, shader::GLASS_HAS_SHAPE, shape_flag);
+        } else {
+            floats_at(&mut uniforms, shader::MASK_SAMPLE_RECT, &sample);
+            floats_at(&mut uniforms, shader::MASK_SIZE, &dims);
+            f32_at(&mut uniforms, shader::MASK_RADIUS, spec.radius);
+            f32_at(
+                &mut uniforms,
+                shader::MASK_OPACITY,
+                spec.opacity.clamp(0., 1.),
+            );
+            let clamp = super::gaussian_kernel::gaussian_clamp(Rect::from(spec.valid), size);
+            floats_at(&mut uniforms, shader::MASK_CLAMP, &clamp);
+            f32_at(&mut uniforms, shader::MASK_HAS_SHAPE, shape_flag);
+            f32_at(
+                &mut uniforms,
+                shader::MASK_FILL_MODE,
+                material.fill_mode as f32,
+            );
+            floats_at(&mut uniforms, shader::MASK_FILL_TINT, &material.fill_tint);
+            floats_at(&mut uniforms, shader::MASK_FILL_COLOR, &material.fill_color);
+            i32_at(
+                &mut uniforms,
+                shader::MASK_AURA_COUNT,
+                spec.aura.len() as i32,
+            );
+            f32_at(
+                &mut uniforms,
+                shader::MASK_AURA_SPREAD,
+                (f64::from(material.aura_spread) * scale) as f32,
+            );
+            for (i, region) in spec.aura.iter().enumerate() {
+                floats_at(
+                    &mut uniforms,
+                    shader::MASK_AURA_RECTS + i * shader::MASK_AURA_STRIDE,
+                    &[
+                        region.rect.x() as f32,
+                        region.rect.y() as f32,
+                        region.rect.width() as f32,
+                        region.rect.height() as f32,
+                    ],
+                );
+                floats_at(
+                    &mut uniforms,
+                    shader::MASK_AURA_PARAMS + i * shader::MASK_AURA_STRIDE,
+                    &[region.radius, region.opacity],
+                );
+            }
+        }
+        self.record_draw(Draw {
+            vertices,
+            program,
+            uniforms,
+            textures: vec![SampledImage::Local(image), SampledImage::Local(shape)],
+            blend: Blend::SourceOver,
+            factor: 1.,
+            scissor: Some(spec.scissor),
+        });
+        Ok(())
+    }
+    fn root_backdrop(
+        &mut self,
+        bounds: Rect,
+        radius: i32,
+        clip: Rect,
+        glass: &GlassParams,
+        shape: &Path,
+        items: &[BackdropItem],
+    ) -> Result<()> {
+        if bounds.is_empty() || clip.is_empty() {
+            return Ok(());
+        }
+        if self.reject_if_invalid() || !finite_glass(glass) {
+            return Err(VulkanError::Unsupported(
+                "invalid/managed backdrop material",
+            ));
+        }
+        let scale = self.state.raster_scale();
+        let current = self
+            .recording
+            .as_ref()
+            .ok_or(VulkanError::Invalid("missing backdrop attachment"))?;
+        // The source nested backdrop reads *all* ancestor framebuffer
+        // prefixes in order. Never substitute just the current child, and
+        // never sample a native rotated attachment with unproven geometry.
+        if !current.prefix_root || self.state.output_context().transform != 0 {
+            return Err(VulkanError::Unsupported(
+                "nested or rotated backdrop source stack",
+            ));
+        }
+        let output_origin = Point::new(
+            (current.origin.x * scale).round() as i32,
+            (current.origin.y * scale).round() as i32,
+        );
+        if output_origin
+            .x
+            .checked_add(current.content.width())
+            .is_none()
+            || output_origin
+                .y
+                .checked_add(current.content.height())
+                .is_none()
+        {
+            return Err(VulkanError::Invalid("backdrop output bounds"));
+        }
+        let output = Rect::from_origin_size(output_origin, current.content.size());
+        let clip_origin = PointF::new(f64::from(clip.x()), f64::from(clip.y()));
+        let snap = self.state.pixel_aligned(clip_origin) - clip_origin;
+        let exact_lens = RectF::from(bounds).translated(snap.x, snap.y).scaled(scale);
+        let lens = exact_lens.to_enclosing_rect();
+        let shape = shape.translated(snap.x, snap.y);
+        let shaped = !shape.is_empty();
+        let shape_bounds: RectF = if shaped {
+            shape.bounding_rect().into()
+        } else {
+            RectF::default()
+        };
+        let exact_bounds = if glass.enabled && shaped {
+            exact_lens.united(shape_bounds.scaled(scale))
+        } else {
+            exact_lens
+        };
+        let bounds = if glass.enabled && shaped {
+            lens.united(shape_bounds.scaled(scale).to_enclosing_rect())
+        } else {
+            lens
+        };
+        let clip = RectF::from(clip).scaled(scale).to_enclosing_rect();
+        let visible = bounds.intersected(clip).intersected(output);
+        let scissor = backdrop_scissor(current, output, clip);
+        if visible.is_empty() || scissor.is_empty() {
+            return Ok(());
+        }
+        let mut captured = visible.size();
+        if scale != scale.floor() {
+            captured = captured.expanded_to(Size::new(
+                (exact_bounds.width().ceil() as i32).saturating_add(1),
+                (exact_bounds.height().ceil() as i32).saturating_add(1),
+            ));
+        }
+        let halo = (f64::from(backdrop_support(glass)) * scale).ceil() as i32;
+        let mut coverage = Rect::new(
+            visible.x().saturating_sub(halo),
+            visible.y().saturating_sub(halo),
+            captured.width.saturating_add(halo.saturating_mul(2)),
+            captured.height.saturating_add(halo.saturating_mul(2)),
+        );
+        coverage.move_left(
+            coverage.left().clamp(
+                output.left(),
+                output
+                    .left()
+                    .max(output.right().saturating_sub(coverage.width())),
+            ),
+        );
+        coverage.move_top(
+            coverage.top().clamp(
+                output.top(),
+                output
+                    .top()
+                    .max(output.bottom().saturating_sub(coverage.height())),
+            ),
+        );
+        coverage = coverage.intersected(output);
+        if coverage.is_empty() {
+            return Ok(());
+        }
+        let opaque = if glass.ignores_opaque_backdrop {
+            None
+        } else {
+            opaque_backdrop()
+        };
+        let quality = backdrop_quality(glass, scale);
+        if !quality.is_finite() || quality <= 0. {
+            return Err(VulkanError::Invalid("backdrop quality"));
+        }
+        let reduced = if opaque.is_some() {
+            Size::new(8, 8)
+        } else {
+            Size::new(
+                1.max((coverage.width() as f32 * quality).ceil() as i32),
+                1.max((coverage.height() as f32 * quality).ceil() as i32),
+            )
+        };
+        let step_up = |v: i32| v.saturating_add(63) / 64 * 64;
+        let allocated = if glass.enabled || opaque.is_some() {
+            reduced
+        } else {
+            Size::new(step_up(reduced.width), step_up(reduced.height))
+        };
+        let device_items: Vec<_> = items
+            .iter()
+            .map(|item| BackdropItem {
+                rect: item.rect.translated(snap.x, snap.y).scaled(scale),
+                radius: item.radius * scale,
+                opacity: item.opacity,
+                circular: item.circular,
+                glass: item.glass,
+                clip: if item.clip.is_empty() {
+                    RectF::default()
+                } else {
+                    item.clip.translated(snap.x, snap.y).scaled(scale)
+                },
+            })
+            .collect();
+        let finite_rect = |rect: RectF| {
+            [rect.x(), rect.y(), rect.width(), rect.height()]
+                .into_iter()
+                .all(f64::is_finite)
+        };
+        if !finite_rect(exact_bounds)
+            || device_items.iter().any(|item| {
+                !item.radius.is_finite()
+                    || !item.opacity.is_finite()
+                    || !finite_rect(item.rect)
+                    || !finite_rect(item.clip)
+                    || item.glass.as_ref().is_some_and(|g| !finite_glass(g))
+            })
+        {
+            return Err(VulkanError::Invalid("invalid backdrop item"));
+        }
+        let mut frost = None;
+        let result = if let Some(color) = opaque {
+            let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+            let texel = [byte(color.r), byte(color.g), byte(color.b), 255];
+            self.reserve_nested(reduced)?;
+            self.create_owned_texture(reduced, &texel.repeat(64), 32, PixelFormat::Rgba8888)
+                .ok_or(VulkanError::Invalid("opaque backdrop texture"))?
+        } else {
+            let opaque_alpha = current.target.opaque_alpha();
+            if !current.target.supports_linear_blit_source(&self.device) {
+                return Err(VulkanError::Unsupported(
+                    "backdrop target has no exact linear blit source receipt",
+                ));
+            }
+            let source = coverage.translated(
+                current.content.x() - output.x(),
+                current.content.y() - output.y(),
+            );
+            self.reserve_nested(allocated)?;
+            let capture = VulkanImage::sampled_capture(&self.device, allocated, opaque_alpha)?;
+            self.pending_images.push(capture.clone());
+            let captured: Box<dyn Texture> =
+                VulkanTexture::rendered(capture.clone(), RectF::from(Rect::from(reduced)));
+            let sigma = ((if glass.enabled {
+                glass.blur_sigma.max(0.05)
+            } else {
+                glass.plain_sigma.max(0.05)
+            }) as f64
+                * scale) as f32;
+            if !sigma.is_finite() {
+                return Err(VulkanError::Invalid("backdrop sigma"));
+            }
+            let mut passes = Vec::new();
+            let horizontal = self.prefix_filter(
+                captured.as_ref(),
+                reduced,
+                allocated,
+                reduced,
+                sigma * (reduced.width as f32 / coverage.width() as f32),
+                true,
+                &mut passes,
+            )?;
+            let result = self.prefix_filter(
+                horizontal.as_ref(),
+                reduced,
+                allocated,
+                reduced,
+                sigma * (reduced.height as f32 / coverage.height() as f32),
+                false,
+                &mut passes,
+            )?;
+            if glass.enabled
+                && glass.aura_sigma > 0.
+                && glass.aura_spread > 0.
+                && !device_items.is_empty()
+                && glass.aura_opacity > 0.001
+            {
+                let texel_sigma = glass.aura_sigma * scale as f32 * reduced.width as f32
+                    / coverage.width() as f32;
+                if !texel_sigma.is_finite() {
+                    return Err(VulkanError::Invalid("backdrop frost sigma"));
+                }
+                frost = Some(self.prefix_frost(
+                    captured.as_ref(),
+                    reduced,
+                    texel_sigma,
+                    &mut passes,
+                )?);
+            }
+            self.recording
+                .as_mut()
+                .expect("live root backdrop parent")
+                .operations
+                .push(Operation::Prefix(Box::new(PrefixCapture {
+                    source,
+                    reduced,
+                    image: capture,
+                    passes,
+                })));
+            result
+        };
+        // Source custom path mask uses existing Toolkit AA rasterization,
+        // not a synthetic rectangle or CPU-generated backdrop.
+        let mask = if shaped && device_items.is_empty() {
+            let origin = shape_bounds.top_left();
+            let raster = ShapeRaster {
+                scale,
+                offset: PointF::new(
+                    origin.x * scale - f64::from(bounds.x()),
+                    origin.y * scale - f64::from(bounds.y()),
+                ),
+                size: bounds.size(),
+            };
+            self.reserve_nested(bounds.size())?;
+            let image = rasterize_shape(&shape.translated(-origin.x, -origin.y), &raster);
+            if image.is_null() {
+                return Err(VulkanError::Invalid("backdrop shape raster"));
+            }
+            Some(
+                self.create_owned_texture(
+                    image.size(),
+                    image.bits(),
+                    image.stride() as i32,
+                    PixelFormat::Rgba8888,
+                )
+                .ok_or(VulkanError::Invalid("backdrop shape texture"))?,
+            )
+        } else {
+            None
+        };
+        if device_items.is_empty() {
+            let radius = (f64::from(radius) * scale)
+                .round()
+                .clamp(0., f64::from(lens.width().min(lens.height()) / 2))
+                as f32;
+            return self.record_material(
+                result.as_ref(),
+                MaterialDraw {
+                    rect: RectF::from(bounds),
+                    lens: RectF::from(lens),
+                    radius,
+                    coverage,
+                    valid: reduced,
+                    scissor,
+                    glass,
+                    opacity: glass.opacity,
+                    shape: mask.as_deref(),
+                    circular: false,
+                    aura: &[],
+                },
+            );
+        }
+        if glass.aura_spread > 0. && opaque.is_none() {
+            let aura = source_aura(&device_items, bounds, glass);
+            if !aura.is_empty() {
+                let tint = glass.aura_tint[3].clamp(0., 1.);
+                let material = GlassParams {
+                    enabled: false,
+                    fill_tint: [
+                        glass.aura_tint[0] * tint,
+                        glass.aura_tint[1] * tint,
+                        glass.aura_tint[2] * tint,
+                        tint,
+                    ],
+                    fill_mode: 0,
+                    fill_color: [0.; 4],
+                    ..*glass
+                };
+                let (source, valid) = frost
+                    .as_deref()
+                    .map_or((result.as_ref(), reduced), |image| (image, image.size()));
+                self.record_material(
+                    source,
+                    MaterialDraw {
+                        rect: RectF::from(bounds),
+                        lens: RectF::from(bounds),
+                        radius: 0.,
+                        coverage,
+                        valid,
+                        scissor,
+                        glass: &material,
+                        opacity: glass.opacity,
+                        shape: None,
+                        circular: false,
+                        aura: &aura,
+                    },
+                )?;
+            }
+        }
+        let (source, valid) = if glass.items_read_aura {
+            frost
+                .as_deref()
+                .map_or((result.as_ref(), reduced), |image| (image, image.size()))
+        } else {
+            (result.as_ref(), reduced)
+        };
+        for item in &device_items {
+            let opacity = (glass.opacity * item.opacity).clamp(0., 1.);
+            if opacity <= 0.001 || item.rect.is_empty() {
+                continue;
+            }
+            let item_scissor = if item.clip.is_empty() {
+                scissor
+            } else {
+                scissor.intersected(backdrop_scissor(
+                    self.recording.as_ref().expect("live root backdrop parent"),
+                    output,
+                    item.clip.to_enclosing_rect(),
+                ))
+            };
+            if item_scissor.is_empty() {
+                continue;
+            }
+            let radius = item
+                .radius
+                .clamp(0., item.rect.width().min(item.rect.height()) * 0.5)
+                as f32;
+            let material = if glass.enabled {
+                item.glass.as_ref().filter(|g| g.enabled).unwrap_or(glass)
+            } else {
+                glass
+            };
+            self.record_material(
+                source,
+                MaterialDraw {
+                    rect: item.rect,
+                    lens: item.rect,
+                    radius,
+                    coverage,
+                    valid,
+                    scissor: item_scissor,
+                    glass: material,
+                    opacity,
+                    shape: None,
+                    circular: item.circular,
+                    aura: &[],
+                },
+            )?;
+        }
+        Ok(())
+    }
+    fn shadow_passes(
+        &mut self,
+        size: Size,
+        lobes: &[ShadowLobe],
+        paint: &mut dyn FnMut(&mut dyn Renderer),
+    ) -> Result<Box<dyn Texture>> {
+        if self.reject_if_invalid() || size.is_empty() {
+            return Err(VulkanError::Invalid("invalid shadow caster"));
+        }
+        // Same original DropShadow lobe hierarchy, GaussianKernel::new,
+        // ceil-halving, 3*sigma reach and outer caster subtraction. All
+        // target writes happen in ordered GPU passes, no CPU alpha filter.
+        let caster = self.physical_sample_pass(size, |r| {
+            paint(r);
+            Ok(())
+        })?;
+        let mut levels = vec![caster];
+        let identity = GaussianKernel::new(0., K_GAUSSIAN_MAX_REACH);
+        let mut blurred = Vec::new();
+        for lobe in lobes {
+            if lobe.opacity <= 0. {
+                continue;
+            }
+            if !lobe.opacity.is_finite() || !lobe.sigma.is_finite() {
+                return Err(VulkanError::Invalid("non-finite shadow lobe"));
+            }
+            let mut level = 0usize;
+            let mut sigma = lobe.sigma.max(0.);
+            while sigma > 8. {
+                sigma /= 2.;
+                level += 1;
+            }
+            let factor = 1i32
+                .checked_shl(level as u32)
+                .filter(|&f| f > 0)
+                .ok_or(VulkanError::Invalid("shadow downsample factor"))?;
+            while levels.len() <= level {
+                let source = levels.last().expect("shadow caster");
+                let source_size = source.size();
+                let half = Size::new((source_size.width + 1) / 2, (source_size.height + 1) / 2);
+                let extent = PointF::new(
+                    2. * f64::from(half.width) / f64::from(source_size.width),
+                    2. * f64::from(half.height) / f64::from(source_size.height),
+                );
+                let reduced = self.physical_sample_pass(half, |r| {
+                    r.record_blur(
+                        source.as_ref(),
+                        RectF::from(Rect::from(half)),
+                        extent,
+                        &identity,
+                        [0., 0.],
+                        Blend::Copy,
+                    )
+                })?;
+                levels.push(reduced);
+            }
+            let source = &levels[level];
+            let reduced = source.size();
+            let rect = RectF::from(Rect::from(reduced));
+            let kernel = GaussianKernel::new(sigma, (3. * sigma).ceil() as i32);
+            let horizontal = self.physical_sample_pass(reduced, |r| {
+                r.record_blur(
+                    source.as_ref(),
+                    rect,
+                    PointF::new(1., 1.),
+                    &kernel,
+                    [1. / reduced.width as f32, 0.],
+                    Blend::Copy,
+                )
+            })?;
+            let vertical = self.physical_sample_pass(reduced, |r| {
+                r.record_blur(
+                    horizontal.as_ref(),
+                    rect,
+                    PointF::new(1., 1.),
+                    &kernel,
+                    [0., 1. / reduced.height as f32],
+                    Blend::Copy,
+                )
+            })?;
+            blurred.push((vertical, factor, *lobe));
+        }
+        self.physical_sample_pass(size, |r| {
+            for (texture, factor, lobe) in &blurred {
+                let covered = texture.size();
+                let factor = f64::from(*factor);
+                let width = f64::from(covered.width) * factor;
+                let height = f64::from(covered.height) * factor;
+                let mut opacity = identity.clone();
+                opacity.center = lobe.opacity;
+                // GL destination rect used -offset.y from lower edge; the
+                // identical top-left destination also accounts odd extent.
+                let rect = RectF::new(
+                    f64::from(lobe.offset.x),
+                    f64::from(size.height) + f64::from(lobe.offset.y) - height,
+                    width,
+                    height,
+                );
+                r.record_blur(
+                    texture.as_ref(),
+                    rect,
+                    PointF::new(1., 1.),
+                    &opacity,
+                    [0., 0.],
+                    Blend::SourceOver,
+                )?;
+            }
+            r.record_blur(
+                levels[0].as_ref(),
+                RectF::from(Rect::from(size)),
+                PointF::new(1., 1.),
+                &identity,
+                [0., 0.],
+                Blend::Subtract,
+            )
+        })
     }
     fn texture_quad(
         &mut self,
@@ -434,27 +2481,26 @@ impl VulkanRenderer {
             self.unsupported("tagged color-managed texture");
             return;
         }
-        let Some(texture) = texture.downcast_ref::<VulkanTexture>() else {
-            self.unsupported("texture not owned by local Vulkan backend");
-            return;
+        let (image, inverted) = match self.sampled_texture(texture) {
+            Ok(sample) => sample,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
         };
-        let image = texture.image();
-        if !image.belongs_to(&self.device)
-            || image.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        {
-            self.fail(VulkanError::Invalid(
-                "texture owner or shader-readable layout",
-            ));
-            return;
-        }
         if !alpha.is_finite() {
             self.fail(VulkanError::Invalid("non-finite texture alpha"));
             return;
         }
-        let Some(vertices) = self.quad(target, geometry, mapping) else {
+        let Some(mut vertices) = self.quad(target, geometry, mapping) else {
             self.fail(VulkanError::Invalid("texture geometry"));
             return;
         };
+        if inverted {
+            for vertex in &mut vertices {
+                vertex[3] = 1. - vertex[3];
+            }
+        }
         let Some(mut uniforms) = self.uniforms() else {
             self.fail(VulkanError::Invalid("rounded clip uniforms"));
             return;
@@ -483,10 +2529,12 @@ impl VulkanRenderer {
         };
         self.record_draw(Draw {
             vertices,
-            uniforms,
-            texture: Some(image),
+            program: Program::Texture,
+            uniforms: uniforms.to_vec(),
+            textures: vec![image],
             blend,
             factor: alpha,
+            scissor: None,
         });
     }
     fn align_texture_draw(
@@ -613,13 +2661,8 @@ impl Renderer for VulkanRenderer {
         geometry: &AffineTransform,
         alpha: f32,
     ) {
-        self.texture_quad(
-            texture,
-            target,
-            geometry,
-            &AffineTransform::default(),
-            alpha,
-        );
+        let mapping = self.content_mapping(texture);
+        self.texture_quad(texture, target, geometry, &mapping, alpha);
     }
     fn draw_texture_mapped(
         &mut self,
@@ -695,7 +2738,10 @@ impl Renderer for VulkanRenderer {
     fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
         texture
             .downcast_ref::<VulkanTexture>()
-            .is_some_and(|texture| texture.image().belongs_to(&self.device))
+            .is_some_and(|texture| {
+                let image = texture.image();
+                image.belongs_to(&self.device) && self.sample_ready(&image)
+            })
     }
     fn create_owned_texture(
         &mut self,
@@ -726,7 +2772,10 @@ impl Renderer for VulkanRenderer {
         let Some(texture) = texture.downcast_ref::<VulkanTexture>() else {
             return false;
         };
-        if texture.format() != format || !texture.image().belongs_to(&self.device) {
+        if texture.rendered_target()
+            || texture.format() != format
+            || !texture.image().belongs_to(&self.device)
+        {
             return false;
         }
         match texture.replace(&self.device, pixels, stride, format) {
@@ -742,80 +2791,185 @@ impl Renderer for VulkanRenderer {
     }
     fn draw_cross_fade(
         &mut self,
-        _: &dyn Texture,
-        _: RectF,
-        _: &dyn Texture,
-        _: RectF,
-        _: f32,
-        _: f32,
+        from: &dyn Texture,
+        from_target: RectF,
+        to: &dyn Texture,
+        to_target: RectF,
+        blend: f32,
+        alpha: f32,
     ) {
-        self.unsupported("crossfade effect");
+        if from_target.is_empty() || to_target.is_empty() {
+            // Source fallback for an empty layer. Every admitted packed
+            // Vulkan image is sampled 2D; nonempty unsupported pairs fail
+            // rather than silently changing the premultiplied overlap.
+            self.draw_texture_f(to, to_target, alpha);
+            if blend < 1. {
+                self.draw_texture_f(from, from_target, alpha * (1. - blend));
+            }
+            return;
+        }
+        if let Err(error) = self.record_crossfade(
+            from,
+            from_target,
+            to,
+            to_target,
+            blend,
+            alpha,
+            Blend::SourceOver,
+        ) {
+            self.fail(error);
+        }
     }
     fn render_to_texture(
         &mut self,
-        _: &mut Option<Box<dyn Texture>>,
-        _: Rect,
-        _: Rect,
-        _: &mut dyn FnMut(&mut dyn Renderer),
+        texture: &mut Option<Box<dyn Texture>>,
+        bounds: Rect,
+        repaint: Rect,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
     ) -> bool {
-        self.unsupported("nested render target");
-        false
+        match self.record_texture_pass(texture, bounds, repaint, paint) {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(error);
+                false
+            }
+        }
     }
     fn render_to_image(
         &mut self,
-        _: Size,
-        _: &mut dyn FnMut(&mut dyn Renderer),
+        size: Size,
+        paint: &mut dyn FnMut(&mut dyn Renderer),
     ) -> Bitmap<'static> {
-        self.unsupported("nested image capture");
-        Bitmap::default()
+        match self.read_nested_image(size, paint) {
+            Ok(image) => image,
+            Err(error) => {
+                self.fail(error);
+                Bitmap::default()
+            }
+        }
     }
     fn render_shadow(
         &mut self,
-        _: Size,
-        _: &[ShadowLobe],
-        _: &mut dyn FnMut(&mut dyn Renderer),
+        size: Size,
+        lobes: &[ShadowLobe],
+        paint: &mut dyn FnMut(&mut dyn Renderer),
     ) -> Option<Box<dyn Texture>> {
-        self.unsupported("shadow effect");
-        None
+        if size.is_empty() {
+            return None;
+        }
+        match self.shadow_passes(size, lobes, paint) {
+            Ok(texture) => Some(texture),
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
     }
     fn draw_background_blur(
         &mut self,
-        _: Rect,
-        _: i32,
-        _: Rect,
-        _: &GlassParams,
-        _: &Path,
-        _: u64,
+        bounds: Rect,
+        radius: i32,
+        clip: Rect,
+        glass: &GlassParams,
+        shape: &Path,
+        _owner: u64,
     ) {
-        self.unsupported("backdrop blur/glass");
+        if let Err(error) = self.root_backdrop(bounds, radius, clip, glass, shape, &[]) {
+            self.fail(error);
+        }
     }
     fn draw_background_blur_items(
         &mut self,
-        _: Rect,
-        _: &[BackdropItem],
-        _: Rect,
-        _: &GlassParams,
-        _: u64,
+        bounds: Rect,
+        items: &[BackdropItem],
+        clip: Rect,
+        glass: &GlassParams,
+        _owner: u64,
     ) {
-        self.unsupported("backdrop items");
+        if items.is_empty() || bounds.is_empty() {
+            return;
+        }
+        if let Err(error) = self.root_backdrop(bounds, 0, clip, glass, &Path::new(), items) {
+            self.fail(error);
+        }
     }
     fn wait_fence(&mut self, fence: &super::sync_fence::SyncFence) -> bool {
         // Local surfaces use the empty already-proven fence. An unknown or
         // pending imported acquire must not silently skip its surface and
         // let the renderer publish the rest of the scene as successful.
-        if fence.is_signaled() {
-            true
-        } else {
-            self.unsupported("unproven external acquire fence");
-            false
+        match prove_ready(fence, &mut self.pending_acquires, "external acquire fence") {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(error);
+                false
+            }
         }
     }
-    fn retain_gpu_sample(
-        &mut self,
-        _: &Rc<crate::compositor::dmabuf_buffer::PreparedSample>,
-    ) -> bool {
-        self.unsupported("external DMA-BUF sample ownership");
-        false
+    fn retain_gpu_sample(&mut self, sample: &Rc<PreparedSample>) -> bool {
+        let result = (|| -> Result<()> {
+            let recording = self
+                .recording
+                .as_mut()
+                .ok_or(VulkanError::Invalid("external sample outside frame"))?;
+            if !recording.native_route {
+                return Err(VulkanError::Unsupported(
+                    "external sampling requires native ownership route",
+                ));
+            }
+            let texture = sample
+                .texture()
+                .downcast_ref::<VulkanImportedTexture>()
+                .ok_or(VulkanError::Invalid(
+                    "external sample not owned by Vulkan importer",
+                ))?;
+            if !Rc::ptr_eq(texture.image.device(), &self.device)
+                || texture.image.sample_view().is_none()
+                || sample.attributes().plane_count() != 1
+            {
+                return Err(VulkanError::Invalid(
+                    "external sample device, usage, plane or acquire",
+                ));
+            }
+            prove_sample(sample, &mut self.pending_acquires)?;
+            let fd = sample
+                .attributes()
+                .planes()
+                .next()
+                .ok_or(VulkanError::Invalid("missing DMA-BUF plane"))?
+                .fd;
+            let key = ForeignStorageKey::from_fd(fd)?;
+            if let Some(read) = recording
+                .foreign_reads
+                .iter_mut()
+                .find(|read| read.key == key)
+            {
+                if !Rc::ptr_eq(&read.image, &texture.image) {
+                    return Err(VulkanError::Unsupported(
+                        "distinct VkImages alias one foreign storage",
+                    ));
+                }
+                let read = Rc::get_mut(read)
+                    .ok_or(VulkanError::Invalid("shared unsubmitted foreign claim"))?;
+                if !read.samples.iter().any(|s| Rc::ptr_eq(s, sample)) {
+                    read.samples.push(sample.clone());
+                }
+            } else {
+                let claim = self.device.claim_foreign_storage(key)?;
+                recording.foreign_reads.push(Rc::new(ForeignRead {
+                    key,
+                    image: texture.image.clone(),
+                    samples: vec![sample.clone()],
+                    _claim: claim,
+                }));
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.fail(error);
+            false
+        } else {
+            true
+        }
     }
     fn enable_trilinear_filtering(&mut self, _: &dyn Texture) {
         self.unsupported("mipmap generation");
@@ -824,6 +2978,370 @@ impl Renderer for VulkanRenderer {
         if level != 0 {
             self.unsupported("mipmap levels");
         }
+    }
+}
+
+impl NativeFrameRenderer for VulkanRenderer {
+    fn uses_native_readiness() -> bool {
+        true
+    }
+    fn take_pending_acquires(&mut self) -> Vec<SyncFence> {
+        Self::take_pending_acquires(self)
+    }
+    fn fatal_error(&self) -> Option<String> {
+        if self.device.is_poisoned() {
+            Some(VulkanError::Poisoned.to_string())
+        } else if self.retryable_frame_failure() {
+            None
+        } else {
+            self.failure.as_ref().map(ToString::to_string)
+        }
+    }
+    fn frame_failed(&self) -> bool {
+        Self::frame_failed(self)
+    }
+    fn in_frame(&self) -> bool {
+        Self::in_frame(self)
+    }
+    fn cancel_frame(&mut self) {
+        Self::cancel_frame(self);
+    }
+    fn invalidate_frame(&mut self) {
+        Self::invalidate_frame(self);
+    }
+    fn tint_frame(&mut self, transform: super::color_transform::ColorTransform) {
+        Self::tint_frame(self, transform);
+    }
+    fn before_target_finish(&mut self) -> DrawCompletion {
+        // Vulkan commands have not been submitted yet. The native target
+        // returns the actual GPU completion proof from its issuing slot.
+        DrawCompletion::default()
+    }
+}
+
+fn finite_glass(g: &GlassParams) -> bool {
+    [
+        g.blur_sigma,
+        g.bevel,
+        g.depth,
+        g.ior,
+        g.profile,
+        g.displacement,
+        g.chroma,
+        g.light_angle,
+        g.specular_intensity,
+        g.shininess,
+        g.sheen,
+        g.ambient_occlusion,
+        g.ambient_occlusion_radius,
+        g.saturation,
+        g.rim,
+        g.tint_red,
+        g.tint_green,
+        g.tint_blue,
+        g.tint_alpha,
+        g.opacity,
+        g.plain_sigma,
+        g.aura_spread,
+        g.aura_sigma,
+        g.aura_opacity,
+        g.sample_reach,
+    ]
+    .into_iter()
+    .chain(g.fill_tint)
+    .chain(g.fill_color)
+    .chain(g.aura_tint)
+    .all(f32::is_finite)
+        && g.blur_sigma >= 0.
+        && g.plain_sigma >= 0.
+        && g.aura_sigma >= 0.
+}
+fn backdrop_scissor(recording: &Recording, output: Rect, absolute: Rect) -> Rect {
+    absolute
+        .intersected(output)
+        .translated(
+            recording.content.x() - output.x(),
+            recording.content.y() - output.y(),
+        )
+        .intersected(recording.scissor)
+}
+fn source_aura(items: &[BackdropItem], bounds: Rect, glass: &GlassParams) -> Vec<AuraRegion> {
+    let mut result = Vec::new();
+    for item in items {
+        if result.len() >= 24 {
+            break;
+        }
+        let opacity = item.opacity.clamp(0., 1.) * glass.aura_opacity.clamp(0., 1.);
+        let visible = if item.clip.is_empty() {
+            item.rect
+        } else {
+            item.rect.intersected(item.clip)
+        };
+        if opacity <= 0.001 || visible.is_empty() {
+            continue;
+        }
+        let radius = item
+            .radius
+            .clamp(0., visible.width().min(visible.height()) * 0.5) as f32;
+        result.push(AuraRegion {
+            rect: visible.translated(-f64::from(bounds.x()), -f64::from(bounds.y())),
+            radius,
+            opacity,
+        });
+    }
+    if glass.aura_joined && result.len() > 1 {
+        let mut joined = result[0];
+        for region in &result[1..] {
+            joined.rect = joined.rect.united(region.rect);
+            joined.radius = joined.radius.max(region.radius);
+            joined.opacity = joined.opacity.max(region.opacity);
+        }
+        result.clear();
+        result.push(joined);
+    }
+    result
+}
+/// Capture failure is not an ordinary output draw failure. Keep its
+/// independent local budget/failure/readiness state, restoring the parent's
+/// exact recording on cancellation or unsupported capture. Device poison
+/// remains global and is never hidden.
+struct CaptureIsolation<'a> {
+    renderer: &'a mut VulkanRenderer,
+    failure: Option<VulkanError>,
+    pending_acquires: Vec<SyncFence>,
+    total_draws: usize,
+    total_passes: usize,
+    nested_bytes: usize,
+}
+impl<'a> CaptureIsolation<'a> {
+    fn new(renderer: &'a mut VulkanRenderer) -> Self {
+        let failure = renderer.failure.take();
+        let pending_acquires = std::mem::take(&mut renderer.pending_acquires);
+        let total_draws = std::mem::take(&mut renderer.total_draws);
+        let total_passes = std::mem::take(&mut renderer.total_passes);
+        let nested_bytes = std::mem::take(&mut renderer.nested_bytes);
+        Self {
+            renderer,
+            failure,
+            pending_acquires,
+            total_draws,
+            total_passes,
+            nested_bytes,
+        }
+    }
+}
+impl Drop for CaptureIsolation<'_> {
+    fn drop(&mut self) {
+        self.renderer.failure = self.failure.take();
+        self.renderer.pending_acquires = std::mem::take(&mut self.pending_acquires);
+        self.renderer.total_draws = self.total_draws;
+        self.renderer.total_passes = self.total_passes;
+        self.renderer.nested_bytes = self.nested_bytes;
+        if std::thread::panicking() {
+            self.renderer
+                .fail(VulkanError::Invalid("private capture painter unwound"));
+        }
+    }
+}
+struct NestedSpec {
+    target: Rc<VulkanTarget>,
+    output: OutputRenderContext,
+    content: Rect,
+    origin: PointF,
+    scissor: Rect,
+    clip: Option<Rect>,
+    previous: Option<Rc<VulkanImage>>,
+    publish_sample: bool,
+    isolated: bool,
+    clear_clips: bool,
+}
+struct NestedState {
+    output: OutputRenderContext,
+    scale: f64,
+    source: ColorDescription,
+    presentation: Option<PresentationSubmission>,
+    capturing: bool,
+    backdrop_scope: u64,
+    paint_clip: Option<Rect>,
+    auth_painted: bool,
+    rounded: Vec<RoundedShape>,
+    outline: RoundedShape,
+    outline_width: f64,
+    window_corners: Option<WindowCorners>,
+    opacity: f32,
+    overwrite: bool,
+    suppress_outlines: bool,
+    suppress_blur: bool,
+    reveal_hidden: bool,
+}
+/// Owns the parent recording and renderer state while a child records.
+/// Dropping an aborted/panicking child restores the exact parent and never
+/// promotes its authentication or presentation proof.
+struct NestedGuard<'a> {
+    renderer: &'a mut VulkanRenderer,
+    parent: Option<Recording>,
+    state: NestedState,
+    separate_pending: Option<Vec<Rc<VulkanImage>>>,
+    prior_pending_len: usize,
+    isolated: bool,
+    clear_clips: bool,
+    kept_child: bool,
+}
+impl<'a> NestedGuard<'a> {
+    fn new(renderer: &'a mut VulkanRenderer, spec: NestedSpec) -> Result<Self> {
+        let pipelines = renderer.pipeline_for(spec.target.image.format())?;
+        let mut parent = renderer
+            .recording
+            .take()
+            .ok_or(VulkanError::Invalid("nested pass has no parent"))?;
+        let (native_route, foreign_reads) = if spec.isolated {
+            (false, Vec::new())
+        } else {
+            (
+                parent.native_route,
+                std::mem::take(&mut parent.foreign_reads),
+            )
+        };
+        let separate_pending = spec
+            .isolated
+            .then(|| std::mem::take(&mut renderer.pending_images));
+        let prior_pending_len = renderer.pending_images.len();
+        let state = NestedState {
+            output: renderer.state.output_context().clone(),
+            scale: renderer.state.raster_scale(),
+            source: renderer.state.source_color_description(),
+            presentation: renderer.state.presentation_submission.take(),
+            capturing: renderer.state.capturing,
+            backdrop_scope: std::mem::take(&mut renderer.state.backdrop_scope),
+            paint_clip: renderer.state.paint_clip.take(),
+            auth_painted: renderer.state.auth_ui_painted,
+            rounded: renderer.state.rounded_clips().to_vec(),
+            outline: renderer.outline,
+            outline_width: renderer.outline_width,
+            window_corners: renderer.state.window_corners,
+            opacity: renderer.state.opacity_scale,
+            overwrite: renderer.state.overwrite_opaque,
+            suppress_outlines: renderer.state.suppress_window_outlines,
+            suppress_blur: renderer.state.suppress_background_blur,
+            reveal_hidden: renderer.state.reveal_hidden_surfaces,
+        };
+        renderer.state.set_output_context(spec.output);
+        renderer
+            .state
+            .set_source_color_description(ColorDescription::default());
+        if spec.clear_clips {
+            renderer.state.replace_rounded_clips(Vec::new());
+        }
+        renderer.state.paint_clip = spec.clip;
+        renderer.state.auth_ui_painted = false;
+        renderer.outline_width = 0.;
+        renderer.nested_depth += 1;
+        renderer.recording = Some(Recording {
+            target: RecordingTarget::Local(spec.target),
+            pipelines,
+            content: spec.content,
+            operations: Vec::new(),
+            children: Vec::new(),
+            origin: spec.origin,
+            scissor: spec.scissor,
+            previous: spec.previous,
+            publish_sample: spec.publish_sample,
+            native_route,
+            prefix_root: spec.isolated,
+            foreign_reads,
+            draws: 0,
+        });
+        Ok(Self {
+            renderer,
+            parent: Some(parent),
+            state,
+            separate_pending,
+            prior_pending_len,
+            isolated: spec.isolated,
+            clear_clips: spec.clear_clips,
+            kept_child: false,
+        })
+    }
+    fn finish(&mut self) -> Result<Recording> {
+        // Nested texture passes preserve existing parent clips while
+        // independent private images start with no clipping.
+        let expected = if self.clear_clips {
+            &[][..]
+        } else {
+            self.state.rounded.as_slice()
+        };
+        if self.renderer.state.rounded_clips() != expected {
+            self.renderer
+                .fail(VulkanError::Invalid("unbalanced nested rounded clips"));
+        }
+        if self.renderer.frame_failed() {
+            return Err(self
+                .renderer
+                .failure
+                .clone()
+                .unwrap_or(VulkanError::Poisoned));
+        }
+        let mut child = self
+            .renderer
+            .recording
+            .take()
+            .ok_or(VulkanError::Invalid("missing nested recording"))?;
+        if !self.isolated {
+            self.parent
+                .as_mut()
+                .expect("nested parent owner")
+                .foreign_reads = std::mem::take(&mut child.foreign_reads);
+        }
+        self.kept_child = true;
+        Ok(child)
+    }
+}
+impl Drop for NestedGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.kept_child {
+            self.renderer
+                .fail(VulkanError::Invalid("nested painter unwound"));
+        }
+        if let Some(mut child) = self.renderer.recording.take() {
+            if !self.isolated {
+                self.parent
+                    .as_mut()
+                    .expect("nested parent owner")
+                    .foreign_reads = std::mem::take(&mut child.foreign_reads);
+            }
+        }
+        if let Some(pending) = self.separate_pending.take() {
+            self.renderer.pending_images = pending;
+        } else if !self.kept_child {
+            self.renderer
+                .pending_images
+                .truncate(self.prior_pending_len);
+        }
+        self.renderer.recording = self.parent.take();
+        self.renderer.nested_depth -= 1;
+        self.renderer
+            .state
+            .set_output_context(self.state.output.clone());
+        self.renderer.state.set_raster_scale(self.state.scale);
+        self.renderer
+            .state
+            .set_source_color_description(self.state.source);
+        self.renderer.state.presentation_submission = self.state.presentation.take();
+        self.renderer.state.capturing = self.state.capturing;
+        self.renderer.state.backdrop_scope = self.state.backdrop_scope;
+        self.renderer.state.paint_clip = self.state.paint_clip;
+        self.renderer.state.auth_ui_painted = self.state.auth_painted;
+        self.renderer
+            .state
+            .replace_rounded_clips(std::mem::take(&mut self.state.rounded));
+        self.renderer.outline = self.state.outline;
+        self.renderer.outline_width = self.state.outline_width;
+        self.renderer.state.window_corners = self.state.window_corners;
+        self.renderer.state.opacity_scale = self.state.opacity;
+        self.renderer.state.overwrite_opaque = self.state.overwrite;
+        self.renderer.state.suppress_window_outlines = self.state.suppress_outlines;
+        self.renderer.state.suppress_background_blur = self.state.suppress_blur;
+        self.renderer.state.reveal_hidden_surfaces = self.state.reveal_hidden;
     }
 }
 
@@ -902,6 +3420,37 @@ impl TextureUploader for VulkanRenderer {
     }
 }
 
+/// Private actual GPU-owned proved yet unmapped readback. No client destination, no
+/// permission, no presentation event. The shared capture owner must still
+/// authorize delivery and recheck its current topology/session epoch.
+pub(crate) struct VulkanPendingCapture {
+    frame: RefCell<Option<VulkanRenderedFrame>>,
+    image: RefCell<Bitmap<'static>>,
+}
+impl VulkanPendingCapture {
+    pub(crate) fn take(&self) -> Bitmap<'static> {
+        if !self.image.borrow().is_null() {
+            return self.image.borrow().clone();
+        }
+        let Some(mut frame) = self.frame.borrow_mut().take() else {
+            return Bitmap::default();
+        };
+        if frame.wait_for_completion().is_err() {
+            return Bitmap::default();
+        }
+        let Some(buffer) = frame.readback.as_ref() else {
+            return Bitmap::default();
+        };
+        // Actual exact GPU proof above, no later compositor command can
+        // write this private transfer allocation.
+        let Ok(bytes) = (unsafe { buffer.read_after_proof() }) else {
+            return Bitmap::default();
+        };
+        let image = bitmap_from_rgba(frame.target.size(), &bytes);
+        self.image.replace(image.clone());
+        image
+    }
+}
 /// Real Vulkan completion, not a presentation timestamp. Target storage is
 /// unavailable for reuse through this handle until the actual fence signals.
 pub struct VulkanRenderedFrame {
@@ -958,17 +3507,324 @@ fn rect2d(rect: Rect) -> vk::Rect2D {
         },
     }
 }
-fn execute(
+struct RecordedCommands {
+    target: RecordingTarget,
+    command: VulkanCommand,
+    retained: Vec<Rc<dyn Any>>,
+    foreign_reads: Vec<Rc<ForeignRead>>,
+    produced: Vec<Rc<VulkanImage>>,
+}
+fn record_commands(
     device: &Rc<VulkanDevice>,
-    pipelines: &Rc<Pipelines>,
-    recording: Recording,
-    readback: bool,
-) -> Result<VulkanRenderedFrame> {
+    mut recording: Recording,
+) -> Result<RecordedCommands> {
+    let foreign_reads = std::mem::take(&mut recording.foreign_reads);
+    let command = device.command()?;
+    let mut retained: Vec<Rc<dyn Any>> = Vec::new();
+    let mut produced = Vec::new();
+    let raw = device.device();
+    // Shared native sample acquisition spans every ordered nested pass and
+    // the final target. No foreign layout transfer inside dynamic rendering.
+    if !foreign_reads.is_empty() {
+        let barriers: Vec<_> = foreign_reads
+            .iter()
+            .map(|read| {
+                read.image
+                    .acquire_barrier(ImageOrigin::Foreign, ImageUse::Sampled)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| VulkanError::Invalid("native sample acquire"))?;
+        unsafe {
+            raw.cmd_pipeline_barrier2(
+                command.handle(),
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+        }
+    }
+    let target = record_pass(device, &command, recording, &mut retained, &mut produced)?;
+    if !foreign_reads.is_empty() {
+        let barriers: Vec<_> = foreign_reads
+            .iter()
+            .map(|read| read.image.release_barrier(ImageUse::Sampled))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| VulkanError::Invalid("native sample release"))?;
+        unsafe {
+            raw.cmd_pipeline_barrier2(
+                command.handle(),
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+        }
+        for read in &foreign_reads {
+            retained.push(read.clone());
+        }
+    }
+    Ok(RecordedCommands {
+        target,
+        command,
+        retained,
+        foreign_reads,
+        produced,
+    })
+}
+/// Begin/resume the same actual attachment. Every prefix suspension ends
+/// rendering first, stores all previous writes, and resumes with LOAD.
+#[allow(clippy::too_many_arguments)]
+unsafe fn begin_color_pass(
+    raw: &ash::Device,
+    command: &VulkanCommand,
+    view: vk::ImageView,
+    size: Size,
+    content: Rect,
+    scissor: Rect,
+    load: vk::AttachmentLoadOp,
+    vertices: Option<&VulkanBuffer>,
+) {
+    let attachment = [vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(load)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0., 0., 0., 0.],
+            },
+        })];
+    let rendering = vk::RenderingInfo::default()
+        .render_area(rect2d(Rect::from(size)))
+        .layer_count(1)
+        .color_attachments(&attachment);
+    let viewport = [vk::Viewport::default()
+        .x(content.x() as f32)
+        .y(content.y() as f32)
+        .width(content.width() as f32)
+        .height(content.height() as f32)
+        .min_depth(0.)
+        .max_depth(1.)];
+    unsafe {
+        raw.cmd_begin_rendering(command.handle(), &rendering);
+        raw.cmd_set_viewport(command.handle(), 0, &viewport);
+        raw.cmd_set_scissor(command.handle(), 0, &[rect2d(scissor)]);
+        if let Some(vertex) = vertices {
+            raw.cmd_bind_vertex_buffers(command.handle(), 0, &[vertex.raw()], &[0]);
+        }
+    }
+}
+fn record_prefix(
+    device: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    target: &RecordingTarget,
+    prefix: PrefixCapture,
+    retained: &mut Vec<Rc<dyn Any>>,
+    produced: &mut Vec<Rc<VulkanImage>>,
+) -> Result<()> {
+    let source = prefix.source;
+    if source.is_empty()
+        || !Rect::from(target.size()).contains_rect(source)
+        || !target.supports_linear_blit_source(device)
+    {
+        return Err(VulkanError::Unsupported("unproven linear backdrop source"));
+    }
+    let destination_features = unsafe {
+        device
+            .instance()
+            .get_physical_device_format_properties(device.physical_handle(), prefix.image.format())
+    }
+    .optimal_tiling_features;
+    if !destination_features
+        .contains(vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::TRANSFER_DST)
+        || prefix.image.layout() != vk::ImageLayout::UNDEFINED
+    {
+        return Err(VulkanError::Unsupported(
+            "unproven backdrop blit destination",
+        ));
+    }
+    let raw = device.device();
+    let barrier = |old, new, src_stage, src_access, dst_stage, dst_access| {
+        [vk::ImageMemoryBarrier2::default()
+            .image(target.image())
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            )
+            .old_layout(old)
+            .new_layout(new)
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            // A native slot is already acquired to this logical queue.
+            // No FOREIGN release occurs during a backdrop suspension.
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)]
+    };
+    let size = prefix.reduced;
+    if size.is_empty() || !Rect::from(prefix.image.size()).contains_rect(Rect::from(size)) {
+        return Err(VulkanError::Invalid("backdrop capture extent"));
+    }
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let regions = [vk::ImageBlit::default()
+        .src_subresource(layers)
+        .dst_subresource(layers)
+        .src_offsets([
+            vk::Offset3D {
+                x: source.x(),
+                y: source.y(),
+                z: 0,
+            },
+            vk::Offset3D {
+                x: source.right(),
+                y: source.bottom(),
+                z: 1,
+            },
+        ])
+        .dst_offsets([
+            vk::Offset3D { x: 0, y: 0, z: 0 },
+            vk::Offset3D {
+                x: size.width,
+                y: size.height,
+                z: 1,
+            },
+        ])];
+    unsafe {
+        let before = barrier(
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        raw.cmd_pipeline_barrier2(
+            command.handle(),
+            &vk::DependencyInfo::default().image_memory_barriers(&before),
+        );
+        transition_image(
+            device,
+            command,
+            &prefix.image,
+            LocalImageBarrier {
+                old: vk::ImageLayout::UNDEFINED,
+                new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::NONE,
+                src_access: vk::AccessFlags2::NONE,
+                dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+            },
+        );
+        if size != prefix.image.size() {
+            let range = [vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1)];
+            raw.cmd_clear_color_image(
+                command.handle(),
+                prefix.image.raw(),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue {
+                    float32: [0., 0., 0., 0.],
+                },
+                &range,
+            );
+            transition_image(
+                device,
+                command,
+                &prefix.image,
+                LocalImageBarrier {
+                    old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::TRANSFER,
+                    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                },
+            );
+        }
+        raw.cmd_blit_image(
+            command.handle(),
+            target.image(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            prefix.image.raw(),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+            if source.size() == size {
+                vk::Filter::NEAREST
+            } else {
+                vk::Filter::LINEAR
+            },
+        );
+        transition_image(
+            device,
+            command,
+            &prefix.image,
+            LocalImageBarrier {
+                old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::TRANSFER,
+                src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+            },
+        );
+        let after = barrier(
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        raw.cmd_pipeline_barrier2(
+            command.handle(),
+            &vk::DependencyInfo::default().image_memory_barriers(&after),
+        );
+    }
+    retained.push(prefix.image.clone());
+    produced.push(prefix.image);
+    for pass in prefix.passes {
+        if !pass.publish_sample
+            || !matches!(&pass.target, RecordingTarget::Local(_))
+            || !pass.foreign_reads.is_empty()
+        {
+            return Err(VulkanError::Invalid("invalid backdrop filter pass"));
+        }
+        record_pass(device, command, pass, retained, produced)?;
+    }
+    Ok(())
+}
+/// A nested pass never reads the parent attachment. Fresh versions and
+/// explicit previous-image copies allow all children (including recursively
+/// nested children) to execute before their enclosing parent's independent
+/// draws while preserving every recorded texture version. Backdrop effects,
+/// which need the actual parent prefix, require a separate STORE/LOAD plan.
+fn record_pass(
+    device: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    mut recording: Recording,
+    retained: &mut Vec<Rc<dyn Any>>,
+    produced: &mut Vec<Rc<VulkanImage>>,
+) -> Result<RecordingTarget> {
+    for child in std::mem::take(&mut recording.children) {
+        if !child.publish_sample
+            || !matches!(&child.target, RecordingTarget::Local(_))
+            || !child.foreign_reads.is_empty()
+        {
+            return Err(VulkanError::Invalid("invalid ordered child pass"));
+        }
+        record_pass(device, command, child, retained, produced)?;
+    }
     let target = recording.target;
+    let pipelines = recording.pipelines;
     let size = target.size();
     let count = recording.draws;
-    let command = device.command()?;
-    let mut retained: Vec<Rc<dyn Any>> = vec![target.clone(), pipelines.clone()];
+    retained.push(pipelines.clone());
+    match &target {
+        RecordingTarget::Local(target) => retained.push(target.clone()),
+        RecordingTarget::Scanout(slot) => retained.push(slot.image().clone()),
+    }
     let mut vertices = None;
     let mut sets = Vec::new();
     if count > 0 {
@@ -977,7 +3833,7 @@ fn execute(
             .limits()
             .min_uniform_buffer_offset_alignment as usize)
             .max(1);
-        let uniform_stride = shader::DRAW_UNIFORM_SIZE.div_ceil(align) * align;
+        let uniform_stride = shader::MASK_UNIFORM_SIZE.div_ceil(align) * align;
         let mut vertex_data = Vec::with_capacity(count * 6 * 16);
         let mut uniform_data = vec![0; count * uniform_stride];
         let mut layouts = Vec::with_capacity(count);
@@ -996,11 +3852,16 @@ fn execute(
                     vertex_data.extend_from_slice(&value.to_ne_bytes());
                 }
             }
-            uniform_data[i * uniform_stride..i * uniform_stride + shader::DRAW_UNIFORM_SIZE]
+            let uniform_len = draw.program.uniform_size();
+            if draw.uniforms.len() != uniform_len
+                || draw.textures.len() != draw.program.sampler_count()
+            {
+                return Err(VulkanError::Invalid("effect descriptor ABI"));
+            }
+            uniform_data[i * uniform_stride..i * uniform_stride + uniform_len]
                 .copy_from_slice(&draw.uniforms);
-            let is_texture = draw.texture.is_some();
-            layouts.push(pipelines.pipeline(is_texture, draw.blend).descriptors);
-            textured += u32::from(is_texture);
+            layouts.push(pipelines.pipeline(draw.program, draw.blend)?.descriptors);
+            textured += draw.textures.len() as u32;
         }
         let vertex = VulkanBuffer::host(
             device,
@@ -1028,93 +3889,186 @@ fn execute(
             let buffers = [vk::DescriptorBufferInfo::default()
                 .buffer(uniform.raw())
                 .offset((i * uniform_stride) as u64)
-                .range(shader::DRAW_UNIFORM_SIZE as u64)];
+                .range(draw.program.uniform_size() as u64)];
             let ubo = vk::WriteDescriptorSet::default()
                 .dst_set(sets[i])
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&buffers);
-            if let Some(texture) = &draw.texture {
+            unsafe { device.device().update_descriptor_sets(&[ubo], &[]) };
+            for (index, texture) in draw.textures.iter().enumerate() {
                 let images = [vk::DescriptorImageInfo::default()
                     .sampler(pipelines.sampler())
-                    .image_view(texture.view())
+                    .image_view(
+                        texture
+                            .view()
+                            .ok_or(VulkanError::Invalid("missing sampled view"))?,
+                    )
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let sampler = vk::WriteDescriptorSet::default()
                     .dst_set(sets[i])
-                    .dst_binding(1)
+                    .dst_binding(index as u32 + 1)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&images);
-                unsafe { device.device().update_descriptor_sets(&[ubo, sampler], &[]) };
-                retained.push(texture.clone());
-            } else {
-                unsafe { device.device().update_descriptor_sets(&[ubo], &[]) };
+                unsafe { device.device().update_descriptor_sets(&[sampler], &[]) };
+                texture.retain(retained);
             }
         }
         vertices = Some(vertex.clone());
         retained.extend([vertex as Rc<dyn Any>, uniform, pool]);
     }
-    let old = target.image.layout();
-    let (src_stage, src_access) = match old {
-        vk::ImageLayout::UNDEFINED => (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_READ,
-        ),
-        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-        _ => return Err(VulkanError::Invalid("unexpected render target layout")),
-    };
     let raw = device.device();
-    // SAFETY: All descriptors, shaders, vertices, and images were allocated
-    // on this device and are retained in the exact submission. This command
-    // owns the local target, transitions its known preceding queued layout,
-    // and uses no foreign queue-family or external ownership assumptions.
-    unsafe {
-        transition_image(
-            device,
-            &command,
-            &target.image,
-            LocalImageBarrier {
-                old,
-                new: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                src_stage,
-                src_access,
-                dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            },
-        );
-        let clear = vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [0., 0., 0., 0.],
-            },
-        };
-        let attachment = [vk::RenderingAttachmentInfo::default()
-            .image_view(target.image.view())
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(clear)];
-        let rendering = vk::RenderingInfo::default()
-            .render_area(rect2d(Rect::from(size)))
-            .layer_count(1)
-            .color_attachments(&attachment);
-        raw.cmd_begin_rendering(command.handle(), &rendering);
-        let content = recording.content;
-        let view = [vk::Viewport::default()
-            .x(content.x() as f32)
-            .y(content.y() as f32)
-            .width(content.width() as f32)
-            .height(content.height() as f32)
-            .min_depth(0.)
-            .max_depth(1.)];
-        raw.cmd_set_viewport(command.handle(), 0, &view);
-        raw.cmd_set_scissor(command.handle(), 0, &[rect2d(content)]);
-        if let Some(vertex) = &vertices {
-            raw.cmd_bind_vertex_buffers(command.handle(), 0, &[vertex.raw()], &[0]);
+    // All resource and pipeline owners are pinned by the returned command.
+    // The local image is exclusive, and a native slot carries the exact
+    // previous layout/ownership origin (never UNDEFINED for a reused slot).
+    match &target {
+        RecordingTarget::Local(target) => {
+            let old = if let Some(previous) = &recording.previous {
+                if !recording.publish_sample
+                    || previous.size() != size
+                    || previous.format() != target.image.format()
+                    || Rc::ptr_eq(previous, &target.image)
+                    || (previous.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        && !produced.iter().any(|done| Rc::ptr_eq(done, previous)))
+                {
+                    return Err(VulkanError::Invalid("unproven nested previous image"));
+                }
+                // Source image is retained even when the caller replaced
+                // the old snapshot. Copy before LOAD, never clear its
+                // untouched pixels or modify any earlier recorded version.
+                unsafe {
+                    transition_image(
+                        device,
+                        command,
+                        previous,
+                        LocalImageBarrier {
+                            old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            new: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                            src_access: vk::AccessFlags2::MEMORY_READ
+                                | vk::AccessFlags2::MEMORY_WRITE,
+                            dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                            dst_access: vk::AccessFlags2::TRANSFER_READ,
+                        },
+                    );
+                    transition_image(
+                        device,
+                        command,
+                        &target.image,
+                        LocalImageBarrier {
+                            old: vk::ImageLayout::UNDEFINED,
+                            new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            src_stage: vk::PipelineStageFlags2::NONE,
+                            src_access: vk::AccessFlags2::NONE,
+                            dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                            dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                        },
+                    );
+                    let layers = vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1);
+                    let region = [vk::ImageCopy::default()
+                        .src_subresource(layers)
+                        .dst_subresource(layers)
+                        .extent(vk::Extent3D {
+                            width: size.width as u32,
+                            height: size.height as u32,
+                            depth: 1,
+                        })];
+                    raw.cmd_copy_image(
+                        command.handle(),
+                        previous.raw(),
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        target.image.raw(),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                    transition_image(
+                        device,
+                        command,
+                        previous,
+                        LocalImageBarrier {
+                            old: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            src_stage: vk::PipelineStageFlags2::TRANSFER,
+                            src_access: vk::AccessFlags2::TRANSFER_READ,
+                            dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        },
+                    );
+                }
+                retained.push(previous.clone());
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            } else {
+                target.image.layout()
+            };
+            let (src_stage, src_access) = match old {
+                vk::ImageLayout::UNDEFINED => {
+                    (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+                }
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                ),
+                _ => return Err(VulkanError::Invalid("unexpected render target layout")),
+            };
+            unsafe {
+                transition_image(
+                    device,
+                    command,
+                    &target.image,
+                    LocalImageBarrier {
+                        old,
+                        new: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        src_stage,
+                        src_access,
+                        dst_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        dst_access: vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    },
+                );
+            }
         }
+        RecordingTarget::Scanout(slot) => {
+            let barriers = [slot
+                .image()
+                .acquire_barrier(slot.origin(), ImageUse::ColorAttachment)
+                .map_err(|_| VulkanError::Invalid("native attachment acquire"))?];
+            unsafe {
+                raw.cmd_pipeline_barrier2(
+                    command.handle(),
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                );
+            }
+        }
+    }
+    let view = target
+        .view()
+        .ok_or(VulkanError::Invalid("missing attachment view"))?;
+    let content = recording.content;
+    unsafe {
+        begin_color_pass(
+            raw,
+            command,
+            view,
+            size,
+            content,
+            recording.scissor,
+            if recording.previous.is_some() {
+                vk::AttachmentLoadOp::LOAD
+            } else {
+                vk::AttachmentLoadOp::CLEAR
+            },
+            vertices.as_deref(),
+        );
         let mut index = 0usize;
         for operation in recording.operations {
             match operation {
@@ -1128,12 +4082,65 @@ fn execute(
                             },
                         })];
                     let rectangles = [vk::ClearRect::default()
-                        .rect(rect2d(Rect::from(size)))
+                        .rect(rect2d(if recording.previous.is_some() {
+                            recording.scissor
+                        } else {
+                            Rect::from(size)
+                        }))
                         .layer_count(1)];
                     raw.cmd_clear_attachments(command.handle(), &attachment, &rectangles);
                 }
+                Operation::Prefix(prefix) => {
+                    raw.cmd_end_rendering(command.handle());
+                    record_prefix(device, command, &target, *prefix, retained, produced)?;
+                    begin_color_pass(
+                        raw,
+                        command,
+                        view,
+                        size,
+                        content,
+                        recording.scissor,
+                        vk::AttachmentLoadOp::LOAD,
+                        vertices.as_deref(),
+                    );
+                }
                 Operation::Draw(draw) => {
-                    let pipeline = pipelines.pipeline(draw.texture.is_some(), draw.blend);
+                    for source in &draw.textures {
+                        if let SampledImage::Local(image) = source {
+                            if image.layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                && !produced.iter().any(|done| Rc::ptr_eq(done, image))
+                            {
+                                return Err(VulkanError::Invalid(
+                                    "sample image has no ordered producer",
+                                ));
+                            }
+                            if matches!(&target, RecordingTarget::Local(target) if Rc::ptr_eq(&target.image, image))
+                            {
+                                return Err(VulkanError::Invalid(
+                                    "attachment feedback is unsupported",
+                                ));
+                            }
+                        }
+                    }
+
+                    let full_tint = draw.blend == Blend::Multiply;
+                    if full_tint {
+                        raw.cmd_set_viewport(
+                            command.handle(),
+                            0,
+                            &[vk::Viewport::default()
+                                .width(size.width as f32)
+                                .height(size.height as f32)
+                                .min_depth(0.)
+                                .max_depth(1.)],
+                        );
+                    }
+                    raw.cmd_set_scissor(
+                        command.handle(),
+                        0,
+                        &[rect2d(draw.scissor.unwrap_or(recording.scissor))],
+                    );
+                    let pipeline = pipelines.pipeline(draw.program, draw.blend)?;
                     raw.cmd_bind_pipeline(
                         command.handle(),
                         vk::PipelineBindPoint::GRAPHICS,
@@ -1152,12 +4159,78 @@ fn execute(
                         &[draw.factor, draw.factor, draw.factor, 1.],
                     );
                     raw.cmd_draw(command.handle(), 6, 1, (index * 6) as u32, 0);
+                    if full_tint {
+                        raw.cmd_set_viewport(
+                            command.handle(),
+                            0,
+                            &[vk::Viewport::default()
+                                .x(content.x() as f32)
+                                .y(content.y() as f32)
+                                .width(content.width() as f32)
+                                .height(content.height() as f32)
+                                .min_depth(0.)
+                                .max_depth(1.)],
+                        );
+                    }
                     index += 1;
                 }
             }
         }
         raw.cmd_end_rendering(command.handle());
     }
+    if let RecordingTarget::Scanout(slot) = &target {
+        let barriers = [slot
+            .image()
+            .release_barrier(ImageUse::ColorAttachment)
+            .map_err(|_| VulkanError::Invalid("native attachment release"))?];
+        unsafe {
+            raw.cmd_pipeline_barrier2(
+                command.handle(),
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+            );
+        }
+    }
+    if recording.publish_sample {
+        let RecordingTarget::Local(local) = &target else {
+            return Err(VulkanError::Invalid("nested target is not local storage"));
+        };
+        unsafe {
+            transition_image(
+                device,
+                command,
+                &local.image,
+                LocalImageBarrier {
+                    old: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                },
+            );
+        }
+        produced.push(local.image.clone());
+    }
+    Ok(target)
+}
+fn execute(
+    device: &Rc<VulkanDevice>,
+    recording: Recording,
+    readback: bool,
+) -> Result<VulkanRenderedFrame> {
+    let RecordedCommands {
+        target,
+        command,
+        mut retained,
+        foreign_reads: _,
+        produced,
+    } = record_commands(device, recording)?;
+    let RecordingTarget::Local(target) = target else {
+        return Err(VulkanError::Invalid(
+            "native target requires scanout submit",
+        ));
+    };
+    let size = target.size();
     let buffer = if readback {
         let buffer =
             VulkanBuffer::host(device, byte_len(size)?, vk::BufferUsageFlags::TRANSFER_DST)?;
@@ -1183,6 +4256,9 @@ fn execute(
         None
     };
     let submission = command.submit(retained)?;
+    for image in produced {
+        image.set_submitted_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
     target.image.set_submitted_layout(if readback {
         vk::ImageLayout::TRANSFER_SRC_OPTIMAL
     } else {
@@ -1194,4 +4270,135 @@ fn execute(
         readback: buffer,
         complete: false,
     })
+}
+
+#[cfg(test)]
+mod private_capture_tests {
+    use super::*;
+    fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r, g, b, a }
+    }
+    fn frame() -> (VulkanRenderer, Rc<VulkanTarget>) {
+        let device = VulkanDevice::open_offscreen().expect("actual private Vulkan ICD");
+        let target = VulkanTarget::new(&device, Size::new(8, 6)).unwrap();
+        let mut renderer = VulkanRenderer::new(device).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::new(0, 0, 8, 6),
+            native_target_size: Size::new(8, 6),
+            native_content_rect: Rect::new(0, 0, 8, 6),
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.clear(color(1., 0., 0., 1.));
+        (renderer, target)
+    }
+    #[test]
+    fn actual_private_capture_uses_typed_context_not_parent_pixels_and_restores_parent() {
+        let (mut renderer, _target) = frame();
+        let parent_context = renderer.state.output_context().clone();
+        let output = OutputRenderContext {
+            logical_viewport: Rect::new(100, 200, 4, 3),
+            native_target_size: Size::new(6, 6),
+            native_content_rect: Rect::new(1, 2, 4, 3),
+            ..Default::default()
+        };
+        let pending = renderer
+            .capture_owned_image_later(&output, Size::new(6, 6), true, |r| {
+                assert!(r.state.capturing);
+                assert_eq!(r.state.output_context(), &output);
+                r.fill_rect(Rect::new(100, 200, 4, 1), color(0., 0., 1., 1.));
+                r.fill_rect(Rect::new(100, 201, 4, 2), color(1., 1., 0., 1.));
+                r.state.auth_ui_painted = true;
+            })
+            .expect("actual proved private capture");
+        assert_eq!(renderer.state.output_context(), &parent_context);
+        assert!(!renderer.state.capturing);
+        assert!(!renderer.state.auth_ui_painted);
+        assert!(!renderer.frame_failed());
+        // Parent continues real own draws after private capture; red
+        // protected parent pixels never enter the private scene.
+        renderer.fill_rect(Rect::new(6, 4, 2, 2), color(0., 1., 0., 1.));
+        let live = renderer.finish_frame_readback().unwrap();
+        assert_eq!(live.pixel(1, 2), 0xffff0000);
+        assert_eq!(live.pixel(7, 5), 0xff00ff00);
+        let captured = pending.take();
+        assert_eq!(captured.size(), Size::new(6, 6));
+        assert_eq!(captured.pixel(0, 0), 0);
+        assert_eq!(captured.pixel(1, 2), 0xff0000ff);
+        assert_eq!(captured.pixel(4, 4), 0xffffff00);
+        assert_eq!(captured.pixel(5, 5), 0);
+        assert_eq!(captured.bits(), pending.take().bits());
+    }
+    #[test]
+    fn actual_private_capture_revoke_or_failed_painter_does_not_poison_safe_parent() {
+        let (mut renderer, _target) = frame();
+        let output = renderer.state.output_context().clone();
+        let pending = renderer
+            .capture_owned_image_later(&output, Size::new(8, 6), false, |r| {
+                r.fill_rect(Rect::new(0, 0, 8, 6), color(0., 0., 1., 1.));
+            })
+            .unwrap();
+        // Simulate authorization revoked before delivery. This handle has
+        // actual checked completion, so dropping it cannot poison device or
+        // force release of an unknown GPU resource.
+        drop(pending);
+        assert!(!renderer.device.is_poisoned());
+        assert!(
+            renderer
+                .capture_owned_image_later(&output, Size::new(8, 6), false, |r| {
+                    r.clear(color(0., 1., 0., 1.));
+                    r.fail_frame();
+                })
+                .is_none()
+        );
+        assert!(!renderer.frame_failed());
+        assert!(!renderer.state.capturing);
+        let parent = renderer.finish_frame_readback().unwrap();
+        assert_eq!(parent.pixel(2, 3), 0xffff0000);
+    }
+}
+
+#[cfg(test)]
+mod import_alias_tests {
+    use super::*;
+    use std::os::fd::AsFd;
+    #[test]
+    fn exact_live_inode_layout_alias_reuses_one_owner_incompatible_is_refused() {
+        // Actual fd alias identity test only; memfd is NOT a DMA-BUF and
+        // the production importer rejects it at validate_dma_buf_fd above.
+        let fd = rustix::fs::memfd_create("vulkan-import-alias", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let duplicate = fd.try_clone().unwrap();
+        let independent =
+            rustix::fs::memfd_create("vulkan-import-alias", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
+        let alias = ForeignStorageKey::from_fd(duplicate.as_fd()).unwrap();
+        let other = ForeignStorageKey::from_fd(independent.as_fd()).unwrap();
+        let descriptor = ImportDescriptor {
+            size: Size::new(4, 4),
+            fourcc: 123,
+            modifier: 7,
+            offset: 0,
+            stride: 16,
+            y_inverted: false,
+        };
+        let incompatible = ImportDescriptor {
+            stride: 32,
+            ..descriptor
+        };
+        let mut cache = ImportAliases::default();
+        assert!(cache.lookup(key, descriptor).unwrap().is_none());
+        let owner = Rc::new(());
+        cache.remember(key, descriptor, &owner);
+        let same = cache.lookup(alias, descriptor).unwrap().unwrap();
+        assert!(Rc::ptr_eq(&owner, &same));
+        assert!(cache.lookup(alias, incompatible).is_err());
+        assert!(cache.lookup(other, incompatible).unwrap().is_none());
+        drop(owner);
+        assert!(cache.lookup(alias, incompatible).is_err());
+        drop(same);
+        assert!(cache.lookup(alias, incompatible).unwrap().is_none());
+        assert!(cache.entries.is_empty());
+    }
 }

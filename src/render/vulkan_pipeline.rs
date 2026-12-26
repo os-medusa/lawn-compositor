@@ -5,7 +5,6 @@
 #![allow(unsafe_code)]
 use super::{
     vulkan_device::{Result, VulkanDevice, VulkanError},
-    vulkan_image::TARGET_FORMAT,
     vulkan_shaders as shader,
 };
 use ash::vk;
@@ -17,6 +16,9 @@ pub(crate) enum Blend {
     SourceOver,
     /// Source opaque fade uses RGB CONSTANT_COLOR/ZERO, alpha ONE/ZERO.
     Darken,
+    /// Source encoded SDR tint: RGB ZERO/SRC_COLOR, alpha ZERO/ONE.
+    Multiply,
+    Subtract,
 }
 impl Blend {
     fn attachment(self) -> vk::PipelineColorBlendAttachmentState {
@@ -38,6 +40,45 @@ impl Blend {
                 .dst_color_blend_factor(vk::BlendFactor::ZERO)
                 .src_alpha_blend_factor(vk::BlendFactor::ONE)
                 .dst_alpha_blend_factor(vk::BlendFactor::ZERO),
+            Self::Multiply => base
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::SRC_COLOR)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE),
+            Self::Subtract => base
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ZERO)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Program {
+    Color,
+    Texture,
+    Crossfade,
+    Blur,
+    Mask,
+    Glass,
+}
+impl Program {
+    pub(crate) fn uniform_size(self) -> usize {
+        match self {
+            Self::Color | Self::Texture => shader::DRAW_UNIFORM_SIZE,
+            Self::Crossfade => shader::CROSSFADE_UNIFORM_SIZE,
+            Self::Blur => shader::BLUR_UNIFORM_SIZE,
+            Self::Mask => shader::MASK_UNIFORM_SIZE,
+            Self::Glass => shader::GLASS_UNIFORM_SIZE,
+        }
+    }
+    pub(crate) fn sampler_count(self) -> usize {
+        match self {
+            Self::Color => 0,
+            Self::Texture | Self::Blur => 1,
+            Self::Crossfade | Self::Mask | Self::Glass => 2,
         }
     }
 }
@@ -51,31 +92,54 @@ pub(crate) struct Pipelines {
     owner: Rc<VulkanDevice>,
     color_desc: vk::DescriptorSetLayout,
     texture_desc: vk::DescriptorSetLayout,
+    cross_desc: vk::DescriptorSetLayout,
     color_layout: vk::PipelineLayout,
     texture_layout: vk::PipelineLayout,
+    cross_layout: vk::PipelineLayout,
     color_copy: vk::Pipeline,
     color_blend: vk::Pipeline,
+    color_multiply: vk::Pipeline,
     texture_copy: vk::Pipeline,
     texture_blend: vk::Pipeline,
     texture_darken: vk::Pipeline,
+    cross_copy: vk::Pipeline,
+    cross_blend: vk::Pipeline,
+    blur_copy: vk::Pipeline,
+    blur_blend: vk::Pipeline,
+    blur_subtract: vk::Pipeline,
+    mask: vk::Pipeline,
+    glass: vk::Pipeline,
     sampler: vk::Sampler,
 }
 impl Pipelines {
-    pub(crate) fn new(owner: &Rc<VulkanDevice>) -> Result<Rc<Self>> {
-        if owner.physical().limits().max_uniform_buffer_range < shader::DRAW_UNIFORM_SIZE as u32 {
+    pub(crate) fn new(owner: &Rc<VulkanDevice>, format: vk::Format) -> Result<Rc<Self>> {
+        if owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        if owner.physical().limits().max_uniform_buffer_range < shader::MASK_UNIFORM_SIZE as u32 {
             return Err(VulkanError::Unsupported("shader uniform block size"));
         }
         let mut result = Self {
             owner: owner.clone(),
             color_desc: vk::DescriptorSetLayout::null(),
             texture_desc: vk::DescriptorSetLayout::null(),
+            cross_desc: vk::DescriptorSetLayout::null(),
             color_layout: vk::PipelineLayout::null(),
             texture_layout: vk::PipelineLayout::null(),
+            cross_layout: vk::PipelineLayout::null(),
             color_copy: vk::Pipeline::null(),
             color_blend: vk::Pipeline::null(),
+            color_multiply: vk::Pipeline::null(),
             texture_copy: vk::Pipeline::null(),
             texture_blend: vk::Pipeline::null(),
             texture_darken: vk::Pipeline::null(),
+            cross_copy: vk::Pipeline::null(),
+            cross_blend: vk::Pipeline::null(),
+            blur_copy: vk::Pipeline::null(),
+            blur_blend: vk::Pipeline::null(),
+            blur_subtract: vk::Pipeline::null(),
+            mask: vk::Pipeline::null(),
+            glass: vk::Pipeline::null(),
             sampler: vk::Sampler::null(),
         };
         let device = owner.device();
@@ -91,32 +155,46 @@ impl Pipelines {
             .stage_flags(vk::ShaderStageFlags::FRAGMENT);
         let color = [ubo];
         let textures = [ubo, sampler];
-        result.color_desc = unsafe {
+        let cross = [ubo, sampler, sampler.binding(2)];
+        result.color_desc = owner.check_vk(unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&color),
                 None,
             )
-        }?;
-        result.texture_desc = unsafe {
+        })?;
+        result.texture_desc = owner.check_vk(unsafe {
             device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&textures),
                 None,
             )
-        }?;
+        })?;
+        result.cross_desc = owner.check_vk(unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&cross),
+                None,
+            )
+        })?;
         let color = [result.color_desc];
         let textures = [result.texture_desc];
-        result.color_layout = unsafe {
+        result.color_layout = owner.check_vk(unsafe {
             device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&color),
                 None,
             )
-        }?;
-        result.texture_layout = unsafe {
+        })?;
+        result.texture_layout = owner.check_vk(unsafe {
             device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&textures),
                 None,
             )
-        }?;
+        })?;
+        let cross = [result.cross_desc];
+        result.cross_layout = owner.check_vk(unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&cross),
+                None,
+            )
+        })?;
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -126,13 +204,14 @@ impl Pipelines {
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .min_lod(0.)
             .max_lod(0.);
-        result.sampler = unsafe { device.create_sampler(&sampler_info, None) }?;
+        result.sampler = owner.check_vk(unsafe { device.create_sampler(&sampler_info, None) })?;
         let color_vertex = Module::new(owner, shader::COLOR_VERTEX)?;
         let color_fragment = Module::new(owner, shader::COLOR_FRAGMENT)?;
         let texture_vertex = Module::new(owner, shader::TEXTURE_VERTEX)?;
         let texture_fragment = Module::new(owner, shader::TEXTURE_FRAGMENT)?;
         result.color_copy = create_pipeline(
             owner,
+            format,
             result.color_layout,
             &color_vertex,
             &color_fragment,
@@ -141,14 +220,25 @@ impl Pipelines {
         )?;
         result.color_blend = create_pipeline(
             owner,
+            format,
             result.color_layout,
             &color_vertex,
             &color_fragment,
             false,
             Blend::SourceOver,
         )?;
+        result.color_multiply = create_pipeline(
+            owner,
+            format,
+            result.color_layout,
+            &color_vertex,
+            &color_fragment,
+            false,
+            Blend::Multiply,
+        )?;
         result.texture_copy = create_pipeline(
             owner,
+            format,
             result.texture_layout,
             &texture_vertex,
             &texture_fragment,
@@ -157,6 +247,7 @@ impl Pipelines {
         )?;
         result.texture_blend = create_pipeline(
             owner,
+            format,
             result.texture_layout,
             &texture_vertex,
             &texture_fragment,
@@ -165,38 +256,133 @@ impl Pipelines {
         )?;
         result.texture_darken = create_pipeline(
             owner,
+            format,
             result.texture_layout,
             &texture_vertex,
             &texture_fragment,
             true,
             Blend::Darken,
         )?;
+        let cross = Module::new(owner, shader::CROSSFADE_FRAGMENT)?;
+        let blur = Module::new(owner, shader::BLUR_FRAGMENT)?;
+        let mask = Module::new(owner, shader::MASK_FRAGMENT)?;
+        let glass = Module::new(owner, shader::GLASS_FRAGMENT)?;
+        for (handle, layout, fragment, blend) in [
+            (
+                &mut result.cross_copy,
+                result.cross_layout,
+                &cross,
+                Blend::Copy,
+            ),
+            (
+                &mut result.cross_blend,
+                result.cross_layout,
+                &cross,
+                Blend::SourceOver,
+            ),
+            (
+                &mut result.blur_copy,
+                result.texture_layout,
+                &blur,
+                Blend::Copy,
+            ),
+            (
+                &mut result.blur_blend,
+                result.texture_layout,
+                &blur,
+                Blend::SourceOver,
+            ),
+            (
+                &mut result.blur_subtract,
+                result.texture_layout,
+                &blur,
+                Blend::Subtract,
+            ),
+        ] {
+            *handle = create_pipeline(
+                owner,
+                format,
+                layout,
+                &texture_vertex,
+                fragment,
+                true,
+                blend,
+            )?;
+        }
+        result.mask = create_pipeline(
+            owner,
+            format,
+            result.cross_layout,
+            &texture_vertex,
+            &mask,
+            true,
+            Blend::SourceOver,
+        )?;
+        result.glass = create_pipeline(
+            owner,
+            format,
+            result.cross_layout,
+            &texture_vertex,
+            &glass,
+            true,
+            Blend::SourceOver,
+        )?;
         Ok(Rc::new(result))
     }
-    pub(crate) fn pipeline(&self, textured: bool, blend: Blend) -> Pipeline {
-        if textured {
-            let handle = match blend {
-                Blend::Copy => self.texture_copy,
-                Blend::SourceOver => self.texture_blend,
-                Blend::Darken => self.texture_darken,
-            };
-            Pipeline {
-                handle,
-                layout: self.texture_layout,
-                descriptors: self.texture_desc,
+    pub(crate) fn pipeline(&self, program: Program, blend: Blend) -> Result<Pipeline> {
+        let (handle, layout, descriptors) = match program {
+            Program::Color => {
+                let handle = match blend {
+                    Blend::Copy => self.color_copy,
+                    Blend::SourceOver => self.color_blend,
+                    Blend::Multiply => self.color_multiply,
+                    _ => return Err(VulkanError::Invalid("color blend mode")),
+                };
+                (handle, self.color_layout, self.color_desc)
             }
-        } else {
-            let handle = match blend {
-                Blend::Copy => self.color_copy,
-                // The source only darkens opaque textures, not color fills.
-                Blend::SourceOver | Blend::Darken => self.color_blend,
-            };
-            Pipeline {
-                handle,
-                layout: self.color_layout,
-                descriptors: self.color_desc,
+            Program::Texture => {
+                let handle = match blend {
+                    Blend::Copy => self.texture_copy,
+                    Blend::SourceOver => self.texture_blend,
+                    Blend::Darken => self.texture_darken,
+                    _ => return Err(VulkanError::Invalid("texture blend mode")),
+                };
+                (handle, self.texture_layout, self.texture_desc)
             }
-        }
+            Program::Crossfade => {
+                let handle = match blend {
+                    Blend::Copy => self.cross_copy,
+                    Blend::SourceOver => self.cross_blend,
+                    _ => return Err(VulkanError::Invalid("crossfade blend mode")),
+                };
+                (handle, self.cross_layout, self.cross_desc)
+            }
+            Program::Mask | Program::Glass => {
+                if blend != Blend::SourceOver {
+                    return Err(VulkanError::Invalid("backdrop blend mode"));
+                }
+                let handle = if program == Program::Mask {
+                    self.mask
+                } else {
+                    self.glass
+                };
+                (handle, self.cross_layout, self.cross_desc)
+            }
+            Program::Blur => {
+                let handle = match blend {
+                    Blend::Copy => self.blur_copy,
+                    Blend::SourceOver => self.blur_blend,
+                    Blend::Subtract => self.blur_subtract,
+                    _ => return Err(VulkanError::Invalid("blur blend mode")),
+                };
+                (handle, self.texture_layout, self.texture_desc)
+            }
+        };
+        Ok(Pipeline {
+            handle,
+            layout,
+            descriptors,
+        })
     }
     pub(crate) fn sampler(&self) -> vk::Sampler {
         self.sampler
@@ -209,9 +395,17 @@ impl Drop for Pipelines {
             for pipeline in [
                 self.color_copy,
                 self.color_blend,
+                self.color_multiply,
                 self.texture_copy,
                 self.texture_blend,
                 self.texture_darken,
+                self.cross_copy,
+                self.cross_blend,
+                self.blur_copy,
+                self.blur_blend,
+                self.blur_subtract,
+                self.mask,
+                self.glass,
             ] {
                 if pipeline != vk::Pipeline::null() {
                     device.destroy_pipeline(pipeline, None);
@@ -220,12 +414,12 @@ impl Drop for Pipelines {
             if self.sampler != vk::Sampler::null() {
                 device.destroy_sampler(self.sampler, None);
             }
-            for layout in [self.color_layout, self.texture_layout] {
+            for layout in [self.color_layout, self.texture_layout, self.cross_layout] {
                 if layout != vk::PipelineLayout::null() {
                     device.destroy_pipeline_layout(layout, None);
                 }
             }
-            for descriptors in [self.color_desc, self.texture_desc] {
+            for descriptors in [self.color_desc, self.texture_desc, self.cross_desc] {
                 if descriptors != vk::DescriptorSetLayout::null() {
                     device.destroy_descriptor_set_layout(descriptors, None);
                 }
@@ -240,7 +434,7 @@ struct Module {
 impl Module {
     fn new(owner: &Rc<VulkanDevice>, code: &[u32]) -> Result<Self> {
         let info = vk::ShaderModuleCreateInfo::default().code(code);
-        let handle = unsafe { owner.device().create_shader_module(&info, None) }?;
+        let handle = owner.check_vk(unsafe { owner.device().create_shader_module(&info, None) })?;
         Ok(Self {
             owner: owner.clone(),
             handle,
@@ -254,6 +448,7 @@ impl Drop for Module {
 }
 fn create_pipeline(
     owner: &VulkanDevice,
+    format: vk::Format,
     layout: vk::PipelineLayout,
     vertex: &Module,
     fragment: &Module,
@@ -314,7 +509,7 @@ fn create_pipeline(
         vk::DynamicState::BLEND_CONSTANTS,
     ];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-    let formats = [TARGET_FORMAT];
+    let formats = [format];
     let mut rendering =
         vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
     let info = [vk::GraphicsPipelineCreateInfo::default()
@@ -345,7 +540,7 @@ fn create_pipeline(
                     unsafe { owner.device().destroy_pipeline(pipeline, None) };
                 }
             }
-            Err(error.into())
+            owner.check_vk(Err(error))
         }
     }
 }
@@ -356,6 +551,9 @@ pub(crate) struct DescriptorPool {
 }
 impl DescriptorPool {
     pub(crate) fn new(owner: &Rc<VulkanDevice>, draws: u32, textures: u32) -> Result<Rc<Self>> {
+        if owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
         if draws == 0 {
             return Err(VulkanError::Invalid("no descriptors"));
         }
@@ -374,7 +572,8 @@ impl DescriptorPool {
         let info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(draws)
             .pool_sizes(&sizes);
-        let handle = unsafe { owner.device().create_descriptor_pool(&info, None) }?;
+        let handle =
+            owner.check_vk(unsafe { owner.device().create_descriptor_pool(&info, None) })?;
         Ok(Rc::new(Self {
             owner: owner.clone(),
             handle,
@@ -384,10 +583,14 @@ impl DescriptorPool {
         &self,
         layouts: &[vk::DescriptorSetLayout],
     ) -> Result<Vec<vk::DescriptorSet>> {
+        if self.owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.handle)
             .set_layouts(layouts);
-        Ok(unsafe { self.owner.device().allocate_descriptor_sets(&info) }?)
+        self.owner
+            .check_vk(unsafe { self.owner.device().allocate_descriptor_sets(&info) })
     }
 }
 impl Drop for DescriptorPool {

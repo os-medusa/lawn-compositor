@@ -14,7 +14,9 @@ use super::{
     frame_plan::{FrameDemand, FramePlan},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     scanout_controller::{PlaneContent, ScanoutController},
-    scene_output_host::CompositedTarget,
+    scene_output_host::{
+        CompositedTarget, FrameReadiness, NativeFrameRenderer, PreparedCompositedTarget,
+    },
     submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
 };
 use crate::render::{
@@ -43,6 +45,8 @@ pub struct DrawRequest {
     pub period: Duration,
     pub modeset: bool,
     pub allow_promotion: bool,
+    /// Exact output-owner secure route, including locking/unlocking cover.
+    pub secure_scanout: bool,
     pub retry: bool,
     pub force_full_repaint: bool,
     pub previous_composited: PlaneContent,
@@ -92,6 +96,29 @@ pub trait OutputDrawHost {
         false
     }
     fn replace_composited_target(&mut self, _target: Box<dyn CompositedTarget>) {}
+    fn can_replace_prepared_target(&self, target: &PreparedCompositedTarget) -> bool {
+        self.can_replace_composited_target() && target.is_legacy_egl()
+    }
+    fn replace_prepared_target(&mut self, target: PreparedCompositedTarget) {
+        // Existing EGL test/legacy hosts keep their exact contract. A native
+        // alternative host overrides both type-check and consumption methods.
+        let target = target
+            .into_typed::<crate::render::egl_renderer::EglRenderer>()
+            .unwrap_or_else(|_| unreachable!("prevalidated EGL target changed type"));
+        self.replace_composited_target(target);
+    }
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
+    fn requires_native_readiness(&self) -> bool {
+        false
+    }
+    fn take_readiness(&mut self) -> FrameReadiness {
+        FrameReadiness::default()
+    }
+    fn retry_waiting(&self) -> bool {
+        false
+    }
     fn set_reference_white(&mut self, _reference_white: i32) {}
     /// The source retires an untinted swap buffer even when the later
     /// framebuffer acquire or native commit fails.
@@ -107,7 +134,7 @@ pub trait OutputDrawHost {
     /// a KMS frame, submit callbacks or publish presentation feedback.
     fn capture_transition(
         &mut self,
-        _paint: &mut dyn FnMut(&mut crate::render::egl_renderer::EglRenderer),
+        _paint: &mut dyn FnMut(&mut dyn NativeFrameRenderer),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
         None
     }
@@ -787,6 +814,16 @@ impl DrmOutputFrames {
     pub fn route_proof(&self) -> RouteProof {
         self.route_proof
     }
+    /// Native renderer readiness requires actual configured composited
+    /// storage, not merely a logically enabled head. Unknown/dark routes
+    /// cannot establish readiness even if an old scanout lease still exists.
+    pub fn configured_composited_output(&self) -> bool {
+        (self.session_active)()
+            && self.enabled()
+            && !self.blanked()
+            && self.route_proof == RouteProof::Configured
+            && self.frames.scanout_composited_primary().is_some()
+    }
     pub fn last_presented_secure(&self) -> bool {
         (self.session_active)()
             && match self.route_proof {
@@ -1030,6 +1067,7 @@ impl DrmOutputFrames {
             period: self.scheduler.period(),
             modeset,
             allow_promotion,
+            secure_scanout: self.secure_scanout,
             retry,
             force_full_repaint: self.retry_full_repaint || retry || self.untinted_repaints > 0,
             hdr_active: self.hdr_active(),
@@ -1124,7 +1162,12 @@ impl DrmOutputFrames {
         if self.attempt(frame, modeset, promotion, false, &mut prepared, host) {
             return true;
         }
-        if !self.direct_scanout || self.hdr_active() || !self.enabled {
+        if !self.direct_scanout
+            || self.hdr_active()
+            || !self.enabled
+            || host.fatal_error().is_some()
+            || host.retry_waiting()
+        {
             return false;
         }
         self.attempt(frame, modeset, false, true, &mut prepared, host)
@@ -1216,6 +1259,10 @@ impl DrmOutputFrames {
             };
             self.on_page_flip(frame, event);
         }
+    }
+    /// Exact accepted page-flip event count, not wake or attempted commit.
+    pub(crate) fn confirmed_flip_count(&self) -> u64 {
+        self.completions
     }
     fn on_page_flip(&mut self, frame: u64, event: PageFlipEvent) {
         if self.tokens.get(&frame) != Some(&event.token) {

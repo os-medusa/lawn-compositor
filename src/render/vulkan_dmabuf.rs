@@ -61,6 +61,24 @@ impl std::fmt::Display for InteropError {
 impl std::error::Error for InteropError {}
 type Result<T> = std::result::Result<T, InteropError>;
 
+/// A successful native call is not inferred from a missing result. Every
+/// fallible Vulkan interop call observes DEVICE_LOST at its actual error
+/// boundary, before an importer can interpret failure as an unsupported
+/// client modifier or try another allocation. Keep the original error for
+/// route diagnostics; poison forbids later use of this logical device.
+pub(super) fn checked_native_vk<T>(
+    device: &VulkanDevice,
+    result: std::result::Result<T, vk::Result>,
+) -> Result<T> {
+    result.map_err(|error| map_native_error(error, || device.poison()))
+}
+fn map_native_error(error: vk::Result, poison: impl FnOnce()) -> InteropError {
+    if error == vk::Result::ERROR_DEVICE_LOST {
+        poison();
+    }
+    InteropError::Vk(error)
+}
+
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const MAX_MODIFIERS: usize = 4096;
 const KNOWN_FORMATS: [Fourcc; 4] = [
@@ -159,6 +177,20 @@ fn required_modifier_features(usage: vk::ImageUsageFlags) -> vk::FormatFeatureFl
         features |= vk::FormatFeatureFlags::TRANSFER_DST;
     }
     features
+}
+/// A transfer-capable image is not automatically a legal linear blit
+/// source. Vulkan specifies the BLIT_SRC and linear-filter format features
+/// in addition to the actual image's TRANSFER_SRC usage.
+fn modifier_linear_blit_source(
+    usage: vk::ImageUsageFlags,
+    features: vk::FormatFeatureFlags,
+) -> bool {
+    usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        && features.contains(
+            vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::BLIT_SRC
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        )
 }
 fn valid_modifier(modifier: u64) -> bool {
     // The implicit modifier sentinel cannot identify a Vulkan image layout.
@@ -306,6 +338,21 @@ impl NativeInterop {
         out.truncate(returned);
         Ok(out)
     }
+    fn linear_blit_source(
+        &self,
+        format: vk::Format,
+        modifier: u64,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<bool> {
+        if !usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            return Ok(false);
+        }
+        Ok(self.modifier_properties(format)?.iter().any(|item| {
+            item.drm_format_modifier == modifier
+                && item.drm_format_modifier_plane_count == 1
+                && modifier_linear_blit_source(usage, item.drm_format_modifier_tiling_features)
+        }))
+    }
     fn supports(
         &self,
         size: Size,
@@ -342,7 +389,7 @@ impl NativeInterop {
         let mut external_props = vk::ExternalImageFormatProperties::default();
         let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
         // SAFETY: exact create parameters and live pNext chains. Query only.
-        match unsafe {
+        match checked_native_vk(&self.device, unsafe {
             self.device
                 .instance()
                 .get_physical_device_image_format_properties2(
@@ -350,10 +397,10 @@ impl NativeInterop {
                     &info,
                     &mut props,
                 )
-        } {
+        }) {
             Ok(()) => {}
-            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => return Ok(false),
-            Err(error) => return Err(error.into()),
+            Err(InteropError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)) => return Ok(false),
+            Err(error) => return Err(error),
         }
         let limit = props.image_format_properties;
         let external_props = external_props.external_memory_properties;
@@ -448,9 +495,9 @@ impl NativeInterop {
         let memory_fd =
             ash::khr::external_memory_fd::Device::new(self.device.instance(), self.device.device());
         // SAFETY: independent owned client plane remains live; property query doesn't consume fd.
-        unsafe {
+        checked_native_vk(&self.device, unsafe {
             memory_fd.get_memory_fd_properties(DMA_BUF, plane.fd.as_raw_fd(), &mut fd_props)
-        }?;
+        })?;
         let plane_layouts = [vk::SubresourceLayout {
             offset: u64::from(plane.offset),
             row_pitch: u64::from(plane.stride),
@@ -476,6 +523,7 @@ impl NativeInterop {
             attrs.y_inverted(),
             false,
         )?;
+        image.linear_blit_source = self.linear_blit_source(packed.vk, attrs.modifier(), usage)?;
         let requirements = image.requirements();
         if requirements.size > storage_size || requirements.size == 0 {
             return Err(InteropError::Invalid(
@@ -498,7 +546,9 @@ impl NativeInterop {
             .push_next(&mut dedicated);
         // SAFETY: requirements/FD intersection, dedicated image, exact external
         // handle type. Successful native call transfers the duplicate only.
-        image.memory = unsafe { self.device.device().allocate_memory(&allocation, None) }?;
+        image.memory = checked_native_vk(&self.device, unsafe {
+            self.device.device().allocate_memory(&allocation, None)
+        })?;
         let _ = fd.into_raw_fd();
         image.bind_and_views()?;
         Ok(Rc::new(image))
@@ -554,11 +604,14 @@ impl NativeInterop {
         );
         let mut selected = vk::ImageDrmFormatModifierPropertiesEXT::default();
         // SAFETY: real image created with DRM_FORMAT_MODIFIER_EXT tiling.
-        unsafe { drm.get_image_drm_format_modifier_properties(image.image, &mut selected) }?;
+        checked_native_vk(&self.device, unsafe {
+            drm.get_image_drm_format_modifier_properties(image.image, &mut selected)
+        })?;
         if !allowed.contains(&selected.drm_format_modifier) {
             return Err(InteropError::Invalid("driver chose unapproved modifier"));
         }
         image.modifier = selected.drm_format_modifier;
+        image.linear_blit_source = self.linear_blit_source(packed.vk, image.modifier, usage)?;
         let requirements = image.requirements();
         let index = memory_type(&self.device, requirements.memory_type_bits)?;
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(DMA_BUF);
@@ -569,7 +622,9 @@ impl NativeInterop {
             .push_next(&mut export)
             .push_next(&mut dedicated);
         // SAFETY: exact dedicated external image and checked memory type.
-        image.memory = unsafe { self.device.device().allocate_memory(&allocation, None) }?;
+        image.memory = checked_native_vk(&self.device, unsafe {
+            self.device.device().allocate_memory(&allocation, None)
+        })?;
         image.bind_and_views()?;
         Ok(Rc::new(image))
     }
@@ -640,6 +695,7 @@ pub struct ExternalImage {
     fourcc: u32,
     modifier: u64,
     usage: vk::ImageUsageFlags,
+    linear_blit_source: bool,
     y_inverted: bool,
     exportable: bool,
     metadata: TextureMetadata,
@@ -658,7 +714,8 @@ impl ExternalImage {
         exportable: bool,
     ) -> Result<Self> {
         // SAFETY: parameters were validated against real exact image properties.
-        let image = unsafe { device.device().create_image(info, None) }?;
+        let image =
+            checked_native_vk(&device, unsafe { device.device().create_image(info, None) })?;
         let metadata = TextureMetadata::default();
         metadata.content_opaque.set(!packed.pixels.has_alpha());
         Ok(Self {
@@ -672,6 +729,7 @@ impl ExternalImage {
             fourcc,
             modifier,
             usage,
+            linear_blit_source: false,
             y_inverted,
             exportable,
             metadata,
@@ -687,11 +745,11 @@ impl ExternalImage {
     }
     fn bind_and_views(&mut self) -> Result<()> {
         // SAFETY: dedicated compatible memory at offset 0.
-        unsafe {
+        checked_native_vk(&self.device, unsafe {
             self.device
                 .device()
                 .bind_image_memory(self.image, self.memory, 0)
-        }?;
+        })?;
         if self.usage.contains(vk::ImageUsageFlags::SAMPLED) {
             let mut components = vk::ComponentMapping::default();
             if !self.packed.pixels.has_alpha() {
@@ -723,7 +781,9 @@ impl ExternalImage {
             .subresource_range(color_range())
             .push_next(&mut restricted);
         // SAFETY: bound live image, exact view format, valid color aspect and usage subset.
-        Ok(unsafe { self.device.device().create_image_view(&info, None) }?)
+        checked_native_vk(&self.device, unsafe {
+            self.device.device().create_image_view(&info, None)
+        })
     }
     pub fn device(&self) -> &Rc<VulkanDevice> {
         &self.device
@@ -742,6 +802,13 @@ impl ExternalImage {
     }
     pub fn modifier(&self) -> u64 {
         self.modifier
+    }
+    /// Receipt computed once from the exact selected DRM modifier (not the
+    /// optimal/linear tiling features of a different image). The command
+    /// owner still must prove acquisition and transition the image to the
+    /// proper transfer layout. No per-frame native property query.
+    pub fn supports_linear_blit_source(&self) -> bool {
+        self.linear_blit_source && !self.device.is_poisoned()
     }
     pub fn y_inverted(&self) -> bool {
         self.y_inverted
@@ -764,7 +831,9 @@ impl ExternalImage {
             .memory(self.memory)
             .handle_type(DMA_BUF);
         // SAFETY: live memory allocated with DMA_BUF export capability.
-        let fd = owned_fd(unsafe { memory_fd.get_memory_fd(&info) }?)?;
+        let fd = owned_fd(checked_native_vk(&self.device, unsafe {
+            memory_fd.get_memory_fd(&info)
+        })?)?;
         let subresource = vk::ImageSubresource::default()
             .aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT)
             .mip_level(0)
@@ -803,6 +872,9 @@ impl ExternalImage {
         origin: ImageOrigin,
         use_: ImageUse,
     ) -> Result<vk::ImageMemoryBarrier2<'static>> {
+        if self.device.is_poisoned() {
+            return Err(InteropError::Poisoned);
+        }
         if !self.usage.contains(use_.usage())
             || (origin == ImageOrigin::NewlyAllocated && !self.exportable)
         {
@@ -837,6 +909,9 @@ impl ExternalImage {
     /// Release to KMS/foreign API only after the matching GPU submission's
     /// completion (or attach its exported sync_file to KMS IN_FENCE_FD).
     pub fn release_barrier(&self, use_: ImageUse) -> Result<vk::ImageMemoryBarrier2<'static>> {
+        if self.device.is_poisoned() {
+            return Err(InteropError::Poisoned);
+        }
         if !self.usage.contains(use_.usage()) {
             return Err(InteropError::Invalid("external image release usage"));
         }
@@ -942,6 +1017,42 @@ impl ImageUse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_blit_receipt_requires_usage_and_each_actual_modifier_feature() {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
+        let features = vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        assert!(modifier_linear_blit_source(usage, features));
+        assert!(!modifier_linear_blit_source(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            features
+        ));
+        for missing in [
+            vk::FormatFeatureFlags::TRANSFER_SRC,
+            vk::FormatFeatureFlags::BLIT_SRC,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        ] {
+            assert!(!modifier_linear_blit_source(usage, features & !missing));
+        }
+    }
+    #[test]
+    fn native_device_loss_is_terminal_not_unsupported_modifier() {
+        for (error, terminal) in [
+            (vk::Result::ERROR_FORMAT_NOT_SUPPORTED, false),
+            (vk::Result::ERROR_INVALID_EXTERNAL_HANDLE, false),
+            (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, false),
+            (vk::Result::ERROR_DEVICE_LOST, true),
+        ] {
+            let poisoned = std::cell::Cell::new(false);
+            assert!(matches!(
+                map_native_error(error, || poisoned.set(true)),
+                InteropError::Vk(received) if received == error
+            ));
+            assert_eq!(poisoned.get(), terminal);
+        }
+    }
+
     #[test]
     fn packed_order_and_alpha_are_explicit() {
         assert_eq!(

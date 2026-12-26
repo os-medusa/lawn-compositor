@@ -53,6 +53,7 @@ pub struct SessionController {
     unlocking_from: Cell<SessionState>,
     sleeping: Cell<bool>,
     seat_active: Cell<bool>,
+    terminal_renderer_withdrawn: Cell<bool>,
 }
 impl SessionController {
     pub fn new(
@@ -77,6 +78,7 @@ impl SessionController {
             // Isolated model/headless owners have no native seat; the
             // real native owner overwrites this from its actual Session.
             seat_active: Cell::new(true),
+            terminal_renderer_withdrawn: Cell::new(false),
         });
         if let Some(secure) = &controller.secure {
             secure.set_blocked(initial.is_blocked());
@@ -164,7 +166,18 @@ impl SessionController {
         self.sleeping.get()
     }
     pub fn seat_active(&self) -> bool {
-        self.seat_active.get()
+        self.seat_active.get() && !self.terminal_renderer_withdrawn.get()
+    }
+    /// A terminal native render owner may fail inside a borrowed Wayland
+    /// import, scene paint or KMS configuration. Revoke the effective seat
+    /// and authentication/capture/shell epoch synchronously without invoking
+    /// observers that could reenter those owners. The deferred normal
+    /// shutdown changes the raw seat edge and notifies existing observers.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn withdraw_terminal_renderer_authority(&self) {
+        if !self.terminal_renderer_withdrawn.replace(true) {
+            self.advance_transition_epoch();
+        }
     }
     /// Narrow external Dock/Panel protocol admission. A supervised process
     /// may retain its connection for empty/revoked snapshots, but no
@@ -175,6 +188,7 @@ impl SessionController {
     /// VT/seat ownership is independent of system suspend. Withdraw old
     /// presentation and protocol generations on either actual edge.
     pub fn set_seat_active(&self, active: bool) {
+        let active = active && !self.terminal_renderer_withdrawn.get();
         if self.seat_active.replace(active) != active {
             self.withdraw_route_presentations();
             for observer in self.observers() {

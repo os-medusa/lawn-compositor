@@ -88,11 +88,11 @@ impl NativeWaylandGlobals {
         manager: &Rc<DisplayManager>,
         windows: &Rc<WindowManager>,
     ) -> io::Result<Self> {
-        let device: Rc<RefCell<dyn DmaBufDevice>> = backend.backend.renderer.clone();
+        let device = backend.backend.renderer.dmabuf();
         let syncobj: Rc<dyn SyncobjDevice> = Rc::new(DrmSyncobjDevice::from_shared_fd(Rc::new(
             backend.backend.primary.fd().clone(),
         )));
-        let mut globals = Self::register(
+        let mut globals = Self::register_with_scanout(
             server,
             device,
             syncobj,
@@ -100,14 +100,20 @@ impl NativeWaylandGlobals {
             &backend.runtime.outputs,
             manager,
             windows,
+            !backend.backend.renderer.is_vulkan(),
         )?;
         if backend.experimental_hdr_requested {
             let registered = backend
                 .backend
                 .renderer
-                .try_borrow_mut()
-                .ok()
-                .map(|mut renderer| globals.enable_color_management(&mut renderer, true))
+                .egl()
+                .map(|renderer| {
+                    renderer
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut renderer| globals.enable_color_management(&mut renderer, true))
+                        .unwrap_or(Ok(false))
+                })
                 .transpose()?
                 .unwrap_or(false);
             if !registered {
@@ -156,6 +162,28 @@ impl NativeWaylandGlobals {
         manager: &Rc<DisplayManager>,
         windows: &Rc<WindowManager>,
     ) -> io::Result<Self> {
+        Self::register_with_scanout(
+            server,
+            device,
+            syncobj_device,
+            monotonic_presentation,
+            outputs,
+            manager,
+            windows,
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn register_with_scanout(
+        server: &Rc<Server<ProtocolState>>,
+        device: Rc<RefCell<dyn DmaBufDevice>>,
+        syncobj_device: Rc<dyn SyncobjDevice>,
+        monotonic_presentation: bool,
+        outputs: &Rc<NativeInitialOutputs>,
+        manager: &Rc<DisplayManager>,
+        windows: &Rc<WindowManager>,
+        scanout: bool,
+    ) -> io::Result<Self> {
         // The base device registration is SDR. The explicitly requested,
         // verified color-management global enables packed 10-bit SHM.
         server.with_state_mut(|state| state.set_packed_rgb10_shm(false))?;
@@ -163,24 +191,28 @@ impl NativeWaylandGlobals {
         let mut scanout_policy = None;
         let mut display_changes = None;
         if let Some(dmabuf) = &dmabuf {
-            let feedback = dmabuf.manager();
-            feedback.set_scanout_formats(Some(Rc::new({
-                let manager = Rc::downgrade(manager);
-                let outputs = Rc::downgrade(outputs);
-                move || match (manager.upgrade(), outputs.upgrade()) {
-                    (Some(manager), Some(outputs)) => native_scanout_formats(&manager, &outputs),
-                    _ => DmaBufFormats::default(),
-                }
-            })));
-            scanout_policy = Some(DmaBufScanoutPolicy::new(feedback, windows)?);
-            display_changes = Some(manager.displays_changed.connect({
-                let feedback = Rc::downgrade(feedback);
-                move |_| {
-                    if let Some(feedback) = feedback.upgrade() {
-                        feedback.refresh_scanout_tranches();
+            if scanout {
+                let feedback = dmabuf.manager();
+                feedback.set_scanout_formats(Some(Rc::new({
+                    let manager = Rc::downgrade(manager);
+                    let outputs = Rc::downgrade(outputs);
+                    move || match (manager.upgrade(), outputs.upgrade()) {
+                        (Some(manager), Some(outputs)) => {
+                            native_scanout_formats(&manager, &outputs)
+                        }
+                        _ => DmaBufFormats::default(),
                     }
-                }
-            }));
+                })));
+                scanout_policy = Some(DmaBufScanoutPolicy::new(feedback, windows)?);
+                display_changes = Some(manager.displays_changed.connect({
+                    let feedback = Rc::downgrade(feedback);
+                    move |_| {
+                        if let Some(feedback) = feedback.upgrade() {
+                            feedback.refresh_scanout_tranches();
+                        }
+                    }
+                }));
+            }
         } else {
             cf_drm().log(LogLevel::Warning, |log| {
                 log.append("linux-dmabuf is unavailable on this device");

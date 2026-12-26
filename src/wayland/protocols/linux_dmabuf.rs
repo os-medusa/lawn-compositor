@@ -171,8 +171,31 @@ impl LinuxBufferParams {
         if !self.valid(r, width, height, flags) {
             return None;
         }
-        self.used = true;
         let modifier = self.planes[&0].modifier;
+        let advertised = self.manager.is_format_modifier_supported(format, modifier);
+        // Version 4 requires an advertised format+modifier pair. Older
+        // clients may attempt unadvertised imports, but an explicit-only
+        // device cannot safely interpret them as an implicit layout.
+        if !advertised && r.version() >= 4 {
+            r.post_error(
+                params::Error::InvalidFormat,
+                "format and modifier not advertised",
+            );
+            return None;
+        }
+        self.used = true;
+        if !advertised && !self.manager.supports_implicit_modifier() {
+            self.planes.clear();
+            if immediate {
+                r.post_error(
+                    params::Error::InvalidWlBuffer,
+                    "DMA-BUF modifier not supported",
+                );
+            } else {
+                r.failed();
+            }
+            return None;
+        }
         let planes = std::mem::take(&mut self.planes)
             .into_values()
             .map(|p| p.plane)

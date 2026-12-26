@@ -19,7 +19,7 @@ use crate::{
         modeset_buffer::{
             HdrModesetColor, ModesetBufferOptions, copy_sdr_scanout, fill_modeset_buffer,
         },
-        scene_output_host::{CompositedTarget, GbmCompositedTarget},
+        scene_output_host::{GbmCompositedTarget, PreparedCompositedTarget},
     },
     core::native_session_runtime::NativeBackendSession,
     render::{egl_render_target::EglGbmTarget, texture::Texture},
@@ -47,7 +47,7 @@ pub struct NativeConfigurationOptions {
 pub struct PreparedNativeMode {
     // Source candidate composited storage must drop before its GBM target.
     pub driver: Option<PreparedDriverConfiguration>,
-    pub target: Option<Box<dyn CompositedTarget>>,
+    pub target: Option<PreparedCompositedTarget>,
     pub carried: Option<Box<dyn Texture>>,
     pub park: bool,
 }
@@ -107,18 +107,46 @@ impl NativeBackendSession {
             .chain(secondary.iter().map(Rc::as_ref))
             .find(|device| device.path.to_string_lossy() == head.device.path)
             .ok_or(PreparationFailed)?;
-        let gbm = self.backend.primary.gbm.as_ref().ok_or(PreparationFailed)?;
         let mut config = head.config.borrow().clone();
         config.mode = change.mode;
         let (w, h) = change.mode.size();
         let size = Size::new(i32::from(w), i32::from(h));
         config.scanout.mode_size = size;
+        #[cfg(feature = "vulkan")]
+        if let crate::backend::drm::native_backend_startup::NativeRendererOwner::Vulkan(owner) =
+            &self.backend.renderer
+        {
+            if change.hdr || head.device.foreign_renderer {
+                return Err(PreparationFailed);
+            }
+            let mut target = owner
+                .create_target(device, &config, head.device.format, options.linear_buffers)
+                .map_err(|_| PreparationFailed)?;
+            let buffer = owner
+                .fill_black(&mut target, &config.name, size)
+                .map_err(|_| PreparationFailed)?;
+            let driver = runtime
+                .inspect(|driver| driver.complete_configuration(reservation, Some(buffer)))
+                .ok()
+                .flatten()
+                .ok_or(PreparationFailed)?;
+            return Ok(PreparedNativeMode {
+                driver: Some(driver),
+                target: Some(PreparedCompositedTarget::typed(
+                    &owner.renderer,
+                    Box::new(target),
+                )),
+                carried: None,
+                park,
+            });
+        }
+        let gbm = self.backend.primary.gbm.as_ref().ok_or(PreparationFailed)?;
         let formats = if change.hdr {
             hdr.ok_or(PreparationFailed)?.formats.clone()
         } else {
             vec![0]
         };
-        let renderer = self.backend.renderer.clone();
+        let renderer = self.backend.renderer.egl().ok_or(PreparationFailed)?;
         let mut transfer_failed = false;
         for format in formats {
             let allocation = DrmGbmSurface::for_output(
@@ -202,7 +230,7 @@ impl NativeBackendSession {
                 .ok_or(PreparationFailed)?;
             return Ok(PreparedNativeMode {
                 driver: Some(driver),
-                target: Some(Box::new(target)),
+                target: Some(PreparedCompositedTarget::typed(&renderer, Box::new(target))),
                 carried: filled.carried_frame,
                 park,
             });
@@ -221,6 +249,12 @@ impl NativeBackendSession {
         changes: &[NativeModeChange],
         options: NativeConfigurationOptions,
     ) -> GroupedConfigurationResult {
+        if self.runtime.is_stopped() {
+            return failed(
+                DrmCommitStatus::PreparationFailed,
+                "native renderer owner withdrawn",
+            );
+        }
         if !options.test_only && !changes.is_empty() {
             // Withdraw pending/posted pixel requests before real KMS target
             // changes, not only when the resulting layout is published.
@@ -231,7 +265,11 @@ impl NativeBackendSession {
             &self.runtime.outputs,
             changes,
             options,
-            || self.backend.session.is_active() && self.runtime.topology_epoch() == epoch,
+            || {
+                !self.runtime.is_stopped()
+                    && self.backend.session.is_active()
+                    && self.runtime.topology_epoch() == epoch
+            },
             |head, change, route, park, options| {
                 self.prepare_native_change(head, change, route, park, options)
             },
@@ -335,7 +373,7 @@ pub fn configure_output_targets(
         };
         if !lock.can_adopt(
             item.driver.as_ref().unwrap().enabled(),
-            item.target.is_some(),
+            item.target.as_ref(),
         ) {
             return failed(PreparationFailed, "target replacement unavailable");
         }
