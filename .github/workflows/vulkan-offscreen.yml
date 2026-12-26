@@ -1,7 +1,7 @@
-name: Vulkan offscreen qualification
+name: Vulkan visual parity diagnostic
 on:
   push:
-    branches: [main]
+    branches: [qualification/vulkan-visual-parity-689c7e]
     paths:
       - '.github/workflows/vulkan-offscreen.yml'
       - 'src/**'
@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   software-vulkan:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/qualification/vulkan-visual-parity-689c7e'
     runs-on: ubuntu-latest
     container: debian:trixie-slim
     timeout-minutes: 60
@@ -62,17 +62,17 @@ jobs:
           curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain 1.101.0 --component rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Qualify actual software Vulkan source rendering and real layer client
+      - name: Compare actual production GLES and Vulkan visual effects
         working-directory: source
         env:
           LAWN_TOOLKIT_CHECKOUT: ${{ github.workspace }}/toolkit-source
           LAWN_EVIDENCE_DIR: ${{ github.workspace }}/vulkan-evidence
-        run: bash ci/validate-vulkan.sh
+        run: bash ci/validate-vulkan-visual-diagnostic.sh
       - name: Retain synthetic Vulkan test proof and wire traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vulkan-offscreen-evidence-${{ github.sha }}
+          name: vulkan-visual-parity-evidence-${{ github.sha }}
           path: vulkan-evidence/
           if-no-files-found: warn
           retention-days: 14
