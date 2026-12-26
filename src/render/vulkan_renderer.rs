@@ -9,7 +9,8 @@
 use super::{
     color_description::ColorDescription,
     damage::{K_GAUSSIAN_MAX_REACH, backdrop_quality, backdrop_support},
-    dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats},
+    dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats, DmaBufPlane},
+    foreign_storage::ForeignGemKey,
     gaussian_kernel::GaussianKernel,
     glass::{BackdropItem, GlassParams, GlassRim},
     output_render_context::OutputRenderContext,
@@ -45,6 +46,7 @@ use super::{
 };
 use crate::{
     backend::drm::{
+        drm_framebuffer::{DrmFramebufferImporter, NativeGemAlias},
         scene_output_host::{DrawCompletion, NativeFrameRenderer},
         vulkan_scanout::{IssuedSlot, RecordingSlot, ScanoutError},
     },
@@ -92,15 +94,32 @@ struct ImportDescriptor {
     stride: u32,
     y_inverted: bool,
 }
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ImportAliasKey {
+    Inode(ForeignStorageKey),
+    Gem(ForeignGemKey),
+}
+/// Exact per-inode wrapper receipt. Canonical storage remains shared;
+/// a weak peer index expires when that inode's last source retires,
+/// even if another alias keeps the canonical image alive.
+struct ImportSource<T> {
+    key: ForeignStorageKey,
+    owner: Rc<T>,
+}
+enum ImportAliasRef<T> {
+    Owner(Weak<T>),
+    Peer(Weak<ImportSource<T>>),
+}
 struct ImportAlias<T> {
     descriptor: ImportDescriptor,
-    image: Weak<T>,
+    image: ImportAliasRef<T>,
 }
-/// Retain no extra GPU storage solely for alias admission. Exact descriptor
-/// equality on a validated live kernel DMA-BUF identity permits a single
-/// VkImage ownership stream across separate legitimate wl_buffers.
+/// One weak alias cache, with the original inode key plus an optional
+/// positive same-file GEM key. Never infer distinct storage from a
+/// different GEM handle or turn a failed optional PRIME into a rejected
+/// otherwise valid native GPU import.
 struct ImportAliases<T> {
-    entries: HashMap<ForeignStorageKey, ImportAlias<T>>,
+    entries: HashMap<ImportAliasKey, ImportAlias<T>>,
 }
 impl<T> Default for ImportAliases<T> {
     fn default() -> Self {
@@ -110,13 +129,17 @@ impl<T> Default for ImportAliases<T> {
     }
 }
 impl<T> ImportAliases<T> {
-    fn lookup(
-        &mut self,
-        key: ForeignStorageKey,
+    fn prune(&mut self) {
+        self.entries.retain(|_, entry| match &entry.image {
+            ImportAliasRef::Owner(image) => image.strong_count() != 0,
+            ImportAliasRef::Peer(source) => source.strong_count() != 0,
+        });
+    }
+    fn compatible(
+        &self,
+        key: ImportAliasKey,
         descriptor: ImportDescriptor,
-    ) -> Result<Option<Rc<T>>> {
-        self.entries
-            .retain(|_, entry| entry.image.strong_count() != 0);
+    ) -> Result<Option<&ImportAlias<T>>> {
         let Some(entry) = self.entries.get(&key) else {
             return Ok(None);
         };
@@ -125,18 +148,124 @@ impl<T> ImportAliases<T> {
                 "incompatible live DMA-BUF descriptor alias",
             ));
         }
-        Ok(entry.image.upgrade())
+        Ok(Some(entry))
     }
-    fn remember(&mut self, key: ForeignStorageKey, descriptor: ImportDescriptor, image: &Rc<T>) {
+    fn lookup(
+        &mut self,
+        key: ForeignStorageKey,
+        descriptor: ImportDescriptor,
+    ) -> Result<Option<Rc<ImportSource<T>>>> {
+        self.prune();
+        let Some(entry) = self.compatible(ImportAliasKey::Inode(key), descriptor)? else {
+            return Ok(None);
+        };
+        Ok(match &entry.image {
+            ImportAliasRef::Owner(image) => image
+                .upgrade()
+                .map(|owner| Rc::new(ImportSource { key, owner })),
+            ImportAliasRef::Peer(source) => source.upgrade(),
+        })
+    }
+    fn lookup_gem(
+        &mut self,
+        key: ForeignGemKey,
+        descriptor: ImportDescriptor,
+    ) -> Result<Option<Rc<T>>> {
+        self.prune();
+        let Some(entry) = self.compatible(ImportAliasKey::Gem(key), descriptor)? else {
+            return Ok(None);
+        };
+        match &entry.image {
+            ImportAliasRef::Owner(image) => Ok(image.upgrade()),
+            ImportAliasRef::Peer(_) => Err(VulkanError::Invalid("GEM alias cache owner")),
+        }
+    }
+    fn remember(
+        &mut self,
+        key: ForeignStorageKey,
+        descriptor: ImportDescriptor,
+        image: &Rc<T>,
+        gem: Option<ForeignGemKey>,
+    ) -> Rc<ImportSource<T>> {
         self.entries.insert(
-            key,
+            ImportAliasKey::Inode(key),
             ImportAlias {
                 descriptor,
-                image: Rc::downgrade(image),
+                image: ImportAliasRef::Owner(Rc::downgrade(image)),
             },
         );
+        if let Some(gem) = gem {
+            self.entries.insert(
+                ImportAliasKey::Gem(gem),
+                ImportAlias {
+                    descriptor,
+                    image: ImportAliasRef::Owner(Rc::downgrade(image)),
+                },
+            );
+        }
+        Rc::new(ImportSource {
+            key,
+            owner: image.clone(),
+        })
+    }
+    fn remember_peer(
+        &mut self,
+        key: ForeignStorageKey,
+        descriptor: ImportDescriptor,
+        image: &Rc<T>,
+    ) -> Rc<ImportSource<T>> {
+        let source = Rc::new(ImportSource {
+            key,
+            owner: image.clone(),
+        });
+        self.entries.insert(
+            ImportAliasKey::Inode(key),
+            ImportAlias {
+                descriptor,
+                image: ImportAliasRef::Peer(Rc::downgrade(&source)),
+            },
+        );
+        source
     }
 }
+/// One actual imported VkImage, its original inode, and optional pinned
+/// same-file GEM guard. Every proved descriptor alias uses this owner.
+struct ImportedImage {
+    image: Rc<ExternalImage>,
+    inode: ForeignStorageKey,
+    gem: Option<ImportedGem>,
+}
+/// A proved canonical image retains its original external reservation too.
+/// A new same-GEM DMA-BUF may have a different reservation object; never
+/// validate/attach only the new alias and silently skip the bound FD.
+struct ImportedGem {
+    receipt: NativeGemAlias,
+    canonical_attrs: DmaBufAttributes,
+}
+impl ImportedGem {
+    fn new(receipt: NativeGemAlias, attrs: &DmaBufAttributes) -> Option<Self> {
+        let plane = attrs.planes().next()?;
+        let canonical_attrs = DmaBufAttributes::new(
+            attrs.size(),
+            attrs.format(),
+            attrs.modifier(),
+            attrs.y_inverted(),
+            vec![DmaBufPlane {
+                fd: plane.fd.try_clone_to_owned().ok()?,
+                offset: plane.offset,
+                stride: plane.stride,
+            }],
+        );
+        Some(Self {
+            receipt,
+            canonical_attrs,
+        })
+    }
+    fn key(&self) -> ForeignGemKey {
+        self.receipt.key()
+    }
+}
+
 /// DmaBufDevice for the exact authorized native DRM/Vulkan adapter. Import
 /// advertises only verified packed, sampled format/modifier tuples and checks
 /// the actual size/stride/planes again for each new buffer. No GLES textures
@@ -146,7 +275,8 @@ pub struct VulkanDmaBufDevice {
     formats: DmaBufFormats,
     main_device: libc::dev_t,
     scanout_device: libc::dev_t,
-    aliases: ImportAliases<ExternalImage>,
+    native_importer: Option<DrmFramebufferImporter>,
+    aliases: ImportAliases<ImportedImage>,
 }
 impl VulkanDmaBufDevice {
     pub fn new(
@@ -183,8 +313,15 @@ impl VulkanDmaBufDevice {
             formats,
             main_device,
             scanout_device,
+            native_importer: None,
             aliases: ImportAliases::default(),
         })
+    }
+    /// Only the actual NativeBackendDevice owner supplies its same DRM
+    /// file's existing importer. No second DRM fd or import registry.
+    pub(crate) fn with_native_importer(mut self, importer: DrmFramebufferImporter) -> Self {
+        self.native_importer = Some(importer);
+        self
     }
 }
 impl DmaBufDevice for VulkanDmaBufDevice {
@@ -224,10 +361,42 @@ impl DmaBufDevice for VulkanDmaBufDevice {
             stride: plane.stride,
             y_inverted: attrs.y_inverted(),
         };
+        // Same inode remains the original exact live cache path. Do not
+        // add a PRIME ioctl for every repeated wrapper/import of that source.
         match self.aliases.lookup(key, descriptor) {
-            Ok(Some(image)) => return Some(Box::new(VulkanImportedTexture::new(image))),
+            Ok(Some(source)) => return Some(Box::new(VulkanImportedTexture::new(source))),
             Ok(None) => {}
             Err(_) => return None,
+        }
+        // A new inode may positively resolve to an already pinned GEM
+        // object on the native DRM file. Optional PRIME failure is not a
+        // GPU import failure, nor evidence that its storage is disjoint.
+        let gem = self
+            .native_importer
+            .as_ref()
+            .and_then(|importer| importer.retain_native_gem_alias(plane.fd));
+        if let Some(receipt) = gem.as_ref() {
+            match self.aliases.lookup_gem(receipt.key(), descriptor) {
+                Ok(Some(owner)) => {
+                    // Same descriptor and actual live handle guard are
+                    // necessary, and this new FD independently satisfies
+                    // native layout/bounds/bound-memory-type checks.
+                    if !owner
+                        .gem
+                        .as_ref()
+                        .is_some_and(|original| original.receipt.same_receipt(receipt))
+                    {
+                        return None;
+                    }
+                    self.interop
+                        .validate_existing_import_alias(&owner.image, attrs)
+                        .ok()?;
+                    let source = self.aliases.remember_peer(key, descriptor, &owner);
+                    return Some(Box::new(VulkanImportedTexture::new(source)));
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
         }
         let image = match self.interop.import(attrs, vk::ImageUsageFlags::SAMPLED) {
             Ok(image) => image,
@@ -238,22 +407,41 @@ impl DmaBufDevice for VulkanDmaBufDevice {
                 return None;
             }
         };
-        self.aliases.remember(key, descriptor, &image);
-        Some(Box::new(VulkanImportedTexture::new(image)))
+        // An optional identity must also retain the original reservation
+        // descriptor. If cloning it fails, keep the otherwise-valid
+        // original inode-only import; never advertise unpinned proof.
+        let gem = gem.and_then(|receipt| ImportedGem::new(receipt, attrs));
+        let owner = Rc::new(ImportedImage {
+            image,
+            inode: key,
+            gem,
+        });
+        let source = self.aliases.remember(
+            key,
+            descriptor,
+            &owner,
+            owner.gem.as_ref().map(ImportedGem::key),
+        );
+        Some(Box::new(VulkanImportedTexture::new(source)))
     }
 }
 struct VulkanImportedTexture {
-    image: Rc<ExternalImage>,
+    source: Rc<ImportSource<ImportedImage>>,
     // SurfaceNode may mutate opacity/label independently for each
     // committed buffer. The shared actual VkImage is storage, not surface
     // metadata, especially for aliased wl_buffer objects.
     metadata: TextureMetadata,
 }
 impl VulkanImportedTexture {
-    fn new(image: Rc<ExternalImage>) -> Self {
+    fn new(source: Rc<ImportSource<ImportedImage>>) -> Self {
         let metadata = TextureMetadata::default();
-        metadata.content_opaque.set(!image.format().has_alpha());
-        Self { image, metadata }
+        metadata
+            .content_opaque
+            .set(!source.owner.image.format().has_alpha());
+        Self { source, metadata }
+    }
+    fn image(&self) -> &Rc<ExternalImage> {
+        &self.source.owner.image
     }
 }
 impl Texture for VulkanImportedTexture {
@@ -261,10 +449,10 @@ impl Texture for VulkanImportedTexture {
         &self.metadata
     }
     fn size(&self) -> Size {
-        self.image.size()
+        self.image().size()
     }
     fn format(&self) -> PixelFormat {
-        self.image.format()
+        self.image().format()
     }
 }
 enum SampledImage {
@@ -317,6 +505,9 @@ struct ForeignRead {
     image: Rc<ExternalImage>,
     samples: Vec<Rc<PreparedSample>>,
     _claim: ForeignStorageClaim,
+    // This exact positive GEM receipt outlives its arbiter claim even
+    // when the last per-inode source sample retires.
+    storage: Rc<ImportedImage>,
 }
 fn prove_ready(
     fence: &SyncFence,
@@ -332,16 +523,45 @@ fn prove_ready(
         }
     }
 }
-fn prove_sample(sample: &PreparedSample, pending: &mut Vec<SyncFence>) -> Result<()> {
-    prove_ready(sample.acquire(), pending, "applied DMA-BUF acquire")?;
-    let dependencies = reservation_dependencies(sample.attributes(), ReservationAccess::Write)
+fn prove_reservation(attrs: &DmaBufAttributes, pending: &mut Vec<SyncFence>) -> Result<()> {
+    let dependencies = reservation_dependencies(attrs, ReservationAccess::Write)
         .map_err(|_| VulkanError::Invalid("unproven exclusive DMA-BUF reservation"))?;
     prove_ready(&dependencies, pending, "exclusive DMA-BUF reservation")
 }
+fn prove_sample(sample: &PreparedSample, pending: &mut Vec<SyncFence>) -> Result<()> {
+    prove_ready(sample.acquire(), pending, "applied DMA-BUF acquire")?;
+    prove_reservation(sample.attributes(), pending)
+}
 impl ForeignRead {
+    fn extra_canonical_attrs(&self) -> Option<&DmaBufAttributes> {
+        // The normal original-inode draw already supplies this reservation
+        // via its exact sample. Only a different-inode alias needs the
+        // retained canonical FD in addition to its own actual acquires.
+        self.storage
+            .gem
+            .as_ref()
+            .filter(|_| {
+                !self.samples.iter().any(|sample| {
+                    sample
+                        .texture()
+                        .downcast_ref::<VulkanImportedTexture>()
+                        .is_some_and(|texture| texture.source.key == self.storage.inode)
+                })
+            })
+            .map(|gem| &gem.canonical_attrs)
+    }
+    fn attributes(&self) -> impl Iterator<Item = &DmaBufAttributes> {
+        self.samples
+            .iter()
+            .map(|sample| sample.attributes())
+            .chain(self.extra_canonical_attrs())
+    }
     fn validate(&self, pending: &mut Vec<SyncFence>) -> Result<()> {
         for sample in &self.samples {
             prove_sample(sample, pending)?;
+        }
+        if let Some(canonical) = self.extra_canonical_attrs() {
+            prove_reservation(canonical, pending)?;
         }
         Ok(())
     }
@@ -1011,7 +1231,7 @@ impl VulkanRenderer {
             let attrs: Vec<_> = recorded
                 .foreign_reads
                 .iter()
-                .flat_map(|read| read.samples.iter().map(|sample| sample.attributes()))
+                .flat_map(|read| read.attributes())
                 .collect();
             let issued = unsafe {
                 slot.submit(recorded.command, &[], &attrs, recorded.retained, || {
@@ -1998,15 +2218,15 @@ impl VulkanRenderer {
                 recording
                     .foreign_reads
                     .iter()
-                    .any(|read| Rc::ptr_eq(&read.image, &imported.image))
+                    .any(|read| Rc::ptr_eq(&read.image, imported.image()))
             }) {
                 return Err(VulkanError::Invalid(
                     "external draw without applied sample claim",
                 ));
             }
             Ok((
-                SampledImage::Foreign(imported.image.clone()),
-                imported.image.y_inverted(),
+                SampledImage::Foreign(imported.image().clone()),
+                imported.image().y_inverted(),
             ))
         } else {
             Err(VulkanError::Unsupported(
@@ -3874,8 +4094,8 @@ impl Renderer for VulkanRenderer {
                 .ok_or(VulkanError::Invalid(
                     "external sample not owned by Vulkan importer",
                 ))?;
-            if !Rc::ptr_eq(texture.image.device(), &self.device)
-                || texture.image.sample_view().is_none()
+            if !Rc::ptr_eq(texture.image().device(), &self.device)
+                || texture.image().sample_view().is_none()
                 || sample.attributes().plane_count() != 1
             {
                 return Err(VulkanError::Invalid(
@@ -3889,13 +4109,24 @@ impl Renderer for VulkanRenderer {
                 .next()
                 .ok_or(VulkanError::Invalid("missing DMA-BUF plane"))?
                 .fd;
-            let key = ForeignStorageKey::from_fd(fd)?;
+            let actual_key = ForeignStorageKey::from_fd(fd)?;
+            if actual_key != texture.source.key {
+                return Err(VulkanError::Invalid(
+                    "foreign sample descriptor source changed",
+                ));
+            }
+            // Alias wrappers share the original image owner's canonical
+            // inode and optional pinned GEM guard. Preserve each distinct
+            // source acquire/reservation proof while claiming one image.
+            let storage = &texture.source.owner;
+            let key = storage.inode;
             if let Some(read) = recording
                 .foreign_reads
                 .iter_mut()
                 .find(|read| read.key == key)
             {
-                if !Rc::ptr_eq(&read.image, &texture.image) {
+                if !Rc::ptr_eq(&read.image, texture.image()) || !Rc::ptr_eq(&read.storage, storage)
+                {
                     return Err(VulkanError::Unsupported(
                         "distinct VkImages alias one foreign storage",
                     ));
@@ -3906,12 +4137,17 @@ impl Renderer for VulkanRenderer {
                     read.samples.push(sample.clone());
                 }
             } else {
-                let claim = self.device.claim_foreign_storage(key)?;
+                let claim = if let Some(gem) = storage.gem.as_ref() {
+                    self.device.claim_foreign_storage_with_gem(key, gem.key())?
+                } else {
+                    self.device.claim_foreign_storage(key)?
+                };
                 recording.foreign_reads.push(Rc::new(ForeignRead {
                     key,
-                    image: texture.image.clone(),
+                    image: texture.image().clone(),
                     samples: vec![sample.clone()],
                     _claim: claim,
+                    storage: storage.clone(),
                 }));
             }
             Ok(())
@@ -6030,13 +6266,10 @@ fn execute_transition(device: &Rc<VulkanDevice>, recording: Recording) -> Result
         match unsafe { completion.export_submitted() } {
             Ok(proof) => {
                 for read in &foreign_reads {
-                    for sample in &read.samples {
-                        bridge_complete &= attach_reservation_completion(
-                            sample.attributes(),
-                            ReservationAccess::Write,
-                            &proof,
-                        )
-                        .is_ok();
+                    for attrs in read.attributes() {
+                        bridge_complete &=
+                            attach_reservation_completion(attrs, ReservationAccess::Write, &proof)
+                                .is_ok();
                     }
                 }
             }
@@ -6606,9 +6839,9 @@ mod import_alias_tests {
         let mut cache = ImportAliases::default();
         assert!(cache.lookup(key, descriptor).unwrap().is_none());
         let owner = Rc::new(());
-        cache.remember(key, descriptor, &owner);
+        let _ = cache.remember(key, descriptor, &owner, None);
         let same = cache.lookup(alias, descriptor).unwrap().unwrap();
-        assert!(Rc::ptr_eq(&owner, &same));
+        assert!(Rc::ptr_eq(&owner, &same.owner));
         assert!(cache.lookup(alias, incompatible).is_err());
         assert!(cache.lookup(other, incompatible).unwrap().is_none());
         drop(owner);
@@ -6616,6 +6849,79 @@ mod import_alias_tests {
         drop(same);
         assert!(cache.lookup(alias, incompatible).unwrap().is_none());
         assert!(cache.entries.is_empty());
+    }
+    #[test]
+    fn positive_gem_alias_reuses_one_exact_owner_and_preserves_inode_fallback() {
+        use crate::render::scanout::ScanoutDeviceId;
+        let make_key = || {
+            let fd =
+                rustix::fs::memfd_create("controlled-gem-key", rustix::fs::MemfdFlags::CLOEXEC)
+                    .unwrap();
+            let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
+            assert!(ForeignStorageKey::validated_dma_buf(fd.as_fd()).is_err());
+            (fd, key)
+        };
+        let (_a, a) = make_key();
+        let (_b, b) = make_key();
+        let (_fallback_fd, fallback) = make_key();
+        assert_ne!(a, b);
+        let gem = ForeignGemKey::new(ScanoutDeviceId::new(), 42).unwrap();
+        let descriptor = ImportDescriptor {
+            size: Size::new(4, 4),
+            fourcc: 123,
+            modifier: 7,
+            offset: 0,
+            stride: 16,
+            y_inverted: false,
+        };
+        let incompatible = ImportDescriptor {
+            offset: 4,
+            ..descriptor
+        };
+        let mut aliases = ImportAliases::default();
+        // Missing optional alias proof retains the original inode cache,
+        // with an independent actual owner. No inferred GEM binding.
+        let fallback_owner = Rc::new(());
+        let fallback_source = aliases.remember(fallback, descriptor, &fallback_owner, None);
+        assert!(aliases.lookup_gem(gem, descriptor).unwrap().is_none());
+        assert!(Rc::ptr_eq(
+            &aliases.lookup(fallback, descriptor).unwrap().unwrap().owner,
+            &fallback_owner
+        ));
+
+        let canonical_owner = Rc::new(());
+        let original = aliases.remember(a, descriptor, &canonical_owner, Some(gem));
+        assert!(aliases.lookup_gem(gem, incompatible).is_err());
+        let proved = aliases.lookup_gem(gem, descriptor).unwrap().unwrap();
+        assert!(Rc::ptr_eq(&proved, &canonical_owner));
+        let peer = aliases.remember_peer(b, descriptor, &proved);
+        assert_eq!(peer.key, b);
+        assert!(Rc::ptr_eq(&peer.owner, &original.owner));
+        assert!(aliases.lookup(b, incompatible).is_err());
+        let repeat = aliases.lookup(b, descriptor).unwrap().unwrap();
+        assert!(Rc::ptr_eq(&peer, &repeat));
+        // Retiring peer wrappers does not grow a dead per-inode index.
+        // Original inode/GEM still resolve the retained actual owner.
+        drop(peer);
+        drop(repeat);
+        assert!(aliases.lookup(b, descriptor).unwrap().is_none());
+        assert!(Rc::ptr_eq(
+            &aliases.lookup(a, descriptor).unwrap().unwrap().owner,
+            &canonical_owner
+        ));
+        assert!(Rc::ptr_eq(
+            &aliases.lookup_gem(gem, descriptor).unwrap().unwrap(),
+            &proved
+        ));
+        drop(original);
+        drop(proved);
+        drop(canonical_owner);
+        assert!(aliases.lookup_gem(gem, descriptor).unwrap().is_none());
+        assert!(aliases.lookup(a, descriptor).unwrap().is_none());
+        drop(fallback_source);
+        drop(fallback_owner);
+        assert!(aliases.lookup(fallback, descriptor).unwrap().is_none());
+        assert!(aliases.entries.is_empty());
     }
 }
 

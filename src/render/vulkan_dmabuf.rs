@@ -12,7 +12,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use super::{
-    dmabuf::{DmaBufAttributes, DmaBufFormats, DmaBufPlane},
+    dmabuf::{DmaBufAttributes, DmaBufFormats, DmaBufPlane, DmaBufPlaneRef},
     texture::{PixelFormat, Texture, TextureMetadata},
     vulkan_device::VulkanDevice,
 };
@@ -449,6 +449,92 @@ impl NativeInterop {
         }
         Ok(result)
     }
+    /// Validate this actual FD/layout using the same native checks for a
+    /// fresh import and a different-inode positive GEM alias of an existing
+    /// VkImage. Never treat the alias identity as permission to skip them.
+    fn import_fd_properties(
+        &self,
+        attrs: &DmaBufAttributes,
+        plane: DmaBufPlaneRef<'_>,
+    ) -> Result<(u64, u32)> {
+        super::vulkan_sync_fd::validate_dma_buf_fd(plane.fd)?;
+        let storage_size = dma_buf_size(plane.fd)?;
+        validate_plane(
+            attrs.size(),
+            attrs.modifier(),
+            plane.offset,
+            plane.stride,
+            storage_size,
+        )?;
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        let memory_fd =
+            ash::khr::external_memory_fd::Device::new(self.device.instance(), self.device.device());
+        // SAFETY: the validated independent client descriptor remains live;
+        // querying its external properties does not consume the descriptor.
+        checked_native_vk(&self.device, unsafe {
+            memory_fd.get_memory_fd_properties(DMA_BUF, plane.fd.as_raw_fd(), &mut fd_props)
+        })?;
+        Ok((storage_size, fd_props.memory_type_bits))
+    }
+
+    /// A positive same-GEM identity is supplied by the existing native
+    /// importer/alias cache, not inferred here. Reuse only the exact
+    /// original descriptor and memory type, with this FD's own positive
+    /// DMA-BUF bounds/properties. No second VkImage or memory import.
+    pub(crate) fn validate_existing_import_alias(
+        &self,
+        image: &ExternalImage,
+        attrs: &DmaBufAttributes,
+    ) -> Result<()> {
+        let Some(layout) = image.imported_layout else {
+            return Err(InteropError::Invalid("missing imported image layout"));
+        };
+        if self.device.is_poisoned() {
+            return Err(InteropError::Poisoned);
+        }
+        if !Rc::ptr_eq(&image.device, &self.device)
+            || image.exportable
+            || image.usage != vk::ImageUsageFlags::SAMPLED
+            || attrs.plane_count() != 1
+            || attrs.size() != image.size
+            || attrs.format() != image.fourcc
+            || attrs.modifier() != image.modifier
+            || attrs.y_inverted() != image.y_inverted
+            || !self.supports(
+                image.size,
+                image.packed,
+                image.modifier,
+                image.usage,
+                ExternalDirection::Import,
+            )?
+        {
+            return Err(InteropError::Invalid(
+                "incompatible imported image alias descriptor",
+            ));
+        }
+        let plane = attrs
+            .planes()
+            .next()
+            .ok_or(InteropError::Invalid("missing alias plane"))?;
+        if plane.offset != layout.offset || plane.stride != layout.stride {
+            return Err(InteropError::Invalid(
+                "incompatible imported image alias layout",
+            ));
+        }
+        let (storage_size, memory_types) = self.import_fd_properties(attrs, plane)?;
+        let requirements = image.requirements();
+        let bound_type = 1u32.checked_shl(layout.memory_type).unwrap_or(0);
+        if requirements.size == 0
+            || requirements.size > storage_size
+            || requirements.memory_type_bits & memory_types & bound_type == 0
+        {
+            return Err(InteropError::Invalid(
+                "alias FD cannot back the existing imported image",
+            ));
+        }
+        Ok(())
+    }
+
     /// Import the caller's existing DMA-BUF without consuming its plane fd.
     /// The imported image is external-owned, with its original contents;
     /// initialLayout=UNDEFINED at create is only a Vulkan placeholder. The
@@ -480,24 +566,9 @@ impl NativeInterop {
             .planes()
             .next()
             .ok_or(InteropError::Invalid("missing plane"))?;
-        // Validate actual DMA-BUF kind before vkGetMemoryFdPropertiesKHR;
-        // ordinary files can have the same seekable size but are not valid handles.
-        super::vulkan_sync_fd::validate_dma_buf_fd(plane.fd)?;
-        let storage_size = dma_buf_size(plane.fd)?;
-        validate_plane(
-            size,
-            attrs.modifier(),
-            plane.offset,
-            plane.stride,
-            storage_size,
-        )?;
-        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-        let memory_fd =
-            ash::khr::external_memory_fd::Device::new(self.device.instance(), self.device.device());
-        // SAFETY: independent owned client plane remains live; property query doesn't consume fd.
-        checked_native_vk(&self.device, unsafe {
-            memory_fd.get_memory_fd_properties(DMA_BUF, plane.fd.as_raw_fd(), &mut fd_props)
-        })?;
+        // The fresh import and a positive alias use exactly these native
+        // FD/layout validation steps, not just a descriptor comparison.
+        let (storage_size, memory_types) = self.import_fd_properties(attrs, plane)?;
         let plane_layouts = [vk::SubresourceLayout {
             offset: u64::from(plane.offset),
             row_pitch: u64::from(plane.stride),
@@ -530,10 +601,7 @@ impl NativeInterop {
                 "DMA-BUF smaller than Vulkan requirements",
             ));
         }
-        let index = memory_type(
-            &self.device,
-            requirements.memory_type_bits & fd_props.memory_type_bits,
-        )?;
+        let index = memory_type(&self.device, requirements.memory_type_bits & memory_types)?;
         let fd = plane.fd.try_clone_to_owned()?;
         let mut import = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(DMA_BUF)
@@ -551,6 +619,11 @@ impl NativeInterop {
         })?;
         let _ = fd.into_raw_fd();
         image.bind_and_views()?;
+        image.imported_layout = Some(ImportedPlaneLayout {
+            offset: plane.offset,
+            stride: plane.stride,
+            memory_type: index,
+        });
         Ok(Rc::new(image))
     }
     /// Allocate a Vulkan-owned export with a real explicit modifier selected
@@ -680,6 +753,13 @@ fn memory_type(device: &VulkanDevice, compatible: u32) -> Result<u32> {
         ))
 }
 
+#[derive(Clone, Copy)]
+struct ImportedPlaneLayout {
+    offset: u32,
+    stride: u32,
+    memory_type: u32,
+}
+
 /// GPU image/view/memory ownership. An unsafe command recorder must retain
 /// this object (and, for client content, its PreparedSample buffer claim)
 /// until relevant queue operations have positively completed. Raw handle
@@ -698,6 +778,7 @@ pub struct ExternalImage {
     linear_blit_source: bool,
     y_inverted: bool,
     exportable: bool,
+    imported_layout: Option<ImportedPlaneLayout>,
     metadata: TextureMetadata,
 }
 impl ExternalImage {
@@ -732,6 +813,7 @@ impl ExternalImage {
             linear_blit_source: false,
             y_inverted,
             exportable,
+            imported_layout: None,
             metadata,
         })
     }

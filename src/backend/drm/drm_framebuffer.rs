@@ -76,16 +76,16 @@ impl Importer {
 /// a provisional/accepted/unknown native plane owns this alias.
 #[cfg(feature = "vulkan")]
 #[derive(Clone)]
-pub(super) struct NativeGemAlias {
+pub(crate) struct NativeGemAlias {
     key: crate::render::foreign_storage::ForeignGemKey,
     handle: Rc<GemHandle>,
 }
 #[cfg(feature = "vulkan")]
 impl NativeGemAlias {
-    pub(super) fn key(&self) -> crate::render::foreign_storage::ForeignGemKey {
+    pub(crate) fn key(&self) -> crate::render::foreign_storage::ForeignGemKey {
         self.key
     }
-    pub(super) fn same_receipt(&self, other: &Self) -> bool {
+    pub(crate) fn same_receipt(&self, other: &Self) -> bool {
         self.key == other.key && Rc::ptr_eq(&self.handle, &other.handle)
     }
 }
@@ -441,6 +441,21 @@ impl DrmFramebufferImporter {
         let fb = self.from_pixels(size, pixels, stride, format)?;
         Some((fb.info(), Some(fb)))
     }
+    /// Optional positive alias proof at a new native Vulkan DMA-BUF import.
+    /// The caller already validated the actual DMA-BUF kind. Use the same
+    /// PRIME handle registry/DRM file as KMS and retain its actual guard.
+    /// Never reject otherwise valid GPU import solely because PRIME identity
+    /// is unavailable, and never borrow Mesa-owned shared GBM handles.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn retain_native_gem_alias(&self, fd: BorrowedFd<'_>) -> Option<NativeGemAlias> {
+        if self.0.device.shared_gbm().is_some() {
+            return None;
+        }
+        let handle = self.0.retain(fd)?;
+        let key =
+            crate::render::foreign_storage::ForeignGemKey::new(self.device_id(), handle.handle)?;
+        Some(NativeGemAlias { key, handle })
+    }
     /// Consult only the previously resolved framebuffer cache on this exact
     /// DRM file. This is read-only and performs no PRIME/AddFB2 ioctl.
     #[cfg(feature = "vulkan")]
@@ -505,13 +520,14 @@ mod foreign_storage_alias_tests {
         adds: Cell<u32>,
         removes: Cell<u32>,
         closes: Cell<u32>,
+        fail_prime: Cell<bool>,
     }
     impl DrmFramebufferDevice for AliasDevice {
         fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
             self.primes.set(self.primes.get() + 1);
             // Controlled kernel response: two distinct DMA-BUF object
             // identities can resolve to the same GEM handle on this file.
-            Some(42)
+            (!self.fail_prime.get()).then_some(42)
         }
         fn close_handle(&self, handle: u32) -> bool {
             assert_eq!(handle, 42);
@@ -592,6 +608,27 @@ mod foreign_storage_alias_tests {
         );
         assert_eq!(device.primes.get(), 2);
         assert_eq!(device.adds.get(), 2);
+        // The new optional graphics import consults the actual same-file
+        // PRIME registry, not another handle owner/cache.
+        let gpu_alias = importer
+            .retain_native_gem_alias(a.attrs.planes().next().unwrap().fd)
+            .unwrap();
+        assert!(gpu_alias.same_receipt(&alias_a));
+        assert_eq!(device.primes.get(), 3);
+        assert_eq!(device.adds.get(), 2);
+        drop(gpu_alias);
+        let failing = Rc::new(AliasDevice {
+            fail_prime: Cell::new(true),
+            ..Default::default()
+        });
+        let optional = DrmFramebufferImporter::new(failing.clone());
+        assert!(
+            optional
+                .retain_native_gem_alias(a.attrs.planes().next().unwrap().fd)
+                .is_none()
+        );
+        assert_eq!(failing.primes.get(), 1);
+        assert_eq!(failing.closes.get(), 0); // no synthetic handle/identity
 
         let claims = Rc::new(ForeignStorageClaims::default());
         let route_a = ForeignPlaneRoute::new(importer.device_id(), 7);
@@ -643,7 +680,7 @@ mod foreign_storage_alias_tests {
         assert!(claims.acquire(inode_a).is_ok());
         // No alias-only GPU admission is asserted. GPU canonicalization
         // must bind its own actual GEM receipt before promotion can qualify.
-        assert_eq!(device.primes.get(), 2);
+        assert_eq!(device.primes.get(), 3);
         // A new actual mocked import may reuse this handle number only
         // after the previous receipt closes. The old GEM index is gone.
         let (next, inode_next) = client("alias-reused");
@@ -657,6 +694,6 @@ mod foreign_storage_alias_tests {
         drop(next_gem);
         drop(next);
         assert_eq!(device.closes.get(), 2);
-        assert_eq!(device.primes.get(), 3);
+        assert_eq!(device.primes.get(), 4);
     }
 }

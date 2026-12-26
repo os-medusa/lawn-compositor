@@ -5,7 +5,7 @@
 //! images, and synchronization in this backend belong to one logical device.
 //! The offscreen constructor is not a native DRM-device fallback.
 #![allow(unsafe_code)]
-use super::foreign_storage::ForeignStorageClaims;
+use super::foreign_storage::{ForeignGemKey, ForeignStorageClaims};
 pub(crate) use super::foreign_storage::{ForeignStorageClaim, ForeignStorageKey};
 use ash::vk;
 use lawn_toolkit::base::signal::Signal;
@@ -260,6 +260,16 @@ impl VulkanDevice {
             return Err(VulkanError::Poisoned);
         }
         self.foreign_storage.acquire(key)
+    }
+    pub(crate) fn claim_foreign_storage_with_gem(
+        &self,
+        key: ForeignStorageKey,
+        gem: ForeignGemKey,
+    ) -> Result<ForeignStorageClaim> {
+        if self.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        self.foreign_storage.acquire_with_gem(key, gem)
     }
     pub(crate) fn foreign_storage_claims(&self) -> &Rc<ForeignStorageClaims> {
         &self.foreign_storage
@@ -580,10 +590,24 @@ mod foreign_storage_tests {
             .unwrap();
         let key = ForeignStorageKey::from_fd(fd.as_fd()).unwrap();
         assert!(ForeignStorageKey::validated_dma_buf(fd.as_fd()).is_err());
-        let route = ForeignPlaneRoute::new(ScanoutDeviceId::new(), 7);
+        let drm = ScanoutDeviceId::new();
+        let route = ForeignPlaneRoute::new(drm, 7);
+        let gem = ForeignGemKey::new(drm, 42).unwrap();
+        let other_fd =
+            rustix::fs::memfd_create("shared-storage-alias", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        let alias_key = ForeignStorageKey::from_fd(other_fd.as_fd()).unwrap();
+        assert_ne!(key, alias_key);
         let claims = device.foreign_storage_claims().clone();
-        let graphics = device.claim_foreign_storage(key).unwrap();
+        // Controlled positive alias identity, actual Vk command/fence owner.
+        // Neither memfd is admitted as physical DMA-BUF by this fixture.
+        let graphics = device.claim_foreign_storage_with_gem(key, gem).unwrap();
         assert!(claims.acquire_plane(key, route).is_err());
+        let assert_alias_held = || {
+            let mut plane = claims.acquire_plane(alias_key, route).unwrap();
+            assert!(plane.bind_gem(gem).is_err());
+        };
+        assert_alias_held();
         let command = device.command().unwrap();
         let mut owner = command
             .submit(vec![storage.clone() as Rc<dyn Any>, Rc::new(graphics)])
@@ -598,12 +622,17 @@ mod foreign_storage_tests {
         assert!(owner.poll().unwrap());
         assert!(!released.get(), "proof reader cannot retire owner storage");
         assert!(claims.acquire_plane(key, route).is_err());
+        assert_alias_held();
         drop(owner);
         assert!(released.get(), "actual owner retirement after proof");
-        let plane = claims.acquire_plane(key, route).unwrap();
-        assert!(device.claim_foreign_storage(key).is_err());
-        drop(plane);
+        let mut plane = claims.acquire_plane(alias_key, route).unwrap();
+        plane.bind_gem(gem).unwrap();
+        assert!(device.claim_foreign_storage_with_gem(key, gem).is_err());
+        // Dual-key graphics admission was atomic: no partial inode charge
+        // remains after the contained existing GEM alias refused it.
         assert!(device.claim_foreign_storage(key).is_ok());
+        drop(plane);
+        assert!(device.claim_foreign_storage_with_gem(key, gem).is_ok());
         assert!(
             reader.poll().unwrap(),
             "proved fence survives independent reader"

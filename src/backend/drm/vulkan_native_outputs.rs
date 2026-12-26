@@ -74,7 +74,8 @@ impl VulkanNativeOwner {
         let interop =
             NativeInterop::new(device.clone(), native.fd().as_fd()).map_err(io::Error::other)?;
         let dmabuf = VulkanDmaBufDevice::new(interop, native.fd().as_fd(), probe_size)
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+            .with_native_importer(native.importer.clone());
         let renderer = VulkanRenderer::new(device.clone()).map_err(io::Error::other)?;
         crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Info, |log| {
             log.append(&format!(

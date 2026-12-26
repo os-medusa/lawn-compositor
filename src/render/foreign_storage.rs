@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! One conservative access arbiter for a native Vulkan device and its KMS
 //! controllers. This is an ownership prerequisite, NOT direct-scanout
-//! admission. The native KMS side adds positive same-file GEM alias
-//! identity to the same arbiter. GPU alias canonicalization, coverage of
-//! distinct exporter objects and displayed-source demotion still need
+//! admission. Native graphics and KMS can reserve a positive same-file
+//! GEM alias together with the exact DMA-BUF inode. Optional/unavailable
+//! GEM proof preserves the existing inode-only GPU import path. Coverage
+//! beyond known positive aliases and displayed-source demotion still need
 //! qualification before enabling planes.
 use super::{
     scanout::ScanoutDeviceId,
@@ -98,31 +99,51 @@ pub(crate) struct ForeignStorageClaims {
     withdrawn: Cell<bool>,
 }
 impl ForeignStorageClaims {
-    fn reserve(self: &Rc<Self>, key: ForeignStorageKey, access: Access) -> Result<StorageLease> {
+    fn reserve(
+        self: &Rc<Self>,
+        key: ForeignStorageKey,
+        gem: Option<ForeignGemKey>,
+        access: Access,
+    ) -> Result<StorageLease> {
         if self.withdrawn.get() {
             return Err(VulkanError::Invalid("foreign storage owner withdrawn"));
         }
-        match self.active.borrow_mut().entry(StorageIdentity::DmaBuf(key)) {
-            Entry::Occupied(_) => {
-                return Err(VulkanError::NotReady(
-                    "foreign storage still exclusively owned",
-                ));
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(access);
-            }
+        let mut active = self.active.borrow_mut();
+        let inode = StorageIdentity::DmaBuf(key);
+        let alias = gem.map(StorageIdentity::Gem);
+        // Single ledger/borrow: either every positively known identity is
+        // vacant, or the failed admission leaves no partial reservation.
+        if active.contains_key(&inode) || alias.is_some_and(|alias| active.contains_key(&alias)) {
+            return Err(VulkanError::NotReady(
+                "foreign storage still exclusively owned",
+            ));
+        }
+        active.insert(inode, access);
+        if let Some(alias) = alias {
+            active.insert(alias, access);
         }
         Ok(StorageLease {
             owner: self.clone(),
             key,
-            gem: None,
+            gem,
             access,
         })
     }
     /// The graphics claim stays with the exact GPU submission until proof.
     pub(crate) fn acquire(self: &Rc<Self>, key: ForeignStorageKey) -> Result<ForeignStorageClaim> {
         Ok(ForeignStorageClaim {
-            _lease: self.reserve(key, Access::Graphics)?,
+            _lease: self.reserve(key, None, Access::Graphics)?,
+        })
+    }
+    /// The caller pins the actual same-file GEM receipt with the very
+    /// same retained graphics owner. No separate alias claim or release.
+    pub(crate) fn acquire_with_gem(
+        self: &Rc<Self>,
+        key: ForeignStorageKey,
+        gem: ForeignGemKey,
+    ) -> Result<ForeignStorageClaim> {
+        Ok(ForeignStorageClaim {
+            _lease: self.reserve(key, Some(gem), Access::Graphics)?,
         })
     }
     /// Validation first owns a provisional reservation; acceptance transfers
@@ -133,7 +154,7 @@ impl ForeignStorageClaims {
         route: ForeignPlaneRoute,
     ) -> Result<ForeignPlaneClaim> {
         Ok(ForeignPlaneClaim {
-            lease: self.reserve(key, Access::Plane(route))?,
+            lease: self.reserve(key, None, Access::Plane(route))?,
         })
     }
     /// Terminal owner withdrawal is not release of any outstanding access.
