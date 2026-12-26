@@ -126,12 +126,26 @@ impl Atoms {
         )
     }
     pub fn export_text_aliases(self, source: &DataSource, targets: &mut BTreeMap<Atom, Vec<u8>>) {
-        for mime in [b"text/plain;charset=utf-8".as_slice(), b"text/plain"] {
-            if source.supports(mime) {
-                targets.insert(self.utf8, mime.into());
-                targets.insert(self.text, mime.into());
-                break;
-            }
+        let lower = b"text/plain;charset=utf-8".as_slice();
+        let upper = b"text/plain;charset=UTF-8".as_slice();
+        let plain = b"text/plain".as_slice();
+        // Native MIME names remain opaque. Mirror the three explicit text
+        // spellings already accepted on import, in canonical UTF-8 order.
+        // Preserve the original lower/plain override of X aliases. When only
+        // the newly accepted uppercase MIME exists, fill absent aliases but
+        // do not overwrite a previously explicit UTF8_STRING/TEXT target.
+        let Some(mime) = [lower, upper, plain]
+            .into_iter()
+            .find(|mime| source.supports(mime))
+        else {
+            return;
+        };
+        if source.supports(lower) || source.supports(plain) {
+            targets.insert(self.utf8, mime.into());
+            targets.insert(self.text, mime.into());
+        } else {
+            targets.entry(self.utf8).or_insert_with(|| mime.into());
+            targets.entry(self.text).or_insert_with(|| mime.into());
         }
     }
 }

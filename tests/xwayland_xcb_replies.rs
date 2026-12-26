@@ -627,6 +627,12 @@ fn real_xowner_targets_incr_and_backpressure_deliver_into_wayland_selection_fd()
 
 #[test]
 fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions() {
+    // Both exact native MIME spellings must produce ordinary X UTF8/TEXT
+    // conversion with the same byte-exact INCR handshake.
+    native_wayland_text_export(b"text/plain;charset=utf-8");
+    native_wayland_text_export(b"text/plain;charset=UTF-8");
+}
+fn native_wayland_text_export(mime: &'static [u8]) {
     use lawn_compositor::{
         clipboard::selection::{DataSource, DataSourceDelegate, SelectionController},
         xwayland::{
@@ -636,11 +642,14 @@ fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions()
     };
     use lawn_toolkit::base::event_loop::EventLoop;
     use std::{fs::File, os::fd::OwnedFd};
-    struct WaylandSource(Vec<u8>);
+    struct WaylandSource {
+        mime: &'static [u8],
+        bytes: Vec<u8>,
+    }
     impl DataSourceDelegate for WaylandSource {
         fn send(&self, mime: &[u8], fd: OwnedFd) {
-            assert_eq!(mime, b"text/plain;charset=utf-8");
-            let bytes = self.0.clone();
+            assert_eq!(mime, self.mime);
+            let bytes = self.bytes.clone();
             thread::spawn(move || File::from(fd).write_all(&bytes).unwrap());
         }
     }
@@ -806,8 +815,11 @@ fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions()
     let ev = EventLoop::new().unwrap();
     let owner = Rc::new(OwnerState::default());
     let ctl = SelectionController::new();
-    let source = DataSource::new(Rc::new(WaylandSource(payload)));
-    source.offer(b"text/plain;charset=utf-8");
+    let source = DataSource::new(Rc::new(WaylandSource {
+        mime,
+        bytes: payload,
+    }));
+    source.offer(mime);
     ctl.set_source(Some(source.clone()));
     let exports = Exports::new(
         ev.clone(),
@@ -820,6 +832,27 @@ fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions()
         Rc::new(|| 0),
     );
     atoms.export_text_aliases(&source, &mut exports.targets.borrow_mut());
+    if mime == b"text/plain;charset=UTF-8" {
+        // An explicit X target is not overwritten by an uppercase-only
+        // fallback. Adding a previously accepted canonical/plain MIME
+        // preserves the original override behavior instead.
+        let explicit = DataSource::new(Rc::new(WaylandSource {
+            mime,
+            bytes: vec![],
+        }));
+        explicit.offer(mime);
+        explicit.offer(b"UTF8_STRING");
+        let mut aliases = std::collections::BTreeMap::from([(atoms.utf8, b"UTF8_STRING".to_vec())]);
+        atoms.export_text_aliases(&explicit, &mut aliases);
+        assert_eq!(aliases[&atoms.utf8], b"UTF8_STRING");
+        assert_eq!(aliases[&atoms.text], mime);
+        explicit.offer(b"text/plain");
+        atoms.export_text_aliases(&explicit, &mut aliases);
+        assert_eq!(aliases[&atoms.utf8], mime);
+        explicit.offer(b"text/plain;charset=utf-8");
+        atoms.export_text_aliases(&explicit, &mut aliases);
+        assert_eq!(aliases[&atoms.utf8], b"text/plain;charset=utf-8");
+    }
     exports.set_timestamp(time);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
