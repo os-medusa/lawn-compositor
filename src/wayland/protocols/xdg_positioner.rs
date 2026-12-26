@@ -155,6 +155,7 @@ fn best(
     }
     let (mut preferred_best, mut constrained_best, mut visibility_best) = (false, true, 0i64);
     let mut position_best = Range { start: 0, end: 0 };
+    let mut empty_fallback = None;
     let mut found = false;
     for field in 0..8 {
         let adjust = Adjustment::masks(field, 1, 2, 4);
@@ -174,8 +175,24 @@ fn best(
             gravity,
         );
         let constrained = position.start < 0 || position.end > work.end;
-        let visibility = (position.end.min(work.end) - position.start.max(0)).abs();
+        // A resized candidate may be wholly outside the work area, yielding
+        // an empty or reversed range. An intersection has no negative
+        // length; such a candidate must not outrank a visible popup.
+        let visibility = (position.end.min(work.end) - position.start.max(0)).max(0);
         let preferred = !(avoid_occlusion && adjust.slide) && !constrained;
+        if visibility == 0 {
+            // Preserve the original minimum-size fallback for wholly
+            // offscreen anchors when no positive nonoccluding candidate
+            // exists. Keep it outside the normal visibility ranking, and
+            // never carry a reversed interval into the resulting geometry.
+            if preferred && empty_fallback.is_none() {
+                empty_fallback = Some(Range {
+                    start: position.start,
+                    end: position.start,
+                });
+            }
+            continue;
+        }
         let better = if preferred {
             !preferred_best || visibility > visibility_best
         } else {
@@ -188,6 +205,9 @@ fn best(
             visibility_best = visibility;
             position_best = position;
         }
+    }
+    if !preferred_best && let Some(position) = empty_fallback {
+        return position;
     }
     if !found && !valid.all() {
         return best(

@@ -197,3 +197,91 @@ fn source_nonzero_work_area_and_client_offset() {
         Rect::new(103, 201, 1, 1)
     );
 }
+
+#[test]
+fn flipped_resize_outside_work_area_cannot_outscore_visible_popup() {
+    // Real Panel failure: top work area begins at y=32. A 36px popup
+    // anchored below the bar fits at y=38. The flipped+resized candidate
+    // is wholly outside the work area, formerly scored abs(-38)=38.
+    // Exercise all four output edges, including nonzero work origins.
+    for (size, anchor_rect, anchor, gravity, flags, offset, work, expected) in [
+        (
+            (168, 36),
+            Rect::new(49, 0, 1, 32),
+            BOTTOM_LEFT,
+            BOTTOM_RIGHT,
+            SLIDE_X | FLIP_Y | RESIZE_Y,
+            Point::new(0, 6),
+            Rect::new(0, 32, 1920, 1048),
+            Rect::new(49, 38, 168, 36),
+        ),
+        (
+            (168, 36),
+            Rect::new(49, 1048, 1, 32),
+            TOP_LEFT,
+            TOP_RIGHT,
+            SLIDE_X | FLIP_Y | RESIZE_Y,
+            Point::new(0, -6),
+            Rect::new(0, 0, 1920, 1048),
+            Rect::new(49, 1006, 168, 36),
+        ),
+        (
+            (36, 168),
+            Rect::new(0, 49, 32, 1),
+            TOP_RIGHT,
+            BOTTOM_RIGHT,
+            SLIDE_Y | FLIP_X | RESIZE_X,
+            Point::new(6, 0),
+            Rect::new(32, 0, 1888, 1080),
+            Rect::new(38, 49, 36, 168),
+        ),
+        (
+            (36, 168),
+            Rect::new(1888, 49, 32, 1),
+            TOP_LEFT,
+            BOTTOM_LEFT,
+            SLIDE_Y | FLIP_X | RESIZE_X,
+            Point::new(-6, 0),
+            Rect::new(0, 0, 1888, 1080),
+            Rect::new(1846, 49, 36, 168),
+        ),
+    ] {
+        let mut p = WaylandPositioner::default();
+        p.set_size(Size::new(size.0, size.1));
+        p.set_anchor_rect(anchor_rect);
+        p.set_anchor(anchor);
+        p.set_gravity(gravity);
+        p.set_adjustment(flags);
+        p.set_offset(offset);
+        assert_eq!(
+            p.calculate_bounds(work).to_rect(),
+            expected,
+            "anchor={anchor} gravity={gravity}"
+        );
+    }
+}
+
+#[test]
+fn flipped_resize_retains_actual_positive_intersection_and_zero_fallback() {
+    let mut p = WaylandPositioner::default();
+    p.set_size(Size::new(168, 100));
+    p.set_anchor_rect(Rect::new(49, 0, 1, 32));
+    p.set_anchor(BOTTOM_LEFT);
+    p.set_gravity(BOTTOM_RIGHT);
+    p.set_adjustment(SLIDE_X | FLIP_Y | RESIZE_Y);
+    p.set_offset(Point::new(0, 6));
+    // Actual resize is required: positive intersection ends at y=92.
+    assert_eq!(
+        p.calculate_bounds(Rect::new(0, 32, 1920, 60)).to_rect(),
+        Rect::new(49, 38, 168, 54)
+    );
+    p.set_anchor_rect(Rect::new(49, 32, 1, 1));
+    p.set_size(Size::new(168, 36));
+    p.set_offset(Point::default());
+    // A flipped candidate exactly touching the work area has zero
+    // intersection; it cannot displace the valid unflipped popup.
+    assert_eq!(
+        p.calculate_bounds(Rect::new(0, 32, 1920, 1048)).to_rect(),
+        Rect::new(49, 33, 168, 36)
+    );
+}
