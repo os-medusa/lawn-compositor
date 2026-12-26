@@ -350,20 +350,34 @@ impl OutputFrameBinding {
         content_pending: bool,
         capture_pending: bool,
     ) -> FramePlan {
+        self.plan_frame_with_content(scene, sample_ns, |_| content_pending, |_| capture_pending)
+    }
+
+    /// Original DisplayRuntime::beginFrame order: frameStarted can itself
+    /// change source content, capture demand or display placement. Query the
+    /// actual producer and capture owner only after that clock edge, against
+    /// the current applied output. The non-ticking look-ahead remains separate.
+    pub(crate) fn plan_frame_with_content(
+        &self,
+        scene: &Scene,
+        sample_ns: i64,
+        producer_pending: impl FnOnce(lawn_toolkit::base::geometry::Rect) -> bool,
+        capture_pending: impl FnOnce(&str) -> bool,
+    ) -> FramePlan {
         self.compositor
             .frame_started()
             .emit(sample_ns as f64 / 1_000_000.);
         let model = self.model.borrow().clone();
         self.ensure_scene_owner(scene, &model.name);
-        let (callbacks, presentation_feedback) = self
-            .compositor
-            .read(|tree| tree.frame_demands(model.logical_bounds()));
+        let viewport = model.logical_bounds();
+        let (callbacks, presentation_feedback) =
+            self.compositor.read(|tree| tree.frame_demands(viewport));
         FrameDemand {
             scene_damage: scene.has_damage(&render_context(&model, 0)),
             callbacks,
             presentation_feedback,
-            producer: content_pending,
-            capture: capture_pending,
+            producer: producer_pending(viewport),
+            capture: capture_pending(&model.name),
         }
         .plan(false)
     }

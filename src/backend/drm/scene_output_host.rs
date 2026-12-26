@@ -360,18 +360,21 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
         let Some(binding) = self.binding.borrow().clone() else {
             return super::frame_plan::FramePlan::Idle;
         };
-        let model = binding.model();
-        binding.plan_frame(
+        binding.plan_frame_with_content(
             &self.scene,
             sample_time,
-            self.callbacks
-                .producer_pending
-                .as_ref()
-                .is_some_and(|pending| pending(model.logical_bounds())),
-            self.callbacks
-                .capture_pending
-                .as_ref()
-                .is_some_and(|pending| pending(&model.name)),
+            |viewport| {
+                self.callbacks
+                    .producer_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending(viewport))
+            },
+            |name| {
+                self.callbacks
+                    .capture_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending(name))
+            },
         )
     }
     pub fn dispatch_callbacks_only(&mut self, _sample_time: i64) -> bool {
