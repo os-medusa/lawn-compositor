@@ -86,6 +86,21 @@ impl Default for WindowCorners {
     }
 }
 
+/// Production state of an existing compositor-owned local render target.
+/// This reports sampling/reuse, not successful GPU completion, KMS
+/// presentation, capture authority or a newer scene generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTextureVersion {
+    /// Its exact ordered producer is present in the current recording only.
+    CurrentRecording,
+    /// Its producer has entered the renderer's actual ordered command stream
+    /// (immediate for the original GLES backend). It can be reused by a later
+    /// recording on the same compatible renderer/queue.
+    SubmittedReusable,
+    /// No usable producer in this recording or previously accepted version.
+    Unavailable,
+}
+
 /// Internal minimized-window thumbnail request. It describes one existing
 /// compositor-owned animation image, not an arbitrary capture painter.
 #[derive(Clone, Copy)]
@@ -313,6 +328,23 @@ pub trait Renderer {
     }
     fn can_reuse_texture(&self, _: &dyn Texture) -> bool {
         true
+    }
+    /// The caller owns a texture returned by the local rendering API. The
+    /// original synchronous render-to-texture backend publishes reusable
+    /// contents immediately, subject to the existing compatibility check.
+    /// A deferred backend must distinguish its exact unsubmitted producer.
+    fn local_texture_version(&self, texture: &dyn Texture) -> LocalTextureVersion {
+        if self.can_reuse_texture(texture) {
+            LocalTextureVersion::SubmittedReusable
+        } else {
+            LocalTextureVersion::Unavailable
+        }
+    }
+    /// A failed or canceled local render-to-texture on this backend may
+    /// leave an unresolved capture request, not an accepted empty snapshot.
+    /// The synchronous backend retains its original missing-image behavior.
+    fn local_texture_proof_deferred(&self) -> bool {
+        false
     }
 
     fn set_output_context(&mut self, context: OutputRenderContext) {
@@ -629,5 +661,84 @@ impl<'a> BackdropPass<'a> {
 impl Drop for BackdropPass<'_> {
     fn drop(&mut self) {
         self.renderer.state_mut().backdrop_scope = self.saved;
+    }
+}
+
+#[cfg(test)]
+mod local_texture_version_tests {
+    use super::*;
+    use crate::render::{
+        egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+    };
+    use std::cell::RefCell;
+
+    #[test]
+    fn actual_gles_local_render_target_is_immediately_reusable_across_cancel() {
+        let context = EglContext::create_surfaceless(8).expect("actual EGL/GLES context");
+        let size = Size::new(4, 4);
+        let bounds = Rect::from(size);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context);
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: bounds,
+            native_content_rect: bounds,
+            native_target_size: size,
+            ..Default::default()
+        });
+        assert!(!renderer.local_texture_proof_deferred());
+        assert!(renderer.begin_frame(target.clone()));
+        let mut local = None;
+        assert!(Renderer::render_to_texture(
+            &mut renderer,
+            &mut local,
+            bounds,
+            Rect::default(),
+            &mut |r| {
+                r.fill_rect(
+                    Rect::new(0, 0, 4, 2),
+                    Color {
+                        r: 1.,
+                        g: 0.,
+                        b: 0.,
+                        a: 1.,
+                    },
+                );
+                r.fill_rect(
+                    Rect::new(0, 2, 4, 2),
+                    Color {
+                        r: 0.,
+                        g: 1.,
+                        b: 0.,
+                        a: 1.,
+                    },
+                );
+            },
+        ));
+        let texture = local.unwrap();
+        assert_eq!(
+            renderer.local_texture_version(texture.as_ref()),
+            LocalTextureVersion::SubmittedReusable
+        );
+        // No output swap/presentation is needed for the prior GL command
+        // stream's independent FBO contents to remain sampleable.
+        renderer.cancel_frame();
+        assert_eq!(
+            renderer.local_texture_version(texture.as_ref()),
+            LocalTextureVersion::SubmittedReusable
+        );
+        assert!(renderer.begin_frame(target));
+        let pixels = renderer.capture_frame(|r| r.draw_texture(texture.as_ref(), bounds, 1.));
+        assert!(!pixels.is_null());
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    pixels.pixel(x, y),
+                    if y < 2 { 0xffff0000 } else { 0xff00ff00 }
+                );
+            }
+        }
+        renderer.cancel_frame();
     }
 }

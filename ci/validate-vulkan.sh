@@ -186,6 +186,8 @@ run_tests animation-snapshot-generation-rank "$libtest" 1 0 scene::window_animat
 run_tests existing-window-animation "$animation_test" 22 0
 run_tests existing-overview-node "$overview_test" 17 0
 run_tests actual-vulkan-cancelled-screen-transition "$screen_transition_test" 2 0
+run_tests actual-gles-local-target-version "$libtest" 1 0 render::renderer::local_texture_version_tests::
+run_tests actual-vulkan-local-target-version "$libtest" 1 0 render::vulkan_renderer::local_texture_version_tests::
 run_tests actual-vulkan-private-capture "$libtest" 7 0 render::vulkan_renderer::private_capture_tests::
 run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::image_capture::private_capture_proof_tests::private_capture_proof_rechecks_generation_and_authority_before_publication --exact
 run_tests capture-real-wire-and-authority "$capture_test" 8 0

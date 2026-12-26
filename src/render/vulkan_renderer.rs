@@ -16,8 +16,8 @@ use super::{
     presentation::{PresentationContent, PresentationSubmission},
     renderer::{
         AnimationLandingTexture, AnimationSnapshot, AnimationSnapshotCallback,
-        AnimationSnapshotRequest, Color, MappedRect, RenderState, Renderer, ShadowLobe,
-        TextureUploader, WindowCorners, opaque_backdrop,
+        AnimationSnapshotRequest, Color, LocalTextureVersion, MappedRect, RenderState, Renderer,
+        ShadowLobe, TextureUploader, WindowCorners, opaque_backdrop,
     },
     rounded_shape::{RoundedShape, continuous_corners},
     shape_mask::{ShapeRaster, rasterize_shape},
@@ -3357,6 +3357,40 @@ impl Renderer for VulkanRenderer {
                 image.belongs_to(&self.device) && self.sample_ready(&image)
             })
     }
+    fn local_texture_version(&self, texture: &dyn Texture) -> LocalTextureVersion {
+        if self.device.is_poisoned() {
+            return LocalTextureVersion::Unavailable;
+        }
+        let Some(local) = texture
+            .downcast_ref::<VulkanTexture>()
+            .filter(|texture| texture.rendered_target())
+        else {
+            return LocalTextureVersion::Unavailable;
+        };
+        let image = local.image();
+        if !image.belongs_to(&self.device) || image.has_pending_upload() {
+            return LocalTextureVersion::Unavailable;
+        }
+        // Local render targets always create a distinct immutable image.
+        // Only queue acceptance publishes this submitted layout; canceled
+        // or late-rejected command buffers cannot publish it.
+        if image.layout() == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+            LocalTextureVersion::SubmittedReusable
+        } else if self.in_frame()
+            && !self.frame_failed()
+            && self
+                .pending_images
+                .iter()
+                .any(|pending| Rc::ptr_eq(pending, &image))
+        {
+            LocalTextureVersion::CurrentRecording
+        } else {
+            LocalTextureVersion::Unavailable
+        }
+    }
+    fn local_texture_proof_deferred(&self) -> bool {
+        true
+    }
     fn create_owned_texture(
         &mut self,
         size: Size,
@@ -6092,6 +6126,201 @@ mod grid_geometry_tests {
             grid_triangle_vertices(&degenerate, 1, 1, Size::new(8, 8), 8)
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod local_texture_version_tests {
+    use super::*;
+
+    fn fixture(device: &Rc<VulkanDevice>, size: Size) -> (VulkanRenderer, Rc<VulkanTarget>) {
+        let mut renderer = VulkanRenderer::new(device.clone()).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        (renderer, VulkanTarget::new(device, size).unwrap())
+    }
+
+    fn create_local(renderer: &mut VulkanRenderer, size: Size) -> Box<dyn Texture> {
+        let mut local = None;
+        assert!(renderer.render_to_texture(
+            &mut local,
+            Rect::from(size),
+            Rect::default(),
+            &mut |r| {
+                r.fill_rect(
+                    Rect::new(0, 0, 4, 2),
+                    Color {
+                        r: 1.,
+                        g: 0.,
+                        b: 0.,
+                        a: 1.,
+                    },
+                );
+                r.fill_rect(
+                    Rect::new(0, 2, 4, 2),
+                    Color {
+                        r: 0.,
+                        g: 1.,
+                        b: 0.,
+                        a: 1.,
+                    },
+                );
+            }
+        ));
+        local.unwrap()
+    }
+
+    #[test]
+    fn actual_local_render_target_version_requires_exact_recording_or_accepted_submit() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan ICD");
+        let size = Size::new(4, 4);
+        let (mut a, target_a) = fixture(&device, size);
+        let (mut b, target_b) = fixture(&device, size);
+        assert!(a.local_texture_proof_deferred());
+
+        // A CPU-uploaded image is a valid ordinary draw but not an owned
+        // nested render target production receipt.
+        let uploaded = a
+            .create_owned_texture(Size::new(1, 1), &[255; 4], 4, PixelFormat::Rgba8888)
+            .unwrap();
+        assert!(a.can_reuse_texture(uploaded.as_ref()));
+        assert_eq!(
+            a.local_texture_version(uploaded.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        drop(uploaded);
+
+        assert!(a.begin_frame(target_a.clone()));
+        let canceled = create_local(&mut a, size);
+        assert_eq!(
+            a.local_texture_version(canceled.as_ref()),
+            LocalTextureVersion::CurrentRecording
+        );
+        assert_eq!(
+            b.local_texture_version(canceled.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        // An isolated painter cannot sample an unrelated unissued parent
+        // version, even while its parent recording is active.
+        let output = a.state.output_context().clone();
+        let private = a
+            .record_capture_in_frame(&output, size, false, &mut |r| {
+                assert_eq!(
+                    r.local_texture_version(canceled.as_ref()),
+                    LocalTextureVersion::Unavailable
+                );
+                r.clear(TRANSPARENT);
+            })
+            .unwrap();
+        drop(private);
+        assert_eq!(
+            a.local_texture_version(canceled.as_ref()),
+            LocalTextureVersion::CurrentRecording
+        );
+        a.cancel_frame();
+        assert_eq!(
+            a.local_texture_version(canceled.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+
+        assert!(a.begin_frame(target_a.clone()));
+        let failed = create_local(&mut a, size);
+        a.fail_frame();
+        assert_eq!(
+            a.local_texture_version(failed.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        a.cancel_frame();
+
+        // Even encoding actual Vulkan commands into a root is not queue
+        // acceptance. A late native source/route refusal can still drop it.
+        assert!(a.begin_frame(target_a.clone()));
+        let rejected = create_local(&mut a, size);
+        let recording = a.take_recording().unwrap();
+        let encoded = record_commands(&device, recording).unwrap();
+        assert_eq!(
+            a.local_texture_version(rejected.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        encoded.target.release_unsubmitted();
+        drop(encoded);
+        assert_eq!(device.queue_activity(), (0, 0));
+
+        assert!(a.begin_frame(target_a));
+        let accepted = create_local(&mut a, size);
+        assert_eq!(
+            a.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::CurrentRecording
+        );
+        assert_eq!(
+            b.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        let mut submitted = a.finish_frame().unwrap();
+        assert_eq!(
+            device.queue_activity(),
+            (1, 0),
+            "accepted queue submit, no host wait or presentation"
+        );
+        assert_eq!(
+            a.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::SubmittedReusable
+        );
+        assert_eq!(
+            b.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::SubmittedReusable
+        );
+        for abandoned in [&canceled, &failed, &rejected] {
+            assert_eq!(
+                b.local_texture_version(abandoned.as_ref()),
+                LocalTextureVersion::Unavailable
+            );
+        }
+
+        // The exact accepted local image can be sampled by a different
+        // output of the SAME logical device queue before a CPU wait on the
+        // earlier root. Actual pixels/issuing completion are verified here,
+        // not a KMS or presentation event.
+        assert!(b.begin_frame(target_b));
+        b.clear(TRANSPARENT);
+        b.draw_texture(accepted.as_ref(), Rect::from(size), 1.);
+        let pixels = b.finish_frame_readback().unwrap();
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(
+                    pixels.pixel(x, y),
+                    if y < 2 { 0xffff0000 } else { 0xff00ff00 }
+                );
+            }
+        }
+        submitted.wait_for_completion().unwrap();
+        assert_eq!(
+            a.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::SubmittedReusable
+        );
+        assert!(!device.is_poisoned());
+
+        let foreign_device = VulkanDevice::open_offscreen().expect("separate logical device");
+        let (foreign, _) = fixture(&foreign_device, size);
+        assert_eq!(
+            foreign.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        // A terminal logical device cannot authorize reuse of a previously
+        // accepted version. This is an injected policy edge, not hardware loss.
+        device.poison();
+        assert_eq!(
+            a.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::Unavailable
+        );
+        assert_eq!(
+            b.local_texture_version(accepted.as_ref()),
+            LocalTextureVersion::Unavailable
         );
     }
 }
