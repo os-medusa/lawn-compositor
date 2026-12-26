@@ -630,6 +630,66 @@ impl EglRenderer {
     pub(super) fn sparse_output_repaint(&self) -> bool {
         !self.sparse_scissors.is_empty() && !self.state.capturing
     }
+    /// Refine the common logical paint-clip query with the actual, disjoint
+    /// output repair scissors. A body wholly in a gap cannot write a pixel;
+    /// don't issue its draw/sample merely because the bounding clip hits it.
+    /// Nested passes, captures and unproved geometry retain the old answer.
+    pub(super) fn sparse_output_intersects(&self, logical: Rect) -> bool {
+        if !self.sparse_output_repaint()
+            || !self.pass.is_output_pass()
+            || self.state.paint_clip.is_none()
+            || self.state.color_managed()
+        {
+            return true;
+        }
+        let context = self.state.output_context();
+        if context.logical_viewport.is_empty()
+            || context.transform > 3
+            || !context.scale.is_finite()
+            || context.scale <= 0.
+            || self.state.raster_scale() != context.scale
+        {
+            return true;
+        }
+        let Some(size) = self
+            .current
+            .as_ref()
+            .and_then(|target| target.try_borrow().ok().map(|target| target.size()))
+        else {
+            return true;
+        };
+        let target = Rect::from(size);
+        let content = if context.native_content_rect.is_empty() {
+            target
+        } else {
+            context.native_content_rect
+        };
+        let origin = context.logical_viewport.top_left();
+        if size.is_empty()
+            || (!context.native_target_size.is_empty() && context.native_target_size != size)
+            || !target.contains_rect(content)
+            || self.pass.viewport() != content.size()
+            || self.pass.offset() != PointF::new(f64::from(origin.x), f64::from(origin.y))
+        {
+            return true;
+        }
+        // Use the same enclosing transformed physical bounds as damage repair,
+        // including native fractional-density rounding overhang. GL scissors
+        // store bottom-left coordinates; physical_damage uses top-left.
+        let physical = physical_damage(&Region::from(logical), context, size);
+        self.sparse_scissors.iter().any(|&[x, y, width, height]| {
+            let Some(top) = size
+                .height
+                .checked_sub(y)
+                .and_then(|v| v.checked_sub(height))
+            else {
+                return true;
+            };
+            let scissor = Rect::new(x, top, width, height);
+            !target.contains_rect(scissor) || scissor.intersects(physical)
+        })
+    }
+
     /// One scene traversal, one VBO upload per draw. Issue each primitive
     /// into non-overlapping physical scissor boxes instead of repainting
     /// the bounding gap or replaying stateful scene node behaviors.

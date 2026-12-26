@@ -1155,6 +1155,9 @@ impl Renderer for EglRenderer {
     fn prepare_scene_damage(&mut self, damage: &Region, samples: &[Rect], allow_sparse: bool) {
         self.prepare_frame_damage(damage, samples, allow_sparse);
     }
+    fn draws_into(&self, logical: Rect) -> bool {
+        self.state.draws_into(logical) && self.sparse_output_intersects(logical)
+    }
     fn repaints(&self, logical: Rect) -> bool {
         self.frame_repaints(logical)
     }

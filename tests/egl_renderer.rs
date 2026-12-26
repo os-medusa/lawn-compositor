@@ -762,6 +762,11 @@ fn sparse_scene_draw_keeps_gap_pixels_and_falls_back_for_unknown_effect() {
     renderer.clear(BLUE);
     scene.render(&mut renderer);
     assert!(target.borrow().sparse_requested);
+    // The two real repair scissors are separated even though their logical
+    // bounding clip spans this gap. Ordinary source bodies use draws_into.
+    assert!(renderer.draws_into(Rect::new(2, 4, 1, 1)));
+    assert!(renderer.draws_into(Rect::new(31, 14, 1, 1)));
+    assert!(!renderer.draws_into(Rect::new(20, 10, 1, 1)));
     let gl = context.gl().unwrap();
     let mut pixels = vec![0u8; (size.width * size.height * 4) as usize];
     let pixel = |pixels: &[u8], x: i32, y: i32| {
@@ -795,8 +800,12 @@ fn sparse_scene_draw_keeps_gap_pixels_and_falls_back_for_unknown_effect() {
         }
     }
     // Capture uses a separate, unscissored target, never the output repair.
-    let captured = renderer.capture_frame(|r| r.clear(GREEN));
+    let captured = renderer.capture_frame(|r| {
+        assert!(r.draws_into(Rect::new(20, 10, 1, 1)));
+        r.clear(GREEN);
+    });
     assert_eq!(captured.pixel(20, 10), 0xff00ff00);
+    assert!(!renderer.draws_into(Rect::new(20, 10, 1, 1)));
     read(&mut pixels);
     assert_eq!(pixel(&pixels, 20, 10), [0, 0, 255, 255]);
     renderer.cancel_frame();
@@ -807,6 +816,7 @@ fn sparse_scene_draw_keeps_gap_pixels_and_falls_back_for_unknown_effect() {
     renderer.clear(BLUE);
     scene.render(&mut renderer);
     assert!(!target.borrow().sparse_requested);
+    assert!(renderer.draws_into(Rect::new(20, 10, 1, 1)));
     read(&mut pixels);
     assert_eq!(pixel(&pixels, 20, 10), [0, 255, 0, 255]);
     renderer.cancel_frame();
