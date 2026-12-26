@@ -10,7 +10,13 @@ pub(crate) use super::foreign_storage::{ForeignStorageClaim, ForeignStorageKey};
 use ash::vk;
 use lawn_toolkit::base::signal::Signal;
 use smithay::backend::vulkan::{Instance, PhysicalDevice, version::Version};
-use std::{any::Any, cell::Cell, ffi::CStr, fmt, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    ffi::CStr,
+    fmt,
+    rc::Rc,
+};
 
 #[derive(Clone, Debug)]
 pub enum VulkanError {
@@ -123,6 +129,24 @@ impl Drop for PendingUploadCharge {
     }
 }
 
+// Retain only empty, reset native pools on their exact device. The total
+// descriptor-slot bound prevents a large/varied pass graph from leaving
+// an unbounded driver allocation cache after its real work retires.
+pub(super) const MAX_IDLE_DESCRIPTOR_POOLS: usize = 32;
+pub(super) const MAX_IDLE_DESCRIPTOR_SLOTS: u32 = 32 * 1024;
+
+struct IdleDescriptorPool {
+    handle: vk::DescriptorPool,
+    draws: u32,
+    textures: u32,
+}
+impl IdleDescriptorPool {
+    fn slots(&self) -> u32 {
+        // Only bounded, checked capacities ever enter the idle list.
+        self.draws + self.textures
+    }
+}
+
 /// One owner-thread logical device, on the selected actual physical adapter.
 /// A native callers' DRM device identity and extension checks must precede
 /// this constructor; offscreen/testing must explicitly use open_offscreen.
@@ -138,6 +162,12 @@ pub struct VulkanDevice {
     poisoned_signal: Signal<()>,
     foreign_storage: Rc<ForeignStorageClaims>,
     pending_uploads: Rc<PendingUploadBudget>,
+    // Raw reset handles, no resource Rc or descriptor set contents.
+    idle_descriptor_pools: RefCell<Vec<IdleDescriptorPool>>,
+    #[cfg(test)]
+    descriptor_pools_created: Cell<u64>,
+    #[cfg(test)]
+    descriptor_pools_reused: Cell<u64>,
     #[cfg(test)]
     accepted_submissions: Cell<u64>,
     #[cfg(test)]
@@ -246,11 +276,134 @@ impl VulkanDevice {
             poisoned_signal: Signal::default(),
             foreign_storage: Rc::new(ForeignStorageClaims::default()),
             pending_uploads: Rc::default(),
+            idle_descriptor_pools: RefCell::default(),
+            #[cfg(test)]
+            descriptor_pools_created: Cell::new(0),
+            #[cfg(test)]
+            descriptor_pools_reused: Cell::new(0),
             #[cfg(test)]
             accepted_submissions: Cell::new(0),
             #[cfg(test)]
             fence_waits: Cell::new(0),
         }))
+    }
+    /// Lease one empty pool with the same exact descriptor capacity that the
+    /// recorder previously allocated. A live/recording/submitted lease is
+    /// absent from this idle list, even when its fence has become signaled.
+    pub(super) fn lease_descriptor_pool(
+        &self,
+        draws: u32,
+        textures: u32,
+    ) -> Result<vk::DescriptorPool> {
+        if self.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        if draws == 0 {
+            return Err(VulkanError::Invalid("no descriptors"));
+        }
+        {
+            let mut idle = self.idle_descriptor_pools.borrow_mut();
+            if let Some(index) = idle
+                .iter()
+                .position(|pool| pool.draws == draws && pool.textures == textures)
+            {
+                #[cfg(test)]
+                self.descriptor_pools_reused
+                    .set(self.descriptor_pools_reused.get() + 1);
+                return Ok(idle.remove(index).handle);
+            }
+        }
+        let mut sizes = vec![
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(draws),
+        ];
+        if textures > 0 {
+            sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(textures),
+            );
+        }
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(draws)
+            .pool_sizes(&sizes);
+        let handle = self.check_vk(unsafe { self.device.create_descriptor_pool(&info, None) })?;
+        #[cfg(test)]
+        self.descriptor_pools_created
+            .set(self.descriptor_pools_created.get() + 1);
+        Ok(handle)
+    }
+    /// Return an exclusive descriptor-pool lease. No wait here.
+    ///
+    /// # Safety
+    /// The caller is the unique native pool lease from this device; every
+    /// command referring to any allocated set was either never submitted
+    /// (cannot submit later) or positively completed. Unproved command
+    /// acceptance/completion retains or quarantines the lease instead.
+    pub(super) unsafe fn recycle_descriptor_pool(
+        &self,
+        handle: vk::DescriptorPool,
+        draws: u32,
+        textures: u32,
+    ) {
+        let slots = draws.checked_add(textures);
+        if self.is_poisoned() || slots.is_none_or(|n| n > MAX_IDLE_DESCRIPTOR_SLOTS) {
+            unsafe { self.device.destroy_descriptor_pool(handle, None) };
+            return;
+        }
+        // vkResetDescriptorPool invalidates/frees every set. Cached pools
+        // retain neither the descriptor bindings nor their resource owners.
+        let result = unsafe {
+            self.device
+                .reset_descriptor_pool(handle, vk::DescriptorPoolResetFlags::empty())
+        };
+        if let Err(error) = result {
+            unsafe { self.device.destroy_descriptor_pool(handle, None) };
+            if error == vk::Result::ERROR_DEVICE_LOST {
+                self.poison();
+            }
+            return;
+        }
+        let evicted = {
+            let mut idle = self.idle_descriptor_pools.borrow_mut();
+            let mut total = idle.iter().map(IdleDescriptorPool::slots).sum::<u32>();
+            let slots = slots.expect("checked idle pool capacity");
+            let mut evicted = Vec::new();
+            while idle.len() >= MAX_IDLE_DESCRIPTOR_POOLS
+                || total + slots > MAX_IDLE_DESCRIPTOR_SLOTS
+            {
+                let old = idle.remove(0);
+                total -= old.slots();
+                evicted.push(old.handle);
+            }
+            idle.push(IdleDescriptorPool {
+                handle,
+                draws,
+                textures,
+            });
+            evicted
+        };
+        // All evicted handles are reset idle pools, never GPU-owned sets.
+        for handle in evicted {
+            unsafe { self.device.destroy_descriptor_pool(handle, None) };
+        }
+    }
+    fn discard_idle_descriptor_pools(&self) {
+        let idle = std::mem::take(&mut *self.idle_descriptor_pools.borrow_mut());
+        for pool in idle {
+            unsafe { self.device.destroy_descriptor_pool(pool.handle, None) };
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn descriptor_pool_activity(&self) -> (u64, u64, usize, u32) {
+        let idle = self.idle_descriptor_pools.borrow();
+        (
+            self.descriptor_pools_created.get(),
+            self.descriptor_pools_reused.get(),
+            idle.len(),
+            idle.iter().map(IdleDescriptorPool::slots).sum(),
+        )
     }
     pub(crate) fn reserve_pending_upload(&self, bytes: usize) -> Option<PendingUploadCharge> {
         self.pending_uploads.reserve(bytes)
@@ -327,6 +480,9 @@ impl VulkanDevice {
     pub fn poison(&self) {
         if !self.poisoned.replace(true) {
             self.foreign_storage.withdraw();
+            // Only proven idle handles; in-flight leases stay under the
+            // submission's existing conservative quarantine.
+            self.discard_idle_descriptor_pools();
             self.poisoned_signal.emit(());
         }
     }
@@ -388,6 +544,7 @@ impl Drop for VulkanDevice {
         // All resources hold Rc<Self>. A submitted command without a
         // completion proof is deliberately quarantined, so it keeps the
         // device alive instead of destroying GPU-referenced storage.
+        self.discard_idle_descriptor_pools();
         unsafe {
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);

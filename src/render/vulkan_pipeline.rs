@@ -596,35 +596,17 @@ fn create_pipeline(
 pub(crate) struct DescriptorPool {
     owner: Rc<VulkanDevice>,
     handle: vk::DescriptorPool,
+    draws: u32,
+    textures: u32,
 }
 impl DescriptorPool {
     pub(crate) fn new(owner: &Rc<VulkanDevice>, draws: u32, textures: u32) -> Result<Rc<Self>> {
-        if owner.is_poisoned() {
-            return Err(VulkanError::Poisoned);
-        }
-        if draws == 0 {
-            return Err(VulkanError::Invalid("no descriptors"));
-        }
-        let mut sizes = vec![
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(draws),
-        ];
-        if textures > 0 {
-            sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(textures),
-            );
-        }
-        let info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(draws)
-            .pool_sizes(&sizes);
-        let handle =
-            owner.check_vk(unsafe { owner.device().create_descriptor_pool(&info, None) })?;
+        let handle = owner.lease_descriptor_pool(draws, textures)?;
         Ok(Rc::new(Self {
             owner: owner.clone(),
             handle,
+            draws,
+            textures,
         }))
     }
     pub(crate) fn allocate(
@@ -643,10 +625,144 @@ impl DescriptorPool {
 }
 impl Drop for DescriptorPool {
     fn drop(&mut self) {
+        // Production record_pass retains this exact pool before using its
+        // sets in any command. VulkanSubmission destroys its retained
+        // resources only after actual fence proof; an uncertain command
+        // leaks/quarantines its command and resources instead. On graph
+        // setup failure no command referring to the pool will be issued.
         unsafe {
             self.owner
-                .device()
-                .destroy_descriptor_pool(self.handle, None)
+                .recycle_descriptor_pool(self.handle, self.draws, self.textures)
         };
+    }
+}
+
+#[cfg(test)]
+mod descriptor_pool_tests {
+    use super::*;
+    use crate::render::{
+        output_render_context::OutputRenderContext,
+        renderer::{Color, Renderer},
+        texture::PixelFormat,
+        vulkan_device::{MAX_IDLE_DESCRIPTOR_POOLS, MAX_IDLE_DESCRIPTOR_SLOTS},
+        vulkan_image::{VulkanTarget, VulkanTexture},
+        vulkan_renderer::VulkanRenderer,
+    };
+    use lawn_toolkit::base::geometry::{Rect, Size};
+
+    #[test]
+    fn actual_descriptor_pool_reuse_requires_retired_owner_and_fresh_bindings() {
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan software device");
+        let size = Size::new(4, 3);
+        let mut renderer = VulkanRenderer::new(device.clone()).unwrap();
+        renderer.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            native_content_rect: Rect::from(size),
+            ..Default::default()
+        });
+        let a = VulkanTarget::new(&device, size).unwrap();
+        let b = VulkanTarget::new(&device, size).unwrap();
+        let texture = |rgba: [u8; 4]| {
+            VulkanTexture::upload(
+                &device,
+                size,
+                &rgba.repeat(size.width as usize * size.height as usize),
+                size.width * 4,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap()
+        };
+        let red = texture([255, 0, 0, 255]);
+        let green = texture([0, 255, 0, 255]);
+        let blue = texture([0, 0, 255, 255]);
+        let draw =
+            |renderer: &mut VulkanRenderer, target: Rc<VulkanTarget>, texture: &VulkanTexture| {
+                assert!(renderer.begin_frame(target));
+                renderer.clear(Color {
+                    r: 0.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                });
+                renderer.draw_texture(texture, Rect::from(size), 1.);
+            };
+        draw(&mut renderer, a.clone(), red.as_ref());
+        let mut held = renderer.finish_frame().unwrap();
+        assert_eq!(device.descriptor_pool_activity(), (1, 0, 0, 0));
+        // Actual positive queue proof does not return the descriptor pool
+        // while its exact submission still owns the live command/sets.
+        held.wait_for_completion().unwrap();
+        assert_eq!(device.descriptor_pool_activity(), (1, 0, 0, 0));
+
+        draw(&mut renderer, b.clone(), green.as_ref());
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().pixel(2, 1),
+            0xff00ff00
+        );
+        assert_eq!(device.descriptor_pool_activity(), (2, 0, 1, 2));
+        drop(held);
+        assert_eq!(device.descriptor_pool_activity(), (2, 0, 2, 4));
+
+        // The third exact-capacity pass reuses one reset pool, but creates
+        // and writes fresh descriptors for different image/uniform buffers.
+        draw(&mut renderer, a, blue.as_ref());
+        let pixels = renderer.finish_frame_readback().unwrap();
+        assert_eq!(pixels.pixel(0, 0), 0xff0000ff);
+        assert_eq!(pixels.pixel(3, 2), 0xff0000ff);
+        assert_eq!(device.descriptor_pool_activity(), (2, 1, 2, 4));
+        assert_eq!(
+            device.queue_activity(),
+            (3, 3),
+            "no extra cache submission/wait"
+        );
+
+        // Idle storage is bounded across cancelled/unsubmitted graph
+        // allocations, and capacities are exact, not inferred from layout.
+        let small = (0..MAX_IDLE_DESCRIPTOR_POOLS + 3)
+            .map(|_| DescriptorPool::new(&device, 1, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(device.descriptor_pool_activity().1, 1);
+        assert_eq!(
+            device.descriptor_pool_activity().2,
+            2,
+            "live leases not cached"
+        );
+        drop(small);
+        assert_eq!(
+            device.descriptor_pool_activity().2,
+            MAX_IDLE_DESCRIPTOR_POOLS
+        );
+        assert_eq!(
+            device.descriptor_pool_activity().3,
+            MAX_IDLE_DESCRIPTOR_POOLS as u32
+        );
+
+        let cap = DescriptorPool::new(
+            &device,
+            MAX_IDLE_DESCRIPTOR_SLOTS / 2,
+            MAX_IDLE_DESCRIPTOR_SLOTS / 2,
+        )
+        .unwrap();
+        drop(cap);
+        assert_eq!(device.descriptor_pool_activity().2, 1);
+        assert_eq!(
+            device.descriptor_pool_activity().3,
+            MAX_IDLE_DESCRIPTOR_SLOTS
+        );
+        assert_eq!(
+            device.queue_activity(),
+            (3, 3),
+            "idle capacity management issues no GPU work"
+        );
+        // Controlled terminal invalidation, not a physical GPU-loss test.
+        // Only already-reset idle handles are dropped, never unknown owners.
+        device.poison();
+        assert_eq!(device.descriptor_pool_activity().2, 0);
+        assert_eq!(device.descriptor_pool_activity().3, 0);
+        assert!(matches!(
+            DescriptorPool::new(&device, 1, 1),
+            Err(VulkanError::Poisoned)
+        ));
     }
 }
