@@ -43,6 +43,7 @@ impl<'a> RuntimeBuilder<'a> {
     }
     pub fn build(self) -> io::Result<Runtime> {
         let d = self.dependencies;
+        d.options.validate_renderer()?;
         SessionRuntime::validate(&d)?;
         if d.options.no_drm {
             HeadlessShell::new(d).map(Runtime::Headless)
@@ -67,6 +68,9 @@ impl Deref for Runtime {
 impl Runtime {
     pub fn backend_name(&self) -> &'static str {
         match self {
+            Self::Headless(runtime) if runtime.headless.backend.has_render_hook() => {
+                "experimental Vulkan offscreen, no DRM"
+            }
             Self::Headless(_) => "no DRM",
             Self::Native(_) => "native DRM",
         }
@@ -106,6 +110,7 @@ impl Deref for NativeShell {
 }
 impl NativeShell {
     pub fn new(d: RuntimeDependencies<'_>) -> io::Result<Self> {
+        d.options.validate_renderer()?;
         if d.options.no_drm {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

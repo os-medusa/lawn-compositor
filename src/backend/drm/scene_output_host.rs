@@ -12,10 +12,15 @@ use crate::{
     compositor::sub_surface::SurfaceHierarchy,
     display::output_frame_binding::{OutputFrameBinding, OutputRenderColor},
     render::{
-        color_description::OutputColorMode, color_transform::ColorTransform,
-        egl_render_target::EglGbmTarget, egl_renderer::EglRenderer,
-        output_render_context::OutputRenderContext, presentation::PresentationSubmission,
-        renderer::Renderer,
+        color_description::OutputColorMode,
+        color_transform::ColorTransform,
+        egl_render_target::EglGbmTarget,
+        egl_renderer::EglRenderer,
+        gpu_timer::GpuMark,
+        output_render_context::OutputRenderContext,
+        presentation::PresentationSubmission,
+        renderer::{Renderer, TextureUploader},
+        sync_fence::SyncFence,
     },
     scene::{
         node::{DamageId, Node, NodeRef},
@@ -33,23 +38,100 @@ use std::{
     rc::Rc,
 };
 
-/// Source acquire-buffer target. Real production target is EGL on the
-/// existing GBM surface; an explicit target allows isolated renderer tests.
-pub trait CompositedTarget {
-    fn supports_hdr_output(&self, _renderer: &mut EglRenderer) -> bool {
+/// The existing output planner needs only the renderer's frame lifecycle
+/// in addition to the shared scene and CPU texture upload contracts. Native
+/// targets remain responsible for actually acquiring and submitting storage.
+/// A backend must reject failed or incomplete work, including secure content.
+pub trait NativeFrameRenderer: Renderer + TextureUploader + 'static {
+    fn frame_failed(&self) -> bool;
+    fn in_frame(&self) -> bool;
+    fn cancel_frame(&mut self);
+    fn invalidate_frame(&mut self);
+    fn tint_frame(&mut self, transform: ColorTransform);
+    /// Capture a draw-completion observation before a legacy target finishes.
+    /// A command-buffer backend can instead return its actual completion from
+    /// `CompositedTarget::finish_with_completion` after successful submission.
+    fn before_target_finish(&mut self) -> DrawCompletion;
+}
+
+/// Optional feedback for scheduler timing. This is not KMS presentation proof,
+/// nor is it a replacement for the primary plane's actual acquire fence.
+#[derive(Default)]
+pub struct DrawCompletion {
+    pub drawn_at: Option<crate::render::output_scheduler::Time>,
+    pub drawn_mark: GpuMark,
+    pub drawn_fence: SyncFence,
+}
+impl NativeFrameRenderer for EglRenderer {
+    fn frame_failed(&self) -> bool {
+        EglRenderer::frame_failed(self)
+    }
+    fn in_frame(&self) -> bool {
+        EglRenderer::in_frame(self)
+    }
+    fn cancel_frame(&mut self) {
+        EglRenderer::cancel_frame(self);
+    }
+    fn invalidate_frame(&mut self) {
+        EglRenderer::invalidate_frame(self);
+    }
+    fn tint_frame(&mut self, transform: ColorTransform) {
+        EglRenderer::tint_frame(self, transform);
+    }
+    fn before_target_finish(&mut self) -> DrawCompletion {
+        if self.marks_drawn() {
+            DrawCompletion {
+                drawn_mark: self.mark_drawn(),
+                ..Default::default()
+            }
+        } else {
+            DrawCompletion {
+                drawn_fence: self.create_release_fence(),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// One actual target submission result. Buffer storage remains owned by the
+/// existing KMS frame ledger; a swapped/submitted target is not necessarily
+/// a successful framebuffer acquisition or page flip.
+pub struct FrameFinish {
+    pub swapped: bool,
+    pub buffer: Option<CompositedBuffer>,
+    pub completion: DrawCompletion,
+}
+
+/// Source acquire-buffer target. Existing EGL/GBM and controlled renderer
+/// targets retain their original methods; another native backend supplies a
+/// typed target for its own renderer, never an EGL-compatible fake target.
+pub trait CompositedTarget<R: NativeFrameRenderer = EglRenderer> {
+    fn supports_hdr_output(&self, _renderer: &mut R) -> bool {
         false
     }
     fn capture_transition(
         &mut self,
-        _: &mut EglRenderer,
+        _: &mut R,
         _: OutputRenderContext,
-        _: &mut dyn FnMut(&mut EglRenderer),
+        _: &mut dyn FnMut(&mut R),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
         None
     }
-    fn begin(&mut self, renderer: &mut EglRenderer) -> bool;
+    fn begin(&mut self, renderer: &mut R) -> bool;
     /// Successful native swap is reported independently of BO acquisition.
-    fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>);
+    fn finish(&mut self, renderer: &mut R) -> (bool, Option<CompositedBuffer>);
+    /// A backend that records commands must override this when its timing
+    /// proof can only exist after submission. Its returned primary buffer must
+    /// carry the KMS acquire fence (or have proved actual GPU completion).
+    fn finish_with_completion(&mut self, renderer: &mut R) -> FrameFinish {
+        let completion = renderer.before_target_finish();
+        let (swapped, buffer) = self.finish(renderer);
+        FrameFinish {
+            swapped,
+            buffer,
+            completion,
+        }
+    }
 }
 pub struct GbmCompositedTarget<D: AsFd + 'static> {
     target: Rc<RefCell<EglGbmTarget<D>>>,
@@ -102,16 +184,29 @@ impl<D: AsFd + 'static> CompositedTarget for GbmCompositedTarget<D> {
 }
 
 /// Source callback boundaries, supplied by the initialized DisplayRuntime.
-#[derive(Default)]
-pub struct SceneDrawCallbacks {
+pub struct SceneDrawCallbacks<R: NativeFrameRenderer = EglRenderer> {
     pub producer_pending: Option<Rc<dyn Fn(Rect) -> bool>>,
-    pub produce_content: Option<Rc<dyn Fn(&mut SurfaceHierarchy, &mut EglRenderer)>>,
+    pub produce_content: Option<Rc<dyn Fn(&mut SurfaceHierarchy, &mut R)>>,
     pub capture_pending: Option<Rc<dyn Fn(&str) -> bool>>,
     pub scanout_planner: Option<Rc<dyn Fn(Size, usize, OutputRenderColor) -> OverlayPlan>>,
-    pub output_rendered: Option<Rc<dyn Fn(&mut EglRenderer)>>,
+    pub output_rendered: Option<Rc<dyn Fn(&mut R)>>,
     pub secure_content_settled: Option<Rc<dyn Fn(f64) -> bool>>,
     pub auth_ui_required: Option<Rc<dyn Fn() -> bool>>,
     pub cursor_tint: Option<Rc<dyn Fn(ColorTransform)>>,
+}
+impl<R: NativeFrameRenderer> Default for SceneDrawCallbacks<R> {
+    fn default() -> Self {
+        Self {
+            producer_pending: None,
+            produce_content: None,
+            capture_pending: None,
+            scanout_planner: None,
+            output_rendered: None,
+            secure_content_settled: None,
+            auth_ui_required: None,
+            cursor_tint: None,
+        }
+    }
 }
 #[derive(Default)]
 pub struct SceneDrawSettings {
@@ -121,13 +216,13 @@ pub struct SceneDrawSettings {
 /// the original setPrepareCallback/setRenderCallback sequence.
 pub type FrameBindingSlot = Rc<RefCell<Option<Rc<OutputFrameBinding>>>>;
 
-pub struct SceneOutputDrawHost {
-    renderer: Rc<RefCell<EglRenderer>>,
-    target: Box<dyn CompositedTarget>,
+pub struct SceneOutputDrawHost<R: NativeFrameRenderer = EglRenderer> {
+    renderer: Rc<RefCell<R>>,
+    target: Box<dyn CompositedTarget<R>>,
     scene: Rc<Scene>,
     binding: FrameBindingSlot,
     settings: Rc<SceneDrawSettings>,
-    callbacks: SceneDrawCallbacks,
+    callbacks: SceneDrawCallbacks<R>,
     composited_overlays: Vec<(DamageId, Rect)>,
     promoted: Vec<NodeRef>,
     composited_swapped: bool,
@@ -135,14 +230,14 @@ pub struct SceneOutputDrawHost {
     early_scanout_prepared: Option<u64>,
     force_full_after_direct: bool,
 }
-impl SceneOutputDrawHost {
-    pub fn new<T: CompositedTarget + 'static>(
-        renderer: Rc<RefCell<EglRenderer>>,
+impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
+    pub fn new<T: CompositedTarget<R> + 'static>(
+        renderer: Rc<RefCell<R>>,
         target: T,
         scene: Rc<Scene>,
         binding: FrameBindingSlot,
         settings: Rc<SceneDrawSettings>,
-        callbacks: SceneDrawCallbacks,
+        callbacks: SceneDrawCallbacks<R>,
     ) -> Self {
         Self {
             renderer,
@@ -164,15 +259,13 @@ impl SceneOutputDrawHost {
             node.with(|node| node.set_promoted_to_overlay(false));
         }
     }
-}
-impl OutputDrawHost for SceneOutputDrawHost {
-    fn begin_frame(&mut self, sample_time: i64) -> bool {
+    pub fn begin_frame(&mut self, sample_time: i64) -> bool {
         !matches!(
             self.plan_frame(sample_time),
             super::frame_plan::FramePlan::Idle
         )
     }
-    fn plan_frame(&mut self, sample_time: i64) -> super::frame_plan::FramePlan {
+    pub fn plan_frame(&mut self, sample_time: i64) -> super::frame_plan::FramePlan {
         let Some(binding) = self.binding.borrow().clone() else {
             return super::frame_plan::FramePlan::Idle;
         };
@@ -190,13 +283,13 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 .is_some_and(|pending| pending(&model.name)),
         )
     }
-    fn dispatch_callbacks_only(&mut self, _sample_time: i64) -> bool {
+    pub fn dispatch_callbacks_only(&mut self, _sample_time: i64) -> bool {
         self.binding
             .borrow()
             .as_ref()
             .is_some_and(|binding| binding.dispatch_callbacks_only().is_ok())
     }
-    fn render_attempt(
+    pub fn render_attempt(
         &mut self,
         req: DrawRequest,
         prepared: &mut bool,
@@ -369,8 +462,7 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 }
             }
             let mut storage = None;
-            let mut drawn_mark = Default::default();
-            let mut drawn_fence = Default::default();
+            let mut completion = DrawCompletion::default();
             if direct {
                 binding.stage_direct_scanout(&self.scene, renderer.state().output_context());
                 renderer.cancel_frame();
@@ -422,18 +514,14 @@ impl OutputDrawHost for SceneOutputDrawHost {
                 if blended {
                     renderer.tint_frame(tint);
                 }
-                if renderer.marks_drawn() {
-                    drawn_mark = renderer.mark_drawn();
-                } else {
-                    drawn_fence = renderer.create_release_fence();
-                }
-                let (swapped, acquired) = self.target.finish(&mut renderer);
-                self.composited_swapped = swapped;
-                if swapped {
+                let finished = self.target.finish_with_completion(&mut renderer);
+                completion = finished.completion;
+                self.composited_swapped = finished.swapped;
+                if finished.swapped {
                     self.composited_overlays = overlays;
                     self.force_full_after_direct = false;
                 }
-                let acquired = acquired?;
+                let acquired = finished.buffer?;
                 let mut primary = acquired.primary;
                 if let Some(previous) = planes.first() {
                     primary.plane_id = previous.plane_id;
@@ -454,9 +542,9 @@ impl OutputDrawHost for SceneOutputDrawHost {
                     .take()
                     .unwrap_or_default(),
                 composited: storage,
-                drawn_at: None,
-                drawn_mark,
-                drawn_fence,
+                drawn_at: completion.drawn_at,
+                drawn_mark: completion.drawn_mark,
+                drawn_fence: completion.drawn_fence,
                 secure_content: self
                     .callbacks
                     .secure_content_settled
@@ -472,30 +560,27 @@ impl OutputDrawHost for SceneOutputDrawHost {
         renderer.state_mut().frame_period = 0.;
         result
     }
-    fn presentation_submitted(&mut self, submission: &PresentationSubmission) {
+    pub fn presentation_submitted(&mut self, submission: &PresentationSubmission) {
         if let Some(binding) = self.binding.borrow().clone() {
             let _ = binding.presentation_submitted(submission);
         }
     }
-    fn can_replace_composited_target(&self) -> bool {
-        true
-    }
-    fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
+    pub fn replace_target(&mut self, target: Box<dyn CompositedTarget<R>>) {
         self.target = target;
         self.composited_overlays.clear();
         self.force_full_after_direct = true;
     }
-    fn set_reference_white(&mut self, reference_white: i32) {
+    pub fn set_reference_white(&mut self, reference_white: i32) {
         let mut color = self.settings.color.get();
         color.reference_white = reference_white as f32;
         self.settings.color.set(color);
     }
-    fn take_composited_swap(&mut self) -> bool {
+    pub fn take_composited_swap(&mut self) -> bool {
         std::mem::take(&mut self.composited_swapped)
     }
-    fn capture_transition(
+    pub fn capture_transition(
         &mut self,
-        paint: &mut dyn FnMut(&mut EglRenderer),
+        paint: &mut dyn FnMut(&mut R),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
         let binding = self.binding.borrow().clone()?;
         let model = binding.model();
@@ -513,14 +598,63 @@ impl OutputDrawHost for SceneOutputDrawHost {
         let mut renderer = self.renderer.try_borrow_mut().ok()?;
         self.target.capture_transition(&mut renderer, output, paint)
     }
-    fn take_renderer_begin(&mut self) -> bool {
+    pub fn take_renderer_begin(&mut self) -> bool {
         std::mem::take(&mut self.renderer_began)
     }
-    fn finish_attempt(&mut self) {
+    pub fn finish_attempt(&mut self) {
         self.clear_promotions();
     }
 }
-impl Drop for SceneOutputDrawHost {
+// The legacy grouped configuration and desk-transition contracts still
+// accept the concrete EGL target. Keep those methods at this thin adapter;
+// the shared host above has no EGL-specific scene or planning decision.
+impl OutputDrawHost for SceneOutputDrawHost<EglRenderer> {
+    fn begin_frame(&mut self, sample_time: i64) -> bool {
+        SceneOutputDrawHost::begin_frame(self, sample_time)
+    }
+    fn plan_frame(&mut self, sample_time: i64) -> super::frame_plan::FramePlan {
+        SceneOutputDrawHost::plan_frame(self, sample_time)
+    }
+    fn dispatch_callbacks_only(&mut self, sample_time: i64) -> bool {
+        SceneOutputDrawHost::dispatch_callbacks_only(self, sample_time)
+    }
+    fn render_attempt(
+        &mut self,
+        req: DrawRequest,
+        prepared: &mut bool,
+        controller: &mut ScanoutController,
+    ) -> Option<PreparedFrame> {
+        SceneOutputDrawHost::render_attempt(self, req, prepared, controller)
+    }
+    fn presentation_submitted(&mut self, submission: &PresentationSubmission) {
+        SceneOutputDrawHost::presentation_submitted(self, submission);
+    }
+    fn can_replace_composited_target(&self) -> bool {
+        true
+    }
+    fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
+        self.replace_target(target);
+    }
+    fn set_reference_white(&mut self, reference_white: i32) {
+        SceneOutputDrawHost::set_reference_white(self, reference_white);
+    }
+    fn take_composited_swap(&mut self) -> bool {
+        SceneOutputDrawHost::take_composited_swap(self)
+    }
+    fn capture_transition(
+        &mut self,
+        paint: &mut dyn FnMut(&mut EglRenderer),
+    ) -> Option<Box<dyn crate::render::texture::Texture>> {
+        SceneOutputDrawHost::capture_transition(self, paint)
+    }
+    fn take_renderer_begin(&mut self) -> bool {
+        SceneOutputDrawHost::take_renderer_begin(self)
+    }
+    fn finish_attempt(&mut self) {
+        SceneOutputDrawHost::finish_attempt(self);
+    }
+}
+impl<R: NativeFrameRenderer> Drop for SceneOutputDrawHost<R> {
     fn drop(&mut self) {
         self.clear_promotions();
     }

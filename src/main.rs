@@ -107,6 +107,9 @@ fn run() -> io::Result<i32> {
     let options = CompositorOptions::parse(&args, true)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid compositor options"))?;
     let ready = adopt_ready_fd(options.ready_fd);
+    // Unsupported renderer requests fail before bus/session/device ownership
+    // or the Wayland listener, and the inherited ready fd is simply closed.
+    options.validate_renderer()?;
     let signal = match create_signal_fd() {
         Ok(fd) => Some(Rc::new(fd)),
         Err(error) => {

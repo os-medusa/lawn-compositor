@@ -16,7 +16,12 @@ path = "src/lib.rs"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
+[features]
+# Experimental renderer code only; existing EGL/GLES startup remains default.
+vulkan = ["dep:ash", "smithay/backend_vulkan"]
+
 [dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["loaded"], optional = true }
 lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false, features = ["dbus", "native-locale"] }
 libc = "=0.2.192"
 # Smithay 0.7.1 locks x11rb 0.13.2; XFixes is required for selection ownership.

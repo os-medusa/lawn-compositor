@@ -7,11 +7,21 @@ use lawn_toolkit::base::{
     logging::{LogCategory, LogLevel},
     strings::{to_double, to_number},
 };
+/// Explicit render backend request. The established GLES path remains the
+/// default; an unavailable opt-in must never silently acquire another backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererBackend {
+    #[default]
+    Gles,
+    Vulkan,
+}
+
 #[derive(Clone, Debug)]
 pub struct CompositorOptions {
     pub socket_name: String,
     pub drm_device: String,
     pub no_drm: bool,
+    pub renderer: RendererBackend,
     pub headless_outputs: i32,
     pub wm_demo: bool,
     pub wm_demo_script: bool,
@@ -55,6 +65,12 @@ impl CompositorOptions {
             "Run the Wayland server only, without acquiring a display.",
             "",
             "",
+        );
+        add(
+            "renderer",
+            "Render backend: gles (default), vulkan (experimental offscreen; requires --no-drm and Vulkan build).",
+            "backend",
+            "gles",
         );
         add(
             "headless-outputs",
@@ -197,6 +213,11 @@ impl CompositorOptions {
             ready_fd = fd;
         }
         let no_drm = parser.is_set("no-drm");
+        let renderer = match parser.value("renderer") {
+            "gles" => RendererBackend::Gles,
+            "vulkan" => RendererBackend::Vulkan,
+            _ => return invalid("Invalid --renderer; expected gles or vulkan"),
+        };
         let headless_outputs = if no_drm {
             let Some(count) = to_number::<i32>(parser.value("headless-outputs"), 10)
                 .filter(|count| (1..=16).contains(count))
@@ -214,6 +235,7 @@ impl CompositorOptions {
             socket_name: value("socket"),
             drm_device: value("drm-device"),
             no_drm,
+            renderer,
             headless_outputs,
             wm_demo: is_set("wm-demo"),
             wm_demo_script: is_set("wm-demo-script"),
@@ -233,6 +255,33 @@ impl CompositorOptions {
             xwayland_ready_file: value("xwayland-ready-file"),
             log_rules: value("log-rules"),
         })
+    }
+    /// Admission before a compositor runtime, native seat or listener exists.
+    /// The offscreen milestone must not advertise or acquire native DRM.
+    pub fn validate_renderer(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        if self.renderer != RendererBackend::Vulkan {
+            return Ok(());
+        }
+        if !self.no_drm {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Native DRM Vulkan rendering is not yet available; use --renderer=gles, or --no-drm --renderer=vulkan for offscreen qualification",
+            ));
+        }
+        if self.login {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Experimental offscreen Vulkan rendering cannot present a secure login screen",
+            ));
+        }
+        if !cfg!(feature = "vulkan") {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Vulkan renderer was not compiled; rebuild with --features vulkan",
+            ));
+        }
+        Ok(())
     }
     pub fn demo_enabled(&self) -> bool {
         self.wm_demo || self.wm_demo_script

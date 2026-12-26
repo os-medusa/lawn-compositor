@@ -34,3 +34,19 @@ pub mod shaders;
 pub mod shape_mask;
 pub mod sync_fence;
 pub mod texture;
+
+#[cfg(feature = "vulkan")]
+pub mod vulkan_device;
+#[cfg(feature = "vulkan")]
+pub mod vulkan_image;
+#[cfg(feature = "vulkan")]
+mod vulkan_pipeline;
+#[cfg(feature = "vulkan")]
+pub mod vulkan_renderer;
+#[cfg(feature = "vulkan")]
+mod vulkan_shaders;
+
+#[cfg(feature = "vulkan")]
+pub mod vulkan_dmabuf;
+#[cfg(feature = "vulkan")]
+pub mod vulkan_sync_fd;

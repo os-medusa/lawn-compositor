@@ -68,6 +68,8 @@ struct State {
     closed: Vec<u32>,
     xdg_serials: Vec<u32>,
     popup_bounds: Vec<(i32, i32, i32, i32)>,
+    #[cfg(feature = "vulkan")]
+    frames: usize,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
@@ -606,4 +608,153 @@ fn exclusive_layer_keyboard_is_lent_and_released_on_committed_policy() {
     go.send(()).unwrap();
     assert_eq!(f.recv(&rx), 4);
     client.join().unwrap();
+}
+
+#[cfg(feature = "vulkan")]
+impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_callback::WlCallback,
+        event: wayland_client::protocol::wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            wayland_client::protocol::wl_callback::Event::Done { .. }
+        ) {
+            state.frames += 1;
+        }
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a real Vulkan ICD; software Vulkan qualification lane"]
+fn actual_headless_vulkan_layer_client_frame_callback() {
+    use lawn_compositor::{
+        core::{
+            compositor_options::CompositorOptions,
+            headless_shell::{HeadlessShell, HeadlessShellDependencies},
+        },
+        input::input_method_settings::InputMethodSettings,
+    };
+    let main = MainLoop::new().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "lawn-vulkan-wire-{}",
+        lawn_toolkit::base::uuid::Uuid::generate()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let options =
+        CompositorOptions::parse(&["lawn-compositor", "--no-drm", "--renderer=vulkan"], false)
+            .unwrap();
+    let shell = HeadlessShell::new(HeadlessShellDependencies {
+        options: &options,
+        event_loop: main.event_loop(),
+        input_method_settings: Rc::new(InputMethodSettings::new(
+            Some(dir.join("compositor.conf")),
+            vec![dir.clone()],
+        )),
+        secure_settings: &dir.join("services.conf"),
+        compositor_settings: &dir.join("compositor.conf"),
+        shell_settings: &dir.join("shell.conf"),
+        appearance_bus: None,
+        dependency_bindir: &dir,
+        portal_backend: &dir.join("portal"),
+        instance: "vulkan-headless-layer-fixture",
+        persistent_keys: &[],
+    })
+    .unwrap();
+    assert!(shell.headless.backend.has_render_hook());
+    let server = &shell.wayland.server;
+    server.start_on(main.event_loop()).unwrap();
+    let (accepted, peer) = UnixStream::pair().unwrap();
+    server.insert_client(accepted).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (go, stop) = mpsc::channel();
+    let child = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let qh = q.handle();
+        let mut state = State::default();
+        let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let output: wl_output::WlOutput = globals.bind(&qh, 4..=4, ()).unwrap();
+        let surface = co.create_surface(&qh, ());
+        let role = ls.get_layer_surface(
+            &surface,
+            Some(&output),
+            shell::Layer::Top,
+            "vulkan-fixture".into(),
+            &qh,
+            (),
+        );
+        role.set_size(64, 32);
+        role.set_anchor(layer::Anchor::Top | layer::Anchor::Left);
+        role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        let (_, serial, w, h) = state.configs.pop().unwrap();
+        assert_eq!((w, h), (64, 32));
+        role.ack_configure(serial);
+        let fd = rustix::fs::memfd_create("vulkan-layer-fixture", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let pixels = [0u8, 255, 0, 255].repeat(64 * 32);
+        rustix::fs::ftruncate(&fd, pixels.len() as u64).unwrap();
+        assert_eq!(rustix::io::pwrite(&fd, &pixels, 0).unwrap(), pixels.len());
+        let pool = shm.create_pool(fd.as_fd(), pixels.len() as i32, &qh, ());
+        let buffer = pool.create_buffer(0, 64, 32, 64 * 4, wl_shm::Format::Argb8888, &qh, ());
+        pool.destroy();
+        let _frame = surface.frame(&qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, 64, 32);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        while state.frames == 0 {
+            q.blocking_dispatch(&mut state).unwrap();
+        }
+        tx.send(state.frames).unwrap();
+        stop.recv().unwrap();
+        role.destroy();
+        surface.destroy();
+        q.roundtrip(&mut state).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let count = loop {
+        match rx.try_recv() {
+            Ok(count) => break count,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                panic!("Vulkan layer client disconnected before GPU frame completion")
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real Vulkan headless frame callback deadline"
+        );
+        main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(count, 1);
+    assert!(
+        shell
+            .windows
+            .windows()
+            .iter()
+            .any(|w| w.role() == WindowRole::Layer)
+    );
+    go.send(()).unwrap();
+    while !child.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "Vulkan layer client teardown deadline"
+        );
+        main.event_loop().dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    child.join().unwrap();
+    shell.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

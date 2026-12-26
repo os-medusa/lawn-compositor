@@ -24,6 +24,7 @@ impl Deref for HeadlessShell {
 }
 impl HeadlessShell {
     pub fn new(d: HeadlessShellDependencies<'_>) -> io::Result<Self> {
+        d.options.validate_renderer()?;
         if !d.options.no_drm {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -48,6 +49,20 @@ impl HeadlessShell {
             d.instance,
             d.persistent_keys,
         )?;
+        #[cfg(feature = "vulkan")]
+        if d.options.renderer == super::compositor_options::RendererBackend::Vulkan {
+            let renderer = crate::backend::headless::vulkan_headless::VulkanHeadless::new(
+                common.compositor.clone(),
+                common.scene.clone(),
+                common.session.clone(),
+                &headless.outputs,
+            )?;
+            headless
+                .backend
+                .install_render_hook(std::rc::Rc::new(move |generation| {
+                    renderer.render(generation)
+                }))?;
+        }
         Ok(Self { headless, common })
     }
     pub fn listen_and_start(&self) -> io::Result<()> {

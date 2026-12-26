@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use lawn_compositor::core::{
-    compositor_options::CompositorOptions,
+    compositor_options::{CompositorOptions, RendererBackend},
     logging::{self, LogLevel},
 };
 use std::os::fd::{AsFd, AsRawFd};
@@ -17,6 +17,7 @@ fn source_defaults_and_optional_xwayland() {
     let o = parse(&[]).unwrap();
     assert!(o.socket_name.is_empty());
     assert!(!o.no_drm);
+    assert_eq!(o.renderer, RendererBackend::Gles);
     assert_eq!(o.headless_outputs, 1);
     assert_eq!(o.ready_fd, -1);
     assert_eq!(o.scale.numerator(), 120);
@@ -81,6 +82,7 @@ fn source_rejects_invalid_options() {
         &["--ready-fd", "2"],
         &["--ready-fd", "x"],
         &["--animation-duration-scale", "0"],
+        &["--renderer", "auto"],
     ] {
         assert!(parse(args).is_none());
     }
@@ -131,4 +133,33 @@ fn source_logging_categories_and_rules() {
     });
     toolkit_log::set_handler(None);
     assert_eq!(*lines.lock().unwrap(), ["cutefish.wayland: started 3"]);
+}
+
+#[test]
+fn explicit_renderer_admission_does_not_silently_select_another_backend() {
+    let gles = parse(&["--renderer=gles"]).unwrap();
+    assert_eq!(gles.renderer, RendererBackend::Gles);
+    assert!(gles.validate_renderer().is_ok());
+    let native = parse(&["--renderer=vulkan"]).unwrap();
+    assert_eq!(native.renderer, RendererBackend::Vulkan);
+    assert!(
+        native
+            .validate_renderer()
+            .unwrap_err()
+            .to_string()
+            .contains("Native DRM")
+    );
+    let login = parse(&["--no-drm", "--renderer=vulkan", "--login"]).unwrap();
+    assert!(
+        login
+            .validate_renderer()
+            .unwrap_err()
+            .to_string()
+            .contains("secure login")
+    );
+    let offscreen = parse(&["--no-drm", "--renderer=vulkan"]).unwrap();
+    assert_eq!(
+        offscreen.validate_renderer().is_ok(),
+        cfg!(feature = "vulkan")
+    );
 }
