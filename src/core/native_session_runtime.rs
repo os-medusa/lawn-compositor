@@ -293,11 +293,25 @@ impl NativeSessionRuntime {
                     }
                 });
             let weak = Rc::downgrade(self);
-            let hdr_head = Rc::downgrade(&head);
+            let event_head = Rc::downgrade(&head);
             let boost = head.output.runtime.events().connect(move |event| {
                 let Some(this) = weak.upgrade() else { return };
                 match event {
-                    OutputFrameEvent::DeadlinePressure(pressured) => {
+                    OutputFrameEvent::DeadlinePressure(pressured)
+                        if !this.is_stopped()
+                            && this.topology_epoch.get() == topology
+                            && this.secure_bound_topology.get() == Some(topology)
+                            && event_head.upgrade().is_some_and(|head| {
+                                this.outputs
+                                    .heads()
+                                    .get(source)
+                                    .is_some_and(|current| Rc::ptr_eq(current, &head))
+                            }) =>
+                    {
+                        // Invalidation clears pressure before asynchronous
+                        // reprobe retires the old subscriptions. Only the
+                        // exact established head/index can contribute fresh
+                        // pressure after that boundary.
                         if let Some(boost) = this.boost.upgrade() {
                             boost.observe_deadline_pressure(source as u64, pressured);
                         }
@@ -310,7 +324,7 @@ impl NativeSessionRuntime {
                         // The existing head may still emit failures while
                         // reprobe is pending. Its subscription belongs to
                         // the old binding, not to a newly invalidated epoch.
-                        this.hdr_render_failed.emit((topology, hdr_head.clone()));
+                        this.hdr_render_failed.emit((topology, event_head.clone()));
                     }
                     OutputFrameEvent::Discarded { .. }
                         if this.context.session.auth_ui_presented()

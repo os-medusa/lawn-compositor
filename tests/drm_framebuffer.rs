@@ -5435,6 +5435,224 @@ fn source_secure_scanout_session_observer_requires_new_unlock_presentation() {
 }
 
 #[test]
+fn native_deadline_pressure_requires_current_bound_topology() {
+    use lawn_compositor::{
+        backend::drm::{
+            amdgpu_boost::AmdgpuBoost, drm_output_discovery::NativeOutputConfig,
+            gpu_boost_policy::GpuBoostPolicy, scene_output_host::SceneDrawSettings,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        core::native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
+        display::{
+            display_manager::DisplayManager,
+            native_initial_outputs::{NativeBoundHead, NativeInitialOutputs, NativeOutputDevice},
+            native_scene_output::SceneOutputBinding,
+            output_frame_binding::{FrameTokens, OutputFrameBinding},
+        },
+        input::{input_manager::InputManager, seat::Seat},
+        scene::scene::Scene,
+        session::{session_controller::SessionController, session_state::SessionState},
+        wm::window_manager::WindowManager,
+    };
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    // A controlled renderer completion and clock, actual common runtime,
+    // scheduler, recording-KMS commit/cookie and source-event dispatch.
+    // The test's AmdgpuBoost worker records booleans only, never talks to
+    // a device, sysfs or a real GPU frequency setter.
+    struct CostHost {
+        draw: DrawHost,
+        clock: Rc<Cell<i64>>,
+    }
+    impl OutputDrawHost for CostHost {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            self.draw.drawn_at = Some(self.clock.get() + 10 * MILLISECOND);
+            self.draw.render_attempt(req, prepared, controller)
+        }
+    }
+    let f = OutputFixture::new(true, true);
+    let ev = f.main.event_loop().clone();
+    let clock = f.now.clone();
+    let output = DrmOutputRuntime::new(
+        f.driver,
+        CostHost {
+            draw: f.host,
+            clock: clock.clone(),
+        },
+        ev.clone(),
+    );
+    let scene = Rc::new(Scene::default());
+    let compositor = SurfaceDispatcher::with_surface_container(ev.clone(), scene.root());
+    let binding = OutputFrameBinding::new(
+        compositor.clone(),
+        &output,
+        Output {
+            name: "DP-1".into(),
+            display_id: "pressure-head".into(),
+            pixel_size: SIZE,
+            ..Default::default()
+        },
+        Rc::new(FrameTokens::default()),
+        false,
+    )
+    .unwrap();
+    let outputs = Rc::new(NativeInitialOutputs::new(vec![NativeBoundHead {
+        config: RefCell::new(NativeOutputConfig {
+            scanout: commit_config(),
+            primary_plane_id: PRIMARY,
+            mode: native_test_mode(),
+            modes: vec![native_test_mode()],
+            name: "DP-1".into(),
+            edid: vec![],
+            port_path: "DP-1".into(),
+            physical_size_mm: SIZE,
+            subpixel: drm::control::connector::SubPixel::HorizontalRgb,
+            plane_properties: plane_props(true),
+            allow_hdr: false,
+        }),
+        carried_frame: RefCell::new(None),
+        device: NativeOutputDevice {
+            key: "recording-kms".into(),
+            path: "/dev/dri/recording-kms".into(),
+            driver: "fixture".into(),
+            foreign_renderer: false,
+            format: XRGB,
+        },
+        output: SceneOutputBinding {
+            runtime: output.clone(),
+            binding,
+            settings: Rc::new(SceneDrawSettings::default()),
+            native_hdr: None,
+        },
+        cursor_sink: Rc::new(output.clone()),
+    }]));
+    let head = outputs.heads().remove(0);
+    let (set, calls) = mpsc::channel();
+    let boost = AmdgpuBoost::new(&ev, move |peak| {
+        let _ = set.send(peak);
+    })
+    .unwrap();
+    let seat = Seat::new();
+    let owner = NativeSessionRuntime::attach(
+        outputs,
+        NativeSessionContext {
+            seat: Rc::new(ControlledNativeSeat::new()),
+            session: SessionController::new(None, None, SessionState::Active),
+            manager: Rc::new(DisplayManager::default()),
+            compositor: compositor.clone(),
+            scene,
+            window_manager: WindowManager::new(compositor.clone(), ev.clone(), Some(seat.clone())),
+            input: InputManager::new(seat, compositor, ev.clone()),
+            input_backend: None,
+            scene_sync: None,
+        },
+        Some(&boost),
+    );
+    boost.set_performance_profile(true);
+    let pressure = Rc::new(Cell::new(0usize));
+    let _source = output.events().connect({
+        let pressure = pressure.clone();
+        move |event| {
+            if matches!(event, OutputFrameEvent::DeadlinePressure(true)) {
+                pressure.set(pressure.get() + 1);
+            }
+        }
+    });
+
+    let flip = |frame: u64, stamp: i64| {
+        let token = output
+            .inspect(|driver| driver.token_for_frame(frame).unwrap())
+            .unwrap();
+        clock.set(stamp);
+        let mut bytes = Vec::new();
+        bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+        bytes.extend(32u32.to_ne_bytes());
+        bytes.extend(token.to_ne_bytes());
+        for value in [
+            (stamp / NS_SECOND) as u32,
+            ((stamp % NS_SECOND) / 1000) as u32,
+            frame as u32,
+            CRTC,
+        ] {
+            bytes.extend(value.to_ne_bytes());
+        }
+        f.writer.send(&bytes).unwrap();
+        ev.dispatch().unwrap();
+        assert!(
+            output
+                .inspect(|driver| driver.token_for_frame(frame).is_none())
+                .unwrap()
+        );
+    };
+    assert!(output.enable().unwrap());
+    flip(1, 10 * MILLISECOND);
+    assert_eq!(pressure.get(), 0);
+    let miss = || {
+        let before = commits(&f.device).len();
+        let seen = pressure.get();
+        output.schedule_scene_change(true);
+        // Exact native scheduler deadline, driven through its existing
+        // wake timer while the injected monotonic clock is held there.
+        clock.set(output.wakeup_armed().unwrap());
+        let limit = Instant::now() + Duration::from_secs(1);
+        while commits(&f.device).len() == before {
+            ev.dispatch().unwrap();
+            if commits(&f.device).len() == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(Instant::now() < limit);
+        }
+        assert_eq!(commits(&f.device).len(), before + 1);
+        let (frame, stamp) = output
+            .inspect(|driver| {
+                (
+                    driver.frames().pending_frame().unwrap(),
+                    driver.scheduler().frame_time() + 2 * driver.scheduler().period(),
+                )
+            })
+            .unwrap();
+        flip(frame, stamp);
+        assert_eq!(pressure.get(), seen + 1, "real measured source miss");
+    };
+
+    let epoch = owner.topology_epoch();
+    owner.invalidate_outputs();
+    assert_ne!(owner.topology_epoch(), epoch);
+    assert!(Rc::ptr_eq(&owner.outputs.heads()[0], &head));
+    let stale = Instant::now();
+    for _ in 0..GpuBoostPolicy::MIN_PRESSURE_SAMPLES {
+        miss();
+    }
+    assert!(
+        stale.elapsed() < GpuBoostPolicy::STREAK_GAP,
+        "unbound source samples must be close enough to attempt a policy streak"
+    );
+    assert_eq!(
+        calls.recv_timeout(Duration::from_millis(30)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "unbound old-route pressure must never reach the boost worker"
+    );
+
+    // The same retained head now has a newly established binding. Actual
+    // three fresh measured misses still reach the controlled recorder.
+    owner.rebind_head_subscriptions();
+    for _ in 0..GpuBoostPolicy::MIN_PRESSURE_SAMPLES {
+        miss();
+    }
+    assert_eq!(calls.recv_timeout(Duration::from_secs(1)), Ok(true));
+    boost.set_performance_profile(false);
+    assert_eq!(calls.recv_timeout(Duration::from_secs(1)), Ok(false));
+}
+
+#[test]
 fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark_route() {
     use lawn_compositor::{
         backend::drm::{
