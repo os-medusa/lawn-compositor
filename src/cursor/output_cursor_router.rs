@@ -67,12 +67,16 @@ impl State {
             .get(index)
             .and_then(Target::sink)
             .is_some_and(|sink| {
-                sink.set_cursor_image(CursorImage {
+                let accepted = sink.set_cursor_image(CursorImage {
                     pixels: &self.pixels,
                     size: self.image_size,
                     stride: self.image_stride,
                     hotspot: self.hotspot,
-                })
+                });
+                // The actual image update may have failed while the old
+                // native plane could still be visible. In that case keep
+                // software suppressed, not a claim of successful upload.
+                accepted || sink.hardware_cursor_active() == Some(true)
             })
     }
     fn hide_targets(&mut self) {
@@ -98,6 +102,17 @@ impl State {
                 .filter(|index| self.upload(*index))
                 .collect();
         }
+        // A deferred native update can fail after the synchronous
+        // upload succeeded. Drop only positively inactive exceptional
+        // sinks; healthy sinks with no independent report retain the
+        // existing accepted upload routing.
+        let outputs = &self.targets;
+        self.active_targets.retain(|&index| {
+            outputs
+                .get(index)
+                .and_then(Target::sink)
+                .is_some_and(|sink| sink.hardware_cursor_active() != Some(false))
+        });
         for &index in &self.active_targets {
             let target = &self.targets[index];
             if let Some(sink) = target.sink() {
@@ -136,7 +151,13 @@ impl OutputCursorRouter {
             .active_targets
             .iter()
             .copied()
-            .find(|i| state.targets.get(*i).and_then(Target::sink).is_some())
+            .find(|i| {
+                state
+                    .targets
+                    .get(*i)
+                    .and_then(Target::sink)
+                    .is_some_and(|sink| sink.hardware_cursor_active() != Some(false))
+            })
             .and_then(|i| i32::try_from(i).ok())
             .unwrap_or(-1)
     }
@@ -174,12 +195,13 @@ impl CursorSink for OutputCursorRouter {
             targets.push(0);
         }
         state.position_targets = targets;
-        let uploaded: Vec<_> = state
+        let mut uploaded: Vec<_> = state
             .position_targets
             .iter()
             .copied()
             .filter(|index| state.upload(*index))
             .collect();
+        let mut retained = Vec::new();
         for index in state
             .active_targets
             .iter()
@@ -188,8 +210,17 @@ impl CursorSink for OutputCursorRouter {
         {
             if let Some(sink) = state.targets.get(index).and_then(Target::sink) {
                 sink.hide_cursor();
+                // Invalid/unsupported new image may require hiding the
+                // prior native cursor. If that hide itself was rejected,
+                // a still-current target is not ready for software.
+                if state.position_targets.contains(&index)
+                    && sink.hardware_cursor_active() == Some(true)
+                {
+                    retained.push(index);
+                }
             }
         }
+        uploaded.extend(retained);
         state.active_targets = uploaded;
         !state.active_targets.is_empty()
     }

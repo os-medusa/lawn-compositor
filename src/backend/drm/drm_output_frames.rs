@@ -178,6 +178,9 @@ pub enum OutputFrameEvent {
     /// an earlier pressure streak. Ordinary frames emit no extra event.
     DeadlinePressure(bool),
     HdrRenderFailed,
+    /// The old hardware cursor is positively hidden/dark after a terminal
+    /// failure. Notify the exact live router only after driver borrows end.
+    CursorFallbackReady,
 }
 /// Source prepared configuration owns the exact native mode property blob
 /// independently from the previous scanout route. Dropping a failed test
@@ -657,6 +660,7 @@ impl DrmOutputFrames {
         }
     }
     pub fn take_events(&mut self) -> Vec<OutputFrameEvent> {
+        self.sync_cursor_fallback();
         std::mem::take(&mut self.events)
     }
     pub fn scheduler(&self) -> &OutputScheduler {
@@ -1131,7 +1135,9 @@ impl DrmOutputFrames {
         // contain the fixed CRTC property on writable routes. The caller
         // reaches adoption only for an acknowledged real commit.
         self.acknowledge_fixed_refresh();
-        if !self.enabled || self.blanked || self.hdr_active() {
+        if !self.enabled {
+            self.confirm_cursor_route_dark();
+        } else if self.blanked || self.hdr_active() {
             self.hide_cursor();
         }
         if !self.enabled {
@@ -1229,7 +1235,12 @@ impl DrmOutputFrames {
     /// controller before the first modeset.
     pub fn install_cursor(&mut self, cursor: Option<DrmCursor>) {
         if let Some(old) = self.cursor.take() {
-            old.borrow_mut().hide();
+            let hidden = old.borrow_mut().hide();
+            if !hidden {
+                // Never replace a still possible native plane owner.
+                self.cursor = Some(old);
+                return;
+            }
         }
         self.cursor = cursor.map(|cursor| Rc::new(RefCell::new(cursor)));
         self.controller.set_hardware_cursor(self.cursor.is_some());
@@ -1249,16 +1260,48 @@ impl DrmOutputFrames {
         if self.hdr_active() {
             return false;
         }
-        self.cursor.as_ref().is_some_and(|cursor| {
+        let accepted = self.cursor.as_ref().is_some_and(|cursor| {
             cursor.try_borrow_mut().is_ok_and(|mut cursor| {
                 cursor.set_image(image.pixels, image.size, image.stride, image.hotspot)
             })
-        })
+        });
+        self.sync_cursor_fallback();
+        accepted
+    }
+    pub(crate) fn cursor_fallback_active(&self) -> Option<bool> {
+        self.cursor.as_ref()?.try_borrow().ok()?.fallback_active()
+    }
+    fn sync_cursor_fallback(&mut self) {
+        if let Some(cursor) = &self.cursor
+            && let Ok(mut cursor) = cursor.try_borrow_mut()
+        {
+            // Only a positively hidden/dark failed owner allows existing
+            // modeset cleanup to clear its old cursor plane. A healthy
+            // temporarily blocked owner may resume after a proved new
+            // upload, while permanent upload failure stays disabled.
+            self.controller
+                .set_hardware_cursor(!cursor.fallback_disabled());
+            if cursor.take_fallback_ready() {
+                self.events.push(OutputFrameEvent::CursorFallbackReady);
+            }
+        }
+    }
+    fn confirm_cursor_route_dark(&mut self) {
+        if let Some(cursor) = &self.cursor {
+            let mut cursor = cursor.borrow_mut();
+            // Preserve the source's legacy hide attempt on a confirmed
+            // disable. If the ioctl rejects an already-dark route, its
+            // successful KMS retirement still establishes invisibility.
+            cursor.hide();
+            cursor.confirm_route_dark();
+        }
+        self.sync_cursor_fallback();
     }
     pub fn hide_cursor(&mut self) {
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().hide();
         }
+        self.sync_cursor_fallback();
     }
     pub fn move_cursor(&mut self, position: PointF) {
         if self.retiring || !self.renderer_issue.get() {
@@ -2210,7 +2253,7 @@ impl DrmOutputFrames {
                 self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
                 self.frames.confirm_route_dark();
-                self.hide_cursor();
+                self.confirm_cursor_route_dark();
                 self.finish_recovery(RouteProof::ConfirmedDark);
             } else {
                 self.timeout_deadline = Some((self.now)() + self.flip_timeout);
@@ -2334,6 +2377,7 @@ impl DrmOutputFrames {
         self.frames.release_scanout_buffers();
         if dark_proven {
             self.frames.confirm_route_dark();
+            self.confirm_cursor_route_dark();
         }
         self.frames.withdraw_secure();
         self.destroy_mode_blob();
@@ -2373,6 +2417,7 @@ impl DrmOutputFrames {
                 self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
                 self.frames.confirm_route_dark();
+                self.confirm_cursor_route_dark();
                 self.hdr_metadata = None;
                 self.owned_hdr_blob = None;
                 self.route_proof = RouteProof::ConfirmedDark;

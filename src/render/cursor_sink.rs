@@ -12,12 +12,16 @@ pub struct CursorImage<'a> {
     pub hotspot: Point,
 }
 pub trait CursorSink {
-    /// False means the cursor must be composited.
+    /// False rejects an image upload. A sink may separately report a
+    /// possibly retained old native plane; composite only after it is hidden.
     fn set_cursor_image(&self, image: CursorImage<'_>) -> bool;
     fn hide_cursor(&self);
     /// Desktop logical position for the routing sink; native output pixels
     /// for an individual output.
     fn move_cursor(&self, position: PointF);
+    /// Some(true) suppresses a duplicate software cursor, including an
+    /// old plane whose hide is not yet proved. None preserves the source
+    /// acceptance-only contract for sinks without independent state.
     fn hardware_cursor_active(&self) -> Option<bool> {
         None
     }

@@ -12,7 +12,7 @@ use super::{
     vrr_output_selection::VrrOutputSelection,
 };
 use crate::{
-    backend::drm::drm_output_frames::RouteProof,
+    backend::drm::drm_output_frames::{OutputFrameEvent, RouteProof},
     compositor::{
         fence_watch::SurfaceDispatcher,
         output::{Output, OutputTransform, OutputView},
@@ -41,6 +41,7 @@ use lawn_toolkit::base::{
     auto_reset::ScopeGuard,
     event_loop::EventLoop,
     geometry::{Rect, Size},
+    signal::Subscription,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -72,6 +73,8 @@ pub struct NativeOutputPublisher {
     input: Rc<InputManager>,
     windows: Rc<WindowManager>,
     cursor: Rc<Cursor>,
+    cursor_route_epoch: Cell<u64>,
+    cursor_fallback_events: RefCell<Vec<Subscription>>,
     scene_sync: Rc<SceneSync>,
     event_loop: Rc<EventLoop>,
     server: Weak<Server<ProtocolState>>,
@@ -101,6 +104,8 @@ impl NativeOutputPublisher {
             input: d.input,
             windows: d.windows,
             cursor: d.cursor,
+            cursor_route_epoch: Cell::new(0),
+            cursor_fallback_events: RefCell::default(),
             scene_sync: d.scene_sync,
             event_loop: d.event_loop,
             server: Rc::downgrade(&d.server),
@@ -121,7 +126,57 @@ impl NativeOutputPublisher {
                 this.request_publish();
             }
         })));
+        this.bind_cursor_fallback_events();
         this
+    }
+    fn bind_cursor_fallback_events(&self) {
+        let epoch = self.cursor_route_epoch.get().wrapping_add(1);
+        self.cursor_route_epoch.set(epoch);
+        self.cursor_fallback_events.borrow_mut().clear();
+        let subscriptions = self
+            .outputs
+            .heads()
+            .iter()
+            .map(|head| {
+                let weak = self.this.clone();
+                let exact_head = Rc::downgrade(head);
+                head.output.runtime.events().connect(move |event| {
+                    if event != OutputFrameEvent::CursorFallbackReady {
+                        return;
+                    }
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
+                    let weak = weak.clone();
+                    let exact_head = exact_head.clone();
+                    // Even after the driver borrow has ended, the synchronous
+                    // routing sink may still be on this callback stack. Use the
+                    // existing event loop, and revalidate exact head/route epoch
+                    // before touching the current software cursor node.
+                    this.event_loop.post(move |_| {
+                        let (Some(this), Some(head)) = (weak.upgrade(), exact_head.upgrade())
+                        else {
+                            return;
+                        };
+                        if this.cursor_route_epoch.get() == epoch
+                            && this
+                                .outputs
+                                .heads()
+                                .iter()
+                                .any(|current| Rc::ptr_eq(current, &head))
+                        {
+                            this.cursor.refresh_position();
+                        }
+                    });
+                })
+            })
+            .collect();
+        self.cursor_fallback_events.replace(subscriptions);
+    }
+    fn update_cursor_targets(&self) {
+        self.bind_cursor_fallback_events();
+        self.outputs
+            .update_cursor_targets(&self.manager, &self.cursor);
     }
     /// The source installs the startup layer before its first real layout.
     /// Until native carry owns an independent old scanout-storage lease, this
@@ -255,6 +310,9 @@ impl NativeOutputPublisher {
     }
     /// Source reprobe detaches the cursor route before querying native outputs.
     pub fn withdraw_cursor(&self) {
+        self.cursor_route_epoch
+            .set(self.cursor_route_epoch.get().wrapping_add(1));
+        self.cursor_fallback_events.borrow_mut().clear();
         self.cursor.set_sink(None);
         self.outputs.cursor_router.set_targets(vec![]);
     }
@@ -434,8 +492,7 @@ impl NativeOutputPublisher {
         let registry = server.with_state(|state| state.outputs.clone())?;
         let applied = self.manager.applied();
         self.update_lit_and_colors(&server, &registry, applied.as_ref(), &self.outputs.heads())?;
-        self.outputs
-            .update_cursor_targets(&self.manager, &self.cursor);
+        self.update_cursor_targets();
         Ok(())
     }
     /// Coalesce a power/color-only publication if the source scene is busy.
@@ -577,8 +634,7 @@ impl NativeOutputPublisher {
                 self.windows.set_output_bounds(tree, Rect::default());
             })?;
             self.scene.set_size(Size::default());
-            self.cursor.set_sink(None);
-            self.outputs.cursor_router.set_targets(Vec::new());
+            self.withdraw_cursor();
             return Ok(());
         };
         let baseline = applied.logical_displays.is_empty();
@@ -676,8 +732,7 @@ impl NativeOutputPublisher {
             rotation.publish_geometry(&applied, &heads, desktop);
         }
         self.publish_startup_cover(&applied, &heads, desktop)?;
-        self.outputs
-            .update_cursor_targets(&self.manager, &self.cursor);
+        self.update_cursor_targets();
         self.scene_sync
             .set_output_globals(globals.iter().flatten().copied().collect());
         self.scene_sync.set_updating_output(false);
@@ -712,8 +767,7 @@ impl Drop for NativeOutputPublisher {
             head.output.runtime.set_vrr_mapping_allowed(false);
         }
         self.manager.set_publisher(None);
-        self.cursor.set_sink(None);
-        self.outputs.cursor_router.set_targets(Vec::new());
+        self.withdraw_cursor();
         self.scene_sync.set_output_globals(Vec::new());
         if let Some(server) = self.server.upgrade() {
             if let Ok(registry) = server.with_state(|s| s.outputs.clone()) {

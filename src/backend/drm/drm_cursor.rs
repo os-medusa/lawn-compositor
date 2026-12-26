@@ -31,7 +31,12 @@ pub struct DrmCursor {
     flip_pending: bool,
     upload_deferred: bool,
     move_deferred: bool,
+    // The last accepted native plane may still scan its old buffer when a
+    // legacy hide ioctl was rejected. Do not replace/move it on guesswork.
+    hide_unproved: bool,
     failed: bool,
+    fallback_hidden: bool,
+    fallback_ready: bool,
 }
 fn row_bytes(size: Size) -> Option<usize> {
     usize::try_from(size.width).ok()?.checked_mul(4)
@@ -102,13 +107,17 @@ impl DrmCursor {
             flip_pending: false,
             upload_deferred: false,
             move_deferred: false,
+            hide_unproved: false,
             failed: false,
+            fallback_hidden: false,
+            fallback_ready: false,
         })
     }
     /// Premultiplied ARGB32 in the original native byte order (BGRA). A
     /// short stride or slice is rejected instead of reading beyond storage.
     pub fn set_image(&mut self, pixels: &[u8], size: Size, stride: i32, hotspot: Point) -> bool {
         if self.failed
+            || self.hide_unproved
             || size.is_empty()
             || size.width > self.size.width
             || size.height > self.size.height
@@ -148,7 +157,7 @@ impl DrmCursor {
             return;
         }
         self.tint = tint;
-        if !self.visible || self.image.is_empty() {
+        if self.failed || self.hide_unproved || !self.visible || self.image.is_empty() {
             return;
         }
         if self.holds_for_flip() {
@@ -203,44 +212,92 @@ impl DrmCursor {
             true
         });
         if !copied {
-            self.hide();
-            self.failed = true;
-            return false;
+            return self.reject_upload();
         }
         if !self
             .device
             .set_cursor(self.crtc_id, buffer_info.handle, self.size, self.hotspot)
         {
-            info("The driver rejected the hardware cursor; compositing it instead");
-            self.failed = true;
-            self.visible = false;
-            return false;
+            info(
+                "The driver rejected the hardware cursor; retiring the prior plane before fallback",
+            );
+            return self.reject_upload();
         }
         self.front = back;
         self.visible = true;
+        self.fallback_hidden = false;
+        self.fallback_ready = false;
         if self.positioned {
             self.move_deferred = false;
             self.device.move_cursor(self.crtc_id, self.plane_position());
         }
         true
     }
+    fn reject_upload(&mut self) -> bool {
+        self.failed = true;
+        // A rejected replacement need not have removed the last accepted
+        // cursor. Use the existing legacy owner to hide it; no new upload
+        // or motion occurs on a failed owner. Keep possible display
+        // ownership if the hide itself is rejected.
+        self.hide();
+        false
+    }
+    fn cleared(&mut self) {
+        let was_visible = self.visible;
+        let fallback = self.failed || self.hide_unproved;
+        self.visible = false;
+        self.hide_unproved = false;
+        self.upload_deferred = false;
+        self.move_deferred = false;
+        if was_visible && fallback {
+            self.fallback_hidden = true;
+            self.fallback_ready = true;
+        }
+    }
+    /// A positively dark or removed display route cannot show the old
+    /// cursor. This is not proof from a rejected cursor ioctl. Permanent
+    /// upload failure remains latched; ordinary temporary hide failures do
+    /// not prohibit a healthy cursor after positive route recovery.
+    pub(crate) fn confirm_route_dark(&mut self) {
+        self.cleared();
+        self.flip_pending = false;
+    }
     /// Device disappearance makes the old plane unreachable. Prevent a
     /// late deferred cursor update or destructor from issuing native ioctls.
     pub fn abandon_removed_device(&mut self) {
-        self.visible = false;
-        self.upload_deferred = false;
-        self.move_deferred = false;
-        self.flip_pending = false;
+        self.confirm_route_dark();
     }
-    pub fn hide(&mut self) {
+    pub fn hide(&mut self) -> bool {
         self.upload_deferred = false;
         self.move_deferred = false;
         if !self.visible {
-            return;
+            return true;
         }
-        self.visible = false;
-        self.device
-            .set_cursor(self.crtc_id, 0, Size::new(-1, -1), Point::default());
+        if !self
+            .device
+            .set_cursor(self.crtc_id, 0, Size::new(-1, -1), Point::default())
+        {
+            if !self.hide_unproved {
+                info("The driver rejected cursor hide; retaining possible native plane ownership");
+            }
+            self.hide_unproved = true;
+            return false;
+        }
+        self.cleared();
+        true
+    }
+    /// A healthy route retains the original sink success contract. Only
+    /// an exceptional failed/unproved owner supplies an independent state:
+    /// true means software must not duplicate a possibly retained plane,
+    /// not that a replacement cursor was successfully uploaded.
+    pub(crate) fn fallback_active(&self) -> Option<bool> {
+        (self.failed || self.hide_unproved || self.fallback_hidden).then_some(self.visible)
+    }
+    pub(crate) fn fallback_disabled(&self) -> bool {
+        (self.failed || self.fallback_hidden) && !self.visible
+    }
+    pub(crate) fn take_fallback_ready(&mut self) -> bool {
+        std::mem::take(&mut self.fallback_ready)
     }
     fn plane_position(&self) -> Point {
         Point::new(
@@ -251,7 +308,7 @@ impl DrmCursor {
     pub fn move_to(&mut self, position: Point) {
         self.position = position;
         self.positioned = true;
-        if !self.visible {
+        if self.failed || self.hide_unproved || !self.visible {
             return;
         }
         if self.holds_for_flip() {
@@ -262,7 +319,7 @@ impl DrmCursor {
     }
     pub fn set_flip_pending(&mut self, pending: bool) {
         self.flip_pending = pending;
-        if pending {
+        if pending || self.failed || self.hide_unproved {
             return;
         }
         if self.upload_deferred {
@@ -277,6 +334,7 @@ impl DrmCursor {
             self.device.move_cursor(self.crtc_id, self.plane_position());
         }
     }
+    /// True while the last accepted native plane may still be visible.
     pub fn is_visible(&self) -> bool {
         self.visible
     }

@@ -7726,6 +7726,9 @@ struct RecordingNativeCursor {
     sets: RefCell<Vec<(u32, lawn_toolkit::base::geometry::Point)>>,
     moves: RefCell<Vec<lawn_toolkit::base::geometry::Point>>,
     storage_events: Rc<RefCell<Vec<Event>>>,
+    reject_image: Cell<bool>,
+    reject_hide: Cell<bool>,
+    accepted_handle: Cell<u32>,
 }
 impl RecordingNativeCursor {
     fn last_pixel(&self) -> [u8; 4] {
@@ -7775,12 +7778,148 @@ impl lawn_compositor::backend::drm::drm_device_api::DrmCursorDevice for Recordin
     ) -> bool {
         assert_eq!(crtc, CRTC);
         self.sets.borrow_mut().push((handle, hotspot));
+        if (handle == 0 && self.reject_hide.get()) || (handle != 0 && self.reject_image.get()) {
+            return false;
+        }
+        self.accepted_handle.set(handle);
         true
     }
     fn move_cursor(&self, crtc: u32, position: lawn_toolkit::base::geometry::Point) -> bool {
         assert_eq!(crtc, CRTC);
         self.moves.borrow_mut().push(position);
         true
+    }
+}
+
+#[test]
+fn native_cursor_deferred_replacement_failure_requires_proved_legacy_hide_or_dark_route() {
+    use lawn_compositor::{
+        backend::drm::drm_cursor::DrmCursor,
+        cursor::output_cursor_router::{OutputCursorRouter, Target},
+        display::mirror_transform::MirrorTransform,
+        render::cursor_sink::{CursorImage, CursorSink},
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF, Rect};
+    // Actual source DrmCursor, runtime, native flip event and router;
+    // recording legacy KMS calls, not a claim of physical scanout.
+    for recovery in 0..3 {
+        let f = NativeRuntimeFixture::new(DrawHost::default());
+        let native = Rc::new(RecordingNativeCursor::default());
+        f.runtime
+            .update(|driver| driver.install_cursor(DrmCursor::create(native.clone(), CRTC)))
+            .unwrap();
+        let event_states = Rc::new(RefCell::new(Vec::new()));
+        let _events = f.runtime.events().connect({
+            let states = event_states.clone();
+            let runtime = f.runtime.clone();
+            move |event| {
+                if event == OutputFrameEvent::CursorFallbackReady {
+                    // Runtime publishes only after releasing driver borrow.
+                    states.borrow_mut().push(runtime.hardware_cursor_active());
+                }
+            }
+        });
+        let router = OutputCursorRouter::default();
+        let sink: Rc<dyn CursorSink> = Rc::new(f.runtime.clone());
+        router.set_targets(vec![Target::new(
+            Rect::new(0, 0, 64, 48),
+            Some(&sink),
+            MirrorTransform::default(),
+        )]);
+        assert!(f.runtime.enable().unwrap());
+        let first = [255; 16];
+        let second = [100; 16];
+        let image = |pixels| CursorImage {
+            pixels,
+            size: Size::new(2, 2),
+            stride: 8,
+            hotspot: Point::new(1, 1),
+        };
+        assert!(router.set_cursor_image(image(&first)));
+        let front = native.accepted_handle.get();
+        assert_ne!(front, 0);
+        assert_eq!(native.sets.borrow().len(), 1);
+        assert!(router.set_cursor_image(image(&second)));
+        router.move_cursor(PointF::new(10., 11.));
+        assert_eq!(
+            native.sets.borrow().len(),
+            1,
+            "replacement waits on actual flip"
+        );
+        assert!(native.moves.borrow().is_empty());
+        native.reject_image.set(true);
+        native.reject_hide.set(recovery != 0);
+        f.flip(1, 1);
+        assert_eq!(native.sets.borrow().len(), 3);
+        assert_ne!(native.sets.borrow()[1].0, front);
+        assert_eq!(
+            native.sets.borrow()[2].0,
+            0,
+            "failed replacement attempts legacy hide"
+        );
+        assert!(
+            native.moves.borrow().is_empty(),
+            "deferred native moves canceled"
+        );
+        if recovery == 0 {
+            assert_eq!(native.accepted_handle.get(), 0);
+            assert_eq!(&*event_states.borrow(), &[Some(false)]);
+            assert_eq!(router.hardware_cursor_active(), Some(false));
+        } else {
+            assert_eq!(native.accepted_handle.get(), front);
+            assert_eq!(sink.hardware_cursor_active(), Some(true));
+            assert_eq!(
+                router.hardware_cursor_active(),
+                Some(true),
+                "must not duplicate possibly live plane"
+            );
+            assert!(
+                event_states.borrow().is_empty(),
+                "no fallback acknowledgement without proof"
+            );
+            let attempts = native.sets.borrow().len();
+            assert!(
+                router.set_cursor_image(image(&first)),
+                "suppression, not new hardware acceptance"
+            );
+            router.move_cursor(PointF::new(20., 21.));
+            assert_eq!(
+                native.sets.borrow().len(),
+                attempts,
+                "terminal native upload stays stopped"
+            );
+            assert!(native.moves.borrow().is_empty());
+            assert_eq!(
+                commits(&f.device).len(),
+                1,
+                "no polling or synthetic primary redraw"
+            );
+            if recovery == 1 {
+                native.reject_hide.set(false);
+                sink.hide_cursor();
+                assert_eq!(native.accepted_handle.get(), 0);
+            } else {
+                // A real acknowledged route disable proves invisibility,
+                // even when the mock legacy hide still fails.
+                f.runtime.disable();
+                assert_ne!(native.accepted_handle.get(), 0);
+                assert_eq!(
+                    f.runtime.inspect(|d| d.route_proof()).unwrap(),
+                    lawn_compositor::backend::drm::drm_output_frames::RouteProof::ConfirmedDark
+                );
+            }
+            assert_eq!(&*event_states.borrow(), &[Some(false)]);
+            assert_eq!(router.hardware_cursor_active(), Some(false));
+        }
+        router.move_cursor(PointF::new(30., 31.));
+        assert_eq!(router.active_target(), -1);
+        if recovery != 2 {
+            assert!(
+                !router.set_cursor_image(image(&first)),
+                "software fallback after proof"
+            );
+        }
+        assert_eq!(&*event_states.borrow(), &[Some(false)], "edge exactly once");
     }
 }
 

@@ -1304,6 +1304,9 @@ impl CursorSink for DrmOutputRuntime {
             .try_borrow_mut()
             .is_ok_and(|mut driver| driver.set_cursor_image(image))
     }
+    fn hardware_cursor_active(&self) -> Option<bool> {
+        self.0.driver.try_borrow().ok()?.cursor_fallback_active()
+    }
     fn hide_cursor(&self) {
         self.0
             .cursor_changes

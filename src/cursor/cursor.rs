@@ -415,9 +415,9 @@ impl Cursor {
         let wants_hardware = sink.is_some() && wants;
         self.hardware.set(
             wants_hardware
-                && sink
-                    .as_ref()
-                    .is_some_and(|sink| self.push_to_sink(sink.as_ref())),
+                && sink.as_ref().is_some_and(|sink| {
+                    self.push_to_sink(sink.as_ref()) || sink.hardware_cursor_active() == Some(true)
+                }),
         );
         if let Some(sink) = sink {
             if !wants_hardware || (!self.hardware.get() && sink.hardware_cursor_active().is_none())
