@@ -1295,3 +1295,314 @@ fn actual_vulkan_fractional_rendered_mipmap_content_mapping() {
     let image = renderer.finish_frame_readback().unwrap();
     compare_effect("mipmap-fractional-final", &image);
 }
+
+/// Actual production GLES renderer, not only its fragment program. These
+/// parity cases run the same Renderer operations through both real backends.
+#[allow(unsafe_code)]
+fn visual_gles(
+    output: &OutputRenderContext,
+    paint: &impl Fn(&mut dyn Renderer),
+) -> Bitmap<'static> {
+    use glow::HasContext;
+    use lawn_compositor::render::{
+        egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    let size = output.native_target_size;
+    let context = EglContext::create_surfaceless(8).expect("actual GLES software source");
+    let target = Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+    ));
+    let mut renderer = EglRenderer::new(context.clone());
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target));
+    paint(&mut renderer);
+    assert!(!renderer.frame_failed(), "source GLES frame rejected");
+    let mut result = Bitmap::new(size.width, size.height, Format::Rgba8888Premultiplied);
+    let gl = context.gl().expect("live source GLES context");
+    // SAFETY: active privately owned pbuffer, exact sized CPU bitmap.
+    unsafe {
+        gl.read_pixels(
+            0,
+            0,
+            size.width,
+            size.height,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(result.bits_mut())),
+        );
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+    renderer.cancel_frame();
+    result.mirrored(false, true)
+}
+fn visual_vulkan(
+    output: &OutputRenderContext,
+    paint: &impl Fn(&mut dyn Renderer),
+) -> Bitmap<'static> {
+    let (mut renderer, target) = setup(output.native_target_size);
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target));
+    paint(&mut renderer);
+    assert!(!renderer.frame_failed(), "{:?}", renderer.failure());
+    renderer
+        .finish_frame_readback()
+        .unwrap()
+        .converted(Format::Rgba8888Premultiplied)
+}
+fn visual_compare(
+    name: &str,
+    output: &OutputRenderContext,
+    baseline: &impl Fn(&mut dyn Renderer),
+    effect: &impl Fn(&mut dyn Renderer),
+) {
+    let source = visual_gles(output, effect);
+    let actual = visual_vulkan(output, effect);
+    let before = visual_gles(output, baseline);
+    // Preserve all three actual outputs before assessing effect coverage or
+    // parity, including a silently omitted/blank/fallback effect.
+    if let Some(path) = std::env::var_os("LAWN_VULKAN_EVIDENCE_DIR").map(std::path::PathBuf::from) {
+        assert!(path.is_absolute());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(format!("gles-visual-{name}.rgba")), source.bits()).unwrap();
+        std::fs::write(
+            path.join(format!("vulkan-visual-{name}.rgba")),
+            actual.bits(),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join(format!("gles-baseline-visual-{name}.rgba")),
+            before.bits(),
+        )
+        .unwrap();
+    }
+    assert_eq!(source.size(), output.native_target_size);
+    assert_eq!(source.size(), actual.size());
+    assert_eq!(source.size(), before.size());
+    assert_eq!(source.bits().len(), actual.bits().len());
+    assert_eq!(source.bits().len(), before.bits().len());
+    // A blank/fallback or silently omitted effect is not a passing match.
+    let changed = source
+        .bits()
+        .chunks_exact(4)
+        .zip(before.bits().chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed > 40,
+        "{name}: source effect changed only {changed} pixels"
+    );
+    let (at, worst) = source
+        .bits()
+        .iter()
+        .zip(actual.bits())
+        .enumerate()
+        .map(|(i, (a, b))| (i, a.abs_diff(*b)))
+        .max_by_key(|(_, diff)| *diff)
+        .unwrap();
+    let width = source.size().width as usize;
+    assert!(
+        worst <= 1,
+        "{name}: source GLES/Vulkan max {worst} at ({},{}) channel {} (GLES {}, Vulkan {}), {changed} actual source changed pixels",
+        (at / 4) % width,
+        (at / 4) / width,
+        at % 4,
+        source.bits()[at],
+        actual.bits()[at],
+    );
+    eprintln!("{name}: source GLES/Vulkan max={worst}, source changed={changed}");
+}
+fn visual_pattern(renderer: &mut dyn Renderer, viewport: Rect) {
+    let origin = viewport.top_left();
+    renderer.clear(color(16. / 255., 32. / 255., 64. / 255., 1.));
+    for (geometry, rgba) in [
+        (Rect::new(0, 0, 24, 18), color(0.9, 0.15, 0.2, 1.)),
+        (Rect::new(18, 12, 26, 22), color(0.1, 0.85, 0.25, 0.6)),
+        (Rect::new(35, 0, 29, 15), color(0.15, 0.2, 1., 1.)),
+        (Rect::new(0, 31, 64, 17), color(0.8, 0.7, 0.1, 0.75)),
+    ] {
+        renderer.fill_rect(geometry.translated(origin.x, origin.y), rgba);
+    }
+}
+#[test]
+fn actual_vulkan_visual_reflective_glass_custom_shape_against_production_gles() {
+    use lawn_compositor::render::glass::{GlassParams, GlassRim};
+    use lawn_toolkit::ui::path::Path;
+    set_continuous_corners(true);
+    let output = context(Size::new(64, 48));
+    let mut custom = Path::new();
+    // A source-shaped material extends beyond its actual refracting lens;
+    // the original path rasterization and separate lens coordinates matter.
+    custom.add_ellipse(RectF::new(7., 7., 32., 25.).into());
+    let material = GlassParams {
+        enabled: true,
+        blur_sigma: 1.2,
+        bevel: 5.,
+        depth: 8.,
+        ior: 1.4,
+        profile: 2.5,
+        displacement: 6.,
+        chroma: 0.1,
+        light_angle: 110.,
+        specular_intensity: 0.2,
+        shininess: 12.,
+        sheen: 0.15,
+        ambient_occlusion: 0.15,
+        ambient_occlusion_radius: 2.,
+        saturation: 1.15,
+        rim: 0.4,
+        rim_style: GlassRim::Reflection,
+        tint_red: 0.8,
+        tint_green: 0.85,
+        tint_blue: 0.92,
+        tint_alpha: 0.25,
+        opacity: 0.85,
+        sample_reach: 12.,
+        ..Default::default()
+    };
+    let baseline = |r: &mut dyn Renderer| visual_pattern(r, output.logical_viewport);
+    let effect = |r: &mut dyn Renderer| {
+        baseline(r);
+        r.push_rounded_clip(shape(5, 5, 43, 33, 5.));
+        r.draw_background_blur(
+            Rect::new(9, 9, 26, 20),
+            4,
+            output.logical_viewport,
+            &material,
+            &custom,
+            0,
+        );
+        r.pop_rounded_clip();
+    };
+    visual_compare("reflective-shaped-glass", &output, &baseline, &effect);
+}
+#[test]
+fn actual_vulkan_visual_cropped_fractional_blur_reverse_rotations_against_production_gles() {
+    use lawn_compositor::render::glass::GlassParams;
+    use lawn_toolkit::ui::path::Path;
+    set_continuous_corners(true);
+    for (turn, size) in [(2, Size::new(96, 72)), (3, Size::new(72, 96))] {
+        let output = OutputRenderContext {
+            logical_viewport: Rect::new(-8, -6, 64, 48),
+            native_content_rect: Rect::from(size),
+            native_target_size: size,
+            scale: 1.5,
+            transform: turn,
+            ..Default::default()
+        };
+        let baseline = |r: &mut dyn Renderer| visual_pattern(r, output.logical_viewport);
+        let effect = |r: &mut dyn Renderer| {
+            baseline(r);
+            // Small asymmetric crop (not the full root capture) and a
+            // fractional physical halo at a negative logical origin.
+            r.draw_background_blur(
+                Rect::new(13, 7, 15, 11),
+                3,
+                Rect::new(12, 6, 16, 13),
+                &GlassParams {
+                    plain_sigma: 3.,
+                    fill_tint: [0.04, 0.08, 0.02, 0.12],
+                    opacity: 0.83,
+                    ..Default::default()
+                },
+                &Path::new(),
+                0,
+            );
+        };
+        visual_compare(
+            if turn == 2 {
+                "fractional-crop-turn2"
+            } else {
+                "fractional-crop-turn3"
+            },
+            &output,
+            &baseline,
+            &effect,
+        );
+    }
+}
+#[test]
+fn actual_vulkan_visual_fractional_outline_excluded_ancestor_against_production_gles() {
+    set_continuous_corners(true);
+    let size = Size::new(96, 72);
+    let output = OutputRenderContext {
+        logical_viewport: Rect::new(-8, -6, 64, 48),
+        native_content_rect: Rect::from(size),
+        native_target_size: size,
+        scale: 1.5,
+        ..Default::default()
+    };
+    let baseline = |r: &mut dyn Renderer| visual_pattern(r, output.logical_viewport);
+    let effect = |r: &mut dyn Renderer| {
+        baseline(r);
+        r.push_rounded_clip(shape(2, 0, 43, 34, 5.));
+        r.push_excluded_rounded_clip(shape(22, 0, 5, 11, 2.));
+        r.draw_rounded_outline(
+            RoundedShape {
+                bounds: RectF::new(6.25, 3.5, 31.5, 24.25),
+                radius: 6.,
+                radius_scale: SizeF::new(1., 0.65),
+                excluded: false,
+            },
+            color(0.8, 0.9, 1., 0.75),
+            2.5,
+        );
+        r.pop_rounded_clip();
+        r.pop_rounded_clip();
+    };
+    visual_compare("fractional-outline", &output, &baseline, &effect);
+}
+#[test]
+fn actual_vulkan_visual_joined_frost_and_individual_material_against_production_gles() {
+    use lawn_compositor::render::glass::{BackdropItem, GlassParams, GlassRim};
+    set_continuous_corners(true);
+    let output = context(Size::new(64, 48));
+    let material = GlassParams {
+        enabled: true,
+        blur_sigma: 1.2,
+        opacity: 0.8,
+        aura_sigma: 9.,
+        aura_spread: 5.,
+        aura_tint: [0.16, 0.25, 0.4, 0.3],
+        aura_joined: true,
+        aura_opacity: 0.7,
+        items_read_aura: false,
+        ..Default::default()
+    };
+    let items = [
+        BackdropItem {
+            rect: RectF::new(10., 8., 20., 17.),
+            radius: 5.,
+            opacity: 0.9,
+            ..Default::default()
+        },
+        BackdropItem {
+            rect: RectF::new(32., 13., 14., 14.),
+            radius: 7.,
+            opacity: 0.65,
+            circular: true,
+            clip: RectF::new(33., 14., 12., 11.),
+            glass: Some(GlassParams {
+                enabled: true,
+                displacement: 4.,
+                chroma: 0.15,
+                rim: 0.3,
+                rim_style: GlassRim::Reflection,
+                tint_alpha: 0.2,
+                ..Default::default()
+            }),
+        },
+    ];
+    let baseline = |r: &mut dyn Renderer| visual_pattern(r, output.logical_viewport);
+    let effect = |r: &mut dyn Renderer| {
+        baseline(r);
+        r.draw_background_blur_items(
+            Rect::new(5, 5, 49, 30),
+            &items,
+            output.logical_viewport,
+            &material,
+            0,
+        );
+    };
+    visual_compare("joined-frost-items", &output, &baseline, &effect);
+}
