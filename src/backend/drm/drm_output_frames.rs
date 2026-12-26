@@ -11,7 +11,7 @@ use super::{
     drm_framebuffer::PropertyBlob,
     drm_output_configuration::{ConfigurationRoute, PreparedOutputRequest},
     drm_properties::make_hdr10_metadata,
-    frame_plan::{FrameDemand, FramePlan},
+    frame_plan::{FrameDemand, FramePlan, PresentRoute},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     scanout_controller::{PlaneContent, ScanoutController},
     scene_output_host::{
@@ -65,6 +65,13 @@ pub struct PreparedFrame {
     pub drawn_mark: crate::render::gpu_timer::GpuMark,
     pub drawn_fence: SyncFence,
     pub secure_content: bool,
+}
+impl PreparedFrame {
+    /// Classify the actually prepared plane set, not a speculative geometric
+    /// plan. A malformed host result must not enter the KMS/queue owner.
+    pub fn execution_route(&self) -> Option<PresentRoute> {
+        PresentRoute::from_prepared_planes(&self.planes)
+    }
 }
 /// Native renderer/scene host fills the exact source frame preparation
 /// contract; it can keep geometry prepared across a promotion fallback.
@@ -1259,6 +1266,10 @@ impl DrmOutputFrames {
             host.finish_attempt();
             return false;
         }
+        let Some(route) = result.execution_route() else {
+            host.finish_attempt();
+            return false;
+        };
         let queue = !modeset && self.frames.pending_frame().is_some();
         let fence = if queue {
             SyncFence::default()
@@ -1271,21 +1282,16 @@ impl DrmOutputFrames {
         };
         // Source counts accepted render plans, including accepted queue
         // reservations. A later discard does not fabricate a completion.
-        if result
-            .planes
-            .first()
-            .is_some_and(PlaneContent::is_direct_scanout)
-        {
+        if matches!(route, PresentRoute::DirectScanout { .. }) {
             self.counters.direct_scanout_frames =
                 self.counters.direct_scanout_frames.saturating_add(1);
         }
-        if result.planes.len() > 1 {
+        if route.has_overlays() {
             self.counters.overlay_frames = self.counters.overlay_frames.saturating_add(1);
         }
         host.presentation_submitted(&result.presentation);
         let secure = self.secure_scanout
-            && result.planes.len() == 1
-            && !result.planes[0].is_direct_scanout()
+            && matches!(route, PresentRoute::Composited)
             && result.secure_content;
         let mut submitted = SubmittedFrame::accepted(
             frame,

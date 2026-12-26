@@ -2,6 +2,8 @@
 //! Work decision for one output. Callback timing is not a rendering or
 //! presentation operation. GPU and KMS ownership is established only
 //! by executing the selected plan.
+use super::scanout_controller::PlaneContent;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameDemand {
     pub scene_damage: bool,
@@ -18,6 +20,65 @@ pub enum FramePlan {
     /// Until capture is independently scheduled, capture/producer/feedback
     /// needs a real compositing or scanout attempt. The flags remain distinct.
     Present(FrameDemand),
+}
+
+/// The execution route of a present attempt, distinct from the earlier
+/// demand decision. Only the native plane validator and acquired compositor
+/// primary supply these facts; the route itself grants no KMS/GPU authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentRoute {
+    /// The primary is a validated client buffer: no composited draw is needed.
+    DirectScanout { overlays: usize },
+    /// GPU composition with its own primary framebuffer.
+    Composited,
+    /// GPU primary plus independently validated client overlay planes.
+    CompositedWithOverlays { overlays: usize },
+}
+
+impl PresentRoute {
+    /// Before rendering, an empty validated plan means that the compositor
+    /// must supply the primary. A previous composited framebuffer in a plan
+    /// is only the validator's assignment placeholder, not this frame's image.
+    pub(crate) fn from_validated_planes(planes: &[PlaneContent]) -> Self {
+        let overlays = planes.len().saturating_sub(1);
+        if planes.first().is_some_and(PlaneContent::is_direct_scanout) {
+            Self::DirectScanout { overlays }
+        } else if overlays == 0 {
+            Self::Composited
+        } else {
+            Self::CompositedWithOverlays { overlays }
+        }
+    }
+
+    /// After execution, require an actual primary framebuffer and real client
+    /// buffers for the promoted overlays before a KMS commit or queue claim.
+    /// The hardware cursor has its own source owner and is not in this list.
+    pub(crate) fn from_prepared_planes(planes: &[PlaneContent]) -> Option<Self> {
+        if planes.first()?.framebuffer_id == 0
+            || planes[1..]
+                .iter()
+                .any(|plane| plane.framebuffer_id == 0 || !plane.is_direct_scanout())
+        {
+            return None;
+        }
+        Some(Self::from_validated_planes(planes))
+    }
+
+    pub fn requires_composited_primary(self) -> bool {
+        match self {
+            Self::DirectScanout { .. } => false,
+            Self::Composited | Self::CompositedWithOverlays { .. } => true,
+        }
+    }
+
+    pub fn has_overlays(self) -> bool {
+        match self {
+            Self::DirectScanout { overlays } | Self::CompositedWithOverlays { overlays } => {
+                overlays != 0
+            }
+            Self::Composited => false,
+        }
+    }
 }
 
 impl FrameDemand {

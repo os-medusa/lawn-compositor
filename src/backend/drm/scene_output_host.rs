@@ -6,6 +6,7 @@ use super::{
     composited_buffer::{CompositedBuffer, CompositedTransferState},
     drm_framebuffer::DrmFramebufferImporter,
     drm_output_frames::{DrawRequest, OutputDrawHost, PreparedFrame},
+    frame_plan::PresentRoute,
     scanout_controller::ScanoutController,
 };
 use crate::{
@@ -426,12 +427,16 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
             if let Some(planner) = &self.callbacks.scanout_planner {
                 let scene_epoch = Node::mutations();
                 let candidate = planner(model.pixel_size, 0, color);
-                let planes =
-                    controller.validate(&candidate, &req.previous_composited, req.mode_blob);
-                if planes
-                    .first()
-                    .is_some_and(|plane| plane.is_direct_scanout())
-                {
+                // Without a primary candidate this attempt already requires
+                // the renderer. Avoid constructing a validator fallback for
+                // an empty direct-only plan; overlays are considered below
+                // after applied content preparation.
+                let planes = if candidate.has_direct_scanout() {
+                    controller.validate(&candidate, &req.previous_composited, req.mode_blob)
+                } else {
+                    Vec::new()
+                };
+                if !PresentRoute::from_validated_planes(&planes).requires_composited_primary() {
                     let mut submission = PresentationSubmission::default();
                     for plane in &planes {
                         submission.add(plane.prepared_presentation().as_ref(), true);
@@ -544,9 +549,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     }
                 }
             }
-            let direct = planes
-                .first()
-                .is_some_and(|plane| plane.is_direct_scanout());
+            let route = PresentRoute::from_validated_planes(&planes);
             for plane in &planes {
                 if let Some(node) = &plane.node {
                     node.with(|node| node.set_promoted_to_overlay(true));
@@ -558,7 +561,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
             }
             let mut storage = None;
             let mut completion = DrawCompletion::default();
-            if direct {
+            if !route.requires_composited_primary() {
                 binding.stage_direct_scanout(&self.scene, renderer.state().output_context());
                 renderer.cancel_frame();
                 self.composited_overlays.clear();
