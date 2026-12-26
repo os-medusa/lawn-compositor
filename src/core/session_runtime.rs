@@ -99,6 +99,7 @@ pub struct SessionRuntime {
     started: Cell<bool>,
     stopped: Cell<bool>,
     _secure_outputs: Option<Subscription>,
+    drag_frames: RefCell<Option<[Subscription; 2]>>,
     pointer_observer_id: ManagerObserverId,
     _pointer_observer: Rc<dyn WindowManagerObserver>,
 }
@@ -130,6 +131,20 @@ impl SessionRuntime {
         let seat = Seat::new();
         seat.set_drag_icon_container(Some(layers.drag_icons.clone()));
         seat.set_cursor_container(Some(layers.client_cursors.clone()));
+        // DragController owns the return/drop snapshots. Like the source
+        // compositor, advance them on the actual output clock, and keep
+        // requesting that clock even when a first/rounded animation tick
+        // has not yet changed pixels. Ordinary damage gating is not a clock.
+        let weak_drag = Rc::downgrade(seat.drag());
+        let drag_frame = compositor.frame_started().connect(move |time| {
+            if let Some(drag) = weak_drag.upgrade() {
+                drag.advance_frame(time);
+            }
+        });
+        let root = scene.root().reference();
+        let drag_repaint = seat.drag().repaint_requested.connect(move |_| {
+            root.with(|node| node.request_frame());
+        });
         let windows =
             WindowManager::new(compositor.clone(), d.event_loop.clone(), Some(seat.clone()));
         windows.attach_dock_preferences(d.shell_settings.to_owned());
@@ -398,6 +413,7 @@ impl SessionRuntime {
             started: Cell::new(false),
             stopped: Cell::new(false),
             _secure_outputs: secure_outputs,
+            drag_frames: RefCell::new(Some([drag_frame, drag_repaint])),
             pointer_observer_id: observer_id,
             _pointer_observer: observer,
         })
@@ -525,6 +541,9 @@ impl SessionRuntime {
         if self.stopped.replace(true) {
             return Ok(());
         }
+        // Disconnect the output clock before Wayland/Seat retire their
+        // surfaces and the detached animation snapshots.
+        drop(self.drag_frames.take());
         if let Some(global) = &self.status_host {
             if let Ok(Some(registry)) = self
                 .wayland

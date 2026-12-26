@@ -201,7 +201,7 @@ fn shm(bgra: [u8; 4]) -> Rc<dyn SurfaceBuffer> {
 // Dispatch actual event-loop work, then acknowledge only exact outstanding
 // recording KMS cookies. Allow warm-up/reentrant source posts to settle; no
 // deadline/watts/physical performance conclusion is drawn from this loop.
-fn quiesce(outputs: &[NativeRuntimeFixture; 2]) {
+fn quiesce(outputs: &[NativeRuntimeFixture]) {
     let mut quiet = 0;
     for _ in 0..500 {
         for output in outputs {
@@ -890,4 +890,229 @@ fn stage2_common_context_rotated_retry_actual_vulkan() {
         observed,
         samples: [(12, 28), (25, 20)],
     });
+}
+
+#[test]
+fn native_session_drag_snapshots_follow_the_output_clock() {
+    use lawn_compositor::{
+        core::{
+            compositor_options::CompositorOptions, headless_shell::HeadlessShell,
+            session_runtime::RuntimeDependencies,
+        },
+        input::{
+            evdev_codes::BTN_LEFT, input_method_settings::InputMethodSettings,
+            types::button_flag_from_evdev,
+        },
+        scene::{node::NodeView, surface_node::SurfaceNode},
+    };
+    use lawn_toolkit::base::{geometry::PointF, uuid::Uuid};
+    let main = MainLoop::new().unwrap();
+    let dir = std::env::temp_dir().join(format!("lawn-drag-clock-{}", Uuid::generate()));
+    std::fs::create_dir(&dir).unwrap();
+    let options = CompositorOptions::parse(&["lawn", "--no-drm"], false).unwrap();
+    // Real common SessionRuntime; no named listeners, external services or
+    // virtual frame clock run. Attach the production native output binding
+    // to recording KMS and the same scene/Seat as the runtime.
+    let shell = HeadlessShell::new(RuntimeDependencies {
+        options: &options,
+        event_loop: main.event_loop(),
+        input_method_settings: Rc::new(InputMethodSettings::new(
+            Some(dir.join("compositor.conf")),
+            vec![dir.clone()],
+        )),
+        secure_settings: &dir.join("services.conf"),
+        compositor_settings: &dir.join("compositor.conf"),
+        shell_settings: &dir.join("shell.conf"),
+        appearance_bus: None,
+        dependency_bindir: &dir,
+        portal_backend: &dir.join("portal"),
+        instance: "native-drag-clock",
+        persistent_keys: &[],
+    })
+    .unwrap();
+    shell.headless.backend.stop_clock();
+    shell.headless.scene_sync.stop();
+    // Hold the software pointer image to sample the independent drag-icon layer.
+    shell.cursor.set_held(true);
+    shell.scene.set_size(SIZE);
+    let model = Output {
+        name: "drag-clock".into(),
+        display_id: "drag-clock".into(),
+        pixel_size: SIZE,
+        ..Default::default()
+    };
+    let origin_buffer = shm([255, 0, 0, 255]);
+    let icon_buffer = shm([0, 0, 255, 255]);
+    let home = PointF::new(10., 10.);
+    let away = PointF::new(30., 20.);
+    let drag = shell.seat.drag().clone();
+    let attach = |tree: &mut lawn_compositor::compositor::sub_surface::SurfaceHierarchy,
+                  buffer: &Rc<dyn SurfaceBuffer>| {
+        let id = tree.create_surface();
+        let surface = tree.surface_mut(id).unwrap();
+        surface.attach(Some(buffer), Point::default());
+        surface.damage_buffer(Rect::from(Size::new(8, 8)));
+        tree.commit(id);
+        id
+    };
+    let (origin, icon) = shell
+        .compositor
+        .mutate(|tree| {
+            tree.set_output_views(vec![OutputView {
+                id: model.display_id.clone(),
+                wayland_name: model.name.clone(),
+                bounds: model.logical_bounds(),
+                scale: model.scale,
+            }]);
+            let origin = attach(tree, &origin_buffer);
+            let icon = attach(tree, &icon_buffer);
+            shell.seat.on_pointer_motion(tree, 1, home, None);
+            assert!(drag.start(
+                tree,
+                origin,
+                Some(icon),
+                None,
+                1,
+                button_flag_from_evdev(BTN_LEFT)
+            ));
+            drag.set_returns_home(true);
+            drag.set_icon_opacity(tree, 0.4);
+            shell.seat.on_pointer_motion(tree, 2, away, None);
+            (origin, icon)
+        })
+        .unwrap();
+    let context = EglContext::create_surfaceless(8).unwrap();
+    let observed = Rc::new(Observation::default());
+    let (output, binding) =
+        NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
+            driver.set_direct_scanout(false);
+            let bound = SceneOutputBinding::new(
+                driver,
+                EglTarget {
+                    context: context.clone(),
+                    target: Rc::new(RefCell::new(
+                        EglRenderTarget::create_pbuffer(&context, SIZE).unwrap(),
+                    )),
+                    observed: observed.clone(),
+                    samples: [(11, 11), (35, 25)],
+                },
+                &SceneOutputContext {
+                    renderer: Rc::new(RefCell::new(EglRenderer::new(context.clone()))),
+                    scene: shell.scene.clone(),
+                    manager: shell.display.clone(),
+                    compositor: shell.compositor.clone(),
+                    tokens: Rc::new(FrameTokens::default()),
+                    event_loop,
+                },
+                model,
+                Rc::new(SceneDrawSettings::default()),
+                SceneDrawCallbacks::default(),
+                false,
+            )
+            .unwrap();
+            (bound.runtime.clone(), bound)
+        });
+    // Same separate ordinary-demand and explicit-clock routes as native
+    // session startup, restricted to our one recording output.
+    let weak = output.runtime.downgrade();
+    shell
+        .scene
+        .root()
+        .set_change_callback(Some(Rc::new(move || {
+            if let Some(output) = weak.upgrade() {
+                output.schedule_demand_check(Reason::Scene, true);
+            }
+        })));
+    let requested = Rc::new(Cell::new(0));
+    let requests = requested.clone();
+    let weak = output.runtime.downgrade();
+    shell
+        .scene
+        .root()
+        .set_frame_requested_callback(Some(Rc::new(move || {
+            requests.set(requests.get() + 1);
+            if let Some(output) = weak.upgrade() {
+                output.schedule_scene_change(true);
+            }
+        })));
+    let outputs = [output];
+    assert!(outputs[0].runtime.enable().unwrap());
+    outputs[0].flip(1, 1);
+    quiesce(&outputs);
+    assert!(shell.compositor.read(|tree| {
+        tree.surface_node(icon)
+            .unwrap()
+            .with(|node| node.behavior::<SurfaceNode>().unwrap().texture().is_some())
+            .unwrap()
+    }));
+    let returned = Rc::new(Cell::new(0));
+    let count = returned.clone();
+    let _returned = drag.returned.connect(move |_| count.set(count.get() + 1));
+    let icons = || shell.layers.drag_icons.with(NodeView::children).unwrap();
+    let before = requested.get();
+    shell.compositor.mutate(|tree| drag.cancel(tree)).unwrap();
+    assert!(drag.is_returning());
+    let snapshot = icons()[0].clone();
+    assert_eq!(snapshot.with(NodeView::position), Some(away.to_point()));
+    assert!(
+        requested.get() > before,
+        "detached snapshot requested actual frame clock"
+    );
+    quiesce(&outputs);
+    assert!(!drag.is_returning());
+    assert_eq!(returned.get(), 1);
+    assert_eq!(snapshot.with(NodeView::position), Some(home.to_point()));
+    assert_eq!(
+        snapshot.with(|node| node.behavior::<SurfaceNode>().unwrap().alpha()),
+        Some(1.)
+    );
+    assert_eq!(observed.pixels.borrow().last().unwrap()[0], 0xffff0000);
+    assert!(
+        requested.get() > before + 1,
+        "unchanged/rounded animation steps keep clock alive"
+    );
+
+    // A new drag retires the retained return snapshot. Its drop animation
+    // must also shrink/remove on the real output clock without any input or
+    // manual advance_frame calls.
+    shell
+        .compositor
+        .mutate(|tree| {
+            let icon = attach(tree, &icon_buffer);
+            assert!(drag.start(
+                tree,
+                origin,
+                Some(icon),
+                None,
+                1,
+                button_flag_from_evdev(BTN_LEFT)
+            ));
+            drag.set_vanishes_on_drop(true);
+        })
+        .unwrap();
+    assert!(!snapshot.is_alive());
+    quiesce(&outputs);
+    shell
+        .compositor
+        .mutate(|tree| drag.perform_drop(tree))
+        .unwrap();
+    assert!(drag.is_vanishing());
+    let snapshot = icons()[0].clone();
+    quiesce(&outputs);
+    assert!(!drag.is_vanishing());
+    assert!(!snapshot.is_alive());
+    assert!(icons().is_empty());
+    let settled = requested.get();
+    // A further real native plan is not a new animation clock request once
+    // both animations finished.
+    binding
+        .binding
+        .plan_frame(&shell.scene, 10_000_000_000, false, false);
+    assert_eq!(requested.get(), settled);
+    outputs[0].runtime.disable();
+    shell.scene.root().set_frame_requested_callback(None);
+    shell.shutdown().unwrap();
+    drop(binding);
+    drop(shell);
+    std::fs::remove_dir_all(dir).unwrap();
 }
