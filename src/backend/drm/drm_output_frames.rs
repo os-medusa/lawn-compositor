@@ -799,6 +799,11 @@ impl DrmOutputFrames {
     pub fn set_direct_scanout(&mut self, enabled: bool) {
         self.direct_scanout = enabled;
     }
+    /// Prepared backend policy for both direct and overlay promotion.
+    /// Per-frame capture, color, secure and geometry restrictions still apply.
+    pub fn plane_promotion_enabled(&self) -> bool {
+        self.direct_scanout
+    }
     pub fn set_secure_scanout(&mut self, enabled: bool) {
         if self.secure_scanout == enabled {
             return;

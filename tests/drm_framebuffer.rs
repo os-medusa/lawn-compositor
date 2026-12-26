@@ -4076,6 +4076,121 @@ fn source_secure_scanout_session_observer_requires_new_unlock_presentation() {
 }
 
 #[test]
+fn output_frame_binding_preserves_prepared_backend_plane_promotion_policy() {
+    use lawn_compositor::{
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        scene::scene::Scene,
+    };
+
+    struct PromotionHost {
+        inner: DrawHost,
+        client: Rc<dyn SurfaceBuffer>,
+        requests: Rc<RefCell<Vec<bool>>>,
+    }
+    impl OutputDrawHost for PromotionHost {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            // The ordinary frame has an actually importable mock-KMS client
+            // plane; the initial modeset still uses compositor-owned storage.
+            self.inner.direct = (!req.modeset).then(|| self.client.clone());
+            if !req.modeset {
+                self.requests.borrow_mut().push(req.allow_promotion);
+            }
+            self.inner.render_attempt(req, prepared, controller)
+        }
+    }
+
+    for allowed in [false, true] {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        scene.set_size(SIZE);
+        let compositor =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let model = Output {
+            name: "promotion-policy".into(),
+            pixel_size: SIZE,
+            ..Default::default()
+        };
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let (f, _binding) = NativeRuntimeFixture::new_with(main, config(0), |mut driver, loop_| {
+            // This is the same pre-binding policy set by the actual Vulkan
+            // factory. The legacy GLES constructor defaults to enabled.
+            if !allowed {
+                driver.set_direct_scanout(false);
+            }
+            let runtime = DrmOutputRuntime::new(
+                driver,
+                PromotionHost {
+                    inner: DrawHost::default(),
+                    client: buffer(XRGB, 0, 1),
+                    requests: requests.clone(),
+                },
+                loop_,
+            );
+            let binding = OutputFrameBinding::new(
+                compositor,
+                &runtime,
+                model,
+                Rc::new(FrameTokens::default()),
+                false,
+            )
+            .unwrap();
+            (runtime, binding)
+        });
+        assert_eq!(
+            f.runtime.inspect(|d| d.plane_promotion_enabled()).unwrap(),
+            allowed
+        );
+        assert!(f.runtime.enable().unwrap());
+        f.flip(1, 1);
+        assert!(requests.borrow().is_empty());
+        f.runtime.schedule_frame(Reason::Scene, false);
+        f.drive_to_commit(2);
+        assert_eq!(*requests.borrow(), [allowed]);
+        // The recording DRM controller actually TEST_ONLY/imports/commits
+        // the eligible plane only when the prepared backend permits it.
+        assert_eq!(
+            f.runtime
+                .inspect(|d| d.statistics().direct_scanout_frames)
+                .unwrap(),
+            u64::from(allowed)
+        );
+        assert_eq!(
+            f.runtime
+                .inspect(|d| d.frames().retained_planes().unwrap()[0].is_direct_scanout())
+                .unwrap(),
+            allowed
+        );
+        assert_eq!(
+            f.device
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::Prime)),
+            allowed
+        );
+        assert_eq!(commits(&f.device).len(), 2);
+        let fb = prop(&commits(&f.device)[1].0, PRIMARY, 1).unwrap();
+        if allowed {
+            assert_ne!(
+                fb, 57,
+                "actual mock client framebuffer replaces composition"
+            );
+        } else {
+            assert_eq!(
+                fb, 57,
+                "no unqualified client plane can replace composition"
+            );
+        }
+        f.flip(2, 2);
+    }
+}
+
+#[test]
 fn source_bound_outputs_route_local_generations_to_distinct_surface_callbacks() {
     use lawn_compositor::{
         compositor::{
@@ -7484,7 +7599,10 @@ fn actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger() {
     drop(wrong_owner);
     drop(other_owner);
     let (f, _bound) =
-        NativeRuntimeFixture::new_with(main, no_color_config(), |driver, event_loop| {
+        NativeRuntimeFixture::new_with(main, no_color_config(), |mut driver, event_loop| {
+            // Match the native Vulkan prepared-head policy before the typed
+            // scene/frame binding. Software Vulkan does not prove KMS readers.
+            driver.set_direct_scanout(false);
             let bound = SceneOutputBinding::new(
                 driver,
                 target(),
@@ -7502,6 +7620,13 @@ fn actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger() {
                 false,
             )
             .expect("shared typed native scene/frame binding");
+            assert!(
+                !bound
+                    .runtime
+                    .inspect(|d| d.plane_promotion_enabled())
+                    .unwrap(),
+                "typed Vulkan output binding must retain disabled promotion"
+            );
             (bound.runtime.clone(), bound)
         });
     assert!(completed.borrow().is_empty());

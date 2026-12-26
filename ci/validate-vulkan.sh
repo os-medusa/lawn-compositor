@@ -185,10 +185,11 @@ run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::i
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
 run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
-run_tests drm-legacy-and-real-readiness "$drm_test" 127 1
+run_tests drm-legacy-and-real-readiness "$drm_test" 128 1
 # The full previous group must cover existing Egl/mode owner, native event
 # readiness and capture, not only count unconnected unit checks.
 for test in source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_before_modeset \
+ output_frame_binding_preserves_prepared_backend_plane_promotion_policy \
  runtime_native_readiness_real_fence_wakes_retry_once_and_idle_gpu_proof_reaps \
  runtime_native_readiness_new_scene_supersedes_never_signaled_source \
  runtime_native_readiness_deferred_secure_change_withdraws_obsolete_desktop_wait \

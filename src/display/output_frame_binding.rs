@@ -137,7 +137,8 @@ impl OutputFrameBinding {
     ) -> io::Result<Rc<Self>> {
         runtime.update(|driver| {
             driver.set_presentation_output(Some(model.presentation.clone()));
-            driver.set_direct_scanout(true);
+            // Keep the prepared backend's plane promotion policy. A native
+            // Vulkan target may lack shared ownership proof with KMS readers.
             driver.set_secure_scanout(secure_scanout);
         })?;
         let binding = Rc::new(Self {
