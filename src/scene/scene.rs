@@ -237,20 +237,62 @@ impl Scene {
             return;
         }
         let context = renderer.state().output_context().clone();
+        let mut regional = true;
+        let sparse = self.root.sparse_repaint_safe(&mut regional);
+        let state = renderer.state();
+        let target_size = context.native_target_size;
+        // Only exact integer device coverage admits a rectangular proof.
+        // Leave rotated/fractional/letterboxed outputs, nested passes and
+        // color-managed paints on their original conservative damage path.
+        let regional_draw = (sparse
+            && regional
+            && context.transform == 0
+            && context.scale.is_finite()
+            && context.scale > 0.0
+            && context.scale.fract() == 0.0
+            && !context.logical_viewport.is_empty()
+            && context.logical_viewport.x() != i32::MIN
+            && context.logical_viewport.y() != i32::MIN
+            && !target_size.is_empty()
+            && renderer.viewport_size() == target_size
+            && (context.native_content_rect.is_empty()
+                || context.native_content_rect == Rect::from(target_size))
+            && context.logical_viewport.width() as f64 * context.scale == target_size.width as f64
+            && context.logical_viewport.height() as f64 * context.scale
+                == target_size.height as f64
+            && state.raster_scale() == context.scale
+            && state.paint_clip.is_none()
+            && state.rounded_clips().is_empty()
+            && state.opacity_scale == 1.0
+            && !state.overwrite_opaque
+            && state.window_corners.is_none()
+            && !state.reveal_hidden_surfaces
+            && !state.suppress_background_blur
+            && !state.suppress_window_outlines
+            && !state.color_managed())
+        .then_some(&*renderer);
         let (damage, samples, scope, kept) = {
             let mut trackers = self.damage_trackers.borrow_mut();
             let tracker = trackers.entry(context.output_id.clone()).or_default();
             let viewport = self.viewport_for(&context);
             let damage = if context.frame == 0 {
                 // Stand-alone renderer/tests have no display submission token.
-                tracker.update(&self.root, viewport, context.scale, context.transform, None)
+                tracker.update_for_draw(
+                    &self.root,
+                    viewport,
+                    context.scale,
+                    context.transform,
+                    None,
+                    regional_draw,
+                )
             } else {
-                tracker.stage_output(
+                tracker.stage_output_for_draw(
                     context.frame,
                     &self.root,
                     viewport,
                     context.scale,
                     context.transform,
+                    regional_draw,
                 )
             };
             let scope = tracker.scope();
@@ -262,7 +304,7 @@ impl Scene {
                 tracker.kept_backdrops(&keeps),
             )
         };
-        renderer.prepare_scene_damage(&damage, &samples, self.root.sparse_repaint_safe());
+        renderer.prepare_scene_damage(&damage, &samples, sparse);
         let mut pass = BackdropPass::new(renderer, scope, &kept);
         self.render_tree_and_finish(pass.renderer());
     }

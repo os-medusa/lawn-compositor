@@ -747,7 +747,12 @@ impl Renderer for Recorder {
         &mut self.state
     }
     fn viewport_size(&self) -> Size {
-        Size::new(400, 300)
+        let native = self.state.output_context().native_target_size;
+        if native.is_empty() {
+            Size::new(400, 300)
+        } else {
+            native
+        }
     }
     fn clear(&mut self, _: Color) {}
     fn fill_rect(&mut self, _: Rect, _: Color) {}
@@ -1313,4 +1318,141 @@ fn spanning_surface_covered_only_on_one_output_has_feedback_only_on_other() {
     let right = renderer.state.presentation_submission.as_ref().unwrap();
     assert!(right.contains(Some(&contents[0])));
     assert!(!right.contains(Some(&contents[1])));
+}
+
+fn add_opaque_rect(root: &NodeView, rect: Rect) -> NodeRef {
+    use lawn_compositor::scene::node_behavior::ColorNode;
+    let n = ColorNode::create(
+        Color {
+            r: 0.2,
+            g: 0.4,
+            b: 0.6,
+            a: 1.0,
+        },
+        "regional-coverage",
+    );
+    n.set_geometry(rect);
+    root.add_child(n).unwrap()
+}
+
+#[test]
+fn regional_draw_keeps_unpaid_display_debt_scanout_and_removed_coverage() {
+    let _lock = lock();
+    let viewport = r(0, 0, 100, 100);
+    let scene = Scene::default();
+    scene.set_size(viewport.size());
+    let lower = add_opaque_rect(scene.root(), viewport);
+    let left = add_opaque_rect(scene.root(), r(0, 0, 60, 100));
+    let right = add_opaque_rect(scene.root(), r(40, 0, 60, 100));
+    let mut renderer = Recorder::default();
+    let mut context = OutputRenderContext {
+        output_id: "regional-debt".into(),
+        logical_viewport: viewport,
+        native_target_size: viewport.size(),
+        frame: 1,
+        ..Default::default()
+    };
+    let mut draw =
+        |scene: &Scene, context: &OutputRenderContext, expected: Region, present: bool| {
+            renderer.set_output_context(context.clone());
+            scene.render(&mut renderer);
+            assert_eq!(renderer.damage.last(), Some(&expected));
+            if present {
+                assert!(scene.accept_frame(&context.output_id, context.frame));
+                assert!(scene.present_frame(&context.output_id, context.frame));
+            } else {
+                assert!(scene.discard_frame(&context.output_id, context.frame));
+            }
+        };
+    draw(&scene, &context, region(viewport), true);
+    context.frame = 2;
+    damage(&lower, viewport);
+    assert!(scene.has_damage(&context));
+    draw(&scene, &context, Region::default(), true);
+    context.frame = 3;
+    move_to(&right, 80, 0);
+    draw(&scene, &context, region(r(40, 0, 60, 100)), true);
+    context.frame = 4;
+    let unpaid_gap = r(63, 2, 5, 6);
+    damage(&lower, unpaid_gap);
+    draw(&scene, &context, region(unpaid_gap), false);
+    context.frame = 5;
+    damage(&lower, r(1, 1, 5, 5));
+    // A new hidden update may disappear from draw repair, never an older
+    // unpresented visible update (including a discarded submission).
+    draw(&scene, &context, region(unpaid_gap), true);
+    context.frame = 6;
+    let scanout_debt = r(2, 2, 5, 5);
+    damage(&lower, scanout_debt);
+    scene.stage_scanout(&context);
+    assert!(scene.discard_frame(&context.output_id, context.frame));
+    context.frame = 7;
+    // No regional proof was taken for the direct-scanout attempt. Respect
+    // the old conservative debt even though it is behind an opaque cover.
+    draw(&scene, &context, region(scanout_debt), true);
+    context.frame = 8;
+    let _retired = scene.root().remove_child(&left);
+    draw(&scene, &context, region(r(0, 0, 60, 100)), true);
+}
+
+#[test]
+fn regional_draw_preserves_capture_blur_protection_and_promoted_fallbacks() {
+    let _lock = lock();
+    let viewport = r(0, 0, 100, 100);
+    let updated = r(10, 4, 7, 6);
+    let scene = Scene::default();
+    scene.set_size(viewport.size());
+    let lower = add_opaque_rect(scene.root(), viewport);
+    let left = add_opaque_rect(scene.root(), r(0, 0, 60, 100));
+    let right = add_opaque_rect(scene.root(), r(40, 0, 60, 100));
+    let mut renderer = Recorder::default();
+    let context = OutputRenderContext {
+        output_id: "regional-protected".into(),
+        logical_viewport: viewport,
+        native_target_size: viewport.size(),
+        ..Default::default()
+    };
+    renderer.set_output_context(context.clone());
+    scene.render(&mut renderer);
+    damage(&lower, updated);
+    let count = renderer.damage.len();
+    renderer.state.capturing = true;
+    scene.render(&mut renderer);
+    assert_eq!(renderer.damage.len(), count);
+    assert!(scene.has_damage(&context));
+    renderer.state.capturing = false;
+    scene.render(&mut renderer);
+    assert_eq!(renderer.damage.last(), Some(&Region::default()));
+
+    left.with(|n| n.set_excluded_from_capture(true));
+    damage(&lower, updated);
+    scene.render(&mut renderer);
+    assert_eq!(renderer.damage.last(), Some(&region(updated)));
+    left.with(|n| n.set_excluded_from_capture(false));
+    right.with(|n| n.set_promoted_to_overlay(true));
+    damage(&lower, updated);
+    scene.render(&mut renderer);
+    assert_eq!(renderer.damage.last(), Some(&region(updated)));
+    right.with(|n| n.set_promoted_to_overlay(false));
+
+    let blur = add_blur(scene.root(), r(20, 0, 60, 100), GlassParams::default());
+    scene.render(&mut renderer);
+    damage(&lower, updated);
+    scene.render(&mut renderer);
+    assert!(renderer.damage.last().unwrap().contains_rect(updated));
+    let _retired = scene.root().remove_child(&blur);
+    scene.render(&mut renderer);
+
+    for (scale, transform) in [(1.25, 0), (1.0, 1)] {
+        let transformed = OutputRenderContext {
+            scale,
+            transform,
+            ..context.clone()
+        };
+        renderer.set_output_context(transformed.clone());
+        scene.render(&mut renderer);
+        damage(&lower, updated);
+        scene.render(&mut renderer);
+        assert_eq!(renderer.damage.last(), Some(&region(updated)));
+    }
 }

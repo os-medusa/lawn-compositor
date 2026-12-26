@@ -1336,3 +1336,178 @@ fn source_secure_shield_real_pixels_shared_texture_and_cover_transition() {
     assert_eq!(secure.wallpaper_image("panel").pixel(4, 4), 0x801a334d);
     assert!(secure.wallpaper_picture("panel").is_none());
 }
+
+#[test]
+fn native_regional_draw_opaque_union_keeps_uploaded_shm_and_repairs_reveal() {
+    use lawn_compositor::{
+        render::{damage::physical_damage_region, egl_renderer::SceneRenderTarget},
+        scene::surface_node::SurfaceTexture,
+    };
+
+    // Mesa pbuffer reports buffer-age zero. Like the existing sparse scissors
+    // fixture, inject a retained-image age-one target while using the real
+    // EGL drawing, texture upload, release, scissors and pixel readback path.
+    struct RetainedTarget {
+        inner: EglRenderTarget,
+        damage: Option<Region>,
+    }
+    impl SceneRenderTarget for RetainedTarget {
+        fn size(&self) -> Size {
+            self.inner.size()
+        }
+        fn make_current_for_probe(&self, context: &EglContext) -> bool {
+            context.make_current(Some(self.inner.surface())).is_ok()
+        }
+        fn begin_frame(&mut self, context: &EglContext) -> bool {
+            self.damage = None;
+            self.inner.begin_frame(context).is_ok()
+        }
+        fn damage_prepared(&self) -> bool {
+            self.damage.is_some()
+        }
+        fn prepare_damage(&mut self, damage: &Region, _: &[Rect], _: &OutputRenderContext) -> Rect {
+            self.damage = Some(damage.clone());
+            Rect::from(self.inner.size())
+        }
+        fn prepare_damage_region(
+            &mut self,
+            damage: &Region,
+            samples: &[Rect],
+            context: &OutputRenderContext,
+            sparse: bool,
+        ) -> Region {
+            assert!(sparse && samples.is_empty());
+            self.damage = Some(damage.clone());
+            physical_damage_region(damage, context, self.inner.size())
+        }
+        fn invalidate(&mut self) {
+            self.inner.invalidate();
+        }
+    }
+
+    let size = Size::new(32, 16);
+    let scene = Scene::default();
+    scene.set_size(size);
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let target = Rc::new(RefCell::new(RetainedTarget {
+        inner: EglRenderTarget::create_pbuffer(&egl, size).unwrap(),
+        damage: None,
+    }));
+    let mut renderer = EglRenderer::new(egl.clone());
+    let output = OutputRenderContext {
+        output_id: "regional-shm".into(),
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        ..Default::default()
+    };
+    renderer.set_output_context(output.clone());
+    assert!(renderer.begin_frame(target.clone()));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let lower = tree.create_surface();
+    let left = tree.create_surface();
+    let right = tree.create_surface();
+    let rgba = |size: Size, bgra: [u8; 4]| {
+        native_pixel_buffer(
+            size,
+            size.width * 4,
+            0,
+            &pixels_with_stride(size, size.width * 4, bgra),
+        )
+        .0
+    };
+    // Two overlapping opaque siblings jointly cover the viewport; neither
+    // alone can obscure the complete lower client. All three use native SHM.
+    for (id, position, extent, pixel) in [
+        (lower, Point::default(), size, [0, 0, 255, 255]),
+        (left, Point::default(), Size::new(16, 16), [255, 0, 0, 255]),
+        (right, Point::new(8, 0), Size::new(24, 16), [0, 255, 0, 255]),
+    ] {
+        tree.set_surface_position(id, position);
+        tree.surface_mut(id)
+            .unwrap()
+            .set_opaque_region(&Region::from(Rect::from(extent)));
+        let buffer = rgba(extent, pixel);
+        attach(&mut tree, id, &buffer);
+        assert!(tree.update_surface_texture(id, &mut renderer));
+        assert!(buffer.buffer().is_released());
+        assert!(surface_node(&tree, id).is_opaque());
+        assert!(matches!(
+            surface_node(&tree, id).texture(),
+            Some(SurfaceTexture::Copied(_))
+        ));
+    }
+    let check = |renderer: &mut EglRenderer, damage: Region, points: &[(i32, u32)]| {
+        scene.render(renderer);
+        assert_eq!(target.borrow().damage.as_ref(), Some(&damage));
+        let partial = native_output_bitmap(&egl, size);
+        let complete = renderer.capture_frame(|r| scene.render(r));
+        assert_eq!(
+            partial.bits(),
+            complete.bits(),
+            "retained repair differs from full capture"
+        );
+        for &(x, pixel) in points {
+            assert_eq!(partial.pixel(x, 8), pixel, "pixel at {x}");
+        }
+        renderer.cancel_frame();
+    };
+    check(
+        &mut renderer,
+        Region::from(Rect::from(size)),
+        &[(2, 0xff0000ff), (12, 0xff00ff00), (31, 0xff00ff00)],
+    );
+
+    assert!(renderer.begin_frame(target.clone()));
+    let yellow = rgba(size, [0, 255, 255, 255]);
+    let release = Rc::new(Cell::new(0));
+    yellow.buffer().set_release_callback({
+        let release = release.clone();
+        move || release.set(release.get() + 1)
+    });
+    let copied = surface_node(&tree, lower).texture().unwrap();
+    let s = tree.surface_mut(lower).unwrap();
+    s.attach(Some(&yellow), Point::default());
+    s.damage_buffer(Rect::from(size));
+    tree.commit(lower);
+    // The scheduling query occurs before upload. It must remain conservative
+    // and cannot make the newly attached wl_buffer wait behind two covers.
+    assert!(scene.has_damage(&output));
+    assert_eq!(release.get(), 0);
+    assert!(tree.update_surface_texture(lower, &mut renderer));
+    assert_eq!(release.get(), 1);
+    assert!(std::ptr::eq(
+        copied.texture(),
+        surface_node(&tree, lower).texture().unwrap().texture()
+    ));
+    check(
+        &mut renderer,
+        Region::default(),
+        &[(2, 0xff0000ff), (12, 0xff00ff00), (31, 0xff00ff00)],
+    );
+
+    assert!(renderer.begin_frame(target.clone()));
+    tree.set_surface_position(right, Point::new(24, 0));
+    assert!(scene.has_damage(&output));
+    // Old and new cover bounds remain damage, including areas still covered.
+    check(
+        &mut renderer,
+        Region::from(Rect::new(8, 0, 24, 16)),
+        &[(2, 0xff0000ff), (20, 0xffffff00), (31, 0xff00ff00)],
+    );
+
+    assert!(renderer.begin_frame(target.clone()));
+    let magenta = rgba(size, [255, 0, 255, 255]);
+    let s = tree.surface_mut(lower).unwrap();
+    s.attach(Some(&magenta), Point::default());
+    s.damage_buffer(Rect::from(size));
+    tree.commit(lower);
+    assert!(scene.has_damage(&output));
+    assert!(tree.update_surface_texture(lower, &mut renderer));
+    assert!(magenta.buffer().is_released());
+    // No bounding-box shortcut: only the actual uncovered gap is repaired.
+    check(
+        &mut renderer,
+        Region::from(Rect::new(16, 0, 8, 16)),
+        &[(2, 0xff0000ff), (20, 0xffff00ff), (31, 0xff00ff00)],
+    );
+}

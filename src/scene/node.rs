@@ -4,7 +4,11 @@
 //! Original scene/node.h and node.cpp: parent-owned trees, child stacking,
 //! accumulated geometry, visibility, change notification and damage history.
 //! Original virtual node behavior is connected through NodeBehavior.
-use super::node_behavior::{NodeBehavior, PlainNode};
+use super::{
+    node_behavior::{NodeBehavior, PlainNode},
+    surface_node::SurfaceNode,
+    window_animation::{AnimationStyle, WindowAnimation},
+};
 use crate::render::renderer::Renderer;
 use lawn_toolkit::base::{
     geometry::{Point, PointF, Rect},
@@ -493,15 +497,32 @@ impl NodeView {
     pub fn requires_full_repaint(&self) -> bool {
         self.virtual_behavior().requires_full_repaint()
     }
-    pub(super) fn sparse_repaint_safe(&self) -> bool {
+    pub(super) fn sparse_repaint_safe(&self, regional: &mut bool) -> bool {
         if !self.is_visible() && !self.paints_when_hidden() {
             return true;
         }
-        self.virtual_behavior().sparse_repaint_safe()
-            && self
-                .children()
-                .iter()
-                .all(|child| child.with(NodeView::sparse_repaint_safe).unwrap_or(false))
+        let behavior = self.virtual_behavior();
+        // This stricter proof is separate from the existing sparse-scissor
+        // opt-in. Retained animation snapshots may change their footprint
+        // even after settling; only the explicit direct style is admitted.
+        if *regional {
+            *regional = !behavior.paints_subtree()
+                && !behavior.paints_when_hidden()
+                && !self.is_promoted_to_overlay()
+                && !self.is_excluded_from_capture()
+                && behavior
+                    .downcast_ref::<WindowAnimation>()
+                    .is_none_or(|animation| animation.style() == AnimationStyle::None)
+                && behavior
+                    .downcast_ref::<SurfaceNode>()
+                    .is_none_or(|surface| !surface.has_content_shape());
+        }
+        behavior.sparse_repaint_safe()
+            && self.children().iter().all(|child| {
+                child
+                    .with(|node| node.sparse_repaint_safe(regional))
+                    .unwrap_or(false)
+            })
     }
     pub fn paints_when_hidden(&self) -> bool {
         self.virtual_behavior().paints_when_hidden()

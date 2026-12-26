@@ -5,14 +5,15 @@
 //! cc/trees/damage_tracker at revision 7acd40ddefff.
 use super::{
     node::{DamageId, Node, NodeView},
-    surface_node::SurfaceNode,
+    node_behavior::ColorNode,
+    surface_node::{SurfaceNode, SurfaceTexture},
 };
 use crate::render::{
     damage::{
         BackdropReach, K_BACKDROP_BLUR_SUPPORT, backdrop_reach, backdrop_reach_with_items,
         backdrop_support,
     },
-    renderer::{KeptBackdrop, opaque_backdrop},
+    renderer::{KeptBackdrop, Renderer, opaque_backdrop},
 };
 use lawn_toolkit::base::{
     geometry::{Point, Rect, RectF},
@@ -70,8 +71,17 @@ impl Cached {
     }
 }
 enum Step {
-    Damage(Region),
-    Blur { blurred: Rect, index: usize },
+    Damage {
+        region: Region,
+        // Only ordinary incremental body damage can be removed. Structural
+        // old/new damage and removed nodes have independent repair obligations.
+        ordinary: Option<Rect>,
+        stable_opaque: Option<Rect>,
+    },
+    Blur {
+        blurred: Rect,
+        index: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -276,15 +286,29 @@ impl DamageTracker {
         transform: u32,
         backdrop_changed: Option<&BackdropChanged<'_>>,
     ) -> Region {
+        self.update_for_draw(root, viewport, scale, transform, backdrop_changed, None)
+    }
+    pub(super) fn update_for_draw(
+        &mut self,
+        root: &NodeView,
+        viewport: Rect,
+        scale: f64,
+        transform: u32,
+        backdrop_changed: Option<&BackdropChanged<'_>>,
+        regional_draw: Option<&dyn Renderer>,
+    ) -> Region {
         let cached = self.cached.get_mut().take();
         let frame = match cached {
             Some(cached)
-                if backdrop_changed.is_none()
+                // The scheduling look-ahead predates buffer upload; opacity
+                // proof must use the actually ready sampled texture instead.
+                if regional_draw.is_none()
+                    && backdrop_changed.is_none()
                     && cached.matches(root, viewport, scale, transform) =>
             {
                 cached.frame
             }
-            _ => self.collect(root, viewport, scale, transform, backdrop_changed),
+            _ => self.collect(root, viewport, scale, transform, backdrop_changed, regional_draw),
         };
         self.history = frame.history;
         self.viewport = viewport;
@@ -303,13 +327,24 @@ impl DamageTracker {
         scale: f64,
         transform: u32,
     ) -> Region {
+        self.stage_output_for_draw(token, root, viewport, scale, transform, None)
+    }
+    pub(super) fn stage_output_for_draw(
+        &mut self,
+        token: u64,
+        root: &NodeView,
+        viewport: Rect,
+        scale: f64,
+        transform: u32,
+        regional_draw: Option<&dyn Renderer>,
+    ) -> Region {
         if !self.display_damage.can_stage(token) {
             // Stale or already accepted token; never damage a new frame's
             // credit. Conservative full redraw if a caller violates ordering.
             return Region::from(viewport);
         }
         let old_debt = self.display_damage.debt_through(token);
-        let changed = self.update(root, viewport, scale, transform, None);
+        let changed = self.update_for_draw(root, viewport, scale, transform, None, regional_draw);
         let staged = self.display_damage.stage(token, changed);
         debug_assert!(staged);
         // A failed attempt may not have actually updated retained blur
@@ -348,7 +383,7 @@ impl DamageTracker {
     }
 
     pub fn has_damage(&self, root: &NodeView, viewport: Rect, scale: f64, transform: u32) -> bool {
-        let frame = self.collect(root, viewport, scale, transform, None);
+        let frame = self.collect(root, viewport, scale, transform, None, None);
         let damaged = !frame.damage.is_empty();
         *self.cached.borrow_mut() = Some(Cached {
             mutations: Node::mutations(),
@@ -394,6 +429,7 @@ impl DamageTracker {
         scale: f64,
         transform: u32,
         backdrop_changed: Option<&BackdropChanged<'_>>,
+        regional_draw: Option<&dyn Renderer>,
     ) -> Frame {
         let mut collector = Collector {
             tracker: self,
@@ -406,6 +442,11 @@ impl DamageTracker {
             frame: Frame::default(),
             steps: Vec::new(),
             filtered: false,
+            regional_draw: if self.root_is_viewport {
+                None
+            } else {
+                regional_draw
+            },
         };
         collector.visit(root, false, false, false);
         collector.finish()
@@ -433,6 +474,7 @@ struct Collector<'a> {
     frame: Frame,
     steps: Vec<Step>,
     filtered: bool,
+    regional_draw: Option<&'a dyn Renderer>,
 }
 
 impl Collector<'_> {
@@ -510,6 +552,9 @@ impl Collector<'_> {
             !hidden && node.requires_full_repaint() && bounds.intersects(self.viewport);
         let redraws_children = redrawn
             || (node.damage_id() != self.root && node.redraws_subtree(self.viewport, self.scale));
+        if redraws_children {
+            self.regional_draw = None;
+        }
         let split = node.children_below_parent().min(children.len());
         let first = children
             .iter()
@@ -569,7 +614,27 @@ impl Collector<'_> {
                     }
                 }
             }
-            self.steps.push(Step::Damage(damage));
+            let mut ordinary = None;
+            let mut stable_opaque = None;
+            if let Some(renderer) = self.regional_draw.filter(|_| {
+                !changed && !redrawn && bounds == node.absolute_geometry() && !bounds.is_empty()
+            }) {
+                let (admissible, opaque) = ordinary_body(node, surface.as_deref(), renderer);
+                // Intersect in scene coordinates before translating so an
+                // off-output extreme coordinate cannot saturate into coverage.
+                let clipped = local(bounds.intersected(self.viewport), self.origin);
+                if admissible && !clipped.is_empty() {
+                    ordinary = Some(clipped);
+                    if opaque {
+                        stable_opaque = Some(clipped);
+                    }
+                }
+            }
+            self.steps.push(Step::Damage {
+                region: damage,
+                ordinary,
+                stable_opaque,
+            });
             if let Some(surface) = &surface {
                 if surface.reads_content_glass() {
                     if self.transform != 0 || self.scale <= 0.0 {
@@ -599,6 +664,13 @@ impl Collector<'_> {
     }
 
     fn finish(mut self) -> Frame {
+        // Traverse the existing paint-order steps backwards. A union of
+        // stable later opaque paints covers only fresh incremental damage.
+        // This uses no additional scene owner and never changes visibility,
+        // buffer upload, protocol feedback, snapshot history or old debt.
+        if self.regional_draw.is_some() && !self.filtered && self.frame.blurs.is_empty() {
+            subtract_covered_body_damage(&mut self.steps);
+        }
         let damage = &mut self.frame.damage;
         for (id, previous) in &self.tracker.history {
             if !self.frame.history.contains_key(id) {
@@ -611,7 +683,7 @@ impl Collector<'_> {
             || self.transform != self.tracker.transform;
         for step in self.steps {
             match step {
-                Step::Damage(region) => *damage += region,
+                Step::Damage { region, .. } => *damage += region,
                 Step::Blur { blurred, index } => {
                     let blur = &mut self.frame.blurs[index];
                     let sampled = local(blur.sampled, self.origin);
@@ -651,6 +723,81 @@ impl Collector<'_> {
         }
         *damage = damage.translated(self.origin.x, self.origin.y);
         self.frame
+    }
+}
+
+/// An exact rectangular paint, not merely a node claiming Content::Opaque.
+/// In particular imported/shared images may carry independent availability
+/// and GPU-sample obligations. Only private, ready, same-renderer copies are
+/// admitted here. Color nodes have no sampled-resource obligation.
+fn ordinary_body(
+    node: &NodeView,
+    surface: Option<&SurfaceNode>,
+    renderer: &dyn Renderer,
+) -> (bool, bool) {
+    if let Some(color) = node.behavior::<ColorNode>() {
+        let color = color.color();
+        let finite = [color.r, color.g, color.b, color.a]
+            .iter()
+            .all(|v| v.is_finite());
+        return (finite, finite && color.a == 1.0);
+    }
+    if let Some(surface) = surface {
+        if surface.alpha().is_finite()
+            && surface.texture_mapping() == AffineTransform::default()
+            && !surface.has_content_shape()
+            && !surface.has_background_blur()
+            && !surface.has_subsurface_blur()
+            && !surface.reads_content_glass()
+            && let Some(SurfaceTexture::Copied(texture)) = surface.texture()
+            && !texture.size().is_empty()
+            && renderer.can_reuse_texture(texture.as_ref())
+        {
+            return (
+                true,
+                surface.alpha() == 1.0
+                    && surface.is_opaque()
+                    && (!texture.format().has_alpha() || texture.metadata().content_opaque.get()),
+            );
+        }
+    }
+    (false, false)
+}
+
+fn subtract_covered_body_damage(steps: &mut [Step]) {
+    // Region fragmentation is client-influenced. Stop accumulating a proof
+    // rather than falling back to an over-covering bounding rectangle.
+    const MAX_COVER_RECTS: usize = 64;
+    let mut covered = Region::default();
+    let mut cover_budget = MAX_COVER_RECTS;
+    for step in steps.iter_mut().rev() {
+        let Step::Damage {
+            region,
+            ordinary,
+            stable_opaque,
+        } = step
+        else {
+            continue;
+        };
+        if let Some(bounds) = *ordinary
+            && !region.is_empty()
+            && region.rect_count() <= MAX_COVER_RECTS
+            && covered.intersects_rect(bounds)
+        {
+            let remainder = region.subtracted(&covered.intersected(&Region::from(bounds)));
+            if remainder.rect_count() <= MAX_COVER_RECTS {
+                *region = remainder;
+            }
+        }
+        if let Some(bounds) = *stable_opaque
+            && cover_budget > 0
+        {
+            cover_budget -= 1;
+            let union = covered.united(&Region::from(bounds));
+            if union.rect_count() <= MAX_COVER_RECTS {
+                covered = union;
+            }
+        }
     }
 }
 
