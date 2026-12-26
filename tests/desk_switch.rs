@@ -39,6 +39,7 @@ struct Recorder {
     draws: Vec<(usize, RectF, f32)>,
     fills: Vec<RectF>,
     fail: bool,
+    unusable_frame: Option<usize>,
 }
 impl Renderer for Recorder {
     fn state(&self) -> &RenderState {
@@ -49,6 +50,11 @@ impl Renderer for Recorder {
     }
     fn viewport_size(&self) -> Size {
         Size::new(1000, 800)
+    }
+    fn can_reuse_texture(&self, texture: &dyn Texture) -> bool {
+        texture
+            .downcast_ref::<Frame>()
+            .is_none_or(|frame| Some(frame.1) != self.unusable_frame)
     }
     fn clear(&mut self, _: Color) {}
     fn fill_rect(&mut self, v: Rect, _: Color) {
@@ -499,7 +505,7 @@ impl Session {
             self._main.event_loop().dispatch_received().unwrap();
         }
     }
-    fn paint(&self, id: &str) {
+    fn paint_unflushed(&self, id: &str) {
         self.renderer
             .borrow_mut()
             .set_output_context(OutputRenderContext {
@@ -511,6 +517,9 @@ impl Session {
             });
         self.node
             .with(|n| n.render(&mut *self.renderer.borrow_mut()));
+    }
+    fn paint(&self, id: &str) {
+        self.paint_unflushed(id);
         self.flush();
     }
     fn active(&self) -> bool {
@@ -557,6 +566,240 @@ fn another_key_extends_live_animation_without_another_start_capture() {
     assert_eq!(f.shots.get(), 1);
 }
 #[test]
+fn stale_posted_capture_callback_cannot_stop_retargeted_capture_timeout() {
+    use lawn_compositor::wm::desks::DesksSwitchSource::DeskSwitchShortcut;
+    let f = Session::new(&["out"]);
+    f.add(2);
+    f.activate(1);
+    let original = f.m.desks().animation().unwrap();
+    // The first screenshot is actually taken and its WM callback queued,
+    // but the event loop has not delivered it yet.
+    f.paint_unflushed("out");
+    assert!(
+        f.node
+            .with(|n| {
+                let s = n.behavior::<Switch>().unwrap();
+                s.ending_screenshot_taken() && !s.is_animating()
+            })
+            .unwrap()
+    );
+    assert!(
+        f.tree
+            .mutate(|t| f
+                .m
+                .desks()
+                .activate_adjacent_desk(t, false, DeskSwitchShortcut))
+            .unwrap()
+    );
+    assert!(Rc::ptr_eq(&original, &f.m.desks().animation().unwrap()));
+    assert_eq!(f.m.desks().active_desk_index(), 2);
+    f.flush();
+    assert!(
+        f.node
+            .with(|n| {
+                let s = n.behavior::<Switch>().unwrap();
+                !s.ending_screenshot_taken() && !s.is_animating()
+            })
+            .unwrap(),
+        "old posted capture cannot start the new unresolved phase"
+    );
+    // Do not supply the new screenshot. The original bounded timeout must
+    // still retire this exact new capture instead of leaving it stranded.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while f.m.desks().animation().is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        f.flush();
+    }
+    assert!(f.m.desks().animation().is_none() && !f.active());
+    assert_eq!(f.m.desks().active_desk_index(), 2);
+}
+#[test]
+fn stale_deferred_timeout_cannot_retire_retargeted_capture() {
+    use lawn_compositor::wm::desks::{
+        DesksSwitchSource::DeskSwitchShortcut, desk_animation::DeskAnimation,
+    };
+    use lawn_toolkit::base::timer::Timer;
+    let f = Session::new(&["out"]);
+    f.add(2);
+    f.activate(1);
+    let original = f.m.desks().animation().unwrap();
+    // This sentinel is ordered after the already active ending-screenshot
+    // timeout. A real dispatch of its later deadline proves the older
+    // timeout has fired, not merely that the test slept for a while.
+    let sentinel = Timer::new(f._main.event_loop());
+    sentinel.set_single_shot(true);
+    let fired = Rc::new(Cell::new(false));
+    sentinel.on_timeout({
+        let fired = fired.clone();
+        move |_| fired.set(true)
+    });
+    sentinel
+        .start_with(std::time::Duration::from_millis(
+            DeskAnimation::ENDING_SCREENSHOT_TIMEOUT_MS + 10,
+        ))
+        .unwrap();
+    f.tree
+        .mutate(|t| {
+            assert!(!f.tree.can_mutate_now());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !fired.get() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                f.flush();
+            }
+            assert!(fired.get(), "real deadline dispatch");
+            // Old timeout mutation is deferred behind this exact tree lease.
+            assert!(
+                f.node
+                    .with(|n| !n.behavior::<Switch>().unwrap().ending_screenshot_taken())
+                    .unwrap()
+            );
+            f.paint_unflushed("out");
+            assert!(!f.tree.can_mutate_now());
+            assert!(
+                f.m.desks()
+                    .activate_adjacent_desk(t, false, DeskSwitchShortcut)
+            );
+            assert!(Rc::ptr_eq(&original, &f.m.desks().animation().unwrap()));
+        })
+        .unwrap();
+    f.flush();
+    assert!(f.active());
+    assert!(Rc::ptr_eq(&original, &f.m.desks().animation().unwrap()));
+    assert_eq!(f.m.desks().active_desk_index(), 2);
+    assert!(
+        f.node
+            .with(|n| !n.behavior::<Switch>().unwrap().ending_screenshot_taken())
+            .unwrap()
+    );
+    f.finish();
+    assert!(!f.active() && f.m.desks().animation().is_none());
+}
+#[test]
+fn deferred_timeout_still_retires_owner_if_visual_node_dies_before_delivery() {
+    use lawn_compositor::wm::desks::desk_animation::DeskAnimation;
+    use lawn_toolkit::base::timer::Timer;
+    let f = Session::new(&["out"]);
+    f.add(1);
+    f.activate(1);
+    let original = f.m.desks().animation().unwrap();
+    let sentinel = Timer::new(f._main.event_loop());
+    sentinel.set_single_shot(true);
+    let fired = Rc::new(Cell::new(false));
+    sentinel.on_timeout({
+        let fired = fired.clone();
+        move |_| fired.set(true)
+    });
+    sentinel
+        .start_with(std::time::Duration::from_millis(
+            DeskAnimation::ENDING_SCREENSHOT_TIMEOUT_MS + 10,
+        ))
+        .unwrap();
+    f.tree
+        .mutate(|_| {
+            assert!(!f.tree.can_mutate_now());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !fired.get() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                f.flush();
+            }
+            assert!(fired.get(), "real earlier timeout now deferred");
+            assert!(Rc::ptr_eq(&original, &f.m.desks().animation().unwrap()));
+            assert!(f.node.is_alive());
+            // The single-shot timer already fired with a live generation. Its
+            // exact weak node now dies before the outer tree lease releases.
+            drop(f._scene.root().remove_child(&f.node).unwrap());
+            assert!(!f.node.is_alive());
+        })
+        .unwrap();
+    f.flush();
+    assert!(f.m.desks().animation().is_none());
+    assert_eq!(f.m.desks().active_desk_index(), 1);
+}
+#[test]
+fn incompatible_stop_does_not_deliver_old_finish_to_reentrant_replacement() {
+    let mut f = Fixture::new();
+    f.start(Continuous, &["out"]);
+    f.r.unusable_frame = Some(0);
+    let replacement: DeskFrames = [(
+        "out".into(),
+        Some(Box::new(Frame(Default::default(), 7)) as Box<dyn Texture>),
+    )]
+    .into();
+    let replacement = RefCell::new(Some(replacement));
+    let new_finished = Rc::new(Cell::new(0));
+    f.n.with(|n| {
+        n.set_change_callback(Some(Rc::new({
+            let node = f.n.clone();
+            let new_finished = new_finished.clone();
+            move || {
+                let frames = replacement.borrow_mut().take();
+                let Some(frames) = frames else {
+                    return;
+                };
+                node.with(|n| {
+                    let s = n.behavior::<Switch>().unwrap();
+                    s.set_finished_callback(Some(Rc::new({
+                        let new_finished = new_finished.clone();
+                        move || new_finished.set(new_finished.get() + 1)
+                    })));
+                    s.start(n, Continuous, 3, 0, 2, frames, 1000);
+                });
+            }
+        })))
+    })
+    .unwrap();
+    f.paint("out", 1.);
+    assert_eq!(f.finished.get(), 0);
+    assert_eq!(new_finished.get(), 0);
+    assert!(f.call(|s, _| s.is_active()));
+    assert_eq!(f.r.captures, 0);
+    f.paint("out", 1.);
+    assert_eq!(f.draw(7), Some((0., 1.)));
+}
+#[test]
+fn stale_posted_finish_cannot_retire_retargeted_capture() {
+    use lawn_compositor::wm::desks::DesksSwitchSource::DeskSwitchShortcut;
+    let f = Session::new(&["out"]);
+    f.add(2);
+    f.activate(1);
+    let original = f.m.desks().animation().unwrap();
+    f.paint("out");
+    assert!(
+        f.node
+            .with(|n| n.behavior::<Switch>().unwrap().is_animating())
+            .unwrap()
+    );
+    f.now.set(f.now.get() + 1000);
+    f.paint_unflushed("out");
+    assert!(
+        f.node
+            .with(|n| !n.behavior::<Switch>().unwrap().is_animating())
+            .unwrap()
+    );
+    // Old finish callback is queued, not delivered. Extend the same actual
+    // DeskAnimation to a different desk and leave its capture unresolved.
+    assert!(
+        f.tree
+            .mutate(|t| f
+                .m
+                .desks()
+                .activate_adjacent_desk(t, false, DeskSwitchShortcut))
+            .unwrap()
+    );
+    assert!(Rc::ptr_eq(&original, &f.m.desks().animation().unwrap()));
+    f.flush();
+    assert!(f.active());
+    assert!(Rc::ptr_eq(&original, &f.m.desks().animation().unwrap()));
+    assert!(
+        f.node
+            .with(|n| !n.behavior::<Switch>().unwrap().ending_screenshot_taken())
+            .unwrap()
+    );
+    f.finish();
+    assert!(!f.active() && f.m.desks().animation().is_none());
+    assert_eq!(f.m.desks().active_desk_index(), 2);
+}
+#[test]
 fn removal_completes_after_target_was_activated() {
     let f = Session::new(&["out"]);
     f.add(1);
@@ -595,6 +838,25 @@ fn missing_output_times_out_without_holding_the_switch() {
         f.flush();
     }
     assert!(f.m.desks().animation().is_none() && !f.active());
+    assert_eq!(f.m.desks().active_desk_index(), 1);
+}
+#[test]
+fn missing_visual_node_still_retires_current_animation_at_timeout() {
+    let f = Session::new(&["out"]);
+    f.add(1);
+    f.activate(1);
+    assert!(f.m.desks().animation().is_some());
+    // Retire the exact weak visual owner, not the controller. The timer
+    // cannot ask a dead node for a capture generation, but the current
+    // controller must still finish the real desk switch.
+    drop(f._scene.root().remove_child(&f.node).unwrap());
+    assert!(!f.node.is_alive());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while f.m.desks().animation().is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        f.flush();
+    }
+    assert!(f.m.desks().animation().is_none());
     assert_eq!(f.m.desks().active_desk_index(), 1);
 }
 #[test]

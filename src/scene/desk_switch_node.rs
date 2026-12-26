@@ -454,6 +454,9 @@ impl DeskSwitchNode {
         n.notify_changed();
     }
     pub fn replace_animation(&self, end: i32) -> bool {
+        // A cached replacement can advance without taking another screenshot.
+        // Fence both posted phase callbacks even in that case.
+        self.generation.set(self.generation.get().wrapping_add(1));
         let mut s = self.s.borrow_mut();
         s.starting = s.ending;
         s.ending = end;
@@ -466,9 +469,9 @@ impl DeskSwitchNode {
     }
     pub fn end_swipe_animation(&self, n: &NodeView, t: f64) -> i32 {
         let mut s = self.s.borrow_mut();
-        let before = s.capture;
+        let before = (s.capture, s.ending);
         let d = s.end_swipe(t, self.now());
-        if before != s.capture {
+        if before != (s.capture, s.ending) {
             self.generation.set(self.generation.get().wrapping_add(1));
         }
         drop(s);
@@ -487,6 +490,11 @@ impl DeskSwitchNode {
     }
     pub fn ending_screenshot_taken(&self) -> bool {
         self.s.borrow().capture.is_none()
+    }
+    /// Identity of the current transition/capture request, including
+    /// same-index replacements and terminal retirement.
+    pub fn transition_generation(&self) -> u64 {
+        self.generation.get()
     }
     pub fn ending_desk(&self) -> i32 {
         self.s.borrow().ending
@@ -821,12 +829,17 @@ impl NodeBehavior for DeskSwitchNode {
                 // effect, not the ending-screenshot proof; the distinct
                 // finished callback retires the WM animation/timeout.
                 let already_finished = self.s.borrow().finished;
+                let cb = self.finished_cb.borrow().clone();
+                let stopped_generation = self.generation.get().wrapping_add(1);
                 self.stop(n);
-                if !already_finished {
-                    let cb = self.finished_cb.borrow().clone();
-                    if let Some(cb) = cb {
-                        cb();
-                    }
+                // stop notifies observers. If scheduling synchronously
+                // replaced the owner, never deliver this old terminal event
+                // to the replacement generation or callback.
+                if !already_finished
+                    && self.generation.get() == stopped_generation
+                    && let Some(cb) = cb
+                {
+                    cb();
                 }
             }
             return;

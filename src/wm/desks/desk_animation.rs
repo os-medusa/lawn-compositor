@@ -68,6 +68,26 @@ impl DeskAnimation {
             }
         )
     }
+    fn is_current(&self) -> bool {
+        !self.finished.get()
+            && self
+                .controller
+                .upgrade()
+                .and_then(|c| c.animation())
+                .is_some_and(|a| std::ptr::eq(a.as_ref(), self))
+    }
+    /// Timeout debt is distinct from a completed capture. The original
+    /// controller must also retire if its exact weak visual node vanished;
+    /// encode that absence separately so a new node/request cannot inherit it.
+    fn pending_timeout_receipt(&self) -> Option<Option<u64>> {
+        match self
+            .with_node(|s, _| (!s.ending_screenshot_taken()).then(|| s.transition_generation()))
+        {
+            Some(Some(generation)) => Some(Some(generation)),
+            Some(None) => None,
+            None => Some(None),
+        }
+    }
     fn with_node<T>(&self, f: impl FnOnce(&DeskSwitchNode, &NodeView) -> T) -> Option<T> {
         self.node
             .as_ref()?
@@ -97,9 +117,24 @@ impl DeskAnimation {
         let weak = Rc::downgrade(&a);
         let dispatcher = m.surface_dispatcher();
         timer.on_timeout(move |_| {
+            let Some(receipt) = weak
+                .upgrade()
+                .filter(|a| a.is_current())
+                .and_then(|a| a.pending_timeout_receipt())
+            else {
+                return;
+            };
             let w = weak.clone();
             dispatcher.mutate_when_idle(move |t| {
-                if let Some(a) = w.upgrade() {
+                if let Some(a) = w.upgrade().filter(|a| {
+                    a.is_current() && {
+                        let current = a.pending_timeout_receipt();
+                        // The exact weak visual node may disappear between
+                        // timeout delivery and release of the tree lease.
+                        // It cannot resurrect under the same NodeRef.
+                        current == Some(receipt) || current == Some(None)
+                    }
+                }) {
                     a.finish(t, true);
                 }
             });
@@ -151,12 +186,27 @@ impl DeskAnimation {
             let w = Rc::downgrade(&a);
             let mw = Rc::downgrade(&m);
             s.set_ending_screenshot_callback(Some(Rc::new(move || {
+                let Some(generation) = w.upgrade().filter(|a| a.is_current()).and_then(|a| {
+                    a.with_node(|s, _| {
+                        s.ending_screenshot_taken()
+                            .then(|| s.transition_generation())
+                    })
+                    .flatten()
+                }) else {
+                    return;
+                };
                 if let Some(m) = mw.upgrade() {
                     let w = w.clone();
                     m.run_later(
                         Duration::ZERO,
                         Box::new(move |_| {
-                            if let Some(a) = w.upgrade().filter(|a| !a.finished.get()) {
+                            if let Some(a) = w.upgrade().filter(|a| {
+                                a.is_current()
+                                    && a.with_node(|s, _| {
+                                        s.transition_generation() == generation
+                                            && s.ending_screenshot_taken()
+                                    }) == Some(true)
+                            }) {
                                 a.captured();
                             }
                         }),
@@ -166,14 +216,25 @@ impl DeskAnimation {
             let w = Rc::downgrade(&a);
             let mw = Rc::downgrade(&m);
             s.set_finished_callback(Some(Rc::new(move || {
+                let Some(generation) = w
+                    .upgrade()
+                    .filter(|a| a.is_current())
+                    .and_then(|a| a.with_node(|s, _| s.transition_generation()))
+                else {
+                    return;
+                };
                 if let Some(m) = mw.upgrade() {
                     let w = w.clone();
                     m.run_later(
                         Duration::ZERO,
                         Box::new(move |t| {
                             if let Some(a) = w.upgrade().filter(|a| {
-                                a.with_node(|s, _| !s.is_animating() && !s.is_tracking())
-                                    == Some(true)
+                                a.is_current()
+                                    && a.with_node(|s, _| {
+                                        s.transition_generation() == generation
+                                            && !s.is_animating()
+                                            && !s.is_tracking()
+                                    }) == Some(true)
                             }) {
                                 a.finish(t, false);
                             }

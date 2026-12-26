@@ -78,10 +78,10 @@ report format cargo fmt --check
 # One locked source compile, explicit artifacts rather than guessing a binary
 # or rebuilding shared Rust dependencies once per test. Integration tests
 # cause Cargo to build the actual compositor bin too.
-bash ci/with-toolkit-source.sh test --locked --features vulkan --lib --test vulkan_renderer --test layer_shell_protocol --test drm_framebuffer --test linux_dmabuf_protocol --test image_capture --test window_animation --test overview_node --test vulkan_screen_transition --test vulkan_desk_transition --test compositor_options --test headless_backend --no-run --message-format=json  > "$evidence/build.jsonl" 2> >(tee "$evidence/build.stderr" >&2)
+bash ci/with-toolkit-source.sh test --locked --features vulkan --lib --test vulkan_renderer --test layer_shell_protocol --test drm_framebuffer --test linux_dmabuf_protocol --test image_capture --test window_animation --test overview_node --test vulkan_screen_transition --test vulkan_desk_transition --test desk_switch --test compositor_options --test headless_backend --no-run --message-format=json  > "$evidence/build.jsonl" 2> >(tee "$evidence/build.stderr" >&2)
 python3 - "$evidence/build.jsonl" "$scratch/executables.json" <<'PY'
 import hashlib,json,pathlib,sys
-wanted={"lawn_compositor":("lib",True),"vulkan_renderer":("test",True),"layer_shell_protocol":("test",True),"drm_framebuffer":("test",True),"linux_dmabuf_protocol":("test",True),"image_capture":("test",True),"window_animation":("test",True),"overview_node":("test",True),"vulkan_screen_transition":("test",True),"vulkan_desk_transition":("test",True),"compositor_options":("test",True),"headless_backend":("test",True),"lawn-compositor":("bin",False)}
+wanted={"lawn_compositor":("lib",True),"vulkan_renderer":("test",True),"layer_shell_protocol":("test",True),"drm_framebuffer":("test",True),"linux_dmabuf_protocol":("test",True),"image_capture":("test",True),"window_animation":("test",True),"overview_node":("test",True),"vulkan_screen_transition":("test",True),"vulkan_desk_transition":("test",True),"desk_switch":("test",True),"compositor_options":("test",True),"headless_backend":("test",True),"lawn-compositor":("bin",False)}
 found={}
 completed=False
 for line in open(sys.argv[1]):
@@ -122,6 +122,7 @@ animation_test=$(artifact window_animation)
 overview_test=$(artifact overview_node)
 screen_transition_test=$(artifact vulkan_screen_transition)
 desk_transition_test=$(artifact vulkan_desk_transition)
+desk_switch_test=$(artifact desk_switch)
 options_test=$(artifact compositor_options)
 headless_test=$(artifact headless_backend)
 compositor=$(artifact lawn-compositor)
@@ -190,6 +191,7 @@ run_tests actual-vulkan-cancelled-screen-transition "$screen_transition_test" 2 
 run_tests actual-gles-local-target-version "$libtest" 1 0 render::renderer::local_texture_version_tests::
 run_tests actual-vulkan-local-target-version "$libtest" 1 0 render::vulkan_renderer::local_texture_version_tests::
 run_tests actual-vulkan-cancelled-desk-transition "$desk_transition_test" 4 0
+run_tests desk-switch-owner-generation "$desk_switch_test" 29 0
 run_tests actual-vulkan-private-capture "$libtest" 7 0 render::vulkan_renderer::private_capture_tests::
 run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::image_capture::private_capture_proof_tests::private_capture_proof_rechecks_generation_and_authority_before_publication --exact
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
