@@ -283,6 +283,43 @@ impl WindowDebugService {
             .clone()
             .map_or_else(Vec::new, |f| f())
     }
+    /// This work is shared by all render heads and captures. Read the
+    /// existing hierarchy directly, not a sum of per-output statistics.
+    /// Like window diagnostics, do not reveal live activity during a secure
+    /// session. All values stay integer-exact on D-Bus.
+    fn texture_upload_stats(&self) -> fdo::Result<BTreeMap<String, u64>> {
+        let denied = || {
+            fdo::Error::AccessDenied("Window diagnostics unavailable in a secure session".into())
+        };
+        if !self.can_read_windows() {
+            return Err(denied());
+        }
+        let work = self
+            .manager
+            .surface_dispatcher()
+            .try_read(SurfaceHierarchy::texture_upload_work)
+            .map_err(|_| fdo::Error::Failed("Surface diagnostics are busy".into()))?;
+        // Reading the dispatcher can drain previously deferred owner work,
+        // including a transition into the secure session. Recheck admission.
+        if !self.can_read_windows() {
+            return Err(denied());
+        }
+        let pending = u64::try_from(work.pending)
+            .map_err(|_| fdo::Error::Failed("Texture upload queue size is out of range".into()))?;
+        Ok(BTreeMap::from([
+            ("indexed_examined".into(), work.indexed_examined),
+            (
+                "copied_storage_transactions_accepted".into(),
+                work.copied_storage_transactions_accepted,
+            ),
+            ("deferral_decisions".into(), work.deferral_decisions),
+            (
+                "coalesced_applied_updates".into(),
+                work.coalesced_applied_updates,
+            ),
+            ("pending".into(), pending),
+        ]))
+    }
     pub fn move_window(&self, id: u64, x: i32, y: i32) -> bool {
         self.window(id, |t, w| {
             w.request_bounds(t, Rect::new(x, y, w.bounds().width(), w.bounds().height()))
@@ -355,6 +392,12 @@ impl Wire {
     }
     async fn memory_stats(&self) -> fdo::Result<Vec<String>> {
         self.local.call(|s| s.memory_stats()).await.ok_or_else(gone)
+    }
+    async fn texture_upload_stats(&self) -> fdo::Result<BTreeMap<String, u64>> {
+        self.local
+            .call(|s| s.texture_upload_stats())
+            .await
+            .ok_or_else(gone)?
     }
     #[zbus(out_args("result"))]
     async fn move_window(&self, id: u64, x: i32, y: i32) -> fdo::Result<bool> {

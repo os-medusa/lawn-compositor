@@ -608,6 +608,70 @@ fn debug_wire_describes_mock_window_and_never_enables_input_by_registration() {
     assert!(!call!("PointerMotion", (1., 2.), bool));
     assert!(!call!("PointerButton", (1u32, true), bool));
     assert!(!call!("Key", (1u32, false), bool));
+
+    // The production diagnostics are read-only and use the current session
+    // admission. Populate real hierarchy debt, not an injected stats callback.
+    svc.set_read_only(true);
+    let session = Rc::downgrade(&f.session);
+    svc.set_window_read_admission(Some(Rc::new(move || {
+        session
+            .upgrade()
+            .is_some_and(|s| !s.is_blocked() && !s.is_sleeping())
+    })));
+    let baseline = tree.read(|t| t.texture_upload_work());
+    let debt = tree
+        .mutate(|t| {
+            let id = t.create_surface();
+            for _ in 0..2 {
+                t.surface_mut(id).unwrap().attach(None, Default::default());
+                t.commit(id);
+            }
+            id
+        })
+        .unwrap();
+    let work = tree.read(|t| t.texture_upload_work());
+    assert_eq!(
+        work.coalesced_applied_updates,
+        baseline.coalesced_applied_updates + 1
+    );
+    assert_eq!(work.pending, baseline.pending + 1);
+    let upload_stats = || {
+        let peer = f.peer.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(async_io::block_on(
+                peer.proxy(":1.10", debug::PATH, debug::SERVICE)
+                    .call::<_, std::collections::BTreeMap<String, u64>>("TextureUploadStats", &()),
+            ));
+        });
+        f.wait(&rx)
+    };
+    let stats = upload_stats().unwrap();
+    assert_eq!(stats.len(), 5);
+    assert_eq!(stats["indexed_examined"], work.indexed_examined);
+    assert_eq!(
+        stats["copied_storage_transactions_accepted"],
+        work.copied_storage_transactions_accepted
+    );
+    assert_eq!(stats["deferral_decisions"], work.deferral_decisions);
+    assert_eq!(
+        stats["coalesced_applied_updates"],
+        work.coalesced_applied_updates
+    );
+    assert_eq!(stats["pending"], work.pending as u64);
+    f.session.set_sleeping(true);
+    assert_eq!(
+        upload_stats().unwrap_err().name,
+        "org.freedesktop.DBus.Error.AccessDenied"
+    );
+    f.session.set_sleeping(false);
+    tree.mutate(|t| t.destroy_surface(debt)).unwrap();
+    let live = upload_stats().unwrap();
+    assert_eq!(live["pending"], baseline.pending as u64);
+    assert_eq!(
+        live["coalesced_applied_updates"],
+        work.coalesced_applied_updates
+    );
 }
 #[test]
 fn sleep_during_login_unlock_relocks_on_next_turn_without_opening_barrier() {
