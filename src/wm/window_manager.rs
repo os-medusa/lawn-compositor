@@ -144,6 +144,8 @@ pub struct WindowManager {
     desks: OnceCell<Rc<super::desks::DesksController>>,
     overview: OnceCell<Rc<super::overview::overview_controller::OverviewController>>,
     dock_layout: OnceCell<Rc<DockLayoutManager>>,
+    frame_subscription: OnceCell<Subscription>,
+    last_frame_time: Cell<Option<f64>>,
     dock_preferences: RefCell<Option<Rc<DockPreferences>>>,
     minimize_effect: Cell<MinimizeEffect>,
     owned: RefCell<Vec<Rc<Window>>>,
@@ -208,6 +210,8 @@ impl WindowManager {
             desks: OnceCell::new(),
             overview: OnceCell::new(),
             dock_layout: OnceCell::new(),
+            frame_subscription: OnceCell::new(),
+            last_frame_time: Cell::new(None),
             dock_preferences: RefCell::default(),
             minimize_effect: Cell::new(MinimizeEffect::Scale),
             owned: RefCell::default(),
@@ -298,6 +302,21 @@ impl WindowManager {
                 .set(DockLayoutManager::new(&manager))
                 .is_ok()
         );
+        // One WM clock for resize, Show Desktop, Overview and native edge
+        // presentation, emitted by the actual output frame owner.
+        let weak = Rc::downgrade(&manager);
+        let subscription = manager.dispatcher.frame_started().connect(move |time| {
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            let weak = Rc::downgrade(&manager);
+            manager.dispatcher.mutate_when_idle(move |t| {
+                if let Some(manager) = weak.upgrade() {
+                    manager.on_frame_started_at(t, time);
+                }
+            });
+        });
+        assert!(manager.frame_subscription.set(subscription).is_ok());
         manager
     }
     pub fn dock_layout(&self) -> &Rc<DockLayoutManager> {
@@ -400,6 +419,17 @@ impl WindowManager {
     }
     /// Source compositor frameStarted callback carries monotonic milliseconds.
     pub fn on_frame_started_at(&self, t: &mut SurfaceHierarchy, frame_time_ms: f64) {
+        // Independent output schedules can emit a previously sampled clock.
+        // Never rewind a shared compositor animation or advance it twice.
+        if !frame_time_ms.is_finite()
+            || self
+                .last_frame_time
+                .get()
+                .is_some_and(|last| frame_time_ms <= last)
+        {
+            return;
+        }
+        self.last_frame_time.set(Some(frame_time_ms));
         self.event_handler().on_frame_started(t);
         self.show_desktop().advance(t, frame_time_ms);
         self.dock_layout().advance(t, frame_time_ms);
@@ -761,6 +791,25 @@ impl WindowManager {
         }
         self.zones.borrow().apply(output).intersected(output)
     }
+    pub fn overview_output_areas(&self) -> Vec<OutputArea> {
+        let mut areas = self.output_areas();
+        for area in &mut areas {
+            if let Some(logical) = self.logical_for_output(area.bounds) {
+                area.work_area = self.zones.borrow().apply_overview_output(
+                    logical.work_area,
+                    &logical.wayland_name,
+                    logical.primary,
+                );
+            } else if self.display_manager().is_none() {
+                area.work_area = self
+                    .zones
+                    .borrow()
+                    .apply_overview_output(area.bounds, "", true)
+                    .intersected(area.bounds);
+            }
+        }
+        areas
+    }
     pub fn output_areas(&self) -> Vec<OutputArea> {
         if let Some(display) = self.display_manager() {
             let Some(applied) = display.applied() else {
@@ -892,11 +941,30 @@ impl WindowManager {
         t: &mut SurfaceHierarchy,
         zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
     ) {
-        if self.zones.borrow_mut().set_layer_zones(zones) {
+        self.set_layer_zone_views(t, zones.clone(), zones);
+    }
+    /// The ordinary and overview reservations are published atomically.
+    /// Changing only an overview declaration never resizes desktop clients.
+    pub(crate) fn set_layer_zone_views(
+        &self,
+        t: &mut SurfaceHierarchy,
+        zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
+        overview: std::collections::BTreeMap<String, super::layer_shell::Margins>,
+    ) {
+        let (ordinary_changed, overview_changed) = {
+            let mut current = self.zones.borrow_mut();
+            (
+                current.set_layer_zones(zones),
+                current.set_overview_layer_zones(overview),
+            )
+        };
+        if ordinary_changed {
             self.apply_exclusive_zones(t);
             if self.display_manager().is_some() {
                 self.notify_work_area_changed(t);
             }
+        }
+        if ordinary_changed || overview_changed {
             self.notify(t, |o, t| o.on_exclusive_zones_changed(t));
         }
     }

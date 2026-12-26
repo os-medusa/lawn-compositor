@@ -311,6 +311,66 @@ impl DockLayoutManager {
         }
         self.update(t);
     }
+    pub(crate) fn set_native_overview_policy(
+        &self,
+        t: &mut SurfaceHierarchy,
+        window: &Window,
+        policy: Option<(ScreenEdge, Rect)>,
+    ) {
+        window.set_native_overview_policy(policy);
+        self.present_native_overview(t, window);
+        if let Some(manager) = self.manager.upgrade() {
+            for popup in manager.windows().into_iter().filter(|w| w.is_popup()) {
+                self.present_overview_popup(t, &popup);
+            }
+        }
+    }
+    fn present_native_overview(&self, t: &mut SurfaceHierarchy, window: &Window) {
+        let progress = self.overview_progress.get().clamp(0., 1.);
+        let Some((edge, output)) = window
+            .native_overview_policy()
+            .filter(|(_, output)| !output.is_empty() && progress > 0.)
+        else {
+            window.set_overview_presentation(t, Point::default(), None, false, false);
+            return;
+        };
+        let away = hidden_offset(window.bounds(), output, edge);
+        let base = window.base_presentation_offset();
+        // Never pull an ordinarily hidden surface back toward the output.
+        let remaining = match edge {
+            ScreenEdge::Top => Point::new(0, (away.y - base.y).min(0)),
+            ScreenEdge::Bottom => Point::new(0, (away.y - base.y).max(0)),
+            ScreenEdge::Left => Point::new((away.x - base.x).min(0), 0),
+            ScreenEdge::Right => Point::new((away.x - base.x).max(0), 0),
+        };
+        window.set_overview_presentation(
+            t,
+            (PointF::from(remaining) * progress).to_point(),
+            Some(output),
+            progress >= 1.,
+            true,
+        );
+    }
+    fn present_overview_popup(&self, t: &mut SurfaceHierarchy, window: &Window) {
+        if !window.is_popup() {
+            return;
+        }
+        // Popup windows have independent scene nodes. Preserve their protocol
+        // role and parent chain, but never leave an orphaned popup floating over
+        // Overview while its edge layer is sliding away.
+        let mut parent = window.transient_parent();
+        let mut clip = None;
+        while let Some(owner) = parent {
+            if let Some((_, output)) = owner.native_overview_policy() {
+                if self.overview_progress.get() > 0. && !output.is_empty() {
+                    clip = Some(output);
+                }
+                break;
+            }
+            parent = owner.transient_parent();
+        }
+        window.set_overview_presentation(t, Point::default(), clip, clip.is_some(), clip.is_some());
+    }
     pub(crate) fn native_reserves(&self, behavior: DockAutoHideBehavior, output: Rect) -> bool {
         if self.is_away_for_session() {
             return false;
@@ -542,7 +602,14 @@ impl DockLayoutManager {
             if window.role() == WindowRole::Desktop {
                 window.set_presentation_hidden(self.session_ending.get());
             }
+            if window.is_popup() {
+                self.present_overview_popup(t, &window);
+                continue;
+            }
             if !is_edge_surface(&window) {
+                if window.native_overview_policy().is_some() {
+                    self.present_native_overview(t, &window);
+                }
                 continue;
             }
             let entry = if let Some(entry) = self.dock_for(&window) {
@@ -569,6 +636,9 @@ impl DockLayoutManager {
                 entry
             };
             self.update_dock(&manager, t, &window, &entry);
+            if window.native_overview_policy().is_some() {
+                self.present_native_overview(t, &window);
+            }
         }
     }
     fn enter(
@@ -730,9 +800,9 @@ impl DockLayoutManager {
             || entry.offset.get() != Point::default()
             || entry.parked.get()
             || entry.sliding.get()
-            || dock.presentation_offset() != Point::default()
+            || dock.base_presentation_offset() != Point::default()
             || dock.presentation_offset_target() != Point::default()
-            || dock.is_presentation_hidden();
+            || dock.base_presentation_hidden();
         entry.timer.stop();
         entry.auto_hide.set(DockAutoHideState::Shown);
         entry.offset.set(Point::default());
@@ -880,6 +950,9 @@ impl DockLayoutManager {
             },
         );
         dock.set_presentation_hidden(hidden);
+        if dock.native_overview_policy().is_some() {
+            self.present_native_overview(t, dock);
+        }
         if let Some(pushed) = manager.window_by_id(entry.pushed.get()) {
             let output = manager.output_bounds_for_window(Some(dock));
             let reach = if hidden {
@@ -936,6 +1009,15 @@ impl DockLayoutManager {
                 sliding = true;
             }
             self.present(&manager, t, &dock, &entry);
+        }
+        if overview_moved || sliding {
+            for window in manager.windows() {
+                if window.native_overview_policy().is_some() {
+                    self.present_native_overview(t, &window);
+                } else if window.is_popup() {
+                    self.present_overview_popup(t, &window);
+                }
+            }
         }
         if sliding {
             manager.schedule_repaint();

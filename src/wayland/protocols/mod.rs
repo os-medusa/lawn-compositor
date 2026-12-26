@@ -16,6 +16,7 @@ pub mod global_menu;
 pub mod gtk_shell;
 pub mod idle_notify;
 pub mod image_capture;
+pub mod layer_overview;
 pub mod layer_shell;
 pub mod linux_dmabuf;
 pub mod linux_drm_syncobj;

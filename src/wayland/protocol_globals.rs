@@ -12,6 +12,7 @@ use super::{
         ext_background_effect::create_background_effect_global,
         gtk_shell::create_gtk_shell_global,
         idle_notify::create_idle_globals,
+        layer_overview::create_layer_overview_global,
         layer_shell::create_layer_shell_global,
         main_menu::create_main_menu_global,
         primary_selection::create_primary_selection_global,
@@ -85,6 +86,7 @@ pub fn register_core_globals(
     globals.extend([
         create_xdg_shell_global(server, manager, Duration::from_millis(5000))?,
         create_layer_shell_global(server, manager)?,
+        create_layer_overview_global(&display),
         create_xdg_decoration_global(&display),
         create_xdg_dialog_global(&display),
         create_xdg_exporter_global(&display),

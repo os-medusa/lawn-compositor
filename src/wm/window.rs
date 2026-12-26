@@ -187,6 +187,9 @@ pub struct Window {
     presentation_offset: Cell<Point>,
     presentation_offset_target: Cell<Point>,
     presentation_hidden: Cell<bool>,
+    native_overview_policy: Cell<Option<(ScreenEdge, Rect)>>,
+    overview_offset: Cell<Point>,
+    overview_hidden: Cell<bool>,
     client_exterior_insets: Cell<Insets>,
     client_input_insets: Cell<Insets>,
     minimum_size: Cell<Size>,
@@ -298,6 +301,9 @@ impl Window {
             presentation_offset: Cell::default(),
             presentation_offset_target: Cell::default(),
             presentation_hidden: Cell::new(false),
+            native_overview_policy: Cell::new(None),
+            overview_offset: Cell::default(),
+            overview_hidden: Cell::new(false),
             client_exterior_insets: Cell::default(),
             client_input_insets: Cell::default(),
             minimum_size: Cell::new(Size::new(1, 1)),
@@ -615,7 +621,40 @@ impl Window {
         self.place_sheets(tree);
     }
     pub fn presentation_offset(&self) -> Point {
+        self.presentation_offset.get() + self.overview_offset.get()
+    }
+    pub(crate) fn base_presentation_offset(&self) -> Point {
         self.presentation_offset.get()
+    }
+    pub(crate) fn base_presentation_hidden(&self) -> bool {
+        self.presentation_hidden.get()
+    }
+    pub(crate) fn native_overview_policy(&self) -> Option<(ScreenEdge, Rect)> {
+        self.native_overview_policy.get()
+    }
+    pub(crate) fn set_native_overview_policy(&self, policy: Option<(ScreenEdge, Rect)>) {
+        self.native_overview_policy.set(policy);
+    }
+    pub(crate) fn set_overview_presentation(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        offset: Point,
+        clip: Option<Rect>,
+        hidden: bool,
+        blocked: bool,
+    ) {
+        let was_hidden = self.is_presentation_hidden();
+        self.overview_hidden.set(hidden);
+        if let Some(node) = self.node() {
+            node.with(|n| n.set_overview_presentation(clip, blocked));
+        }
+        if self.overview_offset.replace(offset) != offset {
+            self.update_surface_placement(tree);
+        }
+        if was_hidden != self.is_presentation_hidden() {
+            self.update_node_visibility();
+            self.notify_dock_preview_visibility();
+        }
     }
     pub fn set_presentation_offset(&self, tree: &mut SurfaceHierarchy, value: Point) {
         if self.presentation_offset.replace(value) == value {
@@ -634,7 +673,7 @@ impl Window {
         self.notify_minimizing_windows(tree);
     }
     pub fn is_presentation_hidden(&self) -> bool {
-        self.presentation_hidden.get()
+        self.presentation_hidden.get() || self.overview_hidden.get()
     }
     pub(super) fn notify_dock_preview_visibility(&self) {
         let weak = self.reference();
@@ -647,7 +686,9 @@ impl Window {
         });
     }
     pub fn set_presentation_hidden(&self, hidden: bool) {
-        if self.presentation_hidden.replace(hidden) != hidden {
+        let was_hidden = self.is_presentation_hidden();
+        self.presentation_hidden.set(hidden);
+        if was_hidden != self.is_presentation_hidden() {
             self.update_node_visibility();
             self.notify_dock_preview_visibility();
         }

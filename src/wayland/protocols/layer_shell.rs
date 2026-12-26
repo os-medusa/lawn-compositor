@@ -237,6 +237,7 @@ impl LayerRegistry {
             }
         }
         let mut zones = BTreeMap::new();
+        let mut overview_zones = BTreeMap::new();
         for output in &outputs {
             let mut area = manager.layer_base_work_area(output.bounds);
             if area.is_empty() {
@@ -251,6 +252,7 @@ impl LayerRegistry {
                 })
                 .collect();
             let mut margins = Margins::default();
+            let mut overview_margins = Margins::default();
             for entry in &living {
                 let Some((edge, amount)) = entry.reservation(&manager, output.bounds) else {
                     continue;
@@ -264,6 +266,16 @@ impl LayerRegistry {
                         ScreenEdge::Bottom => margins.bottom += n,
                         ScreenEdge::Left => margins.left += n,
                         ScreenEdge::Right => margins.right += n,
+                    }
+                    // Preserve the full envelope of any retained inner layer,
+                    // even when a hidden outer layer preceded it.
+                    if entry.overview_edge() != Some(edge) {
+                        match edge {
+                            ScreenEdge::Top => overview_margins.top = margins.top,
+                            ScreenEdge::Bottom => overview_margins.bottom = margins.bottom,
+                            ScreenEdge::Left => overview_margins.left = margins.left,
+                            ScreenEdge::Right => overview_margins.right = margins.right,
+                        }
                     }
                 }
             }
@@ -284,10 +296,13 @@ impl LayerRegistry {
                 } else {
                     String::new()
                 };
-                zones.insert(name, margins);
+                zones.insert(name.clone(), margins);
+                if overview_margins != Margins::default() {
+                    overview_zones.insert(name, overview_margins);
+                }
             }
         }
-        manager.set_layer_zones(t, zones);
+        manager.set_layer_zone_views(t, zones, overview_zones);
         for entry in &entries {
             if !entry.closed.get() {
                 entry.host.configure_ready_layer_popups(t);
@@ -375,6 +390,8 @@ pub(super) struct LayerSurface {
     mapped: Cell<bool>,
     closed: Cell<bool>,
     edge_owner: RefCell<Option<ObjectId>>,
+    overview_owner: RefCell<Option<ObjectId>>,
+    overview_hide: Cell<bool>,
     // Once delegated, never resurrect an old layer-shell strut on revocation.
     delegated_this_mapping: Cell<bool>,
     edge_policy: Cell<Option<NativeDockPolicy>>,
@@ -393,6 +410,58 @@ impl LayerSurface {
             7 | 4 => Some(ScreenEdge::Left),
             11 | 8 => Some(ScreenEdge::Right),
             _ => None,
+        }
+    }
+    fn overview_edge(&self) -> Option<ScreenEdge> {
+        if !self.overview_hide.get()
+            || self.spec.get().exclusive_keyboard
+            || !matches!(self.band, LayerBand::Top | LayerBand::Bottom)
+        {
+            return None;
+        }
+        match self.spec.get().anchors {
+            13 | 1 => Some(ScreenEdge::Top),
+            14 | 2 => Some(ScreenEdge::Bottom),
+            7 | 4 => Some(ScreenEdge::Left),
+            11 | 8 => Some(ScreenEdge::Right),
+            _ => None,
+        }
+    }
+    pub(super) fn set_overview_behavior(
+        &self,
+        t: &mut SurfaceHierarchy,
+        owner: ObjectId,
+        hide: bool,
+    ) {
+        if self.closed.get()
+            || self.root.get().is_none()
+            || self
+                .overview_owner
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| current != &owner)
+        {
+            return;
+        }
+        self.overview_owner.replace(Some(owner));
+        if self.overview_hide.replace(hide) != hide {
+            if let Some(registry) = self.registry.upgrade() {
+                registry.reflow(t);
+            }
+        }
+    }
+    pub(super) fn withdraw_overview_behavior(&self, owner: &ObjectId) {
+        if self.overview_owner.borrow().as_ref() != Some(owner) {
+            return;
+        }
+        self.overview_owner.take();
+        if self.overview_hide.replace(false) {
+            let weak = self.registry.clone();
+            self.dispatcher.mutate_when_idle(move |t| {
+                if let Some(registry) = weak.upgrade() {
+                    registry.reflow(t);
+                }
+            });
         }
     }
     fn reservation(&self, wm: &WindowManager, output: Rect) -> Option<(ScreenEdge, i32)> {
@@ -531,6 +600,8 @@ impl LayerSurface {
             mapped: Cell::new(false),
             closed: Cell::new(false),
             edge_owner: Default::default(),
+            overview_owner: Default::default(),
+            overview_hide: Cell::new(false),
             delegated_this_mapping: Cell::new(false),
             edge_policy: Default::default(),
             status_host_invalidated: Default::default(),
@@ -657,6 +728,11 @@ impl LayerSurface {
             .get()
             .filter(|p| self.edge() == Some(p.edge));
         manager.dock_layout().set_native_policy(t, &window, policy);
+        manager.dock_layout().set_native_overview_policy(
+            t,
+            &window,
+            self.overview_edge().map(|edge| (edge, output.bounds)),
+        );
     }
     fn release_mapping(&self, t: &mut SurfaceHierarchy) {
         self.retire_edge_policy();

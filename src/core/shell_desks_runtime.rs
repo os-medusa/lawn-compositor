@@ -14,7 +14,6 @@ use crate::{
     },
     wm::window_manager::WindowManager,
 };
-use lawn_toolkit::base::signal::Subscription;
 use std::{io, rc::Rc};
 
 pub struct ShellDesksRuntime {
@@ -22,7 +21,6 @@ pub struct ShellDesksRuntime {
     pub switch: NodeRef,
     pub move_window: NodeRef,
     pub bar: NodeRef,
-    _frame: Subscription,
 }
 fn add(parent: &NodeRef, node: Node) -> io::Result<NodeRef> {
     parent
@@ -86,18 +84,11 @@ impl ShellDesksRuntime {
         manager
             .desks()
             .set_window_move_node(Some(move_window.clone()));
-        let weak = Rc::downgrade(manager.overview());
-        let frame = dispatcher.frame_started().connect(move |time| {
-            if let Some(controller) = weak.upgrade() {
-                controller.advance(time);
-            }
-        });
         Ok(Self {
             overview,
             switch,
             move_window,
             bar,
-            _frame: frame,
         })
     }
 }

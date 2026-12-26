@@ -162,3 +162,19 @@ virtual DRM qualification using its exact staged-package SHA. Stale automatic
 runs are skipped if main has since advanced; explicit manual qualification of
 an older successful run remains available. The VM workflow has read-only
 contents/actions permissions and does not run a guest for fork/PR artifacts.
+
+### Edge layers in Overview
+
+The optional `lawn-layer-overview-v1` manager declares the behavior of a
+client's own existing layer-shell role. The default is `keep_visible`;
+Lawn Panel requests `hide`, while Lawn Dock defaults to `keep_visible`
+(configurable through its own settings). Clients must not change their
+exclusive zone just to enter Overview.
+
+The compositor animates eligible non-exclusive-keyboard edge layers using
+the shared Overview progress, independently of ordinary dock autohide.
+The normal work area remains unchanged. The Overview layout omits hidden
+reservations, retaining the envelope of any visible inner layer. Presentation
+during the transition is clipped to the layer's assigned output and does
+not accept input while hiding. Invalid or withdrawn declarations fall back
+to ordinary presentation; unsupported compositors retain normal layer-shell.

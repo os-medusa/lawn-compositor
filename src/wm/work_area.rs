@@ -20,6 +20,7 @@ struct Zone {
 pub struct ExclusiveZones {
     zones: BTreeMap<u64, Zone>,
     layer_zones: BTreeMap<String, Margins>,
+    overview_layer_zones: Option<BTreeMap<String, Margins>>,
 }
 impl ExclusiveZones {
     pub fn set(
@@ -67,6 +68,20 @@ impl ExclusiveZones {
         self.layer_zones = zones;
         true
     }
+    pub fn set_overview_layer_zones(&mut self, zones: BTreeMap<String, Margins>) -> bool {
+        if self
+            .overview_layer_zones
+            .as_ref()
+            .unwrap_or(&self.layer_zones)
+            == &zones
+        {
+            // Store the explicit view regardless, for subsequent normal-only updates.
+            self.overview_layer_zones = Some(zones);
+            return false;
+        }
+        self.overview_layer_zones = Some(zones);
+        true
+    }
     pub fn apply_output(
         &self,
         output: Rect,
@@ -74,8 +89,29 @@ impl ExclusiveZones {
         primary: bool,
         maximized: bool,
     ) -> Rect {
+        self.apply_layer_view(output, output_name, primary, maximized, &self.layer_zones)
+    }
+    pub fn apply_overview_output(&self, output: Rect, output_name: &str, primary: bool) -> Rect {
+        self.apply_layer_view(
+            output,
+            output_name,
+            primary,
+            false,
+            self.overview_layer_zones
+                .as_ref()
+                .unwrap_or(&self.layer_zones),
+        )
+    }
+    fn apply_layer_view(
+        &self,
+        output: Rect,
+        output_name: &str,
+        primary: bool,
+        maximized: bool,
+        layers: &BTreeMap<String, Margins>,
+    ) -> Rect {
         let mut area = self.apply_legacy_output(output, output_name, primary, maximized);
-        if let Some(reserved) = self.layer_zones.get(output_name) {
+        if let Some(reserved) = layers.get(output_name) {
             for (edge, amount) in [
                 (ScreenEdge::Top, reserved.top),
                 (ScreenEdge::Bottom, reserved.bottom),

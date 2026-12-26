@@ -288,7 +288,7 @@ impl OverviewController {
     }
     /// Same effective work-area fallback for both the bar and the items.
     fn layout_outputs(m: &WindowManager) -> Vec<OutputArea> {
-        let mut outputs = m.output_areas();
+        let mut outputs = m.overview_output_areas();
         for output in &mut outputs {
             if output.work_area.is_empty() {
                 output.work_area = output.bounds;

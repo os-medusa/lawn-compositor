@@ -434,7 +434,7 @@ impl X11Windows {
                 }
                 let a = d[i];
                 let current = win.state_type();
-                let yes = |v| d[0] == 1 || (d[0] == 2 && !v);
+                let yes = |v: bool| d[0] == 1 || (d[0] == 2 && !v);
                 if a == c.atom("_NET_WM_STATE_DEMANDS_ATTENTION") {
                     let old = w.meta.borrow().state.attention;
                     w.meta.borrow_mut().state.attention = yes(old);

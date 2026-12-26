@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lawn_layer_overview_v1">
+  <copyright>SPDX-License-Identifier: BSD-3-Clause</copyright>
+  <interface name="lawn_layer_overview_manager_v1" version="1">
+    <description summary="declare an edge layer's overview behavior">
+      The compositor owns overview positioning, timing, input and layout.
+      This optional protocol does not grant access to any other client,
+      change the layer-shell role, or grant privileged input.
+    </description>
+    <enum name="behavior">
+      <entry name="keep_visible" value="0" summary="keep the ordinary layer presentation and reservation"/>
+      <entry name="hide" value="1" summary="slide toward the layer's anchored edge during overview"/>
+    </enum>
+    <request name="destroy" type="destructor">
+      <description summary="withdraw declarations owned by this manager"/>
+    </request>
+    <request name="set_behavior">
+      <description summary="set the behavior of an owned layer-shell surface">
+        The wl_surface must already have a layer-shell role on this client.
+        The declaration persists for that role until replaced, destroyed, or
+        this manager is destroyed. Hide applies to mapped edge-anchored
+        layers that do not hold exclusive keyboard focus. Invalid or
+        ineligible declarations do not move or hide other surfaces.
+        The default is keep_visible. Ordinary work areas and the layer's
+        regular exclusive zone remain unchanged; only overview layout omits
+        eligible hidden-layer reservations when safe to do so.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="behavior" type="uint" enum="behavior"/>
+    </request>
+  </interface>
+</protocol>

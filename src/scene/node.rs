@@ -99,6 +99,8 @@ struct State {
     visible: bool,
     promoted_to_overlay: bool,
     event_targeting_blocked: bool,
+    overview_clip: Option<Rect>,
+    overview_input_blocked: bool,
     excluded_from_capture: bool,
     children_below_parent: usize,
     behavior: Rc<dyn NodeBehavior>,
@@ -153,6 +155,8 @@ impl Node {
                     visible: true,
                     promoted_to_overlay: false,
                     event_targeting_blocked: false,
+                    overview_clip: None,
+                    overview_input_blocked: false,
                     excluded_from_capture: false,
                     children_below_parent: 0,
                     behavior,
@@ -545,6 +549,10 @@ impl NodeView {
         // This stricter proof is separate from the existing sparse-scissor
         // opt-in. Retained animation snapshots may change their footprint
         // even after settling; only the explicit direct style is admitted.
+        if self.overview_clip().is_some() {
+            *regional = false;
+            return false;
+        }
         if *regional {
             *regional = !behavior.paints_subtree()
                 && !behavior.paints_when_hidden()
@@ -572,13 +580,23 @@ impl NodeView {
             .redraws_subtree_for(self, viewport, scale)
     }
     pub fn accepts_input(&self, point: PointF) -> bool {
-        self.virtual_behavior().accepts_input(point)
+        !self.is_event_targeting_blocked()
+            && self.overview_clip().is_none_or(|clip| {
+                let p = point.to_floored_point();
+                p.x >= clip.left() && p.x < clip.right() && p.y >= clip.top() && p.y < clip.bottom()
+            })
+            && self.virtual_behavior().accepts_input(point)
     }
     pub fn occludes_output(&self, renderer: &dyn Renderer) -> bool {
-        self.virtual_behavior().occludes_output(self, renderer)
+        self.overview_clip().is_none_or(|clip| {
+            let viewport = renderer.state().output_context().logical_viewport;
+            !viewport.is_empty() && clip.contains_rect(viewport)
+        }) && self.virtual_behavior().occludes_output(self, renderer)
     }
     pub fn occludes_viewport(&self, viewport: Rect) -> bool {
-        self.virtual_behavior().occludes_viewport(self, viewport)
+        self.overview_clip()
+            .is_none_or(|clip| clip.contains_rect(viewport))
+            && self.virtual_behavior().occludes_viewport(self, viewport)
     }
 
     fn first_unoccluded_child(children: &[NodeRef], renderer: &dyn Renderer) -> usize {
@@ -593,6 +611,10 @@ impl NodeView {
     }
     pub fn subtree_occludes_output(&self, renderer: &dyn Renderer) -> bool {
         self.is_visible()
+            && self.overview_clip().is_none_or(|clip| {
+                let viewport = renderer.state().output_context().logical_viewport;
+                !viewport.is_empty() && clip.contains_rect(viewport)
+            })
             && (self.occludes_output(renderer)
                 || self.children().iter().any(|child| {
                     child
@@ -601,6 +623,21 @@ impl NodeView {
                 }))
     }
     pub fn render(&self, renderer: &mut dyn Renderer) {
+        if let Some(clip) = self.overview_clip() {
+            let viewport = renderer.state().output_context().logical_viewport;
+            if !viewport.is_empty() && !clip.intersects(viewport) {
+                return;
+            }
+            if viewport.is_empty() || !clip.contains_rect(viewport) {
+                renderer.push_rounded_clip(crate::render::rounded_shape::RoundedShape {
+                    bounds: lawn_toolkit::base::geometry::RectF::from(clip),
+                    ..Default::default()
+                });
+                self.virtual_behavior().render(self, renderer);
+                renderer.pop_rounded_clip();
+                return;
+            }
+        }
         self.virtual_behavior().render(self, renderer);
     }
 
@@ -714,7 +751,21 @@ impl NodeView {
         }
     }
     pub fn is_event_targeting_blocked(&self) -> bool {
-        self.inner.borrow().event_targeting_blocked
+        let state = self.inner.borrow();
+        state.event_targeting_blocked || state.overview_input_blocked
+    }
+    pub(crate) fn overview_clip(&self) -> Option<Rect> {
+        self.inner.borrow().overview_clip
+    }
+    pub(crate) fn set_overview_presentation(&self, clip: Option<Rect>, blocked: bool) {
+        let changed = {
+            let mut state = self.inner.borrow_mut();
+            state.overview_input_blocked = blocked;
+            std::mem::replace(&mut state.overview_clip, clip) != clip
+        };
+        if changed {
+            self.notify_changed();
+        }
     }
     pub fn set_event_targeting_blocked(&self, blocked: bool) {
         self.inner.borrow_mut().event_targeting_blocked = blocked;
