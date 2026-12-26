@@ -246,8 +246,9 @@ impl NativeShell {
                 event_loop: d.event_loop.clone(),
                 server: common.wayland.server.clone(),
             },
+            common.layers.startup_cover.clone(),
             PathBuf::new(),
-            false,
+            d.options.login,
         )?;
         let screenshot = (!d.options.login).then(|| {
             let owner = NativeScreenshotRuntime::from_display(
@@ -300,7 +301,7 @@ impl NativeShell {
                 completed.borrow_mut().insert(token.clone(), result.clone());
             }
         });
-        if let Some(token) = self.controller.start_initial() {
+        if let Some(token) = self.controller.start_initial()? {
             await_local_initial(
                 || completed.borrow_mut().remove(&token),
                 || self.controller.backend.backend.event_loop().dispatch(),

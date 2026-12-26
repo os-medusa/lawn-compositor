@@ -12,7 +12,8 @@ use super::{
     display_preferences::DisplayPreferences,
     display_topology_coordinator::{DisplayTopologyCoordinator, source_topology_candidate},
     display_types::{
-        ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId, HardwareSnapshot,
+        AppliedConfiguration, ConfigurationResult, DisplayError, DisplayErrorCode, DisplayId,
+        HardwareSnapshot,
     },
     hdr_state::{HdrOutputState, HdrRequestResult},
     native_exact_configuration::{NativeColorPowerPolicy, native_output_states},
@@ -31,6 +32,7 @@ use crate::{
     input::input_manager::DisplayInput,
     ipc::display_config_service::DisplayConfigService,
     render::color_transform::ColorTransform,
+    scene::node::NodeRef,
     session::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
@@ -82,6 +84,8 @@ pub struct NativeDisplayController {
     _hotplug_subscriptions: Vec<Subscription>,
     _wake: Rc<NativeWakeRetry>,
     _activity: Subscription,
+    _startup_frame: Subscription,
+    startup_restore_posted: Cell<bool>,
     pending_color: Cell<Option<ColorTransform>>,
     color_posted: Cell<bool>,
 }
@@ -98,11 +102,13 @@ impl NativeDisplayController {
         backend: Rc<NativeBackendSession>,
         session: Rc<SessionController>,
         mut publisher_context: NativePublisherContext,
+        startup_cover: NodeRef,
         preferences_path: PathBuf,
         login: bool,
     ) -> io::Result<Rc<Self>> {
         let manager = publisher_context.manager.clone();
         let input = publisher_context.input.clone();
+        let compositor = publisher_context.compositor.clone();
         if !Rc::ptr_eq(&publisher_context.outputs, &backend.runtime.outputs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -131,6 +137,7 @@ impl NativeDisplayController {
         }));
         publisher_context.policy = policy.clone();
         let publisher = NativeOutputPublisher::new(publisher_context);
+        publisher.set_startup_cover(startup_cover, !login)?;
         let color_changed: Rc<Signal<()>> = Rc::new(Signal::default());
         let configure: ConfigureHandler = Rc::new({
             let backend = Rc::downgrade(&backend);
@@ -277,6 +284,14 @@ impl NativeDisplayController {
             DisplayPreferences::new(preferences_path.clone()),
         );
         let this = Rc::new_cyclic(|weak: &Weak<Self>| {
+            let startup_frame = compositor.frame_started().connect({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.startup_frame();
+                    }
+                }
+            });
             let topology = DisplayTopologyCoordinator::new(
                 &event_loop,
                 manager.clone(),
@@ -439,6 +454,8 @@ impl NativeDisplayController {
                 _hotplug_subscriptions: hotplug_subscriptions,
                 _wake: wake,
                 _activity: activity,
+                _startup_frame: startup_frame,
+                startup_restore_posted: Cell::new(false),
                 pending_color: Cell::new(None),
                 color_posted: Cell::new(false),
             }
@@ -452,20 +469,106 @@ impl NativeDisplayController {
     /// Source initial recovery candidate uses the same preferences and
     /// native topology policy, then the existing display controller runs
     /// TEST_ONLY and commit; publisher is called by applied state only.
-    pub fn start_initial(&self) -> Option<String> {
-        let hardware = self.manager.hardware()?;
+    pub fn start_initial(&self) -> io::Result<Option<String>> {
+        let hardware = self.manager.hardware().ok_or(io::ErrorKind::NotFound)?;
         if hardware.displays.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let revision = self.manager.applied().map_or(0, |a| a.revision);
+        let mut revision = self.manager.applied().map_or(0, |a| a.revision);
+        // The source publishes an empty recovery baseline before its first
+        // actual configure. Native bind_initial only made provisional models;
+        // leaving those nonempty would misclassify saved startup HDR as a
+        // fresh enable (and reject the otherwise valid initial request).
+        let initial_pending = self
+            .policy
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?
+            .startup_cover_showing;
+        if initial_pending
+            && self
+                .manager
+                .applied()
+                .is_none_or(|a| !a.logical_displays.is_empty())
+        {
+            revision = revision.wrapping_add(1);
+            let mut empty = AppliedConfiguration {
+                compositor_instance_id: hardware.compositor_instance_id.clone(),
+                topology_generation: hardware.topology_generation,
+                revision,
+                physical_displays: hardware.displays.clone(),
+                ..Default::default()
+            };
+            for physical in &mut empty.physical_displays {
+                physical.current_mode = None;
+            }
+            let mut error = DisplayError::default();
+            if !self.manager.install_applied(empty, Some(&mut error)) {
+                return Err(io::Error::other(format!(
+                    "Native initial display baseline failed: {}",
+                    error.message
+                )));
+            }
+        }
         let request = source_topology_candidate(
             &hardware,
             revision,
             None,
             &DisplayPreferences::new(self.preferences_path.clone()),
         );
-        Some(self.controller.apply(&request, "topology", -1))
+        Ok(Some(self.controller.apply(&request, "topology", -1)))
     }
+    fn startup_frame(self: &Rc<Self>) {
+        let restore = {
+            let Ok(mut policy) = self.policy.try_borrow_mut() else {
+                return;
+            };
+            if policy.startup_cover_showing {
+                return;
+            }
+            std::mem::take(&mut policy.startup_color_pending)
+        };
+        self.publisher.finish_startup_dock();
+        if restore {
+            self.post_startup_color_restore();
+        }
+    }
+    fn post_startup_color_restore(self: &Rc<Self>) {
+        if self.startup_restore_posted.replace(true) {
+            return;
+        }
+        // The source posts this from beginFrame: restoring HDR may replace
+        // this very KMS render target, which is illegal inside its callback.
+        let weak = Rc::downgrade(self);
+        self.event_loop.post(move |_| {
+            let Some(owner) = weak.upgrade() else {
+                return;
+            };
+            owner.startup_restore_posted.set(false);
+            if owner.backend.runtime.is_stopped() {
+                return;
+            }
+            let Ok(mut policy) = owner.policy.try_borrow_mut() else {
+                owner.post_startup_color_restore();
+                return;
+            };
+            if !owner.controller.can_change_output_color_mode() {
+                // Do not replace a target during a new display preview or
+                // reprobe. The next source begin-frame retries after that
+                // transaction publishes its actual layout.
+                policy.startup_color_pending = true;
+                return;
+            }
+            // A lock or Night Light keeps the requested color suspended; the
+            // existing source unlock/neutral-transform callbacks restore it.
+            let changed = || owner.refresh_color_later();
+            policy.restore_suspended_color(&NativeHdrBackendRef {
+                backend: &owner.backend,
+                manager: &owner.manager,
+                color_changed: Some(&changed),
+            });
+        });
+    }
+
     /// Native Vulkan has one exact DRM/renderer ownership domain. A current,
     /// non-retryable reprobe failure cannot leave that owner accepting new
     /// frames or report the old route as ready. Borrowed/stale configurations

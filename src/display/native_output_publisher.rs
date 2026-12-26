@@ -10,6 +10,7 @@ use super::{
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
 };
 use crate::{
+    backend::drm::drm_output_frames::RouteProof,
     compositor::{
         fence_watch::SurfaceDispatcher,
         output::{Output, OutputTransform, OutputView},
@@ -20,7 +21,7 @@ use crate::{
     render::color_description::{
         ColorDescription, ColorPrimaries, ColorTransfer, common_output_encoding,
     },
-    scene::scene::Scene,
+    scene::{node::NodeRef, scene::Scene, screen_transition_node::ScreenTransitionNode},
     wayland::{
         protocols::{
             ProtocolState,
@@ -73,6 +74,8 @@ pub struct NativeOutputPublisher {
     pending: Cell<bool>,
     refresh_pending: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
+    startup_cover: RefCell<Option<NodeRef>>,
+    startup_dock: Cell<bool>,
 }
 impl NativeOutputPublisher {
     /// Install after native heads exist; caller publishes the first successful
@@ -97,6 +100,8 @@ impl NativeOutputPublisher {
             pending: Cell::new(false),
             refresh_pending: Cell::new(false),
             last_error: RefCell::default(),
+            startup_cover: RefCell::default(),
+            startup_dock: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
         this.manager.set_publisher(Some(Rc::new(move || {
@@ -105,6 +110,106 @@ impl NativeOutputPublisher {
             }
         })));
         this
+    }
+    /// The source installs the startup layer before its first real layout.
+    /// Until native carry owns an independent old scanout-storage lease, this
+    /// is the no-carried-frame path: no screenshot, fake image or animation.
+    pub(crate) fn set_startup_cover(&self, cover: NodeRef, dock_starting: bool) -> io::Result<()> {
+        if self.startup_cover.borrow().is_some()
+            || !cover
+                .with(|node| {
+                    node.behavior::<ScreenTransitionNode>()
+                        .is_some_and(|transition| !transition.is_active())
+                })
+                .unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid native startup cover",
+            ));
+        }
+        {
+            let mut policy = self
+                .policy
+                .try_borrow_mut()
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            policy.startup_cover_showing = true;
+            // The existing modeset path intentionally refuses unleased GETFB2
+            // storage. Do not request a carry animation it cannot provide.
+            policy.keep_carried_frame = false;
+        }
+        self.startup_cover.replace(Some(cover));
+        if dock_starting {
+            self.compositor
+                .mutate(|tree| self.windows.dock_layout().set_session_starting(tree, true))?;
+            self.startup_dock.set(true);
+        }
+        Ok(())
+    }
+    /// Called only after the first real layout has withdrawn the pending gate,
+    /// from the source frame-start signal outside the surface-tree borrow.
+    pub(crate) fn finish_startup_dock(&self) {
+        if self.startup_dock.replace(false) {
+            let dock = self.windows.dock_layout().clone();
+            self.compositor
+                .mutate_when_idle(move |tree| dock.set_session_starting(tree, false));
+        }
+    }
+    fn publish_startup_cover(
+        &self,
+        applied: &AppliedConfiguration,
+        heads: &[Rc<NativeBoundHead>],
+        desktop: Rect,
+    ) -> io::Result<()> {
+        let Some(cover) = self.startup_cover.borrow().clone() else {
+            return Ok(());
+        };
+        cover
+            .with(|node| node.set_geometry(desktop))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        if applied.logical_displays.is_empty() {
+            // Recovery publishes an empty baseline before a real layout.
+            return Ok(());
+        }
+        if !self
+            .policy
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?
+            .startup_cover_showing
+        {
+            return Ok(());
+        }
+        // The initial horizontal arrangement is provisional: it names
+        // logical outputs before any KMS transaction. Consume pending only
+        // after every applied destination has an actual configured/dark
+        // native route. This also works after a zero-head/hotplug startup.
+        for destination in applied
+            .logical_displays
+            .iter()
+            .flat_map(|logical| &logical.destinations)
+        {
+            let Some(head) = heads
+                .iter()
+                .find(|head| head.output.binding.model().display_id == destination.value())
+            else {
+                return Ok(());
+            };
+            if head.output.runtime.inspect(|driver| driver.route_proof())? == RouteProof::Unknown {
+                return Ok(());
+            }
+        }
+        // Source startStartupCover returns inactive when takeCarriedFrame
+        // yields nothing. Saved HDR requested during the first configuration
+        // remains in suspended_color until the next source frame starts.
+        // Runtime inspection services source events; never hold the policy
+        // borrow across it, including a deferred begin-frame callback.
+        let mut policy = self
+            .policy
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        policy.startup_cover_showing = false;
+        policy.keep_carried_frame = false;
+        Ok(())
     }
     pub fn globals(&self) -> Vec<Option<OutputId>> {
         self.globals.borrow().clone()
@@ -424,6 +529,7 @@ impl NativeOutputPublisher {
             self.windows.set_output_bounds(tree, desktop);
         })?;
         self.scene.set_size(desktop.size());
+        self.publish_startup_cover(&applied, &heads, desktop)?;
         self.outputs
             .update_cursor_targets(&self.manager, &self.cursor);
         self.scene_sync
