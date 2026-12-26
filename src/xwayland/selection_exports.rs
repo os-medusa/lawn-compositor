@@ -86,6 +86,17 @@ impl Exports {
     fn lookup(&self, k: Key) -> Option<Rc<Transfer>> {
         self.transfers.borrow().get(&k).cloned()
     }
+    fn is_current(&self, k: Key, expected: &Rc<Transfer>) -> bool {
+        self.transfers
+            .borrow()
+            .get(&k)
+            .is_some_and(|current| Rc::ptr_eq(current, expected))
+    }
+    fn finish_current(&self, k: Key, expected: &Rc<Transfer>, notified: bool) {
+        if self.is_current(k, expected) {
+            self.finish(k, notified);
+        }
+    }
     fn finish(&self, k: Key, notified: bool) {
         let Some(t) = self.transfers.borrow_mut().remove(&k) else {
             return;
@@ -102,10 +113,10 @@ impl Exports {
             self.finish(k, false);
         }
     }
-    fn read_pipe(&self, k: Key) {
-        let Some(t) = self.lookup(k) else {
+    fn read_pipe(&self, k: Key, t: &Rc<Transfer>) {
+        if !self.is_current(k, t) {
             return;
-        };
+        }
         let action = t
             .data
             .borrow_mut()
@@ -113,14 +124,14 @@ impl Exports {
                 let _ = t.timer.start_with(TIMEOUT);
             });
         match action {
-            Ok(WriteAction::Finished | WriteAction::Failed) => self.finish(k, true),
+            Ok(WriteAction::Finished | WriteAction::Failed) => self.finish_current(k, t, true),
             Ok(WriteAction::WaitDelete) => {
                 if t.watch.set_enabled(false).is_err() {
-                    self.finish(k, false);
+                    self.finish_current(k, t, false);
                 }
             }
             Ok(WriteAction::WaitRead) => {}
-            Err(_) => self.finish(k, false),
+            Err(_) => self.finish_current(k, t, false),
         }
     }
     pub fn request(self: &Rc<Self>, mut r: SelectionRequestEvent) -> Result<bool, ConnectionError> {
@@ -187,47 +198,55 @@ impl Exports {
             notify(c, &r, false)?;
             return Ok(true);
         };
-        let weak = Rc::downgrade(self);
-        let watch = FdWatch::new(
-            self.ev.clone(),
-            data.fd_handle(),
-            libc::EPOLLIN as u32,
-            Rc::new(move || {
-                if let Some(this) = weak.upgrade() {
-                    this.read_pipe(k);
+        // A requestor is allowed to reuse its property after a cancelled
+        // transfer. Neither an old X reply nor a queued fd/timer callback may
+        // enable, read or finish the newer transfer occupying the same key.
+        let t = Rc::new_cyclic(|expected: &Weak<Transfer>| {
+            let weak = Rc::downgrade(self);
+            let old = expected.clone();
+            let watch = FdWatch::new(
+                self.ev.clone(),
+                data.fd_handle(),
+                libc::EPOLLIN as u32,
+                Rc::new(move || {
+                    if let (Some(this), Some(transfer)) = (weak.upgrade(), old.upgrade()) {
+                        this.read_pipe(k, &transfer);
+                    }
+                }),
+            );
+            let weak = Rc::downgrade(self);
+            let old = expected.clone();
+            let timer = Timer::new(&self.ev);
+            timer.set_single_shot(true);
+            timer.on_timeout(move |_| {
+                if let (Some(this), Some(transfer)) = (weak.upgrade(), old.upgrade()) {
+                    this.finish_current(k, &transfer, false);
                 }
-            }),
-        );
-        let weak = Rc::downgrade(self);
-        let timer = Timer::new(&self.ev);
-        timer.set_single_shot(true);
-        timer.on_timeout(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.finish(k, false);
+            });
+            Transfer {
+                data: RefCell::new(data),
+                watch,
+                timer,
             }
-        });
-        let t = Rc::new(Transfer {
-            data: RefCell::new(data),
-            watch,
-            timer,
         });
         self.transfers.borrow_mut().insert(k, t.clone());
         if t.timer.start_with(TIMEOUT).is_err() {
-            self.finish(k, false);
+            self.finish_current(k, &t, false);
             return Ok(true);
         }
         let weak = Rc::downgrade(self);
+        let expected = Rc::downgrade(&t);
         let poll = self.pump.reply(
             |c| c.get_window_attributes(r.requestor),
             move |reply| {
-                let Some(this) = weak.upgrade() else {
+                let (Some(this), Some(t)) = (weak.upgrade(), expected.upgrade()) else {
                     return;
                 };
-                let Some(t) = this.lookup(k) else {
+                if !this.is_current(k, &t) {
                     return;
-                };
+                }
                 let Some(reply) = reply else {
-                    this.finish(k, false);
+                    this.finish_current(k, &t, false);
                     return;
                 };
                 let mask = Outgoing::requestor_mask(reply.your_event_mask);
@@ -240,12 +259,12 @@ impl Exports {
                     || t.watch.set_enabled(true).is_err()
                     || c.flush().is_err()
                 {
-                    this.finish(k, false);
+                    this.finish_current(k, &t, false);
                 }
             },
         );
         if let Err(e) = poll.and_then(|()| c.flush()) {
-            self.finish(k, false);
+            self.finish_current(k, &t, false);
             return Err(e);
         }
         source.send(&mime, fd);
@@ -264,9 +283,9 @@ impl Exports {
                 }
                 t.data.borrow_mut().deleted();
                 if t.watch.set_enabled(true).is_err() {
-                    self.finish(k, false);
+                    self.finish_current(k, &t, false);
                 } else {
-                    self.read_pipe(k);
+                    self.read_pipe(k, &t);
                 }
                 Ok(true)
             }

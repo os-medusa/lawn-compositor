@@ -838,6 +838,202 @@ fn native_wayland_selection_exports_incr_and_preserves_requestor_subscriptions()
     server.join().unwrap();
 }
 
+#[test]
+fn native_wayland_selection_exports_ignore_cancelled_requestor_reply_after_reuse() {
+    use lawn_compositor::{
+        clipboard::selection::{DataSource, DataSourceDelegate, SelectionController},
+        xwayland::{
+            selection_bridge::{Atoms, Kind, OwnerState},
+            selection_exports::Exports,
+        },
+    };
+    use lawn_toolkit::base::event_loop::EventLoop;
+    use std::{fs::File, os::fd::OwnedFd};
+    struct Source(&'static [u8]);
+    impl DataSourceDelegate for Source {
+        fn send(&self, mime: &[u8], fd: OwnedFd) {
+            assert_eq!(mime, b"text/plain;charset=utf-8");
+            File::from(fd).write_all(self.0).unwrap();
+        }
+    }
+    let atoms = Atoms::from_replies([101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
+    let (app, mut peer) = UnixStream::pair().unwrap();
+    let (old_pending, wait_old) = mpsc::channel();
+    let (done, wait) = mpsc::channel();
+    let (close, keep) = mpsc::channel();
+    let payload = b"new \0selection UTF-8 \xc3\xa9";
+    let server = thread::spawn(move || {
+        begin(&mut peer);
+        let word = |s: &[u8], i: usize| u32::from_ne_bytes(s[i..i + 4].try_into().unwrap());
+        let mut seq = 0u16;
+        let mut old: Option<u16> = None;
+        let mut old_failed = false;
+        let mut mask_seen = false;
+        let mut data_seen = false;
+        loop {
+            let mut h = [0; 4];
+            peer.read_exact(&mut h).unwrap();
+            seq = seq.wrapping_add(1);
+            let mut r = vec![0; u16::from_ne_bytes([h[2], h[3]]) as usize * 4];
+            r[..4].copy_from_slice(&h);
+            peer.read_exact(&mut r[4..]).unwrap();
+            match h[0] {
+                QUERY_EXTENSION_REQUEST => {
+                    let mut reply = QueryExtensionReply {
+                        sequence: seq,
+                        length: 0,
+                        present: false,
+                        major_opcode: 0,
+                        first_event: 0,
+                        first_error: 0,
+                    }
+                    .serialize()
+                    .to_vec();
+                    reply.resize(32, 0);
+                    peer.write_all(&reply).unwrap();
+                }
+                GET_WINDOW_ATTRIBUTES_REQUEST => {
+                    assert_eq!(word(&r, 4), 201);
+                    if let Some(old_seq) = old.take() {
+                        assert!(old_failed);
+                        // The requestor/window identity is reused after the
+                        // first transfer was cancelled. The server's old
+                        // BadWindow reply cannot cancel or enable the new one.
+                        let mut error = [0u8; 32];
+                        error[1] = 3;
+                        error[2..4].copy_from_slice(&old_seq.to_ne_bytes());
+                        error[4..8].copy_from_slice(&201u32.to_ne_bytes());
+                        error[10] = GET_WINDOW_ATTRIBUTES_REQUEST;
+                        peer.write_all(&error).unwrap();
+                        let reply = GetWindowAttributesReply {
+                            sequence: seq,
+                            length: 3,
+                            class: WindowClass::INPUT_OUTPUT,
+                            your_event_mask: EventMask::ENTER_WINDOW,
+                            ..Default::default()
+                        }
+                        .serialize();
+                        peer.write_all(&reply).unwrap();
+                    } else {
+                        old = Some(seq);
+                        old_pending.send(()).unwrap();
+                    }
+                }
+                CHANGE_WINDOW_ATTRIBUTES_REQUEST => {
+                    assert!(old_failed);
+                    assert!(!mask_seen);
+                    assert_eq!(word(&r, 4), 201);
+                    assert_eq!(
+                        word(&r, 12),
+                        u32::from(
+                            EventMask::ENTER_WINDOW
+                                | EventMask::PROPERTY_CHANGE
+                                | EventMask::STRUCTURE_NOTIFY
+                        )
+                    );
+                    mask_seen = true;
+                }
+                CHANGE_PROPERTY_REQUEST => {
+                    assert!(mask_seen);
+                    assert!(!data_seen);
+                    assert_eq!(
+                        (word(&r, 4), word(&r, 8), word(&r, 12)),
+                        (201, atoms.text, atoms.utf8)
+                    );
+                    assert_eq!(r[16], 8);
+                    assert_eq!(word(&r, 20) as usize, payload.len());
+                    assert_eq!(&r[24..24 + payload.len()], payload);
+                    data_seen = true;
+                }
+                SEND_EVENT_REQUEST => {
+                    assert_eq!(r[12], SELECTION_NOTIFY_EVENT);
+                    assert_eq!(
+                        (word(&r, 20), word(&r, 24), word(&r, 28)),
+                        (201, atoms.clipboard, atoms.text)
+                    );
+                    if word(&r, 16) == 10 {
+                        assert_eq!(word(&r, 32), 0);
+                        assert!(!old_failed);
+                        old_failed = true;
+                    } else {
+                        assert_eq!(word(&r, 16), 20);
+                        assert_eq!(
+                            word(&r, 32),
+                            atoms.text,
+                            "old X error must not fail the new paste"
+                        );
+                        assert!(old_failed && data_seen);
+                        done.send(()).unwrap();
+                        keep.recv_timeout(Duration::from_secs(5)).unwrap();
+                        break;
+                    }
+                }
+                op => panic!("unexpected outgoing reuse request {op}"),
+            }
+        }
+    });
+    let pump = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
+    let ev = EventLoop::new().unwrap();
+    let ctl = SelectionController::new();
+    let owner = Rc::new(OwnerState::default());
+    let exports = Exports::new(
+        ev.clone(),
+        pump.clone(),
+        &ctl,
+        owner,
+        atoms,
+        Kind::Clipboard,
+        200,
+        Rc::new(|| 0),
+    );
+    let source = DataSource::new(Rc::new(Source(b"obsolete selection")));
+    source.offer(b"text/plain;charset=utf-8");
+    assert!(ctl.set_source(Some(source.clone())));
+    atoms.export_text_aliases(&source, &mut exports.targets.borrow_mut());
+    exports.set_timestamp(1);
+    let request = |time| SelectionRequestEvent {
+        response_type: SELECTION_REQUEST_EVENT,
+        sequence: 0,
+        time,
+        owner: 200,
+        requestor: 201,
+        selection: atoms.clipboard,
+        target: atoms.text,
+        property: atoms.text,
+    };
+    assert!(exports.request(request(10)).unwrap());
+    wait_old.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(exports.pending(), 1);
+    // Source bridge's lock path cancels all outgoing transfers before a
+    // new selection request can be admitted by an unblocked controller.
+    ctl.set_isolated(true);
+    exports.cancel_all();
+    assert_eq!(exports.pending(), 0);
+    ctl.set_isolated(false);
+    let replacement = DataSource::new(Rc::new(Source(payload)));
+    replacement.offer(b"text/plain;charset=utf-8");
+    assert!(ctl.set_source(Some(replacement.clone())));
+    exports.targets.borrow_mut().clear();
+    atoms.export_text_aliases(&replacement, &mut exports.targets.borrow_mut());
+    assert!(exports.request(request(20)).unwrap());
+    assert_eq!(exports.pending(), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match wait.try_recv() {
+            Ok(()) => break,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("X requestor reuse fixture failed"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        pump.drain(|e| exports.event(e).map(|_| ()), || {}).unwrap();
+        ev.dispatch().unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(exports.pending(), 0);
+    close.send(()).unwrap();
+    server.join().unwrap();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveCase {
     Success,
