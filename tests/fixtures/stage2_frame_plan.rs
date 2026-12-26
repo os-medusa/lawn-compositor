@@ -232,7 +232,32 @@ fn quiesce(outputs: &[NativeRuntimeFixture; 2]) {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    panic!("recording native frame workload did not settle");
+    let pending: Vec<_> = outputs
+        .iter()
+        .map(|output| {
+            let clock = (
+                output.runtime.wakeup_armed(),
+                output.runtime.timeout_armed(),
+            );
+            output
+                .runtime
+                .inspect(|driver| {
+                    (
+                        clock,
+                        driver.enabled(),
+                        driver.blanked(),
+                        driver.scheduler().state(),
+                        driver.scheduler().deadline(),
+                        driver.frames().pending_frame(),
+                        driver.frames().queued_frame(),
+                        driver.statistics(),
+                        driver.scheduler().stats().clone(),
+                    )
+                })
+                .unwrap()
+        })
+        .collect();
+    panic!("recording native frame workload did not settle: {pending:?}");
 }
 
 #[derive(Clone, Debug)]
@@ -537,6 +562,124 @@ fn workload<R: NativeFrameRenderer, T: CompositedTarget<R> + 'static>(
         assert_no_wake(&previous[1 - index], &current[1 - index], true);
         previous = current;
     }
+
+    // Actual source DPMS-disable boundary on the second route. Its logical
+    // scene membership deliberately survives, as it does for a powered-off
+    // physical destination. The lit output still presents current pixels.
+    // These lifecycle checks are outside the fixed Stage 2 count table.
+    outputs[1].runtime.disable();
+    let (off, off_requests) = outputs[1]
+        .runtime
+        .inspect(|driver| {
+            assert!(!driver.enabled());
+            assert!(!driver.blanked());
+            (driver.statistics(), driver.scheduler().stats().requests)
+        })
+        .unwrap();
+    let off_commits = commits(&outputs[1].device).len();
+    let off_begins = observations[1].begins.get();
+    let off_callbacks = observations[1].callbacks.get();
+    let left_begins = observations[0].begins.get();
+    let resumed_pixels = [shm([255, 255, 0, 255]), shm([255, 0, 255, 255])];
+    let resume_callback = observations[1].clone();
+    let resume_feedback = Rc::new(RefCell::new(Vec::new()));
+    compositor
+        .mutate(|tree| {
+            for index in 0..2 {
+                let surface = tree.surface_mut(ids[index]).unwrap();
+                surface.attach(Some(&resumed_pixels[index]), Point::default());
+                surface.damage_buffer(Rect::from(Size::new(8, 8)));
+                if index == 1 {
+                    surface.request_frame_callback({
+                        let callback = resume_callback.clone();
+                        move |when| {
+                            if when.is_some() {
+                                callback.callbacks.set(callback.callbacks.get() + 1);
+                            }
+                        }
+                    });
+                    surface.request_presentation_callback({
+                        let feedback = resume_feedback.clone();
+                        move |result| feedback.borrow_mut().push(result.valid())
+                    });
+                }
+                tree.commit(ids[index]);
+            }
+        })
+        .unwrap();
+    quiesce(&outputs);
+    let (still_off, retained_requests) = outputs[1]
+        .runtime
+        .inspect(|driver| (driver.statistics(), driver.scheduler().stats().requests))
+        .unwrap();
+    assert_eq!(still_off.demand_probes, off.demand_probes);
+    assert!(
+        retained_requests > off_requests,
+        "suspended source keeps demand"
+    );
+    assert_eq!(still_off.frame_plans, off.frame_plans);
+    assert_eq!(still_off.renders, off.renders);
+    assert_eq!(still_off.kms_commits, off.kms_commits);
+    assert_eq!(commits(&outputs[1].device).len(), off_commits);
+    assert_eq!(observations[1].begins.get(), off_begins);
+    assert_eq!(observations[1].callbacks.get(), off_callbacks);
+    assert!(resume_feedback.borrow().is_empty());
+    assert_eq!(observations[0].begins.get(), left_begins + 1);
+    assert_eq!(
+        *observations[0].pixels.borrow().last().unwrap(),
+        [0xff00ffff; 2]
+    );
+    assert!(outputs[1].runtime.wakeup_armed().is_none());
+    assert!(outputs[1].runtime.timeout_armed().is_none());
+
+    assert!(outputs[1].runtime.enable().unwrap());
+    // Like the initial enable above, the acknowledged blocking modeset
+    // installs scanout immediately but still has its real flip cookie.
+    // quiesce() only advances nonblocking pending frame slots.
+    let (resume_frame, sequence) = outputs[1]
+        .runtime
+        .inspect(|driver| {
+            let frame = driver.frames().scanout_frame().expect("modeset scanout");
+            assert!(driver.token_for_frame(frame).is_some());
+            assert_eq!(driver.scheduler().pending_frames(), 1);
+            (frame, driver.statistics().last_kernel_sequence + 1)
+        })
+        .unwrap();
+    outputs[1].flip(resume_frame, sequence);
+    quiesce(&outputs);
+    assert!(observations[1].begins.get() > off_begins);
+    assert_eq!(observations[1].callbacks.get(), off_callbacks + 1);
+    assert_eq!(*resume_feedback.borrow(), [true]);
+    assert_eq!(
+        *observations[1].pixels.borrow().last().unwrap(),
+        [0xffff00ff; 2]
+    );
+    assert_eq!(observations[0].begins.get(), left_begins + 1);
+
+    // A deferred hint can outlive a connector's accepted retirement. Do
+    // not inspect its viewport or ask the scheduler after that boundary,
+    // including brand new broadcast hints to a still-held runtime.
+    outputs[1]
+        .runtime
+        .schedule_demand_check(Reason::Scene, true);
+    assert!(outputs[1].runtime.retire_for_reprobe(true, false).unwrap());
+    let retired = outputs[1]
+        .runtime
+        .inspect(|driver| (driver.statistics(), driver.scheduler().stats().requests))
+        .unwrap();
+    outputs[1]
+        .runtime
+        .schedule_demand_check(Reason::Surface, false);
+    quiesce(&outputs);
+    let after_retirement = outputs[1]
+        .runtime
+        .inspect(|driver| (driver.statistics(), driver.scheduler().stats().requests))
+        .unwrap();
+    assert_eq!(after_retirement.0.demand_probes, retired.0.demand_probes);
+    assert_eq!(after_retirement.1, retired.1);
+    assert_eq!(after_retirement.0.frame_plans, retired.0.frame_plans);
+    assert_eq!(after_retirement.0.renders, retired.0.renders);
+    assert_eq!(after_retirement.0.kms_commits, retired.0.kms_commits);
     println!(
         "LAWN_STAGE2_ACTUAL_WORKLOAD_PASS {backend}: actual local GPU pixels, recording KMS only; no physical energy claim"
     );

@@ -1078,8 +1078,14 @@ impl DrmOutputFrames {
     pub fn set_full_repaint_query(&mut self, query: Option<Rc<dyn Fn() -> bool>>) {
         self.full_repaint_query = query;
     }
+    /// Source scheduleFrame rejects a blanked/retiring output before
+    /// evaluating scene work. An ordinary disabled (suspended) output is
+    /// different: it still retains scheduler demand for its next enable.
+    pub(crate) fn accepts_frame_requests(&self) -> bool {
+        self.renderer_issue.get() && !self.retiring && !self.blanked && !self.recovering_flip
+    }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
-        if self.retiring || self.blanked || self.recovering_flip {
+        if !self.accepts_frame_requests() {
             return;
         }
         if matches!(reason, Reason::Startup | Reason::Resume) {
@@ -1092,7 +1098,7 @@ impl DrmOutputFrames {
         self.scheduler.request(reason, full_repaint || scene_full);
     }
     pub fn warm_up(&mut self) {
-        if !self.blanked {
+        if self.accepts_frame_requests() {
             self.force_frame = true;
             self.schedule_frame(Reason::Scene, false);
         }

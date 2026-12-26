@@ -17,7 +17,7 @@ use super::{
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::{CursorImage, CursorSink},
-    output_scheduler::{MILLISECOND, Reason, Time},
+    output_scheduler::{MILLISECOND, Reason, State as SchedulerState, Time},
     sync_fence::FenceStatus,
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::PointF, signal::Signal};
@@ -133,6 +133,19 @@ impl Inner {
         if hints.reasons == 0 || !self.renderer_issue.get() {
             return;
         }
+        // A head may have been powered down or retired since the hint
+        // was posted. Reuse the driver's source admission, before touching
+        // the hierarchy, scene, producer or capture owners.
+        let route = self.driver.try_borrow().ok().map(|driver| {
+            (
+                driver.accepts_frame_requests(),
+                driver.scheduler().state() == SchedulerState::Suspended,
+            )
+        });
+        if matches!(route, Some((false, _))) {
+            return;
+        }
+        let suspended = matches!(route, Some((true, true)));
         // A blocked native retry may depend on a client buffer removed or
         // replaced by this mutation. Do not suppress that revalidation,
         // even if a look-ahead would otherwise see no new visible work.
@@ -140,7 +153,7 @@ impl Inner {
             .render_waits
             .try_borrow()
             .map_or(true, |waits| waits.retry);
-        let demand = if retry {
+        let demand = if retry || route != Some((true, false)) {
             None
         } else {
             self.host
@@ -149,12 +162,19 @@ impl Inner {
                 .and_then(|host| host.pending_frame_demand())
         };
         let suppressed = demand.is_some_and(|demand| demand.plan(false) == FramePlan::Idle);
-        let (probes, skipped, conservative) = self.pending_probe_counts.get();
-        self.pending_probe_counts.set((
-            probes.saturating_add(1),
-            skipped.saturating_add(u64::from(suppressed)),
-            conservative.saturating_add(u64::from(demand.is_none())),
-        ));
+        if !suspended {
+            let (probes, skipped, conservative) = self.pending_probe_counts.get();
+            self.pending_probe_counts.set((
+                probes.saturating_add(1),
+                skipped.saturating_add(u64::from(suppressed)),
+                conservative.saturating_add(u64::from(demand.is_none())),
+            ));
+        }
+        // A suspended but not blanked/retired head still receives the
+        // source's scheduler reason: disabling the clock does not
+        // consume its request or applied scene damage. Resuming forces a
+        // real frame. There is no reason for the additional viewport
+        // demand look-ahead now (the original full-repaint query is kept).
         if !suppressed && self.renderer_issue.get() {
             if hints.compositor_change {
                 self.compositor_change_pending.set(true);
@@ -572,7 +592,8 @@ impl Inner {
                     CursorChange::Move(position) => driver.move_cursor(position),
                 }
             }
-            if self.compositor_change_pending.replace(false) {
+            let accepts_requests = driver.accepts_frame_requests();
+            if self.compositor_change_pending.replace(false) && accepts_requests {
                 driver.note_compositor_change();
             }
             if self.warm_up_pending.replace(false) && !self.fatal_render.get() {
@@ -581,6 +602,8 @@ impl Inner {
             let requests = std::mem::take(&mut *self.pending_requests.borrow_mut());
             if self.native_readiness
                 && !requests.is_empty()
+                && accepts_requests
+                && driver.scheduler().state() != SchedulerState::Suspended
                 && self.render_waits.borrow().retry
                 && !self.fatal_render.get()
             {
@@ -591,7 +614,7 @@ impl Inner {
                 // re-arms its actual proof in the replacement snapshot.
                 self.refresh_retired_route_gpu_work();
             }
-            if !self.fatal_render.get() {
+            if accepts_requests && !self.fatal_render.get() {
                 for (reason, full) in requests {
                     driver.schedule_frame(reason, full);
                 }
@@ -884,6 +907,18 @@ impl DrmOutputRuntime {
     /// capture demand after the current source transaction ends. Explicit
     /// startup/resume/animation clock requests use the unfiltered APIs.
     pub fn schedule_demand_check(&self, reason: Reason, compositor_change: bool) {
+        if !self.0.renderer_issue.get()
+            || self
+                .0
+                .driver
+                .try_borrow()
+                .is_ok_and(|driver| !driver.accepts_frame_requests())
+        {
+            // The source never schedules an ordinary frame for a known
+            // blanked/retiring route. Avoid even posting a cross-head
+            // look-ahead there; a busy driver remains conservative.
+            return;
+        }
         if matches!(reason, Reason::Startup | Reason::Resume) {
             if compositor_change {
                 self.0.compositor_change_pending.set(true);
