@@ -758,7 +758,7 @@ fn actual_vulkan_root_prefix_items_aura_frost_and_foreground() {
     compare_effect("prefix-frost-final", &image);
 }
 #[test]
-fn actual_vulkan_root_custom_backdrop_shape_and_nested_prefix_fail_closed() {
+fn actual_vulkan_root_custom_backdrop_shape() {
     use lawn_compositor::render::glass::GlassParams;
     use lawn_toolkit::ui::path::Path;
     let size = Size::new(32, 24);
@@ -780,20 +780,6 @@ fn actual_vulkan_root_custom_backdrop_shape_and_nested_prefix_fail_closed() {
     // Corner outside the actual custom mask is unchanged; interior differs.
     assert_eq!(image.pixel(5, 4), original.pixel(5, 4));
     assert_ne!(image.pixel(10, 10), original.pixel(10, 10));
-    // The source nested backdrop needs all real ancestor prefixes. Until
-    // that path exists, no wrong-child-only approximation may be published.
-    assert!(renderer.begin_frame(target));
-    let mut nested = None;
-    assert!(!renderer.render_to_texture(
-        &mut nested,
-        Rect::from(size),
-        Rect::default(),
-        &mut |r| {
-            r.draw_background_blur(bounds, 0, Rect::from(size), &material, &ellipse, 0);
-        }
-    ));
-    assert!(renderer.frame_failed());
-    assert!(renderer.finish_frame().is_err());
 }
 
 #[test]
@@ -880,4 +866,96 @@ fn actual_vulkan_sdr_tint_full_attachment_preserves_alpha_and_clips() {
     let image = renderer.finish_frame_readback().unwrap();
     assert_eq!(image.pixel(1, 1), 0xffff0000);
     assert_ne!(image.pixel(0, 0), 0xffff0000);
+}
+
+fn plain_prefix_material() -> lawn_compositor::render::glass::GlassParams {
+    lawn_compositor::render::glass::GlassParams {
+        plain_sigma: 3.,
+        fill_tint: [0.08, 0.04, 0.02, 0.10],
+        opacity: 0.8,
+        ..Default::default()
+    }
+}
+#[test]
+fn actual_vulkan_nested_backdrop_reads_all_suspended_ancestor_prefixes() {
+    use lawn_toolkit::ui::path::Path;
+    let size = Size::new(32, 24);
+    let (mut renderer, target) = setup(size);
+    let bounds = Rect::new(5, 4, 22, 16);
+    let glass = plain_prefix_material();
+    let mut results = Vec::new();
+    for depth in [1, 2] {
+        assert!(renderer.begin_frame(target.clone()));
+        paint_prefix(&mut renderer);
+        let mut child = None;
+        let mut paint_child = |r: &mut dyn Renderer| {
+            r.fill_rect(Rect::new(8, 6, 7, 5), color(0., 0., 1., 0.5));
+            r.draw_background_blur(bounds, 4, bounds, &glass, &Path::new(), 0);
+        };
+        assert!(
+            renderer.render_to_texture(&mut child, bounds, Rect::default(), &mut |r| {
+                if depth == 1 {
+                    paint_child(r);
+                } else {
+                    // Add a transparent intermediate real ancestor; the root,
+                    // outer and inner source prefixes must remain in order.
+                    let mut inner = None;
+                    assert!(r.render_to_texture(
+                        &mut inner,
+                        bounds,
+                        Rect::default(),
+                        &mut paint_child
+                    ));
+                    r.draw_texture(inner.as_deref().unwrap(), bounds, 1.);
+                }
+            })
+        );
+        renderer.draw_texture(child.as_deref().unwrap(), bounds, 1.);
+        renderer.fill_rect(Rect::new(12, 10, 3, 3), color(1., 0., 1., 1.));
+        let image = renderer.finish_frame_readback().unwrap();
+        check_prefix_result(&image);
+        compare_effect("prefix-nested-final", &image);
+        results.push(image.converted(Format::Rgba8888Premultiplied));
+    }
+    assert_eq!(
+        results[0].bits(),
+        results[1].bits(),
+        "transparent intermediate ancestor does not replace root prefix"
+    );
+}
+#[test]
+fn actual_vulkan_rotated_root_backdrop_upright_source_copy_and_material() {
+    use lawn_toolkit::ui::path::Path;
+    let size = Size::new(24, 32);
+    let (mut renderer, target) = setup(size);
+    let output = OutputRenderContext {
+        transform: 1,
+        logical_viewport: Rect::new(0, 0, 32, 24),
+        native_target_size: size,
+        native_content_rect: Rect::from(size),
+        ..Default::default()
+    };
+    renderer.set_output_context(output);
+    assert!(renderer.begin_frame(target));
+    paint_prefix(&mut renderer);
+    renderer.draw_background_blur(
+        Rect::new(5, 4, 22, 16),
+        4,
+        Rect::new(0, 0, 32, 24),
+        &plain_prefix_material(),
+        &Path::new(),
+        0,
+    );
+    renderer.fill_rect(Rect::new(12, 10, 3, 3), color(1., 0., 1., 1.));
+    let image = renderer.finish_frame_readback().unwrap();
+    assert_eq!(image.size(), size);
+    assert_eq!(image.pixel(0, 31), 0xffff0000);
+    assert_eq!(image.pixel(0, 0), 0xff0000ff);
+    assert_eq!(image.pixel(23, 0), 0xff102040);
+    for y in 17..20 {
+        for x in 10..13 {
+            assert_eq!(image.pixel(x, y), 0xffff00ff);
+        }
+    }
+    compare_effect("prefix-rotated-final", &image);
 }

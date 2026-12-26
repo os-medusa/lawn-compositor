@@ -24,6 +24,8 @@ EFFECTS = {
     "raster-tie": (9, 9),
     "tint-final": (9, 9),
     "tint-clipped": (9, 9),
+    "prefix-nested-final": (32, 24),
+    "prefix-rotated-final": (24, 32),
 }
 
 

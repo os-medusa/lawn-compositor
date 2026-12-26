@@ -33,19 +33,19 @@ or physical KMS qualification.
   bounded aura regions and joined aura, actual frosted item sampling.
 - Fresh complete capture on every requested frame, no falsely reported
   kept/cache reuse. No idle invalidation or fabricated kept backdrop.
-  Nested backdrop currently fails closed: original nested source captures
-  ancestor framebuffer prefix stack, not just child attachment. Rotated
-  output backdrop similarly fails closed pending actual upright ancestor
-  transform. Those are concrete remaining parity obligations before
-  general Vulkan native opt-in; ordinary EGL/GLES remains default.
+  The original root-only tranche rejected nested and rotated backdrop.
+  [Ordered ancestor and rotated source capture](vulkan-backdrop-source-stack.md)
+  now provides and independently qualifies those source paths, including
+  suspended ancestor attachment prefixes and upright source transforms.
+  Ordinary EGL/GLES remains default.
 - Managed/HDR still separate unsupported renderer stage. Original source
   skips backdrop in its actual managed color path; do not infer working
   HDR or screenshot/capture permission from these SDR shader modules.
 
-Actual targeted source test fixtures (coordinated compile/runtime pending):
+Actual software-qualified source test fixtures:
 32x24 root-prefix plain blur (11x8 reduced in 64x64 allocated scratch),
 default glass, two real item/frost/aura effects (16x12 frost result), custom
-path coverage and nested unsupported fail-closed. Independent real GLES
+path coverage. Independent real GLES
 prefix oracle includes exact source draw order and post-effect magenta
 foreground, actual glBlitFramebuffer, original GaussianKernel, canonical
 shaders; compare_effect asserts maximum observable channel delta <=1 and

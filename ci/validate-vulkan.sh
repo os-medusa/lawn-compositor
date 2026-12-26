@@ -133,7 +133,7 @@ run_tests(){
 # Explicit hardware-free Vulkan and existing software EGL/recording-device
 # fixtures. The native pool tests are ownership-state policy tests; no actual
 # external GPU image export/DRM framebuffer/KMS success is claimed here.
-run_tests renderer-real "$render_test" 18 0
+run_tests renderer-real "$render_test" 20 0
 if ! report source-pixel-compare python3 ci/compare-vulkan-gles.py "$evidence/gles-source-sdr.rgba" "$evidence/vulkan-pixels/vulkan-source-sdr.rgba"; then
  failures+=("canonical SDR source pixel mismatch")
 fi
@@ -162,6 +162,7 @@ run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_
 run_tests native-foreign-storage-and-device-loss "$libtest" 3 0 render::vulkan_device::foreign_storage_tests::
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 run_tests actual-vulkan-private-capture "$libtest" 2 0 render::vulkan_renderer::private_capture_tests::
+run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
 run_tests drm-legacy-and-real-readiness "$drm_test" 127 1
 # The full previous group must cover existing Egl/mode owner, native event

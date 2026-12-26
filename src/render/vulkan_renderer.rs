@@ -347,15 +347,25 @@ struct MaterialDraw<'a> {
 enum Operation {
     Clear(Color),
     Draw(Box<Draw>),
+    Child(Box<Recording>),
     Prefix(Box<PrefixCapture>),
 }
 /// Actual read of the already-rendered prefix, never attachment feedback.
 /// The command recorder suspends rendering, writes a distinct captured
 /// image, executes its ordered filter graph, and resumes with LOAD.
-struct PrefixCapture {
+struct PrefixLayer {
+    texture: Box<dyn Texture>,
+    rect: RectF,
+    mapping: Option<AffineTransform>,
+}
+struct PrefixCopy {
+    source_index: usize,
     source: Rect,
     reduced: Size,
     image: Rc<VulkanImage>,
+}
+struct PrefixCapture {
+    copies: Vec<PrefixCopy>,
     passes: Vec<Recording>,
 }
 enum RecordingTarget {
@@ -423,13 +433,90 @@ impl RecordingTarget {
         // Scanout RecordingSlot's Drop cancels its exact unsubmitted ticket.
     }
 }
+/// Exact source pass geometry, including nested fractional texture content.
+/// The source framebuffer stack scales each pass's logical offset by the
+/// current backdrop raster scale, with oriented physical viewport extents.
+#[derive(Clone, Copy)]
+struct BackdropGeometry {
+    origin: PointF,
+    content: Rect,
+    transform: u32,
+    texture_content: Option<RectF>,
+    opaque_alpha: bool,
+    blit_source: bool,
+}
+impl BackdropGeometry {
+    fn offset(self, scale: f64) -> PointF {
+        self.origin * scale
+    }
+    fn source_rect(self, scale: f64) -> Result<Rect> {
+        let offset = self.offset(scale);
+        let origin = Point::new(offset.x.round() as i32, offset.y.round() as i32);
+        let size = if self.transform % 2 != 0 {
+            self.content.size().transposed()
+        } else {
+            self.content.size()
+        };
+        if size.is_empty()
+            || origin.x.checked_add(size.width).is_none()
+            || origin.y.checked_add(size.height).is_none()
+        {
+            return Err(VulkanError::Invalid("backdrop source geometry"));
+        }
+        Ok(Rect::from_origin_size(origin, size))
+    }
+    fn physical_rect(self, area: Rect, scale: f64) -> Result<Rect> {
+        let source = self.source_rect(scale)?;
+        if area.is_empty() || !source.contains_rect(area) {
+            return Err(VulkanError::Invalid("backdrop source region"));
+        }
+        let r = Rect::new(
+            area.x() - source.x(),
+            area.y() - source.y(),
+            area.width(),
+            area.height(),
+        );
+        let layout = source.size();
+        // Exact source BackdropSource::framebuffer_rect orientation, but
+        // Vulkan framebuffer coordinates are already top-left (no final
+        // GL bottom-origin y inversion).
+        let turned = match self.transform {
+            0 => r,
+            1 => Rect::new(
+                r.y(),
+                layout.width - r.x() - r.width(),
+                r.height(),
+                r.width(),
+            ),
+            2 => Rect::new(
+                layout.width - r.x() - r.width(),
+                layout.height - r.y() - r.height(),
+                r.width(),
+                r.height(),
+            ),
+            3 => Rect::new(
+                layout.height - r.y() - r.height(),
+                r.x(),
+                r.height(),
+                r.width(),
+            ),
+            _ => return Err(VulkanError::Invalid("backdrop source transform")),
+        };
+        let result = turned.translated(self.content.x(), self.content.y());
+        if !self.content.contains_rect(result) {
+            return Err(VulkanError::Invalid("physical backdrop source region"));
+        }
+        Ok(result)
+    }
+}
 struct Recording {
     target: RecordingTarget,
     pipelines: Rc<Pipelines>,
     content: Rect,
     operations: Vec<Operation>,
-    children: Vec<Recording>,
     origin: PointF,
+    transform: u32,
+    texture_content: Option<RectF>,
     scissor: Rect,
     previous: Option<Rc<VulkanImage>>,
     publish_sample: bool,
@@ -439,6 +526,18 @@ struct Recording {
     draws: usize,
 }
 
+impl Recording {
+    fn backdrop_geometry(&self, device: &VulkanDevice) -> BackdropGeometry {
+        BackdropGeometry {
+            origin: self.origin,
+            content: self.content,
+            transform: self.transform,
+            texture_content: self.texture_content,
+            opaque_alpha: self.target.opaque_alpha(),
+            blit_source: self.target.supports_linear_blit_source(device),
+        }
+    }
+}
 /// Records scene draw commands using the existing Renderer and TextureUploader
 /// interfaces. No window-system ownership or KMS success is implied.
 pub struct VulkanRenderer {
@@ -449,6 +548,7 @@ pub struct VulkanRenderer {
     failure: Option<VulkanError>,
     pending_acquires: Vec<SyncFence>,
     pending_images: Vec<Rc<VulkanImage>>,
+    ancestors: Vec<BackdropGeometry>,
     nested_depth: usize,
     total_draws: usize,
     total_passes: usize,
@@ -467,6 +567,7 @@ impl VulkanRenderer {
             failure: None,
             pending_acquires: Vec::new(),
             pending_images: Vec::new(),
+            ancestors: Vec::new(),
             nested_depth: 0,
             total_draws: 0,
             total_passes: 0,
@@ -616,10 +717,12 @@ impl VulkanRenderer {
         self.failure = None;
         self.pending_acquires.clear();
         self.pending_images.clear();
+        self.ancestors.clear();
         self.total_draws = 0;
         self.total_passes = 1;
         self.nested_bytes = 0;
         let ctx = self.state.output_context();
+        let transform = ctx.transform;
         let p = ctx.logical_viewport.top_left();
         let origin = PointF::new(f64::from(p.x), f64::from(p.y));
         let size = target.size();
@@ -668,8 +771,9 @@ impl VulkanRenderer {
             pipelines,
             content,
             operations: Vec::new(),
-            children: Vec::new(),
             origin,
+            transform,
+            texture_content: None,
             scissor: content,
             previous: None,
             publish_sample: false,
@@ -1210,10 +1314,13 @@ impl VulkanRenderer {
         } else {
             bounds.intersected(repaint.adjusted(-1, -1, 1, 1))
         };
+        let texture_content =
+            device_rect.translated(-f64::from(coverage.x()), -f64::from(coverage.y()));
         let spec = NestedSpec {
             target,
             output,
             content: Rect::from(size),
+            texture_content: Some(texture_content),
             origin: origin
                 + PointF::new(
                     f64::from(coverage.x()) / scale,
@@ -1233,13 +1340,10 @@ impl VulkanRenderer {
         self.recording
             .as_mut()
             .ok_or(VulkanError::Invalid("lost parent pass"))?
-            .children
-            .push(child);
+            .operations
+            .push(Operation::Child(Box::new(child)));
         self.pending_images.push(image.clone());
-        *texture = Some(VulkanTexture::rendered(
-            image,
-            device_rect.translated(-f64::from(coverage.x()), -f64::from(coverage.y())),
-        ));
+        *texture = Some(VulkanTexture::rendered(image, texture_content));
         Ok(())
     }
     fn record_nested(
@@ -1280,6 +1384,7 @@ impl VulkanRenderer {
                 target,
                 output,
                 content: Rect::from(size),
+                texture_content: None,
                 origin: PointF::new(0., 0.),
                 scissor: Rect::from(size),
                 clip: None,
@@ -1379,6 +1484,7 @@ impl VulkanRenderer {
                 target,
                 output: output.clone(),
                 content,
+                texture_content: None,
                 origin: PointF::new(f64::from(origin.x), f64::from(origin.y)),
                 scissor: content,
                 clip: None,
@@ -1561,8 +1667,8 @@ impl VulkanRenderer {
         self.recording
             .as_mut()
             .ok_or(VulkanError::Invalid("missing shadow parent"))?
-            .children
-            .push(child);
+            .operations
+            .push(Operation::Child(Box::new(child)));
         Ok(texture)
     }
     fn physical_sample_recording(
@@ -1583,6 +1689,7 @@ impl VulkanRenderer {
                 target,
                 output,
                 content: Rect::from(size),
+                texture_content: Some(RectF::from(Rect::from(size))),
                 origin: PointF::new(0., 0.),
                 scissor: Rect::from(size),
                 clip: Some(Rect::from(size)),
@@ -1967,6 +2074,178 @@ impl VulkanRenderer {
         });
         Ok(())
     }
+    fn prefix_copy_image(
+        &mut self,
+        source_index: usize,
+        source: Rect,
+        reduced: Size,
+        allocated: Size,
+        opaque_alpha: bool,
+        copies: &mut Vec<PrefixCopy>,
+    ) -> Result<Rc<VulkanImage>> {
+        self.reserve_nested(allocated)?;
+        let image = VulkanImage::sampled_capture(&self.device, allocated, opaque_alpha)?;
+        self.pending_images.push(image.clone());
+        copies.push(PrefixCopy {
+            source_index,
+            source,
+            reduced,
+            image: image.clone(),
+        });
+        Ok(image)
+    }
+    fn capture_prefix_stack(
+        &mut self,
+        sources: &[BackdropGeometry],
+        scale: f64,
+        coverage: Rect,
+        reduced: Size,
+        allocated: Size,
+        copies: &mut Vec<PrefixCopy>,
+        passes: &mut Vec<Recording>,
+    ) -> Result<Box<dyn Texture>> {
+        let root = *sources
+            .first()
+            .ok_or(VulkanError::Invalid("empty backdrop source stack"))?;
+        if sources.len() == 1 && root.transform == 0 && root.texture_content.is_none() {
+            if !root.blit_source {
+                return Err(VulkanError::Unsupported(
+                    "backdrop target has no exact linear blit source receipt",
+                ));
+            }
+            let physical = root.physical_rect(coverage, scale)?;
+            let image =
+                self.prefix_copy_image(0, physical, reduced, allocated, root.opaque_alpha, copies)?;
+            return Ok(VulkanTexture::rendered(
+                image,
+                RectF::from(Rect::from(reduced)),
+            ));
+        }
+        // The root/source stack is in scene order. Suspend all active
+        // ancestor attachments and copy a distinct immutable version of
+        // each required prefix; subsequent parent/child paints can no
+        // longer affect this capture. Compose actual source texture
+        // contents upright with the original source-over geometry.
+        let sx = f64::from(reduced.width) / f64::from(coverage.width());
+        let sy = f64::from(reduced.height) / f64::from(coverage.height());
+        let mut layers = Vec::with_capacity(sources.len());
+        for (index, &source) in sources.iter().enumerate() {
+            let source_rect = source.source_rect(scale)?;
+            let area = coverage.intersected(source_rect);
+            if area.is_empty() {
+                continue;
+            }
+            if !source.blit_source {
+                return Err(VulkanError::Unsupported(
+                    "ancestor has no exact linear blit source receipt",
+                ));
+            }
+            let layer = if index == 0
+                && source.transform == 0
+                && source.texture_content.is_none()
+                && source_rect.contains_rect(coverage)
+            {
+                // Source GL fast root reduced blit, then overlay the
+                // following actual nested framebuffer sources.
+                let image = self.prefix_copy_image(
+                    index,
+                    source.physical_rect(coverage, scale)?,
+                    reduced,
+                    reduced,
+                    source.opaque_alpha,
+                    copies,
+                )?;
+                PrefixLayer {
+                    texture: VulkanTexture::rendered(image, RectF::from(Rect::from(reduced))),
+                    rect: RectF::from(Rect::from(reduced)),
+                    mapping: None,
+                }
+            } else if source.transform == 0 && source.texture_content.is_some() {
+                // Original BackdropCapture directly draws the nested FBO
+                // texture using its fractional valid content. Snapshot the
+                // full actual allocation before any later ancestor draws.
+                let mut content = source.texture_content.expect("checked child texture");
+                if content.is_empty() {
+                    content = RectF::from(Rect::from(source.content.size()));
+                }
+                let size = source.content.size();
+                let image = self.prefix_copy_image(
+                    index,
+                    source.content,
+                    size,
+                    size,
+                    source.opaque_alpha,
+                    copies,
+                )?;
+                let offset = source.offset(scale);
+                let rect = RectF::new(
+                    (offset.x + content.x() - f64::from(coverage.x())) * sx,
+                    (offset.y + content.y() - f64::from(coverage.y())) * sy,
+                    content.width() * sx,
+                    content.height() * sy,
+                );
+                PrefixLayer {
+                    texture: VulkanTexture::rendered(image, content),
+                    rect,
+                    mapping: None,
+                }
+            } else {
+                // Exact physical crop of this unrotated or rotated source;
+                // rotate the normalized UV plane back to upright capture
+                // coordinates instead of a negative-height FBO assumption.
+                let physical = source.physical_rect(area, scale)?;
+                let size = physical.size();
+                let image = self.prefix_copy_image(
+                    index,
+                    physical,
+                    size,
+                    size,
+                    source.opaque_alpha,
+                    copies,
+                )?;
+                let mapping = match source.transform {
+                    0 => AffineTransform::default(),
+                    1 => AffineTransform::new(0., -1., 1., 0., 0., 1.),
+                    2 => AffineTransform::new(-1., 0., 0., -1., 1., 1.),
+                    3 => AffineTransform::new(0., 1., -1., 0., 1., 0.),
+                    _ => return Err(VulkanError::Invalid("ancestor source rotation")),
+                };
+                let rect = RectF::new(
+                    f64::from(area.x() - coverage.x()) * sx,
+                    f64::from(area.y() - coverage.y()) * sy,
+                    f64::from(area.width()) * sx,
+                    f64::from(area.height()) * sy,
+                );
+                PrefixLayer {
+                    texture: VulkanTexture::rendered(image, RectF::from(Rect::from(size))),
+                    rect,
+                    mapping: Some(mapping),
+                }
+            };
+            layers.push(layer);
+        }
+        if layers.is_empty() {
+            return Err(VulkanError::Invalid("backdrop has no copied source"));
+        }
+        let (composition, texture) = self.physical_sample_recording(allocated, |r| {
+            for layer in &layers {
+                if let Some(mapping) = &layer.mapping {
+                    r.texture_quad(
+                        layer.texture.as_ref(),
+                        layer.rect,
+                        &AffineTransform::default(),
+                        mapping,
+                        1.,
+                    );
+                } else {
+                    r.draw_texture_f(layer.texture.as_ref(), layer.rect, 1.);
+                }
+            }
+            Ok(())
+        })?;
+        passes.push(composition);
+        Ok(texture)
+    }
     fn root_backdrop(
         &mut self,
         bounds: Rect,
@@ -1989,30 +2268,15 @@ impl VulkanRenderer {
             .recording
             .as_ref()
             .ok_or(VulkanError::Invalid("missing backdrop attachment"))?;
-        // The source nested backdrop reads *all* ancestor framebuffer
-        // prefixes in order. Never substitute just the current child, and
-        // never sample a native rotated attachment with unproven geometry.
-        if !current.prefix_root || self.state.output_context().transform != 0 {
-            return Err(VulkanError::Unsupported(
-                "nested or rotated backdrop source stack",
+        if current.prefix_root != self.ancestors.is_empty() {
+            return Err(VulkanError::Invalid(
+                "backdrop ancestor recording stack mismatch",
             ));
         }
-        let output_origin = Point::new(
-            (current.origin.x * scale).round() as i32,
-            (current.origin.y * scale).round() as i32,
-        );
-        if output_origin
-            .x
-            .checked_add(current.content.width())
-            .is_none()
-            || output_origin
-                .y
-                .checked_add(current.content.height())
-                .is_none()
-        {
-            return Err(VulkanError::Invalid("backdrop output bounds"));
-        }
-        let output = Rect::from_origin_size(output_origin, current.content.size());
+        let current_geometry = current.backdrop_geometry(&self.device);
+        let mut sources = self.ancestors.clone();
+        sources.push(current_geometry);
+        let output = sources[0].source_rect(scale)?;
         let clip_origin = PointF::new(f64::from(clip.x()), f64::from(clip.y()));
         let snap = self.state.pixel_aligned(clip_origin) - clip_origin;
         let exact_lens = RectF::from(bounds).translated(snap.x, snap.y).scaled(scale);
@@ -2036,7 +2300,7 @@ impl VulkanRenderer {
         };
         let clip = RectF::from(clip).scaled(scale).to_enclosing_rect();
         let visible = bounds.intersected(clip).intersected(output);
-        let scissor = backdrop_scissor(current, output, clip);
+        let scissor = backdrop_scissor(current, current_geometry, scale, clip)?;
         if visible.is_empty() || scissor.is_empty() {
             return Ok(());
         }
@@ -2136,21 +2400,17 @@ impl VulkanRenderer {
             self.create_owned_texture(reduced, &texel.repeat(64), 32, PixelFormat::Rgba8888)
                 .ok_or(VulkanError::Invalid("opaque backdrop texture"))?
         } else {
-            let opaque_alpha = current.target.opaque_alpha();
-            if !current.target.supports_linear_blit_source(&self.device) {
-                return Err(VulkanError::Unsupported(
-                    "backdrop target has no exact linear blit source receipt",
-                ));
-            }
-            let source = coverage.translated(
-                current.content.x() - output.x(),
-                current.content.y() - output.y(),
-            );
-            self.reserve_nested(allocated)?;
-            let capture = VulkanImage::sampled_capture(&self.device, allocated, opaque_alpha)?;
-            self.pending_images.push(capture.clone());
-            let captured: Box<dyn Texture> =
-                VulkanTexture::rendered(capture.clone(), RectF::from(Rect::from(reduced)));
+            let mut copies = Vec::new();
+            let mut passes = Vec::new();
+            let captured = self.capture_prefix_stack(
+                &sources,
+                scale,
+                coverage,
+                reduced,
+                allocated,
+                &mut copies,
+                &mut passes,
+            )?;
             let sigma = ((if glass.enabled {
                 glass.blur_sigma.max(0.05)
             } else {
@@ -2160,7 +2420,6 @@ impl VulkanRenderer {
             if !sigma.is_finite() {
                 return Err(VulkanError::Invalid("backdrop sigma"));
             }
-            let mut passes = Vec::new();
             let horizontal = self.prefix_filter(
                 captured.as_ref(),
                 reduced,
@@ -2202,9 +2461,7 @@ impl VulkanRenderer {
                 .expect("live root backdrop parent")
                 .operations
                 .push(Operation::Prefix(Box::new(PrefixCapture {
-                    source,
-                    reduced,
-                    image: capture,
+                    copies,
                     passes,
                 })));
             result
@@ -2314,9 +2571,10 @@ impl VulkanRenderer {
             } else {
                 scissor.intersected(backdrop_scissor(
                     self.recording.as_ref().expect("live root backdrop parent"),
-                    output,
+                    current_geometry,
+                    scale,
                     item.clip.to_enclosing_rect(),
-                ))
+                )?)
             };
             if item_scissor.is_empty() {
                 continue;
@@ -3056,14 +3314,19 @@ fn finite_glass(g: &GlassParams) -> bool {
         && g.plain_sigma >= 0.
         && g.aura_sigma >= 0.
 }
-fn backdrop_scissor(recording: &Recording, output: Rect, absolute: Rect) -> Rect {
-    absolute
-        .intersected(output)
-        .translated(
-            recording.content.x() - output.x(),
-            recording.content.y() - output.y(),
-        )
-        .intersected(recording.scissor)
+fn backdrop_scissor(
+    recording: &Recording,
+    geometry: BackdropGeometry,
+    scale: f64,
+    absolute: Rect,
+) -> Result<Rect> {
+    let area = absolute.intersected(geometry.source_rect(scale)?);
+    if area.is_empty() {
+        return Ok(Rect::default());
+    }
+    Ok(geometry
+        .physical_rect(area, scale)?
+        .intersected(recording.scissor))
 }
 fn source_aura(items: &[BackdropItem], bounds: Rect, glass: &GlassParams) -> Vec<AuraRegion> {
     let mut result = Vec::new();
@@ -3147,6 +3410,7 @@ struct NestedSpec {
     target: Rc<VulkanTarget>,
     output: OutputRenderContext,
     content: Rect,
+    texture_content: Option<RectF>,
     origin: PointF,
     scissor: Rect,
     clip: Option<Rect>,
@@ -3182,6 +3446,8 @@ struct NestedGuard<'a> {
     parent: Option<Recording>,
     state: NestedState,
     separate_pending: Option<Vec<Rc<VulkanImage>>>,
+    separate_ancestors: Option<Vec<BackdropGeometry>>,
+    prior_ancestor_len: usize,
     prior_pending_len: usize,
     isolated: bool,
     clear_clips: bool,
@@ -3206,6 +3472,15 @@ impl<'a> NestedGuard<'a> {
             .isolated
             .then(|| std::mem::take(&mut renderer.pending_images));
         let prior_pending_len = renderer.pending_images.len();
+        let prior_ancestor_len = renderer.ancestors.len();
+        let separate_ancestors = if spec.isolated {
+            Some(std::mem::take(&mut renderer.ancestors))
+        } else {
+            renderer
+                .ancestors
+                .push(parent.backdrop_geometry(&renderer.device));
+            None
+        };
         let state = NestedState {
             output: renderer.state.output_context().clone(),
             scale: renderer.state.raster_scale(),
@@ -3225,6 +3500,7 @@ impl<'a> NestedGuard<'a> {
             suppress_blur: renderer.state.suppress_background_blur,
             reveal_hidden: renderer.state.reveal_hidden_surfaces,
         };
+        let transform = spec.output.transform;
         renderer.state.set_output_context(spec.output);
         renderer
             .state
@@ -3241,8 +3517,9 @@ impl<'a> NestedGuard<'a> {
             pipelines,
             content: spec.content,
             operations: Vec::new(),
-            children: Vec::new(),
             origin: spec.origin,
+            transform,
+            texture_content: spec.texture_content,
             scissor: spec.scissor,
             previous: spec.previous,
             publish_sample: spec.publish_sample,
@@ -3256,6 +3533,8 @@ impl<'a> NestedGuard<'a> {
             parent: Some(parent),
             state,
             separate_pending,
+            separate_ancestors,
+            prior_ancestor_len,
             prior_pending_len,
             isolated: spec.isolated,
             clear_clips: spec.clear_clips,
@@ -3316,6 +3595,11 @@ impl Drop for NestedGuard<'_> {
             self.renderer
                 .pending_images
                 .truncate(self.prior_pending_len);
+        }
+        if let Some(ancestors) = self.separate_ancestors.take() {
+            self.renderer.ancestors = ancestors;
+        } else {
+            self.renderer.ancestors.truncate(self.prior_ancestor_len);
         }
         self.renderer.recording = self.parent.take();
         self.renderer.nested_depth -= 1;
@@ -3541,7 +3825,14 @@ fn record_commands(
             );
         }
     }
-    let target = record_pass(device, &command, recording, &mut retained, &mut produced)?;
+    let target = record_pass(
+        device,
+        &command,
+        recording,
+        &mut retained,
+        &mut produced,
+        &[],
+    )?;
     if !foreign_reads.is_empty() {
         let barriers: Vec<_> = foreign_reads
             .iter()
@@ -3609,30 +3900,75 @@ unsafe fn begin_color_pass(
         }
     }
 }
-fn record_prefix(
-    device: &Rc<VulkanDevice>,
+fn continue_color_attachment(
+    device: &VulkanDevice,
     command: &VulkanCommand,
     target: &RecordingTarget,
-    prefix: PrefixCapture,
+) {
+    // Dynamic rendering provides no implicit inter-pass dependency. A
+    // child may never read this parent at all; its next LOAD must still
+    // follow the actual previous attachment writes.
+    let barriers = [vk::ImageMemoryBarrier2::default()
+        .image(target.image())
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
+        )
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        )];
+    unsafe {
+        device.device().cmd_pipeline_barrier2(
+            command.handle(),
+            &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+        );
+    }
+}
+#[derive(Clone, Copy)]
+struct ActivePrefixSource {
+    image: vk::Image,
+    size: Size,
+    blit_source: bool,
+}
+impl ActivePrefixSource {
+    fn new(target: &RecordingTarget, device: &VulkanDevice) -> Self {
+        Self {
+            image: target.image(),
+            size: target.size(),
+            blit_source: target.supports_linear_blit_source(device),
+        }
+    }
+}
+fn copy_prefix(
+    device: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    target: ActivePrefixSource,
+    copy: PrefixCopy,
     retained: &mut Vec<Rc<dyn Any>>,
     produced: &mut Vec<Rc<VulkanImage>>,
 ) -> Result<()> {
-    let source = prefix.source;
-    if source.is_empty()
-        || !Rect::from(target.size()).contains_rect(source)
-        || !target.supports_linear_blit_source(device)
-    {
+    let source = copy.source;
+    if source.is_empty() || !Rect::from(target.size).contains_rect(source) || !target.blit_source {
         return Err(VulkanError::Unsupported("unproven linear backdrop source"));
     }
     let destination_features = unsafe {
         device
             .instance()
-            .get_physical_device_format_properties(device.physical_handle(), prefix.image.format())
+            .get_physical_device_format_properties(device.physical_handle(), copy.image.format())
     }
     .optimal_tiling_features;
     if !destination_features
         .contains(vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::TRANSFER_DST)
-        || prefix.image.layout() != vk::ImageLayout::UNDEFINED
+        || copy.image.layout() != vk::ImageLayout::UNDEFINED
     {
         return Err(VulkanError::Unsupported(
             "unproven backdrop blit destination",
@@ -3641,7 +3977,7 @@ fn record_prefix(
     let raw = device.device();
     let barrier = |old, new, src_stage, src_access, dst_stage, dst_access| {
         [vk::ImageMemoryBarrier2::default()
-            .image(target.image())
+            .image(target.image)
             .subresource_range(
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -3659,8 +3995,8 @@ fn record_prefix(
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)]
     };
-    let size = prefix.reduced;
-    if size.is_empty() || !Rect::from(prefix.image.size()).contains_rect(Rect::from(size)) {
+    let size = copy.reduced;
+    if size.is_empty() || !Rect::from(copy.image.size()).contains_rect(Rect::from(size)) {
         return Err(VulkanError::Invalid("backdrop capture extent"));
     }
     let layers = vk::ImageSubresourceLayers::default()
@@ -3705,7 +4041,7 @@ fn record_prefix(
         transition_image(
             device,
             command,
-            &prefix.image,
+            &copy.image,
             LocalImageBarrier {
                 old: vk::ImageLayout::UNDEFINED,
                 new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -3715,14 +4051,14 @@ fn record_prefix(
                 dst_access: vk::AccessFlags2::TRANSFER_WRITE,
             },
         );
-        if size != prefix.image.size() {
+        if size != copy.image.size() {
             let range = [vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
                 .layer_count(1)];
             raw.cmd_clear_color_image(
                 command.handle(),
-                prefix.image.raw(),
+                copy.image.raw(),
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &vk::ClearColorValue {
                     float32: [0., 0., 0., 0.],
@@ -3732,7 +4068,7 @@ fn record_prefix(
             transition_image(
                 device,
                 command,
-                &prefix.image,
+                &copy.image,
                 LocalImageBarrier {
                     old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -3745,9 +4081,9 @@ fn record_prefix(
         }
         raw.cmd_blit_image(
             command.handle(),
-            target.image(),
+            target.image,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            prefix.image.raw(),
+            copy.image.raw(),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &regions,
             if source.size() == size {
@@ -3759,7 +4095,7 @@ fn record_prefix(
         transition_image(
             device,
             command,
-            &prefix.image,
+            &copy.image,
             LocalImageBarrier {
                 old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -3782,8 +4118,27 @@ fn record_prefix(
             &vk::DependencyInfo::default().image_memory_barriers(&after),
         );
     }
-    retained.push(prefix.image.clone());
-    produced.push(prefix.image);
+    retained.push(copy.image.clone());
+    produced.push(copy.image);
+    Ok(())
+}
+fn record_prefix(
+    device: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    sources: &[ActivePrefixSource],
+    prefix: PrefixCapture,
+    retained: &mut Vec<Rc<dyn Any>>,
+    produced: &mut Vec<Rc<VulkanImage>>,
+) -> Result<()> {
+    if prefix.copies.is_empty() {
+        return Err(VulkanError::Invalid("missing backdrop prefix sources"));
+    }
+    for copy in prefix.copies {
+        let target = *sources
+            .get(copy.source_index)
+            .ok_or(VulkanError::Invalid("backdrop ancestor source index"))?;
+        copy_prefix(device, command, target, copy, retained, produced)?;
+    }
     for pass in prefix.passes {
         if !pass.publish_sample
             || !matches!(&pass.target, RecordingTarget::Local(_))
@@ -3791,31 +4146,22 @@ fn record_prefix(
         {
             return Err(VulkanError::Invalid("invalid backdrop filter pass"));
         }
-        record_pass(device, command, pass, retained, produced)?;
+        record_pass(device, command, pass, retained, produced, &[])?;
     }
     Ok(())
 }
-/// A nested pass never reads the parent attachment. Fresh versions and
-/// explicit previous-image copies allow all children (including recursively
-/// nested children) to execute before their enclosing parent's independent
-/// draws while preserving every recorded texture version. Backdrop effects,
-/// which need the actual parent prefix, require a separate STORE/LOAD plan.
+/// Each child executes at its exact recorded position. The enclosing
+/// attachment is suspended with STORE while descendants capture its prefix;
+/// no child samples an active color attachment and no later parent draw can
+/// contaminate an earlier ancestor snapshot. Every continuation uses LOAD.
 fn record_pass(
     device: &Rc<VulkanDevice>,
     command: &VulkanCommand,
-    mut recording: Recording,
+    recording: Recording,
     retained: &mut Vec<Rc<dyn Any>>,
     produced: &mut Vec<Rc<VulkanImage>>,
+    ancestors: &[ActivePrefixSource],
 ) -> Result<RecordingTarget> {
-    for child in std::mem::take(&mut recording.children) {
-        if !child.publish_sample
-            || !matches!(&child.target, RecordingTarget::Local(_))
-            || !child.foreign_reads.is_empty()
-        {
-            return Err(VulkanError::Invalid("invalid ordered child pass"));
-        }
-        record_pass(device, command, child, retained, produced)?;
-    }
     let target = recording.target;
     let pipelines = recording.pipelines;
     let size = target.size();
@@ -4090,9 +4436,35 @@ fn record_pass(
                         .layer_count(1)];
                     raw.cmd_clear_attachments(command.handle(), &attachment, &rectangles);
                 }
+                Operation::Child(child) => {
+                    if !child.publish_sample
+                        || !matches!(&child.target, RecordingTarget::Local(_))
+                        || !child.foreign_reads.is_empty()
+                    {
+                        return Err(VulkanError::Invalid("invalid ordered nested pass"));
+                    }
+                    raw.cmd_end_rendering(command.handle());
+                    let mut sources = ancestors.to_vec();
+                    sources.push(ActivePrefixSource::new(&target, device));
+                    record_pass(device, command, *child, retained, produced, &sources)?;
+                    continue_color_attachment(device, command, &target);
+                    begin_color_pass(
+                        raw,
+                        command,
+                        view,
+                        size,
+                        content,
+                        recording.scissor,
+                        vk::AttachmentLoadOp::LOAD,
+                        vertices.as_deref(),
+                    );
+                }
                 Operation::Prefix(prefix) => {
                     raw.cmd_end_rendering(command.handle());
-                    record_prefix(device, command, &target, *prefix, retained, produced)?;
+                    let mut sources = ancestors.to_vec();
+                    sources.push(ActivePrefixSource::new(&target, device));
+                    record_prefix(device, command, &sources, *prefix, retained, produced)?;
+                    continue_color_attachment(device, command, &target);
                     begin_color_pass(
                         raw,
                         command,

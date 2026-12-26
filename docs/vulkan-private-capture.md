@@ -12,9 +12,9 @@ private local Vulkan target with exact requested scale/transform/content
 geometry and explicit capture flag. It never reads the parent output
 attachment: copy_output_frame must remain false in the shared CaptureRenderer
 adapter so the authorized painter re-renders only permitted scene content.
-Retain actual local texture versions, separate nested passes and root
-backdrop prefix inside this independent graph; reject ordinary nested
-ancestor/rotated backdrop until those source paths are available.
+Retain actual local texture versions and separate nested passes inside
+this independent graph. The shared [ordered backdrop source stack](vulkan-backdrop-source-stack.md)
+starts at this private target, never at an ordinary output ancestor.
 
 Initial scope: local SHM/internal textures only. An external DMA-BUF source
 needs its own or shared actual issuing foreign ownership and WRITE reservation
