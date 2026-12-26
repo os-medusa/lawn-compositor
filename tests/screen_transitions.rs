@@ -17,6 +17,7 @@ use lawn_compositor::{
 };
 use lawn_toolkit::base::{
     geometry::{PointF, Rect, RectF, Size, SizeF},
+    region::Region,
     transform::AffineTransform,
 };
 use std::{cell::Cell, rc::Rc};
@@ -64,6 +65,7 @@ struct SnapshotRenderer {
     captures: usize,
     fail: bool,
     dropped: Rc<Cell<usize>>,
+    scene_damage: Vec<(Region, bool)>,
 }
 impl Renderer for SnapshotRenderer {
     fn state(&self) -> &RenderState {
@@ -76,6 +78,9 @@ impl Renderer for SnapshotRenderer {
         Size::new(1920, 1080)
     }
     fn clear(&mut self, _: Color) {}
+    fn prepare_scene_damage(&mut self, damage: &Region, _: &[Rect], sparse: bool) {
+        self.scene_damage.push((damage.clone(), sparse));
+    }
     fn fill_rect(&mut self, rect: Rect, color: Color) {
         self.calls.push(Call::Fill(rect, color));
     }
@@ -226,6 +231,82 @@ fn draw(id: usize, target: RectF, center: PointF, degrees: f64, alpha: f32) -> C
         alpha,
     }
 }
+#[test]
+fn source_idle_screen_transitions_allow_sparse_without_losing_activation_or_retirement() {
+    let scene = Scene::default();
+    let viewport = view();
+    scene.set_size(viewport.size());
+    let clock = Rc::new(Cell::new(1000));
+    let startup = Transition::create(None);
+    startup.set_geometry(viewport);
+    let _startup = scene.root().add_child(startup).unwrap();
+    let rotation = Transition::create(Some(Box::new({
+        let clock = clock.clone();
+        move || clock.get()
+    })));
+    rotation.set_geometry(viewport);
+    let rotation = scene.root().add_child(rotation).unwrap();
+    let mut renderer = SnapshotRenderer::default();
+    let context = OutputRenderContext {
+        output_id: "Virtual-1".into(),
+        logical_viewport: viewport,
+        native_target_size: SIZE,
+        scale: 2.,
+        ..Default::default()
+    };
+    renderer.set_output_context(context.clone());
+    scene.render(&mut renderer);
+    assert_eq!(
+        renderer.scene_damage.last(),
+        Some(&(Region::from(viewport), true))
+    );
+    assert!(renderer.calls.is_empty());
+    assert!(!scene.has_damage(&context));
+
+    let retired = Rc::new(Cell::new(0));
+    let mut outputs = Outputs::new();
+    outputs.insert(
+        context.output_id.clone(),
+        Output {
+            outgoing: Some(snapshot(1, SIZE, retired.clone())),
+            degrees: 90,
+        },
+    );
+    rotation.with(|node| Transition::start(node, outputs, None, None, 1000));
+    // Activation must wake the existing output even with unchanged geometry.
+    assert!(scene.has_damage(&context));
+    scene.render(&mut renderer);
+    assert_eq!(
+        renderer.scene_damage.last(),
+        Some(&(Region::from(viewport), false))
+    );
+    assert!(
+        renderer
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::Texture { id: 1, .. }))
+    );
+    clock.set(1250);
+    scene.render(&mut renderer);
+    assert_eq!(
+        renderer.scene_damage.last(),
+        Some(&(Region::from(viewport), false))
+    );
+    assert_eq!(retired.get(), 1);
+    assert!(
+        scene.has_damage(&context),
+        "retired cover must repair the underlying content"
+    );
+    renderer.calls.clear();
+    scene.render(&mut renderer);
+    assert_eq!(
+        renderer.scene_damage.last(),
+        Some(&(Region::from(viewport), true))
+    );
+    assert!(!scene.has_damage(&context));
+    assert!(renderer.calls.is_empty());
+}
+
 #[test]
 fn source_rotation_holds_mask_and_capture_does_not_start() {
     let mut f = Fixture::new();

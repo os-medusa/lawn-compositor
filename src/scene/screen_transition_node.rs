@@ -179,6 +179,13 @@ impl ScreenTransitionNode {
     }
 }
 impl NodeBehavior for ScreenTransitionNode {
+    fn sparse_repaint_safe(&self) -> bool {
+        // Both source transition layers remain attached while idle, but
+        // render returns before drawing anything in that state. start and
+        // finish invalidate the node, and an active outgoing/incoming image
+        // still requires the original complete repaint and capture path.
+        !self.is_active()
+    }
     fn render(&self, node: &NodeView, renderer: &mut dyn Renderer) {
         if !self.is_active() || !node.is_visible() {
             return;
