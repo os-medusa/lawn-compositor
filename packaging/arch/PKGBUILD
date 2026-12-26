@@ -18,6 +18,20 @@ optdepends=('cutefish-core: existing shared system appearance, AppRuntime, polic
             'cutefish-wallpapers: default wallpaper'
             'cutefish-qt-plugins: compatible Qt appearance'
             'cutefish-filemanager: external native desktop/file manager')
+# Build-time opt-in only. Ordinary Lawn remains GLES in either profile.
+_lawn_renderer=gles
+_lawn_feature_args=()
+case "${LAWN_BUILD_VULKAN-0}" in
+  0) ;;
+  1)
+    _lawn_renderer=vulkan
+    _lawn_feature_args=(--features vulkan)
+    license+=('Apache-2.0')
+    optdepends+=('vulkan-icd-loader: opt-in Vulkan session loader'
+                 'vulkan-driver: compatible Vulkan ICD for your GPU')
+    ;;
+  *) echo 'LAWN_BUILD_VULKAN must be 0 or 1' >&2; return 1 ;;
+esac
 backup=('etc/pam.d/lawn-auth')
 # Fail early: no mutable branch-based "release" source.
 : "${LAWN_SOURCE_COMMIT:?Set LAWN_SOURCE_COMMIT to the exact approved source commit}"
@@ -37,18 +51,18 @@ prepare() {
 build() {
   cd "$srcdir/lawn-compositor"
   source packaging/build-env.sh
-  cargo build --locked --release --bins
+  cargo build --locked --release --bins "${_lawn_feature_args[@]}"
 }
 check() {
   cd "$srcdir/lawn-compositor"
   source packaging/build-env.sh
   export LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless RUST_TEST_THREADS=2
   cargo fmt --check
-  cargo check --locked --all-targets
-  cargo test --locked --all-targets --no-fail-fast
+  cargo check --locked --all-targets "${_lawn_feature_args[@]}"
+  cargo test --locked --all-targets --no-fail-fast "${_lawn_feature_args[@]}"
 }
 package() {
   cd "$srcdir/lawn-compositor"
-  bash packaging/stage-package.sh "$pkgdir" target/release arch
-  bash packaging/verify-stage.sh "$pkgdir"
+  bash packaging/stage-package.sh "$pkgdir" target/release arch "$_lawn_renderer"
+  bash packaging/verify-stage.sh "$pkgdir" "$_lawn_renderer"
 }

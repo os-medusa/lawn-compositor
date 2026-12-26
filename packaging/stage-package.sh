@@ -4,13 +4,15 @@
 # Stage a real package tree, never install into the running host.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ $# != 3 ]]; then
-    echo "Usage: $0 /absolute/empty/DESTDIR /path/to/cargo/release arch|debian|fedora" >&2
+if [[ $# != 3 && $# != 4 ]]; then
+    echo "Usage: $0 /absolute/empty/DESTDIR /path/to/cargo/release arch|debian|fedora [gles|vulkan]" >&2
     exit 2
 fi
 dest=$1
 bins=$2
 profile=$3
+renderer=${4:-gles}
+[[ "$renderer" = gles || "$renderer" = vulkan ]] || { echo "Invalid renderer build profile" >&2; exit 2; }
 [[ "$dest" = /* && "$dest" != / && -n "$dest" ]] || { echo "Explicit non-root absolute DESTDIR required" >&2; exit 2; }
 case "$profile" in
     debian) pam_source=cutefish-auth ;;
@@ -44,6 +46,10 @@ ln -s ../lib/lawn-compositor/bin/cutefish-screenshot "$dest/usr/bin/lawn-screens
 install -Dm644 "$root/data/$pam_source" "$dest/etc/pam.d/lawn-auth"
 install -Dm644 "$root/packaging/lawn.desktop" "$dest/usr/share/wayland-sessions/lawn.desktop"
 bash "$root/packaging/validate-session-desktop.sh" "$dest/usr/share/wayland-sessions/lawn.desktop"
+if [[ "$renderer" = vulkan ]]; then
+    install -Dm644 "$root/packaging/lawn-vulkan.desktop" "$dest/usr/share/wayland-sessions/lawn-vulkan.desktop"
+    bash "$root/packaging/validate-session-desktop.sh" "$dest/usr/share/wayland-sessions/lawn-vulkan.desktop" vulkan
+fi
 share="$dest/usr/share/lawn-compositor"
 mkdir -p "$share"
 cp -a "$root/data/shell" "$share/"
@@ -79,6 +85,9 @@ mkdir -p "$license"
 for file in "$root"/LICENSE "$root"/LICENSE.*; do
     install -m644 "$file" "$license/"
 done
+if [[ "$renderer" = vulkan ]]; then
+    python3 "$root/packaging/vulkan-notices.py" stage "$license"
+fi
 # Preserve all vendored protocol XML notices, including wlr-layer-shell
 # and wlr-data-control, rather than silently selecting just older protocols.
 for xml in "$root"/protocols/*.xml; do

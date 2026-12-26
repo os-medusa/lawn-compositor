@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Lawn (Vulkan)
+Name[ru]=Lawn (Vulkan)
+Comment=Lawn desktop session with experimental Vulkan renderer (SDR)
+Comment[ru]=Сеанс Lawn с экспериментальным Vulkan-рендерером (SDR)
+Exec=/usr/bin/lawn-session --renderer=vulkan
+TryExec=/usr/bin/lawn-session
+Type=Application
+DesktopNames=Lawn;Cutefish;
