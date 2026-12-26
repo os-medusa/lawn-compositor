@@ -211,15 +211,31 @@ impl NodeBehavior for ScreenTransitionNode {
         } else {
             context.logical_viewport
         };
-        let needs_capture = self
-            .outputs
-            .borrow()
-            .get(&context.output_id)
-            .is_some_and(|layers| {
-                layers.output.outgoing.is_some()
-                    && layers.incoming.is_none()
-                    && !layers.incoming_failed
-            });
+        // A successful nested recording is not necessarily an issued image.
+        // On a canceled native frame an old incoming wrapper can still exist,
+        // but its producer is gone. Only retry the current live transition on
+        // its own output; a foreign capture must not evict the live cache.
+        let needs_capture = {
+            let mut outputs = self.outputs.borrow_mut();
+            let Some(layers) = outputs.get_mut(&context.output_id) else {
+                return;
+            };
+            let outgoing_ready = layers
+                .output
+                .outgoing
+                .as_deref()
+                .is_some_and(|texture| renderer.can_reuse_texture(texture));
+            if !renderer.state().capturing
+                && layers
+                    .incoming
+                    .as_deref()
+                    .is_some_and(|texture| !renderer.can_reuse_texture(texture))
+            {
+                layers.incoming = None;
+                layers.incoming_failed = false;
+            }
+            outgoing_ready && layers.incoming.is_none() && !layers.incoming_failed
+        };
         if animating && needs_capture && !renderer.state().capturing {
             let paint = self.paint_incoming.borrow().clone();
             if let Some(paint) = paint {
@@ -231,16 +247,26 @@ impl NodeBehavior for ScreenTransitionNode {
                     return;
                 }
                 if let Some(layers) = self.outputs.borrow_mut().get_mut(&context.output_id) {
-                    layers.incoming = incoming;
+                    layers.incoming = incoming
+                        .filter(|texture| success && renderer.can_reuse_texture(texture.as_ref()));
                     layers.incoming_failed = !success;
                 }
             }
         }
         if let Some(layers) = self.outputs.borrow().get(&context.output_id) {
-            if let Some(outgoing) = &layers.output.outgoing {
+            if let Some(outgoing) = layers
+                .output
+                .outgoing
+                .as_deref()
+                .filter(|texture| renderer.can_reuse_texture(*texture))
+            {
+                let incoming = layers
+                    .incoming
+                    .as_deref()
+                    .filter(|texture| renderer.can_reuse_texture(*texture));
                 let sample = Self::sample_rotation(layers.output.degrees, progress);
                 let center = RectF::from(viewport).center();
-                if !animating || layers.incoming.is_some() {
+                if !animating || incoming.is_some() {
                     renderer.fill_rect(
                         viewport,
                         Color {
@@ -251,16 +277,16 @@ impl NodeBehavior for ScreenTransitionNode {
                         },
                     );
                 }
-                if let Some(incoming) = &layers.incoming {
+                if let Some(incoming) = incoming {
                     renderer.draw_texture_transformed(
-                        incoming.as_ref(),
+                        incoming,
                         RectF::from(viewport),
                         &Self::about_center(center, sample.new_degrees),
                         1.,
                     );
                 }
                 renderer.draw_texture_transformed(
-                    outgoing.as_ref(),
+                    outgoing,
                     Self::cover_rect(
                         SizeF::from(outgoing.size()),
                         layers.output.degrees,
