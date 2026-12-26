@@ -128,16 +128,41 @@ failures=()
 run_tests(){
  local name=$1 binary=$2 passed=$3 ignored=$4; shift 4
  local log="$evidence/$name.log"
- # Run independent groups even after one failure, retain their exact raw
- # evidence, and fail the complete feature gate at the end. No zero-test green.
- if ! report "$name" timeout --kill-after=5s 180s "$binary" "$@" --nocapture --test-threads=1; then
-  failures+=("$name: process failed")
- fi
- if ! grep -E "test result: ok\\. ${passed} passed; 0 failed; ${ignored} ignored;" "$log"; then
-  failures+=("$name: unexpected test result/count")
+ # Exact-one controls and explicit ignored/exact probes retain their fixed
+ # results. For additive suites, record the same-filter libtest inventory
+ # before running: every selected runnable case must actually pass, while
+ # the prior count and required fixture names protect established coverage.
+ local additive=true
+ if (( passed <= 1 )); then additive=false; fi
+ for arg in "$@"; do
+  if [[ "$arg" == --exact || "$arg" == --ignored ]]; then additive=false; fi
+ done
+ if $additive; then
+  if ! report "$name-inventory" timeout --kill-after=5s 30s "$binary" "$@" --list --format=terse --color never; then
+   failures+=("$name: test inventory failed")
+  fi
+  if ! report "$name-ignored-inventory" timeout --kill-after=5s 30s "$binary" "$@" --list --format=terse --color never --ignored; then
+   failures+=("$name: ignored inventory failed")
+  fi
+  if ! report "$name" timeout --kill-after=5s 180s "$binary" "$@" --nocapture --test-threads=1 --color never; then
+   failures+=("$name: process failed")
+  fi
+  if ! report "$name-coverage" python3 ci/verify-vulkan-test-group.py "$name" "$passed" "$ignored" \
+    "$evidence/$name-inventory.log" "$evidence/$name-ignored-inventory.log" "$log"; then
+   failures+=("$name: selected test coverage or result mismatch")
+  fi
+ else
+  # Exact result/count controls; retain their original command and check.
+  if ! report "$name" timeout --kill-after=5s 180s "$binary" "$@" --nocapture --test-threads=1; then
+   failures+=("$name: process failed")
+  fi
+  if ! grep -E "test result: ok\\. ${passed} passed; 0 failed; ${ignored} ignored;" "$log"; then
+   failures+=("$name: unexpected test result/count")
+  fi
  fi
  if ! no_validation_errors "$log"; then failures+=("$name: validation error"); fi
 }
+
 # Explicit hardware-free Vulkan and existing software EGL/recording-device
 # fixtures. The native pool tests are ownership-state policy tests; no actual
 # external GPU image export/DRM framebuffer/KMS success is claimed here.
@@ -168,7 +193,7 @@ run_tests interop-syncfd-policy "$libtest" 3 1 render::vulkan_sync_fd::tests::
 run_tests interop-real-non-native-device "$libtest" 1 0 render::vulkan_dmabuf::tests::offscreen_device_never_matches_unrelated_drm_fd --ignored --exact
 run_tests interop-real-no-native-sync-fd "$libtest" 1 0 render::vulkan_sync_fd::tests::offscreen_device_cannot_be_a_native_sync_fd_owner --ignored --exact
 run_tests native-startup-topology-policy "$libtest" 4 0 backend::drm::native_backend_startup
-run_tests native-pool-ownership-policy "$libtest" 9 0 backend::drm::vulkan_scanout::tests::
+run_tests native-pool-ownership-policy "$libtest" 10 0 backend::drm::vulkan_scanout::tests::
 run_tests native-pool-coordinator-policy "$libtest" 2 1 backend::drm::vulkan_composited_target::tests::
 run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_composited_target::tests::device_poison_withdraws_shared_terminal_authority_without_any_output --ignored --exact
 run_tests native-terminal-seat-policy "$libtest" 1 0 core::native_session_runtime::terminal_session_tests::native_terminal_stop_withdraws_authority_before_seat_observers_but_egl_pause_resumes --exact
@@ -176,7 +201,7 @@ run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_d
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 # Real staging ownership and measured command/wait count gate. Timing itself
 # is recorded evidence, not a portable speed or energy assertion.
-run_tests actual-vulkan-staged-shm-upload "$libtest" 11 0 render::vulkan_renderer::staged_upload_tests::
+run_tests actual-vulkan-staged-shm-upload "$libtest" 12 0 render::vulkan_renderer::staged_upload_tests::
 run_tests actual-mapped-shadow-batches "$libtest" 3 0 render::vulkan_renderer::mapped_batch_tests::
 run_tests grid-geometry-policy "$libtest" 2 0 render::vulkan_renderer::grid_geometry_tests::
 # Exercise the actual first private snapshot, not a warmed/replayed shader
@@ -193,30 +218,9 @@ run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::i
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
 run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
-run_tests drm-legacy-and-real-readiness "$drm_test" 139 3
-# The full previous group must cover existing Egl/mode owner, native event
-# readiness and capture, not only count unconnected unit checks.
-for test in source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_before_modeset \
- native_reprobe_retirement_reports_atomic_rejection_but_not_borrow_or_seat_loss \
- source_egl_reprobe_runtime_preserves_retry_after_rejected_atomic_retirement \
- output_frame_binding_preserves_prepared_backend_plane_promotion_policy \
- runtime_native_shared_fault_precedes_ready_sibling_flip_and_queued_commit \
- runtime_native_flip_validates_exact_committed_acquire_before_other_ready_watches \
- runtime_native_permanent_issue_withdrawal_never_reasserts_or_credits_queued_frame \
- runtime_native_reentrant_flip_arrival_still_checks_exact_acquire \
- runtime_native_reentrant_valid_flip_retirement_never_uploads_deferred_cursor \
- runtime_native_failed_draw_dependency_never_emits_stale_drawn_callback \
- runtime_native_readiness_real_fence_wakes_retry_once_and_idle_gpu_proof_reaps \
- runtime_native_readiness_new_scene_supersedes_never_signaled_source \
- runtime_native_readiness_deferred_secure_change_withdraws_obsolete_desktop_wait \
- runtime_native_readiness_kms_only_block_rechecks_after_real_timeout_reassertion \
- runtime_native_readiness_configuration_release_and_disable_keep_idle_gpu_watch \
- runtime_native_readiness_failed_real_descriptor_stops_and_disables_route \
- source_capture_owner_uses_native_binding_tokens_excludes_overlay_and_announces_screenshot; do
- if ! grep -F "test $test ..." "$evidence/drm-legacy-and-real-readiness.log"; then
-  failures+=("missing DRM fixture $test")
- fi
-done
+run_tests drm-legacy-and-real-readiness "$drm_test" 141 3
+# The additive verifier requires the named native event, mode-owner and
+# capture fixtures to pass, not merely to appear in the log.
 # Actual local Vulkan+SHM GPU pixels through the typed production scene host;
 # fake KMS FB IDs/event source are intentionally separate from GPU storage.
 run_tests actual-vulkan-shared-scene-mock-kms "$drm_test" 1 0 actual_vulkan_shared_native_scene_host_with_mock_kms_present_ledger --ignored --exact
