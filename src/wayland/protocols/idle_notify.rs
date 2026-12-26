@@ -36,6 +36,7 @@ pub(super) struct IdleGlobals {
     pub(super) inhibition: Rc<IdleInhibition>,
     activity: Signal<()>,
     _activity_subscription: RefCell<Subscription>,
+    _output_visibility_subscription: Subscription,
     event_loop: Rc<EventLoop>,
     manager: Weak<WindowManager>,
     observer: Cell<Option<ManagerObserverId>>,
@@ -68,10 +69,24 @@ pub fn create_idle_globals(
     input: &InputManager,
     inhibition: Rc<IdleInhibition>,
 ) -> io::Result<(GlobalId, GlobalId)> {
+    // Source outputVisibilityChanged schedules a scene sync, including
+    // idle inhibition. Lit/unlit view changes need not repaint or move any
+    // window. Use the existing visibility signal even in that case; the
+    // inhibitor's scene_changed handler already defers hierarchy mutation
+    // until this borrow is released.
+    let weak_inhibition = Rc::downgrade(&inhibition);
+    let output_visibility_subscription = manager.surface_dispatcher().read(|tree| {
+        tree.output_visibility_changed.connect(move |_| {
+            if let Some(inhibition) = weak_inhibition.upgrade() {
+                inhibition.scene_changed.emit(());
+            }
+        })
+    });
     let globals = Rc::new(IdleGlobals {
         inhibition,
         activity: Signal::default(),
         _activity_subscription: RefCell::default(),
+        _output_visibility_subscription: output_visibility_subscription,
         event_loop: manager.event_loop().clone(),
         manager: Rc::downgrade(manager),
         observer: Cell::new(None),

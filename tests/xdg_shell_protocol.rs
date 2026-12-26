@@ -4708,9 +4708,20 @@ fn native_idle_shared_count_ignored_and_last_release_reset_deadline() {
     f.drain();
     client.join().unwrap();
 }
+fn idle_test_output() -> lawn_compositor::compositor::output::OutputView {
+    lawn_compositor::compositor::output::OutputView {
+        id: "idle-output".into(),
+        bounds: Rect::new(0, 0, 1280, 800),
+        scale: Default::default(),
+        wayland_name: "idle-output".into(),
+    }
+}
 #[test]
 fn native_idle_inhibitors_track_mapped_hidden_ancestor_and_resource_lifetimes() {
     let f = Fixture::with_scene(true);
+    f.dispatcher
+        .mutate(|t| t.set_output_views(vec![idle_test_output()]))
+        .unwrap();
     let input = physical_input_manager(&f);
     let inhibition = Rc::new(IdleInhibition::default());
     create_idle_globals(&f.server, &f.manager, &input, inhibition.clone()).unwrap();
@@ -4749,11 +4760,20 @@ fn native_idle_inhibitors_track_mapped_hidden_ancestor_and_resource_lifetimes() 
     assert!(!inhibition.inhibited());
     go.send(()).unwrap();
     f.recv(&rx);
-    assert!(inhibition.inhibited());
+    assert!(
+        !inhibition.inhibited(),
+        "an unparented native surface is not shown"
+    );
     let id = f
         .server
         .with_state(|s| s.surface_resources.surfaces()[0])
         .unwrap();
+    let parent = f._scene.as_ref().unwrap().root().reference();
+    f.dispatcher
+        .mutate(|t| t.reparent_surface_node(id, Some(&parent)))
+        .unwrap();
+    inhibition.scene_changed.emit(());
+    assert!(inhibition.inhibited());
     f.dispatcher.mutate(|t| t.set_hidden(id, true)).unwrap();
     inhibition.scene_changed.emit(());
     assert!(!inhibition.inhibited());
@@ -4762,10 +4782,6 @@ fn native_idle_inhibitors_track_mapped_hidden_ancestor_and_resource_lifetimes() 
     f.dispatcher.mutate(|t| t.set_hidden(id, false)).unwrap();
     inhibition.scene_changed.emit(());
     assert!(inhibition.inhibited());
-    let parent = f._scene.as_ref().unwrap().root().reference();
-    f.dispatcher
-        .mutate(|t| t.reparent_surface_node(id, Some(&parent)))
-        .unwrap();
     parent.with(|p| p.set_visible(false));
     inhibition.scene_changed.emit(());
     assert!(!inhibition.inhibited());
@@ -4794,6 +4810,10 @@ fn native_idle_inhibitors_track_mapped_hidden_ancestor_and_resource_lifetimes() 
 #[test]
 fn native_idle_inhibition_follows_actual_window_visibility_and_disconnect() {
     let f = Fixture::with_scene(true);
+    let output = idle_test_output();
+    f.dispatcher
+        .mutate(|t| t.set_output_views(vec![output.clone()]))
+        .unwrap();
     let input = physical_input_manager(&f);
     let inhibition = Rc::new(IdleInhibition::default());
     create_idle_globals(&f.server, &f.manager, &input, inhibition.clone()).unwrap();
@@ -4810,6 +4830,24 @@ fn native_idle_inhibition_follows_actual_window_visibility_and_disconnect() {
         // Disconnect with both native resources still alive.
     });
     f.recv(&rx);
+    assert!(inhibition.inhibited());
+    // Lit/unlit and view geometry are real hierarchy state changes; no
+    // manual scene_changed is needed, even without a new surface commit.
+    f.dispatcher
+        .mutate(|t| t.set_unlit_views(vec![output.id.clone()]))
+        .unwrap();
+    assert!(!inhibition.inhibited());
+    f.dispatcher.mutate(|t| t.set_unlit_views(vec![])).unwrap();
+    assert!(inhibition.inhibited());
+    let mut displaced = output.clone();
+    displaced.bounds = Rect::new(4000, 0, 1280, 800);
+    f.dispatcher
+        .mutate(|t| t.set_output_views(vec![displaced]))
+        .unwrap();
+    assert!(!inhibition.inhibited());
+    f.dispatcher
+        .mutate(|t| t.set_output_views(vec![output]))
+        .unwrap();
     assert!(inhibition.inhibited());
     let w = f.only();
     f.dispatcher.mutate(|t| w.set_hidden(t, true)).unwrap();

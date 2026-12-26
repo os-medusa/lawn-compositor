@@ -70,12 +70,13 @@ impl IdleInhibitor {
         }
     }
     fn update(&self, t: &SurfaceHierarchy) {
-        let active = self.surface.get().is_some_and(|s| {
-            t.is_mapped(s)
-                && !t.is_hidden(s)
-                && t.surface_node(s)
-                    .is_some_and(|n| n.with(|v| v.is_effectively_visible()).unwrap_or(false))
-        });
+        // Source IdleInhibitor::update uses isShownOnAnyOutput. A mapped
+        // surface may nevertheless be off every lit head or fully covered;
+        // it must not keep the session awake in that case.
+        let active = self
+            .surface
+            .get()
+            .is_some_and(|s| t.is_shown_on_any_output(s));
         if active != self.active.replace(active) {
             if let Some(i) = self.inhibition.upgrade() {
                 if active {
