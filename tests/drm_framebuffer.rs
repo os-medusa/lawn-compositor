@@ -5272,6 +5272,195 @@ fn source_secure_scanout_session_observer_requires_new_unlock_presentation() {
 }
 
 #[test]
+fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark_route() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            drm_output_discovery::NativeOutputConfig,
+            scene_output_host::{CompositedTarget, SceneDrawCallbacks, SceneDrawSettings},
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        core::native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
+        display::{
+            display_manager::DisplayManager,
+            native_initial_outputs::{NativeBoundHead, NativeInitialOutputs, NativeOutputDevice},
+            native_scene_output::{SceneOutputBinding, SceneOutputContext},
+            output_frame_binding::FrameTokens,
+        },
+        input::{input_manager::InputManager, seat::Seat},
+        render::{
+            egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
+        },
+        scene::scene::Scene,
+        session::{session_controller::SessionController, session_state::SessionState},
+        wm::window_manager::WindowManager,
+    };
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct Target(Rc<RefCell<EglRenderTarget>>);
+    impl CompositedTarget for Target {
+        fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
+            renderer.begin_frame(self.0.clone())
+        }
+        fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            let swapped = renderer.end_frame(&self.0);
+            (
+                swapped,
+                swapped.then(|| CompositedBuffer {
+                    primary: composed(55),
+                    storage: Box::new(Storage),
+                }),
+            )
+        }
+    }
+    // Real native frame binding, Mesa pbuffer and fd-driven mock page flips.
+    // The fixture session has no credential service, host input or screen.
+    let main = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(SIZE);
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = Rc::new(DisplayManager::default());
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let target = Target(Rc::new(RefCell::new(
+        EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+    )));
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(egl)));
+    let config = commit_config();
+    let (f, bound) = NativeRuntimeFixture::new_with(main, config.clone(), |driver, event_loop| {
+        let bound = SceneOutputBinding::new(
+            driver,
+            target,
+            &SceneOutputContext {
+                renderer,
+                scene: scene.clone(),
+                manager: manager.clone(),
+                compositor: compositor.clone(),
+                tokens: Rc::new(FrameTokens::default()),
+                event_loop,
+            },
+            Output {
+                name: "DP-1".into(),
+                display_id: "secure-head".into(),
+                pixel_size: SIZE,
+                logical_extent: SIZE,
+                ..Default::default()
+            },
+            Rc::new(SceneDrawSettings::default()),
+            SceneDrawCallbacks::default(),
+            false,
+        )
+        .unwrap();
+        (bound.runtime.clone(), bound)
+    });
+    let native_receipts = Rc::new(Cell::new(0));
+    let _receipts = bound.binding.securely_presented.connect({
+        let count = native_receipts.clone();
+        move |_| count.set(count.get() + 1)
+    });
+    let outputs = Rc::new(NativeInitialOutputs::new(vec![NativeBoundHead {
+        config: RefCell::new(NativeOutputConfig {
+            scanout: config,
+            primary_plane_id: PRIMARY,
+            mode: native_test_mode(),
+            modes: vec![native_test_mode()],
+            name: "DP-1".into(),
+            edid: vec![],
+            port_path: "DP-1".into(),
+            physical_size_mm: SIZE,
+            subpixel: drm::control::connector::SubPixel::HorizontalRgb,
+            plane_properties: plane_props(true),
+            allow_hdr: false,
+        }),
+        carried_frame: RefCell::new(None),
+        device: NativeOutputDevice {
+            key: "card0".into(),
+            path: "/dev/dri/card0".into(),
+            driver: "fixture".into(),
+            foreign_renderer: false,
+            format: XRGB,
+        },
+        cursor_sink: Rc::new(f.runtime.clone()),
+        output: bound,
+    }]));
+    let seat = Seat::new();
+    let native_seat = Rc::new(ControlledNativeSeat::new());
+    let session = SessionController::new(None, None, SessionState::Active);
+    let owner = NativeSessionRuntime::attach(
+        outputs,
+        NativeSessionContext {
+            seat: native_seat,
+            session: session.clone(),
+            manager,
+            compositor: compositor.clone(),
+            scene,
+            window_manager: WindowManager::new(
+                compositor.clone(),
+                f.main.event_loop().clone(),
+                Some(seat.clone()),
+            ),
+            input: InputManager::new(seat, compositor.clone(), f.main.event_loop().clone()),
+            input_backend: None,
+            scene_sync: None,
+        },
+        None,
+    );
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    assert!(session.request_lock());
+    f.drive_to_commit(2);
+    assert!(!f.runtime.last_presented_secure());
+    // Monitor invalidation precedes coalesced reprobe: the actual old-route
+    // secure page flip must not inherit the new session/topology epoch.
+    owner.invalidate_outputs();
+    readiness_flip_current(&f, 2);
+    assert_eq!(native_receipts.get(), 1);
+    assert!(f.runtime.last_presented_visible_secure());
+    assert_eq!(session.state(), SessionState::Locking);
+    owner.acknowledge_secure_dark_outputs();
+    assert_eq!(session.state(), SessionState::Locking);
+
+    // The new binding of the same retained native head withdraws the old
+    // frame proof and requests a fresh secure frame; locking still completes.
+    owner.rebind_head_subscriptions();
+    assert!(!f.runtime.last_presented_secure());
+    f.drive_to_commit(3);
+    readiness_flip_current(&f, 3);
+    assert_eq!(native_receipts.get(), 2);
+    assert_eq!(session.state(), SessionState::Locked);
+
+    // A genuinely dark output cannot flip. The fresh source binding may
+    // acknowledge confirmed KMS darkness, but never the invalidated one.
+    assert!(session.request_unlock());
+    f.runtime.disable();
+    assert!(f.runtime.last_presented_secure());
+    owner.invalidate_outputs();
+    owner.acknowledge_secure_dark_outputs();
+    assert_eq!(session.state(), SessionState::Unlocking);
+    owner.rebind_head_subscriptions();
+    assert_eq!(session.state(), SessionState::Active);
+    assert!(!session.auth_ui_presented());
+
+    // A deferred acknowledgment of that dark route is no longer valid if
+    // the actual output owner retires before the dispatcher can drain it.
+    assert!(session.request_lock());
+    assert!(f.runtime.last_presented_secure());
+    let epoch = session.transition_epoch();
+    compositor
+        .mutate(|_| {
+            owner.acknowledge_secure_dark_outputs();
+            assert_eq!(session.state(), SessionState::Locking);
+            f.runtime.retire_removed_device().unwrap();
+            assert!(!f.runtime.last_presented_secure());
+            assert_eq!(session.transition_epoch(), epoch);
+        })
+        .unwrap();
+    assert_eq!(session.state(), SessionState::Locking);
+    assert!(!session.auth_ui_presented());
+}
+
+#[test]
 fn output_frame_binding_preserves_prepared_backend_plane_promotion_policy() {
     use lawn_compositor::{
         compositor::{fence_watch::SurfaceDispatcher, output::Output},

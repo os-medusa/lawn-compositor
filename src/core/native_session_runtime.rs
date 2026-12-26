@@ -56,6 +56,10 @@ pub struct NativeSessionRuntime {
     /// connector-name-only receipt from a retired or replaced output.
     pub hdr_render_failed: Signal<(u64, Weak<NativeBoundHead>)>,
     topology_epoch: Cell<u64>,
+    // Secure presentation receipts belong to the exact completed bindFrames
+    // epoch. A monitor invalidation leaves the old subscriptions alive until
+    // reprobe, but cannot admit a late flip from those routes.
+    secure_bound_topology: Cell<Option<u64>>,
     context: NativeSessionContext,
     boost: Weak<AmdgpuBoost>,
     _secure_policy: Rc<SecureScanoutPolicy>,
@@ -95,6 +99,7 @@ impl NativeSessionRuntime {
             outputs_invalidated: Signal::default(),
             hdr_render_failed: Signal::default(),
             topology_epoch: Cell::new(0),
+            secure_bound_topology: Cell::new(None),
             context,
             boost: boost.map_or_else(Weak::new, Rc::downgrade),
             _secure_policy: secure_policy,
@@ -234,6 +239,7 @@ impl NativeSessionRuntime {
     }
     /// Source bindFrames subscriptions track the actual head lifetime.
     pub fn rebind_head_subscriptions(self: &Rc<Self>) {
+        self.secure_bound_topology.set(None);
         self.context.session.withdraw_route_presentations();
         self.head_subscriptions.borrow_mut().clear();
         if self.is_stopped() {
@@ -242,46 +248,44 @@ impl NativeSessionRuntime {
         if let Some(boost) = self.boost.upgrade() {
             boost.clear_pressure();
         }
+        let topology = self.topology_epoch.get();
         for (source, head) in self.outputs.heads().into_iter().enumerate() {
             let weak = Rc::downgrade(self);
-            let route = head.output.runtime.downgrade();
+            let route_head = Rc::downgrade(&head);
             let secure = head
                 .output
                 .binding
                 .securely_presented
                 .connect(move |output| {
-                    if let Some(this) = weak.upgrade() {
+                    if let (Some(this), Some(head)) = (weak.upgrade(), route_head.upgrade()) {
                         let session = this.context.session.clone();
                         let output = output.clone();
                         let epoch = session.transition_epoch();
-                        let topology = this.topology_epoch.get();
+                        if !this.secure_route_current(&head, topology, epoch) {
+                            return;
+                        }
                         let weak = Rc::downgrade(&this);
-                        let route = route.clone();
+                        let head = Rc::downgrade(&head);
                         this.context.compositor.mutate_when_idle(move |tree| {
-                            let Some(this) = weak.upgrade() else {
+                            let (Some(this), Some(head)) = (weak.upgrade(), head.upgrade()) else {
                                 return;
                             };
-                            if this.is_stopped()
-                                || topology != this.topology_epoch.get()
-                                || epoch != session.transition_epoch()
-                                || !session.seat_active()
-                                || !this.context.seat.is_active()
-                            {
-                                return;
-                            }
                             // Real secure page-flip publication, never the
                             // separate positively dark route acknowledgement.
-                            let configured = route
-                                .upgrade()
-                                .is_some_and(|runtime| runtime.last_presented_visible_secure());
-                            if configured {
+                            if this.secure_route_current(&head, topology, epoch)
+                                && head.output.binding.model().display_id == output
+                                && head.output.runtime.last_presented_visible_secure()
+                            {
                                 session.notify_output_presented_for_epoch_in_tree(
                                     tree, &output, epoch,
                                 );
                                 // The privacy barrier may just have advanced
                                 // Locking -> Locked, invalidating this frame.
                                 // Await a fresh credential image in that phase.
-                                if epoch == session.transition_epoch() {
+                                if this.secure_route_current(&head, topology, epoch)
+                                    && head.output.binding.model().display_id == output
+                                    && head.output.runtime.last_presented_visible_secure()
+                                {
                                     session.set_auth_ui_presented(true);
                                 }
                             }
@@ -349,6 +353,12 @@ impl NativeSessionRuntime {
             // Rebinding discards old route credits. Retained heads must also
             // produce a fresh secure frame after the new subscription exists.
             self.outputs.withdraw_secure_presentation();
+        }
+        if !self.is_stopped() && self.topology_epoch.get() == topology {
+            self.secure_bound_topology.set(Some(topology));
+            // A positively dark retained head cannot produce a page flip.
+            // Admit that current proof after the new binding, not before.
+            self.acknowledge_secure_dark_outputs();
         }
         if let Some(owner) = self
             .capture_owner
@@ -450,6 +460,7 @@ impl NativeSessionRuntime {
         }
     }
     pub fn invalidate_outputs(&self) {
+        self.secure_bound_topology.set(None);
         // The immediate monitor edge must invalidate even if the coalesced
         // reprobe ultimately restores exactly the same output name/geometry.
         self.invalidate_capture_outputs();
@@ -504,17 +515,46 @@ impl NativeSessionRuntime {
     pub fn retire_closing(&self) {
         self.context.scene.retire_closing();
     }
-    pub fn acknowledge_secure_dark_outputs(&self) {
-        if !self.context.session.is_blocked() {
-            return;
-        }
+    fn secure_route_current(&self, head: &Rc<NativeBoundHead>, topology: u64, epoch: u64) -> bool {
+        !self.is_stopped()
+            && self.secure_bound_topology.get() == Some(topology)
+            && self.topology_epoch.get() == topology
+            && self.context.session.transition_epoch() == epoch
+            && self.context.session.is_blocked()
+            && self.context.session.seat_active()
+            && self.context.seat.is_active()
+            && self
+                .outputs
+                .heads()
+                .iter()
+                .any(|current| Rc::ptr_eq(current, head))
+    }
+    pub fn acknowledge_secure_dark_outputs(self: &Rc<Self>) {
+        let topology = self.topology_epoch.get();
+        let session = &self.context.session;
+        let epoch = session.transition_epoch();
         for head in self.outputs.heads() {
-            if head.output.runtime.last_presented_secure() {
+            if self.secure_route_current(&head, topology, epoch)
+                && head.output.runtime.last_presented_secure()
+            {
                 let id = head.output.binding.model().display_id;
-                let session = self.context.session.clone();
-                let epoch = session.transition_epoch();
+                let weak = Rc::downgrade(self);
+                let head = Rc::downgrade(&head);
                 self.context.compositor.mutate_when_idle(move |tree| {
-                    session.notify_output_presented_for_epoch_in_tree(tree, &id, epoch)
+                    let (Some(this), Some(head)) = (weak.upgrade(), head.upgrade()) else {
+                        return;
+                    };
+                    // Power/probe callbacks may change the KMS proof while
+                    // the surface hierarchy is busy. Never credit the old
+                    // dark/visible frame purely by connector name.
+                    if this.secure_route_current(&head, topology, epoch)
+                        && head.output.binding.model().display_id == id
+                        && head.output.runtime.last_presented_secure()
+                    {
+                        this.context
+                            .session
+                            .notify_output_presented_for_epoch_in_tree(tree, &id, epoch);
+                    }
                 });
             }
         }
