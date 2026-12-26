@@ -255,10 +255,7 @@ impl<S: 'static> Drop for SupervisedShellLease<S> {
             }
         }
         if let Some(server) = self.server.upgrade() {
-            server
-                .handle()
-                .backend_handle()
-                .kill_client(id, DisconnectReason::ConnectionClosed);
+            server.disconnect_client(id);
         }
     }
 }
@@ -359,6 +356,113 @@ mod tests {
             let _ = self.0.wait();
         }
     }
+    #[test]
+    fn revoked_idle_supervised_connection_closes_peer_and_drains_backend() {
+        verify_revoked_connection(0);
+    }
+
+    #[test]
+    fn revoked_supervised_connection_among_ready_peers_does_not_strand_dispatch() {
+        verify_revoked_connection(40);
+    }
+
+    #[test]
+    fn shutdown_drains_last_revoked_lease_without_an_intervening_dispatch() {
+        use std::io::Read;
+        let server = Server::new(()).unwrap();
+        let owner = PrivilegedClients::new(&server);
+        let gate = owner.gate();
+        let (mut peer, lease) = owner
+            .supervised_shell_connections()
+            .create(ShellComponent::Panel)
+            .unwrap();
+        lease.activate(std::process::id()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let client = lease.client.clone();
+        let id = client.id();
+        let backend = server.handle().backend_handle();
+        drop(lease);
+        assert!(!gate.is_any_supervised_shell(&client));
+        assert_eq!(server.tracked_client_count(), 0);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+        // The real supervisor can go straight to ordered shutdown without
+        // pumping the loop between authority revocation and display stop.
+        server.shutdown().unwrap();
+        assert!(backend.get_client_data(id).is_err());
+        server.shutdown().unwrap();
+    }
+
+    fn verify_revoked_connection(ready_peers: usize) {
+        use std::{
+            io::{Read, Write},
+            time::Duration,
+        };
+
+        let server = Server::new(()).unwrap();
+        let owner = PrivilegedClients::new(&server);
+        let gate = owner.gate();
+        let factory = owner.supervised_shell_connections();
+        let (mut peer, panel) = factory.create(ShellComponent::Panel).unwrap();
+        let (mut sibling_peer, sibling) = factory.create(ShellComponent::Dock).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        sibling_peer.set_nonblocking(true).unwrap();
+        panel.activate(std::process::id()).unwrap();
+        sibling.activate(std::process::id()).unwrap();
+        let old = panel.client.clone();
+        let old_id = old.id();
+        let handle = server.handle().backend_handle();
+
+        // No client traffic is necessary to retire a supervised connection.
+        assert_eq!(server.dispatch(Duration::ZERO).unwrap(), 0);
+        assert!(gate.is_supervised_shell(&old, ShellComponent::Panel));
+        assert_eq!(
+            peer.read(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Make unrelated clients ready before the revoked fd, exceeding
+        // one backend epoll batch. A retained duplicate of a dead client
+        // must not strand an old HUP registration or starve live clients.
+        let request: Vec<u8> = [1u32, 12u32 << 16, 2u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect(); // wl_display.sync(new wl_callback@2)
+        let mut unrelated = Vec::new();
+        for _ in 0..ready_peers {
+            let (accepted, mut remote) = UnixStream::pair().unwrap();
+            let client = server.insert_client(accepted).unwrap();
+            remote.write_all(&request).unwrap();
+            unrelated.push((client, remote));
+        }
+        drop(panel);
+        assert!(!gate.is_any_supervised_shell(&old));
+        assert!(server.is_client_destroyed(&old_id));
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        assert!(gate.is_supervised_shell(&sibling.client, ShellComponent::Dock));
+        assert_eq!(
+            sibling_peer.read(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Normal dispatch retires actual backend state, not only tracker
+        // authority, and still services every unrelated pending request.
+        assert!(server.dispatch(Duration::ZERO).unwrap() >= unrelated.len());
+        server.flush().unwrap();
+        assert!(handle.get_client_data(old_id).is_err());
+        assert_eq!(server.tracked_client_count(), unrelated.len() + 1);
+        for (client, _) in &unrelated {
+            assert!(handle.get_client_data(client.id()).is_ok());
+        }
+        assert_eq!(server.dispatch(Duration::ZERO).unwrap(), 0);
+
+        // A replacement receives a genuinely new generation; old client
+        // identity never recovers even if its peer remained open.
+        let (_replacement_peer, replacement) = factory.create(ShellComponent::Panel).unwrap();
+        replacement.activate(std::process::id()).unwrap();
+        assert!(!gate.is_any_supervised_shell(&old));
+        assert!(gate.is_supervised_shell(&replacement.client, ShellComponent::Panel));
+        server.shutdown().unwrap();
+    }
+
     #[test]
     fn supervised_roles_require_live_process_and_same_exact_private_connection() {
         let server = Server::new(()).unwrap();

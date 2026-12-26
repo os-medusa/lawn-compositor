@@ -18,6 +18,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     io,
+    net::Shutdown,
     os::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
@@ -86,6 +87,9 @@ pub struct Server<S: 'static> {
     hook: RefCell<Option<LoopHook>>,
     settings: RefCell<HashMap<ClientId, ClientSettings>>,
     writes: RefCell<HashMap<ClientId, ClientWrite>>,
+    // A revoked client's tracker entry disappears before native cleanup.
+    // Retain exact pending IDs until cleanup or ordered terminal shutdown.
+    disconnected: RefCell<Vec<ClientId>>,
     closed: Cell<bool>,
     dispatching: Cell<bool>,
     flushing: Cell<bool>,
@@ -124,6 +128,7 @@ impl<S: 'static> Server<S> {
             hook: RefCell::default(),
             settings: RefCell::default(),
             writes: RefCell::default(),
+            disconnected: RefCell::default(),
             closed: Cell::new(false),
             dispatching: Cell::new(false),
             flushing: Cell::new(false),
@@ -266,7 +271,40 @@ impl<S: 'static> Server<S> {
             .insert(client.id(), ClientWrite { fd, watched: false });
         Ok(client)
     }
+    /// Close an intentionally revoked connection, even when its peer is idle.
+    /// A Rust wayland-backend kill marks the client dead immediately but
+    /// defers object/socket destruction until dispatch sees readiness.
+    /// The caller owns this exact Server's connection lease; a ClientId is
+    /// backend-scoped and must not be taken from another Display.
+    pub(super) fn disconnect_client(&self, client: ClientId) {
+        // Release the exact server-owned duplicate before backend cleanup.
+        // Otherwise a killed fd removed in a different epoll batch can keep
+        // delivering HUP on the backend's old registration indefinitely.
+        let write = self.writes.borrow_mut().remove(&client);
+        if let Some(write) = &write
+            && write.watched
+        {
+            let _ = epoll::delete(&self.epoll, &write.fd);
+        }
+        if !self.is_client_destroyed(&client) {
+            self.display_handle
+                .backend_handle()
+                .kill_client(client.clone(), DisconnectReason::ConnectionClosed);
+            self.disconnected.borrow_mut().push(client);
+        }
+        // No display/state borrow or synchronous dispatch is needed here.
+        // Shutdown affects every alias of the accepted endpoint and wakes
+        // normal dispatch even when the child's endpoint was transferred.
+        if let Some(write) = write {
+            let _ = write.fd.shutdown(Shutdown::Both);
+        }
+    }
+
     fn remove_dead_clients(&self) {
+        let handle = self.display_handle.backend_handle();
+        self.disconnected
+            .borrow_mut()
+            .retain(|client| handle.get_client_data(client.clone()).is_ok());
         self.settings
             .borrow_mut()
             .retain(|client, _| !self.tracker.is_client_destroyed(client));
@@ -440,11 +478,14 @@ impl<S: 'static> Server<S> {
         self.serial_tracker.shutdown();
         self.sockets.borrow_mut().clear();
         self.writes.borrow_mut().clear();
-        let clients = self.tracker.clients();
+        let mut clients = self.tracker.clients();
         let handle = self.display_handle.backend_handle();
         for id in &clients {
             handle.kill_client(id.clone(), DisconnectReason::ConnectionClosed);
         }
+        // If the supervisor just dropped its last lease, the tracker is
+        // already empty but that backend client can still own objects.
+        clients.append(&mut *self.disconnected.borrow_mut());
         // The Rust backend's single client dispatch drains pending
         // destructors even if the client has just been marked killed.
         let _client_work = ClientWorkScope::new();

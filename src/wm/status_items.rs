@@ -504,6 +504,9 @@ pub struct StatusItems {
     bar_surface: Cell<Option<SurfaceId>>,
     bar_shell: RefCell<Weak<ShellSurface>>,
     bar_origin: Cell<Point>,
+    // An exact mapped external layer can configure producers before slot
+    // widths are known. Only external_area grants actual placement.
+    external_host: Cell<Option<SurfaceId>>,
     external_area: Cell<Option<Rect>>,
     external_layout_pending: Cell<bool>,
     height: Cell<i32>,
@@ -528,6 +531,7 @@ impl StatusItems {
             bar_surface: Cell::new(None),
             bar_shell: RefCell::default(),
             bar_origin: Cell::default(),
+            external_host: Cell::new(None),
             external_area: Cell::new(None),
             external_layout_pending: Cell::new(false),
             height: Cell::new(0),
@@ -642,6 +646,14 @@ impl StatusItems {
             item.unplace(t);
         }
         let was_external = self.external_area.take().is_some();
+        if self
+            .external_host
+            .get()
+            .is_some_and(|root| Some(root) != surface)
+        {
+            self.external_host.set(None);
+        }
+
         if let Some((old, observer)) = self.bar_surface().zip(self.bar_observer.take()) {
             t.remove_surface_observer(old, observer);
         }
@@ -665,6 +677,62 @@ impl StatusItems {
             self.external_layout_changed.emit(());
         }
     }
+    pub fn external_host_surface(&self) -> Option<SurfaceId> {
+        self.external_host
+            .get()
+            .filter(|root| self.bar_surface() == Some(*root))
+    }
+    /// Configuration-only phase of a supervised external host. Producer
+    /// configure receives the exact mapped layer extent; no external_area
+    /// exists, no producer is attached or placed, and popups cannot be adopted.
+    /// The authenticated layer object is validated by the protocol caller.
+    pub fn prepare_external_host(
+        &self,
+        t: &mut SurfaceHierarchy,
+        shell: &Rc<ShellSurface>,
+    ) -> bool {
+        let Some((root, window)) = shell.root_surface().zip(shell.window()) else {
+            return false;
+        };
+        if self.retired.get()
+            || shell.role() != Role::LayerHost
+            || self.bar_surface().is_some()
+            || self.external_host.get().is_some()
+            || !t.is_mapped(root)
+            || t.is_hidden(root)
+        {
+            return false;
+        }
+        let Some(extent) = t
+            .surface(root)
+            .map(|s| s.content_size())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        self.set_bar_origin(window.bounds().top_left());
+        self.set_limits(extent.height, extent.width);
+        // Set the identity first: set_bar emits synchronous changed signals.
+        self.external_host.set(Some(root));
+        self.set_bar(t, Some(root), Some(shell));
+        true
+    }
+    fn refresh_external_host(&self, t: &mut SurfaceHierarchy, root: SurfaceId) {
+        if self.external_host_surface() != Some(root) || self.external_area.get().is_some() {
+            return;
+        }
+        let extent = t
+            .surface(root)
+            .map(|s| s.content_size())
+            .filter(|s| !s.is_empty());
+        if !t.is_mapped(root) || t.is_hidden(root) || extent.is_none() {
+            self.detach_external_bar(t, root);
+            return;
+        }
+        let extent = extent.expect("validated mapped extent");
+        self.set_limits(extent.height, extent.width);
+    }
+
     pub fn external_bar_surface(&self) -> Option<SurfaceId> {
         self.external_area.get().and(self.bar_surface())
     }
@@ -685,7 +753,9 @@ impl StatusItems {
         if self.retired.get()
             || shell.role() != Role::LayerHost
             || self.bar_surface().is_some_and(|old| old != root)
-            || self.bar_surface().is_some() && self.external_area.get().is_none()
+            || self.bar_surface().is_some()
+                && self.external_area.get().is_none()
+                && self.external_host_surface() != Some(root)
             || !t.is_mapped(root)
             || t.is_hidden(root)
             || area.is_empty()
@@ -697,6 +767,7 @@ impl StatusItems {
         }
         self.set_bar_origin(window.bounds().top_left());
         self.set_limits(area.height(), area.width());
+        self.external_host.set(Some(root));
         self.set_bar(t, Some(root), Some(shell));
         self.external_area.set(Some(area));
         self.layout_external_bar(t);
@@ -705,10 +776,13 @@ impl StatusItems {
     /// Reject stale detach by surface identity. Window/resource retirement
     /// also clears the registry below, independent of panel cooperation.
     pub fn detach_external_bar(&self, t: &mut SurfaceHierarchy, root: SurfaceId) -> bool {
-        if self.bar_surface() != Some(root) || self.external_area.get().is_none() {
+        if self.bar_surface() != Some(root)
+            || self.external_area.get().is_none() && self.external_host_surface() != Some(root)
+        {
             return false;
         }
         self.set_bar(t, None, None);
+        self.set_limits(0, 0);
         true
     }
     fn layout_external_bar(&self, t: &mut SurfaceHierarchy) {
@@ -797,6 +871,8 @@ impl StatusItems {
             item.registry_gone(t, parent.clone());
         }
         self.items.borrow_mut().clear();
+        self.external_host.set(None);
+        self.external_area.set(None);
         if let Some((surface, id)) = self.bar_surface.take().zip(self.bar_observer.take()) {
             t.remove_surface_observer(surface, id);
         }
@@ -829,7 +905,11 @@ impl WindowManagerObserver for StatusItems {
 impl SurfaceObserver for StatusItems {
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
         if self.bar_surface() == Some(surface) {
-            self.layout_external_bar(t);
+            if self.external_area.get().is_some() {
+                self.layout_external_bar(t);
+            } else {
+                self.refresh_external_host(t, surface);
+            }
         }
     }
     fn on_surface_destroying(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {

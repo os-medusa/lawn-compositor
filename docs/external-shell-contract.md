@@ -14,6 +14,8 @@ with a narrow Dock or Panel capability on that exact server-owned connection.
 Its direct process lifetime is monitored via pidfd. No general shell,
 clipboard, screen-capture, input-injection, or desktop-placement authority is
 granted. Restart or shutdown retires the old connection and its capabilities.
+Revoking the exact supervised lease also closes an idle peer transport; native
+backend cleanup runs through the ordinary dispatch path or terminal shutdown.
 This is an in-session boundary, not protection against a compromised trusted
 shell process intentionally delegating its own live descriptor or same-UID
 debugging permitted by the host.
@@ -58,10 +60,13 @@ loss the old selection is cleared and open menus are balanced.
 ## Status items
 
 [lawn-status-host-v1.xml](../protocols/lawn-status-host-v1.xml) binds a
-single host to its own currently mapped top-layer resource. The Panel commits
-a bounded layer-local slot area; items are packed in producer order and the
-compositor emits full revisioned snapshots of opaque IDs, widths, placed
-geometry and highlight. No foreign surface or image is transferred to the
+single host to its own currently mapped top-layer resource. Before allocating a
+slot, the host configures producers using the mapped layer extent and receives
+revisioned metadata with their committed widths and empty placement rectangles.
+No producer is placed, highlighted or allowed to adopt a popup in that phase.
+The Panel then commits a bounded layer-local slot area; items are packed in
+producer order and the compositor emits full snapshots of opaque IDs, widths,
+placed geometry and highlight. No foreign surface or image is transferred to the
 Panel. Compositor-owned placement applies without requiring the external
 bar to issue a dummy wl_surface.commit. Existing status-item producers
 retain their configure, ack, appearance, input and separate popup lifecycle.
@@ -99,11 +104,13 @@ clock and ordinary tray presentation.
 ## Independent acceptance
 
 These XMLs and compositor owners are the compositor-side interface. The
-existing external Dock/Panel clients still need to bind and render them in
-their own repositories; they are not changed by this compositor commit.
-Socketpair, controlled WM and software-Mesa tests cover owners and protocol
-behavior. Native virtual DRM startup is validated separately, and physical
-DRM/VRR/HDR, PAM/greetd and live external presentation remain release
+separate production Lawn Panel and Dock clients now bind these contracts. Their
+source repositories retain isolated native subprocess qualification, including
+real inherited Wayland layer roles, pointer actions, and supervised retirement.
+The Panel fixture also verifies metadata-only status negotiation before slot
+placement and normal child exit on idle lease EOF. Socketpair, controlled WM
+and software-Mesa tests cover the owners and protocol behavior. Physical
+DRM/VRR/HDR, PAM/greetd, and live hardware presentation remain release
 qualification, not assertions based on fixtures. No broad trusted shell
 control socket or default capture grant was added.
 

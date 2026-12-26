@@ -10,7 +10,7 @@ url="https://github.com/os-medusa/lawn-compositor"
 license=('BSD-3-Clause' 'APSL-2.0' 'MIT')
 depends=('libdrm' 'mesa' 'libglvnd' 'wayland' 'libxkbcommon' 'libinput' 'seatd'
          'libxcb' 'icu' 'fontconfig' 'freetype2' 'harfbuzz' 'pam' 'systemd-libs'
-         'xorg-xwayland' 'xorg-xauth' 'dbus' 'noto-fonts' 'noto-fonts-cjk' 'noto-fonts-emoji')
+         'xorg-xwayland' 'dbus' 'noto-fonts' 'noto-fonts-cjk' 'noto-fonts-emoji')
 makedepends=('rust>=1.101' 'git' 'pkgconf' 'gettext' 'desktop-file-utils' 'wayland-protocols' 'python')
 optdepends=('cutefish-core: existing shared system appearance, AppRuntime, policy agent and recorder'
             'xdg-desktop-portal-cutefish: existing capture portal'

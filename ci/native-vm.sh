@@ -82,7 +82,7 @@ data = {
         "libgl1-mesa-dri", "libgles2", "libwayland-server0", "libwayland-client0",
         "libinput10", "libudev1", "libxkbcommon0", "libxcb1", "libfontconfig1",
         "libfreetype6", "libharfbuzz0b", "libicu76", "libpam0g", "dbus",
-        "dbus-user-session", "xwayland", "xauth", "xkb-data", "x11-xkb-utils",
+        "dbus-user-session", "xwayland", "xkb-data", "x11-xkb-utils",
         "wayland-utils", "weston", "fonts-dejavu-core", "fonts-noto-cjk",
         "fonts-noto-color-emoji", "kbd", "util-linux",
     ],

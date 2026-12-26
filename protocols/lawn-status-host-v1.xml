@@ -12,6 +12,9 @@
       <description summary="associate an exact mapped top-layer surface">
         A single host may exist. The object must belong to the requesting
         connection and be currently mapped. Denial yields a revoked host.
+        A successful host configures producers using the current layer extent
+        and sends an initial snapshot, including unplaced items, before an area
+        is negotiated. No item is placed until set_area succeeds.
       </description>
       <arg name="id" type="new_id" interface="lawn_status_host_v1"/>
       <arg name="layer" type="object" interface="zwlr_layer_surface_v1"/>

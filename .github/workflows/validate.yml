@@ -35,8 +35,14 @@ jobs:
             libdrm-dev libgbm-dev libegl-dev libgles-dev libgl1-mesa-dri libegl-mesa0 \
             libwayland-dev libxkbcommon-dev libudev-dev libseat-dev libinput-dev \
             fontconfig libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev \
-            libxcb1-dev xwayland xauth xkb-data x11-xkb-utils wayland-utils dbus-daemon fonts-dejavu-core xfonts-base fonts-noto-cjk fonts-noto-color-emoji
+            libxcb1-dev xwayland xkb-data x11-xkb-utils wayland-utils dbus-daemon fonts-dejavu-core xfonts-base fonts-noto-cjk fonts-noto-color-emoji
           command -v wayland-info
+          # Lawn writes Xauthority itself. Exercise the real XWayland test
+          # without the external utility present in the clean CI container.
+          if command -v xauth >/dev/null; then
+            echo 'Unexpected xauth utility in the isolated validation container' >&2
+            exit 1
+          fi
           # Require actual CJK glyphs and color emoji; never make font tests optional.
           fc-list ':charset=4e2d' family | grep -F 'Noto Sans CJK'
           fc-list ':charset=1f600' family | grep -F 'Noto Color Emoji'

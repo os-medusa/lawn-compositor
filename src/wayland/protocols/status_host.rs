@@ -186,6 +186,14 @@ impl StatusHost {
         let weak = Rc::downgrade(&this);
         this.subscriptions
             .borrow_mut()
+            .push(registry.items.changed.connect(move |_| {
+                if let Some(this) = weak.upgrade().filter(|host| !host.has_area.get()) {
+                    this.snapshot();
+                }
+            }));
+        let weak = Rc::downgrade(&this);
+        this.subscriptions
+            .borrow_mut()
             .push(registry.items.external_layout_changed.connect(move |_| {
                 if let Some(this) = weak.upgrade() {
                     this.snapshot();
@@ -229,13 +237,12 @@ impl StatusHost {
             self.revoke();
             return;
         }
-        if !self.has_area.get() {
-            return;
-        }
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        if registry.items.external_bar_surface() != Some(self.root) {
+        if registry.items.external_host_surface() != Some(self.root)
+            || self.has_area.get() && registry.items.external_bar_surface() != Some(self.root)
+        {
             self.revoke();
             return;
         }
@@ -264,7 +271,7 @@ impl StatusHost {
                 ids.insert(surface, id);
                 id
             };
-            let rect = if item.is_placed() && item.is_shown() {
+            let rect = if self.has_area.get() && item.is_placed() && item.is_shown() {
                 let p = item.position();
                 Rect::new(p.x, p.y, item.width(), registry.items.height())
             } else {
@@ -274,7 +281,7 @@ impl StatusHost {
                 id,
                 desired_width: item.width(),
                 rect,
-                highlighted: item.is_highlighted(),
+                highlighted: !rect.is_empty() && item.is_highlighted(),
             });
         }
         drop(ids);
@@ -402,25 +409,38 @@ impl Dispatch<manager::LawnStatusHostManagerV1, GlobalData> for ProtocolState {
                 resource.revoked();
                 return;
             };
-            let Some(binding) = state
+            let Some(layer_binding) = state
                 .layer_surfaces
                 .get(&layer.id())
                 .filter(|_| layer.client().is_some_and(|c| c.id() == client.id()))
+                .cloned()
             else {
                 resource.revoked();
                 return;
             };
-            let Some(root) = binding
-                .status_host_shell()
-                .and_then(|shell| shell.root_surface())
-            else {
+            let Some(shell) = layer_binding.status_host_shell() else {
                 resource.revoked();
                 return;
             };
-            let binding = StatusHost::new(&registry, binding, root, &resource);
+            let Some(root) = shell.root_surface() else {
+                resource.revoked();
+                return;
+            };
+            let binding = StatusHost::new(&registry, &layer_binding, root, &resource);
             registry.active.replace(Rc::downgrade(&binding));
             registry.sync_appearance();
-            state.status_host_bindings.insert(resource.id(), binding);
+            state
+                .status_host_bindings
+                .insert(resource.id(), binding.clone());
+            if state.mutate_surfaces(|tree| registry.items.prepare_external_host(tree, &shell))
+                != Some(true)
+            {
+                binding.revoke();
+                return;
+            }
+            // An empty snapshot is significant: later producer commits publish
+            // their real desired widths before the consumer reserves any area.
+            binding.snapshot();
         }
     }
 }
@@ -879,15 +899,33 @@ mod tests {
             bar.commit();
             q.roundtrip(&mut state).unwrap();
             let host = manager.get_host(&layer, &qh, ());
-            host.set_area(800, 0, 100, 32);
             q.roundtrip(&mut state).unwrap();
-            assert!(!state.status_done.is_empty());
+            assert_eq!(
+                state.status_done.len(),
+                1,
+                "configuration-only host publishes empty snapshot"
+            );
+            assert!(state.status_items.is_empty());
             assert_eq!(state.revoked, 1);
             tx.send(1).unwrap();
             run.recv().unwrap();
             q.roundtrip(&mut state).unwrap();
             assert_eq!(state.status_items.len(), 1);
+            let unplaced = state.status_items[0];
+            assert_eq!(
+                (
+                    unplaced.1, unplaced.2, unplaced.3, unplaced.4, unplaced.5, unplaced.6
+                ),
+                (40, 0, 0, 0, 0, 0)
+            );
+            host.set_area(800, 0, 100, 32);
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.status_items.len(), 1);
             let row = state.status_items[0];
+            assert_eq!(
+                row.0, unplaced.0,
+                "opaque producer ID remains stable across negotiation"
+            );
             assert_eq!((row.1, row.2, row.3, row.4, row.5), (40, 860, 0, 40, 32));
             tx.send(2).unwrap();
             run.recv().unwrap();
@@ -899,10 +937,23 @@ mod tests {
             q.roundtrip(&mut state).unwrap();
             assert!(state.status_items.is_empty());
             host.destroy();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(3).unwrap();
+            run.recv().unwrap();
+            let fresh = manager.get_host(&layer, &qh, ());
+            q.roundtrip(&mut state).unwrap();
+            assert_eq!(state.revoked, 2);
+            assert_eq!(state.status_items.len(), 1);
+            let row = state.status_items[0];
+            assert_eq!(
+                (row.1, row.2, row.3, row.4, row.5, row.6),
+                (40, 0, 0, 0, 0, 0)
+            );
+            fresh.destroy();
             layer.destroy();
             bar.destroy();
             q.roundtrip(&mut state).unwrap();
-            tx.send(3).unwrap();
+            tx.send(4).unwrap();
         });
         assert_eq!(f.recv(&rx), 1);
         let file = File::from(
@@ -921,8 +972,12 @@ mod tests {
                     "fixture".into(),
                     StatusItemClient {
                         configure: Some(Rc::new(|h, w| {
-                            assert_eq!((h, w), (32, 100));
-                            1
+                            assert_eq!(h, 32);
+                            match w {
+                                1000 => 1, // exact mapped layer extent, no area
+                                100 => 2,  // actual negotiated slot area
+                                _ => panic!("unexpected status configure width {w}"),
+                            }
                         })),
                         ..Default::default()
                     },
@@ -940,13 +995,23 @@ mod tests {
                 item
             })
             .unwrap();
-        assert!(status.is_placed());
+        assert!(
+            !status.is_placed(),
+            "metadata configuration must not place the producer"
+        );
         go.send(()).unwrap();
         assert_eq!(f.recv(&rx), 2);
+        assert!(status.is_placed());
         session.set_seat_active(false);
         assert!(!status.is_placed());
         go.send(()).unwrap();
         assert_eq!(f.recv(&rx), 3);
+        assert!(!status.is_placed());
+        session.set_seat_active(true);
+        go.send(()).unwrap();
+        assert_eq!(f.recv(&rx), 4);
+        assert!(!status.is_placed());
+        assert_eq!(f.manager.status_items().external_host_surface(), None);
         panel.join().unwrap();
         drop(lease);
         f.dispatcher.mutate(|t| status.shutdown(t)).unwrap();
