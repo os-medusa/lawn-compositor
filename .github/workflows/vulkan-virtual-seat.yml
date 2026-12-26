@@ -1,0 +1,118 @@
+name: Vulkan virtual seat qualification (native refusal + offscreen)
+run-name: Vulkan virtual seat qualification ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact main commit SHA to qualify (not a package release)
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lawn-vulkan-virtual-seat-${{ inputs.source_sha }}
+  cancel-in-progress: false
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Assert exact requested main source
+        env:
+          EXPECTED: ${{ inputs.source_sha }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_REF" = refs/heads/main
+          test "$EXPECTED" = "$GITHUB_SHA"
+      - name: Install isolated release and test probe dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 build-essential pkg-config gettext desktop-file-utils util-linux \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev libgl1-mesa-dri libegl-mesa0 \
+            libwayland-dev wayland-protocols libxkbcommon-dev libudev-dev libseat-dev libinput-dev \
+            fontconfig libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev libpam0g-dev libxcb1-dev \
+            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools \
+            dbus-daemon xkb-data x11-xkb-utils fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji
+          pkg-config --atleast-version=1.23 wayland-server
+          pkg-config --atleast-version=1.23 libinput
+      - name: Checkout exact selected source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: source
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Checkout exact public Toolkit dependency
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: os-medusa/lawn-toolkit
+          ref: 6e6d8d84eb244cd2f2b67abc627f556a378a10b1
+          path: toolkit-source
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.101.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build release-only Vulkan guest input and independent capability/client probes
+        working-directory: source
+        env:
+          LAWN_VALIDATION_COMMIT: ${{ github.sha }}
+          LAWN_TOOLKIT_CHECKOUT: ${{ github.workspace }}/toolkit-source
+          LAWN_VM_STAGE_ARTIFACT: ${{ github.workspace }}/vulkan-seat-stage
+        run: bash ci/build-vulkan-virtual-seat-stage.sh
+      - name: Retain internal guest input (not a distribution artifact)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lawn-vulkan-virtual-seat-stage-${{ github.sha }}
+          path: vulkan-seat-stage/
+          if-no-files-found: error
+          retention-days: 3
+  guest:
+    needs: stage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact selected source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Resolve exact internal input from this run only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_REF" = refs/heads/main
+          test "$EXPECTED" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "lawn-vulkan-virtual-seat-stage-$EXPECTED" --dir vm-input
+          test "$(cat vm-input/source-revision)" = "$EXPECTED"
+          (cd vm-input && sha256sum -c SHA256SUMS)
+      - name: Install disposable runner's VM tools (no host GPU or KVM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage python3-yaml
+      - name: Boot actual virtual DRM and explicit software Vulkan guest
+        env:
+          LAWN_VALIDATION_COMMIT: ${{ github.sha }}
+          LAWN_VM_PROFILE: vulkan
+        run: bash ci/native-vm.sh vm-input vm-evidence
+      - name: Retain synthetic guest evidence (not VM disk or user data)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-vulkan-negative-vm-evidence-${{ github.sha }}
+          path: vm-evidence/
+          if-no-files-found: warn
+          retention-days: 14

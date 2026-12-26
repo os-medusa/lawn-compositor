@@ -27,6 +27,14 @@ allowed_links = {
     "usr/share/lawn-compositor/shell/controlcenter/light/network-wired-symbolic.svg":
         "../../menubar/light/network-wired-symbolic.svg",
 }
+if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("gles", "vulkan")):
+    raise SystemExit("Usage: verify-vm-archive.py STAGE.tar.gz [gles|vulkan]")
+profile = sys.argv[2] if len(sys.argv) == 3 else "gles"
+vulkan_required = {"usr/share/wayland-sessions/lawn-vulkan.desktop", *(
+    f"usr/share/licenses/lawn-compositor/LICENSE.{crate}-{kind}"
+    for crate in ("ash", "scopeguard") for kind in ("MIT", "APACHE"))}
+if profile == "vulkan":
+    required |= vulkan_required
 with tarfile.open(sys.argv[1], mode="r:gz") as archive:
     names = set()
     for member in archive:
@@ -53,6 +61,8 @@ with tarfile.open(sys.argv[1], mode="r:gz") as archive:
     if not required.issubset(names) or not set(allowed_links).issubset(names):
         raise SystemExit("Incomplete staged package")
     licenses = sum(n.startswith("usr/share/licenses/lawn-compositor/LICENSE") for n in names)
-    if licenses != 8:
+    if profile == "gles" and vulkan_required & names:
+        raise SystemExit("Vulkan profile files in default GLES guest stage")
+    if licenses != (12 if profile == "vulkan" else 8):
         raise SystemExit("Incomplete package license bundle")
 print("PASS: internal package guest extraction paths, ownership, modes, links and license ledger")

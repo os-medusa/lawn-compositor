@@ -10,13 +10,25 @@ evidence=$(realpath -e "$2")
 : "${LAWN_VALIDATION_COMMIT:?Provide the exact successful validation commit}"
 [[ "$LAWN_VALIDATION_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 test "$(git rev-parse HEAD)" = "$LAWN_VALIDATION_COMMIT"
+profile=${LAWN_VM_PROFILE:-gles}
+[[ "$profile" = gles || "$profile" = vulkan ]]
 (cd "$input" && sha256sum -c SHA256SUMS)
-python3 ci/verify-vm-archive.py "$input/lawn-stage.tar.gz"
+python3 ci/verify-vm-archive.py "$input/lawn-stage.tar.gz" "$profile"
+media=("$input/lawn-stage.tar.gz" "$input/SHA256SUMS")
+if [[ "$profile" = vulkan ]]; then
+    test "$(cat "$input/source-revision")" = "$LAWN_VALIDATION_COMMIT"
+    for name in lawn-vulkan-shm-client lawn-vulkan-virtual-capabilities source-revision build-inputs.txt; do
+        test -f "$input/$name" && test ! -L "$input/$name"
+        grep -Eq "^[0-9a-f]{64}  (\./)?$name$" "$input/SHA256SUMS"
+        media+=("$input/$name")
+    done
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 {
     printf 'source=%s\n' "$LAWN_VALIDATION_COMMIT"
     cat "$input/SHA256SUMS"
+    printf "profile=%s\n" "$profile"
     qemu-system-x86_64 --version | head -1
     echo 'acceleration=tcg (no hardware/KVM qualification claim)'
 } > "$evidence/inputs.txt"
@@ -35,11 +47,13 @@ printf 'image=%s/%s\n' "$base" "$image" >> "$evidence/inputs.txt"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" "$work/guest.qcow2"
 qemu-img resize "$work/guest.qcow2" +8G
 
-python3 - "$work" <<'PY'
+python3 - "$work" "$profile" <<'PY'
 import pathlib
 import sys
 import yaml
 work = pathlib.Path(sys.argv[1])
+profile = sys.argv[2]
+assert profile in ("gles", "vulkan")
 root = pathlib.Path.cwd()
 unit = """[Unit]
 Description=Lawn native compositor virtual seat qualification (isolated user)
@@ -94,11 +108,26 @@ data = {
     ],
     "runcmd": [["/usr/local/bin/lawn-vm-setup"]],
 }
+if profile == "vulkan":
+    # Explicit separate manual negative native Vulkan profile only. Ordinary
+    # default VM packages, unit, command and guest setup remain unchanged.
+    data["packages"] += ["libvulkan1", "mesa-vulkan-drivers", "vulkan-validationlayers"]
+    vunit = unit.replace("TimeoutStartSec=180", "TimeoutStartSec=800")
+    vunit = vunit.replace("ExecStart=/usr/bin/dbus-run-session -- /usr/local/bin/lawn-vm-probe",
+        "Environment=LAWN_DISPOSABLE_VULKAN_VM=1\nExecStart=/usr/bin/dbus-run-session -- /usr/local/bin/lawn-vm-vulkan-seat-probe")
+    assert vunit != unit
+    data["write_files"][-1] = file("/etc/systemd/system/lawn-vm-probe.service", vunit, "0644")
+    data["write_files"] += [
+        file("/usr/local/bin/lawn-vm-vulkan-seat-probe", (root / "ci/vm-vulkan-seat-probe.py").read_text(), "0755"),
+        file("/usr/local/bin/lawn-vulkan-layer-trace", (root / "ci/vulkan-layer-trace.py").read_text(), "0755"),
+        file("/usr/local/share/lawn-vm-probe/vulkan-validation-settings.txt", (root / "ci/vulkan-validation-settings.txt").read_text(), "0644"),
+    ]
+    data["runcmd"] = [["/usr/local/bin/lawn-vm-setup", "vulkan"]]
 (work / "user-data").write_text("#cloud-config\n" + yaml.safe_dump(data, sort_keys=False))
 (work / "meta-data").write_text("instance-id: lawn-native-virtual-seat\nlocal-hostname: lawn-vm\n")
 PY
 genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
-genisoimage -quiet -output "$work/package.iso" -volid LAWNPKG -joliet -rock "$input/lawn-stage.tar.gz" "$input/SHA256SUMS"
+genisoimage -quiet -output "$work/package.iso" -volid LAWNPKG -joliet -rock "${media[@]}"
 # No host display, KVM, GPU passthrough, disk device, shared filesystem, or
 # guest-inward host ports. Virtio-vga provides virtual DRM/KMS in the guest.
 # Slirp is only needed for fetching signed Debian guest runtime packages.
@@ -111,4 +140,9 @@ timeout --kill-after=20s 1500s qemu-system-x86_64 \
     -netdev user,id=guestnet -device virtio-net-pci,netdev=guestnet \
     2>&1 | tee "$evidence/serial.log"
 tr -d '\r' < "$evidence/serial.log" | grep -Fx LAWN_VM_PASS
-echo "PASS: actual native Wayland session over guest virtual DRM (TCG, not physical GPU)"
+if [[ "$profile" = vulkan ]]; then
+    tr -d '\r' < "$evidence/serial.log" | grep -Fx LAWN_VM_VULKAN_NEGATIVE_AND_SAME_BUILD_GLES_OFFSCREEN_PASS
+    echo "PASS: actual guest native Vulkan refusal, same-build GLES native recovery and explicit offscreen Vulkan (not native Vulkan KMS)"
+else
+    echo "PASS: actual native Wayland session over guest virtual DRM (TCG, not physical GPU)"
+fi
