@@ -1507,14 +1507,26 @@ impl SurfaceHierarchy {
     }
 
     fn commit_desynchronized(&mut self, id: SurfaceId) {
-        self.commit_surface_hierarchy(id, false);
+        let mut repaint = false;
+        self.commit_surface_hierarchy(id, false, &mut repaint);
         let mut ancestor = self.parent_surface(id);
         while let Some(parent) = ancestor {
             self.update_hit_region(parent);
             ancestor = self.parent_surface(parent);
         }
+        // A ready desynchronized transaction (including its synchronized
+        // descendants) has one repaint obligation, not one per traversed
+        // surface. Independent observer actions still schedule separately.
+        if repaint {
+            self.schedule_repaint(false);
+        }
     }
-    fn commit_surface_hierarchy(&mut self, id: SurfaceId, mut synchronized: bool) {
+    fn commit_surface_hierarchy(
+        &mut self,
+        id: SurfaceId,
+        mut synchronized: bool,
+        repaint: &mut bool,
+    ) {
         let Some(surface) = self.surfaces.get(&id) else {
             return;
         };
@@ -1522,6 +1534,7 @@ impl SurfaceHierarchy {
         // even though the resulting surface is no longer visible. Keep
         // that before-state until the mapping transaction has completed.
         let was_visible = self.effectively_visible(id);
+        let mut applied = false;
         if surface.surface.needs_commit_surface() && (synchronized || !self.is_synchronized(id)) {
             for observer in self.observer_ids(id) {
                 if !self.surfaces.contains_key(&id) {
@@ -1558,6 +1571,12 @@ impl SurfaceHierarchy {
                 let old = std::mem::replace(&mut s.layout, s.cached_layout.clone());
                 (old, s.layout.clone(), colors_changed)
             };
+            // The state was actually applied. Preserve its old visible
+            // obligation before later observers may remove this subtree.
+            // The inherited synchronization flag only authorizes latching;
+            // it cannot create repaint demand for an unchanged descendant.
+            applied = true;
+            *repaint |= was_visible;
             for entry in &new {
                 if entry.surface == id {
                     continue;
@@ -1600,19 +1619,17 @@ impl SurfaceHierarchy {
             .map(|e| e.surface)
             .collect();
         for child in children {
-            self.commit_surface_hierarchy(child, synchronized);
+            self.commit_surface_hierarchy(child, synchronized, repaint);
             if !self.surfaces.contains_key(&id) {
                 return;
             }
         }
         self.update_hit_region(id);
         self.update_mapping(id);
-        // A newly visible or still visible commit may require frame pacing;
-        // a previously visible surface that unmaps must also erase its old
-        // pixels or retire a direct-scanout plane. Hidden-to-hidden stays idle.
-        if synchronized && (was_visible || self.effectively_visible(id)) {
-            self.schedule_repaint(false);
-        }
+        // Newly visible state may require frame pacing. Hidden-to-hidden
+        // stays idle, and removal of a formerly visible attachment was
+        // already included before callbacks could change its lifetime.
+        *repaint |= applied && self.effectively_visible(id);
     }
 
     pub fn sub_surface_stack(&self, id: SurfaceId) -> Option<&[SubSurfaceEntry]> {

@@ -640,3 +640,204 @@ fn visible_null_buffer_commit_requests_repaint_but_unmapped_commit_stays_idle() 
     f.t.commit(f.parent);
     assert_eq!(repaints.get(), 1);
 }
+
+#[test]
+fn actual_applied_parent_commit_requests_one_repaint_not_each_visible_descendant() {
+    use lawn_compositor::scene::scene::Scene;
+
+    let scene = Scene::default();
+    scene.set_size(Size::new(240, 180));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let parent = tree.create_surface();
+    let mut children = Vec::new();
+    let b = buffer(16, 16);
+    for index in 0..10 {
+        let child = tree.create_surface();
+        let role = tree.create_subsurface(child, parent).unwrap();
+        tree.set_position(role, Point::new(index * 18, 20));
+        attach(&mut tree, child, &b);
+        tree.commit(child);
+        children.push(child);
+    }
+    attach(&mut tree, parent, &b);
+    tree.commit(parent);
+    assert!(tree.effectively_visible(parent));
+    assert!(children.iter().all(|&id| tree.effectively_visible(id)));
+
+    let repaints = Rc::new(Cell::new(0));
+    let count = repaints.clone();
+    let _subscription = tree.repaint_needed.connect(move |decoration| {
+        assert!(!decoration);
+        count.set(count.get() + 1);
+    });
+    let completed = Rc::new(Cell::new(0));
+    let viewport = Rect::from(scene.size());
+    for time in 1..=100 {
+        let count = completed.clone();
+        let surface = tree.surface_mut(parent).unwrap();
+        surface.damage(Rect::new(0, 0, 1, 1));
+        surface.request_frame_callback(move |when| {
+            assert_eq!(when, Some(time));
+            count.set(count.get() + 1);
+        });
+        tree.commit(parent);
+        assert_eq!(tree.frame_demands(viewport), (true, false));
+        tree.complete_frame_callbacks_for_output(viewport, time);
+    }
+    assert_eq!(completed.get(), 100);
+    assert_eq!(
+        repaints.get(),
+        100,
+        "100 applied parent commits, not 1100 recursive visibility wakes"
+    );
+}
+
+#[test]
+fn aggregate_repaint_keeps_latched_children_callback_only_and_visibility_edges() {
+    let mut f = Fixture::new();
+    f.map();
+    let repaints = Rc::new(Cell::new(0));
+    let count = repaints.clone();
+    let _subscription = f.t.repaint_needed.connect(move |decoration| {
+        assert!(!decoration);
+        count.set(count.get() + 1);
+    });
+
+    let callback = Rc::new(Cell::new(None));
+    let done = callback.clone();
+    f.t.surface_mut(f.child)
+        .unwrap()
+        .request_frame_callback(move |time| done.set(time));
+    f.t.commit(f.child);
+    assert_eq!(
+        repaints.get(),
+        0,
+        "cached synchronized state is not visible yet"
+    );
+    assert_eq!(
+        f.t.surface(f.child)
+            .unwrap()
+            .committed_frame_callback_count(),
+        0
+    );
+    f.t.commit(f.parent);
+    assert_eq!(repaints.get(), 1, "one actual parent/child transaction");
+    assert_eq!(
+        f.t.surface(f.child)
+            .unwrap()
+            .committed_frame_callback_count(),
+        1
+    );
+    f.t.frame_submitted(f.child, 10);
+    f.t.surface_mut(f.child).unwrap().frame_drawn(20, 10);
+    assert_eq!(callback.get(), Some(20));
+
+    // Switching a role with no cached state must not request a new frame.
+    f.t.set_commit_behavior(f.sub, false);
+    assert_eq!(repaints.get(), 1);
+    // A genuinely applied desynchronized callback-only transaction does.
+    f.t.surface_mut(f.child)
+        .unwrap()
+        .request_frame_callback(|_| {});
+    f.t.commit(f.child);
+    assert_eq!(repaints.get(), 2);
+    f.t.set_commit_behavior(f.sub, true);
+    f.t.surface_mut(f.child)
+        .unwrap()
+        .damage(Rect::new(1, 1, 2, 2));
+    f.t.commit(f.child);
+    assert_eq!(repaints.get(), 2);
+    f.t.set_commit_behavior(f.sub, false);
+    assert_eq!(
+        repaints.get(),
+        3,
+        "actual cached child state applied on desync"
+    );
+
+    f.t.set_hidden(f.parent, true);
+    assert_eq!(repaints.get(), 4, "explicit visibility withdrawal");
+    f.t.commit(f.parent);
+    f.t.commit(f.child);
+    assert_eq!(repaints.get(), 4, "hidden-to-hidden remains idle");
+    f.t.set_hidden(f.parent, false);
+    assert_eq!(repaints.get(), 5, "explicit visibility re-admission");
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .attach(None, Point::default());
+    f.t.commit(f.parent);
+    assert_eq!(repaints.get(), 6, "visible buffer detach erases old pixels");
+    assert!(!f.t.effectively_visible(f.child));
+    attach(&mut f.t, f.parent, &f.a);
+    f.t.commit(f.parent);
+    assert_eq!(repaints.get(), 7, "newly mapped subtree is visible");
+    assert!(f.t.effectively_visible(f.child));
+}
+
+#[test]
+fn aggregate_repaint_preserves_applied_parent_when_child_observer_destroys_it() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+
+    struct RemoveParent(SurfaceId);
+    impl SurfaceObserver for RemoveParent {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_state_applying(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) -> bool {
+            tree.destroy_surface(self.0);
+            false
+        }
+    }
+
+    let mut f = Fixture::new();
+    f.map();
+    let repaints = Rc::new(Cell::new(0));
+    let count = repaints.clone();
+    let _subscription = f.t.repaint_needed.connect(move |decoration| {
+        assert!(!decoration);
+        count.set(count.get() + 1);
+    });
+    let observer: Rc<dyn SurfaceObserver> = Rc::new(RemoveParent(f.parent));
+    f.t.add_surface_observer(f.child, &observer).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    assert_eq!(repaints.get(), 0);
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .damage(Rect::new(1, 1, 2, 2));
+    f.t.commit(f.parent);
+    assert!(f.t.surface(f.parent).is_none());
+    assert_eq!(
+        repaints.get(),
+        2,
+        "one independent destruction wake and the already applied parent transaction"
+    );
+}
+
+#[test]
+fn aggregate_repaint_does_not_schedule_rejected_state() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+
+    struct Veto;
+    impl SurfaceObserver for Veto {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_state_applying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) -> bool {
+            false
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let repaints = Rc::new(Cell::new(0));
+    let count = repaints.clone();
+    let _subscription = f.t.repaint_needed.connect(move |decoration| {
+        assert!(!decoration);
+        count.set(count.get() + 1);
+    });
+    let observer: Rc<dyn SurfaceObserver> = Rc::new(Veto);
+    let observer_id = f.t.add_surface_observer(f.parent, &observer).unwrap();
+    attach(&mut f.t, f.parent, &f.b);
+    f.t.commit(f.parent);
+    assert_eq!(repaints.get(), 0);
+    assert!(equals(&f.t, f.parent, &f.a));
+    f.t.remove_surface_observer(f.parent, observer_id);
+    f.t.commit(f.parent);
+    assert_eq!(repaints.get(), 1);
+    assert!(equals(&f.t, f.parent, &f.b));
+}
