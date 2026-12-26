@@ -265,7 +265,8 @@ impl SurfaceHierarchy {
 
     /// Original Compositor::updateSurfaceTextures. Only hidden, mapped,
     /// single-client copied storage can be deferred. Optional extra output
-    /// visibility (animation/capture) forces the original upload path.
+    /// visibility (animation/capture) forces the original upload path for
+    /// an actual dirty texture. Clean textures need no visibility query.
     pub fn update_surface_textures(
         &mut self,
         renderer: &mut dyn crate::render::renderer::TextureUploader,
@@ -273,6 +274,15 @@ impl SurfaceHierarchy {
     ) {
         let ids: Vec<_> = self.surfaces.keys().copied().collect();
         for id in ids {
+            // begin_texture_update would immediately return Unchanged.
+            // Check the live entry before resolving scene nodes or querying
+            // effects/capture visibility, not when snapshotting the IDs.
+            if !self
+                .surface(id)
+                .is_some_and(Surface::texture_update_pending)
+            {
+                continue;
+            }
             let force_visible = self.surface_node(id).as_ref().is_some_and(|node| {
                 extra_visibility.is_some_and(|visible| visible(node))
                     || self.visible_extra(node, VisibilityUse::TextureUpload)
@@ -1717,6 +1727,8 @@ impl SurfaceHierarchy {
     pub fn extra_visibility(&self) -> Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>> {
         self.extra_visibility.clone()
     }
+    /// A visibility predicate, not a notification. Callers must not rely
+    /// on its invocation when the operation has no visibility decision.
     pub fn set_extra_visibility(
         &mut self,
         visible: Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>>,
