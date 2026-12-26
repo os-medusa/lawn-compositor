@@ -1318,7 +1318,12 @@ fn source_hdr_render_failure_uses_current_route_and_tested_sdr_transaction() {
             panic!("single-device TEST_ONLY rejection has known old route");
         }
     }
-    for (reject_sdr, late_success) in [(false, false), (true, false), (false, true)] {
+    for (reject_sdr, late_success, invalidate_before_third) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let mut cfg = commit_config();
         cfg.planes[0].formats.insert(RGB10, vec![0]);
         cfg.connector_properties.insert_property(
@@ -1465,6 +1470,16 @@ fn source_hdr_render_failure_uses_current_route_and_tested_sdr_transaction() {
         assert_eq!(prop(&first[0].0, CONNECTOR, 303), Some(10));
 
         let receipts = Rc::new(RefCell::new(Vec::new()));
+        let source_failures = Rc::new(Cell::new(0));
+        let _source_failure = f.runtime.events().connect({
+            let failures = source_failures.clone();
+            move |event| {
+                if matches!(event, OutputFrameEvent::HdrRenderFailed) {
+                    failures.set(failures.get() + 1);
+                }
+            }
+        });
+        let bound_epoch = runtime.topology_epoch();
         let _subscription = runtime.hdr_render_failed.connect({
             let receipts = receipts.clone();
             let runtime = Rc::downgrade(&runtime);
@@ -1562,8 +1577,34 @@ fn source_hdr_render_failure_uses_current_route_and_tested_sdr_transaction() {
         drive_retry_commit(6);
         prove_backoff(4, 100);
         assert!(receipts.borrow().is_empty());
+        if invalidate_before_third {
+            // The monitor invalidates immediately; asynchronous reprobe
+            // has not yet replaced or rebound this exact old native head.
+            runtime.invalidate_outputs();
+            assert_ne!(runtime.topology_epoch(), bound_epoch);
+            assert!(Rc::ptr_eq(&runtime.outputs.heads()[0], &head));
+        }
         drive_retry_commit(7);
         prove_backoff(5, 200);
+        assert_eq!(
+            source_failures.get(),
+            1,
+            "real third HDR failure was emitted"
+        );
+        if invalidate_before_third {
+            // The old driver can still report its actual failure, but it
+            // cannot mint a receipt for the new, unbound topology epoch.
+            assert!(f.runtime.inspect(|driver| driver.hdr_active()).unwrap());
+            assert!(receipts.borrow().is_empty());
+            assert!(!runtime.hdr_failure_current(bound_epoch, &head).unwrap());
+            assert!(
+                !runtime
+                    .hdr_failure_current(runtime.topology_epoch(), &head)
+                    .unwrap()
+            );
+            assert_eq!(commits(&f.device).len(), 7, "no stale SDR modeset");
+            continue;
+        }
         assert_eq!(receipts.borrow().len(), 1);
         let (epoch, receipt) = receipts.borrow()[0].clone();
         assert!(Rc::ptr_eq(&head, &receipt.upgrade().unwrap()));

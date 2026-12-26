@@ -302,9 +302,15 @@ impl NativeSessionRuntime {
                             boost.observe_deadline_pressure(source as u64, pressured);
                         }
                     }
-                    OutputFrameEvent::HdrRenderFailed => {
-                        this.hdr_render_failed
-                            .emit((this.topology_epoch.get(), hdr_head.clone()));
+                    OutputFrameEvent::HdrRenderFailed
+                        if !this.is_stopped()
+                            && this.topology_epoch.get() == topology
+                            && this.secure_bound_topology.get() == Some(topology) =>
+                    {
+                        // The existing head may still emit failures while
+                        // reprobe is pending. Its subscription belongs to
+                        // the old binding, not to a newly invalidated epoch.
+                        this.hdr_render_failed.emit((topology, hdr_head.clone()));
                     }
                     OutputFrameEvent::Discarded { .. }
                         if this.context.session.auth_ui_presented()
@@ -437,6 +443,7 @@ impl NativeSessionRuntime {
     pub fn hdr_failure_current(&self, epoch: u64, head: &Rc<NativeBoundHead>) -> io::Result<bool> {
         if self.is_stopped()
             || epoch != self.topology_epoch.get()
+            || self.secure_bound_topology.get() != Some(epoch)
             || !self.context.seat.is_active()
             || !self.context.session.seat_active()
             || !self
