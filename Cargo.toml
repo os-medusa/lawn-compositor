@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2024"
 # The locked dependencies require at least Rust 1.89; exact MSRV is not yet verified.
 publish = false
-license = "BSD-3-Clause"
+license = "GPL-3.0-only"
 description = "Lawn Wayland compositor and window manager for Medusa OS"
 repository = "https://github.com/os-medusa/lawn-compositor"
 

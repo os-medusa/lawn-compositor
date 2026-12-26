@@ -18,7 +18,6 @@ use crate::{
             KeyboardIdentity, VIRTUAL_KEYBOARDS_COME_FROM_APPLE_HOST, keyboard_modifier_layout,
         },
         mouse_settings::MouseSettings,
-        pointer_acceleration::{acceleration_points, mouse_dpi},
         pointer_gesture_delegate::GestureType,
         seat::Seat,
         seat_observer::{SeatObserver, SeatObserverId},
@@ -31,8 +30,8 @@ use crate::{
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::PointF, signal::Subscription};
 use libinput::{
-    AccelConfig, AccelProfile, AccelType, AsRaw, ClickMethod, Device, DeviceCapability,
-    DeviceConfigResult, Event, Led, SendEventsMode,
+    AccelProfile, AsRaw, ClickMethod, Device, DeviceCapability, DeviceConfigResult, Event, Led,
+    SendEventsMode,
     event::{
         EventTrait,
         device::DeviceEvent,
@@ -352,25 +351,8 @@ impl LibinputBackend {
             return;
         }
         let profiles = device.config_accel_profiles();
-        if settings.acceleration() && profiles.contains(&AccelProfile::Custom) {
-            let dpi = device_udev(device).map_or(0, |udev| {
-                mouse_dpi(udev.property_value("MOUSE_DPI").and_then(OsStr::to_str))
-            });
-            let curve = acceleration_points(dpi, settings.pointer_acceleration());
-            if let Some(config) = AccelConfig::new(AccelProfile::Custom) {
-                check(
-                    device,
-                    "mouse acceleration curve",
-                    config.set_points(AccelType::Motion, curve.step, &curve.points),
-                );
-                check(
-                    device,
-                    "mouse acceleration curve",
-                    device.config_accel_apply(config),
-                );
-                return;
-            }
-        }
+        // Use libinput's own profiles rather than embedding the former
+        // APSL-derived custom curve. Keep the existing toggle and speed.
         let profile = if settings.acceleration() {
             AccelProfile::Adaptive
         } else {

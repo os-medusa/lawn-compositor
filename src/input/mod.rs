@@ -16,7 +16,6 @@ pub mod keyboard_modifier_layout;
 pub mod keyboard_settings;
 pub mod mouse_settings;
 pub mod pointer;
-pub mod pointer_acceleration;
 pub mod pointer_constraint_delegate;
 pub mod pointer_constraints;
 pub mod pointer_delegate;

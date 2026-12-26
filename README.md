@@ -5,9 +5,11 @@ desktop shell; the compositor preserves Cutefish's in-process shell,
 Wayland interfaces, window-management decisions, and EGL/GLES effects.
 
 Source baseline: [os-medusa/cutefish-compositor at e6f5c43](https://github.com/os-medusa/cutefish-compositor/tree/e6f5c43e3d4bf772a574af28801e6d5046f64766).
-The exact original license files remain in this repository, including the
-Chromium, sommelier and APSL notices that apply to their corresponding
-source modules.
+The Lawn Compositor distribution is licensed under **GPL-3.0-only**,
+with the original permissive notices retained for third-party material.
+See [LICENSE](LICENSE) and [licensing and source notices](docs/licensing.md).
+The former Apple APSL-covered pointer acceleration implementation has been
+removed from this revision in favor of libinput's standard profiles.
 
 This is a development port with a common runtime and **experimental native DRM startup**, not yet a qualified complete desktop compositor. Checked
 modules implement the embedded-window frame queue, buffer and fence
@@ -45,9 +47,8 @@ measured and is not advertised.
 
 ## Check the current slice
 
-The crate depends on the private Lawn Toolkit repository at revision
+The crate depends on the public Lawn Toolkit repository at revision
 `6e6d8d84eb244cd2f2b67abc627f556a378a10b1` with GUI features disabled.
-Configure access to the private repository using your normal Git credentials.
 The Linux native dependencies include DRM/GBM, EGL/GLES, Wayland, xkbcommon,
 udev, libseat, libinput and fontconfig. Install the corresponding development packages
 for your distribution (for Debian, libdrm-dev, libgbm-dev, libegl-dev,
@@ -61,7 +62,7 @@ cargo fmt --check
 cargo check --locked
 ```
 
-See [port status](docs/port-status.md) and the [source inventory](docs/source-inventory.tsv).
+See the historical [port status](docs/port-status.md) and [source inventory](docs/source-inventory.tsv); the pointer acceleration entries are superseded by the [licensing migration](docs/licensing.md).
 
 ### Application launcher shortcut
 In the native user session the application-launcher shortcut uses the same

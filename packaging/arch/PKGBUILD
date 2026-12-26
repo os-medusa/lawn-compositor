@@ -7,7 +7,7 @@ pkgrel=1
 pkgdesc="Lawn native Wayland compositor and selectable desktop session"
 arch=('x86_64')
 url="https://github.com/os-medusa/lawn-compositor"
-license=('BSD-3-Clause' 'APSL-2.0' 'MIT')
+license=('GPL-3.0-only' 'BSD-3-Clause' 'MIT')
 depends=('libdrm' 'mesa' 'libglvnd' 'wayland' 'libxkbcommon' 'libinput' 'seatd'
          'libxcb' 'icu' 'fontconfig' 'freetype2' 'harfbuzz' 'pam' 'systemd-libs'
          'xorg-xwayland' 'dbus' 'noto-fonts' 'noto-fonts-cjk' 'noto-fonts-emoji')
