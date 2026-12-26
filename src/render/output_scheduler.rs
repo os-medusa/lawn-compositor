@@ -14,6 +14,9 @@ pub const K_WAKEUP_SLACK: Duration = MILLISECOND;
 pub const K_LATCH_MARGIN: Duration = 2 * MILLISECOND;
 pub const K_DRAW_TIME_WINDOW: usize = 60;
 pub const K_FULL_REPAINT_MEMORY: Duration = 10 * SECOND;
+/// Downshift only after a full source draw-history window of independently
+/// confirmed, inexpensive presents. Upward transitions are immediate.
+pub const K_ADAPTIVE_QUEUE_WINDOW: usize = K_DRAW_TIME_WINDOW;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -46,6 +49,15 @@ pub struct Stats {
     pub pending_high_water: usize,
     /// Accepted timing observations, not a claim of GPU power or KMS count.
     pub timed_draws: u64,
+    /// Confirmed cheap presents admitted by the opt-in queue policy.
+    pub adaptive_healthy_samples: u64,
+    pub adaptive_downshifts: u64,
+    pub adaptive_upshifts: u64,
+}
+#[derive(Default)]
+struct AdaptiveQueue {
+    healthy: usize,
+    last_sample: Option<Time>,
 }
 #[derive(Clone, Copy)]
 struct Pending {
@@ -96,6 +108,7 @@ pub struct OutputScheduler {
     pending: VecDeque<Pending>,
     landed: Option<Time>,
     max_pending: usize,
+    adaptive_queue: Option<AdaptiveQueue>,
     failures: u32,
     stats: Stats,
 }
@@ -130,6 +143,7 @@ impl OutputScheduler {
             pending: VecDeque::new(),
             landed: None,
             max_pending: 1,
+            adaptive_queue: None,
             failures: 0,
             stats: Stats::default(),
         })
@@ -158,6 +172,9 @@ impl OutputScheduler {
     pub fn max_pending_frames(&self) -> usize {
         self.max_pending
     }
+    pub fn adaptive_queue_enabled(&self) -> bool {
+        self.adaptive_queue.is_some()
+    }
     pub fn draw_budget(&self) -> Duration {
         self.late_budget.max(self.drawn_budget)
     }
@@ -173,6 +190,7 @@ impl OutputScheduler {
         self.drawn_budget = period / 3;
         self.late_budget = period / 3;
         self.vblank = None;
+        self.reset_adaptive_queue();
         true
     }
     fn draw_point(&self, slot: Time) -> Time {
@@ -217,6 +235,20 @@ impl OutputScheduler {
             self.state = State::Idle;
         }
         self.full_demand |= full_repaint;
+        if let Some(policy) = &self.adaptive_queue {
+            let stale = policy
+                .last_sample
+                .is_some_and(|stamp| (self.now)().saturating_sub(stamp) > K_FULL_REPAINT_MEMORY);
+            // Use the source's measured budget (including known full
+            // repaint cost). Never delay a newly expensive request merely
+            // to collect more evidence at one pending frame.
+            if matches!(reason, Reason::Startup | Reason::Resume)
+                || stale
+                || self.budget() > self.period / 2
+            {
+                self.reset_adaptive_queue();
+            }
+        }
         self.schedule();
     }
     fn schedule(&mut self) {
@@ -246,6 +278,12 @@ impl OutputScheduler {
         self.schedule();
     }
     pub fn set_max_pending_frames(&mut self, count: usize) {
+        // A caller explicitly selecting a fixed bound owns that decision.
+        // The opt-in policy only controls a positively available bound of 2.
+        self.adaptive_queue = None;
+        self.apply_pending_limit(count);
+    }
+    fn apply_pending_limit(&mut self, count: usize) {
         self.max_pending = count.max(1);
         // A previously armed wake can be waiting with one accepted frame
         // when a 2->1 policy change occurs. Do not start another frame above
@@ -254,6 +292,51 @@ impl OutputScheduler {
             self.state = State::FlipPending;
         }
         self.settle();
+    }
+    /// The native output must already support the source's two accepted
+    /// pending frames. Do not raise an owner's fixed capacity or change
+    /// the non-opt-in scheduler. Unknown timing retains the original bound.
+    pub fn set_adaptive_queue_depth(&mut self, enabled: bool) {
+        if enabled {
+            if self.adaptive_queue.is_none() && self.max_pending == 2 {
+                self.adaptive_queue = Some(AdaptiveQueue::default());
+            }
+        } else if self.adaptive_queue.is_some() {
+            self.reset_adaptive_queue();
+            self.adaptive_queue = None;
+        }
+    }
+    fn reset_adaptive_queue(&mut self) {
+        if let Some(policy) = &mut self.adaptive_queue {
+            *policy = AdaptiveQueue::default();
+            if self.max_pending == 1 {
+                self.stats.adaptive_upshifts = self.stats.adaptive_upshifts.saturating_add(1);
+                self.apply_pending_limit(2);
+            }
+        }
+    }
+    fn observe_adaptive_present(&mut self, healthy_stamp: Option<Time>) {
+        if self.adaptive_queue.is_none() {
+            return;
+        }
+        let Some(stamp) = healthy_stamp.filter(|_| self.budget() <= self.period / 2) else {
+            self.reset_adaptive_queue();
+            return;
+        };
+        let policy = self.adaptive_queue.as_mut().expect("policy enabled");
+        if policy
+            .last_sample
+            .is_some_and(|last| stamp.saturating_sub(last) > K_FULL_REPAINT_MEMORY)
+        {
+            policy.healthy = 0;
+        }
+        policy.last_sample = Some(stamp);
+        policy.healthy = (policy.healthy + 1).min(K_ADAPTIVE_QUEUE_WINDOW);
+        self.stats.adaptive_healthy_samples = self.stats.adaptive_healthy_samples.saturating_add(1);
+        if policy.healthy == K_ADAPTIVE_QUEUE_WINDOW && self.max_pending == 2 {
+            self.stats.adaptive_downshifts = self.stats.adaptive_downshifts.saturating_add(1);
+            self.apply_pending_limit(1);
+        }
     }
     pub fn resume(&mut self) {
         if self.state != State::Suspended {
@@ -283,6 +366,7 @@ impl OutputScheduler {
         self.full_frame = false;
         self.drawn_budget = self.period / 3;
         self.late_budget = self.period / 3;
+        self.reset_adaptive_queue();
     }
     pub fn deadline(&self) -> Option<Time> {
         (self.state == State::Scheduled).then_some(self.deadline)
@@ -407,6 +491,33 @@ impl OutputScheduler {
             }
         }
         let missed = landed >= expected + self.period / 2;
+        // Only actual front-of-queue completions with a real draw and a
+        // timely monotonic presentation can justify a smaller queue.
+        // Direct scanout, unknown clocks, queue overlap, late demand, delayed
+        // delivery and missing/old draw evidence are not cheap-frame proof.
+        let healthy_stamp = if self.adaptive_queue.is_some()
+            && self.pending.len() == 1
+            && front.known_vblank
+            && front.period == self.period
+            && front.punctual
+            && !front.queued
+            && !missed
+        {
+            stamp.filter(|stamp| {
+                *stamp > 0
+                    && self.vblank.is_some_and(|previous| *stamp > previous)
+                    && *stamp >= expected.saturating_sub(K_WAKEUP_SLACK)
+                    && now.saturating_sub(*stamp) <= K_WAKEUP_SLACK
+                    && front.took.is_some_and(|took| {
+                        took.saturating_add(K_LATCH_MARGIN) <= front.period / 2
+                            && front.began.checked_add(took).is_some_and(|done| {
+                                done <= (*stamp).min(expected).saturating_sub(K_LATCH_MARGIN)
+                            })
+                    })
+            })
+        } else {
+            None
+        };
         self.landed = Some(landed);
         if missed {
             if front.punctual {
@@ -432,6 +543,7 @@ impl OutputScheduler {
             }
         }
         self.pending.pop_front();
+        self.observe_adaptive_present(healthy_stamp);
         self.settle();
         true
     }
@@ -491,6 +603,7 @@ impl OutputScheduler {
         let backoff = 50 * MILLISECOND * (1i64 << self.failures.min(5));
         self.failures = self.failures.saturating_add(1);
         self.next = self.next.max((self.now)() + backoff);
+        self.reset_adaptive_queue();
         self.settle();
     }
 }

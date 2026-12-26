@@ -302,6 +302,94 @@ fn shrinking_limit_cancels_already_scheduled_extra_wake_without_losing_demand() 
     assert_eq!(f.s.state(), State::Idle);
 }
 #[test]
+fn adaptive_queue_requires_measured_local_presents_and_preserves_demand_on_pressure() {
+    let mut f = Fixture::new();
+    f.s.set_max_pending_frames(2);
+    f.s.set_adaptive_queue_depth(true);
+    f.establish_vblank();
+    // A sibling's default/source capacity is independent of this head.
+    let mut other = Fixture::new();
+    other.s.set_max_pending_frames(2);
+    other.s.set_adaptive_queue_depth(true);
+    other.establish_vblank();
+    for _ in 0..K_ADAPTIVE_QUEUE_WINDOW - 1 {
+        f.draw_frame(MS, false);
+        // Submitted/presented but untimed frames cannot reduce capacity.
+        other.request();
+        other.due();
+        other.submit();
+        other.stamp_aimed();
+    }
+    assert_eq!(f.s.max_pending_frames(), 2);
+    assert_eq!(
+        f.s.stats().adaptive_healthy_samples,
+        (K_ADAPTIVE_QUEUE_WINDOW - 1) as u64
+    );
+    f.draw_frame(MS, false);
+    assert_eq!(f.s.max_pending_frames(), 1);
+    assert_eq!(f.s.stats().adaptive_downshifts, 1);
+    assert_eq!(other.s.max_pending_frames(), 2);
+    assert_eq!(other.s.stats().adaptive_healthy_samples, 0);
+
+    f.request();
+    f.due();
+    let began = f.now.get();
+    f.submit();
+    f.request();
+    assert_eq!(f.s.pending_frames(), 1);
+    assert_eq!(f.s.state(), State::FlipPending);
+    assert_eq!(f.s.deadline(), None);
+    assert!(!f.s.complete(f.pending + 1, Some(f.now.get())));
+    assert_eq!(f.s.max_pending_frames(), 1, "a stale token is not evidence");
+    // Real draw overrun + later vblank: expand on this actual accepted
+    // frame, preserve the queued request and never manufacture another flip.
+    f.s.drawn(f.pending, began + 6 * MS);
+    f.stamp_at(f.s.frame_time() + 2 * PERIOD);
+    assert_eq!(f.s.max_pending_frames(), 2);
+    assert_eq!(f.s.stats().adaptive_upshifts, 1);
+    assert_eq!(f.s.stats().missed, 1);
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(f.s.state(), State::Scheduled);
+    f.due();
+    f.submit();
+    f.stamp_aimed();
+    assert_eq!(
+        f.s.stats().adaptive_downshifts,
+        1,
+        "no immediate oscillation"
+    );
+}
+
+#[test]
+fn adaptive_queue_expires_timing_proof_without_a_new_timer() {
+    let mut f = Fixture::new();
+    // No caller-established spare capacity: the experiment cannot raise it.
+    f.s.set_adaptive_queue_depth(true);
+    assert!(!f.s.adaptive_queue_enabled());
+    assert_eq!(f.s.max_pending_frames(), 1);
+    f.s.set_max_pending_frames(2);
+    f.s.set_adaptive_queue_depth(true);
+    f.establish_vblank();
+    for _ in 0..K_ADAPTIVE_QUEUE_WINDOW {
+        f.draw_frame(MS, false);
+    }
+    assert_eq!(f.s.max_pending_frames(), 1);
+    f.advance(K_FULL_REPAINT_MEMORY + MS);
+    assert_eq!(f.s.deadline(), None, "no idle policy wake");
+    f.request();
+    assert_eq!(f.s.max_pending_frames(), 2);
+    assert_eq!(f.s.stats().adaptive_upshifts, 1);
+    f.due();
+    f.submit();
+    f.flip(); // an unstamped completion cannot start a fresh proof window
+    assert_eq!(f.s.max_pending_frames(), 2);
+    f.s.suspend();
+    f.s.resume();
+    assert_eq!(f.s.max_pending_frames(), 2);
+    f.s.set_max_pending_frames(1);
+    assert!(!f.s.adaptive_queue_enabled());
+}
+#[test]
 fn completions_past_aimed_slot_count_as_missed() {
     let mut f = Fixture::new();
     f.start();

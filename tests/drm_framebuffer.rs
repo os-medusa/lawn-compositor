@@ -2936,6 +2936,7 @@ struct DrawHost {
     simulate_swap: bool,
     swapped: bool,
     fail_acquire_once: bool,
+    drawn_at: Option<i64>,
 }
 impl OutputDrawHost for DrawHost {
     fn begin_frame(&mut self, _: i64) -> bool {
@@ -2999,7 +3000,7 @@ impl OutputDrawHost for DrawHost {
             planes,
             presentation,
             composited: None,
-            drawn_at: None,
+            drawn_at: self.drawn_at,
             drawn_mark: Default::default(),
             drawn_fence: SyncFence::default(),
             secure_content: true,
@@ -3109,6 +3110,79 @@ impl OutputFixture {
         self.host.next_presentation = Some(content);
         result
     }
+}
+#[test]
+fn adaptive_queue_native_measured_flips_keep_source_feedback_and_secure_bound() {
+    use lawn_compositor::render::output_scheduler::K_ADAPTIVE_QUEUE_WINDOW;
+    let mut unknown = OutputFixture::new(false, true);
+    unknown.driver.set_adaptive_queue_depth(true);
+    assert!(!unknown.driver.statistics().adaptive_queue_enabled);
+    assert_eq!(unknown.driver.statistics().pending_limit, 2);
+
+    let mut f = OutputFixture::new(true, true);
+    // Same driver admission used by both actual native target constructors,
+    // with the fixture's deterministic monotonic page-flip clock.
+    assert!(!f.driver.statistics().adaptive_queue_enabled);
+    f.driver.set_adaptive_queue_depth(true);
+    assert!(f.driver.statistics().adaptive_queue_enabled);
+    f.enable();
+    f.now.set(10 * MILLISECOND);
+    f.flip(1, 1);
+    for index in 0..K_ADAPTIVE_QUEUE_WINDOW {
+        f.request();
+        let due = f.driver.scheduler().deadline().unwrap();
+        f.host.drawn_at = Some(due + MILLISECOND);
+        f.draw_due();
+        let frame = index as u64 + 2;
+        assert_eq!(f.driver.frames().pending_frame(), Some(frame));
+        f.now
+            .set(f.driver.scheduler().frame_time() + f.driver.scheduler().period());
+        f.flip(frame, frame as u32);
+    }
+    let settled = f.driver.statistics();
+    assert_eq!(
+        settled.adaptive_healthy_samples,
+        K_ADAPTIVE_QUEUE_WINDOW as u64
+    );
+    assert_eq!(settled.adaptive_downshifts, 1);
+    assert_eq!(settled.pending_limit, 1);
+    assert_eq!(settled.pending_current, 0);
+    assert_eq!(
+        settled.unique_completions,
+        K_ADAPTIVE_QUEUE_WINDOW as u64 + 1
+    );
+
+    let result = f.feedback();
+    f.request();
+    f.host.drawn_at = Some(f.driver.scheduler().deadline().unwrap() + MILLISECOND);
+    f.draw_due();
+    let frame = K_ADAPTIVE_QUEUE_WINDOW as u64 + 2;
+    f.request();
+    assert_eq!(f.driver.scheduler().deadline(), None);
+    assert!(result.borrow().is_empty());
+    f.now
+        .set(f.driver.scheduler().frame_time() + f.driver.scheduler().period());
+    f.flip(frame, frame as u32);
+    assert_eq!(result.borrow().len(), 1);
+    assert!(result.borrow()[0].valid());
+    assert!(
+        f.driver.scheduler().deadline().is_some(),
+        "request survived"
+    );
+
+    f.driver.set_secure_scanout(true);
+    let locked = f.driver.statistics();
+    assert!(!locked.adaptive_queue_enabled);
+    assert_eq!(locked.pending_limit, 2);
+    assert_eq!(locked.adaptive_upshifts, 1);
+    assert_eq!(locked.pending_current, 0);
+    f.driver.set_secure_scanout(false);
+    assert!(f.driver.statistics().adaptive_queue_enabled);
+    assert_eq!(
+        f.driver.statistics().pending_limit,
+        2,
+        "fresh proof required"
+    );
 }
 #[test]
 fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time() {

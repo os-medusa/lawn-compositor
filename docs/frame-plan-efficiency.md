@@ -70,3 +70,36 @@ from the comparison. Device driver-specific memory, synchronization, refresh,
 throughput and battery/energy consumption must be measured on the same real
 hardware, workload, brightness and refresh after the RC is integrated. See
 [hardware-qualification.md](hardware-qualification.md).
+
+## Opt-in shared native queue policy
+
+The ordinary GBM/EGL and Vulkan paths still use the source limit of two
+accepted pending frames. To qualify adaptive buffering on a real native
+session, set `LAWN_ADAPTIVE_BUFFERING=1` in the compositor's launch
+environment. An unset value (or any value other than `1`) retains the
+fixed source policy. Each native output, including a subsequently connected
+monitor, uses the same scheduler and evaluates its own timing evidence.
+Outputs without a monotonic presentation clock, unsynchronised refresh
+routes and secure-session scanout stay at the source limit.
+
+The experiment begins at two. It allows one only after 60 consecutive
+confirmed, timely, nonqueued presentations at the current known period,
+each with actual measurable drawing and sufficient remaining latch time.
+Untimed direct scanout, unknown timestamps, delayed delivery, missed or
+late frames and queue overlap cannot authorize a downshift. Expensive
+measured draw/full-repaint demand, failures, VT suspension, changed
+periods or invalidated timing restore the original capacity and require a
+fresh proof window. Evidence also expires on the next request after the
+source's ten-second full-repaint memory interval. No additional idle
+timers, dropped requests, buffer retirement, feedback credits or
+renderer-specific frame planners are introduced.
+
+WindowDebug1 output statistics append `adaptive-queue-enabled`,
+`adaptive-healthy-samples`, `adaptive-downshifts` and
+`adaptive-upshifts`. `pending-limit` is the current capacity;
+`pending-high-water` is historical and can exceed the current limit after
+a downshift. Already accepted work is not revoked when the capacity
+changes. These are scheduling facts, not physical energy or guaranteed
+latency measurements. Run the original fixed-depth workload first and
+then the identical workload with the opt-in on the same display, refresh
+and power profile before drawing any laptop-performance conclusion.

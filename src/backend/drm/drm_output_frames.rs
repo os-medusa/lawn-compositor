@@ -278,6 +278,10 @@ pub struct OutputStatistics {
     pub pending_limit: usize,
     pub pending_high_water: usize,
     pub timed_draws: u64,
+    pub adaptive_queue_enabled: bool,
+    pub adaptive_healthy_samples: u64,
+    pub adaptive_downshifts: u64,
+    pub adaptive_upshifts: u64,
     pub demand_probes: u64,
     pub demand_suppressed: u64,
     pub demand_conservative: u64,
@@ -342,6 +346,7 @@ pub struct DrmOutputFrames {
     monotonic: bool,
     flip_times_mark_refresh: bool,
     unsynced: bool,
+    adaptive_queue_requested: bool,
     last_sequence: u32,
     completions: u64,
     counters: OutputCounters,
@@ -416,6 +421,7 @@ impl DrmOutputFrames {
             monotonic,
             flip_times_mark_refresh,
             unsynced: false,
+            adaptive_queue_requested: false,
             last_sequence: 0,
             completions: 0,
             counters,
@@ -464,6 +470,13 @@ impl DrmOutputFrames {
             session_active,
         );
         output.native_mode = Some(mode);
+        // One shared native constructor covers both GBM/EGL and Vulkan,
+        // including every reprobed/hotplugged output. Preserve the existing
+        // fixed bound unless explicitly requested for laptop measurement.
+        output.set_adaptive_queue_depth(
+            std::env::var_os("LAWN_ADAPTIVE_BUFFERING").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+        );
         output
     }
     fn create_mode_blob(&mut self) -> bool {
@@ -557,6 +570,10 @@ impl DrmOutputFrames {
             pending_limit: self.scheduler.max_pending_frames(),
             pending_high_water: self.scheduler.stats().pending_high_water,
             timed_draws: self.scheduler.stats().timed_draws,
+            adaptive_queue_enabled: self.scheduler.adaptive_queue_enabled(),
+            adaptive_healthy_samples: self.scheduler.stats().adaptive_healthy_samples,
+            adaptive_downshifts: self.scheduler.stats().adaptive_downshifts,
+            adaptive_upshifts: self.scheduler.stats().adaptive_upshifts,
             demand_probes: c.demand_probes,
             demand_suppressed: c.demand_suppressed,
             demand_conservative: c.demand_conservative,
@@ -566,7 +583,7 @@ impl DrmOutputFrames {
         let c = self.statistics();
         let s = self.scheduler.stats();
         format!(
-            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {} plan-idle {} plan-callback-only {} plan-present {} plan-force-upgrade {} plan-callback-fallback {} plan-scene-damage {} plan-feedback {} plan-producer {} plan-capture {} queued-accepted {} pending-current {} pending-limit {} pending-high-water {} timed-draws {} demand-probes {} demand-suppressed {} demand-conservative {}",
+            "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {} plan-idle {} plan-callback-only {} plan-present {} plan-force-upgrade {} plan-callback-fallback {} plan-scene-damage {} plan-feedback {} plan-producer {} plan-capture {} queued-accepted {} pending-current {} pending-limit {} pending-high-water {} timed-draws {} demand-probes {} demand-suppressed {} demand-conservative {} adaptive-queue-enabled {} adaptive-healthy-samples {} adaptive-downshifts {} adaptive-upshifts {}",
             name,
             c.duration_ns / 1_000_000,
             c.process_cpu_ns / 1_000_000,
@@ -615,6 +632,10 @@ impl DrmOutputFrames {
             c.demand_probes,
             c.demand_suppressed,
             c.demand_conservative,
+            u8::from(c.adaptive_queue_enabled),
+            c.adaptive_healthy_samples,
+            c.adaptive_downshifts,
+            c.adaptive_upshifts,
         )
     }
     pub(crate) fn note_demand_probes(&mut self, probes: u64, suppressed: u64, conservative: u64) {
@@ -933,11 +954,29 @@ impl DrmOutputFrames {
     pub fn plane_promotion_enabled(&self) -> bool {
         self.direct_scanout
     }
+    /// Runtime experiment, bounded by actual native monotonic timing and
+    /// the existing two-frame capacity. Secure surfaces retain the source
+    /// buffering behavior regardless of desktop preference.
+    pub fn set_adaptive_queue_depth(&mut self, requested: bool) {
+        self.adaptive_queue_requested = requested;
+        self.sync_adaptive_queue_depth();
+    }
+    fn sync_adaptive_queue_depth(&mut self) {
+        self.scheduler.set_adaptive_queue_depth(
+            self.adaptive_queue_requested
+                && self.monotonic
+                && !self.unsynced
+                && !self.secure_scanout
+                && self.refresh_hz.is_finite()
+                && self.refresh_hz > 0.0,
+        );
+    }
     pub fn set_secure_scanout(&mut self, enabled: bool) {
         if self.secure_scanout == enabled {
             return;
         }
         self.secure_scanout = enabled;
+        self.sync_adaptive_queue_depth();
         self.withdraw_secure_presentation();
     }
     pub fn withdraw_secure_presentation(&mut self) {
@@ -1486,6 +1525,7 @@ impl DrmOutputFrames {
         {
             self.unsynced = true;
             self.scheduler.set_period(frame_period(self.pacing_rate()));
+            self.sync_adaptive_queue_depth();
         }
         self.frames.complete_presentation(
             frame,
