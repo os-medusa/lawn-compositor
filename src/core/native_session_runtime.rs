@@ -181,6 +181,7 @@ impl NativeSessionRuntime {
             this.topology_epoch
                 .set(this.topology_epoch.get().wrapping_add(1));
             this.context.session.withdraw_terminal_renderer_authority();
+            this.withdraw_vulkan_output_issue();
             // Effective seat/epoch checks reject authentication, capture and
             // supervised shell immediately. Notify observers and retire the
             // actual output owners only after the borrowed issuer unwinds.
@@ -285,8 +286,20 @@ impl NativeSessionRuntime {
                 .output
                 .runtime
                 .fatal_renderer_withdrawn()
-                .connect(move |_| {
+                .connect(move |fault| {
                     if let Some(this) = weak.upgrade() {
+                        // A route's proof-watch failure is terminal for the
+                        // same shared Vulkan owner, even if the VkDevice has
+                        // not reported loss. Withdraw sibling issue authority
+                        // before any callbacks from this synchronous stop.
+                        #[cfg(feature = "vulkan")]
+                        if let Some(coordinator) = this.vulkan_coordinator() {
+                            coordinator.fail(
+                                crate::backend::drm::vulkan_composited_target::VulkanRouteFault::GpuCompletionUnproved(fault),
+                            );
+                        }
+                        #[cfg(not(feature = "vulkan"))]
+                        let _ = fault;
                         // The emitter has released its driver/host borrows. Stop
                         // synchronously: quit alone leaves the rest of the ready
                         // input/Wayland callback batch able to run.
@@ -432,9 +445,36 @@ impl NativeSessionRuntime {
     pub fn is_stopped(&self) -> bool {
         self.stopped.get() || self.terminal_pending.get()
     }
+    #[cfg(feature = "vulkan")]
+    fn withdraw_vulkan_output_issue(&self) {
+        for head in self.outputs.heads() {
+            head.output.runtime.withdraw_native_issue();
+        }
+    }
+    #[cfg(feature = "vulkan")]
+    fn vulkan_coordinator(
+        &self,
+    ) -> Option<Rc<crate::backend::drm::vulkan_composited_target::VulkanPoolCoordinator>> {
+        self.native_vulkan
+            .borrow()
+            .as_ref()
+            .and_then(|lifetime| lifetime.coordinator.upgrade())
+    }
     pub fn stop(&self) {
         if self.stopped.replace(true) {
             return;
+        }
+        #[cfg(feature = "vulkan")]
+        if self.native_vulkan.borrow().is_some() {
+            // Native Vulkan shutdown is permanent (including a VT loss),
+            // unlike ordinary GLES seat pause/resume. Revoke logical input,
+            // focus, auth and capture before invoking any seat observers.
+            self.context.session.withdraw_terminal_renderer_authority();
+            self.withdraw_vulkan_output_issue();
+            if let Some(coordinator) = self.vulkan_coordinator() {
+                // Close reservations only; GPU/KMS-owned storage remains.
+                coordinator.retire_all();
+            }
         }
         self.context.scene.root().set_change_callback(None);
         if let Some(sync) = &self.context.scene_sync {
@@ -453,28 +493,16 @@ impl NativeSessionRuntime {
             head.output.runtime.disable();
         }
         #[cfg(feature = "vulkan")]
-        {
-            let coordinator = self
-                .native_vulkan
-                .borrow()
-                .as_ref()
-                .and_then(|lifetime| lifetime.coordinator.upgrade());
-            if let Some(coordinator) = coordinator {
-                // Stop future issue only after the existing output disable/
-                // retirement path. Unproved KMS storage remains quarantined;
-                // the exact issuing GPU owner still retains uncertain work.
-                coordinator.retire_all();
-                let _ = coordinator.drain_gpu_work();
-            }
+        if let Some(coordinator) = self.vulkan_coordinator() {
+            // Drain only after exact KMS disable/retirement attempts.
+            // Unproved storage remains with its independent issuing owner.
+            let _ = coordinator.drain_gpu_work();
         }
     }
     fn seat_active_changed(&self, active: bool) {
         if self.is_stopped() || self.context.session.seat_active() == active {
             return;
         }
-        // Revoke application controls and authentication proof before the
-        // asynchronous output/input reconfiguration of this seat edge.
-        self.context.session.set_seat_active(active);
         #[cfg(feature = "vulkan")]
         if !active {
             let native_event_loop = self
@@ -485,14 +513,15 @@ impl NativeSessionRuntime {
             if let Some(event_loop) = native_event_loop {
                 // The initial experimental native Vulkan mode does not
                 // re-admit potentially outstanding foreign GPU/KMS storage
-                // across seat generations. Ordinary EGL resume is unchanged.
+                // across seat generations. Stop closes logical authority
+                // before seat observers or drag-cancellation callbacks run.
+                self.stop();
                 let seat = self.context.input.seat().clone();
                 let scene = self.context.scene.clone();
                 self.context.compositor.mutate_when_idle(move |tree| {
                     seat.drag().cancel(tree);
                     scene.retire_closing();
                 });
-                self.stop();
                 crate::core::logging::cf_drm().log(
                     crate::core::logging::LogLevel::Critical,
                     |log| {
@@ -505,6 +534,9 @@ impl NativeSessionRuntime {
                 return;
             }
         }
+        // Revoke application controls and authentication proof before the
+        // asynchronous output/input reconfiguration of a normal seat edge.
+        self.context.session.set_seat_active(active);
         if let Some(boost) = self.boost.upgrade() {
             boost.set_active(active);
         }
@@ -1043,6 +1075,154 @@ impl NativeBackendSession {
         let manager = &self.runtime.context.manager;
         if let Some(hardware) = manager.hardware() {
             manager.clear_applied(hardware.topology_generation);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod terminal_session_tests {
+    use super::*;
+    use crate::{
+        backend::session::session::{DeviceId, OpenedDevice},
+        core::main_loop::MainLoop,
+        input::{seat::Seat, session_gate::SessionGate},
+        session::session_state::SessionObserver,
+    };
+    use std::{
+        os::fd::{BorrowedFd, OwnedFd},
+        path::Path,
+    };
+
+    struct ControlledSeat {
+        active: Cell<bool>,
+        changed: Signal<bool>,
+    }
+    impl ControlledSeat {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                active: Cell::new(true),
+                changed: Signal::default(),
+            })
+        }
+        fn set_active(&self, active: bool) {
+            self.active.set(active);
+            self.changed.emit(active);
+        }
+    }
+    impl Session for ControlledSeat {
+        fn seat_name(&self) -> String {
+            "controlled-seat".into()
+        }
+        fn is_active(&self) -> bool {
+            self.active.get()
+        }
+        fn open_device(&self, _: &Path) -> Option<OpenedDevice> {
+            None
+        }
+        fn close_device(&self, _: DeviceId) {
+            unreachable!()
+        }
+        fn open_device_owned(&self, _: &Path) -> Result<(DeviceId, OwnedFd), i32> {
+            Err(libc::ENODEV)
+        }
+        fn close_device_owned(&self, _: DeviceId, _: OwnedFd) {
+            unreachable!()
+        }
+        fn with_device_fd(&self, _: DeviceId, _: &mut dyn FnMut(BorrowedFd<'_>)) -> bool {
+            false
+        }
+        fn switch_session(&self, _: i32) {}
+        fn active_changed(&self) -> &Signal<bool> {
+            &self.changed
+        }
+    }
+    struct SeatProbe {
+        session: Weak<SessionController>,
+        denied_before_notification: Cell<Option<bool>>,
+    }
+    impl SessionObserver for SeatProbe {
+        fn on_session_state_changed(&self, _: SessionState) {}
+        fn on_session_seat_active_changed(&self, active: bool) {
+            if !active {
+                let controller = self.session.upgrade().unwrap();
+                self.denied_before_notification.set(Some(
+                    controller.restricts_input()
+                        && !controller.allows_activation()
+                        && !controller.allows_focus(None),
+                ));
+            }
+        }
+    }
+    #[test]
+    fn native_terminal_stop_withdraws_authority_before_seat_observers_but_egl_pause_resumes() {
+        for (vulkan, seat_loss) in [(false, true), (true, true), (true, false)] {
+            let main = MainLoop::new().unwrap();
+            let native_seat = ControlledSeat::new();
+            let session = SessionController::new(None, None, SessionState::Active);
+            let scene = Rc::new(Scene::default());
+            let compositor =
+                SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+            let seat = Seat::new();
+            let input =
+                InputManager::new(seat.clone(), compositor.clone(), main.event_loop().clone());
+            let windows =
+                WindowManager::new(compositor.clone(), main.event_loop().clone(), Some(seat));
+            let runtime = NativeSessionRuntime::attach(
+                Rc::new(NativeInitialOutputs::new(vec![])),
+                NativeSessionContext {
+                    seat: native_seat.clone(),
+                    session: session.clone(),
+                    manager: Rc::new(DisplayManager::default()),
+                    compositor,
+                    scene,
+                    window_manager: windows,
+                    input,
+                    input_backend: None,
+                    scene_sync: None,
+                },
+                None,
+            );
+            if vulkan {
+                // Controlled lifetime marker, no actual seat/DRM/ICD. The
+                // shared Vulkan coordinator fault signal has separate real
+                // Vulkan tests; this covers permanent session stop itself.
+                runtime.native_vulkan.replace(Some(NativeVulkanLifetime {
+                    coordinator: Weak::new(),
+                    event_loop: Rc::downgrade(main.event_loop()),
+                    _terminal: Subscription::default(),
+                }));
+            }
+            let probe = Rc::new(SeatProbe {
+                session: Rc::downgrade(&session),
+                denied_before_notification: Cell::new(None),
+            });
+            let observer: Rc<dyn SessionObserver> = probe.clone();
+            let _observer_id = session.add_observer(&observer);
+            let epoch = session.transition_epoch();
+            assert!(session.allows_activation() && session.allows_capture());
+            if seat_loss {
+                native_seat.set_active(false);
+            } else {
+                runtime.stop();
+            }
+            assert_eq!(probe.denied_before_notification.get(), Some(vulkan));
+            assert!(!session.seat_active() && !session.allows_capture());
+            assert!(session.transition_epoch() > epoch);
+            native_seat.set_active(true);
+            if vulkan {
+                assert!(runtime.is_stopped() && session.restricts_input());
+                // Even explicit stale native owner notifications cannot
+                // re-admit the old Vulkan session or its credentials.
+                session.set_seat_active(true);
+                assert!(
+                    !session.seat_active()
+                        && !session.allows_activation()
+                        && !session.allows_capture()
+                );
+            } else {
+                assert!(!runtime.is_stopped() && session.seat_active());
+                assert!(session.allows_activation() && session.allows_capture());
+            }
         }
     }
 }

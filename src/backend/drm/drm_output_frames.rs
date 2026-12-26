@@ -28,7 +28,7 @@ use crate::render::{
 };
 use lawn_toolkit::base::geometry::{PointF, Rect, Size};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     rc::Rc,
 };
@@ -249,6 +249,14 @@ struct OutputCounters {
 /// Source DrmOutput frame-state core. Native page-flip callbacks queue the
 /// exact record; the owning main loop calls dispatch_events outside an
 /// output state borrow (including after nested renderer/event processing).
+/// Exact successful KMS transaction cookie and its input proof, including
+/// a new modeset cookie when existing retained storage is reasserted. A
+/// later frame/route cannot substitute an unrelated acquire descriptor.
+struct FlipToken {
+    cookie: u64,
+    acquires: Vec<Rc<SyncFence>>,
+}
+
 pub struct DrmOutputFrames {
     controller: ScanoutController,
     cursor: Option<Rc<RefCell<DrmCursor>>>,
@@ -257,12 +265,15 @@ pub struct DrmOutputFrames {
     source: Rc<DrmPageFlipSource>,
     incoming: Rc<RefCell<VecDeque<(u64, PageFlipEvent)>>>,
     event_ready: Option<Rc<dyn Fn()>>,
-    tokens: BTreeMap<u64, u64>,
+    tokens: BTreeMap<u64, FlipToken>,
     outstanding: Vec<u64>,
     pub events: Vec<OutputFrameEvent>,
     presentation_output: Option<Rc<PresentationOutput>>,
     now: Rc<dyn Fn() -> Time>,
     session_active: Box<dyn Fn() -> bool>,
+    // Separate from physical seat ownership: terminal render withdrawal
+    // stops issue, but actual KMS disable may still prove darkness.
+    renderer_issue: Rc<Cell<bool>>,
     mode_blob: u32,
     native_mode: Option<smithay::reexports::drm::control::Mode>,
     owned_mode_blob: Option<PropertyBlob>,
@@ -336,6 +347,7 @@ impl DrmOutputFrames {
             presentation_output: None,
             now,
             session_active: Box::new(session_active),
+            renderer_issue: Rc::new(Cell::new(true)),
             mode_blob,
             native_mode: None,
             owned_mode_blob: None,
@@ -418,23 +430,40 @@ impl DrmOutputFrames {
     pub fn set_event_ready(&mut self, ready: Option<Rc<dyn Fn()>>) {
         self.event_ready = ready;
     }
+    pub(crate) fn renderer_issue_gate(&self) -> Rc<Cell<bool>> {
+        self.renderer_issue.clone()
+    }
+    /// A real flip cannot authorize pixels from an unproved acquire. This
+    /// check runs only for matching incoming cookies on the asynchronous
+    /// native renderer path, before presentation or a queued KMS commit.
+    pub(crate) fn unproved_native_flip(&self) -> Option<u64> {
+        self.incoming.borrow().iter().find_map(|(frame, event)| {
+            self.native_flip_acquire_unproved(*frame, event)
+                .then_some(*frame)
+        })
+    }
+    fn native_flip_acquire_unproved(&self, frame: u64, event: &PageFlipEvent) -> bool {
+        self.tokens.get(&frame).is_some_and(|token| {
+            token.cookie == event.token && token.acquires.iter().any(|fence| !fence.is_signaled())
+        })
+    }
     fn retire_previous_tokens(&mut self, keep: Option<u64>) {
         for (frame, token) in std::mem::take(&mut self.tokens) {
             if keep == Some(frame) {
                 self.tokens.insert(frame, token);
             } else {
-                self.source.retire(token);
+                self.source.retire(token.cookie);
             }
         }
-        self.incoming
-            .borrow_mut()
-            .retain(|(frame, event)| self.tokens.get(frame) == Some(&event.token));
+        self.incoming.borrow_mut().retain(|(frame, event)| {
+            self.tokens
+                .get(frame)
+                .is_some_and(|token| token.cookie == event.token)
+        });
         self.frames.abandon_presentation();
         if self.tokens.is_empty() {
             self.timeout_deadline = None;
-            if let Some(cursor) = &self.cursor {
-                cursor.borrow_mut().set_flip_pending(false);
-            }
+            self.settle_cursor_flip();
         } else {
             // The kept token belongs to the newly acknowledged replacement,
             // not the already discarded frame's elapsed timeout.
@@ -532,7 +561,11 @@ impl DrmOutputFrames {
         }
     }
     pub fn begin_configuration(&mut self) -> bool {
-        if self.configuring || self.retiring || !(self.session_active)() {
+        if self.configuring
+            || self.retiring
+            || !self.renderer_issue.get()
+            || !(self.session_active)()
+        {
             return false;
         }
         self.configuring = true;
@@ -542,7 +575,7 @@ impl DrmOutputFrames {
         self.configuring = false;
     }
     pub fn configuration_valid(&self) -> bool {
-        self.configuring && !self.retiring && (self.session_active)()
+        self.configuring && !self.retiring && self.renderer_issue.get() && (self.session_active)()
     }
     pub fn requested_reference_white(&self) -> i32 {
         self.reference_white
@@ -768,7 +801,12 @@ impl DrmOutputFrames {
         self.cursor.clone()
     }
     pub fn set_cursor_image(&mut self, image: CursorImage<'_>) -> bool {
-        if self.retiring || self.blanked || !self.enabled || !(self.session_active)() {
+        if self.retiring
+            || self.blanked
+            || !self.enabled
+            || !self.renderer_issue.get()
+            || !(self.session_active)()
+        {
             return true;
         }
         if self.hdr_active() {
@@ -786,7 +824,7 @@ impl DrmOutputFrames {
         }
     }
     pub fn move_cursor(&mut self, position: PointF) {
-        if self.retiring {
+        if self.retiring || !self.renderer_issue.get() {
             return;
         }
         if let Some(cursor) = &self.cursor {
@@ -824,6 +862,7 @@ impl DrmOutputFrames {
     /// cannot establish readiness even if an old scanout lease still exists.
     pub fn configured_composited_output(&self) -> bool {
         (self.session_active)()
+            && self.renderer_issue.get()
             && self.enabled()
             && !self.blanked()
             && self.route_proof == RouteProof::Configured
@@ -831,6 +870,7 @@ impl DrmOutputFrames {
     }
     pub fn last_presented_secure(&self) -> bool {
         (self.session_active)()
+            && self.renderer_issue.get()
             && match self.route_proof {
                 RouteProof::Unknown => false,
                 RouteProof::ConfirmedDark => true,
@@ -838,6 +878,9 @@ impl DrmOutputFrames {
             }
     }
     pub fn set_hdr_metadata(&mut self, metadata: Option<u32>) {
+        if !self.renderer_issue.get() {
+            return;
+        }
         let was_hdr = self.hdr_active();
         self.hdr_metadata = metadata;
         if !was_hdr && self.hdr_active() {
@@ -858,7 +901,7 @@ impl DrmOutputFrames {
             && !self.supports_color_transform()
     }
     pub fn set_color_transform(&mut self, transform: ColorTransform) {
-        if self.retiring {
+        if self.retiring || !self.renderer_issue.get() {
             return;
         }
         let changed = transform != self.color_transform;
@@ -894,7 +937,7 @@ impl DrmOutputFrames {
         self.timeout_deadline
     }
     pub fn token_for_frame(&self, frame: u64) -> Option<u64> {
-        self.tokens.get(&frame).copied()
+        self.tokens.get(&frame).map(|token| token.cookie)
     }
     pub fn pacing_rate(&self) -> f64 {
         if self.unsynced { 60. } else { self.refresh_hz }
@@ -939,9 +982,9 @@ impl DrmOutputFrames {
         (self.scheduler.frame_time() + self.scheduler.period()) as u64
     }
     fn commit(&mut self, planes: &[PlaneContent], modeset: bool, frame: u64) -> Option<SyncFence> {
-        // A nested seat-disable event can arrive during a Rust renderer
-        // borrow; never perform the KMS commit after the seat became inactive.
-        if !(self.session_active)() {
+        // A nested seat-disable or permanent renderer withdrawal can
+        // occur during a render callback. Never issue another KMS commit.
+        if !self.renderer_issue.get() || !(self.session_active)() {
             return None;
         }
         let mut fence = SyncFence::default();
@@ -970,7 +1013,16 @@ impl DrmOutputFrames {
         if !modeset {
             self.counters.normal_commits = self.counters.normal_commits.saturating_add(1);
         }
-        self.tokens.insert(frame, token);
+        self.tokens.insert(
+            frame,
+            FlipToken {
+                cookie: token,
+                acquires: planes
+                    .iter()
+                    .filter_map(|plane| plane.acquire_fence.clone())
+                    .collect(),
+            },
+        );
         if let Some(cursor) = &self.cursor {
             cursor.borrow_mut().set_flip_pending(true);
         }
@@ -989,7 +1041,7 @@ impl DrmOutputFrames {
         Some(fence)
     }
     pub fn enable(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) -> bool {
-        if self.retiring {
+        if self.retiring || !self.renderer_issue.get() {
             return false;
         }
         if self.enabled {
@@ -1061,7 +1113,7 @@ impl DrmOutputFrames {
         prepared: &mut bool,
         host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
-        if !self.enabled || self.blanked || !(self.session_active)() {
+        if !self.enabled || self.blanked || !self.renderer_issue.get() || !(self.session_active)() {
             return false;
         }
         let blended = self.blends_color_transform();
@@ -1105,6 +1157,14 @@ impl DrmOutputFrames {
             host.finish_attempt();
             return false;
         };
+        if !self.renderer_issue.get()
+            || (host.requires_native_readiness() && host.fatal_error().is_some())
+        {
+            // This result may own actual GPU work. Dropping the uncommitted
+            // display claim does not retire its independent Vulkan proof.
+            host.finish_attempt();
+            return false;
+        }
         let queue = !modeset && self.frames.pending_frame().is_some();
         let fence = if queue {
             SyncFence::default()
@@ -1178,6 +1238,9 @@ impl DrmOutputFrames {
         self.attempt(frame, modeset, false, true, &mut prepared, host)
     }
     pub fn wakeup(&mut self, host: &mut (impl OutputDrawHost + ?Sized)) {
+        if !self.renderer_issue.get() {
+            return;
+        }
         let frame = self.scheduler.begin();
         if frame == 0 {
             return;
@@ -1185,6 +1248,13 @@ impl DrmOutputFrames {
         let compositor_change = std::mem::take(&mut self.compositor_change);
         let sample_time = self.scheduler.sample_time();
         let mut plan = host.plan_frame(sample_time);
+        if !self.renderer_issue.get()
+            || (host.requires_native_readiness() && host.fatal_error().is_some())
+        {
+            self.discard(frame);
+            self.scheduler.failed(frame);
+            return;
+        }
         if self.force_frame {
             plan = plan.force();
         }
@@ -1257,20 +1327,38 @@ impl DrmOutputFrames {
     /// Native source queues records by the original per-frame token. Calling
     /// this after epoll dispatch does not hold a renderer/client borrow.
     pub fn dispatch_events(&mut self) {
-        loop {
+        let _ = self.dispatch_events_checked(false);
+    }
+    pub(crate) fn dispatch_native_events(&mut self) -> Option<u64> {
+        self.dispatch_events_checked(true)
+    }
+    fn dispatch_events_checked(&mut self, native: bool) -> Option<u64> {
+        while self.renderer_issue.get() {
             let next = self.incoming.borrow_mut().pop_front();
             let Some((frame, event)) = next else {
                 break;
             };
+            // A valid presentation callback can dispatch another native
+            // event reentrantly. Validate each matching newly arrived cookie
+            // too, not just the queue snapshot taken before this loop.
+            if native && self.native_flip_acquire_unproved(frame, &event) {
+                self.incoming.borrow_mut().push_front((frame, event));
+                return Some(frame);
+            }
             self.on_page_flip(frame, event);
         }
+        None
     }
     /// Exact accepted page-flip event count, not wake or attempted commit.
     pub(crate) fn confirmed_flip_count(&self) -> u64 {
         self.completions
     }
     fn on_page_flip(&mut self, frame: u64, event: PageFlipEvent) {
-        if self.tokens.get(&frame) != Some(&event.token) {
+        if self
+            .tokens
+            .get(&frame)
+            .is_none_or(|token| token.cookie != event.token)
+        {
             return;
         }
         self.tokens.remove(&frame);
@@ -1299,6 +1387,13 @@ impl DrmOutputFrames {
         self.counters.last_kernel_time_ms = time_ms;
         let presented = (self.monotonic && event.microseconds < 1_000_000)
             .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
+        if !self.renderer_issue.get() {
+            // Actual feedback may synchronously withdraw the session. This
+            // already-qualified matching flip can retire previous storage,
+            // but must not unblock a deferred cursor upload or new commit.
+            self.frames.advance_scanout(frame);
+            return;
+        }
         if self.recovering_flip {
             // Actual matching late event can prove retirement; feedback was
             // discarded on timeout. Never publish a fake presentation.
@@ -1310,13 +1405,22 @@ impl DrmOutputFrames {
         }
         self.finish_flip(frame, time_ms, presented);
     }
+    fn settle_cursor_flip(&self) {
+        if let Some(cursor) = &self.cursor {
+            let mut cursor = cursor.borrow_mut();
+            if !self.renderer_issue.get() {
+                // hide clears both deferred upload and move before releasing
+                // the cursor's flip hold. Never relight a withdrawn route.
+                cursor.hide();
+            }
+            cursor.set_flip_pending(false);
+        }
+    }
     fn finish_flip(&mut self, frame: u64, time_ms: u32, presented: Option<Time>) {
         self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
         // Release deferred cursor only on a matching observed flip.
         if self.tokens.is_empty() {
-            if let Some(cursor) = &self.cursor {
-                cursor.borrow_mut().set_flip_pending(false);
-            }
+            self.settle_cursor_flip();
         }
         if let Some(done) = self.frames.pending_drawn_time(frame) {
             self.scheduler.drawn(frame, done);
@@ -1342,6 +1446,9 @@ impl DrmOutputFrames {
     /// Only the explicit source timer can abandon a lost flip. Ordinary
     /// elapsed time or an unrelated cookie must never finish another frame.
     pub fn on_flip_timeout(&mut self) {
+        if !self.renderer_issue.get() {
+            return;
+        }
         if self
             .timeout_deadline
             .is_none_or(|deadline| (self.now)() < deadline)
@@ -1417,12 +1524,10 @@ impl DrmOutputFrames {
         self.timeout_deadline = None;
         self.recovering_flip = false;
         self.route_proof = proof;
-        if let Some(cursor) = &self.cursor {
-            cursor.borrow_mut().set_flip_pending(false);
-        }
+        self.settle_cursor_flip();
         self.force_frame = true;
         self.retry_full_repaint = true;
-        if self.enabled && (self.session_active)() && !self.blanked {
+        if self.renderer_issue.get() && self.enabled && (self.session_active)() && !self.blanked {
             self.scheduler.resume();
             self.schedule_frame(Reason::Scene, true);
         }
@@ -1524,7 +1629,7 @@ impl Drop for DrmOutputFrames {
     fn drop(&mut self) {
         self.disable();
         for token in std::mem::take(&mut self.tokens).into_values() {
-            self.source.retire(token);
+            self.source.retire(token.cookie);
         }
         // A failed/inactive disable leaves committed frames unproven.
         // SubmittedFrame::drop quarantines those storage owners.

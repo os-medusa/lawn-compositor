@@ -87,6 +87,8 @@ struct Inner {
     compositor_change_pending: Cell<bool>,
     configuration_release_pending: Cell<bool>,
     native_readiness: bool,
+    renderer_issue: Rc<Cell<bool>>,
+    terminal_disable_attempted: Cell<bool>,
     render_waits: RefCell<RenderWaits>,
     render_ready: Cell<bool>,
     fatal_render: Cell<bool>,
@@ -97,7 +99,7 @@ struct Inner {
     color_changes: RefCell<VecDeque<ColorTransform>>,
     cursor_changes: RefCell<VecDeque<CursorChange>>,
     events: Signal<OutputFrameEvent>,
-    fatal_renderer_withdrawn: Signal<()>,
+    fatal_renderer_withdrawn: Signal<String>,
     event_queue: RefCell<VecDeque<OutputFrameEvent>>,
     emitting: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
@@ -327,9 +329,12 @@ impl Inner {
             self.render_ready.set(true);
         }
     }
-    fn check_idle_render_fault(self: &Rc<Self>) {
-        if self.fatal_render.get() {
-            return;
+    /// A shared logical device can fail in another head or a Wayland
+    /// import after the loop's prepare hook. Check again before consuming a
+    /// ready flip or issuing new work, not only when this output draws.
+    fn observe_render_fault(&self) -> bool {
+        if !self.native_readiness || self.fatal_render.get() {
+            return false;
         }
         let fault = self
             .host
@@ -338,6 +343,33 @@ impl Inner {
             .and_then(|host| host.fatal_error());
         if let Some(fault) = fault {
             self.record_render_fault(fault);
+        }
+        self.pending_render_fault.borrow().is_some()
+    }
+    fn must_stop_before_issue(&self) -> bool {
+        self.observe_render_fault() || !self.renderer_issue.get()
+    }
+    fn must_stop_before_flip(&self, driver: &DrmOutputFrames) -> bool {
+        if self.must_stop_before_issue() {
+            return true;
+        }
+        if self.native_readiness
+            && let Some(frame) = driver.unproved_native_flip()
+        {
+            // KMS can deliver the ready event before the readiness watch
+            // of a failed sync_file runs. Check the exact committed input
+            // fence now. Pending/error is not a presentation proof.
+            self.record_render_fault(format!(
+                "native KMS flip {frame} acquire completion unproved"
+            ));
+            return true;
+        }
+        false
+    }
+    fn check_idle_render_fault(self: &Rc<Self>) {
+        if self.observe_render_fault()
+            || (!self.renderer_issue.get() && !self.terminal_disable_attempted.get())
+        {
             self.service();
         }
     }
@@ -350,6 +382,36 @@ impl Inner {
         };
         let mut fatal = None;
         loop {
+            self.observe_render_fault();
+            let pending_fault = self.pending_render_fault.borrow_mut().take();
+            if let Some(fault) = pending_fault {
+                self.fatal_render.set(true);
+                self.renderer_issue.set(false);
+                fatal = Some(fault);
+            }
+            if !self.renderer_issue.get() {
+                // Permanent native withdrawal is not a normal VT/power
+                // pause. Never reissue, consume a queued flip or restart an
+                // idle watch. Keep real KMS disable separate; failure must
+                // still leave committed owners in quarantine, not freed.
+                let requested = self.disable_requested.replace(false);
+                if !self.terminal_disable_attempted.replace(true) || requested {
+                    driver.disable();
+                    self.render_waits.borrow_mut().clear(&self.event_loop);
+                }
+                if self.configuration_release_pending.replace(false) {
+                    driver.finish_configuration();
+                }
+                self.render_ready.set(false);
+                self.wakeup_due.set(false);
+                self.timeout_due.set(false);
+                self.compositor_change_pending.set(false);
+                self.pending_requests.borrow_mut().clear();
+                self.secure_changes.borrow_mut().clear();
+                self.color_changes.borrow_mut().clear();
+                self.cursor_changes.borrow_mut().clear();
+                break;
+            }
             if self.configuration_release_pending.replace(false) {
                 driver.finish_configuration();
                 if self.native_readiness && !self.fatal_render.get() {
@@ -385,20 +447,28 @@ impl Inner {
                     break;
                 }
             }
-            let pending_fault = self.pending_render_fault.borrow_mut().take();
-            if let Some(fault) = pending_fault {
-                self.fatal_render.set(true);
-                self.render_waits.borrow_mut().clear(&self.event_loop);
-                self.wakeup_due.set(false);
-                // Existing KMS disable is the only dark proof; if it fails
-                // SubmittedFrame keeps the committed storage quarantined.
-                driver.disable();
-                fatal = Some(fault);
-                break;
+            if self.must_stop_before_issue() {
+                continue;
             }
             self.drain_secure_changes(&mut driver);
+            if self.must_stop_before_flip(&driver) {
+                continue;
+            }
             let previous_completed = driver.confirmed_flip_count();
-            driver.dispatch_events();
+            if self.native_readiness {
+                if let Some(frame) = driver.dispatch_native_events() {
+                    self.record_render_fault(format!(
+                        "native KMS flip {frame} acquire completion unproved"
+                    ));
+                }
+            } else {
+                driver.dispatch_events();
+            }
+            // Actual presentation callbacks may have synchronously retired
+            // the shared issue gate while the driver was still borrowed.
+            if self.must_stop_before_issue() {
+                continue;
+            }
             if self.native_readiness && driver.confirmed_flip_count() != previous_completed {
                 let mut waits = self.render_waits.borrow_mut();
                 if waits.kms {
@@ -407,6 +477,9 @@ impl Inner {
                 }
             }
             self.drain_secure_changes(&mut driver);
+            if self.must_stop_before_issue() {
+                continue;
+            }
             let colors = std::mem::take(&mut *self.color_changes.borrow_mut());
             for color in colors {
                 driver.set_color_transform(color);
@@ -452,6 +525,9 @@ impl Inner {
                     driver.schedule_frame(reason, full);
                 }
             }
+            if self.must_stop_before_issue() {
+                continue;
+            }
             if self.wakeup_due.replace(false)
                 && !self.fatal_render.get()
                 && !self.render_waits.borrow().blocks_retry()
@@ -476,12 +552,33 @@ impl Inner {
                     break;
                 }
             }
+            // A failed native dependency discovered after a draw takes
+            // precedence over the second page-flip dispatch of this turn.
+            if self.must_stop_before_issue() {
+                continue;
+            }
             // A secure phase may change in a render callback. Withdraw
             // accepted/pending/queued frame security before processing flips
             // and before emitting any presentation event to the session.
             self.drain_secure_changes(&mut driver);
+            if self.must_stop_before_flip(&driver) {
+                continue;
+            }
             let previous_completed = driver.confirmed_flip_count();
-            driver.dispatch_events();
+            if self.native_readiness {
+                if let Some(frame) = driver.dispatch_native_events() {
+                    self.record_render_fault(format!(
+                        "native KMS flip {frame} acquire completion unproved"
+                    ));
+                }
+            } else {
+                driver.dispatch_events();
+            }
+            // Actual presentation callbacks may have synchronously retired
+            // the shared issue gate while the driver was still borrowed.
+            if self.must_stop_before_issue() {
+                continue;
+            }
             if self.native_readiness && driver.confirmed_flip_count() != previous_completed {
                 let mut waits = self.render_waits.borrow_mut();
                 if waits.kms {
@@ -505,12 +602,12 @@ impl Inner {
             }
         }
         let now = driver.now_time();
-        let wake = if self.fatal_render.get() || self.render_waits.borrow().blocks_retry() {
+        let wake = if !self.renderer_issue.get() || self.render_waits.borrow().blocks_retry() {
             None
         } else {
             driver.scheduler().deadline()
         };
-        let timeout = if self.fatal_render.get() {
+        let timeout = if !self.renderer_issue.get() {
             None
         } else {
             driver.flip_timeout_deadline()
@@ -523,13 +620,14 @@ impl Inner {
             crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Critical, |log| {
                 log.append(&format!("Native renderer stopped: {fault}"));
             });
-            self.last_error.replace(Some(io::Error::other(fault)));
+            self.last_error
+                .replace(Some(io::Error::other(fault.clone())));
             // The actual native renderer lost its route. Notify the seat/
             // authentication owner now, not when the event loop eventually
             // sees quit: other ready callbacks in this dispatch may still run.
             // Driver and host borrows are released and fatal_render was set
             // first, so the owner can synchronously stop every output.
-            self.fatal_renderer_withdrawn.emit(());
+            self.fatal_renderer_withdrawn.emit(fault);
             self.event_loop.quit(1);
         }
         self.event_queue.borrow_mut().extend(events);
@@ -541,6 +639,20 @@ impl Inner {
             let Some(event) = event else {
                 break;
             };
+            // An earlier accepted draw can expose a failed completion in
+            // the same service turn, or a subscriber can initiate terminal
+            // withdrawal while this queue is being emitted. Never credit a
+            // stale Drawn callback after withdrawal. Preserve real matching
+            // presentation records already proved prior to that edge, and
+            // always deliver Discarded for the withdrawn frame transaction.
+            if !self.renderer_issue.get()
+                && matches!(
+                    event,
+                    OutputFrameEvent::Drawn { .. } | OutputFrameEvent::CompositorFrameDrawn
+                )
+            {
+                continue;
+            }
             self.events.emit(event);
         }
         self.emitting.set(false);
@@ -574,6 +686,7 @@ impl DrmOutputRuntime {
         event_loop: Rc<EventLoop>,
     ) -> Self {
         let native_readiness = host.requires_native_readiness();
+        let renderer_issue = driver.renderer_issue_gate();
         let inner = Rc::new(Inner {
             driver: RefCell::new(driver),
             host: RefCell::new(Box::new(host)),
@@ -586,6 +699,8 @@ impl DrmOutputRuntime {
             compositor_change_pending: Cell::new(false),
             configuration_release_pending: Cell::new(false),
             native_readiness,
+            renderer_issue,
+            terminal_disable_attempted: Cell::new(false),
             render_waits: RefCell::default(),
             render_ready: Cell::new(false),
             fatal_render: Cell::new(false),
@@ -647,7 +762,11 @@ impl DrmOutputRuntime {
         WeakDrmOutputRuntime(Rc::downgrade(&self.0))
     }
     pub fn enable(&self) -> io::Result<bool> {
-        if self.0.fatal_render.get() {
+        if self.0.observe_render_fault() {
+            self.0.service();
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if !self.0.renderer_issue.get() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let mut driver = self
@@ -675,7 +794,7 @@ impl DrmOutputRuntime {
         drop(host);
         drop(driver);
         self.0.service();
-        Ok(result && !self.0.fatal_render.get())
+        Ok(result && self.0.renderer_issue.get())
     }
     pub fn schedule_scene_change(&self, compositor_change: bool) {
         if compositor_change {
@@ -744,6 +863,14 @@ impl DrmOutputRuntime {
         drop(driver);
         self.0.service();
         Ok(retired)
+    }
+    /// Synchronous logical withdrawal only, safe under an active renderer
+    /// or driver borrow. The session owner subsequently disables the actual
+    /// route; this does not assert a KMS/GPU retirement proof.
+    pub fn withdraw_native_issue(&self) {
+        if self.0.native_readiness {
+            self.0.renderer_issue.set(false);
+        }
     }
     pub fn disable(&self) {
         self.0.disable_requested.set(true);
@@ -875,6 +1002,9 @@ impl DrmOutputRuntime {
         paint: &mut dyn FnMut(&mut dyn NativeFrameRenderer),
     ) -> io::Result<Option<Box<dyn crate::render::texture::Texture>>> {
         use super::drm_output_frames::RouteProof;
+        if !self.0.renderer_issue.get() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let driver = self
             .0
             .driver
@@ -909,6 +1039,9 @@ impl DrmOutputRuntime {
                 inner.service();
             }
         });
+        if !self.0.renderer_issue.get() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         texture
             .map(Some)
             .ok_or_else(|| io::Error::other("Native transition capture failed"))
@@ -920,7 +1053,7 @@ impl DrmOutputRuntime {
     /// One terminal native-renderer edge, delivered before queued frame
     /// events and before requesting EventLoop exit. Ordinary GLES has no
     /// native readiness/fatal edge.
-    pub fn fatal_renderer_withdrawn(&self) -> &Signal<()> {
+    pub fn fatal_renderer_withdrawn(&self) -> &Signal<String> {
         &self.0.fatal_renderer_withdrawn
     }
     pub fn take_error(&self) -> Option<io::Error> {

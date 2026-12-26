@@ -3053,6 +3053,17 @@ impl NativeRuntimeFixture {
             Rc<lawn_toolkit::base::event_loop::EventLoop>,
         ) -> (DrmOutputRuntime, T),
     ) -> (Self, T) {
+        Self::new_with_monotonic(main, config, true, build)
+    }
+    fn new_with_monotonic<T>(
+        main: MainLoop,
+        config: ScanoutConfig,
+        monotonic: bool,
+        build: impl FnOnce(
+            DrmOutputFrames,
+            Rc<lawn_toolkit::base::event_loop::EventLoop>,
+        ) -> (DrmOutputRuntime, T),
+    ) -> (Self, T) {
         let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
         let controller =
             ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config);
@@ -3066,7 +3077,7 @@ impl NativeRuntimeFixture {
             77,
             100.,
             monotonic_now,
-            true,
+            monotonic,
             true,
             || true,
         );
@@ -3082,7 +3093,7 @@ impl NativeRuntimeFixture {
             bound,
         )
     }
-    fn queue_raw_flip(&self, token: u64, sequence: u32) {
+    fn flip_record(token: u64, sequence: u32) -> Vec<u8> {
         let now = monotonic_now();
         let mut bytes = Vec::new();
         bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
@@ -3096,7 +3107,12 @@ impl NativeRuntimeFixture {
         ] {
             bytes.extend(value.to_ne_bytes());
         }
-        self.writer.send(&bytes).unwrap();
+        bytes
+    }
+    fn queue_raw_flip(&self, token: u64, sequence: u32) {
+        self.writer
+            .send(&Self::flip_record(token, sequence))
+            .unwrap();
     }
     fn raw_flip(&self, token: u64, sequence: u32) {
         self.queue_raw_flip(token, sequence);
@@ -3161,7 +3177,11 @@ struct NativeReadinessState {
     source: Option<Rc<SyncFence>>,
     pending_source: Option<SyncFence>,
     gpu_proof: Option<Rc<SyncFence>>,
+    next_frame_acquire: Option<Rc<SyncFence>>,
+    next_presentation: Option<Rc<PresentationContent>>,
     gpu_reaped: usize,
+    // Represents a shared native renderer fault observed outside this head.
+    fatal: Option<String>,
     attempts: Vec<(u64, bool)>,
     readiness_queries: usize,
     runtime: Option<WeakDrmOutputRuntime>,
@@ -3184,6 +3204,9 @@ struct NativeReadinessHost {
     retry: bool,
 }
 impl OutputDrawHost for NativeReadinessHost {
+    fn fatal_error(&self) -> Option<String> {
+        self.state.borrow().fatal.clone()
+    }
     fn requires_native_readiness(&self) -> bool {
         true
     }
@@ -3253,16 +3276,32 @@ impl OutputDrawHost for NativeReadinessHost {
             *prepared = true;
             return None;
         }
-        self.draw.render_attempt(req, prepared, controller)
+        self.draw.next_presentation = self.state.borrow_mut().next_presentation.take();
+        let mut frame = self.draw.render_attempt(req, prepared, controller)?;
+        if let Some(proof) = self.state.borrow_mut().next_frame_acquire.take() {
+            frame.planes[0].acquire_fence = Some(proof);
+        }
+        Some(frame)
     }
 }
 fn readiness_fixture() -> (NativeRuntimeFixture, Rc<RefCell<NativeReadinessState>>) {
+    readiness_fixture_with_monotonic(true)
+}
+fn readiness_fixture_with_monotonic(
+    monotonic: bool,
+) -> (NativeRuntimeFixture, Rc<RefCell<NativeReadinessState>>) {
     let state = Rc::new(RefCell::new(NativeReadinessState::default()));
-    let fixture = NativeRuntimeFixture::new(NativeReadinessHost {
+    let host = NativeReadinessHost {
         state: state.clone(),
         draw: DrawHost::default(),
         retry: false,
-    });
+    };
+    let (fixture, ()) = NativeRuntimeFixture::new_with_monotonic(
+        MainLoop::new().unwrap(),
+        commit_config(),
+        monotonic,
+        move |driver, loop_| (DrmOutputRuntime::new(driver, host, loop_), ()),
+    );
     state.borrow_mut().runtime = Some(fixture.runtime.downgrade());
     (fixture, state)
 }
@@ -3483,6 +3522,376 @@ fn runtime_native_readiness_configuration_release_and_disable_keep_idle_gpu_watc
         readiness_assert_no_clock(&f);
         assert!(f.runtime.take_error().is_none());
     }
+}
+
+fn readiness_queue_behind_pending(f: &NativeRuntimeFixture) -> (u64, u64, u64) {
+    assert!(
+        f.runtime
+            .inspect(|d| d.frames().pending_frame().is_some())
+            .unwrap()
+    );
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(f, || {
+        f.runtime
+            .inspect(|d| d.frames().queued_frame().is_some())
+            .unwrap()
+    });
+    f.runtime
+        .inspect(|driver| {
+            let pending = driver.frames().pending_frame().unwrap();
+            (
+                pending,
+                driver.frames().queued_frame().unwrap(),
+                driver.token_for_frame(pending).unwrap(),
+            )
+        })
+        .unwrap()
+}
+fn accepted_kms_commits(f: &NativeRuntimeFixture) -> usize {
+    commits(&f.device)
+        .iter()
+        .filter(|(_, _, token, _)| *token != 0)
+        .count()
+}
+
+#[test]
+fn runtime_native_shared_fault_precedes_ready_sibling_flip_and_queued_commit() {
+    let (f, state) = readiness_fixture_with_monotonic(false);
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    // Have one real mock KMS request pending and another accepted scene
+    // frame queued behind it. The pending flip would normally commit queued.
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(&f, || accepted_kms_commits(&f) == 2);
+    let (pending, queued, token) = readiness_queue_behind_pending(&f);
+    let before = accepted_kms_commits(&f);
+    assert_eq!(before, 2);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _events = f.runtime.events().connect({
+        let seen = seen.clone();
+        move |event| seen.borrow_mut().push(event)
+    });
+    // Two real wire records in *one* epoll read: the first callback models
+    // another output/import discovering the shared device fault, the next
+    // is this output's matching KMS event. No prepare hook or posted stop
+    // runs between them. Old code committed queued before noticing fault.
+    let sibling = f._source.register(move |_| {
+        state.borrow_mut().fatal = Some("shared native device failed".into());
+    });
+    let mut batch = NativeRuntimeFixture::flip_record(sibling, 2);
+    batch.extend(NativeRuntimeFixture::flip_record(token, 3));
+    f.writer.send(&batch).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    assert_native_terminal_discard(&f, &seen, pending, queued, before);
+    assert!(
+        f.runtime
+            .take_error()
+            .unwrap()
+            .to_string()
+            .contains("shared native device failed")
+    );
+}
+
+fn assert_native_terminal_discard(
+    f: &NativeRuntimeFixture,
+    seen: &RefCell<Vec<OutputFrameEvent>>,
+    pending: u64,
+    queued: u64,
+    before: usize,
+) {
+    assert_eq!(
+        accepted_kms_commits(f),
+        before,
+        "terminal renderer cannot commit the queued frame"
+    );
+    assert!(
+        seen.borrow()
+            .contains(&OutputFrameEvent::Discarded { frame: pending })
+    );
+    assert!(
+        seen.borrow()
+            .contains(&OutputFrameEvent::Discarded { frame: queued })
+    );
+    assert!(
+        !seen.borrow().iter().any(|event| matches!(
+            event,
+            OutputFrameEvent::ImagePresented { .. } | OutputFrameEvent::Presented { .. }
+        )),
+        "no presentation credit after terminal withdrawal"
+    );
+    assert!(!f.runtime.inspect(|driver| driver.enabled()).unwrap());
+    readiness_assert_no_clock(f);
+    assert!(f.runtime.enable().is_err());
+}
+
+#[test]
+fn runtime_native_flip_validates_exact_committed_acquire_before_other_ready_watches() {
+    for failed in [false, true] {
+        let (f, state) = readiness_fixture_with_monotonic(false);
+        assert!(f.runtime.enable().unwrap());
+        f.flip(1, 1);
+        let (read, peer) = UnixStream::pair().unwrap();
+        let mut live_peer = Some(peer);
+        let fence = Rc::new(SyncFence::new(read.into()));
+        {
+            let mut state = state.borrow_mut();
+            // The actual KMS transaction retains this exact plane proof.
+            // Its independent GPU proof watch observes the same object.
+            state.next_frame_acquire = Some(fence.clone());
+            state.gpu_proof = Some(fence.clone());
+        }
+        f.runtime.schedule_frame(Reason::Scene, false);
+        readiness_until(&f, || accepted_kms_commits(&f) == 2);
+        let (pending, queued, token) = readiness_queue_behind_pending(&f);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _events = f.runtime.events().connect({
+            let seen = seen.clone();
+            move |event| seen.borrow_mut().push(event)
+        });
+        if failed {
+            // Same native wire batch: only the first callback closes the
+            // peer (real HUP), so the fence watcher cannot run before the
+            // next matching flip callback sees the now-failed input proof.
+            let peer = live_peer.take().unwrap();
+            let sibling = f._source.register(move |_| drop(peer));
+            let mut batch = NativeRuntimeFixture::flip_record(sibling, 2);
+            batch.extend(NativeRuntimeFixture::flip_record(token, 3));
+            f.writer.send(&batch).unwrap();
+            f.main.event_loop().dispatch().unwrap();
+        } else {
+            // A synthetic early KMS cookie while its exact input is still
+            // pending is also not a completion. No timeout fabrication.
+            f.raw_flip(token, 3);
+        }
+        assert_native_terminal_discard(&f, &seen, pending, queued, 2);
+        assert!(
+            f.runtime
+                .take_error()
+                .unwrap()
+                .to_string()
+                .contains("acquire completion unproved")
+        );
+        assert!(!fence.is_signaled());
+        drop(live_peer);
+    }
+}
+
+#[test]
+fn runtime_native_permanent_issue_withdrawal_never_reasserts_or_credits_queued_frame() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    for dark in [true, false] {
+        let (f, _) = readiness_fixture_with_monotonic(false);
+        assert!(f.runtime.enable().unwrap());
+        f.flip(1, 1);
+        f.runtime.schedule_frame(Reason::Scene, false);
+        readiness_until(&f, || accepted_kms_commits(&f) == 2);
+        let (pending, queued, token) = readiness_queue_behind_pending(&f);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _events = f.runtime.events().connect({
+            let seen = seen.clone();
+            move |event| seen.borrow_mut().push(event)
+        });
+        // This synchronous marker is used before session observers during a
+        // normal permanent Vulkan stop; physical seat in this fixture remains
+        // active for the independent actual mock KMS disable transaction.
+        f.device.real_results.borrow_mut().push_back(dark);
+        f.runtime.withdraw_native_issue();
+        f.raw_flip(token, 2);
+        assert_native_terminal_discard(&f, &seen, pending, queued, 2);
+        assert!(
+            f.runtime.take_error().is_none(),
+            "intentional stop is not a device fault"
+        );
+        f.runtime
+            .inspect(|d| {
+                assert_eq!(
+                    d.route_proof(),
+                    if dark {
+                        RouteProof::ConfirmedDark
+                    } else {
+                        RouteProof::Unknown
+                    }
+                );
+                assert_eq!(
+                    d.frames().pending_frame(),
+                    if dark { None } else { Some(pending) }
+                );
+                assert!(!d.last_presented_secure());
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn runtime_native_reentrant_flip_arrival_still_checks_exact_acquire() {
+    let (f, state) = readiness_fixture();
+    let first_feedback = Rc::new(PresentationContent::default());
+    let observed = Rc::new(Cell::new(false));
+    let nested = Rc::new(RefCell::new(None::<(UnixDatagram, u64, UnixStream)>));
+    first_feedback.add({
+        let loop_ = f.main.event_loop().clone();
+        let observed = observed.clone();
+        let nested = nested.clone();
+        move |result| {
+            assert!(result.valid());
+            observed.set(true);
+            let (writer, token, peer) = nested.borrow_mut().take().unwrap();
+            drop(peer); // actual failed proof before its own ready callback
+            writer
+                .send(&NativeRuntimeFixture::flip_record(token, 2))
+                .unwrap();
+            // The outer driver still holds its borrow. The nested KMS event
+            // must be queued, and that newly arrived exact cookie checked
+            // before the outer dispatch loop consumes it.
+            loop_.dispatch().unwrap();
+        }
+    });
+    state.borrow_mut().next_presentation = Some(first_feedback);
+    assert!(f.runtime.enable().unwrap());
+    let (read, peer) = UnixStream::pair().unwrap();
+    let proof = Rc::new(SyncFence::new(read.into()));
+    {
+        let mut state = state.borrow_mut();
+        state.next_frame_acquire = Some(proof.clone());
+        state.gpu_proof = Some(proof);
+    }
+    // Initial modeset does not yet have its matching wire record. The next
+    // accepted nonblocking frame has an independent pending acquire.
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(&f, || accepted_kms_commits(&f) == 2);
+    let (pending, token) = f
+        .runtime
+        .inspect(|d| {
+            let pending = d.frames().pending_frame().unwrap();
+            (pending, d.token_for_frame(pending).unwrap())
+        })
+        .unwrap();
+    nested.replace(Some((f.writer.try_clone().unwrap(), token, peer)));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _events = f.runtime.events().connect({
+        let seen = seen.clone();
+        move |event| seen.borrow_mut().push(event)
+    });
+    f.flip(1, 1);
+    assert!(observed.get());
+    assert!(
+        seen.borrow()
+            .contains(&OutputFrameEvent::Discarded { frame: pending })
+    );
+    assert!(!seen.borrow().iter().any(|event| matches!(event,
+        OutputFrameEvent::Presented { frame, .. } | OutputFrameEvent::ImagePresented { frame, .. }
+            if *frame == pending)));
+    assert_eq!(accepted_kms_commits(&f), 2);
+    assert!(!f.runtime.inspect(|driver| driver.enabled()).unwrap());
+    assert!(
+        f.runtime
+            .take_error()
+            .unwrap()
+            .to_string()
+            .contains("acquire completion unproved")
+    );
+    readiness_assert_no_clock(&f);
+}
+
+#[test]
+fn runtime_native_reentrant_valid_flip_retirement_never_uploads_deferred_cursor() {
+    use lawn_compositor::{
+        backend::drm::drm_cursor::DrmCursor,
+        render::cursor_sink::{CursorImage, CursorSink},
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+    let (f, state) = readiness_fixture();
+    let cursor = Rc::new(RecordingNativeCursor::default());
+    f.runtime
+        .update(|driver| driver.install_cursor(DrmCursor::create(cursor.clone(), CRTC)))
+        .unwrap();
+    let feedback = Rc::new(PresentationContent::default());
+    let observed = Rc::new(Cell::new(false));
+    feedback.add({
+        let weak = f.runtime.downgrade();
+        let observed = observed.clone();
+        move |result| {
+            assert!(result.valid()); // actual prior matching timestamp proof
+            observed.set(true);
+            weak.upgrade().unwrap().withdraw_native_issue();
+        }
+    });
+    state.borrow_mut().next_presentation = Some(feedback);
+    assert!(f.runtime.enable().unwrap());
+    let first = [255; 16];
+    let second = [100; 16];
+    let image = |pixels| CursorImage {
+        pixels,
+        size: Size::new(2, 2),
+        stride: 8,
+        hotspot: Point::new(1, 1),
+    };
+    assert!(f.runtime.set_cursor_image(image(&first)));
+    f.runtime.move_cursor(PointF::new(12., 14.));
+    assert!(f.runtime.set_cursor_image(image(&second)));
+    assert_eq!(cursor.sets.borrow().len(), 1);
+    assert!(cursor.moves.borrow().is_empty());
+    f.flip(1, 1);
+    assert!(observed.get());
+    // Only the original visible cursor and its terminal hide, never the
+    // deferred replacement or move after the synchronous feedback callback.
+    assert_eq!(
+        cursor
+            .sets
+            .borrow()
+            .iter()
+            .filter(|(handle, _)| *handle != 0)
+            .count(),
+        1
+    );
+    assert_eq!(cursor.sets.borrow().last().unwrap().0, 0);
+    assert!(cursor.moves.borrow().is_empty());
+    assert!(!f.runtime.inspect(|driver| driver.enabled()).unwrap());
+    readiness_assert_no_clock(&f);
+    assert_eq!(accepted_kms_commits(&f), 1);
+    assert!(f.runtime.take_error().is_none());
+}
+
+#[test]
+fn runtime_native_failed_draw_dependency_never_emits_stale_drawn_callback() {
+    let (f, state) = readiness_fixture();
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _events = f.runtime.events().connect({
+        let seen = seen.clone();
+        move |event| seen.borrow_mut().push(event)
+    });
+    // The new draw exposes an already-failed real descriptor. The frame
+    // was accepted by the mock KMS host, but the same service turn must
+    // discard its callback/presentation rather than emit Drawn first.
+    let (read, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    state.borrow_mut().gpu_proof = Some(Rc::new(SyncFence::new(read.into())));
+    f.runtime.schedule_frame(Reason::Scene, false);
+    readiness_until(&f, || {
+        !f.runtime.inspect(|driver| driver.enabled()).unwrap()
+    });
+    assert!(
+        seen.borrow()
+            .iter()
+            .any(|event| matches!(event, OutputFrameEvent::Discarded { frame: 2 }))
+    );
+    assert!(!seen.borrow().iter().any(|event| matches!(
+        event,
+        OutputFrameEvent::Drawn { .. }
+            | OutputFrameEvent::CompositorFrameDrawn
+            | OutputFrameEvent::ImagePresented { .. }
+            | OutputFrameEvent::Presented { .. }
+    )));
+    assert!(
+        f.runtime
+            .take_error()
+            .unwrap()
+            .to_string()
+            .contains("native render dependency failed")
+    );
+    readiness_assert_no_clock(&f);
 }
 
 #[test]

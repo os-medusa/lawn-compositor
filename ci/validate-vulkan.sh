@@ -170,6 +170,7 @@ run_tests native-startup-topology-policy "$libtest" 4 0 backend::drm::native_bac
 run_tests native-pool-ownership-policy "$libtest" 9 0 backend::drm::vulkan_scanout::tests::
 run_tests native-pool-coordinator-policy "$libtest" 2 1 backend::drm::vulkan_composited_target::tests::
 run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_composited_target::tests::device_poison_withdraws_shared_terminal_authority_without_any_output --ignored --exact
+run_tests native-terminal-seat-policy "$libtest" 1 0 core::native_session_runtime::terminal_session_tests::native_terminal_stop_withdraws_authority_before_seat_observers_but_egl_pause_resumes --exact
 run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_device::foreign_storage_tests::
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 # Real staging ownership and measured command/wait count gate. Timing itself
@@ -185,11 +186,17 @@ run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::i
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
 run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
-run_tests drm-legacy-and-real-readiness "$drm_test" 128 1
+run_tests drm-legacy-and-real-readiness "$drm_test" 134 1
 # The full previous group must cover existing Egl/mode owner, native event
 # readiness and capture, not only count unconnected unit checks.
 for test in source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_before_modeset \
  output_frame_binding_preserves_prepared_backend_plane_promotion_policy \
+ runtime_native_shared_fault_precedes_ready_sibling_flip_and_queued_commit \
+ runtime_native_flip_validates_exact_committed_acquire_before_other_ready_watches \
+ runtime_native_permanent_issue_withdrawal_never_reasserts_or_credits_queued_frame \
+ runtime_native_reentrant_flip_arrival_still_checks_exact_acquire \
+ runtime_native_reentrant_valid_flip_retirement_never_uploads_deferred_cursor \
+ runtime_native_failed_draw_dependency_never_emits_stale_drawn_callback \
  runtime_native_readiness_real_fence_wakes_retry_once_and_idle_gpu_proof_reaps \
  runtime_native_readiness_new_scene_supersedes_never_signaled_source \
  runtime_native_readiness_deferred_secure_change_withdraws_obsolete_desktop_wait \
