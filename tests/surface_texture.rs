@@ -9,18 +9,24 @@ use lawn_compositor::{
         shm_pool::ShmPool,
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface::SurfaceBuffer,
+        visibility::VisibilityUse,
     },
     render::{
         renderer::TextureUploader,
         texture::{PixelFormat, Texture, TextureMetadata},
     },
-    scene::{scene::Scene, surface_node::SurfaceNode},
+    scene::{node::NodeRef, scene::Scene, surface_node::SurfaceNode},
 };
 use lawn_toolkit::base::{
     geometry::{Point, Rect, Size},
     region::Region,
 };
-use std::{cell::Cell, fs::File, os::unix::fs::FileExt, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    fs::File,
+    os::unix::fs::FileExt,
+    rc::Rc,
+};
 
 #[allow(unsafe_code)]
 fn buffer(size: Size, byte: u8) -> (Rc<dyn SurfaceBuffer>, File) {
@@ -180,6 +186,176 @@ fn creation_failure_releases_then_recovers_and_update_failure_recreates() {
     assert_eq!(renderer.creates.len(), 3);
     assert_eq!(renderer.updates.len(), 1);
     assert!(c.buffer().is_released());
+}
+
+#[test]
+fn clean_mapped_surfaces_skip_upload_visibility_but_dirty_work_is_unchanged() {
+    const CLEAN_COUNT: usize = 32;
+    let scene = Scene::default();
+    scene.set_size(Size::new(256, 16));
+    let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+    let size = Size::new(4, 4);
+    let mut renderer = UploadRecorder::default();
+    let mut surfaces = Vec::new();
+
+    // Actual mapped SHM surfaces, each with its own guarded memfd and copy
+    // lifetime. The first pass consumes all applied texture transactions.
+    for i in 0..=CLEAN_COUNT {
+        let id = tree.create_surface();
+        tree.set_surface_position(id, Point::new((i * 4) as i32, 0));
+        let (shm, _) = buffer(size, i as u8);
+        attach(&mut tree, id, &shm);
+        assert!(tree.is_mapped(id));
+        assert!(tree.effectively_visible(id));
+        assert!(!shm.buffer().is_released());
+        surfaces.push((id, shm));
+    }
+    tree.update_surface_textures(&mut renderer, None);
+    assert_eq!(renderer.creates.len(), CLEAN_COUNT + 1);
+    assert!(renderer.updates.is_empty());
+    assert!(surfaces.iter().all(|(_, shm)| shm.buffer().is_released()));
+
+    let id = surfaces.last().unwrap().0;
+    let selected = tree.surface_node(id).unwrap();
+    let original = surface_node(&tree, id).texture().unwrap();
+    let persistent = Rc::new(RefCell::new(Vec::new()));
+    let force_selected = Rc::new(Cell::new(false));
+    tree.set_extra_visibility(Some(Rc::new({
+        let queries = persistent.clone();
+        let force_selected = force_selected.clone();
+        let selected = selected.clone();
+        move |node: &NodeRef, purpose: VisibilityUse| {
+            if purpose != VisibilityUse::TextureUpload {
+                return false;
+            }
+            queries.borrow_mut().push(node.damage_id());
+            force_selected.get() && node == &selected
+        }
+    })));
+    let optional = RefCell::new(Vec::new());
+    let not_forced = |node: &NodeRef| {
+        optional.borrow_mut().push(node.damage_id());
+        false
+    };
+
+    // 32 clean mapped surfaces and one genuinely dirty applied copy. The
+    // previous global loop queried both predicates for all 33 entries.
+    let (changed, _) = buffer(size, 0xf1);
+    let released = Rc::new(Cell::new(0));
+    changed.buffer().set_release_callback({
+        let released = released.clone();
+        move || released.set(released.get() + 1)
+    });
+    let damage = Rect::new(1, 1, 2, 2);
+    let surface = tree.surface_mut(id).unwrap();
+    surface.attach(Some(&changed), Point::default());
+    surface.damage_buffer(damage);
+    tree.commit(id);
+    assert!(!changed.buffer().is_released());
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(renderer.creates.len(), CLEAN_COUNT + 1);
+    assert_eq!(renderer.updates, [(Region::from(damage), 0xf1)]);
+    assert!(changed.buffer().is_released());
+    assert_eq!(released.get(), 1);
+    let current = surface_node(&tree, id).texture().unwrap();
+    assert!(std::ptr::eq(original.texture(), current.texture()));
+
+    // A completely clean pass needs neither visibility predicate nor a
+    // new upload. Queries are not notifications or release authority.
+    optional.borrow_mut().clear();
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert!(optional.borrow().is_empty());
+    assert!(persistent.borrow().is_empty());
+    assert_eq!(renderer.creates.len(), CLEAN_COUNT + 1);
+    assert_eq!(renderer.updates.len(), 1);
+
+    // A hidden deferred copy is still dirty. It must keep being considered
+    // until actual extra visibility (for example a capture) forces it.
+    tree.set_hidden(id, true);
+    let (hidden, _) = buffer(size, 0xa7);
+    attach(&mut tree, id, &hidden);
+    assert!(tree.can_defer_texture_upload(id));
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(renderer.updates.len(), 1);
+    assert!(!hidden.buffer().is_released());
+
+    optional.borrow_mut().clear();
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(
+        &mut renderer,
+        Some(&|node| {
+            optional.borrow_mut().push(node.damage_id());
+            node == &selected
+        }),
+    );
+    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
+    // Existing explicit-visibility short circuit is preserved.
+    assert!(persistent.borrow().is_empty());
+    assert_eq!(renderer.updates.len(), 2);
+    assert_eq!(
+        renderer.updates.last(),
+        Some(&(Region::from(Rect::from(size)), 0xa7))
+    );
+    assert!(hidden.buffer().is_released());
+
+    // The installed (persistent) visibility owner may also make a hidden
+    // deferred transaction necessary at a later query, as capture does.
+    let (persistent_hidden, _) = buffer(size, 0x3d);
+    attach(&mut tree, id, &persistent_hidden);
+    assert!(tree.can_defer_texture_upload(id));
+    optional.borrow_mut().clear();
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(renderer.updates.len(), 2);
+    assert!(!persistent_hidden.buffer().is_released());
+
+    force_selected.set(true);
+    optional.borrow_mut().clear();
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(renderer.updates.len(), 3);
+    assert_eq!(
+        renderer.updates.last(),
+        Some(&(Region::from(Rect::from(size)), 0x3d))
+    );
+    assert!(persistent_hidden.buffer().is_released());
+
+    // Even if the installed visibility owner would force this surface,
+    // its now-clean texture has no applied upload left to query.
+    optional.borrow_mut().clear();
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert!(optional.borrow().is_empty());
+    assert!(persistent.borrow().is_empty());
+    assert_eq!(renderer.updates.len(), 3);
+    force_selected.set(false);
+
+    // Null attachment is an actual dirty Clear, not a clean texture.
+    tree.surface_mut(id).unwrap().attach(None, Point::default());
+    tree.commit(id);
+    optional.borrow_mut().clear();
+    persistent.borrow_mut().clear();
+    tree.update_surface_textures(&mut renderer, Some(&not_forced));
+    assert_eq!(optional.borrow().as_slice(), &[selected.damage_id()]);
+    assert_eq!(persistent.borrow().as_slice(), &[selected.damage_id()]);
+    assert!(surface_node(&tree, id).texture().is_none());
+    assert_eq!(renderer.creates.len(), CLEAN_COUNT + 1);
+    assert_eq!(renderer.updates.len(), 3);
+    for (id, _) in surfaces.iter().take(CLEAN_COUNT) {
+        assert!(tree.is_mapped(*id));
+        assert!(surface_node(&tree, *id).texture().is_some());
+    }
 }
 
 #[test]

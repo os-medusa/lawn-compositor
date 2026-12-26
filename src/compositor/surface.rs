@@ -1308,10 +1308,16 @@ impl Surface {
                     .contains_rect(Rect::from_origin_size(Point::default(), size)))
     }
 
+    /// The same applied dirty bit consumed by begin_texture_update.
+    /// Hidden deferred copies and null attachments also retain this debt.
+    pub(super) fn texture_update_pending(&self) -> bool {
+        self.texture_dirty
+    }
+
     /// Original canDeferTextureUpload's buffer-only conditions. The actual
     /// scene node mapping/visibility is evaluated by the owning hierarchy.
     pub(super) fn can_defer_copy(&self) -> bool {
-        self.texture_dirty
+        self.texture_update_pending()
             && self.upload_buffer.as_ref().is_some_and(|buffer| {
                 !buffer.buffer().retains_client_storage()
                     && buffer.buffer().attach_count() == 1
