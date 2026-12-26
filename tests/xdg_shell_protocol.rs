@@ -7043,3 +7043,208 @@ fn native_dock_tasks_use_existing_handles_and_retire_on_sleep_or_protection() {
     client.join().unwrap();
     reg.shutdown();
 }
+
+#[test]
+fn native_dock_edge_authority_ends_with_host_or_committed_edge() {
+    use lawn_compositor::{
+        compositor::output::Output,
+        session::{session_controller::SessionController, session_state::SessionState},
+        wayland::protocols::{
+            foreign_toplevel_list::create_foreign_toplevel_list_with_tasks,
+            layer_shell::create_layer_shell_global,
+        },
+    };
+    use std::sync::{Arc, Mutex};
+    let f = Fixture::with_scene(true);
+    create_layer_shell_global(&f.server, &f.manager).unwrap();
+    let outputs = f.server.with_state(|s| s.outputs.clone()).unwrap();
+    let mut metrics = Output {
+        pixel_size: Size::new(1280, 800),
+        logical_extent: Size::new(1280, 800),
+        refresh_milli_hz: 60000,
+        ..Default::default()
+    };
+    let output = outputs.create(&f.server.handle(), metrics.clone(), f.main.event_loop());
+    let (s, peer) = UnixStream::pair().unwrap();
+    let native = f.server.insert_client(s).unwrap();
+    let granted = Arc::new(Mutex::new(native.id()));
+    let (_, reg) = create_foreign_toplevel_list_with_tasks(
+        &f.server,
+        &f.manager,
+        Arc::new(|_| false),
+        Some(Arc::new(move |c| *granted.lock().unwrap() == c.id())),
+    )
+    .unwrap();
+    let session = SessionController::new(None, None, SessionState::Active);
+    session.set_seat_active(true);
+    reg.observe_session(session.clone());
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let layer_shell: task_layer_shell::ZwlrLayerShellV1 =
+            c.globals.bind(&c.q.handle(), 1..=1, ()).unwrap();
+        let output: wl_output::WlOutput = c.globals.bind(&c.q.handle(), 4..=4, ()).unwrap();
+        let manager: task_manager::LawnToplevelTaskManagerV1 =
+            c.globals.bind(&c.q.handle(), 2..=2, ()).unwrap();
+        let surface = c.co.create_surface(&c.q.handle(), ());
+        let layer = layer_shell.get_layer_surface(
+            &surface,
+            Some(&output),
+            task_layer_shell::Layer::Top,
+            "dock-edge-lifetime".into(),
+            &c.q.handle(),
+            (),
+        );
+        let bottom =
+            task_layer::Anchor::Bottom | task_layer::Anchor::Left | task_layer::Anchor::Right;
+        // Deliberately leave a regular strut in this Wayland generation. Once
+        // delegated, revocation must never restore it implicitly.
+        layer.set_size(0, 80);
+        layer.set_anchor(bottom);
+        layer.set_exclusive_zone(12);
+        surface.commit();
+        fn attach_configured(
+            c: &mut Client,
+            layer: &task_layer::ZwlrLayerSurfaceV1,
+            surface: &wayland_client::protocol::wl_surface::WlSurface,
+            expected_width: u32,
+        ) -> wayland_client::protocol::wl_buffer::WlBuffer {
+            c.sync();
+            let (serial, width, height) = c
+                .state
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::TaskLayerConfig(serial, w, h) => Some((*serial, *w, *h)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!((width, height), (expected_width, 80));
+            layer.ack_configure(serial);
+            let buffer = c.buffer(width as i32, height as i32);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            c.sync();
+            buffer
+        }
+        let _original = attach_configured(&mut c, &layer, &surface, 1280);
+        c.checkpoint(&tx, &permit);
+        manager.set_edge_policy(&surface, 0, 48, 80, 1);
+        c.checkpoint(&tx, &permit);
+        let _resized = attach_configured(&mut c, &layer, &surface, 500);
+        c.checkpoint(&tx, &permit);
+        // The new actual host needs a fresh admission, not the old grant.
+        manager.set_edge_policy(&surface, 0, 48, 80, 1);
+        c.checkpoint(&tx, &permit);
+        layer.set_anchor(
+            task_layer::Anchor::Top | task_layer::Anchor::Left | task_layer::Anchor::Right,
+        );
+        surface.commit();
+        c.checkpoint(&tx, &permit);
+        layer.set_anchor(bottom);
+        surface.commit();
+        c.checkpoint(&tx, &permit);
+        manager.set_edge_policy(&surface, 0, 48, 80, 1);
+        c.checkpoint(&tx, &permit);
+        assert!(
+            c.state.events.contains(&Event::TaskAvailable(0)) || {
+                c.sync();
+                c.state.events.contains(&Event::TaskAvailable(0))
+            }
+        );
+        manager.set_edge_policy(&surface, 0, 36, 80, 1);
+        c.checkpoint(&tx, &permit);
+        // Returning to active also doesn't revive either prior request.
+        c.checkpoint(&tx, &permit);
+        manager.set_edge_policy(&surface, 0, 48, 80, 1);
+        c.checkpoint(&tx, &permit);
+        // Explicit null-buffer reset really does begin a new Wayland mapping,
+        // unlike a compositor-side host withdrawal for an oversized buffer.
+        surface.attach(None, 0, 0);
+        surface.commit();
+        c.checkpoint(&tx, &permit);
+        layer.set_size(0, 80);
+        layer.set_anchor(bottom);
+        layer.set_exclusive_zone(12);
+        surface.commit();
+        let _new = attach_configured(&mut c, &layer, &surface, 500);
+        c.checkpoint(&tx, &permit);
+        manager.set_edge_policy(&surface, 0, 48, 80, 1);
+        c.checkpoint(&tx, &permit);
+        // Removed output's old surface cannot regain an edge, even on the
+        // still-authorized supervised connection.
+        manager.set_edge_policy(&surface, 0, 48, 80, 1);
+        c.checkpoint(&tx, &permit);
+        manager.destroy();
+        layer.destroy();
+        surface.destroy();
+        c.sync();
+        tx.send(()).unwrap();
+    });
+    let work = |width, height| assert_eq!(f.manager.work_area(), Rect::new(0, 0, width, height));
+    f.recv(&rx);
+    let original = f.only();
+    work(1280, 788);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(1280, 752);
+    metrics.pixel_size = Size::new(500, 800);
+    metrics.logical_extent = Size::new(500, 800);
+    assert!(outputs.update(&f.server, output, metrics));
+    f.dispatcher
+        .mutate(|t| f.manager.set_output_bounds(t, Rect::new(0, 0, 500, 800)))
+        .unwrap();
+    assert!(f.manager.windows().is_empty());
+    assert!(original.is_retired());
+    work(500, 800);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    let remapped = f.only();
+    assert_ne!(remapped.id(), original.id());
+    work(500, 800);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 752);
+    for _ in 0..2 {
+        go.send(()).unwrap();
+        f.recv(&rx);
+        assert_eq!(f.only().id(), remapped.id());
+        work(500, 800);
+    }
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 752);
+    session.set_sleeping(true);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 800);
+    session.set_sleeping(false);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 800);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 752);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    work(500, 800);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 788);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    work(500, 752);
+    assert!(outputs.remove(&f.server.handle(), output).unwrap());
+    go.send(()).unwrap();
+    f.recv(&rx);
+    assert!(f.manager.windows().is_empty());
+    work(500, 800);
+    go.send(()).unwrap();
+    f.recv(&rx);
+    client.join().unwrap();
+    f.drain();
+    reg.shutdown();
+}

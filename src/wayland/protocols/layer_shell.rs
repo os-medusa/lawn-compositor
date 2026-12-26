@@ -451,14 +451,21 @@ impl LayerSurface {
         if self.edge_owner.borrow().as_ref() != Some(owner) {
             return;
         }
-        self.edge_owner.take();
-        self.edge_policy.set(None);
+        self.retire_edge_policy();
         let weak = self.registry.clone();
         self.dispatcher.mutate_when_idle(move |t| {
             if let Some(registry) = weak.upgrade() {
                 registry.reflow(t);
             }
         });
+    }
+    fn retire_edge_policy(&self) {
+        // The grant belongs to this live WM host and eligible committed edge,
+        // not merely to the longer-lived Wayland role. Keep delegation sticky
+        // until the client resets the role's mapping; an old ordinary strut
+        // must not take over when privileged authority has been withdrawn.
+        self.edge_owner.take();
+        self.edge_policy.set(None);
     }
     /// Read-only diagnostic identity from the same gate as privileged shell
     /// protocols. Never infer identity from namespace, application ID, or PID.
@@ -596,6 +603,7 @@ impl LayerSurface {
             || bounds.is_empty()
         {
             if self.host.window().is_some() {
+                self.retire_edge_policy();
                 self.host.unmap_layer_host(t);
             }
             return;
@@ -651,9 +659,7 @@ impl LayerSurface {
         manager.dock_layout().set_native_policy(t, &window, policy);
     }
     fn release_mapping(&self, t: &mut SurfaceHierarchy) {
-        self.delegated_this_mapping.set(false);
-        self.edge_policy.set(None);
-        self.edge_owner.take();
+        self.retire_edge_policy();
         self.status_host_invalidated.emit(());
         self.host.unmap_layer_host(t);
         if let Some((registry, root)) = self.registry.upgrade().zip(self.root.get()) {
@@ -720,6 +726,7 @@ impl SurfaceObserver for LayerSurface {
         if commit.reset {
             self.initialized.set(false);
             self.mapped.set(false);
+            self.delegated_this_mapping.set(false);
             self.release_mapping(t);
         } else {
             self.initialized.set(true);
@@ -727,6 +734,13 @@ impl SurfaceObserver for LayerSurface {
         }
         self.committed_generation.set(commit.generation);
         self.spec.set(commit.spec);
+        if self
+            .edge_policy
+            .get()
+            .is_some_and(|p| self.edge() != Some(p.edge))
+        {
+            self.retire_edge_policy();
+        }
         if let Some(registry) = self.registry.upgrade() {
             registry.reflow(t);
         }
