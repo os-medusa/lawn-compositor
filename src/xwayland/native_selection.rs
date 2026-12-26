@@ -221,7 +221,7 @@ impl SelectionBridge {
                 r.requests.cancel_all();
                 r.exports.cancel_all();
             } else if let Some(save) = &r.save
-                && !save.installing()
+                && !save.installing_for(ctl.source().as_ref())
             {
                 save.finish(false);
             }
@@ -300,10 +300,8 @@ impl SelectionBridge {
                             .set_selection_owner(r.window, selection, x11rb::CURRENT_TIME)
                             .is_ok()
                             && c.flush().is_ok();
-                        if let Some(save) = &r.save
-                            && save.installing()
-                        {
-                            save.finish(owned);
+                        if let Some(save) = &r.save {
+                            save.installation_finished(&source, owned);
                         }
                     },
                 )?;

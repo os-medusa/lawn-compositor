@@ -844,21 +844,27 @@ enum SaveCase {
     SelectiveDuringDiscovery,
     PasswordHint,
     Refused,
+    ReplacedDuringInstall,
+    ReplacedBeforeOwnership,
 }
 fn native_manager_save(case: SaveCase) {
     use lawn_compositor::core::main_loop::MainLoop;
     use lawn_compositor::{
-        clipboard::selection::{SelectionController, create_selection_pipe},
+        clipboard::{
+            selection::{SelectionController, create_selection_pipe},
+            stored_source::StoredSource,
+        },
         xwayland::{
             native_selection::SelectionBridge,
             selection_bridge::{ATOM_NAMES, Atoms, Kind},
         },
     };
-    use std::{collections::BTreeMap, fs::File};
+    use std::{cell::Cell, collections::BTreeMap, fs::File};
     use x11rb::protocol::xfixes;
     let a = Atoms::from_replies([101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
     let (app, mut peer) = UnixStream::pair().unwrap();
     let (sent, wait) = mpsc::channel();
+    let (replace_now, replace_wait) = mpsc::channel();
     let (close, keep) = mpsc::channel();
     let server = thread::spawn(move || {
         begin(&mut peer);
@@ -872,6 +878,8 @@ fn native_manager_save(case: SaveCase) {
         names.insert(b"x-kde-passwordManagerHint".to_vec(), 205);
         names.insert(b"application/other-format".to_vec(), 206);
         let mut held_discovery = None;
+        let mut held_export = None;
+        let mut export_delayed = false;
         let mut offered = false;
         let mut require_save = false;
         let mut save_sent = false;
@@ -911,6 +919,15 @@ fn native_manager_save(case: SaveCase) {
                 }
                 INTERN_ATOM_REQUEST => {
                     let name = &r[8..8 + short(&r, 4) as usize];
+                    if name == b"application/native-replacement"
+                        && let Some(held) = held_export.take()
+                    {
+                        // If the broken implementation leaves the obsolete
+                        // save pending, release its delayed reply in FIFO
+                        // order so the unrelated ownership claim can expose
+                        // the false-success acknowledgement deterministically.
+                        write_msg(&mut peer, reply(held, 1));
+                    }
                     let mut fresh = 300 + names.len() as u32;
                     let atom = *names.entry(name.into()).or_insert_with(|| {
                         fresh += 1;
@@ -928,7 +945,21 @@ fn native_manager_save(case: SaveCase) {
                     );
                 }
                 GET_INPUT_FOCUS_REQUEST => {
-                    if case == SaveCase::SelectiveDuringDiscovery && require_save && !save_sent {
+                    if case == SaveCase::ReplacedBeforeOwnership
+                        && save_sent
+                        && asked_for_data
+                        && !export_delayed
+                    {
+                        // The save's source is installed, but its actual X
+                        // ownership barrier has not completed. Replace the
+                        // selection on the real compositor-side controller.
+                        held_export = Some(seq);
+                        export_delayed = true;
+                        replace_now.send(()).unwrap();
+                    } else if case == SaveCase::SelectiveDuringDiscovery
+                        && require_save
+                        && !save_sent
+                    {
                         // The owner asks us to persist a subset while its TARGETS
                         // are resolving. Hold the import barrier until we see the
                         // manager's property read, then reply in X request order.
@@ -1095,7 +1126,10 @@ fn native_manager_save(case: SaveCase) {
                     } else {
                         assert!(matches!(
                             case,
-                            SaveCase::Success | SaveCase::SelectiveDuringDiscovery
+                            SaveCase::Success
+                                | SaveCase::SelectiveDuringDiscovery
+                                | SaveCase::ReplacedDuringInstall
+                                | SaveCase::ReplacedBeforeOwnership
                         ));
                         make(a.utf8, 8, b"persisted UTF-8".to_vec());
                     }
@@ -1145,6 +1179,27 @@ fn native_manager_save(case: SaveCase) {
     let main_loop = MainLoop::new().unwrap();
     let ev = main_loop.event_loop().clone();
     let ctl = SelectionController::new();
+    let replacement = StoredSource::new();
+    let replacement_source = replacement.data_source();
+    replacement_source.offer(b"application/native-replacement");
+    replacement.payloads.borrow_mut().insert(
+        b"application/native-replacement".to_vec(),
+        Rc::from(&b"new native selection"[..]),
+    );
+    let _replace_during_install = (case == SaveCase::ReplacedDuringInstall).then(|| {
+        let weak = Rc::downgrade(&ctl);
+        let source = replacement_source.clone();
+        let count = Cell::new(0);
+        ctl.selection_changed.connect(move |_| {
+            count.set(count.get() + 1);
+            // First selection is the imported X proxy. The second is the
+            // saved source. Replace it synchronously during notification:
+            // SelectionController::set_source must return rejected/stale.
+            if count.get() == 2 {
+                assert!(weak.upgrade().unwrap().set_source(Some(source.clone())));
+            }
+        })
+    });
     let bridge = SelectionBridge::new(pump.clone(), ev.clone(), 1, Kind::Clipboard, &ctl);
     let routed = bridge.clone();
     let _driver = lawn_compositor::xwayland::xwm_loop::XwmLoop::attach(
@@ -1165,6 +1220,9 @@ fn native_manager_save(case: SaveCase) {
         }
         pump.connection().flush().unwrap();
         ev.dispatch().unwrap();
+        if case == SaveCase::ReplacedBeforeOwnership && replace_wait.try_recv().is_ok() {
+            assert!(ctl.set_source(Some(replacement_source.clone())));
+        }
         assert!(Instant::now() < deadline, "manager save timeout");
         thread::yield_now();
     }
@@ -1193,6 +1251,28 @@ fn native_manager_save(case: SaveCase) {
             assert_eq!(got, b"persisted UTF-8");
         }
     }
+    if matches!(
+        case,
+        SaveCase::ReplacedDuringInstall | SaveCase::ReplacedBeforeOwnership
+    ) {
+        let current = ctl.source().expect("replacement must remain current");
+        assert!(Rc::ptr_eq(&current, &replacement_source));
+        assert!(!current.supports(b"text/plain"));
+        let (rd, wr) = create_selection_pipe().unwrap();
+        current.send(b"application/native-replacement", wr);
+        let mut got = Vec::new();
+        let mut file = File::from(rd);
+        loop {
+            ev.dispatch().unwrap();
+            match file.read_to_end(&mut got) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(got, b"new native selection");
+    }
     close.send(()).unwrap();
     server.join().unwrap();
 }
@@ -1204,6 +1284,12 @@ fn native_manager_acknowledges_saved_aliases_only_after_selection_ownership() {
 fn native_manager_waits_for_requested_targets_during_owner_discovery() {
     native_manager_save(SaveCase::SelectiveDuringDiscovery);
 }
+#[test]
+fn native_manager_never_acknowledges_replaced_saved_source() {
+    native_manager_save(SaveCase::ReplacedDuringInstall);
+    native_manager_save(SaveCase::ReplacedBeforeOwnership);
+}
+
 #[test]
 fn native_manager_rejects_failed_conversion_and_password_hints() {
     native_manager_save(SaveCase::Refused);

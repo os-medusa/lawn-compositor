@@ -13,7 +13,10 @@ use super::{
     selection_requests::Requestors,
     xwm_replies::ReplyPump,
 };
-use crate::clipboard::{selection::SelectionController, stored_source::StoredSource};
+use crate::clipboard::{
+    selection::{DataSource, SelectionController},
+    stored_source::StoredSource,
+};
 use lawn_toolkit::base::{event_loop::EventLoop, timer::Timer};
 use std::{
     cell::{Cell, RefCell},
@@ -90,11 +93,40 @@ impl SaveManager {
     pub fn pending(&self) -> bool {
         self.save.borrow().is_some()
     }
-    pub fn installing(&self) -> bool {
+    fn is_current(&self, expected: &Rc<Save>) -> bool {
         self.save
             .borrow()
             .as_ref()
-            .is_some_and(|s| s.installing.get())
+            .is_some_and(|save| Rc::ptr_eq(save, expected))
+    }
+    fn finish_current(&self, expected: &Rc<Save>, success: bool) {
+        if self.is_current(expected) {
+            self.finish(success);
+        }
+    }
+    /// A manager save is installing only its own exact stored source. An
+    /// unrelated replacement must cancel it, even while X replies are pending.
+    pub fn installing_for(&self, source: Option<&Rc<DataSource>>) -> bool {
+        self.save.borrow().as_ref().is_some_and(|save| {
+            save.installing.get()
+                && source.is_some_and(|source| Rc::ptr_eq(source, &save.stored.data_source()))
+        })
+    }
+    pub fn installation_finished(&self, source: &Rc<DataSource>, owned: bool) {
+        let Some(save) = self.save.borrow().clone() else {
+            return;
+        };
+        if !save.installing.get() || !Rc::ptr_eq(source, &save.stored.data_source()) {
+            return;
+        }
+        let current = self.ctl.upgrade().is_some_and(|ctl| {
+            !ctl.is_isolated()
+                && source.alive()
+                && ctl
+                    .source()
+                    .is_some_and(|current| Rc::ptr_eq(&current, source))
+        });
+        self.finish_current(&save, owned && current);
     }
     pub fn finish(&self, success: bool) {
         let saved = self.save.borrow_mut().take();
@@ -143,12 +175,6 @@ impl SaveManager {
         } else if r.target == self.atoms.save_targets && !self.pending() {
             let timeout = Timer::new(&self.ev);
             timeout.set_single_shot(true);
-            let weak = Rc::downgrade(self);
-            timeout.on_timeout(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.finish(false);
-                }
-            });
             let save = Rc::new(Save {
                 request: r,
                 source: Default::default(),
@@ -162,6 +188,13 @@ impl SaveManager {
                 installing: Cell::new(false),
                 received: Cell::new(false),
                 timeout,
+            });
+            let weak = Rc::downgrade(self);
+            let pending = Rc::downgrade(&save);
+            save.timeout.on_timeout(move |_| {
+                if let (Some(this), Some(expected)) = (weak.upgrade(), pending.upgrade()) {
+                    this.finish_current(&expected, false);
+                }
             });
             *self.save.borrow_mut() = Some(save.clone());
             if save.timeout.start_with(TIMEOUT).is_err() {
@@ -255,7 +288,12 @@ impl SaveManager {
                 return;
             }
             save.installing.set(true);
-            ctl.set_source(Some(save.stored.data_source()));
+            // Selection cancellation/notification can synchronously replace
+            // the source or isolate the controller. Its return value proves
+            // this source still owns the installation transaction.
+            if !ctl.set_source(Some(save.stored.data_source())) {
+                self.finish_current(&save, false);
+            }
             return;
         }
         let Some(target) = source.target(&formats[index]) else {
@@ -270,12 +308,16 @@ impl SaveManager {
         };
         let fd = Rc::new(r);
         let weak = Rc::downgrade(self);
+        let pending = Rc::downgrade(&save);
         let watch = FdWatch::new(
             self.ev.clone(),
             fd.clone(),
             libc::EPOLLIN as u32,
             Rc::new(move || {
-                if let Some(this) = weak.upgrade() {
+                if let (Some(this), Some(expected)) = (weak.upgrade(), pending.upgrade())
+                    && this.is_current(&expected)
+                    && expected.index.get() == index
+                {
                     this.read_save();
                 }
             }),
@@ -287,21 +329,17 @@ impl SaveManager {
         *save.reader.borrow_mut() = Some(ReadFd { _watch: watch, fd });
         save.received.set(false);
         let weak = Rc::downgrade(self);
-        let same = source.clone();
+        let pending = Rc::downgrade(&save);
         let _ = self.requests.receive(
             target,
             w,
             source.generation(),
             Some(Box::new(move |success| {
-                if let Some(this) = weak.upgrade()
-                    && let Some(s) = &*this.save.borrow()
-                    && s.index.get() == index
-                    && s.source
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|p| Rc::ptr_eq(p, &same))
+                if let (Some(this), Some(expected)) = (weak.upgrade(), pending.upgrade())
+                    && this.is_current(&expected)
+                    && expected.index.get() == index
                 {
-                    s.received.set(success);
+                    expected.received.set(success);
                 }
             })),
             0,
