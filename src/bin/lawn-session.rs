@@ -3,6 +3,7 @@
 //! Display-manager entry point for the native Lawn desktop. Never falls back
 //! to headless or acquires privilege. A ready-fd handshake precedes publishing
 //! the Wayland activation environment to the session's own D-Bus.
+use lawn_compositor::display::vrr_output_selection::VrrOutputSelection;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
@@ -36,11 +37,14 @@ impl SessionRenderer {
 }
 
 /// The launcher owns the socket, readiness fd and activation environment.
-/// Only these two typed choices can cross either re-exec into the compositor.
+/// Only these typed choices can cross either re-exec into the compositor.
+/// The VRR selection is the same exact persistent-key type as the native
+/// compositor; it grants no KMS capability or session authority.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SessionOptions {
     renderer: SessionRenderer,
     drm_device: Option<PathBuf>,
+    vrr_outputs: VrrOutputSelection,
 }
 #[derive(Debug, Eq, PartialEq)]
 enum LauncherAction {
@@ -79,20 +83,21 @@ fn parse_launcher_args(args: impl IntoIterator<Item = OsString>) -> io::Result<L
     }
     let mut renderer = None;
     let mut drm_device = None;
+    let mut vrr_keys = Vec::new();
     while let Some(arg) = args.next() {
         let arg = arg
             .to_str()
             .ok_or_else(|| invalid_option("invalid launcher argument encoding"))?;
         let (option, value) = match arg.split_once('=') {
             Some((option, value)) => (option, OsString::from(value)),
-            None if matches!(arg, "--renderer" | "--drm-device") => (
+            None if matches!(arg, "--renderer" | "--drm-device" | "--vrr-output") => (
                 arg,
                 args.next()
                     .ok_or_else(|| invalid_option("missing launcher option value"))?,
             ),
             _ => {
                 return Err(invalid_option(
-                    "unsupported launcher option; only renderer and primary DRM device are configurable",
+                    "unsupported launcher option; only renderer, primary DRM device and exact VRR output keys are configurable",
                 ));
             }
         };
@@ -112,12 +117,13 @@ fn parse_launcher_args(args: impl IntoIterator<Item = OsString>) -> io::Result<L
                     invalid_option("DRM device must be a primary /dev/dri/cardN node")
                 })?);
             }
+            "--vrr-output" => vrr_keys.push(value.to_owned()),
             "--renderer" | "--drm-device" => {
                 return Err(invalid_option("duplicate launcher option"));
             }
             _ => {
                 return Err(invalid_option(
-                    "unsupported launcher option; only renderer and primary DRM device are configurable",
+                    "unsupported launcher option; only renderer, primary DRM device and exact VRR output keys are configurable",
                 ));
             }
         }
@@ -125,6 +131,7 @@ fn parse_launcher_args(args: impl IntoIterator<Item = OsString>) -> io::Result<L
     Ok(LauncherAction::Launch(SessionOptions {
         renderer: renderer.unwrap_or_default(),
         drm_device,
+        vrr_outputs: VrrOutputSelection::from_keys(&vrr_keys).map_err(invalid_option)?,
     }))
 }
 impl SessionOptions {
@@ -134,6 +141,13 @@ impl SessionOptions {
         if let Some(device) = &self.drm_device {
             let mut arg = OsString::from("--drm-device=");
             arg.push(device);
+            args.push(arg);
+        }
+        // Each exact validated key stays one argv value, including across
+        // dbus-run-session. No user string becomes another option or shell.
+        for key in self.vrr_outputs.keys() {
+            let mut arg = OsString::from("--vrr-output=");
+            arg.push(key);
             args.push(arg);
         }
         args
@@ -611,7 +625,12 @@ fn main() -> ExitCode {
     match parse_launcher_args(std::env::args_os().skip(1)) {
         Ok(LauncherAction::Help) => {
             println!("lawn-session — display-manager entry for the native Lawn Wayland desktop");
-            println!("Usage: lawn-session [--renderer=gles|vulkan] [--drm-device=/dev/dri/cardN]");
+            println!(
+                "Usage: lawn-session [--renderer=gles|vulkan] [--drm-device=/dev/dri/cardN] [--vrr-output=<persistent-display-key>]..."
+            );
+            println!(
+                "Fixed refresh is the default; --vrr-output is repeatable and experimental for selected physical monitors."
+            );
             println!(
                 "EGL/GLES is the default. Vulkan is experimental; only ordinary native sessions are supported."
             );
@@ -652,6 +671,7 @@ mod tests {
         let expected = LauncherAction::Launch(SessionOptions {
             renderer: SessionRenderer::Vulkan,
             drm_device: Some(PathBuf::from("/dev/dri/card12")),
+            ..Default::default()
         });
         assert_eq!(
             parse(&["--renderer=vulkan", "--drm-device=/dev/dri/card12"]).unwrap(),
@@ -668,7 +688,7 @@ mod tests {
         assert!(SessionOptions::default().validate_renderer().is_ok());
         let options = SessionOptions {
             renderer: SessionRenderer::Vulkan,
-            drm_device: None,
+            ..Default::default()
         };
         assert_eq!(
             options.validate_renderer().is_ok(),
@@ -737,6 +757,122 @@ mod tests {
         for value in ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card123"] {
             assert!(parse(&["--drm-device", value]).is_ok(), "{value}");
         }
+    }
+
+    #[test]
+    fn exact_persistent_vrr_keys_reach_compositor_through_both_launcher_routes() {
+        use lawn_compositor::core::compositor_options::CompositorOptions;
+        use std::os::unix::ffi::OsStringExt;
+
+        let edid = format!("edid:{}", "a".repeat(64));
+        let port = "port:/sys/devices/pci0000:00/0000:00:02.0/eDP-1";
+        // The shared key validator accepts a literal port identity with
+        // punctuation. That string must remain a single data argument,
+        // never gain another command/option meaning; unknown keys match
+        // no native physical output in the compositor.
+        let literal = "port:/sys/devices/mock/DP-1;--login";
+        let equals = format!("--vrr-output={edid}");
+        let LauncherAction::Launch(options) = parse(&[
+            "--renderer=gles",
+            "--drm-device",
+            "/dev/dri/card2",
+            "--vrr-output",
+            port,
+            &equals,
+            "--vrr-output",
+            literal,
+            "--vrr-output",
+            port,
+        ])
+        .unwrap() else {
+            panic!("expected native launch options");
+        };
+        let expected =
+            VrrOutputSelection::from_keys(&[edid.clone(), port.to_owned(), literal.to_owned()])
+                .unwrap();
+        assert_eq!(options.vrr_outputs, expected);
+        let typed = options.arguments();
+        assert_eq!(
+            typed,
+            [
+                "--renderer=gles".to_owned(),
+                "--drm-device=/dev/dri/card2".to_owned(),
+                format!("--vrr-output={edid}"),
+                format!("--vrr-output={literal}"),
+                format!("--vrr-output={port}"),
+            ]
+            .map(OsString::from)
+        );
+        let launcher = Path::new("/usr/bin/lawn-session");
+        let existing = launcher_reexec(
+            launcher,
+            &options,
+            Some("unix:path=/run/user/1000/bus".into()),
+        );
+        let private = launcher_reexec(launcher, &options, None);
+        assert_eq!(existing.get_program(), launcher);
+        assert_eq!(private.get_program(), "/usr/bin/dbus-run-session");
+        assert_eq!(values(&existing), typed);
+        let mut private_expected = vec![OsString::from("--"), launcher.as_os_str().to_owned()];
+        private_expected.extend(typed.clone());
+        assert_eq!(values(&private), private_expected);
+        assert_eq!(
+            parse_launcher_args(values(&existing)).unwrap(),
+            LauncherAction::Launch(options.clone())
+        );
+        assert_eq!(
+            parse_launcher_args(values(&private).into_iter().skip(2)).unwrap(),
+            LauncherAction::Launch(options.clone())
+        );
+
+        // The actual compositor parser validates the startup descriptor.
+        // Keep the same isolated ready-pipe owner alive without launching
+        // either process or touching a real session.
+        let (_read, write) = supervisor::ready_pipe().unwrap();
+        let ready_fd = write.as_raw_fd();
+        assert!(ready_fd >= 3);
+        let child = compositor_command(
+            Path::new("/usr/bin"),
+            Path::new("/run/user/1000"),
+            ready_fd,
+            &options,
+        );
+        assert_eq!(child.get_program(), "/usr/bin/lawn-compositor");
+        let child_args = values(&child);
+        assert_eq!(&child_args[..typed.len()], typed.as_slice());
+        let mut argv = vec!["lawn-compositor".to_owned()];
+        argv.extend(child_args.into_iter().map(|arg| arg.into_string().unwrap()));
+        let parsed = CompositorOptions::parse(&argv, true).expect("actual compositor parser");
+        assert_eq!(parsed.vrr_outputs, expected);
+        assert!(!parsed.login && !parsed.no_drm);
+        assert_eq!(parsed.ready_fd, ready_fd);
+        assert!(SessionOptions::default().vrr_outputs.is_empty());
+        assert_eq!(
+            SessionOptions::default().arguments(),
+            [OsString::from("--renderer=gles")]
+        );
+
+        for args in [
+            vec!["--vrr-output"],
+            vec!["--vrr-output="],
+            vec!["--vrr-output", "all"],
+            vec!["--vrr-output", "auto"],
+            vec!["--vrr-output", "DP-1"],
+            vec!["--vrr-output", "output-session-id"],
+            vec!["--vrr-output", "port:/sys/devices/*"],
+            vec!["--vrr-output", "--login"],
+            vec!["--vrr-output", port, "--ready-fd=1"],
+            vec!["--help", "--vrr-output", port],
+        ] {
+            assert!(parse(&args).is_err(), "unexpectedly accepted {args:?}");
+        }
+        assert!(
+            parse_launcher_args([
+                OsString::from("--vrr-output"),
+                OsString::from_vec(b"port:mock/\xff".to_vec())
+            ])
+            .is_err()
+        );
     }
 
     #[test]

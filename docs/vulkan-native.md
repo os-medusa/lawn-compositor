@@ -79,8 +79,11 @@ mocked KMS test into a physical-native success claim.
 
 This first experimental native route is SDR only. Native HDR and multi-GPU
 foreign scanout are not admitted. Fixed refresh follows the source output
-timing; variable-refresh (VRR) enablement is not implemented in the retained
-Cutefish source or the port and must not be treated as physically qualified. Any unsupported scene operation returns a
+timing. Experimental per-output VRR is an explicit opt-in through the
+same native DRM frame owner for both renderers; see
+[hardware qualification](hardware-qualification.md) for actual cadence,
+flicker and return-to-fixed tests. Software evidence is not physical VRR
+qualification. Any unsupported scene operation returns a
 real render failure rather than silently showing a partial frame. Private
 capture is gated by the existing authorization and topology epochs, rechecked
 after the exact private GPU proof, and does not advertise a client DMA-BUF
