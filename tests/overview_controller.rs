@@ -766,6 +766,85 @@ fn removing_and_returning_real_virtual_output_reflows_scene() {
         );
     }
     assert!(RectF::from(secondary).contains_rect(f.place(&b)));
+
+    // A real layer reservation changes on the secondary output while
+    // Overview is already shown. The first output's logical layout must
+    // remain identical; all four current edges constrain the second.
+    let stable_window = f.place(&a);
+    let old_secondary = f.place(&b);
+    let bar_geometry = |index: usize| {
+        let bar = &o.bars()[index];
+        (
+            bar.output,
+            bar.bounds,
+            bar.desks.iter().map(|desk| desk.bounds).collect::<Vec<_>>(),
+            bar.new_desk,
+        )
+    };
+    let stable_bar = bar_geometry(0);
+    let old_secondary_bar = bar_geometry(1);
+    let side_panel_zones = [
+        zones[0],
+        Margins {
+            top: 170,
+            right: 340,
+            bottom: 400,
+            left: 260,
+        },
+    ];
+    let current_zones: std::collections::BTreeMap<_, _> = outputs
+        .iter()
+        .zip(side_panel_zones)
+        .map(|(o, z)| (o.name.clone(), z))
+        .collect();
+    // Hold an established window drag on the unaffected output.
+    let grab = stable_window.center();
+    f.point(grab);
+    f.button(true);
+    f.point(PointF::new(grab.x + 20., grab.y));
+    assert_ne!(f.edit(|t| o.hit_test(t, grab).kind), Kind::Item);
+    f.edit(|t| f.m.set_layer_zones(t, current_zones.clone()));
+    assert_eq!(o.state(), State::Shown);
+    assert_ne!(f.edit(|t| o.hit_test(t, grab).kind), Kind::Item);
+    f.point(grab);
+    f.button(false);
+    assert_eq!(o.state(), State::Shown);
+    assert_eq!(f.place(&a), stable_window);
+    assert_eq!(bar_geometry(0), stable_bar);
+    assert_ne!(f.place(&b), old_secondary);
+    assert_ne!(bar_geometry(1), old_secondary_bar);
+    let current_area = secondary.adjusted(260, 170, -340, -400);
+    assert_eq!(f.m.output_areas()[1].work_area, current_area);
+    let changed_bar = &o.bars()[1];
+    assert_eq!(changed_bar.bounds.x(), f64::from(current_area.x()));
+    assert_eq!(changed_bar.bounds.y(), f64::from(current_area.y()));
+    assert_eq!(changed_bar.bounds.width(), f64::from(current_area.width()));
+    assert!(RectF::from(current_area).contains_rect(changed_bar.bounds));
+    for desk in &changed_bar.desks {
+        assert!(changed_bar.bounds.contains_rect(desk.bounds));
+    }
+    assert!(changed_bar.bounds.contains_rect(changed_bar.new_desk));
+    assert!(RectF::from(current_area).contains_rect(f.place(&b)));
+    assert!(f.place(&b).top() >= changed_bar.bounds.bottom());
+
+    // An exclusive-zone notification with no effective current output
+    // area change must not restart or even rewrite the Overview layout.
+    let revisions =
+        || [o.node(), o.desk_bar()].map(|node| node.unwrap().with(|v| v.revision()).unwrap());
+    let before = revisions();
+    let mut no_effect = current_zones;
+    no_effect.insert(
+        "unpublished-output".into(),
+        Margins {
+            left: 90,
+            ..Default::default()
+        },
+    );
+    f.edit(|t| f.m.set_layer_zones(t, no_effect));
+    assert_eq!(revisions(), before);
+    assert_eq!(f.place(&a), stable_window);
+    assert_eq!(bar_geometry(0), stable_bar);
+
     let mut both = display.applied().unwrap();
     let mut one = both.clone();
     one.revision += 1;

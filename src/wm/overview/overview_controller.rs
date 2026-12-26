@@ -23,7 +23,7 @@ use crate::{
         stacking::{StackingLayer as Layer, layer_for},
         types::center_pixel,
         window::{Window, WindowHost},
-        window_manager::WindowManager,
+        window_manager::{OutputArea, WindowManager},
         window_manager_observer::WindowManagerObserver,
     },
 };
@@ -102,6 +102,8 @@ struct Model {
     walls: RefCell<Vec<NodeRef>>,
     items: RefCell<Vec<Item>>,
     bars: RefCell<Vec<bar::Bar>>,
+    layout_outputs: RefCell<Vec<OutputArea>>,
+    work_area_relayout_pending: Cell<bool>,
     faded: RefCell<HashSet<u64>>,
     swipe: Cell<Option<u64>>,
     hovered: Cell<i32>,
@@ -284,18 +286,27 @@ impl OverviewController {
             && !w.bounds().is_empty()
             && (m.desks().belongs_to_active_desk(w) || m.desks().is_visible_on_all_desks(w))
     }
+    /// Same effective work-area fallback for both the bar and the items.
+    fn layout_outputs(m: &WindowManager) -> Vec<OutputArea> {
+        let mut outputs = m.output_areas();
+        for output in &mut outputs {
+            if output.work_area.is_empty() {
+                output.work_area = output.bounds;
+            }
+        }
+        outputs
+    }
     fn build_bars(&self, m: &WindowManager) {
+        self.build_bars_for_outputs(m, &Self::layout_outputs(m));
+    }
+    fn build_bars_for_outputs(&self, m: &WindowManager, outputs: &[OutputArea]) {
         let desks = m.desks();
         let all = desks.desks();
         let add = desks.can_create_desks();
         let count = all.len() as f64;
         let mut bars = Vec::new();
-        for o in m.output_areas() {
-            let work = if o.work_area.is_empty() {
-                o.bounds
-            } else {
-                o.work_area
-            };
+        for o in outputs {
+            let work = o.work_area;
             // A separate panel can stay visible above the overview. Lay the
             // desk bar out inside its reserved work area, not the output edge.
             let top = work.y();
@@ -416,7 +427,8 @@ impl OverviewController {
             .into_iter()
             .filter(|w| self.is_overview_window(t, &m, w))
             .collect();
-        self.build_bars(&m);
+        let outputs = Self::layout_outputs(&m);
+        self.build_bars_for_outputs(&m, &outputs);
         if let (Some(pd), Some(mut p)) = (pd, press) {
             let ix = self
                 .s
@@ -429,7 +441,6 @@ impl OverviewController {
                 p
             }));
         }
-        let outputs = m.output_areas();
         let mut places = HashMap::new();
         for (i, o) in outputs.iter().enumerate() {
             let on: Vec<_> = roots
@@ -441,11 +452,7 @@ impl OverviewController {
                             && m.output_bounds_for_window(Some(w)) == o.bounds)
                 })
                 .collect();
-            let work = if o.work_area.is_empty() {
-                o.bounds
-            } else {
-                o.work_area
-            };
+            let work = o.work_area;
             let top = self
                 .s
                 .bars
@@ -496,6 +503,9 @@ impl OverviewController {
             self.s.press.set((p.hit.index >= 0).then_some(p));
         }
         self.s.items.replace(items);
+        // Publish the exact geometry used by both bar and item layout
+        // before node-change callbacks can request another source update.
+        self.s.layout_outputs.replace(outputs);
         self.update_nodes(t, animate);
     }
     fn update_nodes(&self, t: &Tree, animate: bool) {
@@ -1267,6 +1277,23 @@ impl WindowManagerObserver for OverviewController {
         let Some(m) = self.manager.upgrade() else {
             return;
         };
+        let outputs = Self::layout_outputs(&m);
+        let previous = self.s.layout_outputs.borrow();
+        let same_topology = previous.len() == outputs.len()
+            && previous.iter().zip(&outputs).all(|(a, b)| {
+                a.bounds == b.bounds
+                    && a.name == b.name
+                    && a.scale == b.scale
+                    && a.primary == b.primary
+            });
+        drop(previous);
+        if same_topology {
+            // Display publication can repeat a work-area change already
+            // observed through the exclusive-zone path. This is not a
+            // removed/replaced output and must not cancel a live gesture.
+            self.queue_work_area_relayout(&m);
+            return;
+        }
         self.s.press.set(None);
         self.s.dragged.set(-1);
         self.s.desk_drag.set(None);
@@ -1276,8 +1303,46 @@ impl WindowManagerObserver for OverviewController {
         self.b(|b, v| b.invalidate_previews(v));
         m.overview_pointer_targets_changed(t);
     }
+    fn on_exclusive_zones_changed(&self, _: &mut Tree) {
+        if self.is_active()
+            && self.node().is_some()
+            && let Some(m) = self.manager.upgrade()
+        {
+            self.queue_work_area_relayout(&m);
+        }
+    }
 }
 impl OverviewController {
+    fn queue_work_area_relayout(&self, m: &WindowManager) {
+        if *self.s.layout_outputs.borrow() == Self::layout_outputs(m)
+            || self.s.work_area_relayout_pending.replace(true)
+        {
+            return;
+        }
+        let weak = self.this.clone();
+        // Layer configuration may publish another eligible reservation
+        // from a synchronous observer. Relayout once, after that existing
+        // hierarchy transaction finishes, against the actual final area.
+        m.surface_dispatcher().mutate_when_idle(move |t| {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
+            c.s.work_area_relayout_pending.set(false);
+            if !c.is_active() || c.node().is_none() {
+                return;
+            }
+            let Some(m) = c.manager.upgrade() else {
+                return;
+            };
+            if *c.s.layout_outputs.borrow() == Self::layout_outputs(&m) {
+                return;
+            }
+            // Reuse stable Window/Desk identities and existing geometry;
+            // only a true topology change cancels an established drag.
+            c.rebuild(t, false, false);
+            m.overview_pointer_targets_changed(t);
+        });
+    }
     fn desk_changed(&self, bars_only: bool, animate: bool) {
         if !self.is_active() {
             return;
