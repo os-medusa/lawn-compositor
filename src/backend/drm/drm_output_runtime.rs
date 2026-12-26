@@ -871,10 +871,18 @@ impl DrmOutputRuntime {
             .driver
             .try_borrow_mut()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let retired = driver.retire_for_reprobe(connector_exists, keep_route);
+        let retired = driver.retire_for_reprobe_checked(connector_exists, keep_route);
         drop(driver);
         self.0.service();
-        Ok(retired)
+        if self.0.native_readiness {
+            // Preserve the specific native ownership failure for the
+            // topology/session owner. It must not treat an actual rejected
+            // KMS retirement as an ordinary borrowed/stale route retry.
+            retired.map(|()| true)
+        } else {
+            // Source EGL retry/retention semantics remain unchanged.
+            Ok(retired.is_ok())
+        }
     }
     /// Synchronous logical withdrawal only, safe under an active renderer
     /// or driver borrow. The session owner subsequently disables the actual

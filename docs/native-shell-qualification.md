@@ -1,108 +1,47 @@
-# Release-candidate external shell qualification (software)
+# Separate desktop release-candidate acceptance
 
-Lawn has separately supervised native GPUI Panel and Dock clients. This
-qualification uses their existing actual subprocess fixtures against the
-**candidate compositor SHA**, not just the older compositor revision in the
-client projects' CI. This is an independent software acceptance lane; neither
-embedded replacements nor physical equipment are required.
+The compositor repository's ordinary CI owns the compositor, its locked
+build and source-based behavior tests, isolated Wayland/XWayland clients,
+software Mesa/mock KMS and the staged compositor's virtual-DRM startup with
+an ordinary user and the real Weston SHM client. It does not fetch, pin,
+build or install the separately maintained Panel and Dock applications in
+its VM. A compositor VM PASS is not desktop release qualification.
 
-Run **Lawn RC external shell qualification** (native-shell-e2e.yml) manually on
-`main`. Both matrix jobs must actually execute the listed tests successfully,
-with artifacts tied to the same compositor SHA. The job uses a disposable
-Debian container, locked builds, actual client executables, anonymous private
-Wayland connections, actual seat/scene events, and lavapipe (no host DRM,
-desktop, service bus, or credentials). Explicitly pinned production inputs:
+The supervised connections, layer-shell roles, focused global menu, task
+and bounded status-host protocol contracts remain compositor behavior. Their
+source tests use independent isolated protocol clients and preserve the
+original input/authorization/lifetime semantics. See
+[external-shell-contract.md](external-shell-contract.md). Missing optional
+external applications must not fail compositor startup, or be replaced by
+a duplicate embedded UI to pass tests.
 
-| Client | Production revision | Framework revision | Required tests |
-| --- | --- | --- | --- |
-| Panel | f88f307fd1ea2799f368b933fccc700be277fa67 | 874c104ccbfc2cdab816f8f2e1f47320b2c952ab | 7 (4 normal, 3 actual ignored subprocess modes) |
-| Dock | 7ea0aaed56a070ff68ceda13ca33216fafb4884b | 65c0f0d0b60c8a990d07ce1803e318060ead1ae1 | 5 (4 normal, 1 actual ignored subprocess mode) |
+## Independent desktop RC
 
-Clients use Toolkit 05facb22b33c24c1bb4f5f166d25b420b448a989; the compositor
-retains its separate locked Toolkit 6e6d8d84eb244cd2f2b67abc627f556a378a10b1.
-Do not substitute one for the other. The client project's own prepared GPUI
-native patches and locked dependency graphs are unchanged. Only its
-hash-verified `actual-*-subprocess.patch` is applied to the disposable
-compositor checkout (status bootstrap and idle transport retirement are now
-production code). The exact original `tests.txt` is used, including the native
-role/security regressions. An incompatibility is a failed gate; do not omit
-tests, apply outdated production patches, or silently select an older
-compositor. There are no changes to the normal compositor binaries or
-authentication policy from these fixtures.
+At the assembled desktop release-candidate boundary, choose the actual
+current Panel, Dock and other required component revisions, together with
+the compositor candidate. This is a separate distribution/desktop acceptance
+exercise, not a mandatory compositor CI workflow or a permanent component
+pin maintained by the compositor. Record exact revisions, locked dependency
+identities, build provenance, package hashes and dependency/ownership
+metadata for the selected desktop set. A component's own current test/build
+workflow and its actual GPUI subprocess fixtures remain independently useful;
+run them against the intended compositor with compatible pinned dependencies
+in disposable software environments. Do not borrow evidence from an older
+component version after a dependency or source change.
 
-The default-feature client executables are built in the release profile and
-the fixtures exercise those very binaries. After success, internal
-`native-shell-stage-{panel,dock}-<candidate SHA>` artifacts retain the exact
-qualified executables, source revisions and binary hashes for the guest.
-These are not distro packages or distributable binary releases; client source
-repositories currently lack package recipes, dependency/upgrade/conflict
-metadata and a verified third-party license manifest for distribution.
+Use real packages/executables in a separate desktop software environment
+(no host installation or physical equipment needed). Verify simultaneously
+mapped authoritative buffered Panel and Dock layer windows, source geometry
+and reserved work area, interactive menu/status/task/input round trips,
+revocation/re-admission and orderly process/session teardown. The compositor's
+read-only diagnostics and protocol contracts can corroborate that evidence,
+not grant new privilege or substitute fake application identities. Retain
+separate desktop acceptance logs/hashes and confirm package ownership,
+installation, upgrade and rollback behavior at that boundary. A component
+compatibility failure belongs to the assembled candidate report, without
+blocking independent compositor development or silently weakening a test.
 
-Expected evidence: two artifacts
-`native-shell-{panel,dock}-<candidate SHA>`, each with actual source commits,
-test patch/test-list hashes, Rust versions, executable and lavapipe ICD
-hashes, build logs, the enumerated test identities and successful single-test
-logs for every required test. The Panel checks mapped layer geometry, measured
-live status placement, focused menu and exactly one action, seat revocation
-and re-admission, stop/reap, lease EOF and terminal shutdown; the Dock checks
-actual task windows, input and reserved work area, fresh activation/restore,
-protected window exclusion, stale pointer release rejection, revocation and
-cooperative terminal teardown.
-
-## Repeating the source fixture
-
-Use separate fresh disposable isolated checkouts per client with the exact
-dependency revisions in the workflow, and the packages shown there. The
-non-mutating preflight is also usable in a normal development checkout:
-
-```sh
-export LAWN_COMPOSITOR_REV="$(git rev-parse HEAD)"
-export LAWN_TOOLKIT_CHECKOUT=/path/to/exact-compositor-toolkit
-export LAWN_CLIENT_SOURCE=/path/to/exact-panel-source
-bash ci/native-shell-e2e.sh panel --check-inputs
-# In the disposable root-owned container only:
-export LAWN_DISPOSABLE_E2E_NAMESPACE=1
-export EVIDENCE_DIR=/path/to/empty/results
-export RC_STAGE_DIR=/path/to/empty/internal-client-stage
-bash ci/native-shell-e2e.sh panel
-```
-
-Repeat with the pinned Dock source, `dock`, and its own clean compositor
-checkout and fresh evidence directory. Preflight proves the exact test-only
-patch applies; it is not an executed protocol or GPU test.
-
-## Remaining native session and hardware gates
-
-These two jobs exercise real clients with **headless compositor KMS**, one
-client suite per job, rather than a simultaneous installed desktop on a
-virtual or physical GPU. They complement, not replace, the packaged virtual
-DRM startup qualification. For simultaneous native RC session qualification, run the **Lawn virtual DRM
-session qualification** workflow with the successful main validation run ID and
-the successful `shell_rc_run_id` for that same compositor SHA. It refuses
-non-main, unsuccessful, different-SHA or unrelated workflow artifacts; the
-ordinary automatically triggered VM lane remains unchanged. The guest
-installs the verified compositor stage plus the two exact qualified release
-executables at their root-owned fixed paths, on a disposable virtio-DRM
-desktop with Mesa software Vulkan. It asserts both live supervised connections
-own visible, buffered layer windows simultaneously by using the existing
-read-only WindowDebug1 diagnostic. Actual compositor-child executable paths,
-process identities and stable role-window identities are checked around the
-SHM frame and KMS completion test, followed by socket teardown and process
-reaping. The optional diagnostic role is derived from the live pidfd-backed
-connection authority, not from the client namespace/app ID, and withheld
-during seat loss, lock or sleep.
-
-Require the separate `native-shell-vm-evidence-<candidate SHA>` artifact and
-guest `LAWN_VM_SHELL_PASS` marker. This is an installed-binary VM fixture, not
-installation/upgrade of independently owned distro packages. Interactive
-menu/status/task round trips and reserved work area are covered by the exact
-subprocess fixtures, not a VM click/input injector; interaction on the
-simultaneous guest session, actual external services and distro package
-ownership/upgrade/revert remain separate acceptance work. Never install a second embedded copy of Panel
-or Dock to make this check appear to pass.
-
-Keep this complete-session result distinct from the source fixture artifacts;
-neither claims actual physical DRM/HDR/VRR/monitor/suspend/battery results.
-Complete the software implementation and integration before the physical
-qualification; do not call the resulting RC a stable release until the
-physical gate has passed.
+Complete the software implementation and integration without waiting for
+physical devices. The final physical DRM/HDR/VRR/monitor/suspend/battery
+qualification is separate; do not claim a stable release before the required
+supported physical tests pass. See [hardware-qualification.md](hardware-qualification.md).

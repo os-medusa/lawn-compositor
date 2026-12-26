@@ -30,8 +30,6 @@ test -z "$(git status --porcelain --untracked-files=no)"
 report package-metadata-fixtures python3 packaging/package_metadata.py --self-test
 report package-archive-fixtures python3 ci/verify-vm-archive.py --self-test
 report vm-trace-parser python3 ci/vm-client-trace.py --self-test
-report vm-shell-input-parser python3 ci/verify-vm-shell-input.py --self-test
-report vm-shell-probe-parser python3 ci/vm-shell-probe.py --self-test
 report vm-output-stats-parser python3 ci/vm-output-stats.py --self-test
 report format cargo fmt --check
 report check cargo_run check --locked --all-targets

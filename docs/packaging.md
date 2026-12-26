@@ -139,6 +139,11 @@ system package installation on the user's computer are needed. The VM uses
 a virtual virtio GPU and actual guest libseat/GBM/DRM with an ordinary
 synthetic user, not the headless backend or a mocked KMS device.
 
+This compositor VM intentionally contains no external Panel/Dock packages
+or pinned application builds. The independent assembled desktop RC acceptance
+uses the actual selected component versions outside this CI; see
+[native-shell-qualification.md](native-shell-qualification.md).
+
 The VM checks installed file modes/licenses, real native launcher startup,
 Wayland registry/output/seat, an actual Weston SHM client's xdg configure
 and attached buffer plus a callback specifically requested by wl_surface.frame,

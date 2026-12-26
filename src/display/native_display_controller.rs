@@ -603,17 +603,31 @@ impl NativeDisplayController {
         }
         for (head, retire) in old.iter().zip(retirements) {
             let Some(retire) = retire else { continue };
-            if !current()
-                || !head
-                    .output
-                    .runtime
-                    .retire_for_reprobe(retire.connector_exists, retire.keep_route)
-                    .unwrap_or(false)
-            {
+            if !current() {
+                drop(policy);
+                self.manager.clear_applied(hardware.topology_generation);
+                return None;
+            }
+            let retirement = head
+                .output
+                .runtime
+                .retire_for_reprobe(retire.connector_exists, retire.keep_route);
+            if !matches!(retirement, Ok(true)) {
                 // A retirement may have stopped a route even when KMS
                 // rejected the request. Hold old buffer owners, but never
                 // leave the stale physical layout advertised as applied.
                 drop(policy);
+                if let Err(error) = retirement
+                    && error.kind() != io::ErrorKind::NotConnected
+                {
+                    // The runtime distinguishes an active configuration
+                    // borrow (WouldBlock) and lost seat (NotConnected)
+                    // from an actual atomic KMS retirement rejection.
+                    // Revoke a current Vulkan ownership domain first,
+                    // while the old owners still retain unproved storage.
+                    // The helper leaves the EGL retry path unchanged.
+                    self.terminal_native_reprobe(prepared.epoch, &error);
+                }
                 self.manager.clear_applied(hardware.topology_generation);
                 return None;
             }

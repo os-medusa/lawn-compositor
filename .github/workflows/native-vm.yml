@@ -1,5 +1,5 @@
 name: Lawn virtual DRM session qualification
-run-name: Lawn VM from validation ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}${{ inputs.shell_rc_run_id && format(' + shell RC {0}', inputs.shell_rc_run_id) || '' }}
+run-name: Lawn VM from validation ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}
 
 on:
   workflow_run:
@@ -12,10 +12,6 @@ on:
         description: Successful main compositor validation run containing the staged package
         type: string
         required: true
-      shell_rc_run_id:
-        description: Optional successful same-SHA Native Shell RC matrix run (both real clients)
-        type: string
-        required: false
       force_rerun:
         description: Repeat an already successful qualification of this validation run
         type: boolean
@@ -54,7 +50,6 @@ jobs:
           RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.validation_run_id }}
           EVENT_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
           FORCE_RERUN: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rerun || false }}
-          SHELL_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.shell_rc_run_id || '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -72,20 +67,6 @@ jobs:
           [[ -z "$EVENT_SHA" || "$EVENT_SHA" == "$sha" ]]
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
           printf 'run_id=%s\n' "$RUN_ID" >> "$GITHUB_OUTPUT"
-          # The installed shell qualification is deliberately a distinct manual
-          # lane. Only a successful same-repository exact-SHA matrix may supply
-          # the two real binary artifacts; never infer success from the base VM.
-          if [[ -n "$SHELL_RUN_ID" ]]; then
-            [[ "$SHELL_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-            shell_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SHELL_RUN_ID")
-            [[ $(jq -r '.head_repository.full_name' <<<"$shell_run") == "$GITHUB_REPOSITORY" ]]
-            [[ $(jq -r '.head_branch' <<<"$shell_run") == main ]]
-            [[ $(jq -r '.head_sha' <<<"$shell_run") == "$sha" ]]
-            [[ $(jq -r '.status' <<<"$shell_run") == completed && $(jq -r '.conclusion' <<<"$shell_run") == success ]]
-            [[ $(jq -r '.path' <<<"$shell_run") == '.github/workflows/native-shell-e2e.yml' ]]
-            [[ $(jq -r '.event' <<<"$shell_run") == workflow_dispatch ]]
-            echo "shell_run_id=$SHELL_RUN_ID" >> "$GITHUB_OUTPUT"
-          fi
           # An older successful main run may finish after a new source commit
           # has already been published. Only automatic qualification skips it;
           # an explicit manual run ID remains valid for historical checks.
@@ -105,7 +86,7 @@ jobs:
           # completed successful guest for this same validation unless the
           # maintainer explicitly selected force_rerun. Require its evidence
           # artifact, not merely a skipped workflow reported as successful.
-          if [[ "$FORCE_RERUN" != true && -z "$SHELL_RUN_ID" ]]; then
+          if [[ "$FORCE_RERUN" != true ]]; then
             title="Lawn VM from validation $RUN_ID"
             runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/native-vm.yml/runs?status=success&per_page=100")
             while IFS= read -r previous; do
@@ -135,19 +116,6 @@ jobs:
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "lawn-session-stage-$SHA" --dir vm-input
           (cd vm-input && sha256sum -c SHA256SUMS)
-      - name: Download the two exact qualified client executables
-        if: steps.source.outputs.execute == 'true' && steps.source.outputs.shell_run_id != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.source.outputs.shell_run_id }}
-          SHA: ${{ steps.source.outputs.sha }}
-        run: |
-          set -euo pipefail
-          for role in panel dock; do
-            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              --name "native-shell-stage-$role-$SHA" --dir "shell-input/$role"
-          done
-          python3 ci/verify-vm-shell-input.py shell-input "$SHA"
       - name: Install disposable runner's VM tools
         if: steps.source.outputs.execute == 'true'
         run: |
@@ -158,17 +126,13 @@ jobs:
         if: steps.source.outputs.execute == 'true'
         env:
           LAWN_VALIDATION_COMMIT: ${{ steps.source.outputs.sha }}
-          SHELL_RUN_ID: ${{ steps.source.outputs.shell_run_id }}
         run: |
-          if [[ -n "$SHELL_RUN_ID" ]]; then
-            export LAWN_SHELL_INPUT="$GITHUB_WORKSPACE/shell-input"
-          fi
           bash ci/native-vm.sh "$GITHUB_WORKSPACE/vm-input" "$GITHUB_WORKSPACE/vm-evidence"
       - name: Retain VM evidence, not VM disk or user data
         if: always() && steps.source.outputs.execute == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ steps.source.outputs.shell_run_id != '' && 'native-shell-vm-evidence-' || 'native-vm-evidence-' }}${{ steps.source.outputs.sha }}
+          name: native-vm-evidence-${{ steps.source.outputs.sha }}
           path: vm-evidence/
           if-no-files-found: warn
           retention-days: 14

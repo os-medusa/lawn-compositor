@@ -20,26 +20,6 @@ done
 mount -o ro /dev/disk/by-label/LAWNPKG /mnt/lawnpkg
 (cd /mnt/lawnpkg && sha256sum -c SHA256SUMS)
 tar --extract --gzip --numeric-owner --no-overwrite-dir --file=/mnt/lawnpkg/lawn-stage.tar.gz -C /
-if [[ -f /etc/lawn-vm-shell-revision ]]; then
-    # The ISO is read-only; copy exactly the two qualified artifacts, never
-    # run arbitrary component installers or replace a real desktop.
-    shell_stage=$(mktemp -d)
-    cp -r /mnt/lawnpkg/{panel,dock} "$shell_stage/"
-    /usr/local/bin/lawn-vm-verify-shell "$shell_stage" "$(cat /etc/lawn-vm-shell-revision)"
-    for component in panel dock; do
-        target="/usr/bin/lawn-$component"
-        test ! -e "$target" && test ! -L "$target"
-        install -o root -g root -m755 "$shell_stage/$component/lawn-$component" "$target"
-        test "$(stat -c '%u:%g:%a' "$target")" = 0:0:755
-        (cd /usr/bin && sha256sum -c "$shell_stage/$component/SHA256SUMS")
-        runuser -u lawn-smoke -- ldd "$target" | tee "/tmp/lawn-$component-dependencies.txt"
-        if grep -F 'not found' "/tmp/lawn-$component-dependencies.txt"; then
-            exit 1
-        fi
-        runuser -u lawn-smoke -- "$target" --version
-    done
-    rm -rf -- "$shell_stage"
-fi
 umount /mnt/lawnpkg
 (cd / && sha256sum -c usr/share/lawn-compositor/package-files.sha256)
 test "$(stat -c '%u:%g:%a' /usr/libexec/lawn-compositor/cutefish-auth-helper)" = 0:0:755
@@ -56,9 +36,6 @@ chvt 1
 systemctl daemon-reload
 if systemctl start lawn-vm-probe.service; then
     journalctl -u lawn-vm-probe.service --no-pager -o cat
-    if [[ -f /etc/lawn-vm-shell-revision ]]; then
-        echo LAWN_VM_SHELL_PASS
-    fi
     echo LAWN_VM_PASS
 else
     journalctl -u lawn-vm-probe.service --no-pager -o cat

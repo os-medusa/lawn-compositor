@@ -6941,6 +6941,111 @@ fn source_reprobe_retains_composited_storage_until_confirmed_disable_and_rejects
     assert!(f.driver.scheduler().deadline().is_none());
 }
 #[test]
+fn native_reprobe_retirement_reports_atomic_rejection_but_not_borrow_or_seat_loss() {
+    use std::io::ErrorKind;
+
+    // Actual native-readiness output runtime, real source owner and
+    // recording KMS device. A borrowed route is not a terminal fault.
+    let (f, _) = readiness_fixture();
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    let before = commits(&f.device).len();
+    let guard = f.runtime.configuration_guard().unwrap();
+    let busy = f.runtime.retire_for_reprobe(true, true).unwrap_err();
+    assert_eq!(busy.kind(), ErrorKind::WouldBlock);
+    assert_eq!(commits(&f.device).len(), before);
+    assert!(
+        !f.runtime
+            .inspect(|d| d.configuration_route().retiring)
+            .unwrap()
+    );
+    drop(guard);
+
+    // A real failed atomic retirement is different. The old scanout owner
+    // remains retained, but the topology owner must terminate a current
+    // Vulkan session, rather than classify this as another borrow retry.
+    f.device.real_results.borrow_mut().push_back(false);
+    let rejected = f.runtime.retire_for_reprobe(true, true).unwrap_err();
+    assert_eq!(rejected.kind(), ErrorKind::Other);
+    assert!(
+        rejected
+            .to_string()
+            .contains("atomic KMS route retirement rejected")
+    );
+    assert_eq!(commits(&f.device).len(), before + 1);
+    assert!(
+        f.runtime
+            .inspect(|d| d.configuration_route().retiring)
+            .unwrap()
+    );
+    assert_eq!(
+        f.runtime.inspect(|d| d.frames().scanout_frame()).unwrap(),
+        Some(1)
+    );
+    assert!(
+        f.runtime
+            .inspect(|d| d.scheduler().deadline())
+            .unwrap()
+            .is_none()
+    );
+
+    // Seat removal does not prove a dark route and cannot issue a KMS
+    // retirement ioctl on the unavailable device. It is not an atomic rejection.
+    let lost = OutputFixture::new(true, true);
+    let state = Rc::new(RefCell::new(NativeReadinessState::default()));
+    let host = NativeReadinessHost {
+        state,
+        draw: DrawHost::default(),
+        retry: false,
+    };
+    let event_loop = lost.main.event_loop().clone();
+    let runtime = DrmOutputRuntime::new(lost.driver, host, event_loop);
+    assert!(runtime.enable().unwrap());
+    let before = commits(&lost.device).len();
+    let old_storage = runtime
+        .inspect(|d| (d.frames().scanout_frame(), d.frames().pending_frame()))
+        .unwrap();
+    assert!(old_storage.0.is_some() || old_storage.1.is_some());
+    lost.session_active.set(false);
+    let seat = runtime.retire_for_reprobe(true, true).unwrap_err();
+    assert_eq!(seat.kind(), ErrorKind::NotConnected);
+    assert_eq!(commits(&lost.device).len(), before);
+    assert_eq!(
+        runtime
+            .inspect(|d| (d.frames().scanout_frame(), d.frames().pending_frame()))
+            .unwrap(),
+        old_storage
+    );
+}
+
+#[test]
+fn source_egl_reprobe_runtime_preserves_retry_after_rejected_atomic_retirement() {
+    let f = NativeRuntimeFixture::new(DrawHost::default());
+    assert!(f.runtime.enable().unwrap());
+    f.flip(1, 1);
+    let before = commits(&f.device).len();
+    let guard = f.runtime.configuration_guard().unwrap();
+    assert!(!f.runtime.retire_for_reprobe(true, true).unwrap());
+    assert_eq!(commits(&f.device).len(), before);
+    drop(guard);
+
+    f.device.real_results.borrow_mut().push_back(false);
+    assert!(!f.runtime.retire_for_reprobe(true, true).unwrap());
+    assert_eq!(
+        f.runtime.inspect(|d| d.frames().scanout_frame()).unwrap(),
+        Some(1)
+    );
+    assert!(f.runtime.retire_for_reprobe(true, true).unwrap());
+    assert!(
+        f.runtime
+            .inspect(|d| d.frames().scanout_frame())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!f.runtime.inspect(|d| d.enabled()).unwrap());
+}
+
+#[test]
 fn source_reprobe_removed_connector_omits_connector_and_failed_retire_holds_scanout() {
     let mut f = OutputFixture::new(true, true);
     f.enable();

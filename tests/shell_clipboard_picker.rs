@@ -1006,9 +1006,12 @@ fn actual_gpui_picker_paint_refreshes_source_glass_and_preview_scale() {
     // Theme changes while the picker remains open. Native content paint is
     // executed with the tree already borrowed, just as in the real panel
     // producer; only the same dispatcher's deferred turn may commit glass.
-    f.dark.set(true);
-    app.update(|cx| Theme::set_current(Theme::dark(), cx));
     f.d.mutate(|t| {
+        f.dark.set(true);
+        // Theme::set_current itself refreshes native GPUI windows, so keep
+        // both its automatic paint and the explicit draw inside this
+        // source borrow. An idle paint is allowed to apply glass at once.
+        app.update(|cx| Theme::set_current(Theme::dark(), cx));
         native.draw();
         assert_eq!(t.surface(source).unwrap().glass(), &light);
     })
@@ -1039,11 +1042,15 @@ fn actual_gpui_picker_paint_refreshes_source_glass_and_preview_scale() {
 
     // Closing before a queued paint completes must invalidate its source
     // appearance update. Reopening takes the new source theme normally.
-    f.dark.set(false);
-    app.update(|cx| Theme::set_current(Theme::light(), cx));
     f.d.mutate(|t| {
+        f.dark.set(false);
+        app.update(|cx| Theme::set_current(Theme::light(), cx));
         native.draw();
+        // Prove the new light appearance was queued, not applied while
+        // the source frame/tree was borrowed, before retiring the paint.
+        assert_eq!(t.surface(source).unwrap().glass(), &dark);
         f.p.close(t);
+        assert_eq!(t.surface(source).unwrap().glass(), &dark);
     })
     .unwrap();
     assert!(!f.p.is_open());

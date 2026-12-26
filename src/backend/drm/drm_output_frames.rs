@@ -30,6 +30,7 @@ use lawn_toolkit::base::geometry::{PointF, Rect, Size};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
+    io,
     rc::Rc,
 };
 
@@ -1535,15 +1536,26 @@ impl DrmOutputFrames {
     /// Source retirement after the entire replacement topology has been
     /// prepared. A failed atomic retire retains all KMS buffer owners.
     pub fn retire_for_reprobe(&mut self, connector_exists: bool, keep_route: bool) -> bool {
+        self.retire_for_reprobe_checked(connector_exists, keep_route)
+            .is_ok()
+    }
+    /// Native ownership needs the difference between an unavailable route
+    /// and a rejected KMS retirement. The latter has already stopped this
+    /// output and may leave real old scanout storage owned by KMS.
+    pub(crate) fn retire_for_reprobe_checked(
+        &mut self,
+        connector_exists: bool,
+        keep_route: bool,
+    ) -> io::Result<()> {
         if self.configuring {
-            return false;
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         self.retiring = true;
         self.timeout_deadline = None;
         self.scheduler.suspend();
         self.hide_cursor();
         if !(self.session_active)() {
-            return false;
+            return Err(io::ErrorKind::NotConnected.into());
         }
         // Preserving a route without an owner transfer is safe only if
         // there is no compositor-owned scanout storage to return. A
@@ -1557,10 +1569,12 @@ impl DrmOutputFrames {
                 .controller
                 .retire_for_reprobe(connector_exists, self.hdr_active().then_some(0))
         {
-            return false;
+            return Err(io::Error::other(
+                "atomic KMS route retirement rejected during reprobe",
+            ));
         }
         self.finish_reprobe_retirement(!preserve);
-        true
+        Ok(())
     }
     /// Source retireDevice: the card is confirmed absent in the primary
     /// resource enumeration. No KMS request is valid or necessary now.

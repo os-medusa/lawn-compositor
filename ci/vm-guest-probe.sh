@@ -75,11 +75,6 @@ for global in wl_compositor xdg_wm_base wl_output wl_seat; do
 done
 # A real mapped shared-memory Wayland client must receive a configure and a
 # compositor frame callback. Merely owning the socket is not graphical proof.
-if [[ -f /etc/lawn-vm-shell-revision ]]; then
-    phase=supervised-shell
-    echo "LAWN_VM_PHASE $phase"
-    timeout --kill-after=3s 120s /usr/local/bin/lawn-vm-shell-probe --wait "$launcher" 100 "$LOGS_DIRECTORY/shell-state.json"
-fi
 phase=client-frame
 echo "LAWN_VM_PHASE $phase"
 stats_before="$LOGS_DIRECTORY/output-stats-before.log"
@@ -106,9 +101,6 @@ for attempt in 1 2 3; do
     fi
     sleep 0.5
 done
-if [[ -f /etc/lawn-vm-shell-revision ]]; then
-    /usr/local/bin/lawn-vm-shell-probe --same "$launcher" "$LOGS_DIRECTORY/shell-state.json"
-fi
 phase=teardown
 echo "LAWN_VM_PHASE $phase"
 kill -TERM "$client"
@@ -124,9 +116,6 @@ if kill -0 "$launcher" 2>/dev/null; then
     exit 1
 fi
 wait "$launcher"
-if [[ -f /etc/lawn-vm-shell-revision ]]; then
-    /usr/local/bin/lawn-vm-shell-probe --retired "$LOGS_DIRECTORY/shell-state.json"
-fi
 launcher=
 test ! -e "$XDG_RUNTIME_DIR/lawn-0"
 test ! -e "$XDG_RUNTIME_DIR/lawn-0.lock"

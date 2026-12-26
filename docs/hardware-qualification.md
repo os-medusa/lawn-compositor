@@ -3,9 +3,11 @@
 Physical equipment availability is not a development or integration gate.
 Implement the native route and its error handling; run the locked build,
 automated tests, software Mesa (llvmpipe/lavapipe), mock KMS and isolated
-Wayland/XWayland clients, and qualify the assembled session in the software
-virtual GPU lane. Produce an explicitly labelled release candidate from that
-evidence. Do not substitute a synthetic implementation for a real native
+Wayland/XWayland clients, and qualify the staged compositor session in its
+software virtual GPU lane. The actual assembled desktop (including current
+external components) has a separate software release-candidate acceptance
+boundary outside compositor CI; see [native-shell-qualification.md](native-shell-qualification.md).
+Produce an explicitly labelled release candidate from the applicable evidence. Do not substitute a synthetic implementation for a real native
 path, or describe the candidate as a stable release before physical
 qualification.
 
@@ -33,10 +35,11 @@ declaring a stable release, not continuing development.
 
 | Scenario | Acceptance evidence | Physical status |
 | --- | --- | --- |
-| Native DRM/KMS | Open the real graphical session; verify rendering, input, direct scanout where eligible, matching unique presentation completions, VT switch and return; no leaked or stale frame/route ownership. | Pending |
+| Native DRM/KMS | Open the real graphical session; verify rendering, input, direct scanout where eligible, matching unique presentation completions, VT switch and return on the default EGL/GLES backend; no leaked or stale frame/route ownership. Experimental Vulkan intentionally terminates on lost seat: verify fail-closed retirement, then explicit new session entry, not live VT resume. | Pending |
 | HDR | On an HDR-capable output, test source HDR10 capability, SDR→HDR and HDR→SDR transitions, 10-bit target/metadata and recovery; compare output to the known SDR baseline, not just property state. Do not require managed HDR on the experimental Vulkan SDR route. | Pending |
-| VRR and refresh | On a VRR-capable display verify actual variable-refresh presentation and fixed-refresh fallback; verify supported 60/120 Hz modes, fullscreen/windowed transitions and recovery without assuming requested refresh is achieved. | Pending |
-| Suspend and resume | Test lock, lid/suspend and resume; verify display restoration, no exposure of protected frames, restored input and correct output-present barriers; verify GPU boost withdrawn while locked/asleep. | Pending |
+| Fixed refresh | On available displays (including VRR-capable hardware), verify supported fixed-refresh modes such as 60/120 Hz, fullscreen/windowed transitions, actual presentation cadence and recovery without assuming a requested refresh is achieved. | Pending |
+| Variable refresh (VRR) | Not implemented in the retained Cutefish source or this faithful port: there is no connector VRR capability/CRTC `VRR_ENABLED` policy or atomic enable/disable path. Fixed refresh is expected; variable-refresh support would require a separately implemented and software-tested policy before physical validation. Do not interpret a VRR-capable monitor or a property probe as active VRR. | Not applicable to current supported scope |
+| Suspend and resume | On the default EGL/GLES session test lock, lid/suspend and resume; verify display restoration, no exposure of protected frames, restored input and correct output-present barriers; verify GPU boost withdrawn while locked/asleep. Experimental Vulkan is not a live-resume qualification if libseat withdraws the device: require secure terminal teardown and fresh native session. | Pending |
 | Monitors | Internal eDP and available external HDMI/DP; hotplug/unplug, resolution, independent and mirrored modes, primary changes, fractional scale/rotation, reattach after sleep; exercise active capture and client relocation/retirement. | Pending |
 | Battery and power | With matched brightness/mode/refresh/profile and workloads, compare idle, typical desktop, fullscreen and locked/sleep behavior on AC and battery. Record observed battery drain or power telemetry over stated intervals; no wattage claim from process CPU or compositor scheduling counters alone. | Pending |
 

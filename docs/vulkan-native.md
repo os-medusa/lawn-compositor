@@ -61,7 +61,11 @@ a different renderer, virtual desktop, or successful ready notification.
   Seat loss or terminal renderer failure ends this experimental session;
   terminal state immediately denies normal/secure input, focus and activation
   while the existing session tears down. There is no live switch to EGL
-  across unknown foreign ownership.
+  across unknown foreign ownership. A rejected atomic retirement during
+  current output reprobe is likewise terminal for Vulkan: retain unproved KMS
+  storage, withdraw sibling issue/auth/capture authority and stop the session.
+  Borrowed/configuring routes and a stale/lost seat are distinct retry or
+  existing seat-withdrawal cases. EGL/GLES retains the source reprobe retry.
 
 ## Qualification boundary
 
@@ -74,7 +78,9 @@ binary SYNC_FD export. Those admission gates are not bypassed to turn a
 mocked KMS test into a physical-native success claim.
 
 This first experimental native route is SDR only. Native HDR and multi-GPU
-foreign scanout are not admitted. Any unsupported scene operation returns a
+foreign scanout are not admitted. Fixed refresh follows the source output
+timing; variable-refresh (VRR) enablement is not implemented in the retained
+Cutefish source or the port and must not be treated as physically qualified. Any unsupported scene operation returns a
 real render failure rather than silently showing a partial frame. Private
 capture is gated by the existing authorization and topology epochs, rechecked
 after the exact private GPU proof, and does not advertise a client DMA-BUF
