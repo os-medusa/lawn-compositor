@@ -1,6 +1,8 @@
 name: Vulkan virtual seat qualification (native refusal + offscreen)
-run-name: Vulkan virtual seat qualification ${{ inputs.source_sha }}
+run-name: Vulkan virtual seat qualification ${{ github.event_name == 'push' && github.sha || inputs.source_sha }}
 on:
+  push:
+    branches: [qualification/vulkan-virtual-seat-689c7e]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -11,7 +13,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: lawn-vulkan-virtual-seat-${{ inputs.source_sha }}
+  group: lawn-vulkan-virtual-seat-${{ github.event_name == 'push' && github.sha || inputs.source_sha }}
   cancel-in-progress: false
 jobs:
   stage:
@@ -27,10 +29,15 @@ jobs:
     steps:
       - name: Assert exact requested main source
         env:
-          EXPECTED: ${{ inputs.source_sha }}
+          EXPECTED: ${{ github.event_name == 'push' && github.sha || inputs.source_sha }}
         run: |
           [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
-          test "$GITHUB_REF" = refs/heads/main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF" = refs/heads/qualification/vulkan-virtual-seat-689c7e
+          else
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_REF" = refs/heads/main
+          fi
           test "$EXPECTED" = "$GITHUB_SHA"
       - name: Install isolated release and test probe dependencies
         run: |
@@ -89,11 +96,16 @@ jobs:
       - name: Resolve exact internal input from this run only
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED: ${{ inputs.source_sha }}
+          EXPECTED: ${{ github.event_name == 'push' && github.sha || inputs.source_sha }}
         run: |
           set -euo pipefail
           [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]
-          test "$GITHUB_REF" = refs/heads/main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF" = refs/heads/qualification/vulkan-virtual-seat-689c7e
+          else
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_REF" = refs/heads/main
+          fi
           test "$EXPECTED" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "lawn-vulkan-virtual-seat-stage-$EXPECTED" --dir vm-input
