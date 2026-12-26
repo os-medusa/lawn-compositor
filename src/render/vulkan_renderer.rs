@@ -2653,10 +2653,10 @@ impl VulkanRenderer {
     fn physical_sample_recording(
         &mut self,
         size: Size,
-        gaussian_horizontal: bool,
+        disposable_blur_intermediate: bool,
         paint: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<(Recording, Box<dyn Texture>)> {
-        let target = if gaussian_horizontal && self.ordinary_blur_scratch_scope() {
+        let target = if disposable_blur_intermediate && self.ordinary_blur_scratch_scope() {
             self.ordinary_blur_scratch_target(size)?
         } else {
             self.nested_target(size)?
@@ -2766,6 +2766,7 @@ impl VulkanRenderer {
         output_valid: Size,
         sigma: f32,
         horizontal: bool,
+        disposable: bool,
         passes: &mut Vec<Recording>,
     ) -> Result<Box<dyn Texture>> {
         let source = input.size();
@@ -2787,7 +2788,7 @@ impl VulkanRenderer {
             f64::from(input_valid.width) / f64::from(source.width),
             f64::from(input_valid.height) / f64::from(source.height),
         );
-        let (recording, texture) = self.physical_sample_recording(output, horizontal, |r| {
+        let (recording, texture) = self.physical_sample_recording(output, disposable, |r| {
             r.record_clamped_blur(
                 input,
                 RectF::from(Rect::from(output_valid)),
@@ -2817,10 +2818,13 @@ impl VulkanRenderer {
             .max(0.)
             .sqrt()
             / factor as f32;
-        let h = self.prefix_filter(capture, reduced, wide, wide, prefilter, true, passes)?;
-        let v = self.prefix_filter(h.as_ref(), wide, size, size, prefilter, false, passes)?;
-        let rh = self.prefix_filter(v.as_ref(), size, size, size, rest, true, passes)?;
-        self.prefix_filter(rh.as_ref(), size, size, size, rest, false, passes)
+        let h = self.prefix_filter(capture, reduced, wide, wide, prefilter, true, true, passes)?;
+        // The first vertical reduction is consumed only by the following
+        // horizontal blur, just like the two disposable horizontal passes.
+        // It is not the final material result and never escapes this graph.
+        let v = self.prefix_filter(h.as_ref(), wide, size, size, prefilter, false, true, passes)?;
+        let rh = self.prefix_filter(v.as_ref(), size, size, size, rest, true, true, passes)?;
+        self.prefix_filter(rh.as_ref(), size, size, size, rest, false, false, passes)
     }
     fn record_material(&mut self, source: &dyn Texture, spec: MaterialDraw<'_>) -> Result<()> {
         if spec.rect.is_empty() || spec.scissor.is_empty() {
@@ -3412,6 +3416,7 @@ impl VulkanRenderer {
                 reduced,
                 sigma * (reduced.width as f32 / coverage.width() as f32),
                 true,
+                true,
                 &mut passes,
             )?;
             let result = self.prefix_filter(
@@ -3420,6 +3425,7 @@ impl VulkanRenderer {
                 allocated,
                 reduced,
                 sigma * (reduced.height as f32 / coverage.height() as f32),
+                false,
                 false,
                 &mut passes,
             )?;
@@ -7765,7 +7771,7 @@ mod blur_scratch_tests {
                 0,
             );
         };
-        let paint = |r: &mut VulkanRenderer, alternate: bool| {
+        let paint_prefix = |r: &mut VulkanRenderer, alternate: bool| {
             let red = if alternate { 0. } else { 1. };
             let green = if alternate { 1. } else { 0. };
             r.clear(Color {
@@ -7783,6 +7789,9 @@ mod blur_scratch_tests {
                     a: 1.,
                 },
             );
+        };
+        let paint = |r: &mut VulkanRenderer, alternate: bool| {
+            paint_prefix(r, alternate);
             blur(r);
             // Foreground follows the sampled prefix, not vice versa.
             r.fill_rect(
@@ -7881,6 +7890,105 @@ mod blur_scratch_tests {
                 .map(|t| t.image.allocation_bytes())
                 .sum::<u64>()
                 <= MAX_BLUR_SCRATCH_BYTES
+        );
+
+        // Frost has three genuinely temporary passes (H, V reduction, RH)
+        // in addition to the ordinary backdrop H. Both final vertical
+        // material results and the source prefix remain independently owned.
+        let frost_material = GlassParams {
+            enabled: true,
+            opacity: 0.8,
+            aura_sigma: 7.,
+            aura_spread: 3.,
+            aura_tint: [0.3, 0.15, 0.1, 0.25],
+            aura_opacity: 0.75,
+            aura_joined: false,
+            items_read_aura: true,
+            ..Default::default()
+        };
+        let items = [BackdropItem {
+            rect: RectF::new(7., 6., 8., 9.),
+            radius: 3.,
+            opacity: 0.9,
+            ..Default::default()
+        }];
+        let paint_frost = |r: &mut VulkanRenderer, alternate: bool| {
+            paint_prefix(r, alternate);
+            r.draw_background_blur_items(
+                Rect::new(5, 4, 22, 16),
+                &items,
+                Rect::from(size),
+                &frost_material,
+                0,
+            );
+        };
+        let intermediates = |r: &VulkanRenderer| {
+            let prefix = r
+                .recording
+                .as_ref()
+                .unwrap()
+                .operations
+                .iter()
+                .find_map(|op| {
+                    if let Operation::Prefix(prefix) = op {
+                        Some(prefix)
+                    } else {
+                        None
+                    }
+                })
+                .expect("actual ordered frost prefix");
+            assert_eq!(prefix.passes.len(), 6);
+            let mut temporary = HashSet::new();
+            for (index, pass) in prefix.passes.iter().enumerate() {
+                let RecordingTarget::Local(target) = &pass.target else {
+                    panic!("private local Gaussian pass")
+                };
+                let disposable = matches!(index, 0 | 2 | 3 | 4);
+                assert_eq!(
+                    target.image.is_private_blur_scratch(),
+                    disposable,
+                    "frost pass {index}"
+                );
+                if disposable {
+                    assert!(
+                        temporary.insert(target.image.raw()),
+                        "no same-graph scratch alias"
+                    );
+                }
+            }
+            assert!(
+                prefix
+                    .copies
+                    .iter()
+                    .all(|copy| !copy.image.is_private_blur_scratch())
+            );
+            temporary
+        };
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.configure_private_blur_scratch(false, &scene);
+        paint_frost(&mut renderer, false);
+        let frost_reference = renderer.finish_frame_readback().unwrap();
+        assert!(renderer.blur_scratch.is_empty());
+        begin_ordinary(&mut renderer);
+        paint_frost(&mut renderer, true);
+        let frost_allocations = intermediates(&renderer);
+        assert_eq!(frost_allocations.len(), 4);
+        assert_eq!(renderer.blur_scratch.len(), 4);
+        assert_ne!(
+            renderer.finish_frame_readback().unwrap().bits(),
+            frost_reference.bits()
+        );
+        begin_ordinary(&mut renderer);
+        paint_frost(&mut renderer, false);
+        assert_eq!(
+            intermediates(&renderer),
+            frost_allocations,
+            "all four actual retired temporary images, including first V, reused without allocation"
+        );
+        assert_eq!(renderer.blur_scratch.len(), 4);
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().bits(),
+            frost_reference.bits()
         );
 
         // The actual privacy provenance is independent of scene damage.
