@@ -193,10 +193,12 @@ run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::i
 run_tests capture-real-wire-and-authority "$capture_test" 8 0
 run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
-run_tests drm-legacy-and-real-readiness "$drm_test" 134 1
+run_tests drm-legacy-and-real-readiness "$drm_test" 136 1
 # The full previous group must cover existing Egl/mode owner, native event
 # readiness and capture, not only count unconnected unit checks.
 for test in source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_before_modeset \
+ native_reprobe_retirement_reports_atomic_rejection_but_not_borrow_or_seat_loss \
+ source_egl_reprobe_runtime_preserves_retry_after_rejected_atomic_retirement \
  output_frame_binding_preserves_prepared_backend_plane_promotion_policy \
  runtime_native_shared_fault_precedes_ready_sibling_flip_and_queued_commit \
  runtime_native_flip_validates_exact_committed_acquire_before_other_ready_watches \
