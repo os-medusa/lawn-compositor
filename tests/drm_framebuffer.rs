@@ -3887,7 +3887,9 @@ impl NativeRuntimeFixture {
         )
     }
     fn flip_record(token: u64, sequence: u32) -> Vec<u8> {
-        let now = monotonic_now();
+        Self::flip_record_at(token, sequence, monotonic_now())
+    }
+    fn flip_record_at(token: u64, sequence: u32, now: i64) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
         bytes.extend(32u32.to_ne_bytes());
@@ -4175,6 +4177,175 @@ fn native_vrr_opt_in_drains_old_cookies_and_keeps_fixed_sibling_on_rejection() {
     assert_eq!(commits(&fixed.device).len(), 5);
     assert_eq!(fixed.runtime.wakeup_armed(), None);
     assert_eq!(fixed.runtime.timeout_armed(), None);
+}
+
+#[test]
+fn native_pacing_requires_current_refresh_authority_at_exact_flip_retirement() {
+    use lawn_compositor::{
+        backend::drm::drm_properties::Property, render::refresh_mode::RefreshMode,
+    };
+    const VRR: u32 = 333;
+    let mut config = commit_config();
+    let control = Property {
+        id: VRR,
+        value: 1,
+        flags: drm_ffi::DRM_MODE_PROP_RANGE,
+        range: Some((0, 1)),
+        ..Default::default()
+    };
+    config
+        .crtc_properties
+        .insert_property("VRR_ENABLED", control.clone());
+
+    // A fixed, still-owned route establishes actual positive timing.
+    let mut f = OutputFixture::with_config(true, true, None, config.clone());
+    f.driver.set_adaptive_queue_depth(true);
+    f.enable();
+    f.now.set(3 * MILLISECOND);
+    f.flip(1, 1);
+    let period = f.driver.scheduler().period();
+    f.request();
+    let due = f.driver.scheduler().deadline().unwrap();
+    assert_eq!(
+        due,
+        3 * MILLISECOND + 2 * period - f.driver.scheduler().draw_budget()
+    );
+    let before = f.driver.statistics();
+    let raw_feedback = f.feedback();
+    let weak = Rc::new(RefCell::new(None::<WeakDrmOutputRuntime>));
+    f.host.next_presentation.as_ref().unwrap().add({
+        let weak = weak.clone();
+        move |result| {
+            // Invalidate the exact binding synchronously in real client
+            // feedback, after the initial native clock proof check.
+            if result.presented
+                && let Some(runtime) = weak
+                    .borrow()
+                    .as_ref()
+                    .and_then(WeakDrmOutputRuntime::upgrade)
+            {
+                runtime.set_vrr_topology_allowed(false);
+            }
+        }
+    });
+    f.driver.note_compositor_change();
+    f.host.drawn_at = Some(due + 8 * MILLISECOND);
+    f.draw_due();
+    let frame = f.driver.frames().pending_frame().unwrap();
+    let cookie = f.driver.token_for_frame(frame).unwrap();
+    let stamp = f.driver.scheduler().aimed_presentation_time().unwrap() + 6 * MILLISECOND;
+    let stamp = stamp - stamp.rem_euclid(1000);
+    let OutputFixture {
+        main,
+        writer,
+        driver,
+        host,
+        now,
+        device,
+        ..
+    } = f;
+    let runtime = DrmOutputRuntime::new(driver, host, main.event_loop().clone());
+    runtime.set_vrr_topology_allowed(true);
+    *weak.borrow_mut() = Some(runtime.downgrade());
+    assert_eq!(
+        runtime.inspect(|d| d.accepted_refresh_mode()).unwrap(),
+        Some(RefreshMode::Fixed)
+    );
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let _sub = runtime.events().connect({
+        let events = events.clone();
+        move |event| events.borrow_mut().push(event)
+    });
+    now.set(stamp);
+    writer
+        .send(&NativeRuntimeFixture::flip_record_at(cookie, 2, stamp))
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+    // The already accepted fixture cookie captured no runtime-ready
+    // callback before its owner moved into DrmOutputRuntime. Service
+    // the real queued wire event before inspecting the completed state.
+    runtime.update(|_| {}).unwrap();
+    let after = runtime
+        .inspect(|d| {
+            assert_eq!(d.accepted_refresh_mode(), None);
+            assert_eq!(d.scheduler().aimed_presentation_time(), None);
+            assert_eq!(d.scheduler().draw_budget(), period / 3);
+            assert_eq!(d.scheduler().slowest_draw_time(), 0);
+            d.statistics()
+        })
+        .unwrap();
+    assert_eq!(after.unique_completions, before.unique_completions + 1);
+    assert_eq!(after.pending_current, 0);
+    assert_eq!(after.pending_limit, 2);
+    assert_eq!(after.timed_draws, before.timed_draws);
+    assert_eq!(
+        after.adaptive_healthy_samples,
+        before.adaptive_healthy_samples
+    );
+    assert_eq!(commits(&device).len(), 2);
+    assert_eq!(raw_feedback.borrow().len(), 1);
+    assert_eq!(raw_feedback.borrow()[0].refresh, period as u32);
+    assert_eq!(
+        raw_feedback.borrow()[0].nanoseconds,
+        (stamp % NS_SECOND) as u32
+    );
+    assert!(events.borrow().contains(&OutputFrameEvent::ImagePresented {
+        frame,
+        monotonic_ns: stamp as u64,
+    }));
+    assert!(
+        !events
+            .borrow()
+            .contains(&OutputFrameEvent::DeadlinePressure(true))
+    );
+
+    // An initially malformed control has no known accepted refresh
+    // mode even with an otherwise valid positive page-flip event.
+    config.crtc_properties.insert_property(
+        "VRR_ENABLED",
+        Property {
+            flags: control.flags | drm_ffi::DRM_MODE_PROP_IMMUTABLE,
+            ..control
+        },
+    );
+    let mut unknown = OutputFixture::with_config(true, true, None, config);
+    unknown.driver.set_adaptive_queue_depth(true);
+    let first = unknown.feedback();
+    unknown.enable();
+    unknown.now.set(3 * MILLISECOND);
+    unknown.flip(1, 1);
+    assert_eq!(unknown.driver.accepted_refresh_mode(), None);
+    assert_eq!(first.borrow().len(), 1);
+    assert_eq!(first.borrow()[0].refresh, 0);
+    assert_eq!(first.borrow()[0].nanoseconds, 3_000_000);
+    unknown.request();
+    // No vblank-derived draw point may come from this unknown route.
+    assert_eq!(unknown.driver.scheduler().deadline(), Some(period));
+    unknown.host.drawn_at = Some(period + 8 * MILLISECOND);
+    unknown.draw_due();
+    let frame = unknown.driver.frames().pending_frame().unwrap();
+    unknown.now.set(2 * period);
+    unknown.flip(frame, 2);
+    // Actual renderer cost is independent of refresh authority, and
+    // repeated service while already unknown must not clear it.
+    assert_eq!(
+        unknown.driver.scheduler().slowest_draw_time(),
+        8 * MILLISECOND
+    );
+    assert_eq!(unknown.driver.statistics().adaptive_healthy_samples, 0);
+    unknown.request();
+    unknown.host.drawn_at = None;
+    unknown.draw_due();
+    assert_eq!(
+        unknown.driver.scheduler().slowest_draw_time(),
+        8 * MILLISECOND
+    );
+    let frame = unknown.driver.frames().pending_frame().unwrap();
+    unknown.now.set(3 * period);
+    unknown.flip(frame, 3);
+    assert_eq!(unknown.driver.statistics().unique_completions, 3);
+    assert_eq!(unknown.driver.statistics().pending_current, 0);
 }
 
 #[test]

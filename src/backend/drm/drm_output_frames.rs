@@ -444,6 +444,7 @@ pub struct DrmOutputFrames {
     // capability or a requested mode. Unknown before initial ownership.
     accepted_refresh_mode: Option<RefreshMode>,
     accepted_refresh_epoch: u64,
+    refresh_clock_known: bool,
     vrr_clock_epoch: u64,
     vrr_clock_proof: Option<VrrClockProof>,
     vrr_admission: Rc<Cell<VrrAdmission>>,
@@ -530,6 +531,7 @@ impl DrmOutputFrames {
             route_proof: RouteProof::Unknown,
             accepted_refresh_mode: None,
             accepted_refresh_epoch: 0,
+            refresh_clock_known: false,
             vrr_clock_epoch: 0,
             vrr_clock_proof: None,
             vrr_admission: Rc::new(Cell::new(VrrAdmission::default())),
@@ -880,11 +882,7 @@ impl DrmOutputFrames {
     pub(crate) fn reconcile_vrr_admission(&mut self) {
         let transition = self.refresh_transition();
         self.set_vrr_drain(transition.is_some());
-        if self.known_refresh_mode().is_none() {
-            // Unknown is not a hardware fixed acknowledgement. Fixed is
-            // only the conservative internal pacing fallback.
-            self.scheduler.set_refresh_mode(RefreshMode::Fixed);
-        }
+        self.sync_refresh_clock_authority();
         if transition.is_none() || !self.vrr_admission.get().topology {
             // An invalidated route cannot owe a new optional modeset.
             // Already-posted scene work can still reach ordinary source
@@ -893,6 +891,19 @@ impl DrmOutputFrames {
         } else if !self.vrr_force_frame {
             self.vrr_force_frame = true;
             self.schedule_frame(Reason::Scene, false);
+        }
+    }
+    fn sync_refresh_clock_authority(&mut self) {
+        let known = self.known_refresh_mode();
+        let was_known = std::mem::replace(&mut self.refresh_clock_known, known.is_some());
+        // Unknown is only a conservative internal fixed fallback. Its
+        // previous accepted route cannot seed this scheduler's phase or
+        // adaptive history, even if the nominal mode remains Fixed.
+        let changed = self
+            .scheduler
+            .set_refresh_mode(known.unwrap_or(RefreshMode::Fixed));
+        if was_known && known.is_none() && !changed {
+            self.scheduler.set_period(self.scheduler.period());
         }
     }
     fn invalidate_vrr_clock(&mut self) {
@@ -941,10 +952,12 @@ impl DrmOutputFrames {
         }
     }
     fn acknowledge_refresh(&mut self, mode: Option<RefreshMode>, epoch: u64) {
+        // The shared topology latch may have withdrawn the old
+        // acknowledgement during the atomic request itself.
+        self.sync_refresh_clock_authority();
         self.accepted_refresh_mode = mode;
         self.accepted_refresh_epoch = epoch;
-        self.scheduler
-            .set_refresh_mode(self.known_refresh_mode().unwrap_or(RefreshMode::Fixed));
+        self.sync_refresh_clock_authority();
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
     }
@@ -2094,7 +2107,7 @@ impl DrmOutputFrames {
             }
             return;
         }
-        self.finish_flip(frame, time_ms, presented);
+        self.finish_flip(frame, time_ms, presented, &token);
     }
     fn settle_cursor_flip(&self) {
         if let Some(cursor) = &self.cursor {
@@ -2107,19 +2120,34 @@ impl DrmOutputFrames {
             cursor.set_flip_pending(false);
         }
     }
-    fn finish_flip(&mut self, frame: u64, time_ms: u32, presented: Option<Time>) {
+    fn finish_flip(
+        &mut self,
+        frame: u64,
+        time_ms: u32,
+        presented: Option<Time>,
+        token: &FlipToken,
+    ) {
         self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
         // Release deferred cursor only on a matching observed flip.
         if self.tokens.is_empty() {
             self.settle_cursor_flip();
         }
+        // The raw feedback callback may have synchronously invalidated
+        // this route after observe_vrr_clock checked the original token.
+        self.sync_refresh_clock_authority();
         if let Some(done) = self.frames.pending_drawn_time(frame) {
             self.scheduler.drawn(frame, done);
         }
         if self.frames.advance_scanout(frame) {
             self.commit_queued();
         }
-        let paced_stamp = if self.unsynced { None } else { presented };
+        self.sync_refresh_clock_authority();
+        let paced_stamp = presented.filter(|_| {
+            !self.unsynced
+                && self.accepted_refresh_mode().is_some()
+                && token.topology_epoch == self.vrr_admission.get().topology_epoch
+                && token.clock_epoch == self.vrr_clock_epoch
+        });
         let pressured = self
             .scheduler
             .compositor_deadline_pressure(frame, paced_stamp);
@@ -2248,6 +2276,7 @@ impl DrmOutputFrames {
         self.retiring = true;
         self.invalidate_vrr_clock();
         self.accepted_refresh_mode = None;
+        self.refresh_clock_known = false;
         self.scheduler.set_refresh_mode(RefreshMode::Fixed);
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
@@ -2282,6 +2311,7 @@ impl DrmOutputFrames {
         self.retiring = true;
         self.invalidate_vrr_clock();
         self.accepted_refresh_mode = None;
+        self.refresh_clock_known = false;
         self.scheduler.set_refresh_mode(RefreshMode::Fixed);
         self.set_vrr_drain(false);
         self.vrr_force_frame = false;
@@ -2319,6 +2349,7 @@ impl DrmOutputFrames {
         let session_active = (self.session_active)();
         if !session_active {
             self.accepted_refresh_mode = None;
+            self.refresh_clock_known = false;
             self.scheduler.set_refresh_mode(RefreshMode::Fixed);
         }
         self.timeout_deadline = None;
@@ -2336,6 +2367,7 @@ impl DrmOutputFrames {
         if needs_disable {
             self.route_proof = RouteProof::Unknown;
             self.accepted_refresh_mode = None;
+            self.refresh_clock_known = false;
             if session_active && self.controller.disable(self.hdr_active().then_some(0)) {
                 self.acknowledge_fixed_refresh();
                 self.retire_previous_tokens(None);
