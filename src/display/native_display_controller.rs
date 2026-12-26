@@ -77,6 +77,7 @@ pub struct NativeDisplayController {
     observer: RefCell<Option<Rc<dyn SessionObserver>>>,
     observer_id: Cell<Option<SessionObserverId>>,
     _invalidated: Subscription,
+    _hdr_render_failed: Subscription,
     pub hotplug_monitor: Rc<DrmHotplugMonitor>,
     _hotplug_subscriptions: Vec<Subscription>,
     _wake: Rc<NativeWakeRetry>,
@@ -295,6 +296,20 @@ impl NativeDisplayController {
                     }
                 }
             });
+            // Like the source's posted hdrRenderFailed notification, never
+            // recreate a native target from inside an output draw callback.
+            let hdr_render_failed = backend.runtime.hdr_render_failed.connect({
+                let weak = weak.clone();
+                let event_loop = event_loop.clone();
+                move |(epoch, head)| {
+                    let weak = weak.clone();
+                    event_loop.post(move |_| {
+                        if let Some(owner) = weak.upgrade() {
+                            owner.recover_failed_hdr(epoch, head);
+                        }
+                    });
+                }
+            });
             // The source subscribes to both immediate snapshot invalidation
             // and the monitor's coalesced reprobe event. One monitor covers
             // all devices owned by the primary, avoiding duplicate watchers.
@@ -419,6 +434,7 @@ impl NativeDisplayController {
                 observer: RefCell::new(None),
                 observer_id: Cell::new(None),
                 _invalidated: invalidated,
+                _hdr_render_failed: hdr_render_failed,
                 hotplug_monitor: monitor,
                 _hotplug_subscriptions: hotplug_subscriptions,
                 _wake: wake,
@@ -704,6 +720,57 @@ impl NativeDisplayController {
             self.color_changed.emit(());
         }
         result
+    }
+    fn recover_failed_hdr(
+        self: &Rc<Self>,
+        epoch: u64,
+        receipt: Weak<super::native_initial_outputs::NativeBoundHead>,
+    ) {
+        let Some(head) = receipt.upgrade() else {
+            return;
+        };
+        let retry = || {
+            let weak = Rc::downgrade(self);
+            let receipt = receipt.clone();
+            self.event_loop.post(move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.recover_failed_hdr(epoch, receipt);
+                }
+            });
+        };
+        match self.backend.runtime.hdr_failure_current(epoch, &head) {
+            Ok(true) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                retry();
+                return;
+            }
+            _ => return,
+        }
+        let Ok(mut policy) = self.policy.try_borrow_mut() else {
+            retry();
+            return;
+        };
+        let id = DisplayId::new(head.output.binding.model().display_id);
+        let changed = || self.refresh_color_later();
+        let result = policy.hdr_render_failed(
+            &NativeHdrBackendRef {
+                backend: &self.backend,
+                manager: &self.manager,
+                color_changed: Some(&changed),
+            },
+            &id,
+        );
+        drop(policy);
+        if result == Some(false)
+            && self.backend.runtime.topology_epoch() == epoch
+            && !self.backend.runtime.is_stopped()
+            && self.backend.backend.session.is_active()
+        {
+            // Source invalidateOutputsLater: even when rollback succeeded,
+            // SDR could not be established. A RollbackFailed transaction
+            // already requested recovery, so avoid double invalidation.
+            self.backend.runtime.invalidate_outputs();
+        }
     }
     fn refresh_color_later(&self) {
         let publisher = Rc::downgrade(&self.publisher);

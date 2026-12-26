@@ -683,6 +683,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
     }
     pub fn capture_transition(
         &mut self,
+        hdr_active: bool,
         paint: &mut dyn FnMut(&mut R),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
         let binding = self.binding.borrow().clone()?;
@@ -693,7 +694,10 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
             && self
                 .scene
                 .has_color_managed_content(output.logical_viewport);
-        if color.hdr_active {
+        // Source renderContext selects the *current* native HDR transport.
+        // The offscreen destination is SDR, but a live HDR output requires
+        // the managed resolve even if its current scene has no tagged media.
+        if hdr_active {
             output.color_mode = OutputColorMode::HdrPq;
             output.peak_luminance = color.peak_luminance;
             output.reference_white = color.reference_white;
@@ -800,9 +804,10 @@ impl<R: NativeFrameRenderer> OutputDrawHost for SceneOutputDrawHost<R> {
     }
     fn capture_transition(
         &mut self,
+        hdr_active: bool,
         paint: &mut dyn FnMut(&mut dyn NativeFrameRenderer),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
-        SceneOutputDrawHost::capture_transition(self, &mut |renderer| paint(renderer))
+        SceneOutputDrawHost::capture_transition(self, hdr_active, &mut |renderer| paint(renderer))
     }
     fn take_renderer_begin(&mut self) -> bool {
         SceneOutputDrawHost::take_renderer_begin(self)

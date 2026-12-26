@@ -280,6 +280,31 @@ impl NativeColorPowerPolicy {
             state: self.hdr_state(backend, id),
         }
     }
+    /// Source DisplayRuntime::bindFrames recovery after three real HDR
+    /// rendering/commit failures. Caller has revalidated the route receipt.
+    /// A failed SDR transaction requests native topology recovery at the
+    /// owner; a successful one is not a user preference change.
+    pub fn hdr_render_failed(
+        &mut self,
+        backend: &impl NativeHdrBackend,
+        id: &DisplayId,
+    ) -> Option<bool> {
+        let output = backend
+            .states()
+            .into_iter()
+            .find(|s| &s.id == id && s.hdr_active)?;
+        let accepted = self.change_hdr(backend, id, &output, false).accepted;
+        if accepted {
+            self.hdr_notes.insert(
+                id.clone(),
+                HdrNote {
+                    status: HdrStatus::Reverted,
+                    detail: "HDR frame submission failed; restored SDR".into(),
+                },
+            );
+        }
+        Some(accepted)
+    }
     pub fn set_secure_scanout(&mut self, backend: &impl NativeHdrBackend, secure: bool) {
         if self.secure_scanout == secure {
             return;

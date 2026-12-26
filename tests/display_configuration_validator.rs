@@ -733,6 +733,53 @@ fn source_lock_startup_power_gates_hdr_restore_and_failed_restore_does_not_spin(
     assert_eq!(backend.changes.borrow().len(), 2);
 }
 
+#[test]
+fn source_hdr_render_failure_reverts_effective_transport_without_rewriting_preference() {
+    let backend = ControlledHdrBackend::new();
+    let mut policy = NativeColorPowerPolicy {
+        experimental_hdr_enabled: true,
+        ..Default::default()
+    };
+    let id = id("internal");
+    assert_eq!(policy.hdr_render_failed(&backend, &id), Some(true));
+    let state = policy.hdr_state(&backend, &id);
+    assert_eq!(state.status, HdrStatus::Reverted);
+    assert!(!state.active);
+    assert!(state.requested);
+    assert_eq!(state.scanout_bits_per_channel, 0);
+    assert_eq!(state.detail, "HDR frame submission failed; restored SDR");
+    assert_eq!(*backend.changes.borrow(), [(id.clone(), false)]);
+    assert_eq!(
+        *backend.tints.borrow(),
+        [(id.clone(), ColorTransform::default())]
+    );
+    assert_eq!(backend.notifications.get(), 1);
+    assert!(policy.suspended_color.is_empty());
+    // No repeated reconfiguration of an output that is already SDR.
+    assert_eq!(policy.hdr_render_failed(&backend, &id), None);
+    assert_eq!(backend.changes.borrow().len(), 1);
+}
+
+#[test]
+fn source_hdr_render_failure_failed_sdr_requests_recovery_not_false_sdr() {
+    let backend = ControlledHdrBackend::new();
+    let mut policy = NativeColorPowerPolicy {
+        experimental_hdr_enabled: true,
+        ..Default::default()
+    };
+    let id = id("internal");
+    backend.fail_once.set(true);
+    // The owner must invalidate even if the transaction's old state is
+    // intact; that old HDR route could not present its scene.
+    assert_eq!(policy.hdr_render_failed(&backend, &id), Some(false));
+    let state = policy.hdr_state(&backend, &id);
+    assert_eq!(state.status, HdrStatus::Failed);
+    assert!(state.active);
+    assert!(backend.tints.borrow().is_empty());
+    assert_eq!(backend.changes.borrow().len(), 1);
+    assert!(policy.suspended_color.is_empty());
+}
+
 fn fallback_hardware() -> HardwareSnapshot {
     let mut snapshot = hardware();
     snapshot.displays[0].connection_type = DisplayConnectionType::Internal;

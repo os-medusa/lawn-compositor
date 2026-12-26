@@ -1173,6 +1173,484 @@ fn controller_hdr_revalidates_blocking_modeset_and_restores_sdr() {
     );
 }
 #[test]
+fn source_hdr_render_failure_uses_current_route_and_tested_sdr_transaction() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            drm_output_configuration::GroupedConfigurationResult,
+            drm_output_discovery::NativeOutputConfig,
+            drm_properties::Property,
+            output_hdr_capability::NativeHdrCapability,
+            scene_output_host::{CompositedTarget, PreparedCompositedTarget, SceneDrawSettings},
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        core::native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
+        display::{
+            display_manager::DisplayManager,
+            display_types::{AppliedConfiguration, DisplayId},
+            hdr_state::HdrStatus,
+            native_configuration::{
+                NativeConfigurationOptions, NativeModeChange, PreparedNativeMode,
+                configure_output_targets,
+            },
+            native_exact_configuration::{
+                NativeColorPowerPolicy, NativeOutputState, native_output_states,
+            },
+            native_hdr_runtime::NativeHdrBackend,
+            native_initial_outputs::{NativeBoundHead, NativeInitialOutputs, NativeOutputDevice},
+            native_scene_output::SceneOutputBinding,
+            output_frame_binding::{FrameTokens, OutputFrameBinding},
+        },
+        input::{input_manager::InputManager, seat::Seat},
+        render::egl_renderer::EglRenderer,
+        scene::scene::Scene,
+        session::{session_controller::SessionController, session_state::SessionState},
+        wm::window_manager::WindowManager,
+    };
+    const RGB10: u32 = Fourcc::Xrgb2101010 as u32;
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct Target;
+    impl CompositedTarget for Target {
+        fn begin(&mut self, _: &mut EglRenderer) -> bool {
+            false
+        }
+        fn finish(&mut self, _: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            (false, None)
+        }
+    }
+    struct Host(DrawHost, Box<dyn CompositedTarget>);
+    impl OutputDrawHost for Host {
+        fn render_attempt(
+            &mut self,
+            req: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            let hdr = req.hdr_active;
+            let mut frame = self.0.render_attempt(req, prepared, controller)?;
+            if hdr {
+                frame.planes[0].format = RGB10;
+            }
+            frame.composited = Some(Box::new(Storage));
+            Some(frame)
+        }
+        fn can_replace_composited_target(&self) -> bool {
+            true
+        }
+        fn replace_composited_target(&mut self, target: Box<dyn CompositedTarget>) {
+            self.1 = target;
+        }
+    }
+    // Use the real grouped KMS test/commit/ownership code; only the
+    // compositor target acquisition and kernel device are controlled.
+    struct Backend(Rc<NativeInitialOutputs>);
+    impl NativeHdrBackend for Backend {
+        fn states(&self) -> Vec<NativeOutputState> {
+            native_output_states(&self.0).unwrap()
+        }
+        fn applied(&self) -> Option<AppliedConfiguration> {
+            Some(AppliedConfiguration::default())
+        }
+        fn configure(
+            &self,
+            change: NativeModeChange,
+            options: NativeConfigurationOptions,
+        ) -> GroupedConfigurationResult {
+            configure_output_targets(
+                &self.0,
+                &[change],
+                options,
+                || true,
+                |head, change, _, park, _| {
+                    let runtime = &head.output.runtime;
+                    let reservation = runtime
+                        .inspect(|driver| {
+                            driver.reserve_configuration(
+                                change.mode,
+                                change.enabled,
+                                change.blanked,
+                                change.reference_white,
+                                change.hdr.then_some(1000),
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+                    let primary = PlaneContent {
+                        format: if change.hdr { RGB10 } else { XRGB },
+                        ..composed(if change.hdr { 80 } else { 81 })
+                    };
+                    let driver = runtime
+                        .inspect(|d| {
+                            d.complete_configuration(
+                                reservation,
+                                Some(CompositedBuffer {
+                                    primary,
+                                    storage: Box::new(Storage),
+                                }),
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+                    Ok(PreparedNativeMode {
+                        driver: Some(driver),
+                        target: Some(PreparedCompositedTarget::egl(Box::new(Target))),
+                        carried: None,
+                        park,
+                    })
+                },
+            )
+        }
+        fn set_tint(&self, id: &DisplayId, tint: ColorTransform) {
+            let head = self
+                .0
+                .heads()
+                .into_iter()
+                .find(|h| h.output.binding.model().display_id == id.value())
+                .unwrap();
+            assert!(!head.output.runtime.inspect(|d| d.hdr_active()).unwrap());
+            head.output.runtime.set_color_transform(tint);
+        }
+        fn set_secure(&self, _: bool) {}
+        fn color_changed(&self) {}
+        fn require_recovery(&self) {
+            panic!("single-device TEST_ONLY rejection has known old route");
+        }
+    }
+    for (reject_sdr, late_success) in [(false, false), (true, false), (false, true)] {
+        let mut cfg = commit_config();
+        cfg.planes[0].formats.insert(RGB10, vec![0]);
+        cfg.connector_properties.insert_property(
+            "HDR_OUTPUT_METADATA",
+            Property {
+                id: 301,
+                flags: drm_ffi::DRM_MODE_PROP_BLOB,
+                ..Default::default()
+            },
+        );
+        cfg.connector_properties.insert_property(
+            "Colorspace",
+            Property {
+                id: 302,
+                flags: drm_ffi::DRM_MODE_PROP_ENUM,
+                enums: BTreeMap::from([("Default".into(), 3), ("BT2020_RGB".into(), 17)]),
+                ..Default::default()
+            },
+        );
+        cfg.connector_properties.insert_property(
+            "max bpc",
+            Property {
+                id: 303,
+                value: 8,
+                flags: drm_ffi::DRM_MODE_PROP_RANGE,
+                range: Some((6, 12)),
+                ..Default::default()
+            },
+        );
+        let (f, ()) = NativeRuntimeFixture::new_with(
+            MainLoop::new().unwrap(),
+            cfg.clone(),
+            |driver, loop_| {
+                (
+                    DrmOutputRuntime::new(
+                        driver,
+                        Host(DrawHost::default(), Box::new(Target)),
+                        loop_,
+                    ),
+                    (),
+                )
+            },
+        );
+        let scene = Rc::new(Scene::default());
+        let compositor =
+            SurfaceDispatcher::with_surface_container(f.main.event_loop().clone(), scene.root());
+        let binding = OutputFrameBinding::new(
+            compositor.clone(),
+            &f.runtime,
+            Output {
+                name: "DP-1".into(),
+                display_id: "hdr-head".into(),
+                pixel_size: SIZE,
+                ..Default::default()
+            },
+            Rc::new(FrameTokens::default()),
+            false,
+        )
+        .unwrap();
+        let head = NativeBoundHead {
+            config: RefCell::new(NativeOutputConfig {
+                scanout: cfg,
+                primary_plane_id: PRIMARY,
+                mode: native_test_mode(),
+                modes: vec![native_test_mode()],
+                name: "DP-1".into(),
+                edid: vec![],
+                port_path: "DP-1".into(),
+                physical_size_mm: SIZE,
+                subpixel: drm::control::connector::SubPixel::HorizontalRgb,
+                plane_properties: plane_props(true),
+                allow_hdr: true,
+            }),
+            carried_frame: RefCell::new(None),
+            device: NativeOutputDevice {
+                key: "card0".into(),
+                path: "/dev/dri/card0".into(),
+                driver: "test".into(),
+                foreign_renderer: false,
+                format: XRGB,
+            },
+            output: SceneOutputBinding {
+                runtime: f.runtime.clone(),
+                binding,
+                settings: Rc::new(SceneDrawSettings::default()),
+                native_hdr: Some(NativeHdrCapability {
+                    formats: vec![RGB10],
+                    supported: true,
+                    peak_luminance: 1000.,
+                }),
+            },
+            cursor_sink: Rc::new(f.runtime.clone()),
+        };
+        let outputs = Rc::new(NativeInitialOutputs::new(vec![head]));
+        let head = outputs.heads().remove(0);
+        let seat = Seat::new();
+        let native_seat = Rc::new(ControlledNativeSeat::new());
+        let runtime = NativeSessionRuntime::attach(
+            outputs.clone(),
+            NativeSessionContext {
+                seat: native_seat.clone(),
+                session: SessionController::new(None, None, SessionState::Active),
+                manager: Rc::new(DisplayManager::default()),
+                compositor: compositor.clone(),
+                scene,
+                window_manager: WindowManager::new(
+                    compositor.clone(),
+                    f.main.event_loop().clone(),
+                    Some(seat.clone()),
+                ),
+                input: InputManager::new(seat, compositor, f.main.event_loop().clone()),
+                input_backend: None,
+                scene_sync: None,
+            },
+            None,
+        );
+        let backend = Backend(outputs);
+        let display = DisplayId::new("hdr-head");
+        assert!(
+            backend
+                .configure(
+                    NativeModeChange {
+                        display: display.clone(),
+                        mode: native_test_mode(),
+                        enabled: true,
+                        blanked: false,
+                        hdr: true,
+                        reference_white: 203,
+                    },
+                    NativeConfigurationOptions::default()
+                )
+                .succeeded()
+        );
+        let first = commits(&f.device);
+        assert_eq!(first.len(), 1);
+        let metadata =
+            prop(&first[0].0, CONNECTOR, 301).expect("actual HDR metadata property") as u32;
+        assert_ne!(metadata, 0);
+        assert_eq!(
+            blob_bytes(&f.device, metadata),
+            lawn_compositor::backend::drm::drm_properties::make_hdr10_metadata(1000)
+        );
+        assert_eq!(prop(&first[0].0, CONNECTOR, 302), Some(17));
+        assert_eq!(prop(&first[0].0, CONNECTOR, 303), Some(10));
+
+        let receipts = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = runtime.hdr_render_failed.connect({
+            let receipts = receipts.clone();
+            let runtime = Rc::downgrade(&runtime);
+            move |(epoch, head)| {
+                // Actual event is published without the driver borrow.
+                assert!(
+                    runtime
+                        .upgrade()
+                        .unwrap()
+                        .hdr_failure_current(epoch, &head.upgrade().unwrap())
+                        .unwrap()
+                );
+                receipts.borrow_mut().push((epoch, head));
+            }
+        });
+        // Use the actual runtime timer and source retry backoff (50, 100,
+        // then 200ms). The ordinary next-frame helper's ~100ms poll
+        // cannot cover even the first two consecutive failures.
+        let retry_dispatch_started = Cell::new(0);
+        let drive_retry_commit = |target: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while commits(&f.device).len() < target {
+                let armed = f.runtime.wakeup_armed().expect("source retry is armed");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "native retry did not commit: target {target}, actual {}, armed {armed}, now {}",
+                    commits(&f.device).len(),
+                    monotonic_now()
+                );
+                let remaining = (armed - monotonic_now()).max(0) as u64;
+                std::thread::sleep(std::time::Duration::from_nanos(remaining).clamp(
+                    std::time::Duration::from_millis(1),
+                    std::time::Duration::from_millis(20),
+                ));
+                let before = monotonic_now();
+                f.main.event_loop().dispatch().unwrap();
+                if commits(&f.device).len() == target {
+                    retry_dispatch_started.set(before);
+                }
+            }
+            assert_eq!(commits(&f.device).len(), target);
+        };
+        let prove_backoff = |failures: u64, expected_ms: i64| {
+            let (stats, period, source_deadline) = f
+                .runtime
+                .inspect(|d| {
+                    (
+                        d.scheduler().stats().failures,
+                        d.scheduler().period(),
+                        d.scheduler().deadline(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(stats, failures);
+            let armed = f.runtime.wakeup_armed().expect("source retry is armed");
+            assert_eq!(Some(armed), source_deadline);
+            // Bracket the actual failed syscall dispatch, rather than
+            // assuming a wall-clock host scheduling latency. After a
+            // known vblank the source can add its next draw-point offset.
+            assert!(
+                armed >= retry_dispatch_started.get() + expected_ms * MILLISECOND
+                    && armed <= monotonic_now() + expected_ms * MILLISECOND + period,
+                "after {failures} failures expected {expected_ms}ms retry, observed {}ms from dispatch",
+                (armed - retry_dispatch_started.get()) / MILLISECOND
+            );
+            eprintln!(
+                "recording KMS failure {failures}: armed source retry {}ms from dispatch",
+                (armed - retry_dispatch_started.get()) / MILLISECOND
+            );
+        };
+        // Two failures followed by a successful real KMS commit clear the
+        // streak. Only the next third consecutive failure may emit.
+        f.device
+            .real_results
+            .borrow_mut()
+            .extend([false, false, true]);
+        drive_retry_commit(2);
+        prove_backoff(1, 50);
+        drive_retry_commit(3);
+        prove_backoff(2, 100);
+        drive_retry_commit(4);
+        assert!(receipts.borrow().is_empty());
+        let frame = f
+            .runtime
+            .inspect(|d| d.frames().pending_frame().unwrap())
+            .unwrap();
+        f.flip(frame, 1);
+        f.device
+            .real_results
+            .borrow_mut()
+            .extend([false, false, false]);
+        f.runtime.schedule_frame(Reason::Scene, false);
+        drive_retry_commit(5);
+        prove_backoff(3, 50);
+        drive_retry_commit(6);
+        prove_backoff(4, 100);
+        assert!(receipts.borrow().is_empty());
+        drive_retry_commit(7);
+        prove_backoff(5, 200);
+        assert_eq!(receipts.borrow().len(), 1);
+        let (epoch, receipt) = receipts.borrow()[0].clone();
+        assert!(Rc::ptr_eq(&head, &receipt.upgrade().unwrap()));
+        assert!(runtime.hdr_failure_current(epoch, &head).unwrap());
+        assert!(
+            !runtime
+                .hdr_failure_current(epoch.wrapping_add(1), &head)
+                .unwrap()
+        );
+        // Identical connector/model/runtime identity is not the bound
+        // NativeBoundHead owner after replacement; the pointer must match.
+        let stale = Rc::new(NativeBoundHead {
+            config: RefCell::new(head.config.borrow().clone()),
+            carried_frame: RefCell::new(None),
+            device: head.device.clone(),
+            output: SceneOutputBinding {
+                runtime: f.runtime.clone(),
+                binding: head.output.binding.clone(),
+                settings: head.output.settings.clone(),
+                native_hdr: head.output.native_hdr.clone(),
+            },
+            cursor_sink: head.cursor_sink.clone(),
+        });
+        assert!(!runtime.hdr_failure_current(epoch, &stale).unwrap());
+        let guard = f.runtime.configuration_guard().unwrap();
+        assert_eq!(
+            runtime
+                .hdr_failure_current(epoch, &head)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        if late_success {
+            // The source posts recovery to its loop. An acknowledged HDR
+            // commit before the posted handler runs cancels the receipt.
+            drive_retry_commit(8);
+            assert!(!runtime.hdr_failure_current(epoch, &head).unwrap());
+            assert!(f.runtime.inspect(|d| d.hdr_active()).unwrap());
+            assert_eq!(receipts.borrow().len(), 1);
+            continue;
+        }
+        // Exactly the source fallback (not a fake HDR flag clear).
+        if reject_sdr {
+            f.device.test_results.borrow_mut().push_back(false);
+        }
+        let mut policy = NativeColorPowerPolicy {
+            experimental_hdr_enabled: true,
+            ..Default::default()
+        };
+        let result = policy.hdr_render_failed(&backend, &display);
+        assert_eq!(result, Some(!reject_sdr));
+        let state = policy.hdr_state(&backend, &display);
+        if reject_sdr {
+            assert!(state.active);
+            assert_eq!(state.status, HdrStatus::Failed);
+            assert_eq!(commits(&f.device).len(), 7);
+            assert!(runtime.hdr_failure_current(epoch, &head).unwrap());
+            // Native owner requests real topology recovery; a queued
+            // notification cannot reapply after that invalidation.
+            runtime.invalidate_outputs();
+            assert!(!runtime.hdr_failure_current(epoch, &head).unwrap());
+            native_seat.set_active(false);
+            assert!(
+                !runtime
+                    .hdr_failure_current(runtime.topology_epoch(), &head)
+                    .unwrap()
+            );
+        } else {
+            assert!(!state.active);
+            assert_eq!(state.status, HdrStatus::Reverted);
+            let last = commits(&f.device);
+            assert_eq!(last.len(), 8);
+            assert_eq!(last[7].2, 0); // blocking, TEST_ONLY-validated KMS modeset
+            for (p, v) in [(301, 0), (302, 3), (303, 8)] {
+                assert_eq!(prop(&last[7].0, CONNECTOR, p), Some(v));
+                assert_eq!(
+                    prop(tests(&f.device).last().unwrap(), CONNECTOR, p),
+                    Some(v)
+                );
+            }
+            assert!(!runtime.hdr_failure_current(epoch, &head).unwrap());
+        }
+    }
+}
+
+#[test]
 fn native_controller_real_token_and_tokenless_ioctl_failure_do_not_replace_release_fence() {
     struct TestDevice(UnixStream);
     impl AsFd for TestDevice {
@@ -8011,6 +8489,304 @@ fn output_blocked_resume_draws_fresh_instead_of_reasserting_old_client_scanout()
     f.enable();
     assert!(f.host.drawn > drawn);
     assert!(!f.driver.frames().shows_client_buffer());
+}
+
+#[test]
+fn scene_host_transition_resolves_live_hdr_then_sdr_without_native_frame() {
+    use lawn_compositor::{
+        backend::drm::{
+            composited_buffer::CompositedBuffer,
+            drm_output_discovery::NativeOutputConfig,
+            drm_properties::Property,
+            output_hdr_capability::NativeHdrCapability,
+            scene_output_host::{
+                CompositedTarget, PreparedCompositedTarget, SceneDrawCallbacks, SceneDrawSettings,
+            },
+            submitted_frame::CompositedFrameStorage,
+        },
+        compositor::{fence_watch::SurfaceDispatcher, output::Output},
+        display::{
+            display_manager::DisplayManager,
+            display_types::DisplayId,
+            native_configuration::{
+                NativeConfigurationOptions, NativeModeChange, PreparedNativeMode,
+                configure_output_targets,
+            },
+            native_initial_outputs::{NativeBoundHead, NativeInitialOutputs, NativeOutputDevice},
+            native_scene_output::{SceneOutputBinding, SceneOutputContext},
+            output_frame_binding::FrameTokens,
+        },
+        render::{
+            color_description::OutputColorMode,
+            egl_context::EglContext,
+            egl_render_target::EglRenderTarget,
+            egl_renderer::EglRenderer,
+            output_render_context::OutputRenderContext,
+            renderer::{Color, Renderer},
+        },
+        scene::scene::Scene,
+    };
+    struct Storage;
+    impl CompositedFrameStorage for Storage {}
+    struct Target(Rc<RefCell<EglRenderTarget>>);
+    impl CompositedTarget for Target {
+        fn capture_transition(
+            &mut self,
+            renderer: &mut EglRenderer,
+            output: OutputRenderContext,
+            paint: &mut dyn FnMut(&mut EglRenderer),
+        ) -> Option<Box<dyn Texture>> {
+            renderer
+                .capture_transition_texture(self.0.clone(), output, paint)
+                .map(|t| t as Box<dyn Texture>)
+        }
+        fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
+            renderer.begin_frame(self.0.clone())
+        }
+        fn finish(&mut self, renderer: &mut EglRenderer) -> (bool, Option<CompositedBuffer>) {
+            let ok = renderer.end_frame(&self.0);
+            (
+                ok,
+                ok.then(|| CompositedBuffer {
+                    primary: composed(55),
+                    storage: Box::new(Storage),
+                }),
+            )
+        }
+    }
+
+    // Real software EGL/FP16 working shaders. The native device and
+    // framebuffer storage are recording KMS fixtures; the 8-bit pbuffer is
+    // only a geometry anchor for the SDR destination, never an HDR link.
+    let egl = EglContext::create_surfaceless(8).unwrap();
+    let renderer = Rc::new(RefCell::new(EglRenderer::new(egl.clone())));
+    if !renderer.borrow_mut().supports_managed_color() {
+        eprintln!("managed transition test requires a real FP16 working target");
+        return;
+    }
+    eprintln!("actual managed-color EGL renderer available for native transition");
+    let target = || {
+        Target(Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+        )))
+    };
+    let main = MainLoop::new().unwrap();
+    let scene = Rc::new(Scene::default());
+    scene.set_size(SIZE);
+    assert!(!scene.has_color_managed_content(Rect::from(SIZE)));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let settings = Rc::new(SceneDrawSettings::default());
+    let mut color = settings.color.get();
+    color.experimental_hdr_enabled = true;
+    color.peak_luminance = 1000.;
+    settings.color.set(color);
+    let rgb10 = Fourcc::Xrgb2101010 as u32;
+    let mut cfg = commit_config();
+    cfg.planes[0].formats.insert(rgb10, vec![0]);
+    cfg.connector_properties.insert_property(
+        "HDR_OUTPUT_METADATA",
+        Property {
+            id: 301,
+            flags: drm_ffi::DRM_MODE_PROP_BLOB,
+            ..Default::default()
+        },
+    );
+    cfg.connector_properties.insert_property(
+        "Colorspace",
+        Property {
+            id: 302,
+            flags: drm_ffi::DRM_MODE_PROP_ENUM,
+            enums: BTreeMap::from([("Default".into(), 3), ("BT2020_RGB".into(), 17)]),
+            ..Default::default()
+        },
+    );
+    cfg.connector_properties.insert_property(
+        "max bpc",
+        Property {
+            id: 303,
+            value: 8,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE,
+            range: Some((6, 12)),
+            ..Default::default()
+        },
+    );
+    let (f, mut binding) = NativeRuntimeFixture::new_with(main, cfg.clone(), |driver, loop_| {
+        let context = SceneOutputContext {
+            renderer: renderer.clone(),
+            scene: scene.clone(),
+            manager: Rc::new(DisplayManager::default()),
+            compositor,
+            tokens: Rc::new(FrameTokens::default()),
+            event_loop: loop_,
+        };
+        let binding = SceneOutputBinding::new(
+            driver,
+            target(),
+            &context,
+            Output {
+                name: "DP-1".into(),
+                display_id: "transition".into(),
+                pixel_size: SIZE,
+                ..Default::default()
+            },
+            settings.clone(),
+            SceneDrawCallbacks::default(),
+            false,
+        )
+        .unwrap();
+        (binding.runtime.clone(), binding)
+    });
+    binding.native_hdr = Some(NativeHdrCapability {
+        formats: vec![rgb10],
+        supported: true,
+        peak_luminance: 1000.,
+    });
+    let outputs = NativeInitialOutputs::new(vec![NativeBoundHead {
+        config: RefCell::new(NativeOutputConfig {
+            scanout: cfg,
+            primary_plane_id: PRIMARY,
+            mode: native_test_mode(),
+            modes: vec![native_test_mode()],
+            name: "DP-1".into(),
+            edid: vec![],
+            port_path: "DP-1".into(),
+            physical_size_mm: SIZE,
+            subpixel: drm::control::connector::SubPixel::HorizontalRgb,
+            plane_properties: plane_props(true),
+            allow_hdr: true,
+        }),
+        carried_frame: RefCell::new(None),
+        device: NativeOutputDevice {
+            key: "card0".into(),
+            path: "/dev/dri/card0".into(),
+            driver: "mock".into(),
+            foreign_renderer: false,
+            format: XRGB,
+        },
+        output: binding,
+        cursor_sink: Rc::new(f.runtime.clone()),
+    }]);
+    for active in [true, false] {
+        // Actual grouped TEST_ONLY and blocking KMS commit update the
+        // driver's transport and own the candidate buffer before capture.
+        let result = configure_output_targets(
+            &outputs,
+            &[NativeModeChange {
+                display: DisplayId::new("transition"),
+                mode: native_test_mode(),
+                enabled: true,
+                blanked: false,
+                hdr: active,
+                reference_white: 203,
+            }],
+            NativeConfigurationOptions::default(),
+            || true,
+            |head, change, _, park, _| {
+                let reservation = head
+                    .output
+                    .runtime
+                    .inspect(|driver| {
+                        driver.reserve_configuration(
+                            change.mode,
+                            change.enabled,
+                            change.blanked,
+                            change.reference_white,
+                            change.hdr.then_some(1000),
+                        )
+                    })
+                    .unwrap()
+                    .unwrap();
+                let primary = PlaneContent {
+                    format: if active { rgb10 } else { XRGB },
+                    ..composed(80 + u32::from(active))
+                };
+                let prepared = head
+                    .output
+                    .runtime
+                    .inspect(|driver| {
+                        driver.complete_configuration(
+                            reservation,
+                            Some(CompositedBuffer {
+                                primary,
+                                storage: Box::new(Storage),
+                            }),
+                        )
+                    })
+                    .unwrap()
+                    .unwrap();
+                Ok(PreparedNativeMode {
+                    driver: Some(prepared),
+                    target: Some(PreparedCompositedTarget::typed(
+                        &renderer,
+                        Box::new(target()),
+                    )),
+                    carried: None,
+                    park,
+                })
+            },
+        );
+        assert!(result.succeeded(), "{result:?}");
+        assert_eq!(f.runtime.inspect(|d| d.hdr_active()).unwrap(), active);
+        assert!(
+            !settings.color.get().hdr_active,
+            "settings are not the native transport authority"
+        );
+        let commits_before = commits(&f.device);
+        let connector = &commits_before.last().unwrap().0;
+        assert_eq!(
+            prop(connector, CONNECTOR, 302),
+            Some(if active { 17 } else { 3 })
+        );
+        assert_eq!(
+            prop(connector, CONNECTOR, 303),
+            Some(if active { 10 } else { 8 })
+        );
+        let before = f.runtime.inspect(|d| d.statistics()).unwrap();
+        let snapshot = f
+            .runtime
+            .capture_transition(&mut |r| {
+                assert!(r.state().capturing);
+                assert_eq!(
+                    r.state().color_managed(),
+                    active,
+                    "live driver controls managed resolve"
+                );
+                assert_eq!(r.state().output_context().color_mode, OutputColorMode::Sdr);
+                r.clear(Color {
+                    r: 0.,
+                    g: 1.,
+                    b: 0.,
+                    a: 1.,
+                });
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.size(), SIZE);
+        // Read actual returned texture through ordinary GLES SDR path.
+        let mut r = renderer.borrow_mut();
+        r.set_output_context(OutputRenderContext {
+            logical_viewport: Rect::from(SIZE),
+            native_target_size: SIZE,
+            ..Default::default()
+        });
+        assert!(r.begin_frame(target().0));
+        let image = r.capture_frame(|r| r.draw_texture(snapshot.as_ref(), Rect::from(SIZE), 1.));
+        let pixel = image.pixel(SIZE.width / 2, SIZE.height / 2);
+        assert_eq!(pixel >> 24, 255);
+        assert!(
+            ((pixel >> 16) & 255) <= 1 && ((pixel >> 8) & 255) >= 254 && (pixel & 255) <= 1,
+            "actual resolved color was {pixel:#010x}"
+        );
+        r.cancel_frame();
+        drop(r);
+        let after = f.runtime.inspect(|d| d.statistics()).unwrap();
+        assert_eq!(after.renders, before.renders);
+        assert_eq!(after.kms_commits, before.kms_commits);
+        assert_eq!(after.unique_completions, before.unique_completions);
+        assert_eq!(commits(&f.device).len(), commits_before.len());
+        eprintln!("actual EGL transition pixels correct with driver HDR active={active}");
+    }
 }
 
 #[test]

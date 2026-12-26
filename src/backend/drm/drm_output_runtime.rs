@@ -957,6 +957,19 @@ impl DrmOutputRuntime {
                 && driver.last_presented_secure()
         })
     }
+    /// Read the original third-failure latch without servicing the driver
+    /// (which could itself commit a frame and clear the failure streak).
+    pub(crate) fn hdr_render_failure_pending(&self) -> io::Result<bool> {
+        let driver = self
+            .0
+            .driver
+            .try_borrow()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if driver.configuration_route().configuring {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(driver.hdr_render_failure_pending())
+    }
     pub fn retire_removed_device(&self) -> io::Result<()> {
         self.update(|driver| driver.retire_removed_device())
     }
@@ -1142,7 +1155,9 @@ impl DrmOutputRuntime {
             .host
             .try_borrow_mut()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let texture = host.capture_transition(paint);
+        // The current driver owns the acknowledged native transport.
+        // Scene settings alone do not track HDR modeset/rollback changes.
+        let texture = host.capture_transition(driver.hdr_active(), paint);
         drop(host);
         drop(driver);
         // Snapshot painting is invoked while the hierarchy is already

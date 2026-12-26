@@ -14,7 +14,10 @@ use crate::{
         scene_sync::SceneSync,
         session_policies::{GpuSleepPolicy, SecurePresentationRuntime, SecureScanoutPolicy},
     },
-    display::{display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs},
+    display::{
+        display_manager::DisplayManager,
+        native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+    },
     input::input_manager::InputManager,
     render::output_scheduler::Reason,
     scene::scene::Scene,
@@ -49,6 +52,9 @@ struct NativeVulkanLifetime {
 pub struct NativeSessionRuntime {
     pub outputs: Rc<NativeInitialOutputs>,
     pub outputs_invalidated: Signal<()>,
+    /// Deliver the third failure of the exact current route, never a
+    /// connector-name-only receipt from a retired or replaced output.
+    pub hdr_render_failed: Signal<(u64, Weak<NativeBoundHead>)>,
     topology_epoch: Cell<u64>,
     context: NativeSessionContext,
     boost: Weak<AmdgpuBoost>,
@@ -87,6 +93,7 @@ impl NativeSessionRuntime {
         let this = Rc::new(Self {
             outputs,
             outputs_invalidated: Signal::default(),
+            hdr_render_failed: Signal::default(),
             topology_epoch: Cell::new(0),
             context,
             boost: boost.map_or_else(Weak::new, Rc::downgrade),
@@ -282,6 +289,7 @@ impl NativeSessionRuntime {
                     }
                 });
             let weak = Rc::downgrade(self);
+            let hdr_head = Rc::downgrade(&head);
             let boost = head.output.runtime.events().connect(move |event| {
                 let Some(this) = weak.upgrade() else { return };
                 match event {
@@ -289,6 +297,10 @@ impl NativeSessionRuntime {
                         if let Some(boost) = this.boost.upgrade() {
                             boost.observe_deadline_pressure(source as u64, pressured);
                         }
+                    }
+                    OutputFrameEvent::HdrRenderFailed => {
+                        this.hdr_render_failed
+                            .emit((this.topology_epoch.get(), hdr_head.clone()));
                     }
                     OutputFrameEvent::Discarded { .. }
                         if this.context.session.auth_ui_presented()
@@ -408,6 +420,24 @@ impl NativeSessionRuntime {
             );
         }
         Ok(())
+    }
+    /// Revalidate the source's posted HDR notification at execution, not
+    /// only at emission: a successful frame, route replacement, seat loss
+    /// or topology invalidation makes the previous receipt obsolete.
+    pub fn hdr_failure_current(&self, epoch: u64, head: &Rc<NativeBoundHead>) -> io::Result<bool> {
+        if self.is_stopped()
+            || epoch != self.topology_epoch.get()
+            || !self.context.seat.is_active()
+            || !self.context.session.seat_active()
+            || !self
+                .outputs
+                .heads()
+                .iter()
+                .any(|current| Rc::ptr_eq(current, head))
+        {
+            return Ok(false);
+        }
+        head.output.runtime.hdr_render_failure_pending()
     }
     pub fn topology_epoch(&self) -> u64 {
         self.topology_epoch.get()
@@ -634,8 +664,8 @@ use crate::{
     core::capture_runtime::CaptureRuntime,
     display::{
         native_initial_outputs::{
-            NativeBoundHead, NativeInitialDependencies, PreparedNativeHead,
-            bind_initial_native_outputs, bind_prepared_heads, bind_reprobe_native_outputs,
+            NativeInitialDependencies, PreparedNativeHead, bind_initial_native_outputs,
+            bind_prepared_heads, bind_reprobe_native_outputs,
         },
         native_scene_output::SceneOutputContext,
         output_frame_binding::FrameTokens,

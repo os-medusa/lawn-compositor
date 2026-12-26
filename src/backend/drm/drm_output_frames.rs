@@ -141,6 +141,7 @@ pub trait OutputDrawHost {
     /// a KMS frame, submit callbacks or publish presentation feedback.
     fn capture_transition(
         &mut self,
+        _hdr_active: bool,
         _paint: &mut dyn FnMut(&mut dyn NativeFrameRenderer),
     ) -> Option<Box<dyn crate::render::texture::Texture>> {
         None
@@ -1052,6 +1053,16 @@ impl DrmOutputFrames {
     }
     pub fn hdr_active(&self) -> bool {
         self.hdr_metadata.unwrap_or(0) != 0
+    }
+    /// The source's posted HDR failure notification is conditional on
+    /// the streak still being live; a successful commit or replacement
+    /// clears it before the delayed SDR request runs.
+    pub(crate) fn hdr_render_failure_pending(&self) -> bool {
+        self.hdr_active()
+            && self.hdr_failures >= 3
+            && !self.retiring
+            && self.renderer_issue.get()
+            && (self.session_active)()
     }
     fn note_hdr_failure(&mut self) {
         if self.hdr_active() {
