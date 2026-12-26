@@ -235,6 +235,7 @@ impl VulkanPoolCoordinator {
     /// in SubmittedFrame, and these pools retain exact GPU submissions.
     pub fn retire_all(&self) {
         self.accepting.set(false);
+        self.device.foreign_storage_claims().withdraw();
         for pool in self.pools.snapshot() {
             pool.retire();
         }

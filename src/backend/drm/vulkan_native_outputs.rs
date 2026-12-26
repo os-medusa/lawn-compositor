@@ -153,7 +153,8 @@ impl VulkanNativeOwner {
         for config in discovery.outputs {
             let target = self.create_target(native, &config, discovery.format, false)?;
             let controller =
-                ScanoutController::new(native.importer.clone(), config.scanout.clone());
+                ScanoutController::new(native.importer.clone(), config.scanout.clone())
+                    .with_foreign_storage_claims(self.device.foreign_storage_claims().clone());
             if !controller.has_primary_plane() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }

@@ -173,6 +173,9 @@ run_tests native-pool-coordinator-policy "$libtest" 2 1 backend::drm::vulkan_com
 run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_composited_target::tests::device_poison_withdraws_shared_terminal_authority_without_any_output --ignored --exact
 run_tests native-terminal-seat-policy "$libtest" 1 0 core::native_session_runtime::terminal_session_tests::native_terminal_stop_withdraws_authority_before_seat_observers_but_egl_pause_resumes --exact
 run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_device::foreign_storage_tests::
+run_tests native-shared-foreign-storage-arbiter "$libtest" 2 0 render::foreign_storage::tests::
+run_tests native-plane-provisional-storage "$libtest" 1 0 backend::drm::scanout_controller::foreign_storage_tests::
+run_tests native-plane-retirement-storage "$libtest" 2 0 backend::drm::submitted_frame::tests::foreign_storage_tests::
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
 # Real staging ownership and measured command/wait count gate. Timing itself
 # is recorded evidence, not a portable speed or energy assertion.
