@@ -2,7 +2,7 @@ name: Compositor validation
 
 on:
   push:
-    branches: [main]
+    branches: [qualification/storage-desk-visual-237f0363]
   pull_request:
   workflow_dispatch:
 

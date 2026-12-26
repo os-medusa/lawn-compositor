@@ -1,7 +1,7 @@
 name: Vulkan offscreen qualification
 on:
   push:
-    branches: [main]
+    branches: [qualification/storage-desk-visual-237f0363]
     paths:
       - '.github/workflows/vulkan-offscreen.yml'
       - 'src/**'
@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   software-vulkan:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/qualification/storage-desk-visual-237f0363'
     runs-on: ubuntu-latest
     container: debian:trixie-slim
     timeout-minutes: 60
