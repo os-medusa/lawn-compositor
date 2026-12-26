@@ -51,6 +51,10 @@ a different renderer, virtual desktop, or successful ready notification.
   silently losing those outputs.
 - Ordinary completion is asynchronous; actual pending fences wake the
   existing event loop and the shared pool coordinator reaps every head.
+  [Transactional local upload staging](vulkan-shm-staging.md) batches dirty
+  SHM and owned texture copies into their actual root command, rather than
+  waiting separately on every texture. A bounded CPU staging budget has
+  an exceptional checked synchronous pressure fallback.
   A failed or unknown completion cannot authorize reuse. Secure rendering
   requires the exact issuing command's positive GPU proof before KMS
   handoff, and the existing matching presentation ledger remains required.

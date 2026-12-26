@@ -20,6 +20,13 @@ The gate uses Debian Trixie Mesa llvmpipe, an explicit CPU ICD, a validation-lay
   independent strict comparator. The separate 22 WindowAnimation and 17
   Overview tests exercise the real node behavior, complete local GPU frames
   and matching presentation receipt models, not texture primitives alone.
+* Five actual [local staged-upload tests](vulkan-shm-staging.md) cover
+  applied guarded SHM even after cancellation and late unissued command
+  retirement, exact same-device cross-output image versions, nested/private
+  deduplication and actual transfer storage retention, and shared CPU
+  staging pressure. The frame-active full-copy comparison requires exact
+  equal final pixels and the real 25-versus-one submission/wait cadence;
+  wall times are recorded but are not a portable speed or energy gate.
 * The actual named compositor socket test remains mandatory: a separate unprivileged layer-shell client creates and commits SHM storage, receives configure and matching frame callback, and the process retires. Missing DRM node, login and missing ICD requests must fail before publishing the socket or readiness. This is fail-closed admission, not positive native Vulkan proof.
 
 The retained CI evidence contains actual source oracle raw bytes, actual renderer raw bytes, pixel comparison JSON with exact mismatches, executable hashes, separate logs for each test group, the validation canary and real wire trace. Failure evidence is preserved, and a zero-test or skipped-required-test result is never a passing qualification.

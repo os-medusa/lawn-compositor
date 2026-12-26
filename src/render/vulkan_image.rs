@@ -7,7 +7,7 @@
 
 use super::{
     texture::{PixelFormat, Texture, TextureMetadata},
-    vulkan_device::{Result, VulkanCommand, VulkanDevice, VulkanError},
+    vulkan_device::{PendingUploadCharge, Result, VulkanCommand, VulkanDevice, VulkanError},
 };
 use ash::vk;
 use lawn_toolkit::{
@@ -77,6 +77,8 @@ pub(crate) struct VulkanBuffer {
     size: usize,
     allocation_size: vk::DeviceSize,
     flags: vk::MemoryPropertyFlags,
+    #[cfg(test)]
+    usage: vk::BufferUsageFlags,
 }
 impl VulkanBuffer {
     pub(crate) fn host(
@@ -104,6 +106,8 @@ impl VulkanBuffer {
             size,
             allocation_size: 0,
             flags: vk::MemoryPropertyFlags::empty(),
+            #[cfg(test)]
+            usage,
         };
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
         let (index, flags) = owner
@@ -122,14 +126,26 @@ impl VulkanBuffer {
         owner.check_vk(unsafe { device.bind_buffer_memory(buffer, result.memory, 0) })?;
         Ok(Rc::new(result))
     }
+    #[cfg(test)]
+    pub(crate) fn usage(&self) -> vk::BufferUsageFlags {
+        self.usage
+    }
     pub(crate) fn raw(&self) -> vk::Buffer {
         self.buffer
     }
     pub(crate) fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.write_parts(&[bytes])
+    }
+    /// Pack immutable CPU upload versions into one mapped transfer buffer,
+    /// without building a second contiguous CPU copy of the batch.
+    pub(crate) fn write_parts(&self, parts: &[&[u8]]) -> Result<()> {
         if self.owner.is_poisoned() {
             return Err(VulkanError::Poisoned);
         }
-        if bytes.len() != self.size {
+        let length = parts
+            .iter()
+            .try_fold(0usize, |size, bytes| size.checked_add(bytes.len()));
+        if length != Some(self.size) {
             return Err(VulkanError::Invalid("staging write length"));
         }
         let device = self.owner.device();
@@ -144,7 +160,17 @@ impl VulkanBuffer {
                 vk::MemoryMapFlags::empty(),
             )
         })?;
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len()) };
+        let mut offset = 0;
+        for bytes in parts {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    mapped.cast::<u8>().add(offset),
+                    bytes.len(),
+                )
+            };
+            offset += bytes.len();
+        }
         let result = if self.flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
             Ok(())
         } else {
@@ -204,6 +230,14 @@ impl Drop for VulkanBuffer {
     }
 }
 
+struct PendingUpload {
+    pixels: Vec<u8>,
+    // A charge belongs to the immutable CPU version itself, independent of
+    // how many graph/image owners retain it. None is allowed only inside
+    // stage_new_image's local synchronous pressure fallback, never a
+    // CPU-staged texture published to a wrapper.
+    charge: Option<PendingUploadCharge>,
+}
 /// A renderer-local optimal tiling image. Layout tracks the last **accepted
 /// submission's** final layout (queue ordering handles subsequent use). Never
 /// update it while recording abandoned commands.
@@ -217,6 +251,10 @@ pub(crate) struct VulkanImage {
     usage: vk::ImageUsageFlags,
     levels: u32,
     layout: Cell<vk::ImageLayout>,
+    // CPU-side immutable RGBA version. It is independent of any output or
+    // unsubmitted command. Only a positively accepted same-queue upload
+    // consumes it, after the command has retained its own staging storage.
+    pending_upload: RefCell<Option<Rc<PendingUpload>>>,
 }
 impl VulkanImage {
     pub(crate) fn new(
@@ -377,6 +415,7 @@ impl VulkanImage {
             usage,
             levels,
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            pending_upload: RefCell::default(),
         };
         let req = unsafe { device.get_image_memory_requirements(image) };
         let (index, _) = owner
@@ -427,6 +466,39 @@ impl VulkanImage {
     }
     pub(crate) fn set_submitted_layout(&self, layout: vk::ImageLayout) {
         self.layout.set(layout);
+    }
+    pub(crate) fn has_pending_upload(&self) -> bool {
+        self.pending_upload.borrow().is_some()
+    }
+    fn pending_pixels(&self) -> Option<Rc<PendingUpload>> {
+        self.pending_upload.borrow().clone()
+    }
+    fn stage_unique_replacement(&mut self, pixels: Vec<u8>) -> std::result::Result<(), Vec<u8>> {
+        let pending = self.pending_upload.get_mut();
+        if let Some(old) = pending.as_mut().and_then(Rc::get_mut) {
+            // This exact same-size version has no recorded or in-flight
+            // consumers. Reuse its original charge rather than briefly
+            // reserving twice for a wholly unobserved update.
+            debug_assert_eq!(old.pixels.len(), pixels.len());
+            debug_assert!(old.charge.is_some());
+            old.pixels = pixels;
+            return Ok(());
+        }
+        let Some(charge) = self.owner.reserve_pending_upload(pixels.len()) else {
+            return Err(pixels);
+        };
+        *pending = Some(Rc::new(PendingUpload {
+            pixels,
+            charge: Some(charge),
+        }));
+        Ok(())
+    }
+    /// Publish queue-ordered sampleability after actual accepted submit,
+    /// not CPU/GPU completion or permission to present. The GPU staging
+    /// allocation is independently retained by the issuing submission.
+    pub(crate) fn accept_submitted_sample(&self) {
+        self.set_submitted_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.pending_upload.take();
     }
     pub(crate) fn belongs_to(&self, owner: &Rc<VulkanDevice>) -> bool {
         Rc::ptr_eq(&self.owner, owner)
@@ -655,12 +727,7 @@ impl VulkanTexture {
         format: PixelFormat,
     ) -> Result<Box<Self>> {
         let rgba = rgba_pixels(size, pixels, stride, format)?;
-        let image = VulkanImage::new(
-            owner,
-            size,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        upload_rgba(owner, &image, &rgba)?;
+        let image = stage_new_image(owner, size, rgba)?;
         let texture = Box::new(Self {
             image: RefCell::new(image),
             format,
@@ -680,31 +747,39 @@ impl VulkanTexture {
         stride: i32,
         format: PixelFormat,
     ) -> Result<()> {
-        let current = self.image.borrow();
+        let mut current = self.image.borrow_mut();
+        if owner.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
         if self.rendered || format != self.format || !current.belongs_to(owner) {
             return Err(VulkanError::Invalid("texture owner or format"));
         }
-        let rgba = rgba_pixels(current.size(), pixels, stride, format)?;
-        if Rc::strong_count(&current) > 1 {
-            // A previously recorded or submitted draw owns this exact
-            // version. Allocate a new compatible image and publish it only
-            // after its own transfer proof; old draws keep old pixels.
-            let replacement = VulkanImage::new(
-                owner,
-                current.size(),
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            )?;
-            upload_rgba(owner, &replacement, &rgba)?;
-            drop(current);
-            self.image.replace(replacement);
-            self.clear_mips();
-            Ok(())
-        } else {
-            upload_rgba(owner, &current, &rgba)?;
-            drop(current);
-            self.clear_mips();
-            Ok(())
+        let size = current.size();
+        let mut rgba = rgba_pixels(size, pixels, stride, format)?;
+        if let Some(unique) = Rc::get_mut(&mut current) {
+            // No recorded draw, issuing submission or other image owner can
+            // observe this replacement. Coalesce unobserved updates and
+            // reuse compatible storage only under unique ownership.
+            match unique.stage_unique_replacement(rgba) {
+                Ok(()) => {
+                    drop(current);
+                    self.clear_mips();
+                    return Ok(());
+                }
+                Err(pixels) => rgba = pixels,
+            }
         }
+        // Any earlier draw (including a different output's unissued graph)
+        // pins its exact immutable image/CPU version. If a CPU charge cannot
+        // be reserved, stage_new_image proves a distinct replacement before
+        // publishing it; a pre-submit failure leaves this old version intact.
+        drop(current);
+        // A device loss can synchronously notify the native owner. Never
+        // hold the texture RefCell borrow over this fallible Vulkan work.
+        let replacement = stage_new_image(owner, size, rgba)?;
+        self.image.replace(replacement);
+        self.clear_mips();
+        Ok(())
     }
     pub(crate) fn image(&self) -> Rc<VulkanImage> {
         self.image.borrow().clone()
@@ -721,67 +796,186 @@ impl Texture for VulkanTexture {
         self.format
     }
 }
-fn upload_rgba(owner: &Rc<VulkanDevice>, image: &Rc<VulkanImage>, pixels: &[u8]) -> Result<()> {
-    let staging = VulkanBuffer::host(owner, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
-    staging.write(pixels)?;
-    let command = owner.command()?;
-    let old = image.layout();
-    let (src_stage, src_access) = match old {
-        vk::ImageLayout::UNDEFINED => (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-        ),
-        _ => return Err(VulkanError::Invalid("unexpected local texture layout")),
-    };
-    // SAFETY: The private image and staging buffer are on this device.
-    // Queue ordering plus the barriers cover previous samples before an
-    // in-place upload and all subsequent shader reads. Both are retained.
-    unsafe {
-        transition_image(
-            owner,
-            &command,
-            image,
-            LocalImageBarrier {
-                old,
-                new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_stage,
-                src_access,
-                dst_stage: vk::PipelineStageFlags2::TRANSFER,
-                dst_access: vk::AccessFlags2::TRANSFER_WRITE,
-            },
+fn stage_new_image(
+    owner: &Rc<VulkanDevice>,
+    size: Size,
+    pixels: Vec<u8>,
+) -> Result<Rc<VulkanImage>> {
+    let image = VulkanImage::new(
+        owner,
+        size,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    )?;
+    let charge = owner.reserve_pending_upload(pixels.len());
+    let pressure = charge.is_none();
+    image
+        .pending_upload
+        .replace(Some(Rc::new(PendingUpload { pixels, charge })));
+    if pressure {
+        // Exceptional compatibility fallback under the shared CPU budget.
+        // Use the previous synchronous one-copy cadence for this NEW image;
+        // never publish an uncharged pending payload or mutate an earlier
+        // recorded/accepted version on failure. Ordinary dirty textures
+        // use the single transactional root upload, with no separate wait.
+        let command = owner.command()?;
+        let mut retained = Vec::new();
+        record_staged_uploads(owner, &command, std::slice::from_ref(&image), &mut retained)?;
+        let mut submitted = match command.submit(retained) {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                // The distinct pressure image was never published to a
+                // texture. Its copied host/GPU storage may be quarantined
+                // by an unknown queue submission, but these uncharged CPU
+                // bytes are not a pending client transaction and need not
+                // survive it. Do not publish any accepted layout or retire
+                // the actual issuing GPU resources without proof.
+                image.pending_upload.take();
+                return Err(error);
+            }
+        };
+        image.accept_submitted_sample();
+        submitted.wait_for_proof()?;
+    }
+    Ok(image)
+}
+
+/// Pack small versions together. A single admitted large texture may have
+/// its own larger buffer (the existing byte_len cap still applies); all
+/// chunks are recorded into the SAME root command and share its real fence.
+/// This bounds the size of intermediate allocation/mapping, not the number
+/// of legitimate distinct textures an output may draw.
+const UPLOAD_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Record only immutable, deduplicated CPU upload versions actually used by
+/// the complete graph. No submission or wait here. In particular, an aborted
+/// command must not consume the CPU data or change the accepted image layout.
+pub(crate) fn record_staged_uploads(
+    owner: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    images: &[Rc<VulkanImage>],
+    retained: &mut Vec<Rc<dyn Any>>,
+) -> Result<()> {
+    if !Rc::ptr_eq(command.device(), owner) {
+        return Err(VulkanError::Invalid("upload command device"));
+    }
+    let mut chunks = Vec::new();
+    let mut total = 0;
+    for image in images {
+        let pixels = image
+            .pending_pixels()
+            .ok_or(VulkanError::Invalid("missing staged upload"))?;
+        let len = pixels.pixels.len();
+        if !image.belongs_to(owner)
+            || image.format() != TARGET_FORMAT
+            || image.levels() != 1
+            || !image
+                .usage()
+                .contains(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            || len != byte_len(image.size())?
+            || !matches!(
+                image.layout(),
+                vk::ImageLayout::UNDEFINED | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            )
+        {
+            return Err(VulkanError::Invalid("staged upload image or byte range"));
+        }
+        if total != 0 && total + len > UPLOAD_CHUNK_BYTES {
+            record_upload_chunk(owner, command, &chunks, total, retained)?;
+            chunks.clear();
+            total = 0;
+        }
+        chunks.push((image.clone(), pixels));
+        total += len;
+    }
+    if total != 0 {
+        record_upload_chunk(owner, command, &chunks, total, retained)?;
+    }
+    Ok(())
+}
+
+fn record_upload_chunk(
+    owner: &Rc<VulkanDevice>,
+    command: &VulkanCommand,
+    uploads: &[(Rc<VulkanImage>, Rc<PendingUpload>)],
+    bytes: usize,
+    retained: &mut Vec<Rc<dyn Any>>,
+) -> Result<()> {
+    let staging = VulkanBuffer::host(owner, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let parts: Vec<_> = uploads
+        .iter()
+        .map(|(_, upload)| upload.pixels.as_slice())
+        .collect();
+    staging.write_parts(&parts)?;
+    let range = color_range();
+    let mut before = Vec::with_capacity(uploads.len());
+    let mut after = Vec::with_capacity(uploads.len());
+    for (image, _) in uploads {
+        let (src_stage, src_access) = match image.layout() {
+            vk::ImageLayout::UNDEFINED => (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+            // Unique compatible storage may be reused only when no prior
+            // actual submission or unsubmitted consumer retains the image.
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            ),
+            _ => return Err(VulkanError::Invalid("staged upload layout")),
+        };
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image.raw())
+            .subresource_range(range);
+        before.push(
+            barrier
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .old_layout(image.layout())
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
         );
-        let regions = [vk::BufferImageCopy::default()
-            .image_subresource(color_layers())
-            .image_extent(extent(image.size()))];
-        owner.device().cmd_copy_buffer_to_image(
-            command.handle(),
-            staging.raw(),
-            image.raw(),
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &regions,
-        );
-        transition_image(
-            owner,
-            &command,
-            image,
-            LocalImageBarrier {
-                old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                src_stage: vk::PipelineStageFlags2::TRANSFER,
-                src_access: vk::AccessFlags2::TRANSFER_WRITE,
-                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-            },
+        after.push(
+            barrier
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
         );
     }
-    let retained: Vec<Rc<dyn Any>> = vec![staging, image.clone()];
-    let mut submitted = command.submit(retained)?;
-    image.set_submitted_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-    // This synchronous staging upload is the initial qualification path.
-    // Production will stage uploads in the transactional frame submission
-    // instead of waiting one fence for each dirty texture.
-    submitted.wait_for_proof()
+    // SAFETY: all images are distinct local packed RGBA versions on this
+    // exact graphics queue. Their subresource layouts are the last accepted
+    // states, all byte offsets are texel-aligned, host writes/flush precede
+    // queue submit, and this command independently retains every resource.
+    unsafe {
+        owner.device().cmd_pipeline_barrier2(
+            command.handle(),
+            &vk::DependencyInfo::default().image_memory_barriers(&before),
+        );
+        let mut offset = 0;
+        for (image, pixels) in uploads {
+            let regions = [vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(color_layers())
+                .image_extent(extent(image.size()))];
+            owner.device().cmd_copy_buffer_to_image(
+                command.handle(),
+                staging.raw(),
+                image.raw(),
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+            offset += pixels.pixels.len() as vk::DeviceSize;
+            retained.push(image.clone());
+        }
+        owner.device().cmd_pipeline_barrier2(
+            command.handle(),
+            &vk::DependencyInfo::default().image_memory_barriers(&after),
+        );
+    }
+    retained.push(staging);
+    Ok(())
 }
 pub(crate) fn bitmap_from_rgba(size: Size, pixels: &[u8]) -> Bitmap<'static> {
     Bitmap::copy_of(

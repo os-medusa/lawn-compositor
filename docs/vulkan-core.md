@@ -23,10 +23,12 @@ backend. Base: `88fb23c4203a44a1c69e8eb64da31cc8e4befce3`.
   through real fence completion. Unproven/failed submissions quarantine them
   instead of freeing memory possibly still referenced by the GPU. An old
   completed handle must not withdraw a new target busy claim.
-- Initial GPU uploads synchronously consume private copied SHM data and
-  actual checked transfer proof; never borrow volatile client mmap bytes as a
-  Rust slice. Production needs batched per-frame upload staging and async
-  retirement. No per-frame idle polling or fake GPU completion.
+- Initial GPU uploads synchronously consumed private copied SHM data and
+  actual checked transfer proof, never borrowing volatile client mmap bytes
+  as a Rust slice. The later [transactional upload staging](vulkan-shm-staging.md)
+  path takes owned CPU versions through the actual root GPU submission and
+  asynchronous retirement, with a bounded exceptional pressure fallback.
+  No per-frame idle polling or fake GPU completion.
 - Full repaint only, no managed/HDR color, imported DMA-BUF sampling,
   multi-pass effects, mipmaps, nested capture/animation passes or native KMS
   target until their actual owners land. Unsupported drawing invalidates the

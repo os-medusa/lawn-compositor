@@ -100,6 +100,51 @@ impl Drop for ForeignStorageClaim {
     }
 }
 
+/// Device-wide CPU staging charge across all outputs, copied surfaces and
+/// compositor-owned textures. Unused/hidden surfaces must not accumulate
+/// unbounded duplicate CPU bytes waiting for some future output draw.
+const MAX_PENDING_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+struct PendingUploadBudget {
+    used: Cell<usize>,
+    limit: Cell<usize>,
+}
+impl Default for PendingUploadBudget {
+    fn default() -> Self {
+        Self {
+            used: Cell::new(0),
+            limit: Cell::new(MAX_PENDING_UPLOAD_BYTES),
+        }
+    }
+}
+impl PendingUploadBudget {
+    fn reserve(self: &Rc<Self>, bytes: usize) -> Option<PendingUploadCharge> {
+        let next = self.used.get().checked_add(bytes)?;
+        if next > self.limit.get() {
+            return None;
+        }
+        self.used.set(next);
+        Some(PendingUploadCharge {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+pub(crate) struct PendingUploadCharge {
+    budget: Rc<PendingUploadBudget>,
+    bytes: usize,
+}
+impl Drop for PendingUploadCharge {
+    fn drop(&mut self) {
+        self.budget.used.set(
+            self.budget
+                .used
+                .get()
+                .checked_sub(self.bytes)
+                .expect("exact pending upload charge"),
+        );
+    }
+}
+
 /// One owner-thread logical device, on the selected actual physical adapter.
 /// A native callers' DRM device identity and extension checks must precede
 /// this constructor; offscreen/testing must explicitly use open_offscreen.
@@ -114,6 +159,11 @@ pub struct VulkanDevice {
     poisoned: Cell<bool>,
     poisoned_signal: Signal<()>,
     foreign_storage: Rc<ForeignStorageClaims>,
+    pending_uploads: Rc<PendingUploadBudget>,
+    #[cfg(test)]
+    accepted_submissions: Cell<u64>,
+    #[cfg(test)]
+    fence_waits: Cell<u64>,
 }
 impl VulkanDevice {
     pub fn enumerate() -> Result<Vec<PhysicalDevice>> {
@@ -217,7 +267,28 @@ impl VulkanDevice {
             poisoned: Cell::new(false),
             poisoned_signal: Signal::default(),
             foreign_storage: Rc::new(ForeignStorageClaims::default()),
+            pending_uploads: Rc::default(),
+            #[cfg(test)]
+            accepted_submissions: Cell::new(0),
+            #[cfg(test)]
+            fence_waits: Cell::new(0),
         }))
+    }
+    pub(crate) fn reserve_pending_upload(&self, bytes: usize) -> Option<PendingUploadCharge> {
+        self.pending_uploads.reserve(bytes)
+    }
+    #[cfg(test)]
+    pub(crate) fn pending_upload_bytes(&self) -> usize {
+        self.pending_uploads.used.get()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_pending_upload_limit(&self, bytes: usize) {
+        assert!(bytes >= self.pending_upload_bytes());
+        self.pending_uploads.limit.set(bytes);
+    }
+    #[cfg(test)]
+    pub(crate) fn queue_activity(&self) -> (u64, u64) {
+        (self.accepted_submissions.get(), self.fence_waits.get())
     }
     pub(crate) fn claim_foreign_storage(
         &self,
@@ -377,6 +448,10 @@ impl VulkanCommand {
             std::mem::forget(retained);
             return Err(error.into());
         }
+        #[cfg(test)]
+        self.owner
+            .accepted_submissions
+            .set(self.owner.accepted_submissions.get() + 1);
         let proof = Rc::new(VulkanFenceProof {
             owner: self.owner.clone(),
             fence,
@@ -429,6 +504,8 @@ impl VulkanFenceProof {
         if self.complete.get() {
             return Ok(true);
         }
+        #[cfg(test)]
+        self.owner.fence_waits.set(self.owner.fence_waits.get() + 1);
         match unsafe {
             self.owner
                 .device
@@ -481,8 +558,12 @@ impl VulkanSubmission {
     pub fn wait(&mut self, timeout_ns: u64) -> Result<bool> {
         self.proof.wait(timeout_ns)
     }
-    /// Synchronous qualification/CPU transfer only. Native frame scheduling
-    /// must use nonblocking completion and the existing output owner.
+    #[cfg(test)]
+    pub(crate) fn retained_resources(&self) -> &[Rc<dyn Any>] {
+        self.retained.as_deref().unwrap_or(&[])
+    }
+    /// Synchronous qualification or exceptional bounded CPU-staging
+    /// pressure only. Ordinary native frame scheduling does not wait.
     pub(crate) fn wait_for_proof(&mut self) -> Result<()> {
         if self.wait(5_000_000_000)? {
             Ok(())

@@ -665,6 +665,7 @@ impl RecordingSlot {
         waits: &[vk::SemaphoreSubmitInfo<'_>],
         sampled_attrs: &[&DmaBufAttributes],
         mut retained: Vec<Rc<dyn Any>>,
+        on_accepted: impl FnOnce(),
     ) -> Result<IssuedSlot> {
         if !self.slot.route_live() {
             return Err(ScanoutError::Retired);
@@ -712,6 +713,10 @@ impl RecordingSlot {
             submission: actual,
             wake: None,
         }));
+        // This pure owner-thread callback publishes only the exact local
+        // queue-ordered layouts/CPU upload receipts. The submitted resource
+        // owner is now retained; exporting a display fence may still fail.
+        on_accepted();
         let claim = DisplayClaim {
             slot: self.slot.clone(),
             ticket: self.ticket,
