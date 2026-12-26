@@ -8,6 +8,7 @@ use super::{
     display_types::{AppliedConfiguration, DisplayId, DisplayRotation},
     native_exact_configuration::NativeColorPowerPolicy,
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
+    native_rotation_transition::{NativeRotationTransition, RotationDependencies},
 };
 use crate::{
     backend::drm::drm_output_frames::RouteProof,
@@ -15,13 +16,17 @@ use crate::{
         fence_watch::SurfaceDispatcher,
         output::{Output, OutputTransform, OutputView},
     },
-    core::scene_sync::SceneSync,
+    core::{
+        capture_runtime::CaptureRuntime, scene_sync::SceneSync,
+        shell_desks_runtime::ShellDesksRuntime,
+    },
     cursor::cursor::Cursor,
     input::input_manager::InputManager,
     render::color_description::{
         ColorDescription, ColorPrimaries, ColorTransfer, common_output_encoding,
     },
     scene::{node::NodeRef, scene::Scene, screen_transition_node::ScreenTransitionNode},
+    session::session_controller::SessionController,
     wayland::{
         protocols::{
             ProtocolState,
@@ -76,6 +81,7 @@ pub struct NativeOutputPublisher {
     last_error: RefCell<Option<io::Error>>,
     startup_cover: RefCell<Option<NodeRef>>,
     startup_dock: Cell<bool>,
+    rotation: RefCell<Option<Rc<NativeRotationTransition>>>,
 }
 impl NativeOutputPublisher {
     /// Install after native heads exist; caller publishes the first successful
@@ -102,6 +108,7 @@ impl NativeOutputPublisher {
             last_error: RefCell::default(),
             startup_cover: RefCell::default(),
             startup_dock: Cell::new(false),
+            rotation: RefCell::default(),
         });
         let weak = Rc::downgrade(&this);
         this.manager.set_publisher(Some(Rc::new(move || {
@@ -209,6 +216,33 @@ impl NativeOutputPublisher {
             .map_err(|_| io::ErrorKind::WouldBlock)?;
         policy.startup_cover_showing = false;
         policy.keep_carried_frame = false;
+        Ok(())
+    }
+    /// Bind the actual source capture/scene owners before first publication.
+    pub fn attach_rotation_transition(
+        &self,
+        capture: &Rc<CaptureRuntime>,
+        session: &Rc<SessionController>,
+        effects: &ShellDesksRuntime,
+        background_ready: Rc<dyn Fn() -> bool>,
+    ) -> io::Result<()> {
+        if !capture.matches(session, &self.scene, &self.compositor)
+            || self.rotation.borrow().is_some()
+            || !capture.owns_rotation_layers(effects)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let rotation = NativeRotationTransition::new(RotationDependencies {
+            event_loop: &self.event_loop,
+            capture,
+            compositor: self.compositor.clone(),
+            outputs: &self.outputs,
+            windows: &self.windows,
+            session,
+            effects,
+            background_ready,
+        })?;
+        self.rotation.replace(Some(rotation));
         Ok(())
     }
     pub fn globals(&self) -> Vec<Option<OutputId>> {
@@ -427,7 +461,11 @@ impl NativeOutputPublisher {
         let heads = self.outputs.heads();
         let mut models =
             self.update_lit_and_colors(&server, &registry, applied.as_ref(), &heads)?;
+        let rotation = self.rotation.borrow().clone();
         let Some(applied) = applied else {
+            if let Some(rotation) = &rotation {
+                rotation.clear_layout();
+            }
             // Source unpublished is not removed: keep native globals until
             // reprobe replaces them, but the desktop and cursor go dark.
             self.primary_global.set(None);
@@ -442,6 +480,9 @@ impl NativeOutputPublisher {
             return Ok(());
         };
         let baseline = applied.logical_displays.is_empty();
+        if let Some(rotation) = &rotation {
+            rotation.capture_outgoing(&applied, &heads);
+        }
         let mut views = Vec::new();
         let mut topology = Vec::new();
         let mut seen = BTreeSet::new();
@@ -529,6 +570,9 @@ impl NativeOutputPublisher {
             self.windows.set_output_bounds(tree, desktop);
         })?;
         self.scene.set_size(desktop.size());
+        if let Some(rotation) = &rotation {
+            rotation.publish_geometry(&applied, &heads, desktop);
+        }
         self.publish_startup_cover(&applied, &heads, desktop)?;
         self.outputs
             .update_cursor_targets(&self.manager, &self.cursor);

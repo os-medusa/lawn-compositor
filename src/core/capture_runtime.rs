@@ -18,7 +18,8 @@ use crate::{
     core::{shell_desks_runtime::ShellDesksRuntime, shell_layers::ShellLayers},
     cursor::cursor::Cursor,
     display::{
-        display_manager::DisplayManager, native_initial_outputs::NativeInitialOutputs,
+        display_manager::DisplayManager,
+        native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
         output_frame_binding::OutputFrameBinding,
     },
     input::{
@@ -29,6 +30,7 @@ use crate::{
     scene::{
         node::{Content, NodeRef, NodeView},
         scene::Scene,
+        screen_transition_node::{Output as TransitionOutput, Outputs as TransitionOutputs},
         surface_node::SurfaceNode,
     },
     session::{session_controller::SessionController, session_teardown::SessionTeardown},
@@ -527,6 +529,134 @@ impl CaptureRuntime {
             }
             frames
         }))
+    }
+    pub(crate) fn owns_rotation_layers(&self, effects: &ShellDesksRuntime) -> bool {
+        [
+            &effects.switch,
+            &effects.move_window,
+            &effects.overview,
+            &effects.bar,
+        ]
+        .into_iter()
+        .all(|node| node.with(NodeView::parent).flatten() == Some(self.layers.surface.clone()))
+    }
+    pub(crate) fn rotation_epoch(&self) -> (u64, u64) {
+        (
+            self.manager.capture_epoch(),
+            self.session.transition_epoch(),
+        )
+    }
+    pub(crate) fn screen_transition_node(&self) -> NodeRef {
+        self.layers.screen_transition.clone()
+    }
+    /// Use the exact same capture/seat/privacy owner as desk snapshots.
+    /// The two owned desk-transition exclusions may be present but must be
+    /// inactive; callers also reject live overview/desk effects.
+    pub(crate) fn rotation_allowed(
+        &self,
+        retained_layers: &[NodeRef; 2],
+        effects_active: bool,
+    ) -> bool {
+        !effects_active
+            && self.allowed()
+            && self.transition_inputs_safe(retained_layers)
+            && [&self.layers.input_method, &self.layers.switcher]
+                .into_iter()
+                .all(|layer| layer.with(|node| !contains_excluded(node)).unwrap_or(false))
+            && !draws_at(&self.layers.secure)
+            && self
+                .layers
+                .startup_cover
+                .with(|node| {
+                    node.behavior::<crate::scene::screen_transition_node::ScreenTransitionNode>()
+                        .is_some_and(|cover| !cover.is_active())
+                })
+                .unwrap_or(false)
+    }
+    /// Original screen transition layers, omitting cursor and protected
+    /// content. The outgoing paint additionally includes a retained prior
+    /// transition, while the incoming paint never recursively draws itself.
+    pub(crate) fn paint_rotation_layers(&self, renderer: &mut dyn Renderer, held: bool) {
+        renderer.clear(self.scene.background());
+        for layer in [
+            &self.layers.surface,
+            &self.layers.input_method,
+            &self.layers.switcher,
+        ] {
+            layer.with(|node| node.render(renderer));
+        }
+        if held {
+            self.layers
+                .screen_transition
+                .with(|node| node.render(renderer));
+        }
+    }
+    /// Capture only actual changed logical heads before their model geometry
+    /// is replaced. This is the existing native offscreen capture, not a
+    /// scanout storage export. A failed individual head simply has no cover;
+    /// a privacy/epoch change revokes the entire batch.
+    pub(crate) fn capture_rotation_outputs(
+        &self,
+        candidates: &[(Rc<NativeBoundHead>, i32)],
+        retained_layers: &[NodeRef; 2],
+        effects_visible: &dyn Fn() -> bool,
+    ) -> TransitionOutputs {
+        let epoch = self.manager.capture_epoch();
+        let session_epoch = self.session.transition_epoch();
+        let safe = || {
+            self.rotation_allowed(retained_layers, effects_visible())
+                && self.manager.capture_epoch() == epoch
+                && self.session.transition_epoch() == session_epoch
+        };
+        if !safe() {
+            return Default::default();
+        }
+        let result = self.compositor.mutate(|tree| {
+            let mut frames = TransitionOutputs::new();
+            for (head, degrees) in candidates {
+                if !safe() {
+                    return Default::default();
+                }
+                let model = head.output.binding.model();
+                let name = model.name.clone();
+                let result = head.output.runtime.capture_transition(&mut |renderer| {
+                    let viewport = renderer.state().output_context().logical_viewport;
+                    tree.update_surface_textures(renderer, None);
+                    if !safe()
+                        || renderer.state().output_context().output_id != model.name
+                        || viewport != model.logical_bounds()
+                        || !snapshot_samples_ready(tree, viewport)
+                    {
+                        renderer.fail_frame();
+                        return;
+                    }
+                    self.paint_rotation_layers(renderer, true);
+                    if !safe() {
+                        renderer.fail_frame();
+                    }
+                });
+                if let Ok(Some(texture)) = result {
+                    if frames
+                        .insert(
+                            name,
+                            TransitionOutput {
+                                outgoing: Some(texture),
+                                degrees: *degrees,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Default::default();
+                    }
+                }
+            }
+            frames
+        });
+        if safe() {
+            result.unwrap_or_default()
+        } else {
+            Default::default()
+        }
     }
     pub fn matches(
         &self,

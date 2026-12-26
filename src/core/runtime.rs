@@ -250,6 +250,18 @@ impl NativeShell {
             PathBuf::new(),
             d.options.login,
         )?;
+        let wallpaper = common.wallpaper.as_ref().map(Rc::downgrade);
+        controller.publisher.attach_rotation_transition(
+            &capture,
+            &common.session,
+            &common.desk_overlays,
+            Rc::new(move || {
+                wallpaper
+                    .as_ref()
+                    .and_then(|wallpaper| wallpaper.upgrade())
+                    .is_none_or(|owner| owner.wallpaper.is_ready())
+            }),
+        )?;
         let screenshot = (!d.options.login).then(|| {
             let owner = NativeScreenshotRuntime::from_display(
                 capture.clone(),

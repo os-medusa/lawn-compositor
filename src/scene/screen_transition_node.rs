@@ -52,6 +52,7 @@ pub struct ScreenTransitionNode {
     outputs: RefCell<BTreeMap<String, OutputState>>,
     paint_incoming: RefCell<Option<Paint>>,
     ready: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    render_allowed: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     now: Box<dyn Fn() -> i64>,
     deadline: Cell<i64>,
     animation_started: Cell<i64>,
@@ -69,6 +70,7 @@ impl ScreenTransitionNode {
                 outputs: RefCell::default(),
                 paint_incoming: RefCell::default(),
                 ready: RefCell::default(),
+                render_allowed: RefCell::default(),
                 now: clock.unwrap_or_else(|| Box::new(|| (monotonic_now() / 1_000_000) as i64)),
                 deadline: Cell::new(0),
                 animation_started: Cell::new(-1),
@@ -150,6 +152,24 @@ impl ScreenTransitionNode {
         s.animation_started.set(-1);
         node.notify_changed();
     }
+    /// Native retained screen snapshots must not outlive the source privacy
+    /// gate. The startup/no-carry and standalone source nodes keep no gate.
+    pub(crate) fn set_render_allowed(node: &NodeView, allowed: Option<Rc<dyn Fn() -> bool>>) {
+        if let Some(transition) = node.behavior::<Self>() {
+            transition.render_allowed.replace(allowed);
+        }
+    }
+    pub(crate) fn cancel(node: &NodeView) {
+        if let Some(transition) = node.behavior::<Self>()
+            && transition.is_active()
+        {
+            transition.finish(node);
+        }
+    }
+    fn allowed(&self) -> bool {
+        let gate = self.render_allowed.borrow().clone();
+        gate.is_none_or(|allowed| allowed())
+    }
     pub fn stop_animating(node: &NodeView) {
         if let Some(s) = node.behavior::<Self>() {
             if s.is_animating() {
@@ -190,6 +210,10 @@ impl NodeBehavior for ScreenTransitionNode {
         if !self.is_active() || !node.is_visible() {
             return;
         }
+        if !self.allowed() {
+            self.finish(node);
+            return;
+        }
         let now = (self.now)();
         let generation = self.generation.get();
         // Capture records the held frame without starting or copying the incoming frame.
@@ -197,6 +221,10 @@ impl NodeBehavior for ScreenTransitionNode {
             let ready = self.ready.borrow().clone();
             if now >= self.deadline.get() || ready.as_ref().is_none_or(|ready| ready()) {
                 if generation != self.generation.get() {
+                    return;
+                }
+                if !self.allowed() {
+                    self.finish(node);
                     return;
                 }
                 self.animation_started.set(now);
@@ -253,12 +281,20 @@ impl NodeBehavior for ScreenTransitionNode {
                 if generation != self.generation.get() {
                     return;
                 }
+                if !self.allowed() {
+                    self.finish(node);
+                    return;
+                }
                 if let Some(layers) = self.outputs.borrow_mut().get_mut(&context.output_id) {
                     layers.incoming = incoming
                         .filter(|texture| success && renderer.can_reuse_texture(texture.as_ref()));
                     layers.incoming_failed = !success;
                 }
             }
+        }
+        if !self.allowed() {
+            self.finish(node);
+            return;
         }
         if let Some(layers) = self.outputs.borrow().get(&context.output_id) {
             if let Some(outgoing) = layers

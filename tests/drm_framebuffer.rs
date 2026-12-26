@@ -6431,15 +6431,21 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             scene_output_host::{CompositedTarget, SceneDrawCallbacks},
             submitted_frame::CompositedFrameStorage,
         },
-        compositor::{fence_watch::SurfaceDispatcher, output_scale::OutputScale},
+        compositor::{
+            fence_watch::SurfaceDispatcher, output::OutputTransform, output_scale::OutputScale,
+        },
         core::{
+            capture_runtime::{CaptureDependencies, CaptureRuntime},
             native_session_runtime::{NativeSessionContext, NativeSessionRuntime},
             native_wayland_globals::native_scanout_formats,
+            shell_desks_runtime::ShellDesksRuntime,
+            shell_layers::ShellLayers,
         },
         cursor::cursor::Cursor,
+        decoration::decoration_theme::Theme,
         display::{
             display_manager::DisplayManager,
-            display_types::DisplayId,
+            display_types::{DisplayId, DisplayRotation},
             native_configuration::{
                 NativeConfigurationOptions, NativeModeChange, PreparedNativeMode,
                 configure_output_targets,
@@ -6453,24 +6459,51 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
             native_scene_output::{PreparedNativeSceneOutput, SceneOutputContext},
             output_frame_binding::FrameTokens,
         },
-        input::{input_manager::InputManager, seat::Seat},
+        input::{
+            input_manager::InputManager, input_method_settings::InputMethodSettings, seat::Seat,
+        },
         render::{
             cursor_sink::{CursorImage, CursorSink},
             egl_context::EglContext,
             egl_render_target::EglRenderTarget,
             egl_renderer::EglRenderer,
-            renderer::Renderer,
+            output_render_context::OutputRenderContext,
+            renderer::{Color, Renderer},
         },
-        scene::scene::Scene,
-        session::{session_controller::SessionController, session_state::SessionState},
-        wayland::protocols::ProtocolState,
+        scene::{
+            node_behavior::ColorNode, scene::Scene, screen_transition_node::ScreenTransitionNode,
+        },
+        session::{
+            session_controller::SessionController, session_state::SessionState,
+            session_teardown::SessionTeardown,
+        },
+        wayland::{
+            protocol_globals::register_core_globals,
+            protocols::ProtocolState,
+            restricted_globals::{RestrictedDependencies, RestrictedGlobals},
+            security_delegate::ExecutableSecurityDelegate,
+        },
         wm::window_manager::WindowManager,
     };
     use lawn_toolkit::base::geometry::{Point, PointF};
     struct Storage;
     impl CompositedFrameStorage for Storage {}
-    struct Target(Rc<RefCell<EglRenderTarget>>);
+    struct Target(
+        Rc<RefCell<EglRenderTarget>>,
+        Rc<RefCell<Vec<OutputRenderContext>>>,
+    );
     impl CompositedTarget for Target {
+        fn capture_transition(
+            &mut self,
+            renderer: &mut EglRenderer,
+            output: OutputRenderContext,
+            paint: &mut dyn FnMut(&mut EglRenderer),
+        ) -> Option<Box<dyn Texture>> {
+            self.1.borrow_mut().push(output.clone());
+            renderer
+                .capture_transition_texture(self.0.clone(), output, paint)
+                .map(|texture| texture as Box<dyn Texture>)
+        }
         fn begin(&mut self, renderer: &mut EglRenderer) -> bool {
             renderer.begin_frame(self.0.clone())
         }
@@ -6488,8 +6521,11 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     let main = MainLoop::new().unwrap();
     let native_seat = Rc::new(ControlledNativeSeat::new());
     let scene = Rc::new(Scene::default());
-    let compositor =
-        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let layers = ShellLayers::new(&scene).unwrap();
+    let compositor = layers
+        .surfaces
+        .with(|node| SurfaceDispatcher::with_surface_container(main.event_loop().clone(), node))
+        .unwrap();
     let seat = Seat::new();
     let input = InputManager::new(seat.clone(), compositor.clone(), main.event_loop().clone());
     let windows = WindowManager::new(
@@ -6497,7 +6533,10 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         main.event_loop().clone(),
         Some(seat.clone()),
     );
-    let cursor = Cursor::new(&seat, scene.root(), main.event_loop(), 24);
+    let cursor = layers
+        .cursor
+        .with(|node| Cursor::new(&seat, node, main.event_loop(), 24))
+        .unwrap();
     let manager = Rc::new(DisplayManager::default());
     let scale = OutputScale::from_numerator(180).unwrap();
     compositor
@@ -6505,6 +6544,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         .unwrap();
     let egl = EglContext::create_surfaceless(8).unwrap();
     let renderer = Rc::new(RefCell::new(EglRenderer::new(egl.clone())));
+    let transition_captures = Rc::new(RefCell::new(Vec::new()));
     let context = SceneOutputContext {
         renderer: renderer.clone(),
         scene: scene.clone(),
@@ -6553,9 +6593,12 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         );
         let hardware_cursor = Rc::new(RecordingNativeCursor::default());
         driver.install_cursor(DrmCursor::create(hardware_cursor.clone(), CRTC));
-        let target = Target(Rc::new(RefCell::new(
-            EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
-        )));
+        let target = Target(
+            Rc::new(RefCell::new(
+                EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+            )),
+            transition_captures.clone(),
+        );
         heads.push(PreparedNativeHead {
             output: PreparedNativeSceneOutput::from_target(
                 driver,
@@ -6639,7 +6682,7 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         bound.clone(),
         NativeSessionContext {
             seat: native_seat.clone(),
-            session,
+            session: session.clone(),
             manager: manager.clone(),
             compositor: compositor.clone(),
             scene: scene.clone(),
@@ -6714,9 +6757,13 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
                     .ok()
                     .flatten()
                     .ok_or(PreparationFailed)?;
-                let mut target = Target(Rc::new(RefCell::new(
-                    EglRenderTarget::create_pbuffer(&egl, SIZE).map_err(|_| PreparationFailed)?,
-                )));
+                let mut target = Target(
+                    Rc::new(RefCell::new(
+                        EglRenderTarget::create_pbuffer(&egl, SIZE)
+                            .map_err(|_| PreparationFailed)?,
+                    )),
+                    transition_captures.clone(),
+                );
                 let filled = fill_black_modeset_buffer(
                     &mut target_renderer.borrow_mut(),
                     &mut target,
@@ -6793,6 +6840,60 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     // Source wl_output publication is a separate phase after native
     // configuration. Actual registry entries survive unchanged output IDs.
     let server = ProtocolState::create_server(compositor.clone(), false).unwrap();
+    let _globals = register_core_globals(&server, &seat, &input, &windows).unwrap();
+    let desks =
+        ShellDesksRuntime::attach(&windows, &layers.surfaces, &Rc::new(Theme::default())).unwrap();
+    let fixture_dir = std::env::temp_dir().join(format!(
+        "lawn-native-rotation-owner-{}",
+        lawn_toolkit::base::uuid::Uuid::generate()
+    ));
+    std::fs::create_dir(&fixture_dir).unwrap();
+    let restricted = RestrictedGlobals::register(RestrictedDependencies {
+        server: &server,
+        seat: &seat,
+        manager: &windows,
+        security: std::sync::Arc::new(ExecutableSecurityDelegate::new(
+            &[],
+            &[],
+            &[],
+            false,
+            &[],
+            &[],
+        )),
+        input_method_popup_layer: layers.input_method.clone(),
+        placement_area: None,
+        input_method_settings: Rc::new(InputMethodSettings::new(
+            Some(fixture_dir.join("config")),
+            vec![fixture_dir.clone()],
+        )),
+        launch_input_method: false,
+        input_method_override: String::new(),
+    })
+    .unwrap();
+    let teardown = SessionTeardown::new(compositor.clone(), &seat, &windows, Some(&input));
+    let capture = CaptureRuntime::register(CaptureDependencies {
+        server: &server,
+        restricted: &restricted,
+        event_loop: main.event_loop(),
+        compositor: compositor.clone(),
+        scene: scene.clone(),
+        layers: &layers,
+        session: session.clone(),
+        teardown,
+        seat: seat.clone(),
+        windows: windows.clone(),
+        cursor: Some(cursor.clone()),
+        control_grants: None,
+        shadow_bounds: None,
+        effects_visible: Some(desks.effects_visible_predicate()),
+    })
+    .unwrap();
+    // Match the source's excluded internal effect layers. The actual desk
+    // screenshotter is independently bound by NativeShell.
+    for effect in [&desks.switch, &desks.move_window] {
+        effect.with(|node| node.set_excluded_from_capture(true));
+    }
+    capture.observe_display_changes(Some(&manager));
     let sync = lawn_compositor::core::scene_sync::SceneSync::new(
         compositor.clone(),
         &server,
@@ -6812,8 +6913,67 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         event_loop: main.event_loop().clone(),
         server: server.clone(),
     });
+    publisher
+        .attach_rotation_transition(&capture, &session, &desks, Rc::new(|| false))
+        .unwrap();
     assert_eq!(publisher.globals(), [None, None]);
     publisher.publish().unwrap();
+    assert!(transition_captures.borrow().is_empty());
+    // The production publisher must capture only changed heads using the
+    // old model, after its native route exists, before new model publication.
+    let red = layers
+        .surfaces
+        .with(|node| {
+            node.add_child(ColorNode::create(
+                Color {
+                    r: 1.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                },
+                "rotation outgoing fixture",
+            ))
+            .unwrap()
+        })
+        .unwrap();
+    red.with(|node| node.set_geometry(Rect::from(extent)));
+    let mut rotated = applied.clone();
+    rotated.revision += 1;
+    rotated.logical_displays[0].rotation = DisplayRotation::Rotate180;
+    assert!(manager.install_applied(rotated.clone(), None));
+    assert_eq!(bound.models()[0].transform, OutputTransform::Rotate180);
+    assert_eq!(transition_captures.borrow().len(), 1);
+    assert_eq!(transition_captures.borrow()[0].output_id, models[0].name);
+    assert_eq!(transition_captures.borrow()[0].transform, 0);
+    assert_eq!(
+        transition_captures.borrow()[0].logical_viewport,
+        models[0].logical_bounds()
+    );
+    let held = layers
+        .screen_transition
+        .with(|node| node.behavior::<ScreenTransitionNode>().unwrap())
+        .unwrap();
+    assert!(held.has_frame_for(&models[0].name));
+    assert!(!held.has_frame_for(&models[1].name));
+    assert!(!held.is_animating());
+    assert_eq!(
+        layers
+            .screen_transition
+            .with(|node| node.geometry())
+            .unwrap(),
+        rotated.logical_displays[0].bounds
+    );
+    // Revocation retires the actual owned outgoing image synchronously.
+    // The new layout still publishes while capture permission is revoked.
+    session.set_sleeping(true);
+    assert!(!held.is_active());
+    let mut restored = applied;
+    restored.revision = rotated.revision + 1;
+    assert!(manager.install_applied(restored, None));
+    assert_eq!(bound.models()[0].transform, OutputTransform::Normal);
+    assert_eq!(transition_captures.borrow().len(), 1);
+    session.set_sleeping(false);
+    let applied = manager.applied().unwrap();
     let original_globals = publisher.globals();
     assert!(original_globals.iter().all(Option::is_some));
     let registry = server.with_state(|s| s.outputs.clone()).unwrap();
@@ -7080,9 +7240,12 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     let prepared = PreparedNativeHead {
         output: PreparedNativeSceneOutput::from_target(
             driver,
-            Target(Rc::new(RefCell::new(
-                EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
-            ))),
+            Target(
+                Rc::new(RefCell::new(
+                    EglRenderTarget::create_pbuffer(&egl, SIZE).unwrap(),
+                )),
+                transition_captures.clone(),
+            ),
             config,
             NativeHdrCapability::default(),
             renderer.clone(),
@@ -7119,6 +7282,9 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(manager.install_hardware(hardware, None));
     assert_eq!(publisher.globals(), vec![restored_globals[0]]);
     assert!(registry.metrics(restored_globals[0].unwrap()).is_some());
+    capture.shutdown();
+    let _ = restricted.shutdown();
+    let _ = std::fs::remove_dir_all(fixture_dir);
     drop(writers);
 }
 
