@@ -1,14 +1,11 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use lawn_compositor::shell::{
-    menubar::menu_bar_backdrop::MenuBarBackdrop, wallpaper::bar_backdrop::*,
-};
+use lawn_compositor::shell::wallpaper::bar_backdrop::*;
 use lawn_toolkit::ui::{
     bitmap::{Bitmap, Format},
     geometry::Color,
 };
-use std::{cell::Cell, rc::Rc};
 #[test]
 fn source_bar_picture_samples_top_strip_and_exact_style_thresholds() {
     let mut sample = sample_color(Color::rgb(0x141414));
@@ -68,26 +65,4 @@ fn source_bar_picture_samples_top_strip_and_exact_style_thresholds() {
     );
     assert_eq!(style_for_sample(sample).mean_color, Color::rgb(0x808080));
     assert_eq!(GRADIENT_HEIGHT, 96);
-}
-#[test]
-fn source_menu_bar_backdrop_reports_only_changed_verdict_and_color() {
-    let backdrop = MenuBarBackdrop::default();
-    let changes = Rc::new(Cell::new(0));
-    let _s = backdrop.changed.connect({
-        let changes = changes.clone();
-        move |_| changes.set(changes.get() + 1)
-    });
-    assert!(!backdrop.is_valid());
-    backdrop.set_color(Color::rgb(0x101820));
-    assert!(backdrop.is_valid() && backdrop.use_light_foreground());
-    assert_eq!(backdrop.mean_color(), Color::rgb(0x101820));
-    backdrop.set_color(Color::rgb(0x101820));
-    assert_eq!(changes.get(), 1);
-    backdrop.set_color(Color::rgb(0xaaaaaa));
-    assert!(!backdrop.use_light_foreground() && backdrop.style().gradient_visible);
-    assert_eq!(changes.get(), 2);
-    backdrop.set_unavailable();
-    backdrop.set_unavailable();
-    assert!(!backdrop.is_valid());
-    assert_eq!(changes.get(), 3);
 }

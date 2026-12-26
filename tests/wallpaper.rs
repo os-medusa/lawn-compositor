@@ -7,10 +7,7 @@ use lawn_compositor::{
     input::seat::Seat,
     render::renderer::{Color, set_opaque_backdrop},
     scene::{scene::Scene, wallpaper_node::WallpaperNode, wallpaper_picture::WallpaperPicture},
-    shell::{
-        menubar::menu_bar_backdrop::MenuBarBackdrop,
-        wallpaper::wallpaper::{Background, Wallpaper},
-    },
+    shell::wallpaper::wallpaper::{Background, Wallpaper},
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::{
@@ -125,9 +122,6 @@ fn source_native_wallpaper_keeps_old_picture_until_judgement_and_uses_real_mode_
         node.with(|node| node.geometry().size()).unwrap(),
         Size::new(145, 97)
     );
-    let bar = Rc::new(MenuBarBackdrop::default());
-    bar.follow(Some(&wallpaper));
-    assert!(!bar.is_valid());
     let dark = f.picture("dark.png", 0xff202020);
     wallpaper.set_background(Background {
         path: dark,
@@ -140,7 +134,6 @@ fn source_native_wallpaper_keeps_old_picture_until_judgement_and_uses_real_mode_
     assert_eq!(dark.bar_rows(), 48);
     assert!(wallpaper.style().use_light_foreground);
     assert!(!wallpaper.style().gradient_visible);
-    assert!(bar.is_valid() && bar.use_light_foreground());
     let judged = Rc::new(RefCell::new(None));
     let _sub = wallpaper.judgement_changed.connect({
         let weak = Rc::downgrade(&wallpaper);
@@ -162,7 +155,7 @@ fn source_native_wallpaper_keeps_old_picture_until_judgement_and_uses_real_mode_
     let mid = picture(&wallpaper, "edp").unwrap();
     assert!(!Rc::ptr_eq(&dark, &mid));
     assert!(Rc::ptr_eq(&mid, judged.borrow().as_ref().unwrap()));
-    assert_eq!(bar.mean_color(), UiColor::rgb(0xaaaaaa));
+    assert_eq!(wallpaper.style().mean_color, UiColor::rgb(0xaaaaaa));
     assert!(
         node.with(|node| node
             .behavior::<WallpaperNode>()
@@ -212,14 +205,12 @@ fn source_native_wallpaper_keeps_old_picture_until_judgement_and_uses_real_mode_
     });
     f.until(|| wallpaper.is_ready());
     assert!(Rc::ptr_eq(&mid, &picture(&wallpaper, "edp").unwrap()));
-    assert_eq!(bar.mean_color(), UiColor::rgb(0xaaaaaa));
-    bar.follow(None);
+    assert_eq!(wallpaper.style().mean_color, UiColor::rgb(0xaaaaaa));
     wallpaper.set_background(Background {
         kind: 1,
         color: UiColor::rgb(0x101820),
         ..Default::default()
     });
-    assert_eq!(bar.mean_color(), UiColor::rgb(0xaaaaaa));
     f.dispatcher
         .mutate(|t| {
             f.manager.set_output_bounds(t, Rect::default());

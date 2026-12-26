@@ -455,23 +455,23 @@ src/shell/controlcenter/tiles.h	partial	src/shell/controlcenter/tiles.rs — Sou
 src/shell/dock/CMakeLists.txt	pending	-
 src/shell/dock/dock.cpp	partial	src/shell/dock/dock.rs — actual source aggregate without session bus; service export/RunningApplications pending
 src/shell/dock/dock.h	partial	src/shell/dock/dock.rs — actual source aggregate without session bus; service export/RunningApplications pending
-src/shell/dock/dock_icon.cpp	partial	src/shell/dock/dock_icon_layout.rs — source magnified icon rectangle and edge anchor; paint, icon assets and live view pending
-src/shell/dock/dock_icon.h	partial	src/shell/dock/dock_icon_layout.rs — geometry contract only; live view pending
-src/shell/dock/dock_magnification.cpp	ported	src/shell/dock/dock_magnification.rs — exact source continuous displacement and tracking/held/spring state
-src/shell/dock/dock_magnification.h	ported	src/shell/dock/dock_magnification.rs — original magnification and magnifier APIs
-src/shell/dock/dock_metrics.h	ported	src/shell/dock/dock_metrics.rs — source metrics and drawn interpolation
+src/shell/dock/dock_icon.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_icon.h	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_magnification.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_magnification.h	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_metrics.h	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 src/shell/dock/dock_model.cpp	partial	src/shell/dock/pinned_applications.rs + dock_model.rs — source pins, load, grouping, actions, install grace, reorder; optional RunningApplications and native D-Bus runtime pending
 src/shell/dock/dock_model.h	partial	src/shell/dock/pinned_applications.rs + dock_model.rs — source pins, load, grouping, actions, install grace, reorder; optional RunningApplications and native D-Bus runtime pending
-src/shell/dock/dock_presentation.cpp	ported	src/shell/dock/dock_presentation.rs — source keyed rows, cells/gaps/appearance, drag/placeholder/resize/reveal and native Toolkit FrameClients
-src/shell/dock/dock_presentation.h	ported	src/shell/dock/dock_presentation.rs — original presentation state, tweens and source frame registry
+src/shell/dock/dock_presentation.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_presentation.h	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 src/shell/dock/dock_settings.cpp	ported	src/shell/dock/dock_settings.rs — async source defaults/notification/persistence and independent delayed saves using Toolkit
 src/shell/dock/dock_settings.h	ported	src/shell/dock/dock_settings.rs — source Dock settings and signal APIs
-src/shell/dock/dock_tooltip.cpp	partial	src/shell/dock/dock_tooltip.rs — Source dock model/interaction and isolated D-Bus; actual view host and application launches pending.
-src/shell/dock/dock_tooltip.h	partial	src/shell/dock/dock_tooltip.rs — Source dock model/interaction and isolated D-Bus; actual view host and application launches pending.
-src/shell/dock/dock_window.cpp	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs + dock_window_controller.rs — original geometry, model subscriptions, native frame magnifier and source event policy; actual view/host and interactions pending
-src/shell/dock/dock_window.h	partial	src/shell/dock/dock_material.rs + dock_window_layout.rs + dock_surface_geometry.rs + dock_window_controller.rs — original geometry, model subscriptions, native frame magnifier and source event policy; actual view/host and interactions pending
-src/shell/dock/dock_window_interaction.cpp	partial	src/shell/dock/dock_window_interaction.rs — Source dock model/interaction and isolated D-Bus; actual view host and application launches pending.
-src/shell/dock/dock_window_layout.cpp	partial	src/shell/dock/dock_window_layout.rs + dock_layout_state.rs + dock_icon_layout.rs + dock_minimize_geometry.rs + dock_window_rows.rs — source real-model rebuild, animated rows, geometry and retirement keys; native view/host pending
+src/shell/dock/dock_tooltip.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_tooltip.h	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_window.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_window.h	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_window_interaction.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/dock/dock_window_layout.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 src/shell/dock/minimized_windows.cpp	ported	src/shell/dock/minimized_windows.rs — original task/setting model, landing timer, hidden minimized and restore callbacks
 src/shell/dock/minimized_windows.h	ported	src/shell/dock/minimized_windows.rs — original task/setting model, landing timer, hidden minimized and restore callbacks
 src/shell/dock/trash_monitor.cpp	partial	src/shell/dock/trash_scan.rs + trash_monitor.rs — local trash scan and native async worker/watcher/retry; D-Bus actions pending
@@ -509,8 +509,8 @@ src/shell/menubar/app_menu_registrar.h	partial	src/shell/menubar/app_menu_regist
 src/shell/menubar/app_menus.cmake	pending	-
 src/shell/menubar/app_menus_model.cpp	partial	src/shell/menubar/app_menus_model.rs — native desktop/active mainMenu selection, row updates, trigger and held shortcut; actual popup UI/rebinding and imported activation pending
 src/shell/menubar/app_menus_model.h	partial	src/shell/menubar/app_menus_model.rs — native row selection and signals, view/popup ownership pending
-src/shell/menubar/app_menus_view.cpp	partial	src/shell/menubar/app_menus_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
-src/shell/menubar/app_menus_view.h	partial	src/shell/menubar/app_menus_view.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
+src/shell/menubar/app_menus_view.cpp	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/menubar/app_menus_view.h	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 src/shell/menubar/application_menu.cpp	partial	src/shell/menubar/application_menu.rs — source native mainMenu/no-bus selection, coalesced title/lifetime and actions; D-Bus/GTK import/registrar/pending timeout pending
 src/shell/menubar/application_menu.h	partial	src/shell/menubar/application_menu.rs — no-bus state, title and selection signals/actions; import state pending
 src/shell/menubar/bar_item.cpp	pending	-
@@ -531,9 +531,9 @@ src/shell/menubar/gtk_settings.cpp	partial	src/shell/menubar/gtk_settings.rs —
 src/shell/menubar/gtk_settings.h	partial	src/shell/menubar/gtk_settings.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
 src/shell/menubar/menu_bar.cpp	pending	-
 src/shell/menubar/menu_bar.h	pending	-
-src/shell/menubar/menu_bar_app_menus.h	partial	src/shell/menubar/menu_bar_app_menus.rs — Source menu model, native WM source and isolated D-Bus peers; physical bar/embedded renderer and actual desktop services pending.
-src/shell/menubar/menu_bar_backdrop.cpp	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
-src/shell/menubar/menu_bar_backdrop.h	implemented	src/shell/menubar/menu_bar_backdrop.rs — source native Wallpaper follow and verdict change signal
+src/shell/menubar/menu_bar_app_menus.h	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/menubar/menu_bar_backdrop.cpp	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/menubar/menu_bar_backdrop.h	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 src/shell/menubar/menu_bar_panels.h	pending	-
 src/shell/menubar/menu_bar_window.cpp	pending	-
 src/shell/menubar/menu_bar_window.h	pending	-
@@ -554,8 +554,8 @@ src/shell/menubar/status_notifier_watcher.cpp	pending	-
 src/shell/menubar/status_notifier_watcher.h	pending	-
 src/shell/menubar/system_tray_model.cpp	pending	-
 src/shell/menubar/system_tray_model.h	pending	-
-src/shell/menubar/system_tray_view.cpp	partial	src/shell/menubar/system_tray_view.rs — Source tray model/view policy; native desktop service and embedded widget host pending.
-src/shell/menubar/system_tray_view.h	partial	src/shell/menubar/system_tray_view.rs — Source tray model/view policy; native desktop service and embedded widget host pending.
+src/shell/menubar/system_tray_view.cpp	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+src/shell/menubar/system_tray_view.h	external-client	Lawn Panel — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 src/shell/menubar/vpn_notifier.cpp	pending	-
 src/shell/menubar/vpn_notifier.h	pending	-
 src/shell/menubar/wireless_status.cpp	partial	src/shell/menubar/wireless_status.rs — Source wireless status policy, isolated transport; real network service pending.
@@ -1048,7 +1048,7 @@ tests/shell/clipboard_picker_test.cpp	pending	-
 tests/shell/controlcenter_layout_test.cpp	pending	-
 tests/shell/controlcenter_test.cpp	pending	-
 tests/shell/dbus_test_client.h	pending	-
-tests/shell/dock_magnification_test.cpp	ported	tests/dock_magnification.rs — all twelve source tests plus dock metrics
+tests/shell/dock_magnification_test.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 tests/shell/dock_test.cpp	partial	tests/dock_settings.rs — source settings defaults, signals, shared writes, magnification size and delayed saves; Dock D-Bus/model/view integration pending
 tests/shell/fake_control_center_services.h	pending	-
 tests/shell/glass_presence_test.cpp	ported	tests/glass_presence.rs — all 5 source tests plus actual frame registration, reversal and deferred stale-gone checks
@@ -1064,8 +1064,8 @@ tests/shell/notification_view_test.cpp	pending	-
 tests/shell/screenshot_test.cpp	pending	-
 tests/shell/secret_prompts_test.cpp	pending	-
 tests/shell/shell_common_test.cpp	partial	tests/registry_applications.rs + task_manager.rs — bundle case and all four source task grouping cases; other common services pending
-tests/shell/shell_components_test.cpp	partial	tests/dock_presentation.rs — source standalone leaving-icon, final removal notification and new reveal timing, actual frame registry drag/resize; concrete shell component view integration pending
-tests/shell/shell_style_components_test.cpp	partial	tests/dock_material.rs — Dock Look and classic material subset; other component views pending
+tests/shell/shell_components_test.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
+tests/shell/shell_style_components_test.cpp	external-client	Lawn Dock — former compositor-only presentation adapter/fixture retired; native client and protocol tests are maintained separately. This is not a claim of complete source UI parity.
 tests/shell/shell_style_test.cpp	ported	tests/shell_style.rs — all seven original source test cases and additional exact quantization/media/path/generation
 tests/shell/shell_test_util.h	pending	-
 tests/shell/wallpaper_test.cpp	pending	-
