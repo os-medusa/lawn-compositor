@@ -2353,7 +2353,9 @@ fn native_foreign_export_surface_destruction_and_role_recreation_safe() {
                 }
             })
             .unwrap();
-        let i = c.importer.import_toplevel(handle, &c.q.handle(), ());
+        let i = c
+            .importer
+            .import_toplevel(handle.clone(), &c.q.handle(), ());
         let iid = i.id().protocol_id();
         i.set_parent_of(&child.surface);
         c.checkpoint(&tx, &permit);
@@ -2371,7 +2373,25 @@ fn native_foreign_export_surface_destruction_and_role_recreation_safe() {
         p.surface.destroy();
         c.checkpoint(&tx, &permit);
         assert!(c.state.events.contains(&Event::ImportDestroyed(iid)));
+        // The exported object is deliberately still alive. Its old opaque
+        // handle is reserved but cannot import the destroyed wl_surface.
+        let late = c.importer.import_toplevel(handle, &c.q.handle(), ());
+        let late_id = late.id().protocol_id();
+        c.sync();
+        assert!(c.state.events.contains(&Event::ImportDestroyed(late_id)));
+        late.set_parent_of(&child.surface); // inert, like an unknown handle
         ex.destroy();
+        c.sync();
+        assert_eq!(
+            c.state
+                .events
+                .iter()
+                .filter(|event| *event == &Event::ImportDestroyed(late_id))
+                .count(),
+            1,
+            "dead late import is not registered for another revocation"
+        );
+        late.destroy();
         i.destroy();
         child.t.destroy();
         child.x.destroy();

@@ -189,7 +189,23 @@ impl Dispatch<importer::ZxdgImporterV2, ()> for ProtocolState {
     ) {
         if let importer::Request::ImportToplevel { id, handle } = request {
             let native = init.init(id, ());
-            let export = state.xdg_foreign_handles.get(&handle).cloned();
+            // The exported object reserves its handle until its own destroy,
+            // but destruction of its wl_surface already revoked the handle.
+            // A late import must immediately become inert, not join a dead
+            // export waiting for an unrelated exported-object destructor.
+            // Check the wl_surface lifetime, not its current toplevel role:
+            // the source can resolve a recreated role on the same surface.
+            let export = state
+                .xdg_foreign_handles
+                .get(&handle)
+                .filter(|id| {
+                    state
+                        .xdg_foreign_exports
+                        .get(*id)
+                        .and_then(|export| export.surface.as_ref())
+                        .is_some_and(|surface| surface.upgrade().is_ok())
+                })
+                .cloned();
             if let Some(e) = export
                 .as_ref()
                 .and_then(|id| state.xdg_foreign_exports.get_mut(id))
