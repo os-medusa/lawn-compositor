@@ -287,6 +287,16 @@ impl VulkanDevice {
         }
         self.foreign_storage.acquire_with_gem(key, gem)
     }
+    pub(crate) fn claim_capture_destination(
+        &self,
+        key: ForeignStorageKey,
+        gem: ForeignGemKey,
+    ) -> Result<ForeignStorageClaim> {
+        if self.is_poisoned() {
+            return Err(VulkanError::Poisoned);
+        }
+        self.foreign_storage.acquire_capture_write(key, gem)
+    }
     pub(crate) fn foreign_storage_claims(&self) -> &Rc<ForeignStorageClaims> {
         &self.foreign_storage
     }

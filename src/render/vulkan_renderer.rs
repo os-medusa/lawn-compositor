@@ -7,6 +7,7 @@
 //! deceptively successful frame. The existing GLES renderer remains default.
 #![allow(unsafe_code)]
 use super::{
+    capture_renderer::{CaptureWriteOutcome, PendingCaptureWrite},
     color_description::ColorDescription,
     damage::{K_GAUSSIAN_MAX_REACH, backdrop_quality, backdrop_support},
     dmabuf::{DmaBufAttributes, DmaBufDevice, DmaBufFormats, DmaBufPlane},
@@ -48,9 +49,14 @@ use crate::{
     backend::drm::{
         drm_framebuffer::{DrmFramebufferImporter, NativeGemAlias},
         scene_output_host::{DrawCompletion, NativeFrameRenderer},
+        vulkan_composited_target::VulkanPoolCoordinator,
         vulkan_scanout::{IssuedSlot, RecordingSlot, ScanoutError},
     },
-    compositor::dmabuf_buffer::PreparedSample,
+    compositor::{
+        buffer::SampledBufferLease,
+        dmabuf_buffer::{ImportedTexture, PreparedSample, capture_write_ready},
+        surface::SurfaceBuffer,
+    },
 };
 use ash::vk;
 use lawn_toolkit::{
@@ -61,6 +67,7 @@ use lawn_toolkit::{
     },
     ui::{bitmap::Bitmap, path::Path},
 };
+use smithay::backend::allocator::Fourcc;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -273,6 +280,7 @@ impl ImportedGem {
 pub struct VulkanDmaBufDevice {
     interop: NativeInterop,
     formats: DmaBufFormats,
+    capture_formats: DmaBufFormats,
     main_device: libc::dev_t,
     scanout_device: libc::dev_t,
     native_importer: Option<DrmFramebufferImporter>,
@@ -308,9 +316,27 @@ impl VulkanDmaBufDevice {
                 "no native Vulkan sampled DMA-BUF formats",
             ));
         }
+        // Only the private renderer's exact packed RGBA alpha format is a
+        // raw copy destination. Query combined usage: the existing wl_buffer
+        // import remains the same VkImage for sampling and capture writes.
+        // Optional capture cannot make the ordinary sampled importer fail.
+        let mut capture_formats = interop
+            .formats(
+                probe_size,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                ExternalDirection::Import,
+            )
+            .unwrap_or_default();
+        capture_formats.retain(|format, modifiers| {
+            *format == Fourcc::Abgr8888 as u32 && {
+                modifiers.retain(|m| formats.get(format).is_some_and(|f| f.contains(m)));
+                !modifiers.is_empty()
+            }
+        });
         Ok(Self {
             interop,
             formats,
+            capture_formats,
             main_device,
             scanout_device,
             native_importer: None,
@@ -398,7 +424,33 @@ impl DmaBufDevice for VulkanDmaBufDevice {
                 Err(_) => return None,
             }
         }
-        let image = match self.interop.import(attrs, vk::ImageUsageFlags::SAMPLED) {
+        let can_write = gem.is_some()
+            && !attrs.y_inverted()
+            && self
+                .capture_formats
+                .get(&attrs.format())
+                .is_some_and(|modifiers| modifiers.contains(&attrs.modifier()));
+        let sampled = vk::ImageUsageFlags::SAMPLED;
+        let image = if can_write {
+            match self
+                .interop
+                .import(attrs, sampled | vk::ImageUsageFlags::TRANSFER_DST)
+            {
+                Ok(image) => Ok(image),
+                // An actual FD can satisfy sampled access but not combined
+                // usage. Preserve its existing valid sampled-only import.
+                Err(error)
+                    if !self.interop.device().is_poisoned()
+                        && !matches!(error, InteropError::Vk(vk::Result::ERROR_DEVICE_LOST)) =>
+                {
+                    self.interop.import(attrs, sampled)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            self.interop.import(attrs, sampled)
+        };
+        let image = match image {
             Ok(image) => image,
             Err(error) => {
                 if matches!(error, InteropError::Vk(vk::Result::ERROR_DEVICE_LOST)) {
@@ -621,6 +673,18 @@ enum PrivateReadbackKind {
     Capture,
     Animation { landing: bool },
 }
+enum PrivateCaptureSink {
+    Pixels(Rc<VulkanPendingCapture>, PrivateReadbackKind),
+    Gpu(Rc<VulkanPendingGpuCapture>),
+}
+impl PrivateCaptureSink {
+    fn bind_proof(&self, proof: Rc<VulkanFenceProof>) {
+        match self {
+            Self::Pixels(pending, _) => pending.bind_proof(proof),
+            Self::Gpu(pending) => pending.bind_proof(proof),
+        }
+    }
+}
 enum Operation {
     Clear(Color),
     Draw(Box<Draw>),
@@ -630,11 +694,7 @@ enum Operation {
         base: Rc<VulkanImage>,
         chain: Rc<VulkanImage>,
     },
-    Capture(
-        Box<Recording>,
-        Rc<VulkanPendingCapture>,
-        PrivateReadbackKind,
-    ),
+    Capture(Box<Recording>, PrivateCaptureSink),
     Prefix(Box<PrefixCapture>),
 }
 /// Actual read of the already-rendered prefix, never attachment feedback.
@@ -858,6 +918,9 @@ impl Recording {
 pub struct VulkanRenderer {
     device: Rc<VulkanDevice>,
     pipelines: Vec<(vk::Format, Rc<Pipelines>)>,
+    capture_formats: DmaBufFormats,
+    capture_device: libc::dev_t,
+    capture_coordinator: Weak<VulkanPoolCoordinator>,
     state: RenderState,
     recording: Option<Recording>,
     failure: Option<VulkanError>,
@@ -878,6 +941,9 @@ impl VulkanRenderer {
         Ok(Self {
             device,
             pipelines,
+            capture_formats: DmaBufFormats::new(),
+            capture_device: 0,
+            capture_coordinator: Weak::new(),
             state: Default::default(),
             recording: None,
             failure: None,
@@ -892,6 +958,59 @@ impl VulkanRenderer {
             outline: Default::default(),
             outline_width: 0.,
         })
+    }
+    pub(crate) fn with_native_capture_destination(
+        mut self,
+        importer: &VulkanDmaBufDevice,
+        coordinator: &Rc<VulkanPoolCoordinator>,
+    ) -> Self {
+        if Rc::ptr_eq(importer.interop.device(), &self.device)
+            && importer.native_importer.is_some()
+            && !importer.capture_formats.is_empty()
+            && !self.device.is_poisoned()
+        {
+            self.capture_formats = importer.capture_formats.clone();
+            self.capture_device = importer.main_device;
+            self.capture_coordinator = Rc::downgrade(coordinator);
+        }
+        self
+    }
+    pub(crate) fn capture_destination_formats(&self) -> &DmaBufFormats {
+        static NONE: std::sync::OnceLock<DmaBufFormats> = std::sync::OnceLock::new();
+        if self.device.is_poisoned()
+            || self
+                .capture_coordinator
+                .upgrade()
+                .is_none_or(|c| !c.allows_native_issue())
+        {
+            NONE.get_or_init(DmaBufFormats::default)
+        } else {
+            &self.capture_formats
+        }
+    }
+    pub(crate) fn capture_destination_device(&self) -> libc::dev_t {
+        if self.capture_destination_formats().is_empty() {
+            0
+        } else {
+            self.capture_device
+        }
+    }
+    pub(crate) fn valid_capture_destination(
+        &self,
+        buffer: &Rc<dyn SurfaceBuffer>,
+        size: Size,
+    ) -> bool {
+        let Some(attrs) = buffer.scanout_attributes() else {
+            return false;
+        };
+        self.in_frame()
+            && !self.frame_failed()
+            && self.recording.as_ref().is_some_and(|r| r.native_route)
+            && self
+                .capture_destination_formats()
+                .get(&attrs.format())
+                .is_some_and(|modifiers| modifiers.contains(&attrs.modifier()))
+            && capture_destination(&self.device, buffer, size).is_some()
     }
     pub fn device(&self) -> &Rc<VulkanDevice> {
         &self.device
@@ -1863,8 +1982,7 @@ impl VulkanRenderer {
                 .operations
                 .push(Operation::Capture(
                     Box::new(recording),
-                    pending.clone(),
-                    PrivateReadbackKind::Capture,
+                    PrivateCaptureSink::Pixels(pending.clone(), PrivateReadbackKind::Capture),
                 ));
             Ok(pending)
         })();
@@ -1872,6 +1990,50 @@ impl VulkanRenderer {
             isolated.keep_budget = true;
         }
         result
+    }
+    pub(crate) fn record_capture_write(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        paint: impl FnOnce(&mut Self),
+    ) -> Result<Rc<VulkanPendingGpuCapture>> {
+        if !self.in_frame()
+            || self.frame_failed()
+            || self.nested_depth != 0
+            || !self.recording.as_ref().is_some_and(|r| r.native_route)
+        {
+            return Err(VulkanError::Invalid(
+                "native private write source outside output frame",
+            ));
+        }
+        let mut isolated = CaptureIsolation::new(self, true);
+        let mut paint = Some(paint);
+        let recording =
+            isolated
+                .renderer
+                .record_owned_capture(output, size, true, true, &mut |r| {
+                    (paint.take().expect("one private capture painter"))(r)
+                })?;
+        let RecordingTarget::Local(target) = &recording.target else {
+            unreachable!("private capture target");
+        };
+        let pending = Rc::new(VulkanPendingGpuCapture::new(
+            isolated.renderer.device.clone(),
+            target.image.clone(),
+            isolated.renderer.capture_coordinator.clone(),
+        ));
+        isolated
+            .renderer
+            .recording
+            .as_mut()
+            .expect("live capture parent")
+            .operations
+            .push(Operation::Capture(
+                Box::new(recording),
+                PrivateCaptureSink::Gpu(pending.clone()),
+            ));
+        isolated.keep_budget = true;
+        Ok(pending)
     }
     fn record_owned_capture(
         &mut self,
@@ -2078,10 +2240,12 @@ impl VulkanRenderer {
                 .operations
                 .push(Operation::Capture(
                     Box::new(child),
-                    pending.clone(),
-                    PrivateReadbackKind::Animation {
-                        landing: request.landing,
-                    },
+                    PrivateCaptureSink::Pixels(
+                        pending.clone(),
+                        PrivateReadbackKind::Animation {
+                            landing: request.landing,
+                        },
+                    ),
                 ));
             let participation = Rc::new(PresentationContent::default());
             participation.add(move |result| {
@@ -4852,6 +5016,296 @@ impl VulkanPendingCapture {
         image
     }
 }
+/// Capture only the actual imported source owner. Never build a second
+/// aliased VkImage with different usage or assume a distinct FD is disjoint.
+fn capture_destination(
+    device: &Rc<VulkanDevice>,
+    buffer: &Rc<dyn SurfaceBuffer>,
+    size: Size,
+) -> Option<(Rc<ImportedTexture>, Rc<ImportedImage>, bool)> {
+    let imported = buffer.imported_texture()?;
+    let attrs = buffer.scanout_attributes()?;
+    let texture = imported.texture().downcast_ref::<VulkanImportedTexture>()?;
+    let storage = &texture.source.owner;
+    let image = &storage.image;
+    if device.is_poisoned()
+        || size.is_empty()
+        || buffer.size() != size
+        || !std::ptr::eq(imported.attributes(), attrs)
+        || attrs.size() != size
+        || attrs.format() != Fourcc::Abgr8888 as u32
+        || attrs.y_inverted()
+        || attrs.plane_count() != 1
+        || !Rc::ptr_eq(image.device(), device)
+        || image.vk_format() != TARGET_FORMAT
+        || image.size() != size
+        || image.y_inverted()
+        || image.modifier() != attrs.modifier()
+        || storage.gem.is_none()
+        || ForeignStorageKey::from_fd(attrs.planes().next()?.fd).ok()? != texture.source.key
+        || image
+            .acquire_barrier(ImageOrigin::Foreign, ImageUse::TransferWrite)
+            .is_err()
+    {
+        return None;
+    }
+    let alias = texture.source.key != storage.inode;
+    let storage = storage.clone();
+    Some((imported, storage, alias))
+}
+
+/// The actual queue owner retains this exact reservation on acceptance or
+/// uncertain submission. If no command is issued it drops normally. If
+/// issued, VulkanSubmission drops retained owners ONLY upon exact fence
+/// proof; an unproved submit/drop quarantines them instead. Thus Drop never
+/// guesses completion or releases this destination on protocol cancellation.
+struct CaptureDestinationReservation {
+    _claim: ForeignStorageClaim,
+    storage: Rc<ImportedImage>,
+    imported: Rc<ImportedTexture>,
+    alias: bool,
+    _buffer: Rc<dyn SurfaceBuffer>,
+    lease: Option<SampledBufferLease>,
+    failed_after_proof: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+impl CaptureDestinationReservation {
+    fn attributes(&self) -> impl Iterator<Item = &DmaBufAttributes> {
+        let canonical = self.storage.gem.as_ref().expect("positive alias receipt");
+        let source = self.imported.attributes();
+        let extra = self.alias.then_some(&canonical.canonical_attrs);
+        std::iter::once(source).chain(extra)
+    }
+    fn ready(&self) -> bool {
+        self.attributes().all(capture_write_ready)
+    }
+}
+impl Drop for CaptureDestinationReservation {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            lease.complete(SyncFence::default());
+        }
+        if let Some(retired) = self.failed_after_proof.borrow_mut().take() {
+            retired();
+        }
+    }
+}
+
+/// Private producer image and exact VkFence receipt. It has no renderer
+/// texture API and remains TRANSFER_SRC after the producer. No user storage
+/// is acquired or written by the output command itself.
+pub(crate) struct VulkanPendingGpuCapture {
+    device: Rc<VulkanDevice>,
+    image: Rc<VulkanImage>,
+    coordinator: Weak<VulkanPoolCoordinator>,
+    proof: RefCell<Option<Rc<VulkanFenceProof>>>,
+    taken: Cell<bool>,
+}
+impl VulkanPendingGpuCapture {
+    fn new(
+        device: Rc<VulkanDevice>,
+        image: Rc<VulkanImage>,
+        coordinator: Weak<VulkanPoolCoordinator>,
+    ) -> Self {
+        Self {
+            device,
+            image,
+            coordinator,
+            proof: RefCell::new(None),
+            taken: Cell::new(false),
+        }
+    }
+    fn bind_proof(&self, proof: Rc<VulkanFenceProof>) {
+        assert!(
+            self.proof.borrow().is_none(),
+            "private GPU capture issued only once"
+        );
+        self.proof.replace(Some(proof));
+    }
+}
+/// Exact same-format, whole-image GPU transfer. The caller owns both
+/// images, pins them through the queue proof, and establishes transfer
+/// layouts/ownership on the selected destination before recording.
+unsafe fn record_capture_copy(
+    device: &VulkanDevice,
+    command: &VulkanCommand,
+    source: &VulkanImage,
+    destination: vk::Image,
+) {
+    let size = source.size();
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let copy = [vk::ImageCopy::default()
+        .src_subresource(layers)
+        .dst_subresource(layers)
+        .extent(vk::Extent3D {
+            width: size.width as u32,
+            height: size.height as u32,
+            depth: 1,
+        })];
+    unsafe {
+        device.device().cmd_copy_image(
+            command.handle(),
+            source.raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            destination,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &copy,
+        );
+    }
+}
+impl PendingCaptureWrite for VulkanPendingGpuCapture {
+    fn write(
+        &self,
+        buffer: &Rc<dyn SurfaceBuffer>,
+        authorize_write: &dyn Fn() -> bool,
+        failed_after_proof: Box<dyn FnOnce()>,
+    ) -> CaptureWriteOutcome {
+        use CaptureWriteOutcome::*;
+        if self.taken.replace(true) || self.device.is_poisoned() {
+            return Rejected;
+        }
+        let Some(proof) = self.proof.borrow().clone() else {
+            return Rejected;
+        };
+        // The matched presentation generation alone is never GPU proof.
+        // No client destination lease or command exists if this fails.
+        if !proof.wait(250_000_000).unwrap_or(false) {
+            return Rejected;
+        }
+        if !authorize_write() {
+            return Revoked;
+        }
+        let Some(coordinator) = self.coordinator.upgrade() else {
+            return Rejected;
+        };
+        // Retire only actual completed sample submissions through the same
+        // drm/Vulkan pool owner. This can notify callbacks, hence a further
+        // authority check remains mandatory immediately before submit.
+        if !coordinator.allows_native_issue()
+            || coordinator.reap_completed().is_err()
+            || !coordinator.allows_native_issue()
+        {
+            return Rejected;
+        }
+        if !authorize_write() {
+            return Revoked;
+        }
+        let size = self.image.size();
+        let Some((imported, storage, alias)) = capture_destination(&self.device, buffer, size)
+        else {
+            return Rejected;
+        };
+        let gem = storage
+            .gem
+            .as_ref()
+            .expect("validated destination GEM identity");
+        let Ok(claim) = self
+            .device
+            .claim_capture_destination(storage.inode, gem.key())
+        else {
+            // Known retained plane ownership and GPU conflicts are not
+            // permission to overwrite another owner's storage.
+            return Rejected;
+        };
+        let Some(lease) = buffer.buffer().try_lease_capture_write() else {
+            return Rejected;
+        };
+        let reservation = Rc::new(CaptureDestinationReservation {
+            _claim: claim,
+            storage,
+            imported,
+            alias,
+            _buffer: buffer.clone(),
+            lease: Some(lease),
+            failed_after_proof: RefCell::new(None),
+        });
+        if !reservation.ready() {
+            return Rejected;
+        }
+        let dest = &reservation.storage.image;
+        let Ok(acquire) = dest.acquire_barrier(ImageOrigin::Foreign, ImageUse::TransferWrite)
+        else {
+            return Rejected;
+        };
+        let Ok(release) = dest.release_barrier(ImageUse::TransferWrite) else {
+            return Rejected;
+        };
+        let Ok(command) = self.device.command() else {
+            return Rejected;
+        };
+        let Ok(completion) = CompletionSemaphore::new(&self.device) else {
+            return Rejected;
+        };
+        let raw = self.device.device();
+        unsafe {
+            raw.cmd_pipeline_barrier2(
+                command.handle(),
+                &vk::DependencyInfo::default().image_memory_barriers(&[acquire]),
+            );
+            record_capture_copy(&self.device, &command, &self.image, dest.image());
+            raw.cmd_pipeline_barrier2(
+                command.handle(),
+                &vk::DependencyInfo::default().image_memory_barriers(&[release]),
+            );
+        }
+        // The private image has a positively proved producer, same exact
+        // RGBA format, upright rows and no parent attachment ancestry.
+        // Recheck external access followed by manager authority immediately
+        // before the first possible client write (the actual queue submit).
+        if !reservation.ready() {
+            return Rejected;
+        }
+        if !authorize_write() {
+            return Revoked;
+        }
+        if !coordinator.allows_native_issue() {
+            return Rejected;
+        }
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(completion.raw())
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let retained: Vec<Rc<dyn Any>> =
+            vec![self.image.clone(), reservation.clone(), completion.clone()];
+        let mut submission = match unsafe { command.submit_with(&[], &signals, retained) } {
+            Ok(submitted) => submitted,
+            Err(_) if self.device.is_poisoned() => {
+                reservation
+                    .failed_after_proof
+                    .replace(Some(failed_after_proof));
+                return Unproven;
+            }
+            Err(_) => return Rejected,
+        };
+        let bridge = match unsafe { completion.export_submitted() } {
+            Ok(proof) => {
+                let mut attached = true;
+                for attrs in reservation.attributes() {
+                    attached &=
+                        attach_reservation_completion(attrs, ReservationAccess::Write, &proof)
+                            .is_ok();
+                }
+                attached
+            }
+            Err(_) => false,
+        };
+        if submission.wait_for_proof().is_err() {
+            reservation
+                .failed_after_proof
+                .replace(Some(failed_after_proof));
+            // The actual submission retains or permanently quarantines the
+            // destination if proof remains unavailable, including cancellation.
+            return Unproven;
+        }
+        if bridge && !self.device.is_poisoned() {
+            Complete
+        } else {
+            // Actual completion was proved, so it is safe to fail rather
+            // than claim success after an incomplete implicit-sync bridge.
+            Rejected
+        }
+    }
+}
 /// Real Vulkan completion, not a presentation timestamp. Target storage is
 /// unavailable for reuse through this handle until the actual fence signals.
 pub struct VulkanRenderedFrame {
@@ -5037,7 +5491,7 @@ struct RecordedCommands {
     retained: Vec<Rc<dyn Any>>,
     foreign_reads: Vec<Rc<ForeignRead>>,
     produced: Vec<Rc<VulkanImage>>,
-    captures: Vec<Rc<VulkanPendingCapture>>,
+    captures: Vec<PrivateCaptureSink>,
 }
 /// Find each immutable uploaded image version actually sampled anywhere in
 /// this command. Distinct versions of one wrapper remain distinct Rc
@@ -5062,7 +5516,7 @@ fn collect_staged_uploads(recording: &Recording) -> Vec<Rc<VulkanImage>> {
                         }
                     }
                 }
-                Operation::Child(child) | Operation::Capture(child, _, _) => {
+                Operation::Child(child) | Operation::Capture(child, _) => {
                     visit(child, seen, images);
                 }
                 Operation::Prefix(prefix) => {
@@ -5601,7 +6055,7 @@ fn record_prefix(
     prefix: PrefixCapture,
     retained: &mut Vec<Rc<dyn Any>>,
     produced: &mut Vec<Rc<VulkanImage>>,
-    captures: &mut Vec<Rc<VulkanPendingCapture>>,
+    captures: &mut Vec<PrivateCaptureSink>,
 ) -> Result<()> {
     if prefix.copies.is_empty() {
         return Err(VulkanError::Invalid("missing backdrop prefix sources"));
@@ -5633,7 +6087,7 @@ fn record_pass(
     recording: Recording,
     retained: &mut Vec<Rc<dyn Any>>,
     produced: &mut Vec<Rc<VulkanImage>>,
-    captures: &mut Vec<Rc<VulkanPendingCapture>>,
+    captures: &mut Vec<PrivateCaptureSink>,
     ancestors: &[ActivePrefixSource],
 ) -> Result<RecordingTarget> {
     let target = recording.target;
@@ -6003,7 +6457,7 @@ fn record_pass(
                         vertices.as_deref(),
                     );
                 }
-                Operation::Capture(child, pending, kind) => {
+                Operation::Capture(child, sink) => {
                     if child.publish_sample
                         || !child.prefix_root
                         || !child.foreign_reads.is_empty()
@@ -6019,8 +6473,20 @@ fn record_pass(
                     let RecordingTarget::Local(captured) = captured else {
                         return Err(VulkanError::Invalid("private capture target kind"));
                     };
-                    if captured.size() != pending.size {
-                        return Err(VulkanError::Invalid("private capture readback extent"));
+                    match &sink {
+                        PrivateCaptureSink::Pixels(pending, _)
+                            if captured.size() != pending.size =>
+                        {
+                            return Err(VulkanError::Invalid("private capture readback extent"));
+                        }
+                        PrivateCaptureSink::Gpu(pending)
+                            if !Rc::ptr_eq(&captured.image, &pending.image) =>
+                        {
+                            return Err(VulkanError::Invalid(
+                                "private capture GPU source identity",
+                            ));
+                        }
+                        _ => (),
                     }
                     transition_image(
                         device,
@@ -6035,33 +6501,37 @@ fn record_pass(
                             dst_access: vk::AccessFlags2::TRANSFER_READ,
                         },
                     );
-                    record_readback(device, command, &captured.image, &pending.buffer);
-                    if matches!(kind, PrivateReadbackKind::Animation { landing: true }) {
-                        // The local landing image is produced by this exact
-                        // private pass, never from a mapped CPU bitmap or
-                        // parent attachment. Its recorded sample use follows
-                        // the actual transfer and explicit shader layout.
-                        transition_image(
-                            device,
-                            command,
-                            &captured.image,
-                            LocalImageBarrier {
-                                old: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                                    | vk::PipelineStageFlags2::TRANSFER,
-                                src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                                    | vk::AccessFlags2::TRANSFER_READ,
-                                dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
-                            },
-                        );
-                        produced.push(captured.image.clone());
+                    if let PrivateCaptureSink::Pixels(pending, kind) = &sink {
+                        record_readback(device, command, &captured.image, &pending.buffer);
+                        if matches!(kind, PrivateReadbackKind::Animation { landing: true }) {
+                            // The local landing image is produced by this exact
+                            // private pass, never from a mapped CPU bitmap or
+                            // parent attachment. Its recorded sample use follows
+                            // the actual transfer and explicit shader layout.
+                            transition_image(
+                                device,
+                                command,
+                                &captured.image,
+                                LocalImageBarrier {
+                                    old: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                                        | vk::PipelineStageFlags2::TRANSFER,
+                                    src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                                        | vk::AccessFlags2::TRANSFER_READ,
+                                    dst_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                                    dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+                                },
+                            );
+                            produced.push(captured.image.clone());
+                        }
+                        retained.push(pending.buffer.clone());
                     }
                     // Actual queue owner independently holds the private
-                    // destination even when client authorization revokes.
-                    retained.push(pending.buffer.clone());
-                    captures.push(pending);
+                    // source and its exact sink even when authorization
+                    // revokes. A GPU sink never becomes a sampleable texture.
+                    retained.push(captured.image.clone());
+                    captures.push(sink);
                     continue_color_attachment(device, command, &target);
                     begin_color_pass(
                         raw,
@@ -6665,6 +7135,172 @@ mod private_capture_tests {
         assert_eq!(image.pixel(7, 5), 0xff0000ff);
         assert!(!renderer.device.is_poisoned());
     }
+    #[test]
+    fn actual_private_gpu_capture_deferred_source_and_exclusive_copy() {
+        use crate::{
+            compositor::shm_pool::ShmPool,
+            render::{foreign_storage::ForeignPlaneRoute, scanout::ScanoutDeviceId},
+        };
+        use std::os::fd::AsFd;
+        let (mut renderer, target) = frame();
+        let output = renderer.state.output_context().clone();
+        let size = target.size();
+        let device = renderer.device.clone();
+        let coordinator = VulkanPoolCoordinator::new(device.clone());
+        renderer.capture_coordinator = Rc::downgrade(&coordinator);
+        assert!(coordinator.allows_native_issue());
+        // Local target exercises the production private source/transfer
+        // path; it is NOT a physical DMA-BUF, native KMS or proof of modifiers.
+        renderer.recording.as_mut().unwrap().native_route = true;
+        let pending = renderer
+            .record_capture_write(&output, size, |r| {
+                r.fill_rect(Rect::new(0, 0, 8, 2), color(0., 0., 1., 1.));
+                r.fill_rect(Rect::new(0, 2, 8, 4), color(1., 1., 0., 1.));
+            })
+            .unwrap();
+        assert!(pending.proof.borrow().is_none());
+        let fd =
+            rustix::fs::memfd_create("deferred-capture-proof", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        rustix::fs::ftruncate(&fd, (size.width * size.height * 4) as u64).unwrap();
+        let pool = ShmPool::create(fd, size.width * size.height * 4).unwrap();
+        let shm: Rc<dyn SurfaceBuffer> = Rc::new(
+            pool.create_buffer(size, 0, size.width * 4, PixelFormat::Bgra8888)
+                .unwrap(),
+        );
+        let activity = device.queue_activity();
+        assert_eq!(
+            pending.write(
+                &shm,
+                &|| panic!("unissued source must reject before authority"),
+                Box::new(|| panic!("no issued write"))
+            ),
+            CaptureWriteOutcome::Rejected
+        );
+        assert_eq!(device.queue_activity(), activity);
+        // A distinct source receipt remains eligible after exact submission.
+        let pending = renderer
+            .record_capture_write(&output, size, |r| {
+                r.fill_rect(Rect::new(0, 0, 8, 2), color(0., 0., 1., 1.));
+                r.fill_rect(Rect::new(0, 2, 8, 4), color(1., 1., 0., 1.));
+            })
+            .unwrap();
+        let denied = renderer
+            .record_capture_write(&output, size, |r| {
+                r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));
+            })
+            .unwrap();
+        let retired = renderer
+            .record_capture_write(&output, size, |r| {
+                r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));
+            })
+            .unwrap();
+        let live = renderer.finish_frame_readback().unwrap();
+        assert_eq!(live.pixel(3, 0), 0xffff0000);
+        assert_eq!(live.pixel(3, 5), 0xffff0000);
+        assert!(pending.proof.borrow().as_ref().unwrap().poll().unwrap());
+        let activity = device.queue_activity().0;
+        assert_eq!(
+            denied.write(&shm, &|| false, Box::new(|| panic!("no issued write"))),
+            CaptureWriteOutcome::Revoked
+        );
+        assert_eq!(device.queue_activity().0, activity);
+        assert!(!device.is_poisoned());
+        assert!(renderer.capture_destination_formats().is_empty());
+        assert_eq!(renderer.capture_destination_device(), 0);
+
+        // Actual queue + shared arbiter proof: no new capture write from an
+        // arbitrary disjoint-looking inode while any foreign owner remains.
+        let a = rustix::fs::memfd_create("capture-foreign-owner", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let b = rustix::fs::memfd_create("capture-destination", rustix::fs::MemfdFlags::CLOEXEC)
+            .unwrap();
+        let a = ForeignStorageKey::from_fd(a.as_fd()).unwrap();
+        let b = ForeignStorageKey::from_fd(b.as_fd()).unwrap();
+        let route = ScanoutDeviceId::new();
+        let gem = ForeignGemKey::new(route, 31).unwrap();
+        let graphics = device.claim_foreign_storage(a).unwrap();
+        assert!(device.claim_capture_destination(b, gem).is_err());
+        drop(graphics);
+        let lease = Rc::new(device.claim_capture_destination(b, gem).unwrap());
+        assert!(device.claim_foreign_storage(a).is_err());
+        assert!(
+            device
+                .foreign_storage_claims()
+                .acquire_plane(a, ForeignPlaneRoute::new(route, 17))
+                .is_err()
+        );
+
+        // Actual software transfer using the exact production VkImageCopy,
+        // but a private local receiving image, not foreign storage.
+        let destination = VulkanTarget::new(&device, size).unwrap();
+        let bytes = VulkanBuffer::host(
+            &device,
+            byte_len(size).unwrap(),
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )
+        .unwrap();
+        let command = device.command().unwrap();
+        unsafe {
+            transition_image(
+                &device,
+                &command,
+                &destination.image,
+                LocalImageBarrier {
+                    old: vk::ImageLayout::UNDEFINED,
+                    new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::NONE,
+                    src_access: vk::AccessFlags2::NONE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                },
+            );
+            record_capture_copy(&device, &command, &pending.image, destination.image.raw());
+            transition_image(
+                &device,
+                &command,
+                &destination.image,
+                LocalImageBarrier {
+                    old: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::TRANSFER,
+                    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_READ,
+                },
+            );
+            record_readback(&device, &command, &destination.image, &bytes);
+        }
+        let mut submission = command
+            .submit(vec![
+                pending.image.clone(),
+                destination.clone(),
+                bytes.clone(),
+                lease.clone(),
+            ])
+            .unwrap();
+        drop(lease);
+        assert!(device.claim_foreign_storage(a).is_err());
+        submission.wait_for_proof().unwrap();
+        let captured = bitmap_from_rgba(size, &unsafe { bytes.read_after_proof() }.unwrap());
+        assert_eq!(captured.pixel(3, 0), 0xff0000ff);
+        assert_eq!(captured.pixel(3, 5), 0xffffff00);
+        drop(submission);
+        assert!(device.claim_foreign_storage(a).is_ok());
+
+        // A retained positive producer receipt cannot issue on a normally
+        // withdrawn (non-poisoned) native owner, even with matching authority.
+        let activity = device.queue_activity().0;
+        coordinator.retire_all();
+        assert!(coordinator.fatal_error().is_none());
+        assert!(!coordinator.allows_native_issue());
+        assert_eq!(
+            retired.write(&shm, &|| true, Box::new(|| panic!("no issued write"))),
+            CaptureWriteOutcome::Rejected
+        );
+        assert_eq!(device.queue_activity().0, activity);
+    }
+
     #[test]
     fn actual_abandoned_or_failed_same_submit_capture_cannot_publish_and_restores_budget() {
         let (mut renderer, target) = frame();

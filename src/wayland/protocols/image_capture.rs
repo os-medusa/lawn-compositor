@@ -9,7 +9,8 @@ use crate::{
     },
     render::{
         capture_renderer::{
-            CaptureReadback, CaptureRenderer, CaptureWriteOutcome, PendingCapturePixels,
+            CaptureReadback, CaptureRenderer, CaptureWriteOutcome, CaptureWriteResult,
+            PendingCapturePixels, PendingCaptureWrite,
         },
         color_description::OutputColorMode,
         dmabuf::DmaBufFormats,
@@ -259,6 +260,7 @@ struct DrawnState {
     transform: u32,
     damage: Vec<Rect>,
     pixels: Option<Rc<dyn PendingCapturePixels>>,
+    write: Option<(u64, Rc<dyn PendingCaptureWrite>)>,
     image: Bitmap<'static>,
 }
 struct Frame {
@@ -774,7 +776,11 @@ impl ImageCaptureManager {
         for f in pending {
             let ready = {
                 let d = f.drawn.borrow();
-                generation != 0 && aimed_ns != 0 && d.generation == generation && d.pixels.is_none()
+                generation != 0
+                    && aimed_ns != 0
+                    && d.generation == generation
+                    && d.pixels.is_none()
+                    && d.write.is_none()
             };
             if ready {
                 f.deliver(aimed_ns);
@@ -794,6 +800,36 @@ impl ImageCaptureManager {
             if monotonic_ns == 0 {
                 f.fail(frame::FailureReason::Unknown);
                 continue;
+            }
+            // A Vulkan native capture can record only a private source
+            // during the output frame. The client destination write starts
+            // here, on the matching generation, after actual producer proof.
+            let write = f.drawn.borrow_mut().write.take();
+            if let Some((epoch, write)) = write {
+                if self.capture_epoch() != epoch {
+                    f.fail(frame::FailureReason::Stopped);
+                    continue;
+                }
+                let Some(buffer) = f.buffer() else {
+                    f.fail(frame::FailureReason::Unknown);
+                    continue;
+                };
+                f.writing.set(true);
+                let outcome = write.write(
+                    &buffer,
+                    &|| {
+                        self.allowed()
+                            && f.session.active()
+                            && f.authorized(self)
+                            && !f.finished.get()
+                            && self.capture_epoch() == epoch
+                            && f.drawn.borrow().generation == generation
+                    },
+                    Box::new(self.capture_write_retirement(&f)),
+                );
+                if !self.finish_capture_write(&f, outcome) {
+                    continue;
+                }
             }
             let pixels = f.drawn.borrow_mut().pixels.take();
             if let Some(pixels) = pixels {
@@ -827,6 +863,39 @@ impl ImageCaptureManager {
                 }
             }
             f.deliver(monotonic_ns);
+        }
+    }
+    fn capture_write_retirement(&self, f: &Rc<Frame>) -> impl FnOnce() + 'static {
+        let deferred = Rc::downgrade(f);
+        let ev = self.event_loop.clone();
+        move || {
+            ev.post(move |_| {
+                if let Some(f) = deferred.upgrade() {
+                    f.capture_write_completed();
+                }
+            });
+        }
+    }
+    fn finish_capture_write(&self, f: &Frame, outcome: CaptureWriteOutcome) -> bool {
+        match outcome {
+            CaptureWriteOutcome::Complete => {
+                f.capture_write_completed();
+                true
+            }
+            CaptureWriteOutcome::Rejected => {
+                f.capture_write_completed();
+                f.fail(frame::FailureReason::Unknown);
+                false
+            }
+            CaptureWriteOutcome::Revoked => {
+                f.capture_write_completed();
+                f.fail(frame::FailureReason::Stopped);
+                false
+            }
+            CaptureWriteOutcome::Unproven => {
+                f.fail(frame::FailureReason::Unknown);
+                false
+            }
         }
     }
     pub fn discarded(&self, generation: u64) {
@@ -1435,8 +1504,6 @@ impl ImageCaptureManager {
                 // tracker releases the actual destination. The callback is
                 // posted to avoid reentrant protocol work during rendering.
                 f.writing.set(true);
-                let deferred = Rc::downgrade(&f);
-                let ev = self.event_loop.clone();
                 let epoch = self.capture_epoch();
                 match renderer.capture_to_buffer(
                     &context,
@@ -1450,30 +1517,22 @@ impl ImageCaptureManager {
                             && !f.finished.get()
                             && self.capture_epoch() == epoch
                     },
-                    move || {
-                        ev.post(move |_| {
-                            if let Some(f) = deferred.upgrade() {
-                                f.capture_write_completed();
-                            }
-                        });
-                    },
+                    self.capture_write_retirement(&f),
                 ) {
-                    CaptureWriteOutcome::Complete => {
-                        f.capture_write_completed();
+                    CaptureWriteResult::Immediate(outcome) => {
+                        if !self.finish_capture_write(&f, outcome) {
+                            continue;
+                        }
                         true
                     }
-                    CaptureWriteOutcome::Rejected => {
+                    CaptureWriteResult::Deferred(write) => {
+                        // No destination command has been issued yet.
                         f.capture_write_completed();
-                        false
-                    }
-                    CaptureWriteOutcome::Revoked => {
-                        f.capture_write_completed();
-                        f.fail(frame::FailureReason::Stopped);
-                        continue;
-                    }
-                    CaptureWriteOutcome::Unproven => {
-                        f.fail(frame::FailureReason::Unknown);
-                        continue;
+                        if f.finished.get() {
+                            continue;
+                        }
+                        f.drawn.borrow_mut().write = Some((epoch, write));
+                        true
                     }
                 }
             } else {
@@ -1565,6 +1624,82 @@ mod private_capture_proof_tests {
                 Edge::Retired => owner.invalidate_output_generation(),
             }
             Bitmap::new(1, 1, Format::Rgba8888Premultiplied)
+        }
+    }
+
+    #[test]
+    fn deferred_capture_write_never_issues_before_match_or_after_retirement() {
+        use crate::compositor::shm_pool::ShmPool;
+        struct Witness(Rc<Cell<u32>>);
+        impl PendingCaptureWrite for Witness {
+            fn write(
+                &self,
+                _: &Rc<dyn SurfaceBuffer>,
+                authorize: &dyn Fn() -> bool,
+                _: Box<dyn FnOnce()>,
+            ) -> CaptureWriteOutcome {
+                assert!(authorize());
+                self.0.set(self.0.get() + 1);
+                // Manager boundary only: no actual client destination write.
+                CaptureWriteOutcome::Rejected
+            }
+        }
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let tree =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(tree, false).unwrap();
+        let owner = ImageCaptureManager::new(
+            &server,
+            main.event_loop(),
+            Arc::new(|_| true),
+            None,
+            Rc::new(|| true),
+            Rc::new(|| {}),
+        )
+        .unwrap();
+        let fd = rustix::fs::memfd_create(
+            "capture-manager-private-gate",
+            rustix::fs::MemfdFlags::CLOEXEC,
+        )
+        .unwrap();
+        rustix::fs::ftruncate(&fd, 4).unwrap();
+        let pool = ShmPool::create(fd, 4).unwrap();
+        let buffer: Rc<dyn SurfaceBuffer> = Rc::new(
+            pool.create_buffer(Size::new(1, 1), 0, 4, PixelFormat::Bgra8888)
+                .unwrap(),
+        );
+        let writes = Rc::new(Cell::new(0));
+        for outcome in 0..3 {
+            let _handle = owner.capture(
+                Some(ImageCaptureManager::output_source("deferred-proof")),
+                false,
+                Box::new(|_, _| {}),
+            );
+            let f = owner.pending.borrow().first().cloned().unwrap();
+            f.buffer.replace(Some(Rc::downgrade(&buffer)));
+            {
+                let mut drawn = f.drawn.borrow_mut();
+                drawn.generation = 42;
+                drawn.write = Some((owner.capture_epoch(), Rc::new(Witness(writes.clone()))));
+            }
+            owner.drawn(42, 1_000_000_001);
+            owner.presented(41, 1_000_000_001);
+            assert!(!f.finished.get());
+            match outcome {
+                0 => owner.presented(42, 1_000_000_001),
+                1 => owner.discarded(42),
+                _ => {
+                    owner
+                        .privacy_epoch
+                        .set(owner.capture_epoch().wrapping_add(1));
+                    owner.presented(42, 1_000_000_001);
+                }
+            }
+            assert!(f.finished.get());
+            assert!(owner.pending.borrow().is_empty());
+            assert_eq!(writes.get(), 1);
+            main.event_loop().dispatch().unwrap();
         }
     }
 

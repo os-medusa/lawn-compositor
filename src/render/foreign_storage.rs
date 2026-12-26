@@ -71,6 +71,7 @@ impl ForeignGemKey {
 enum StorageIdentity {
     DmaBuf(ForeignStorageKey),
     Gem(ForeignGemKey),
+    ExclusiveCaptureWrite,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +88,7 @@ impl ForeignPlaneRoute {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Access {
     Graphics,
+    CaptureWrite,
     Plane(ForeignPlaneRoute),
 }
 
@@ -116,7 +118,7 @@ impl ForeignStorageClaims {
         let inode_owner = active.get(&inode);
         let alias_owner = alias.and_then(|alias| active.get(&alias));
         if inode_owner.is_some() || alias_owner.is_some() {
-            if access == Access::Graphics
+            if matches!(access, Access::Graphics | Access::CaptureWrite)
                 && inode_owner
                     .into_iter()
                     .chain(alias_owner)
@@ -132,9 +134,23 @@ impl ForeignStorageClaims {
                 "foreign storage still exclusively owned",
             ));
         }
+        // A client write is destructive, unlike the existing sample
+        // access. Different inode/GEM handles do not establish disjoint
+        // storage for arbitrary exporters. Until that stronger proof
+        // exists, exclude all other active foreign GPU/plane ownership.
+        if (access == Access::CaptureWrite && !active.is_empty())
+            || active.contains_key(&StorageIdentity::ExclusiveCaptureWrite)
+        {
+            return Err(VulkanError::NotReady(
+                "exclusive foreign capture destination",
+            ));
+        }
         active.insert(inode, access);
         if let Some(alias) = alias {
             active.insert(alias, access);
+        }
+        if access == Access::CaptureWrite {
+            active.insert(StorageIdentity::ExclusiveCaptureWrite, access);
         }
         Ok(StorageLease {
             owner: self.clone(),
@@ -158,6 +174,17 @@ impl ForeignStorageClaims {
     ) -> Result<ForeignStorageClaim> {
         Ok(ForeignStorageClaim {
             _lease: self.reserve(key, Some(gem), Access::Graphics)?,
+        })
+    }
+    /// Capture writes pin the positive same-file receipt and take exclusive
+    /// foreign access using the same ledger, not a second ownership tracker.
+    pub(crate) fn acquire_capture_write(
+        self: &Rc<Self>,
+        key: ForeignStorageKey,
+        gem: ForeignGemKey,
+    ) -> Result<ForeignStorageClaim> {
+        Ok(ForeignStorageClaim {
+            _lease: self.reserve(key, Some(gem), Access::CaptureWrite)?,
         })
     }
     /// Validation first owns a provisional reservation; acceptance transfers
@@ -192,6 +219,10 @@ impl Drop for StorageLease {
         debug_assert_eq!(removed, Some(self.access));
         if let Some(gem) = self.gem {
             let removed = active.remove(&StorageIdentity::Gem(gem));
+            debug_assert_eq!(removed, Some(self.access));
+        }
+        if self.access == Access::CaptureWrite {
+            let removed = active.remove(&StorageIdentity::ExclusiveCaptureWrite);
             debug_assert_eq!(removed, Some(self.access));
         }
     }

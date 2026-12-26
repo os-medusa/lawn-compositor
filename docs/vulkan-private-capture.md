@@ -3,8 +3,10 @@
 Layer on the native, ordered-effects and root-prefix backdrop recorder. The
 existing capture manager remains the sole authority for session/seat/topology
 epochs, source visibility and final client/file/clipboard delivery. This
-renderer API is crate-private; it does not authorize anyone or advertise
-DMA-BUF capture destinations. The ordinary default EGL path is unchanged.
+renderer API is crate-private; it does not authorize anyone or itself
+advertise DMA-BUF capture destinations. The separate restricted native
+destination path is described in [same-submit private capture](vulkan-foreign-capture.md).
+The ordinary default EGL path is unchanged.
 
 capture_owned_image_later(output,size,explicit,paint) accepts the existing
 typed privacy-filtered compositor painter. It records a wholly independent
@@ -21,8 +23,9 @@ native output recording now uses [same-submit private capture](vulkan-foreign-ca
 sharing the exact parent foreign source ownership and WRITE completion
 ledger without copying the ordinary parent output attachment. Unsupported
 or incomplete source is a null capture, not a partial screenshot or failure
-of the ordinary safe parent frame. Neither path advertises DMA-BUF
-destination formats or accepts capture_to_buffer writes to external memory.
+of the ordinary safe parent frame. Local and SHM/internal readback paths
+do not advertise DMA-BUF destination formats or write external memory;
+only the separate capable native deferred destination route can do so.
 
 A separate local graphics/copy submission is completed before its revocable
 private handle escapes (isolated software qualification <=5s). Native

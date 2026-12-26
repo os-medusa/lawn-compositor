@@ -5,7 +5,8 @@ when the real native output recording admits an authorized capture. Layer on
 actual ordered source-stack rendering, exact selected modifier interop, and
 the independent accepted-slot GPU proof accessor. The shared capture manager
 remains the unique authority; this doesn't grant ordinary clients the right
-to capture. No DMA-BUF destination writes.
+to capture. The same-submit source graph now also supports a deferred,
+capability-gated native GPU destination write as described below.
 
 - The privacy-filtered typed painter records a private independent local
   attachment graph at an exact position in the same native output command.
@@ -14,7 +15,9 @@ to capture. No DMA-BUF destination writes.
   potentially protected output. Other private passes/backdrops stay inside
   this separate root. The parent rendering is suspended/STORE then resumed
   LOAD with actual barriers. Real transfer copies private pixels to private
-  host-visible GPU readback, never to a client destination.
+  host-visible GPU readback for SHM/internal capture; a client DMA-BUF
+  request instead retains the private GPU source in TRANSFER_SRC layout.
+  The output command never acquires or writes a client capture destination.
 - Native foreign sources use exactly the same committed PreparedSample and
   validated same-device native imports/alias gate as ordinary drawing.
   Move the parent actual ForeignRead ledger into this isolated recording;
@@ -56,8 +59,45 @@ frame generation and current topology/session/seat/credential checks, plus
 immediate post-proof authorization/epoch/finished recheck before client SHM
 write/internal screenshot delivery. No arbitrary caller right, no default
 copy of parent output, no capture activity during blocked/inactive session.
-Native direct DMA-BUF capture destination remains rejected until independent
-actual write ownership/release proof exists.
+## Deferred native client DMA-BUF destination
+
+The restricted SDR destination route advertises only actual matched native
+Vulkan device/modifier support for packed non-inverted ABGR8888 with combined
+SAMPLED and TRANSFER_DST import usage. This is the exact private RGBA target
+format; no guessed conversion, padding alpha, implicit modifier or device
+identity. Normal valid sampled-only imports remain available if combined
+usage cannot be imported. A destination must have the exact existing
+imported VkImage and positive canonical same-file GEM receipt; no second
+aliased VkImage is created for the write.
+
+The manager retains the private GPU source receipt until the exact matching
+presented output token and original privacy epoch, not output drawing or
+queue acceptance. The source's actual VkFence must prove completion. Reap
+positively completed GPU owners through the existing pool coordinator; a
+withdrawn/reentrant/faulted owner may not issue. Because different inode or
+GEM handles alone do not prove disjoint physical storage, a destructive
+client capture takes the existing foreign arbiter exclusively (including
+unproved different active aliases), plus the exact buffer write lease and
+ready canonical/actual implicit reservation dependencies. A busy or
+unproved destination fails safely; SHM remains unchanged.
+
+Revalidate session, topology, generation and authorization immediately before
+the actual separate destination queue submit. Transfer exact full private
+pixels using FOREIGN acquire to TRANSFER_DST and matching release to
+FOREIGN/GENERAL; publish actual WRITE completion into both canonical and
+alias reservation objects. Bounded real VkFence proof is needed before
+success or lease retirement. A rejected bridge after actual proof fails the
+capture; unknown issue/completion quarantines the real destination,
+reservation, command and device, never manufacturing a terminal ready or
+release event. This does not enable native direct/overlay plane promotion,
+or sampling the currently KMS-owned source.
+
+Software qualification can exercise exact same-submit private pixels,
+producer/transfer proof, authorization before any issued destination work,
+and the actual exclusive arbiter on a local GPU receiving image. Actual
+external DMA-BUF modifier/import, native reservation and KMS hardware still
+require physical qualification; non-native software devices advertise no
+DMA-BUF capture capability.
 
 The actual software qualification passed all seven private capture tests
 (including independent local paints, same-command parent and capture pixel

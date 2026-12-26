@@ -494,7 +494,9 @@ impl NativeInterop {
         }
         if !Rc::ptr_eq(&image.device, &self.device)
             || image.exportable
-            || image.usage != vk::ImageUsageFlags::SAMPLED
+            || !(image.usage == vk::ImageUsageFlags::SAMPLED
+                || image.usage
+                    == (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST))
             || attrs.plane_count() != 1
             || attrs.size() != image.size
             || attrs.format() != image.fourcc

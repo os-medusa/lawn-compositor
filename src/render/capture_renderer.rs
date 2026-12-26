@@ -39,6 +39,23 @@ pub(crate) enum CaptureWriteOutcome {
     Unproven,
 }
 
+/// Private GPU source recorded into the exact output command. Delivery is
+/// deferred to the manager's matching presentation generation, and still
+/// requires actual producer proof plus fresh authorization of the write.
+/// This object never owns protocol authority or a presented KMS image.
+pub(crate) trait PendingCaptureWrite {
+    fn write(
+        &self,
+        buffer: &Rc<dyn SurfaceBuffer>,
+        authorize_write: &dyn Fn() -> bool,
+        failed_after_proof: Box<dyn FnOnce()>,
+    ) -> CaptureWriteOutcome;
+}
+pub(crate) enum CaptureWriteResult {
+    Immediate(CaptureWriteOutcome),
+    Deferred(Rc<dyn PendingCaptureWrite>),
+}
+
 pub(crate) trait CaptureRenderer: Renderer + Sized {
     fn capture_dma_buf_formats(&self) -> &DmaBufFormats;
     fn capture_dma_buf_device(&self) -> libc::dev_t;
@@ -66,7 +83,7 @@ pub(crate) trait CaptureRenderer: Renderer + Sized {
         paint: impl FnOnce(&mut Self),
         authorize_write: impl FnOnce() -> bool,
         failed_after_proof: impl FnOnce() + 'static,
-    ) -> CaptureWriteOutcome;
+    ) -> CaptureWriteResult;
 }
 impl CaptureRenderer for EglRenderer {
     fn capture_dma_buf_formats(&self) -> &DmaBufFormats {
@@ -115,8 +132,8 @@ impl CaptureRenderer for EglRenderer {
         paint: impl FnOnce(&mut Self),
         authorize_write: impl FnOnce() -> bool,
         failed_after_proof: impl FnOnce() + 'static,
-    ) -> CaptureWriteOutcome {
-        EglRenderer::capture_to_buffer(
+    ) -> CaptureWriteResult {
+        CaptureWriteResult::Immediate(EglRenderer::capture_to_buffer(
             self,
             output,
             size,
@@ -124,13 +141,13 @@ impl CaptureRenderer for EglRenderer {
             paint,
             authorize_write,
             failed_after_proof,
-        )
+        ))
     }
 }
 
 // Native Vulkan uses the same authorization, topology and presentation gate
-// in ImageCaptureManager. This first backend supports actual private readback
-// of SHM/internal scene content, not client DMA-BUF destination writes.
+// in ImageCaptureManager. Private readback and deferred private GPU sources
+// retain the real output submission proof independently.
 #[cfg(feature = "vulkan")]
 impl PendingCapturePixels for super::vulkan_renderer::VulkanPendingCapture {
     fn take(&self) -> Bitmap<'static> {
@@ -140,11 +157,10 @@ impl PendingCapturePixels for super::vulkan_renderer::VulkanPendingCapture {
 #[cfg(feature = "vulkan")]
 impl CaptureRenderer for super::vulkan_renderer::VulkanRenderer {
     fn capture_dma_buf_formats(&self) -> &DmaBufFormats {
-        static NONE: std::sync::OnceLock<DmaBufFormats> = std::sync::OnceLock::new();
-        NONE.get_or_init(DmaBufFormats::default)
+        self.capture_destination_formats()
     }
     fn capture_dma_buf_device(&self) -> libc::dev_t {
-        0
+        self.capture_destination_device()
     }
     fn supports_managed_sdr_capture(&mut self) -> bool {
         false
@@ -168,15 +184,22 @@ impl CaptureRenderer for super::vulkan_renderer::VulkanRenderer {
     }
     fn capture_to_buffer(
         &mut self,
-        _output: &OutputRenderContext,
-        _size: Size,
-        _buffer: &Rc<dyn SurfaceBuffer>,
-        _paint: impl FnOnce(&mut Self),
-        _authorize_write: impl FnOnce() -> bool,
+        output: &OutputRenderContext,
+        size: Size,
+        buffer: &Rc<dyn SurfaceBuffer>,
+        paint: impl FnOnce(&mut Self),
+        authorize_write: impl FnOnce() -> bool,
         _failed_after_proof: impl FnOnce() + 'static,
-    ) -> CaptureWriteOutcome {
-        // No submitted write, so no deferred destination retirement claim.
-        // Empty format feedback also rejects this at the protocol boundary.
-        CaptureWriteOutcome::Rejected
+    ) -> CaptureWriteResult {
+        // No destination write at recording time. The actual target is
+        // revalidated at matching presentation and before queue submit.
+        if !self.valid_capture_destination(buffer, size) {
+            return CaptureWriteResult::Immediate(CaptureWriteOutcome::Rejected);
+        }
+        match self.record_capture_write(output, size, paint) {
+            Ok(write) if authorize_write() => CaptureWriteResult::Deferred(write),
+            Ok(_) => CaptureWriteResult::Immediate(CaptureWriteOutcome::Revoked),
+            Err(_) => CaptureWriteResult::Immediate(CaptureWriteOutcome::Rejected),
+        }
     }
 }

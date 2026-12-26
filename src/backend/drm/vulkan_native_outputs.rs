@@ -76,7 +76,10 @@ impl VulkanNativeOwner {
         let dmabuf = VulkanDmaBufDevice::new(interop, native.fd().as_fd(), probe_size)
             .map_err(io::Error::other)?
             .with_native_importer(native.importer.clone());
-        let renderer = VulkanRenderer::new(device.clone()).map_err(io::Error::other)?;
+        let coordinator = VulkanPoolCoordinator::new(device.clone());
+        let renderer = VulkanRenderer::new(device.clone())
+            .map_err(io::Error::other)?
+            .with_native_capture_destination(&dmabuf, &coordinator);
         crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Info, |log| {
             log.append(&format!(
                 "Native Vulkan device: {} on {}",
@@ -87,7 +90,7 @@ impl VulkanNativeOwner {
         Ok(Rc::new(Self {
             renderer: Rc::new(RefCell::new(renderer)),
             dmabuf: Rc::new(RefCell::new(dmabuf)),
-            coordinator: VulkanPoolCoordinator::new(device.clone()),
+            coordinator,
             device,
         }))
     }

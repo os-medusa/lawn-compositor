@@ -140,6 +140,12 @@ impl VulkanPoolCoordinator {
     pub(crate) fn terminal(&self) -> &Signal<()> {
         &self.terminal
     }
+    /// Actual native owner still admits new GPU work. A retained capture
+    /// receipt is not permission to issue after route withdrawal or during
+    /// a reentrant completed-resource callback.
+    pub(crate) fn allows_native_issue(&self) -> bool {
+        self.accepting.get() && !self.reaping.get() && self.fatal_error().is_none()
+    }
     pub fn fatal_error(&self) -> Option<VulkanRouteFault> {
         self.fatal.borrow().clone().or_else(|| {
             // A Wayland DMA-BUF import can lose the shared VkDevice even
