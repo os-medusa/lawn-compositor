@@ -77,6 +77,7 @@ use std::{
     any::Any,
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
     os::fd::BorrowedFd,
     rc::{Rc, Weak},
 };
@@ -84,6 +85,9 @@ use std::{
 type Vertex = [f32; 4];
 const TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
 const MAX_DRAWS: usize = 16384;
+// The same sixteen-quad bound as the source mapped-slice batching path.
+// Logical draws and the complete expanded vertex budget remain unchanged.
+const MAX_ADJACENT_DRAW_VERTICES: usize = 16 * 6;
 // Expanded source triangles are bounded independently from draw descriptors.
 // One 128x128 Genie grid is 98,304 vertices (~1.5 MiB), not 16,384 draws.
 const MAX_VERTICES: usize = 1_048_576;
@@ -550,6 +554,17 @@ impl SampledImage {
             _ => pipelines.sampler(),
         }
     }
+    // Only ordinary immutable local upload versions with the pass's default
+    // sampler. Never compact foreign claims, rendered/captured/transition
+    // images, private scratch, or independently selected nearest/LOD samplers.
+    fn same_adjacent_upload(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Local(a), Self::Local(b))
+            if Rc::ptr_eq(a, b)
+                && a.levels() == 1
+                && a.usage() == (vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC))
+    }
     fn retain(&self, owners: &mut Vec<Rc<dyn Any>>) {
         match self {
             Self::Local(image) | Self::Nearest(image) | Self::Mipped { image, .. } => {
@@ -656,6 +671,26 @@ struct Draw {
     factor: f32,
     scissor: Option<Rect>,
 }
+impl Draw {
+    fn same_adjacent_state(&self, other: &Self) -> bool {
+        // These ordinary shaders consume vertex attributes, not draw or
+        // primitive indices. Their triangle list has no restart, depth or
+        // shader side effects; attachment blending preserves primitive order.
+        matches!(self.program, Program::Color | Program::Texture)
+            && matches!(self.blend, Blend::Copy | Blend::SourceOver)
+            && self.program == other.program
+            && self.blend == other.blend
+            && self.factor.to_bits() == other.factor.to_bits()
+            && self.scissor == other.scissor
+            && self.uniforms == other.uniforms
+            && self.textures.len() == other.textures.len()
+            && self
+                .textures
+                .iter()
+                .zip(&other.textures)
+                .all(|(a, b)| a.same_adjacent_upload(b))
+    }
+}
 #[derive(Clone, Copy)]
 struct AuraRegion {
     rect: RectF,
@@ -697,7 +732,9 @@ impl PrivateCaptureSink {
 }
 enum Operation {
     Clear(Color),
-    Draw(Box<Draw>),
+    // The optional source scene/privacy grant applies only to ordinary root
+    // paint; all other draws keep their original one-command execution.
+    Draw(Box<Draw>, Option<(u64, u64)>),
     Child(Box<Recording>),
     /// Ordered immutable mip generation after its exact base producer.
     Mipmaps {
@@ -707,6 +744,47 @@ enum Operation {
     Capture(Box<Recording>, PrivateCaptureSink),
     Prefix(Box<PrefixCapture>),
 }
+impl Operation {
+    fn draw(&self) -> Option<&Draw> {
+        match self {
+            Self::Draw(draw, _) => Some(draw),
+            _ => None,
+        }
+    }
+}
+
+/// Index consecutive compatible commands in a single pass's existing
+/// operation list. Every non-draw operation (including Clear, child, capture,
+/// mip and prefix) breaks the run. This is only buffer/descriptor packing:
+/// no draw moves, no scene/effect graph is changed, no new vertex copy.
+fn adjacent_draw_runs(operations: &[Operation]) -> Vec<Range<usize>> {
+    let current = preview_privacy::current().map(|privacy| (Node::mutations(), privacy));
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    let mut vertices = 0;
+    for (index, operation) in operations.iter().enumerate() {
+        let Operation::Draw(draw, epoch) = operation else {
+            continue;
+        };
+        let count = draw.vertices.as_slice().len();
+        if let Some(run) = runs.last_mut()
+            && run.end == index
+            && epoch.is_some()
+            && *epoch == current
+            && vertices + count <= MAX_ADJACENT_DRAW_VERTICES
+            && let Operation::Draw(first, first_epoch) = &operations[run.start]
+            && epoch == first_epoch
+            && first.same_adjacent_state(draw)
+        {
+            run.end += 1;
+            vertices += count;
+        } else {
+            runs.push(index..index + 1);
+            vertices = count;
+        }
+    }
+    runs
+}
+
 /// Actual read of the already-rendered prefix, never attachment feedback.
 /// The command recorder suspends rendering, writes a distinct captured
 /// image, executes its ordered filter graph, and resumes with LOAD.
@@ -1639,6 +1717,12 @@ impl VulkanRenderer {
         Some(out)
     }
     fn record_draw(&mut self, draw: Draw) {
+        // Reuse the native output's existing conservative ordinary root
+        // scene/privacy proof. A nested, protected, capture, authentication,
+        // or mutated scene can never lend its draw to an adjacent run.
+        let batch_epoch = self
+            .blur_scratch_epoch
+            .filter(|_| self.ordinary_blur_scratch_scope());
         if let Some(recording) = &mut self.recording {
             if self.total_draws >= MAX_DRAWS {
                 self.fail(VulkanError::Invalid(
@@ -1658,7 +1742,9 @@ impl VulkanRenderer {
             recording.draws += 1;
             self.total_draws += 1;
             self.total_vertices = total;
-            recording.operations.push(Operation::Draw(Box::new(draw)));
+            recording
+                .operations
+                .push(Operation::Draw(Box::new(draw), batch_epoch));
         }
     }
     fn fill_color(&mut self, rect: RectF, color: Color) {
@@ -5630,7 +5716,7 @@ fn collect_staged_uploads(recording: &Recording) -> Vec<Rc<VulkanImage>> {
     ) {
         for operation in &recording.operations {
             match operation {
-                Operation::Draw(draw) => {
+                Operation::Draw(draw, _) => {
                     for sample in &draw.textures {
                         if let Some(image) = sample.local_image()
                             && image.has_pending_upload()
@@ -6228,7 +6314,7 @@ fn record_pass(
             || recording.content != Rect::from(size)
             || recording.scissor != Rect::from(size)
             || recording.operations.iter().any(|op| !matches!(op, Operation::Clear(_))
-                && !matches!(op, Operation::Draw(draw) if matches!(draw.program, Program::Blur) && matches!(draw.blend, Blend::Copy))))
+                && !matches!(op, Operation::Draw(draw, _) if matches!(draw.program, Program::Blur) && matches!(draw.blend, Blend::Copy))))
     {
         return Err(VulkanError::Invalid(
             "private blur scratch requires full clear producer",
@@ -6254,7 +6340,7 @@ fn record_pass(
         if recording
             .operations
             .iter()
-            .any(|op| !matches!(op, Operation::Draw(_) | Operation::Clear(_)))
+            .any(|op| !matches!(op, Operation::Draw(..) | Operation::Clear(_)))
         {
             return Err(VulkanError::NotReady(
                 "slot repair requires ordinary draw operations",
@@ -6266,7 +6352,12 @@ fn record_pass(
     } else {
         Rect::from(size)
     };
-    let count = recording.draws;
+    let draw_runs = adjacent_draw_runs(&recording.operations);
+    let count = draw_runs.len();
+    debug_assert_eq!(
+        draw_runs.iter().map(|run| run.len()).sum::<usize>(),
+        recording.draws
+    );
     retained.push(pipelines.clone());
     match &target {
         RecordingTarget::Local(target) => retained.push(target.clone()),
@@ -6282,38 +6373,36 @@ fn record_pass(
             .min_uniform_buffer_offset_alignment as usize)
             .max(1);
         let uniform_stride = shader::MASK_UNIFORM_SIZE.div_ceil(align) * align;
-        let mut vertex_data = Vec::with_capacity(count * 6 * 16);
+        let mut vertex_data = Vec::with_capacity(recording.draws * 6 * 16);
         let mut uniform_data = vec![0; count * uniform_stride];
         let mut layouts = Vec::with_capacity(count);
         let mut textured = 0;
-        for (i, draw) in recording
-            .operations
-            .iter()
-            .filter_map(|op| match op {
-                Operation::Draw(draw) => Some(draw),
-                _ => None,
-            })
-            .enumerate()
-        {
+        for (i, run) in draw_runs.iter().enumerate() {
+            let draw = recording.operations[run.start].draw().expect("draw run");
             let first = vertex_data.len() / 16;
-            let batch = draw.vertices.as_slice();
-            let total = first
-                .checked_add(batch.len())
-                .filter(|total| *total <= MAX_VERTICES)
-                .ok_or(VulkanError::Invalid("recorded pass vertex budget"))?;
-            if batch.is_empty() || !batch.len().is_multiple_of(3) {
-                return Err(VulkanError::Invalid("recorded draw vertex count"));
+            // Append the original triangle lists directly into the existing
+            // packed vertex buffer, in exactly their recorded primitive order.
+            for operation in &recording.operations[run.clone()] {
+                let draw = operation.draw().expect("draw run member");
+                let batch = draw.vertices.as_slice();
+                let total = (vertex_data.len() / 16)
+                    .checked_add(batch.len())
+                    .filter(|total| *total <= MAX_VERTICES)
+                    .ok_or(VulkanError::Invalid("recorded pass vertex budget"))?;
+                if batch.is_empty() || !batch.len().is_multiple_of(3) {
+                    return Err(VulkanError::Invalid("recorded draw vertex count"));
+                }
+                for vertex in batch {
+                    for value in vertex {
+                        vertex_data.extend_from_slice(&value.to_ne_bytes());
+                    }
+                }
+                debug_assert_eq!(vertex_data.len(), total * 16);
             }
+            let vertex_count = u32::try_from(vertex_data.len() / 16 - first)
+                .map_err(|_| VulkanError::Invalid("draw vertex count"))?;
             let first =
                 u32::try_from(first).map_err(|_| VulkanError::Invalid("first vertex index"))?;
-            let vertex_count = u32::try_from(batch.len())
-                .map_err(|_| VulkanError::Invalid("draw vertex count"))?;
-            for vertex in batch {
-                for value in vertex {
-                    vertex_data.extend_from_slice(&value.to_ne_bytes());
-                }
-            }
-            debug_assert_eq!(vertex_data.len(), total * 16);
             vertex_ranges.push((first, vertex_count));
             let uniform_len = draw.program.uniform_size();
             if draw.uniforms.len() != uniform_len
@@ -6340,15 +6429,8 @@ fn record_pass(
         uniform.write(&uniform_data)?;
         let pool = DescriptorPool::new(device, count as u32, textured)?;
         sets = pool.allocate(&layouts)?;
-        for (i, draw) in recording
-            .operations
-            .iter()
-            .filter_map(|op| match op {
-                Operation::Draw(draw) => Some(draw),
-                _ => None,
-            })
-            .enumerate()
-        {
+        for (i, run) in draw_runs.iter().enumerate() {
+            let draw = recording.operations[run.start].draw().expect("draw run");
             let buffers = [vk::DescriptorBufferInfo::default()
                 .buffer(uniform.raw())
                 .offset((i * uniform_stride) as u64)
@@ -6537,7 +6619,7 @@ fn record_pass(
             vertices.as_deref(),
         );
         let mut index = 0usize;
-        for operation in recording.operations {
+        for (operation_index, operation) in recording.operations.into_iter().enumerate() {
             match operation {
                 Operation::Clear(color) => {
                     let attachment = [vk::ClearAttachment::default()
@@ -6707,7 +6789,16 @@ fn record_pass(
                         vertices.as_deref(),
                     );
                 }
-                Operation::Draw(draw) => {
+                Operation::Draw(draw, _) => {
+                    // A run's first member owns its exact common descriptor
+                    // and packed vertex range. Later members contributed
+                    // vertices only, not an additional GPU command.
+                    if draw_runs
+                        .get(index)
+                        .is_none_or(|run| run.start != operation_index)
+                    {
+                        continue;
+                    }
                     for source in &draw.textures {
                         if let Some(image) = source.local_image() {
                             // A recycled scratch's old accepted layout is
@@ -6786,6 +6877,7 @@ fn record_pass(
                 }
             }
         }
+        debug_assert_eq!(index, draw_runs.len());
         raw.cmd_end_rendering(command.handle());
     }
     if let RecordingTarget::Scanout(slot) = &target {
@@ -8030,6 +8122,143 @@ mod mapped_batch_tests {
     }
 
     #[test]
+    fn actual_adjacent_draw_runs_reduce_commands_without_changing_order_or_pixels() {
+        let size = Size::new(48, 32);
+        let (mut renderer, target) = fixture(size);
+        let scene = Scene::default();
+        scene.set_size(size);
+        let texture = renderer
+            .create_owned_texture(
+                Size::new(2, 1),
+                &[128, 0, 0, 128, 0, 64, 0, 64],
+                8,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap();
+        let distinct = renderer
+            .create_owned_texture(
+                Size::new(2, 1),
+                &[0, 0, 128, 128, 64, 0, 0, 64],
+                8,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap();
+        let blue = Color {
+            r: 0.,
+            g: 0.,
+            b: 1.,
+            a: 1.,
+        };
+        let paint = |r: &mut VulkanRenderer| {
+            r.clear(TRANSPARENT);
+            // Real same-state solid frame sides, with a clear between two
+            // otherwise compatible runs.
+            r.fill_rect(Rect::new(0, 0, 2, 5), blue);
+            r.fill_rect(Rect::new(2, 0, 2, 5), blue);
+            r.clear(TRANSPARENT);
+            r.fill_rect(Rect::new(0, 0, 2, 5), blue);
+            r.fill_rect(Rect::new(2, 0, 2, 5), blue);
+
+            // Eighteen independently recorded, overlapping source-over
+            // quads. Alternating sampled colors makes primitive order matter;
+            // the source sixteen-quad bound splits this into two GPU draws.
+            for i in 0..18 {
+                let uv =
+                    AffineTransform::new(0., 0., 0., 0., if i % 2 == 0 { 0.25 } else { 0.75 }, 0.5);
+                r.draw_texture_mapped(texture.as_ref(), Rect::new(4 + i % 3, 3, 12, 8), 0.75, &uv);
+            }
+
+            // Same pipeline/geometry is not enough: different immutable
+            // image, blend constants, and rounded clip cannot merge.
+            let rect = Rect::new(20, 4, 8, 8);
+            r.draw_texture(distinct.as_ref(), rect, 0.75);
+            r.draw_texture(texture.as_ref(), rect, 0.75);
+            r.draw_texture(texture.as_ref(), rect, 0.5);
+            r.push_rounded_clip(RoundedShape {
+                bounds: RectF::from(rect),
+                radius: 3.,
+                ..Default::default()
+            });
+            r.draw_texture(texture.as_ref(), rect, 0.5);
+            r.pop_rounded_clip();
+
+            // An actual ordered producer separates otherwise identical
+            // solid draws. Nested draws and its render-target samples
+            // retain their one-command execution.
+            r.fill_rect(Rect::new(32, 0, 4, 4), blue);
+            let child = r
+                .physical_sample_pass(Size::new(4, 4), |r| {
+                    r.fill_rect(Rect::new(0, 0, 2, 4), blue);
+                    r.fill_rect(Rect::new(2, 0, 2, 4), blue);
+                    Ok(())
+                })
+                .unwrap();
+            r.fill_rect(Rect::new(36, 0, 4, 4), blue);
+            r.draw_texture(child.as_ref(), Rect::new(32, 8, 4, 4), 1.);
+            r.draw_texture(child.as_ref(), Rect::new(36, 8, 4, 4), 1.);
+
+            let translucent = Color { a: 0.5, ..blue };
+            r.fill_rect(Rect::new(20, 20, 8, 6), translucent);
+            r.fill_rect(Rect::new(24, 22, 8, 6), translucent);
+            assert!(!r.frame_failed());
+        };
+        let runs = |r: &VulkanRenderer| {
+            let frame = r.recording.as_ref().unwrap();
+            adjacent_draw_runs(&frame.operations)
+                .iter()
+                .map(|run| run.len())
+                .collect::<Vec<_>>()
+        };
+        assert!(renderer.begin_frame(target.clone()));
+        paint(&mut renderer);
+        let logical = renderer.recording.as_ref().unwrap().draws;
+        let vertices = renderer.total_vertices;
+        assert_eq!(logical, 32);
+        assert_eq!(runs(&renderer), vec![1; logical]);
+        let reference = renderer.finish_frame_readback().unwrap();
+
+        assert!(renderer.begin_frame(target.clone()));
+        renderer.configure_private_blur_scratch(true, &scene);
+        assert!(renderer.ordinary_blur_scratch_scope());
+        paint(&mut renderer);
+        assert_eq!(renderer.recording.as_ref().unwrap().draws, logical);
+        assert_eq!(renderer.total_vertices, vertices);
+        // This is the exact run index used for packed descriptors and
+        // vkCmdDraw dispatch, not a separate estimate of batching.
+        assert_eq!(runs(&renderer), [2, 2, 16, 2, 1, 1, 1, 1, 1, 1, 1, 1, 2]);
+        let frame = renderer.recording.as_ref().unwrap();
+        let child = frame
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                Operation::Child(child) => Some(child),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(child.draws, 2);
+        assert_eq!(adjacent_draw_runs(&child.operations).len(), 2);
+        let actual = renderer.finish_frame_readback().unwrap();
+        assert_eq!(actual.bits(), reference.bits());
+        assert_ne!(actual.pixel(8, 6) & 0x00ff0000, 0);
+        assert_ne!(actual.pixel(8, 6) & 0x0000ff00, 0);
+        assert_eq!(actual.pixel(33, 9), 0xff0000ff);
+        assert_eq!(actual.pixel(47, 31), 0);
+
+        // A source privacy mutation after recording revokes the ordinary
+        // root grant before packing. No old run survives that boundary.
+        assert!(renderer.begin_frame(target));
+        renderer.configure_private_blur_scratch(true, &scene);
+        paint(&mut renderer);
+        scene.root().set_excluded_from_capture(true);
+        assert!(!renderer.ordinary_blur_scratch_scope());
+        assert_eq!(runs(&renderer), vec![1; logical]);
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().bits(),
+            reference.bits()
+        );
+    }
+
+    #[test]
     fn actual_mapped_batches_preserve_order_mapping_alpha_and_empty_slices() {
         let (mut renderer, target) = fixture(Size::new(24, 12));
         let texture = renderer
@@ -8078,7 +8307,7 @@ mod mapped_batch_tests {
             .operations
             .iter()
             .filter_map(|op| match op {
-                Operation::Draw(draw) => Some(draw.vertices.as_slice().len()),
+                Operation::Draw(draw, _) => Some(draw.vertices.as_slice().len()),
                 _ => None,
             })
             .collect();
@@ -8119,7 +8348,7 @@ mod mapped_batch_tests {
             .operations
             .iter()
             .filter_map(|op| match op {
-                Operation::Draw(draw) => Some(draw.vertices.as_slice().len()),
+                Operation::Draw(draw, _) => Some(draw.vertices.as_slice().len()),
                 _ => None,
             })
             .collect();
