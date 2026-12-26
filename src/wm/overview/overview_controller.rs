@@ -296,8 +296,10 @@ impl OverviewController {
             } else {
                 o.work_area
             };
-            let top = o.bounds.y();
-            let margin = ((work.y() - top + BAR_PADDING) as f64 / 2.).round();
+            // A separate panel can stay visible above the overview. Lay the
+            // desk bar out inside its reserved work area, not the output edge.
+            let top = work.y();
+            let margin = BAR_PADDING as f64 / 2.;
             let mut h = (work.height() as f64 * 0.1).round().clamp(56., 96.);
             let mut w = (h * o.bounds.width() as f64 / o.bounds.height().max(1) as f64).round();
             let mut new = if add { (w / 2.).round() } else { 0. };

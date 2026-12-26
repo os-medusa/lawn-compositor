@@ -694,6 +694,7 @@ fn removing_and_returning_real_virtual_output_reflows_scene() {
         backend::headless::headless_backend::HeadlessBackend,
         compositor::output::Output,
         display::{display_manager::DisplayManager, display_runtime::initialize_virtual},
+        wm::layer_shell::Margins,
     };
     let f = F::new();
     let display = Rc::new(DisplayManager::default());
@@ -715,12 +716,55 @@ fn removing_and_returning_real_virtual_output_reflows_scene() {
             &f.input
         ));
     });
+    let outputs = f.m.output_areas();
+    assert_eq!(outputs.len(), 2);
+    let zones = [
+        Margins {
+            top: 32,
+            left: 24,
+            right: 36,
+            ..Default::default()
+        },
+        Margins {
+            left: 48,
+            ..Default::default()
+        },
+    ];
+    f.edit(|t| {
+        f.m.set_layer_zones(
+            t,
+            outputs
+                .iter()
+                .zip(zones)
+                .map(|(o, z)| (o.name.clone(), z))
+                .collect(),
+        )
+    });
     let a = f.window(Rect::new(100, 100, 500, 400));
     let b = f.window(Rect::new(2100, 100, 500, 400));
     f.show();
     let o = f.m.overview();
     let primary = o.bars()[0].output;
     let secondary = o.bars()[1].output;
+    for ((bar, output), zone) in o.bars().iter().zip(&outputs).zip(zones) {
+        assert_eq!(bar.output, output.bounds);
+        assert_eq!(bar.bounds.y(), f64::from(output.bounds.y() + zone.top));
+        assert_eq!(
+            bar.desks[0].bounds.y(),
+            f64::from(output.bounds.y() + zone.top + 10)
+        );
+        assert_eq!(bar.new_desk.y(), bar.desks[0].bounds.y());
+        assert_eq!(bar.bounds.x(), f64::from(output.bounds.x() + zone.left));
+        assert_eq!(
+            bar.bounds.width(),
+            f64::from(output.bounds.width() - zone.left - zone.right)
+        );
+        assert_eq!(OverviewDeskBarNode::slide_offset(bar, 1.), 0.);
+        assert_eq!(
+            bar.bounds.bottom() + OverviewDeskBarNode::slide_offset(bar, 0.),
+            f64::from(output.bounds.top())
+        );
+    }
     assert!(RectF::from(secondary).contains_rect(f.place(&b)));
     let mut both = display.applied().unwrap();
     let mut one = both.clone();
