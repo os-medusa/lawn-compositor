@@ -451,12 +451,19 @@ mod tests {
     #[ignore = "requires an actual Vulkan device; software Vulkan suffices for this signal test"]
     fn device_poison_withdraws_shared_terminal_authority_without_any_output() {
         use super::{VulkanDevice, VulkanPoolCoordinator, VulkanRouteFault};
-        use crate::session::{session_controller::SessionController, session_state::SessionState};
+        use crate::{
+            input::{event_sink::EventSink, session_gate::SessionGate},
+            session::{session_controller::SessionController, session_state::SessionState},
+        };
+        struct SecureSink;
+        impl EventSink for SecureSink {}
 
         let device = VulkanDevice::open_offscreen().unwrap();
         let owner = VulkanPoolCoordinator::new(device.clone());
         let locked = SessionController::new(None, None, SessionState::Locked);
         locked.set_auth_ui_presented(true);
+        let sink: Rc<dyn EventSink> = Rc::new(SecureSink);
+        locked.set_auth_input(Some(&sink));
         let active = SessionController::new(None, None, SessionState::Active);
         let count = Rc::new(Cell::new(0));
         let _terminal = owner.terminal().connect({
@@ -474,6 +481,10 @@ mod tests {
             }
         });
         assert!(locked.auth_ui_presented());
+        assert!(locked.secure_input().is_some());
+        assert!(!active.restricts_input());
+        assert!(active.allows_focus(None) && active.allows_activation());
+        assert!(active.allows_direct_scanout());
         assert!(active.allows_supervised_shell());
         assert!(active.allows_capture());
         let locked_epoch = locked.transition_epoch();
@@ -482,6 +493,10 @@ mod tests {
         // device loss produces, not a fake Vulkan submission or KMS event.
         device.poison();
         assert!(!locked.auth_ui_presented());
+        assert!(locked.secure_input().is_none());
+        assert!(active.restricts_input());
+        assert!(!active.allows_focus(None) && !active.allows_activation());
+        assert!(!active.allows_direct_scanout());
         assert!(!active.allows_supervised_shell());
         assert!(!active.allows_capture());
         assert_ne!(locked.transition_epoch(), locked_epoch);

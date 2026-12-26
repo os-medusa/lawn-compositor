@@ -377,12 +377,16 @@ impl VulkanCommand {
             std::mem::forget(retained);
             return Err(error.into());
         }
+        let proof = Rc::new(VulkanFenceProof {
+            owner: self.owner.clone(),
+            fence,
+            complete: Cell::new(false),
+        });
         Ok(VulkanSubmission {
             owner: self.owner.clone(),
             command: Some(self),
-            fence,
+            proof,
             retained: Some(retained),
-            complete: false,
         })
     }
 }
@@ -396,23 +400,23 @@ impl Drop for VulkanCommand {
     }
 }
 
-/// Holds every device resource used by the GPU until the real Vulkan fence
-/// proves completion. Poll/wait never manufactures a signaled fence.
-pub struct VulkanSubmission {
+/// Exact, independently retained proof of the actual accepted command's
+/// VkFence. Capture handles may observe this receipt but never own the
+/// in-flight command/resources; dropping a revoked capture does not retire
+/// a GPU submission or mark it complete.
+pub(crate) struct VulkanFenceProof {
     owner: Rc<VulkanDevice>,
-    command: Option<VulkanCommand>,
     fence: vk::Fence,
-    retained: Option<Vec<Rc<dyn Any>>>,
-    complete: bool,
+    complete: Cell<bool>,
 }
-impl VulkanSubmission {
-    pub fn poll(&mut self) -> Result<bool> {
-        if self.complete {
+impl VulkanFenceProof {
+    pub(crate) fn poll(&self) -> Result<bool> {
+        if self.complete.get() {
             return Ok(true);
         }
         match unsafe { self.owner.device.get_fence_status(self.fence) } {
             Ok(complete) => {
-                self.complete = complete;
+                self.complete.set(complete);
                 Ok(complete)
             }
             Err(error) => {
@@ -421,8 +425,8 @@ impl VulkanSubmission {
             }
         }
     }
-    pub fn wait(&mut self, timeout_ns: u64) -> Result<bool> {
-        if self.complete {
+    pub(crate) fn wait(&self, timeout_ns: u64) -> Result<bool> {
+        if self.complete.get() {
             return Ok(true);
         }
         match unsafe {
@@ -431,7 +435,7 @@ impl VulkanSubmission {
                 .wait_for_fences(&[self.fence], true, timeout_ns)
         } {
             Ok(()) => {
-                self.complete = true;
+                self.complete.set(true);
                 Ok(true)
             }
             Err(vk::Result::TIMEOUT) => Ok(false),
@@ -440,6 +444,42 @@ impl VulkanSubmission {
                 Err(error.into())
             }
         }
+    }
+}
+impl Drop for VulkanFenceProof {
+    fn drop(&mut self) {
+        if self.complete.get() || self.poll().unwrap_or(false) {
+            unsafe {
+                self.owner.device.destroy_fence(self.fence, None);
+            }
+        } else {
+            // Invariant defense: VulkanSubmission always retains or
+            // quarantines this proof until actual completion. If the last
+            // owner somehow reaches an unproved fence, never destroy it or
+            // the live device under unknown GPU work.
+            self.owner.poison();
+            std::mem::forget(self.owner.clone());
+        }
+    }
+}
+/// Holds every command resource through exact real fence proof; independent
+/// proof readers cannot force storage retirement, and no KMS flip or capture
+/// revocation manufactures GPU success.
+pub struct VulkanSubmission {
+    owner: Rc<VulkanDevice>,
+    command: Option<VulkanCommand>,
+    proof: Rc<VulkanFenceProof>,
+    retained: Option<Vec<Rc<dyn Any>>>,
+}
+impl VulkanSubmission {
+    pub(crate) fn proof(&self) -> Rc<VulkanFenceProof> {
+        self.proof.clone()
+    }
+    pub fn poll(&mut self) -> Result<bool> {
+        self.proof.poll()
+    }
+    pub fn wait(&mut self, timeout_ns: u64) -> Result<bool> {
+        self.proof.wait(timeout_ns)
     }
     /// Synchronous qualification/CPU transfer only. Native frame scheduling
     /// must use nonblocking completion and the existing output owner.
@@ -453,12 +493,10 @@ impl VulkanSubmission {
 }
 impl Drop for VulkanSubmission {
     fn drop(&mut self) {
-        if self.complete || self.poll().unwrap_or(false) {
-            unsafe { self.owner.device.destroy_fence(self.fence, None) };
-        } else {
-            // No proof that GPU references ended. Never use queue/device
-            // idle as a fake success, nor return these allocations to any
-            // frame pool. Leak the quarantined owner until process teardown.
+        if !self.proof.poll().unwrap_or(false) {
+            // No positive actual GPU proof, even if a revocable client
+            // handle was dropped or an output route disappeared. Preserve
+            // the command, all dependent storage, device and exact fence.
             self.owner.poison();
             if let Some(command) = self.command.take() {
                 std::mem::forget(command);
@@ -466,6 +504,7 @@ impl Drop for VulkanSubmission {
             if let Some(retained) = self.retained.take() {
                 std::mem::forget(retained);
             }
+            std::mem::forget(self.proof.clone());
         }
     }
 }
@@ -473,6 +512,39 @@ impl Drop for VulkanSubmission {
 #[cfg(test)]
 mod foreign_storage_tests {
     use super::*;
+    #[test]
+    fn actual_shared_capture_fence_proof_does_not_retire_submission_storage() {
+        struct DropProbe(Rc<Cell<bool>>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let device = VulkanDevice::open_offscreen().expect("actual Vulkan device");
+        let released = Rc::new(Cell::new(false));
+        let storage = Rc::new(DropProbe(released.clone()));
+        let command = device.command().unwrap();
+        let mut owner = command
+            .submit(vec![storage.clone() as Rc<dyn Any>])
+            .unwrap();
+        drop(storage);
+        let revoked = owner.proof();
+        drop(revoked);
+        assert!(!device.is_poisoned());
+        assert!(!released.get());
+        let reader = owner.proof();
+        assert!(reader.wait(5_000_000_000).unwrap(), "exact GPU proof");
+        assert!(owner.poll().unwrap());
+        assert!(!released.get(), "proof reader cannot retire owner storage");
+        drop(owner);
+        assert!(released.get(), "actual owner retirement after proof");
+        assert!(
+            reader.poll().unwrap(),
+            "proved fence survives independent reader"
+        );
+        drop(reader);
+        assert!(!device.is_poisoned());
+    }
     #[test]
     fn actual_vulkan_observed_device_loss_blocks_subsequent_command_setup() {
         let device = VulkanDevice::open_offscreen().expect("real Vulkan ICD required");

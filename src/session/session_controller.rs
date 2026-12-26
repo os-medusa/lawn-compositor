@@ -499,7 +499,7 @@ impl SessionController {
         self.allows_supervised_shell()
     }
     pub fn allows_direct_scanout(&self) -> bool {
-        !self.is_blocked()
+        !self.is_blocked() && !self.terminal_renderer_withdrawn.get()
     }
     pub fn set_auth_input(&self, input: Option<&Rc<dyn EventSink>>) {
         if self.auth_authority.borrow().is_none() {
@@ -509,18 +509,24 @@ impl SessionController {
 }
 impl SessionGate for SessionController {
     fn restricts_input(&self) -> bool {
-        self.is_blocked()
+        // A terminal native renderer is dark/unknown until actual shutdown.
+        // The already-ready event batch must not deliver ordinary input or
+        // activate/focus clients. Other seat and secure policy is unchanged.
+        self.is_blocked() || self.terminal_renderer_withdrawn.get()
     }
     fn input_root(&self) -> Option<NodeRef> {
         None
     }
     fn secure_input(&self) -> Option<Rc<dyn EventSink>> {
+        if self.terminal_renderer_withdrawn.get() {
+            return None;
+        }
         self.auth_input.borrow().as_ref().and_then(Weak::upgrade)
     }
     fn allows_focus(&self, _: Option<SurfaceId>) -> bool {
-        !self.is_blocked()
+        !self.restricts_input()
     }
     fn allows_activation(&self) -> bool {
-        !self.is_blocked()
+        !self.restricts_input()
     }
 }

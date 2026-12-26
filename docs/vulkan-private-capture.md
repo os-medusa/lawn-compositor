@@ -16,24 +16,23 @@ Retain actual local texture versions and separate nested passes inside
 this independent graph. The shared [ordered backdrop source stack](vulkan-backdrop-source-stack.md)
 starts at this private target, never at an ordinary output ancestor.
 
-Initial scope: local SHM/internal textures only. An external DMA-BUF source
-needs its own or shared actual issuing foreign ownership and WRITE reservation
-completion proof; this first independent capture graph has no such grant.
-Unsupported/incomplete source is a null capture, not a partial screenshot
-or failure of the ordinary safe parent frame. The private capture owner
-must advertise no DMA-BUF destination formats and reject such
-capture_to_buffer requests, not write external memory without proof.
+The initial separate local path admits SHM/internal textures only. Real
+native output recording now uses [same-submit private capture](vulkan-foreign-capture.md),
+sharing the exact parent foreign source ownership and WRITE completion
+ledger without copying the ordinary parent output attachment. Unsupported
+or incomplete source is a null capture, not a partial screenshot or failure
+of the ordinary safe parent frame. Neither path advertises DMA-BUF
+destination formats or accepts capture_to_buffer writes to external memory.
 
-The actual private graphics/copy submission is completed before a revocable
-private readback handle escapes: native active-frame demand wait <=250ms,
-isolated software qualification <=5s. Later authorized delivery maps its
-already-proven private transfer buffer, once. Dropping a revoked handle
-therefore doesn't poison a healthy device just because GPU resources were
-still in flight. Truly unproved completion remains quarantined by the
-existing device submission ownership and never delivers pixels. No idle
-polling or fabricated completion. Future fully nonblocking production
-capture requires renderer-owned pending submission retirement independent
-of revocable protocol handles, with exact GPU completion wake integration.
+A separate local graphics/copy submission is completed before its revocable
+private handle escapes (isolated software qualification <=5s). Native
+same-submit capture binds the private handle to the actual accepted root
+VkFence, with a bounded <=250ms wait only at authorized matching-frame
+delivery; the root submission owns its resources independently. Dropping
+a revoked handle therefore cannot force retirement or poison a healthy
+submission. Unproved completion never delivers pixels and remains subject
+to the actual submission owner's quarantine policy. No idle polling or
+fabricated completion.
 
 Parent render/output state, auth_ui_painted, presentation submission,
 external claim graph, pending acquire state and budget are restored; actual
@@ -42,7 +41,7 @@ source contract requires; ordinary output capture preserves the caller's
 clips. Failure of a capture painter cannot make the parent publish captured
 pixels or falsely mark authentication painted.
 
-Actual tests (coordinated compiler/runtime pending) use only a synthetic
+Actual first-stage tests use only a synthetic
 isolated actual Vulkan target: distinct private scene with nonzero logical
 viewport offset and partial native content, top-down pixels, parent render
 continues, readback cache; dropping proved private capture before delivery

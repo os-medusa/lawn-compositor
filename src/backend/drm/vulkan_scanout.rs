@@ -21,7 +21,7 @@ use crate::render::{
     dmabuf::DmaBufAttributes,
     scanout::ScanoutDeviceId,
     sync_fence::{FenceStatus, SyncFence},
-    vulkan_device::{VulkanCommand, VulkanDevice, VulkanError, VulkanSubmission},
+    vulkan_device::{VulkanCommand, VulkanDevice, VulkanError, VulkanFenceProof, VulkanSubmission},
     vulkan_dmabuf::{ExternalImage, ImageOrigin, InteropError, NativeInterop},
     vulkan_sync_fd::{
         CompletionSemaphore, ExportedCompletion, ReservationAccess, attach_reservation_completion,
@@ -703,6 +703,10 @@ impl RecordingSlot {
             std::mem::forget(actual);
             return Err(ScanoutError::Quarantined);
         }
+        // Capture may keep this exact issuing fence receipt independently
+        // of the slot/KMS display owner. It does not own or retire the command
+        // and cannot certify any other frame or a later slot generation.
+        let gpu_proof = actual.proof();
         self.slot.submission.replace(Some(InFlight {
             ticket: self.ticket,
             submission: actual,
@@ -736,6 +740,7 @@ impl RecordingSlot {
         Ok(IssuedSlot {
             claim: Some(claim),
             proof,
+            gpu_proof,
             primary_plane: self.primary_plane,
             has_in_fence: self.has_in_fence,
             pending_bridge,
@@ -785,6 +790,7 @@ impl Drop for DisplayClaim {
 pub struct IssuedSlot {
     claim: Option<DisplayClaim>,
     proof: ExportedCompletion,
+    gpu_proof: Rc<VulkanFenceProof>,
     primary_plane: u32,
     has_in_fence: bool,
     pending_bridge: bool,
@@ -821,6 +827,13 @@ fn secure_handoff(status: FenceStatus, gpu_done: bool) -> Handoff {
     }
 }
 impl IssuedSlot {
+    /// Receipt for private readbacks recorded in this very submission.
+    /// Only positive Vulkan fence completion permits CPU pixel access.
+    /// This conveys no KMS/presentation, buffer reuse, or protocol authority;
+    /// the existing slot and capture owners independently enforce those.
+    pub(crate) fn gpu_proof(&self) -> Rc<VulkanFenceProof> {
+        self.gpu_proof.clone()
+    }
     /// A positive raw descriptor may wake the host, but it must still call
     /// prepare/reap; it is not by itself permission to recycle the slot.
     pub fn pending_fence(&self) -> Option<SyncFence> {

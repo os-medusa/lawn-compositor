@@ -55,7 +55,9 @@ a different renderer, virtual desktop, or successful ready notification.
   requires the exact issuing command's positive GPU proof before KMS
   handoff, and the existing matching presentation ledger remains required.
   Seat loss or terminal renderer failure ends this experimental session;
-  there is no live switch to EGL across unknown foreign ownership.
+  terminal state immediately denies normal/secure input, focus and activation
+  while the existing session tears down. There is no live switch to EGL
+  across unknown foreign ownership.
 
 ## Qualification boundary
 
@@ -70,8 +72,11 @@ mocked KMS test into a physical-native success claim.
 This first experimental native route is SDR only. Native HDR and multi-GPU
 foreign scanout are not admitted. Any unsupported scene operation returns a
 real render failure rather than silently showing a partial frame. Private
-capture is gated by the existing authorization and topology epochs, and
-does not advertise a client DMA-BUF destination. See the renderer-specific
+capture is gated by the existing authorization and topology epochs, rechecked
+after the exact private GPU proof, and does not advertise a client DMA-BUF
+destination. Same-submit native source capture ownership is implemented,
+with hardware-free local graph and protocol proof; physical foreign source
+capture remains unqualified. See the renderer-specific
 effect and capture notes for the precise supported paths. Do not treat the
 software test results as a physical GPU, monitor, VRR, power or resume
 qualification. The actual target GPU's explicit modifier, import/export

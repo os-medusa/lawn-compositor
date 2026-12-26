@@ -24,7 +24,7 @@ use super::{
     texture::{PixelFormat, Texture, TextureMetadata},
     vulkan_device::{
         ForeignStorageClaim, ForeignStorageKey, Result, VulkanCommand, VulkanDevice, VulkanError,
-        VulkanSubmission,
+        VulkanFenceProof, VulkanSubmission,
     },
     vulkan_dmabuf::{
         ExternalDirection, ExternalImage, ImageOrigin, ImageUse, InteropError, NativeInterop,
@@ -56,7 +56,7 @@ use lawn_toolkit::{
 };
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     os::fd::BorrowedFd,
     rc::{Rc, Weak},
@@ -348,6 +348,7 @@ enum Operation {
     Clear(Color),
     Draw(Box<Draw>),
     Child(Box<Recording>),
+    Capture(Box<Recording>, Rc<VulkanPendingCapture>),
     Prefix(Box<PrefixCapture>),
 }
 /// Actual read of the already-rendered prefix, never attachment feedback.
@@ -888,6 +889,10 @@ impl VulkanRenderer {
                 .flat_map(|read| read.samples.iter().map(|sample| sample.attributes()))
                 .collect();
             let issued = unsafe { slot.submit(recorded.command, &[], &attrs, recorded.retained) }?;
+            let proof = issued.gpu_proof();
+            for capture in recorded.captures {
+                capture.bind_proof(proof.clone());
+            }
             for image in recorded.produced {
                 image.set_submitted_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             }
@@ -1331,6 +1336,7 @@ impl VulkanRenderer {
             previous,
             publish_sample: true,
             isolated: false,
+            share_foreign: false,
             clear_clips: false,
         };
         let child = self.record_nested(spec, |r| {
@@ -1391,6 +1397,7 @@ impl VulkanRenderer {
                 previous: None,
                 publish_sample: false,
                 isolated: true,
+                share_foreign: false,
                 clear_clips: true,
             },
             |r| {
@@ -1412,12 +1419,11 @@ impl VulkanRenderer {
             Ok(bitmap)
         }
     }
-    /// Capture owner entry: independent private GPU graph of the caller's
-    /// already privacy-filtered painter. Never copy/export the parent output
-    /// (which might contain excluded content), and never write a client
-    /// destination. Initial contract is SHM/internal textures only: native
-    /// foreign samples need an independently retained issuing completion/
-    /// reservation bridge before this private route can support them.
+    /// Existing privacy-filtered painter only, never parent attachment
+    /// copy/export. Native pending capture joins the *same* actual output
+    /// command with shared committed sample/FOREIGN claims and uses its
+    /// independent real VkFence receipt. Local qualification can retain a
+    /// separately proved private submission. No client DMA destination.
     pub(crate) fn capture_owned_image_later(
         &mut self,
         output: &OutputRenderContext,
@@ -1428,38 +1434,83 @@ impl VulkanRenderer {
         if !self.in_frame() || self.frame_failed() || self.nested_depth != 0 {
             return None;
         }
-        let native = self.recording.as_ref().is_some_and(|p| p.native_route);
-        let isolated = CaptureIsolation::new(self);
-        let result = isolated
-            .renderer
-            .capture_owned_recording(output, size, explicit, &mut paint)
-            .and_then(|mut frame| {
-                // A revocable protocol handle cannot be the last owner of
-                // an in-flight Vulkan command. Until the capture owner has
-                // a nonblocking retirement tracker, prove actual completion
-                // here on explicit demand; native main-thread bound 250ms,
-                // isolated software qualification bound 5s. Mapping the
-                // private readback remains deferred to authorized delivery.
-                let limit = if native { 250_000_000 } else { 5_000_000_000 };
-                if !frame.wait(limit)? {
-                    return Err(VulkanError::Timeout);
-                }
-                Ok(frame)
-            });
-        result.ok().map(|frame| {
-            Rc::new(VulkanPendingCapture {
-                frame: RefCell::new(Some(frame)),
-                image: RefCell::new(Bitmap::default()),
-            })
-        })
+        if self.recording.as_ref().is_some_and(|p| p.native_route) {
+            return self
+                .record_capture_in_frame(output, size, explicit, &mut paint)
+                .ok();
+        }
+        let isolated = CaptureIsolation::new(self, false);
+        let result = (|| -> Result<Rc<VulkanPendingCapture>> {
+            let recording = isolated
+                .renderer
+                .record_owned_capture(output, size, explicit, false, &mut paint)?;
+            let mut frame = execute(&isolated.renderer.device, recording, true)?;
+            frame.wait_for_completion()?;
+            let buffer = frame
+                .readback
+                .as_ref()
+                .ok_or(VulkanError::Invalid("missing private readback"))?
+                .clone();
+            let pending = Rc::new(VulkanPendingCapture::new(buffer, size));
+            pending.bind_proof(frame.submission.proof());
+            Ok(pending)
+        })();
+        result.ok()
     }
-    fn capture_owned_recording(
+    fn record_capture_in_frame(
         &mut self,
         output: &OutputRenderContext,
         size: Size,
         explicit: bool,
         paint: &mut dyn FnMut(&mut Self),
-    ) -> Result<VulkanRenderedFrame> {
+    ) -> Result<Rc<VulkanPendingCapture>> {
+        if !self.in_frame() || self.frame_failed() || self.nested_depth != 0 {
+            return Err(VulkanError::Invalid("private capture outside parent frame"));
+        }
+        let mut isolated = CaptureIsolation::new(self, true);
+        let result = (|| -> Result<Rc<VulkanPendingCapture>> {
+            // Allocate all fallible private storage before borrowing/moving
+            // parent committed sample claims into the isolated painter.
+            let bytes = byte_len(size)?;
+            isolated.renderer.nested_bytes = isolated
+                .renderer
+                .nested_bytes
+                .checked_add(bytes)
+                .filter(|n| *n <= MAX_NESTED_BYTES)
+                .ok_or(VulkanError::Invalid("private capture byte budget"))?;
+            let buffer = VulkanBuffer::host(
+                &isolated.renderer.device,
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            )?;
+            let recording = isolated
+                .renderer
+                .record_owned_capture(output, size, explicit, true, paint)?;
+            let pending = Rc::new(VulkanPendingCapture::new(buffer, size));
+            // No further fallible work here: the exact capture graph and
+            // additional applied reads retire or issue with parent frame.
+            isolated
+                .renderer
+                .recording
+                .as_mut()
+                .expect("live capture parent")
+                .operations
+                .push(Operation::Capture(Box::new(recording), pending.clone()));
+            Ok(pending)
+        })();
+        if result.is_ok() {
+            isolated.keep_budget = true;
+        }
+        result
+    }
+    fn record_owned_capture(
+        &mut self,
+        output: &OutputRenderContext,
+        size: Size,
+        explicit: bool,
+        share_foreign: bool,
+        paint: &mut dyn FnMut(&mut Self),
+    ) -> Result<Recording> {
         let content = if output.native_content_rect.is_empty() {
             Rect::from(size)
         } else {
@@ -1479,7 +1530,7 @@ impl VulkanRenderer {
         }
         let target = self.nested_target(size)?;
         let origin = output.logical_viewport.top_left();
-        let recording = self.record_nested(
+        self.record_nested(
             NestedSpec {
                 target,
                 output: output.clone(),
@@ -1491,6 +1542,7 @@ impl VulkanRenderer {
                 previous: None,
                 publish_sample: false,
                 isolated: true,
+                share_foreign,
                 clear_clips: explicit,
             },
             |r| {
@@ -1498,10 +1550,7 @@ impl VulkanRenderer {
                 paint(r);
                 Ok(())
             },
-        )?;
-        // Submit actual private pixels now. The owner will prove this
-        // exact completion before a revocable private handle can escape.
-        execute(&self.device, recording, true)
+        )
     }
     fn sampled_texture(&self, texture: &dyn Texture) -> Result<(SampledImage, bool)> {
         if let Some(local) = texture.downcast_ref::<VulkanTexture>() {
@@ -1696,6 +1745,7 @@ impl VulkanRenderer {
                 previous: None,
                 publish_sample: true,
                 isolated: false,
+                share_foreign: false,
                 clear_clips: true,
             },
             paint,
@@ -3375,14 +3425,20 @@ struct CaptureIsolation<'a> {
     total_draws: usize,
     total_passes: usize,
     nested_bytes: usize,
+    keep_budget: bool,
 }
 impl<'a> CaptureIsolation<'a> {
-    fn new(renderer: &'a mut VulkanRenderer) -> Self {
+    fn new(renderer: &'a mut VulkanRenderer, shared: bool) -> Self {
         let failure = renderer.failure.take();
         let pending_acquires = std::mem::take(&mut renderer.pending_acquires);
-        let total_draws = std::mem::take(&mut renderer.total_draws);
-        let total_passes = std::mem::take(&mut renderer.total_passes);
-        let nested_bytes = std::mem::take(&mut renderer.nested_bytes);
+        let total_draws = renderer.total_draws;
+        let total_passes = renderer.total_passes;
+        let nested_bytes = renderer.nested_bytes;
+        if !shared {
+            renderer.total_draws = 0;
+            renderer.total_passes = 0;
+            renderer.nested_bytes = 0;
+        }
         Self {
             renderer,
             failure,
@@ -3390,6 +3446,7 @@ impl<'a> CaptureIsolation<'a> {
             total_draws,
             total_passes,
             nested_bytes,
+            keep_budget: false,
         }
     }
 }
@@ -3397,9 +3454,11 @@ impl Drop for CaptureIsolation<'_> {
     fn drop(&mut self) {
         self.renderer.failure = self.failure.take();
         self.renderer.pending_acquires = std::mem::take(&mut self.pending_acquires);
-        self.renderer.total_draws = self.total_draws;
-        self.renderer.total_passes = self.total_passes;
-        self.renderer.nested_bytes = self.nested_bytes;
+        if !self.keep_budget {
+            self.renderer.total_draws = self.total_draws;
+            self.renderer.total_passes = self.total_passes;
+            self.renderer.nested_bytes = self.nested_bytes;
+        }
         if std::thread::panicking() {
             self.renderer
                 .fail(VulkanError::Invalid("private capture painter unwound"));
@@ -3417,6 +3476,7 @@ struct NestedSpec {
     previous: Option<Rc<VulkanImage>>,
     publish_sample: bool,
     isolated: bool,
+    share_foreign: bool,
     clear_clips: bool,
 }
 struct NestedState {
@@ -3449,7 +3509,8 @@ struct NestedGuard<'a> {
     separate_ancestors: Option<Vec<BackdropGeometry>>,
     prior_ancestor_len: usize,
     prior_pending_len: usize,
-    isolated: bool,
+    share_foreign: bool,
+    rollback_foreign: Option<Vec<usize>>,
     clear_clips: bool,
     kept_child: bool,
 }
@@ -3460,13 +3521,25 @@ impl<'a> NestedGuard<'a> {
             .recording
             .take()
             .ok_or(VulkanError::Invalid("nested pass has no parent"))?;
-        let (native_route, foreign_reads) = if spec.isolated {
-            (false, Vec::new())
+        let share_foreign = !spec.isolated || spec.share_foreign;
+        let rollback_foreign = if spec.isolated && share_foreign {
+            Some(
+                parent
+                    .foreign_reads
+                    .iter()
+                    .map(|read| read.samples.len())
+                    .collect(),
+            )
         } else {
+            None
+        };
+        let (native_route, foreign_reads) = if share_foreign {
             (
                 parent.native_route,
                 std::mem::take(&mut parent.foreign_reads),
             )
+        } else {
+            (false, Vec::new())
         };
         let separate_pending = spec
             .isolated
@@ -3536,7 +3609,8 @@ impl<'a> NestedGuard<'a> {
             separate_ancestors,
             prior_ancestor_len,
             prior_pending_len,
-            isolated: spec.isolated,
+            share_foreign,
+            rollback_foreign,
             clear_clips: spec.clear_clips,
             kept_child: false,
         })
@@ -3565,7 +3639,7 @@ impl<'a> NestedGuard<'a> {
             .recording
             .take()
             .ok_or(VulkanError::Invalid("missing nested recording"))?;
-        if !self.isolated {
+        if self.share_foreign {
             self.parent
                 .as_mut()
                 .expect("nested parent owner")
@@ -3575,6 +3649,21 @@ impl<'a> NestedGuard<'a> {
         Ok(child)
     }
 }
+fn rollback_unsubmitted_claims<T>(
+    claims: &mut Vec<Rc<T>>,
+    lengths: &[usize],
+    mut truncate: impl FnMut(&mut T, usize),
+) {
+    assert!(
+        claims.len() >= lengths.len(),
+        "unsubmitted capture read ledger"
+    );
+    claims.truncate(lengths.len());
+    for (entry, &count) in claims.iter_mut().zip(lengths) {
+        let read = Rc::get_mut(entry).expect("unsubmitted capture read claim is exclusive");
+        truncate(read, count);
+    }
+}
 impl Drop for NestedGuard<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() && !self.kept_child {
@@ -3582,12 +3671,40 @@ impl Drop for NestedGuard<'_> {
                 .fail(VulkanError::Invalid("nested painter unwound"));
         }
         if let Some(mut child) = self.renderer.recording.take() {
-            if !self.isolated {
+            if self.share_foreign {
+                if let Some(lengths) = self.rollback_foreign.take() {
+                    // No command from the failed private painter entered
+                    // the issuing graph. Keep only exact pre-existing
+                    // parent sample claims, not newly added capture reads.
+                    rollback_unsubmitted_claims(
+                        &mut child.foreign_reads,
+                        &lengths,
+                        |read, count| {
+                            assert!(
+                                read.samples.len() >= count,
+                                "unsubmitted capture sample ledger"
+                            );
+                            read.samples.truncate(count);
+                        },
+                    );
+                }
                 self.parent
                     .as_mut()
                     .expect("nested parent owner")
                     .foreign_reads = std::mem::take(&mut child.foreign_reads);
             }
+        } else if !self.kept_child && self.share_foreign {
+            // An internal typed painter that cancels the whole child can
+            // have dropped the moved-away FOREIGN claims. Never restore
+            // a parent recording whose exact committed-read ledger may
+            // have vanished, even if capture failure isolation later
+            // restores a benign failure flag. This parent was unsubmitted.
+            if let Some(parent) = self.parent.take() {
+                parent.target.release_unsubmitted();
+            }
+            self.renderer.fail(VulkanError::Invalid(
+                "nested recording lost shared sample claims",
+            ));
         }
         if let Some(pending) = self.separate_pending.take() {
             self.renderer.pending_images = pending;
@@ -3704,33 +3821,51 @@ impl TextureUploader for VulkanRenderer {
     }
 }
 
-/// Private actual GPU-owned proved yet unmapped readback. No client destination, no
-/// permission, no presentation event. The shared capture owner must still
-/// authorize delivery and recheck its current topology/session epoch.
+/// Actual private transfer buffer and optional proof of its exact issuing
+/// root command. No user destination/presentation permission. The command
+/// owner independently retains the actual buffer even if this revocable
+/// protocol handle disappears before submission or completion.
 pub(crate) struct VulkanPendingCapture {
-    frame: RefCell<Option<VulkanRenderedFrame>>,
+    buffer: Rc<VulkanBuffer>,
+    size: Size,
+    proof: RefCell<Option<Rc<VulkanFenceProof>>>,
+    taken: Cell<bool>,
     image: RefCell<Bitmap<'static>>,
 }
 impl VulkanPendingCapture {
+    fn new(buffer: Rc<VulkanBuffer>, size: Size) -> Self {
+        Self {
+            buffer,
+            size,
+            proof: RefCell::new(None),
+            taken: Cell::new(false),
+            image: RefCell::new(Bitmap::default()),
+        }
+    }
+    fn bind_proof(&self, proof: Rc<VulkanFenceProof>) {
+        assert!(
+            self.proof.borrow().is_none(),
+            "private readback issued only once"
+        );
+        self.proof.replace(Some(proof));
+    }
     pub(crate) fn take(&self) -> Bitmap<'static> {
-        if !self.image.borrow().is_null() {
+        if self.taken.replace(true) {
             return self.image.borrow().clone();
         }
-        let Some(mut frame) = self.frame.borrow_mut().take() else {
+        let Some(proof) = self.proof.borrow().clone() else {
             return Bitmap::default();
         };
-        if frame.wait_for_completion().is_err() {
+        // Called only by the existing authorized matching-frame owner.
+        // Pending proof is not success; wait only bounded, and a timeout
+        // leaves the actual submission owner/resource tracker intact.
+        if !proof.wait(250_000_000).unwrap_or(false) {
             return Bitmap::default();
         }
-        let Some(buffer) = frame.readback.as_ref() else {
+        let Ok(bytes) = (unsafe { self.buffer.read_after_proof() }) else {
             return Bitmap::default();
         };
-        // Actual exact GPU proof above, no later compositor command can
-        // write this private transfer allocation.
-        let Ok(bytes) = (unsafe { buffer.read_after_proof() }) else {
-            return Bitmap::default();
-        };
-        let image = bitmap_from_rgba(frame.target.size(), &bytes);
+        let image = bitmap_from_rgba(self.size, &bytes);
         self.image.replace(image.clone());
         image
     }
@@ -3797,6 +3932,7 @@ struct RecordedCommands {
     retained: Vec<Rc<dyn Any>>,
     foreign_reads: Vec<Rc<ForeignRead>>,
     produced: Vec<Rc<VulkanImage>>,
+    captures: Vec<Rc<VulkanPendingCapture>>,
 }
 fn record_commands(
     device: &Rc<VulkanDevice>,
@@ -3806,6 +3942,7 @@ fn record_commands(
     let command = device.command()?;
     let mut retained: Vec<Rc<dyn Any>> = Vec::new();
     let mut produced = Vec::new();
+    let mut captures = Vec::new();
     let raw = device.device();
     // Shared native sample acquisition spans every ordered nested pass and
     // the final target. No foreign layout transfer inside dynamic rendering.
@@ -3831,6 +3968,7 @@ fn record_commands(
         recording,
         &mut retained,
         &mut produced,
+        &mut captures,
         &[],
     )?;
     if !foreign_reads.is_empty() {
@@ -3855,6 +3993,7 @@ fn record_commands(
         retained,
         foreign_reads,
         produced,
+        captures,
     })
 }
 /// Begin/resume the same actual attachment. Every prefix suspension ends
@@ -4129,6 +4268,7 @@ fn record_prefix(
     prefix: PrefixCapture,
     retained: &mut Vec<Rc<dyn Any>>,
     produced: &mut Vec<Rc<VulkanImage>>,
+    captures: &mut Vec<Rc<VulkanPendingCapture>>,
 ) -> Result<()> {
     if prefix.copies.is_empty() {
         return Err(VulkanError::Invalid("missing backdrop prefix sources"));
@@ -4146,7 +4286,7 @@ fn record_prefix(
         {
             return Err(VulkanError::Invalid("invalid backdrop filter pass"));
         }
-        record_pass(device, command, pass, retained, produced, &[])?;
+        record_pass(device, command, pass, retained, produced, captures, &[])?;
     }
     Ok(())
 }
@@ -4160,6 +4300,7 @@ fn record_pass(
     recording: Recording,
     retained: &mut Vec<Rc<dyn Any>>,
     produced: &mut Vec<Rc<VulkanImage>>,
+    captures: &mut Vec<Rc<VulkanPendingCapture>>,
     ancestors: &[ActivePrefixSource],
 ) -> Result<RecordingTarget> {
     let target = recording.target;
@@ -4446,7 +4587,58 @@ fn record_pass(
                     raw.cmd_end_rendering(command.handle());
                     let mut sources = ancestors.to_vec();
                     sources.push(ActivePrefixSource::new(&target, device));
-                    record_pass(device, command, *child, retained, produced, &sources)?;
+                    record_pass(
+                        device, command, *child, retained, produced, captures, &sources,
+                    )?;
+                    continue_color_attachment(device, command, &target);
+                    begin_color_pass(
+                        raw,
+                        command,
+                        view,
+                        size,
+                        content,
+                        recording.scissor,
+                        vk::AttachmentLoadOp::LOAD,
+                        vertices.as_deref(),
+                    );
+                }
+                Operation::Capture(child, pending) => {
+                    if child.publish_sample
+                        || !child.prefix_root
+                        || !child.foreign_reads.is_empty()
+                        || !matches!(&child.target, RecordingTarget::Local(_))
+                    {
+                        return Err(VulkanError::Invalid("invalid private capture recording"));
+                    }
+                    raw.cmd_end_rendering(command.handle());
+                    // Independent privacy-filtered capture root: deliberately
+                    // empty ancestor stack, never sample parent prefix.
+                    let captured =
+                        record_pass(device, command, *child, retained, produced, captures, &[])?;
+                    let RecordingTarget::Local(captured) = captured else {
+                        return Err(VulkanError::Invalid("private capture target kind"));
+                    };
+                    if captured.size() != pending.size {
+                        return Err(VulkanError::Invalid("private capture readback extent"));
+                    }
+                    transition_image(
+                        device,
+                        command,
+                        &captured.image,
+                        LocalImageBarrier {
+                            old: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            new: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                            src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            dst_stage: vk::PipelineStageFlags2::TRANSFER,
+                            dst_access: vk::AccessFlags2::TRANSFER_READ,
+                        },
+                    );
+                    record_readback(device, command, &captured.image, &pending.buffer);
+                    // Actual queue owner independently holds the private
+                    // destination even when client authorization revokes.
+                    retained.push(pending.buffer.clone());
+                    captures.push(pending);
                     continue_color_attachment(device, command, &target);
                     begin_color_pass(
                         raw,
@@ -4463,7 +4655,9 @@ fn record_pass(
                     raw.cmd_end_rendering(command.handle());
                     let mut sources = ancestors.to_vec();
                     sources.push(ActivePrefixSource::new(&target, device));
-                    record_prefix(device, command, &sources, *prefix, retained, produced)?;
+                    record_prefix(
+                        device, command, &sources, *prefix, retained, produced, captures,
+                    )?;
                     continue_color_attachment(device, command, &target);
                     begin_color_pass(
                         raw,
@@ -4596,6 +4790,7 @@ fn execute(
         mut retained,
         foreign_reads: _,
         produced,
+        captures,
     } = record_commands(device, recording)?;
     let RecordingTarget::Local(target) = target else {
         return Err(VulkanError::Invalid(
@@ -4628,6 +4823,10 @@ fn execute(
         None
     };
     let submission = command.submit(retained)?;
+    let proof = submission.proof();
+    for capture in captures {
+        capture.bind_proof(proof.clone());
+    }
     for image in produced {
         image.set_submitted_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
@@ -4727,6 +4926,167 @@ mod private_capture_tests {
         assert!(!renderer.state.capturing);
         let parent = renderer.finish_frame_readback().unwrap();
         assert_eq!(parent.pixel(2, 3), 0xffff0000);
+    }
+    #[test]
+    fn actual_same_submit_private_capture_binds_only_accepted_fence_and_survives_revoke() {
+        let (mut renderer, target) = frame();
+        let output = renderer.state.output_context().clone();
+        let size = target.size();
+        // Same command path as native capture, but this is explicitly a
+        // local Vulkan target, not a simulated DRM slot/foreign import.
+        let pending = renderer
+            .record_capture_in_frame(&output, size, false, &mut |r| {
+                assert!(r.state.capturing);
+                r.fill_rect(Rect::new(0, 0, 8, 6), color(0., 0., 1., 1.));
+            })
+            .unwrap();
+        assert!(pending.proof.borrow().is_none(), "not yet accepted");
+        let revoked = renderer
+            .record_capture_in_frame(&output, size, false, &mut |r| {
+                r.fill_rect(Rect::from(size), color(1., 1., 0., 1.));
+            })
+            .unwrap();
+        drop(revoked);
+        assert!(!renderer.device.is_poisoned());
+        renderer.fill_rect(Rect::new(6, 4, 2, 2), color(0., 1., 0., 1.));
+        let live = renderer.finish_frame_readback().unwrap();
+        assert_eq!(live.pixel(2, 2), 0xffff0000);
+        assert_eq!(live.pixel(7, 5), 0xff00ff00);
+        assert!(pending.proof.borrow().as_ref().unwrap().poll().unwrap());
+        let image = pending.take();
+        assert_eq!(image.pixel(2, 2), 0xff0000ff);
+        assert_eq!(image.pixel(7, 5), 0xff0000ff);
+        assert!(!renderer.device.is_poisoned());
+    }
+    #[test]
+    fn actual_abandoned_or_failed_same_submit_capture_cannot_publish_and_restores_budget() {
+        let (mut renderer, target) = frame();
+        let output = renderer.state.output_context().clone();
+        let size = target.size();
+        let prior = (
+            renderer.total_draws,
+            renderer.total_passes,
+            renderer.nested_bytes,
+        );
+        let operation_count = renderer.recording.as_ref().unwrap().operations.len();
+        assert!(
+            renderer
+                .record_capture_in_frame(&output, size, false, &mut |r| {
+                    r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));
+                    r.fail_frame();
+                })
+                .is_err()
+        );
+        assert_eq!(
+            prior,
+            (
+                renderer.total_draws,
+                renderer.total_passes,
+                renderer.nested_bytes
+            )
+        );
+        assert_eq!(
+            operation_count,
+            renderer.recording.as_ref().unwrap().operations.len()
+        );
+        assert!(!renderer.frame_failed());
+        let pending = renderer
+            .record_capture_in_frame(&output, size, false, &mut |r| {
+                r.fill_rect(Rect::from(size), color(0., 1., 0., 1.));
+            })
+            .unwrap();
+        assert!(
+            renderer.total_draws > prior.0
+                && renderer.total_passes > prior.1
+                && renderer.nested_bytes > prior.2
+        );
+        renderer.cancel_frame();
+        assert!(
+            pending.take().is_null(),
+            "unissued private capture is not proven"
+        );
+        assert!(!renderer.device.is_poisoned());
+        assert!(renderer.begin_frame(target));
+        renderer.clear(color(1., 0., 0., 1.));
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().pixel(2, 2),
+            0xffff0000
+        );
+    }
+    #[test]
+    fn actual_same_submit_revoked_after_issue_retains_private_transfer_buffer() {
+        let (mut renderer, target) = frame();
+        let output = renderer.state.output_context().clone();
+        let pending = renderer
+            .record_capture_in_frame(&output, target.size(), false, &mut |r| {
+                r.fill_rect(Rect::from(target.size()), color(0., 0., 1., 1.));
+            })
+            .unwrap();
+        let weak = Rc::downgrade(&pending.buffer);
+        let mut owner = renderer.finish_frame().unwrap();
+        assert!(
+            pending.proof.borrow().is_some(),
+            "actual accepted submission"
+        );
+        drop(pending);
+        assert!(
+            weak.upgrade().is_some(),
+            "actual issuing owner retains private GPU buffer"
+        );
+        assert!(!renderer.device.is_poisoned());
+        owner.wait_for_completion().unwrap();
+        drop(owner);
+        assert!(
+            weak.upgrade().is_none(),
+            "retired actual private buffer after proof"
+        );
+        assert!(!renderer.device.is_poisoned());
+    }
+    #[test]
+    fn internal_capture_cancel_cannot_restore_parent_with_missing_shared_claims() {
+        let (mut renderer, target) = frame();
+        let output = renderer.state.output_context().clone();
+        // Internal typed painter misuse, not an ordinary protocol revoke.
+        // Root must discard its unsubmitted command rather than restore a
+        // potentially missing FOREIGN read ledger.
+        assert!(
+            renderer
+                .record_capture_in_frame(&output, target.size(), false, &mut |r| {
+                    r.cancel_frame();
+                })
+                .is_err()
+        );
+        assert!(!renderer.in_frame());
+        assert!(!target.busy());
+        assert!(renderer.finish_frame().is_err());
+        assert!(!renderer.device.is_poisoned());
+        assert!(renderer.begin_frame(target));
+        renderer.clear(color(1., 0., 0., 1.));
+        assert_eq!(
+            renderer.finish_frame_readback().unwrap().pixel(2, 3),
+            0xffff0000
+        );
+    }
+    #[test]
+    fn failed_capture_rollback_keeps_only_exact_original_claims() {
+        // Exact production rollback helper with independent ownership
+        // tokens; this deterministic ledger test is not a fake DMA-BUF.
+        let original = Rc::new(());
+        let added = Rc::new(());
+        let new_read = Rc::new(());
+        let mut claims = vec![
+            Rc::new(vec![original.clone(), added.clone()]),
+            Rc::new(vec![new_read.clone()]),
+        ];
+        assert_eq!(Rc::strong_count(&original), 2);
+        assert_eq!(Rc::strong_count(&added), 2);
+        assert_eq!(Rc::strong_count(&new_read), 2);
+        rollback_unsubmitted_claims(&mut claims, &[1], |read, count| read.truncate(count));
+        assert_eq!(claims.len(), 1);
+        assert!(Rc::ptr_eq(&claims[0][0], &original));
+        assert_eq!(Rc::strong_count(&original), 2);
+        assert_eq!(Rc::strong_count(&added), 1);
+        assert_eq!(Rc::strong_count(&new_read), 1);
     }
 }
 

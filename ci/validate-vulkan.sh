@@ -79,10 +79,10 @@ report format cargo fmt --check
 # One locked source compile, explicit artifacts rather than guessing a binary
 # or rebuilding shared Rust dependencies once per test. Integration tests
 # cause Cargo to build the actual compositor bin too.
-bash ci/with-toolkit-source.sh test --locked --features vulkan --lib --test vulkan_renderer --test layer_shell_protocol --test drm_framebuffer --test linux_dmabuf_protocol --test compositor_options --test headless_backend --no-run --message-format=json  > "$evidence/build.jsonl" 2> >(tee "$evidence/build.stderr" >&2)
+bash ci/with-toolkit-source.sh test --locked --features vulkan --lib --test vulkan_renderer --test layer_shell_protocol --test drm_framebuffer --test linux_dmabuf_protocol --test image_capture --test compositor_options --test headless_backend --no-run --message-format=json  > "$evidence/build.jsonl" 2> >(tee "$evidence/build.stderr" >&2)
 python3 - "$evidence/build.jsonl" "$scratch/executables.json" <<'PY'
 import hashlib,json,pathlib,sys
-wanted={"lawn_compositor":("lib",True),"vulkan_renderer":("test",True),"layer_shell_protocol":("test",True),"drm_framebuffer":("test",True),"linux_dmabuf_protocol":("test",True),"compositor_options":("test",True),"headless_backend":("test",True),"lawn-compositor":("bin",False)}
+wanted={"lawn_compositor":("lib",True),"vulkan_renderer":("test",True),"layer_shell_protocol":("test",True),"drm_framebuffer":("test",True),"linux_dmabuf_protocol":("test",True),"image_capture":("test",True),"compositor_options":("test",True),"headless_backend":("test",True),"lawn-compositor":("bin",False)}
 found={}
 completed=False
 for line in open(sys.argv[1]):
@@ -113,6 +113,7 @@ render_test=$(artifact vulkan_renderer)
 layer_test=$(artifact layer_shell_protocol)
 drm_test=$(artifact drm_framebuffer)
 wire_test=$(artifact linux_dmabuf_protocol)
+capture_test=$(artifact image_capture)
 options_test=$(artifact compositor_options)
 headless_test=$(artifact headless_backend)
 compositor=$(artifact lawn-compositor)
@@ -159,9 +160,11 @@ run_tests native-startup-topology-policy "$libtest" 4 0 backend::drm::native_bac
 run_tests native-pool-ownership-policy "$libtest" 9 0 backend::drm::vulkan_scanout::tests::
 run_tests native-pool-coordinator-policy "$libtest" 2 1 backend::drm::vulkan_composited_target::tests::
 run_tests native-shared-terminal-withdrawal "$libtest" 1 0 backend::drm::vulkan_composited_target::tests::device_poison_withdraws_shared_terminal_authority_without_any_output --ignored --exact
-run_tests native-foreign-storage-and-device-loss "$libtest" 3 0 render::vulkan_device::foreign_storage_tests::
+run_tests native-foreign-storage-and-device-loss "$libtest" 4 0 render::vulkan_device::foreign_storage_tests::
 run_tests native-import-alias-policy "$libtest" 1 0 render::vulkan_renderer::import_alias_tests::
-run_tests actual-vulkan-private-capture "$libtest" 2 0 render::vulkan_renderer::private_capture_tests::
+run_tests actual-vulkan-private-capture "$libtest" 7 0 render::vulkan_renderer::private_capture_tests::
+run_tests private-capture-publication-epoch "$libtest" 1 0 wayland::protocols::image_capture::private_capture_proof_tests::private_capture_proof_rechecks_generation_and_authority_before_publication --exact
+run_tests capture-real-wire-and-authority "$capture_test" 8 0
 run_tests explicit-modifier-feedback-policy "$libtest" 2 0 wayland::protocols::dmabuf_feedback_manager::explicit_modifier_tests::
 run_tests dmabuf-explicit-feedback-wire "$wire_test" 15 0
 run_tests drm-legacy-and-real-readiness "$drm_test" 127 1

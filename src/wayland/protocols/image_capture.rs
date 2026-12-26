@@ -797,7 +797,24 @@ impl ImageCaptureManager {
             }
             let pixels = f.drawn.borrow_mut().pixels.take();
             if let Some(pixels) = pixels {
+                let epoch = self.capture_epoch();
                 let image = pixels.take();
+                // The private GPU completion/readback can discover terminal
+                // owner loss or a withdrawn capture generation. Never write
+                // client SHM or publish an internal bitmap using the earlier
+                // authorization; revalidate after the exact proof.
+                if f.finished.get() {
+                    continue;
+                }
+                if self.capture_epoch() != epoch
+                    || f.drawn.borrow().generation != generation
+                    || !self.allowed()
+                    || !f.authorized(self)
+                    || !f.session.active()
+                {
+                    f.fail(frame::FailureReason::Stopped);
+                    continue;
+                }
                 if image.is_null() {
                     f.fail(frame::FailureReason::Unknown);
                     continue;
@@ -1509,5 +1526,99 @@ impl ImageCaptureManager {
             );
         }
         self.sessions.borrow_mut().retain(|s| s.strong_count() > 0);
+    }
+}
+
+#[cfg(test)]
+mod private_capture_proof_tests {
+    use super::*;
+    use crate::{
+        compositor::fence_watch::SurfaceDispatcher, core::main_loop::MainLoop, scene::scene::Scene,
+    };
+    use lawn_toolkit::ui::bitmap::Format;
+
+    // Fault injection for the manager boundary only. Actual Vulkan private
+    // readback and source pixels are exercised separately by the backend
+    // tests. No Wayland dispatch, host capture or client storage is used here.
+    struct Readback {
+        owner: Weak<ImageCaptureManager>,
+        edge: Edge,
+    }
+    #[derive(Clone, Copy)]
+    enum Edge {
+        None,
+        EpochChanged,
+        Retired,
+    }
+    impl PendingCapturePixels for Readback {
+        fn take(&self) -> Bitmap<'static> {
+            let owner = self.owner.upgrade().unwrap();
+            match self.edge {
+                Edge::None => (),
+                Edge::EpochChanged => {
+                    // Isolate the epoch check from ordinary pending-frame
+                    // retirement so a stale image cannot inherit a new epoch.
+                    owner
+                        .privacy_epoch
+                        .set(owner.capture_epoch().wrapping_add(1));
+                }
+                Edge::Retired => owner.invalidate_output_generation(),
+            }
+            Bitmap::new(1, 1, Format::Rgba8888Premultiplied)
+        }
+    }
+
+    #[test]
+    fn private_capture_proof_rechecks_generation_and_authority_before_publication() {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let tree =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let server = ProtocolState::create_server(tree, false).unwrap();
+        let owner = ImageCaptureManager::new(
+            &server,
+            main.event_loop(),
+            Arc::new(|_| true),
+            None,
+            Rc::new(|| true),
+            Rc::new(|| {}),
+        )
+        .unwrap();
+        for (edge, accepted) in [
+            (Edge::None, true),
+            (Edge::EpochChanged, false),
+            (Edge::Retired, false),
+        ] {
+            let delivered = Rc::new(Cell::new(None));
+            let _handle = owner.capture(
+                Some(ImageCaptureManager::output_source("proof")),
+                false,
+                Box::new({
+                    let delivered = delivered.clone();
+                    move |image, _| {
+                        assert!(delivered.replace(Some(!image.is_null())).is_none());
+                    }
+                }),
+            );
+            let f = owner.pending.borrow().first().cloned().unwrap();
+            {
+                let mut drawn = f.drawn.borrow_mut();
+                drawn.generation = 42;
+                drawn.pixels = Some(Rc::new(Readback {
+                    owner: Rc::downgrade(&owner),
+                    edge,
+                }));
+            }
+            owner.presented(42, 1_000_000_001);
+            assert!(f.finished.get());
+            assert!(owner.pending.borrow().is_empty());
+            if !accepted {
+                // Do not retain a stale private bitmap even if revocation
+                // already completed the frame during the readback.
+                assert!(f.drawn.borrow().image.is_null());
+            }
+            main.event_loop().dispatch().unwrap();
+            assert_eq!(delivered.get(), Some(accepted));
+        }
     }
 }
