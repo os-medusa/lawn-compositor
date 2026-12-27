@@ -292,3 +292,76 @@ fn source_restricted_gate_never_falls_back_to_normal_input_root() {
     assert!(!s.on_secure_key(0, 1, true));
     assert!(!s.on_touch_down(0, 1, p(0., 0.)));
 }
+
+#[test]
+fn lower_resize_handle_respects_input_on_outlying_subsurface() {
+    use lawn_compositor::{
+        compositor::fence_watch::SurfaceDispatcher,
+        core::main_loop::MainLoop,
+        wm::{
+            types::{ResizeEdge, WindowRole},
+            window_manager::{WindowInit, WindowManager},
+        },
+    };
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let output = Rect::new(0, 0, 800, 600);
+    scene.set_size(output.size());
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(dispatcher.clone(), main.event_loop().clone(), None);
+    dispatcher
+        .mutate(|t| {
+            manager.set_output_bounds(t, output);
+            let make_window = |t: &mut SurfaceHierarchy, bounds: Rect| {
+                let root = t.create_surface();
+                map(t, root, Point::default(), &buffer(bounds.size()));
+                let window = manager
+                    .create_window(
+                        t,
+                        Some(root),
+                        WindowInit {
+                            requested_size: bounds.size(),
+                            output,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                window.set_bounds(t, bounds);
+                (window, root)
+            };
+            let (lower, lower_root) = make_window(t, Rect::new(300, 100, 200, 200));
+            t.surface_mut(lower_root).unwrap().set_server_resize(true);
+            let (upper, upper_root) = make_window(t, Rect::new(200, 150, 50, 100));
+            upper.set_role(t, WindowRole::Layer);
+            let point = p(298., 200.);
+            let assert_lower_resize = |t: &SurfaceHierarchy| {
+                let (window, edge) = manager.resize_handle_at(t, point, false).unwrap();
+                assert_eq!(window.id(), lower.id());
+                assert_eq!(edge, ResizeEdge::Left);
+            };
+            assert_lower_resize(t);
+
+            let child = t.create_surface();
+            let role = t.create_subsurface(child, upper_root).unwrap();
+            t.set_position(role, Point::new(80, 0));
+            map(t, child, Point::default(), &buffer(Size::new(30, 100)));
+            t.commit(upper_root);
+            let (window, target) = manager.window_at(t, point);
+            assert_eq!(window.unwrap().id(), upper.id());
+            assert_eq!(target, Some(child));
+            assert!(manager.resize_handle_at(t, point, false).is_none());
+            assert!(manager.resize_handle_at(t, point, true).is_none());
+
+            // The same child still draws but permits input through its empty region.
+            t.surface_mut(child)
+                .unwrap()
+                .set_input_region(&Region::default());
+            t.commit(child);
+            t.commit(upper_root);
+            assert_ne!(manager.window_at(t, point).1, Some(child));
+            assert_lower_resize(t);
+            manager.shutdown(t);
+        })
+        .unwrap();
+}

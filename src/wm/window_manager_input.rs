@@ -181,15 +181,18 @@ impl WindowManager {
             if w.frame().is_some_and(|f| f.input_bounds().contains(drawn)) {
                 return None;
             }
-            let takes_input = w.root_surface().is_none_or(|surface| {
-                find_target_surface_local(
+            // A subsurface may take input outside its root window's bounds.
+            // Use the same committed hierarchy as normal pointer dispatch.
+            let takes_input = match w.root_surface() {
+                Some(surface) => find_target_surface_local(
                     t,
                     surface,
                     location_in_surface(t, Some(surface), location),
                 )
-                .is_some()
-            });
-            if w.bounds().contains(drawn) && takes_input && Self::visual_accepts(&w, location) {
+                .is_some(),
+                None => w.bounds().contains(drawn),
+            };
+            if takes_input && Self::visual_accepts(&w, location) {
                 return None;
             }
         }
