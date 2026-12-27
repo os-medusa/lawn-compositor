@@ -11,7 +11,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 struct WorkerState {
     peak_until: Option<Instant>,

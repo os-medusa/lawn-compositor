@@ -6076,7 +6076,7 @@ fn headless_backend_native_client_frame_only_commit_restarts_idle_clock() {
     let input = InputManager::new(seat.clone(), dispatcher.clone(), main.event_loop().clone());
     let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
     let core = register_core_globals(&server, &seat, &input, &manager).unwrap();
-    assert_eq!(core.globals.len(), 31); // includes native layer-shell v1
+    assert_eq!(core.globals.len(), 32); // includes native layer-shell and layer-overview
     let f = Fixture {
         main,
         server,
