@@ -3,8 +3,8 @@
 use super::gpu_boost_policy::GpuBoostPolicy;
 #[path = "power_profile_monitor.rs"]
 mod profile;
-use crate::core::logging::{LogLevel, cf_drm};
-use lawn_toolkit::base::{event_loop::EventLoop, timer::Timer};
+use crate::ipc::local_dispatch::{LocalEndpoint, LocalProxy};
+use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal, timer::Timer};
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -13,19 +13,33 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
-#[derive(Default)]
 struct WorkerState {
     peak_until: Option<Instant>,
-    applied: bool,
+    // Desired and attempted states are distinct from a driver's accepted state.
+    attempted_peak: bool,
+    accepted_peak: Option<bool>,
     applying: bool,
+    retry_release: bool,
+    sleep_awaiting: bool,
     quit: bool,
+}
+impl Default for WorkerState {
+    fn default() -> Self {
+        Self {
+            peak_until: None,
+            attempted_peak: false,
+            accepted_peak: Some(false),
+            applying: false,
+            retry_release: false,
+            sleep_awaiting: false,
+            quit: false,
+        }
+    }
 }
 #[derive(Default)]
 struct Worker {
     state: Mutex<WorkerState>,
     changed: Condvar,
-    settled: Condvar,
 }
 pub struct AmdgpuBoost {
     policy: RefCell<GpuBoostPolicy>,
@@ -37,21 +51,22 @@ pub struct AmdgpuBoost {
     profile_monitor: RefCell<Option<profile::ProfileMonitor>>,
     release: Rc<Timer>,
     worker: Arc<Worker>,
-    thread: Option<JoinHandle<()>>,
+    endpoint: RefCell<Option<LocalEndpoint<Self>>>,
+    thread: RefCell<Option<JoinHandle<()>>>,
+    /// Main-loop readiness notification during sleep preparation. Consumers
+    /// must query current worker state, not trust an old completion.
+    pub sleep_release_changed: Signal<()>,
 }
 impl AmdgpuBoost {
     /// Native context lifetime belongs to the setter capture, as in the source.
     /// Keep blocking pstate operations off the compositor event loop.
     pub fn new(
         ev: &Rc<EventLoop>,
-        set_peak: impl FnMut(bool) + Send + 'static,
+        set_peak: impl FnMut(bool) -> bool + Send + 'static,
     ) -> io::Result<Rc<Self>> {
         let worker = Arc::new(Worker::default());
         let thread_worker = worker.clone();
-        let thread = thread::Builder::new()
-            .name("lawn-amdgpu-boost".into())
-            .spawn(move || Self::run(thread_worker, set_peak))?;
-        Ok(Rc::new_cyclic(|weak: &Weak<Self>| {
+        let boost = Rc::new_cyclic(|weak: &Weak<Self>| {
             let release = Timer::new(ev);
             release.set_single_shot(true);
             let weak = weak.clone();
@@ -70,9 +85,19 @@ impl AmdgpuBoost {
                 profile_monitor: Default::default(),
                 release,
                 worker,
-                thread: Some(thread),
+                endpoint: Default::default(),
+                thread: Default::default(),
+                sleep_release_changed: Signal::default(),
             }
-        }))
+        });
+        let endpoint = LocalEndpoint::register(&boost, ev);
+        let completion = endpoint.proxy();
+        boost.endpoint.replace(Some(endpoint));
+        let thread = thread::Builder::new()
+            .name("lawn-amdgpu-boost".into())
+            .spawn(move || Self::run(thread_worker, set_peak, completion))?;
+        boost.thread.replace(Some(thread));
+        Ok(boost)
     }
     pub fn observe_deadline_pressure(&self, output: u64, pressured: bool) {
         let now = Instant::now();
@@ -93,22 +118,39 @@ impl AmdgpuBoost {
         self.update_active();
     }
     pub fn set_sleeping(&self, sleeping: bool) {
+        let new_sleep = sleeping && !self.sleeping.get();
         self.sleeping.set(sleeping);
+        let retry = {
+            let mut state = self.worker.state.lock().unwrap();
+            state.sleep_awaiting = sleeping;
+            // A failed prior NONE (e.g. on locking) may have left the
+            // context forcing clocks. Retry once for this new sleep, not
+            // on each notification or in a worker retry loop.
+            let retry = new_sleep
+                && state.peak_until.is_none()
+                && !state.attempted_peak
+                && !state.applying
+                && state.accepted_peak != Some(false)
+                && !state.retry_release;
+            if retry {
+                state.retry_release = true;
+            }
+            if !sleeping {
+                state.retry_release = false;
+            }
+            retry
+        };
         self.update_active();
-        if !sleeping {
-            return;
+        if retry {
+            self.worker.changed.notify_one();
         }
+    }
+    pub fn sleep_release_confirmed(&self) -> bool {
         let state = self.worker.state.lock().unwrap();
-        let (_state, timeout) = self
-            .worker
-            .settled
-            .wait_timeout_while(state, RELEASE_TIMEOUT, |s| s.applying || s.applied)
-            .unwrap();
-        if timeout.timed_out() {
-            cf_drm().log(LogLevel::Warning, |log| {
-                log.append("The GPU still holds its peak clock while going to sleep");
-            });
-        }
+        state.peak_until.is_none()
+            && !state.applying
+            && !state.retry_release
+            && state.accepted_peak == Some(false)
     }
     pub fn set_performance_profile(&self, performance: bool) {
         if performance != self.performance.replace(performance) {
@@ -158,16 +200,25 @@ impl AmdgpuBoost {
         if self.wanted.replace(until) == until {
             return;
         }
-        self.worker.state.lock().unwrap().peak_until = until;
+        let mut state = self.worker.state.lock().unwrap();
+        state.peak_until = until;
+        if until.is_some() {
+            state.retry_release = false;
+        }
+        drop(state);
         self.worker.changed.notify_one();
     }
-    fn run(worker: Arc<Worker>, mut set_peak: impl FnMut(bool)) {
+    fn run(
+        worker: Arc<Worker>,
+        mut set_peak: impl FnMut(bool) -> bool,
+        completion: LocalProxy<Self>,
+    ) {
         let mut state = worker.state.lock().unwrap();
         loop {
             if state.quit {
-                let applied = state.applied;
+                let needs_release = state.accepted_peak != Some(false);
                 drop(state);
-                if applied {
+                if needs_release {
                     set_peak(false);
                 }
                 return;
@@ -177,14 +228,21 @@ impl AmdgpuBoost {
                 state.peak_until = None;
             }
             let peak = state.peak_until.is_some();
-            if peak != state.applied {
+            if peak != state.attempted_peak || state.retry_release {
+                state.retry_release = false;
                 state.applying = true;
                 drop(state);
-                set_peak(peak);
+                let accepted = set_peak(peak);
                 state = worker.state.lock().unwrap();
                 state.applying = false;
-                state.applied = peak;
-                worker.settled.notify_all();
+                state.attempted_peak = peak;
+                state.accepted_peak = accepted.then_some(peak);
+                let notify = state.sleep_awaiting;
+                drop(state);
+                if notify {
+                    completion.post(|boost| boost.sleep_release_changed.emit(()));
+                }
+                state = worker.state.lock().unwrap();
             } else if let Some(until) = state.peak_until {
                 // Independent watchdog: a busy/stalled compositor event loop
                 // cannot prolong a forcing request beyond its last deadline.
@@ -202,10 +260,11 @@ impl AmdgpuBoost {
 impl Drop for AmdgpuBoost {
     fn drop(&mut self) {
         self.profile_monitor.get_mut().take();
+        self.endpoint.get_mut().take();
         self.release.stop();
         self.worker.state.lock().unwrap().quit = true;
         self.worker.changed.notify_one();
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.get_mut().take() {
             let _ = thread.join();
         }
         // The setter's owned native context is freed on worker exit, restoring
@@ -222,12 +281,13 @@ impl AmdgpuBoost {
         let boost = Self::new(ev, move |peak| {
             // A failed release must not leave a live forcing context. Also
             // stop attempting PEAK after a rejected native request.
-            if !context
+            let accepted = context
                 .as_ref()
-                .is_some_and(|context| context.set_peak(peak))
-            {
+                .is_some_and(|context| context.set_peak(peak));
+            if !accepted {
                 context.take();
             }
+            accepted
         })
         .ok()?;
         // Asynchronous read-only profile observation only for a real AMDGPU

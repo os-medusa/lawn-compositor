@@ -5989,6 +5989,7 @@ fn native_deadline_pressure_requires_current_bound_topology() {
     let (set, calls) = mpsc::channel();
     let boost = AmdgpuBoost::new(&ev, move |peak| {
         let _ = set.send(peak);
+        true
     })
     .unwrap();
     let seat = Seat::new();

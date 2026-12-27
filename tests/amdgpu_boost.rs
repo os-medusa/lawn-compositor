@@ -27,6 +27,7 @@ impl Fixture {
             c.fetch_add(1, SeqCst);
             thread::sleep(Duration::from_millis(50));
             h.store(peak, SeqCst);
+            true
         })
         .unwrap();
         boost.set_active(true);
@@ -62,19 +63,21 @@ impl Fixture {
     }
 }
 #[test]
-fn sleep_waits_for_release() {
+fn sleep_requests_nonblocking_release() {
     let f = Fixture::new();
     f.pressure();
     f.wait(|| f.held.load(SeqCst));
     f.boost.set_sleeping(true);
+    f.wait(|| f.boost.sleep_release_confirmed());
     assert!(!f.held.load(SeqCst));
 }
 #[test]
-fn sleep_waits_for_raise_underway() {
+fn sleep_release_after_raise_underway() {
     let f = Fixture::new();
     f.pressure();
     f.wait(|| f.calls.load(SeqCst) == 1);
     f.boost.set_sleeping(true);
+    f.wait(|| f.boost.sleep_release_confirmed());
     assert!(!f.held.load(SeqCst));
     assert_eq!(f.calls.load(SeqCst), 2);
 }
@@ -139,7 +142,7 @@ fn non_drm_fd_is_refused_without_context_or_peak() {
 }
 
 #[test]
-fn source_session_sleep_observer_releases_peak_before_returning() {
+fn source_session_sleep_observer_requests_peak_release() {
     use lawn_compositor::{
         core::session_policies::GpuSleepPolicy,
         session::{session_controller::SessionController, session_state::SessionState},
@@ -151,6 +154,7 @@ fn source_session_sleep_observer_releases_peak_before_returning() {
     f.pressure();
     f.wait(|| f.held.load(SeqCst));
     session.set_sleeping(true);
+    f.wait(|| f.boost.sleep_release_confirmed());
     assert!(!f.held.load(SeqCst));
     f.pressure();
     f.run_for(Duration::from_millis(100));
@@ -159,6 +163,7 @@ fn source_session_sleep_observer_releases_peak_before_returning() {
     f.pressure();
     f.wait(|| f.held.load(SeqCst));
     session.set_sleeping(true);
+    f.wait(|| f.boost.sleep_release_confirmed());
     assert!(!f.held.load(SeqCst));
 }
 
@@ -201,4 +206,101 @@ fn worker_independently_releases_when_the_event_loop_stalls() {
     thread::sleep(GpuBoostPolicy::LINGER + Duration::from_millis(100));
     assert!(!f.held.load(SeqCst));
     assert_eq!(f.calls.load(SeqCst), 2);
+}
+
+#[test]
+fn blocked_ioctl_cannot_block_the_main_loop_or_confirm_release() {
+    let main = MainLoop::new().unwrap();
+    let raising = Arc::new(AtomicBool::new(false));
+    let raised = raising.clone();
+    let (finish, gate) = std::sync::mpsc::channel();
+    let boost = AmdgpuBoost::new(main.event_loop(), move |peak| {
+        if peak {
+            raised.store(true, SeqCst);
+            gate.recv_timeout(Duration::from_secs(2)).is_ok()
+        } else {
+            true
+        }
+    })
+    .unwrap();
+    boost.set_active(true);
+    boost.set_performance_profile(true);
+    for _ in
+        0..lawn_compositor::backend::drm::gpu_boost_policy::GpuBoostPolicy::MIN_PRESSURE_SAMPLES
+    {
+        boost.observe_deadline_pressure(0, true);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    while !raising.load(SeqCst) {
+        main.event_loop().dispatch().unwrap();
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let notifications = Rc::new(std::cell::Cell::new(0));
+    let _subscription = boost.sleep_release_changed.connect({
+        let notifications = notifications.clone();
+        move |_| notifications.set(notifications.get() + 1)
+    });
+    let before = Instant::now();
+    boost.set_sleeping(true);
+    let nonblocking = before.elapsed() < Duration::from_millis(500);
+    let unconfirmed = !boost.sleep_release_confirmed();
+    // Always unblock the worker before asserting, even on a regression.
+    let _ = finish.send(());
+    assert!(nonblocking);
+    assert!(unconfirmed);
+    let end = Instant::now() + Duration::from_secs(2);
+    while !boost.sleep_release_confirmed() || notifications.get() == 0 {
+        main.event_loop().dispatch().unwrap();
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn failed_none_is_not_confirmation_and_next_sleep_retries_once() {
+    let main = MainLoop::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let accept_release = Arc::new(AtomicBool::new(false));
+    let c = calls.clone();
+    let accept = accept_release.clone();
+    let boost = AmdgpuBoost::new(main.event_loop(), move |peak| {
+        c.fetch_add(1, SeqCst);
+        peak || accept.load(SeqCst)
+    })
+    .unwrap();
+    boost.set_active(true);
+    boost.set_performance_profile(true);
+    for _ in
+        0..lawn_compositor::backend::drm::gpu_boost_policy::GpuBoostPolicy::MIN_PRESSURE_SAMPLES
+    {
+        boost.observe_deadline_pressure(0, true);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let until_calls = |count| {
+        let end = Instant::now() + Duration::from_secs(2);
+        while calls.load(SeqCst) < count {
+            main.event_loop().dispatch().unwrap();
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    until_calls(1);
+    boost.set_blocked(true);
+    until_calls(2);
+    assert!(!boost.sleep_release_confirmed());
+    boost.set_sleeping(true);
+    until_calls(3);
+    assert!(!boost.sleep_release_confirmed());
+    boost.set_sleeping(true);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(calls.load(SeqCst), 3);
+    boost.set_sleeping(false);
+    accept_release.store(true, SeqCst);
+    boost.set_sleeping(true);
+    until_calls(4);
+    assert!(boost.sleep_release_confirmed());
+    assert_eq!(calls.load(SeqCst), 4);
 }
