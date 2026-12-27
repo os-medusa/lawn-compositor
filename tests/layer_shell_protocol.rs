@@ -8,6 +8,7 @@ use lawn_compositor::{
     wayland::{
         protocols::{
             ProtocolState,
+            layer_overview::create_layer_overview_global,
             layer_shell::create_layer_shell_global,
             wl_compositor::create_compositor_global,
             wl_output::{OutputId, OutputRegistry},
@@ -60,6 +61,28 @@ mod wire {
     use self::__interfaces::*;
     wayland_scanner::generate_client_code!("protocols/wlr-layer-shell-unstable-v1.xml");
 }
+mod overview_wire {
+    #![allow(
+        dead_code,
+        non_camel_case_types,
+        unused_unsafe,
+        unused_variables,
+        non_upper_case_globals,
+        non_snake_case,
+        unused_imports,
+        missing_docs,
+        clippy::all
+    )]
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/lawn-layer-overview-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("protocols/lawn-layer-overview-v1.xml");
+}
+use overview_wire::lawn_layer_overview_manager_v1 as overview;
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base};
 use wire::{zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer};
 #[derive(Default)]
@@ -102,6 +125,7 @@ no_events!(wl_shm, WlShm);
 no_events!(wl_shm_pool, WlShmPool);
 no_events!(wl_buffer, WlBuffer);
 no_events!(shell, ZwlrLayerShellV1);
+no_events!(overview, LawnLayerOverviewManagerV1);
 no_events!(xdg_positioner, XdgPositioner);
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
     fn event(
@@ -199,6 +223,7 @@ impl Fixture {
         create_compositor_global(&server.handle());
         create_shm_global(&server.handle());
         create_layer_shell_global(&server, &manager).unwrap();
+        create_layer_overview_global(&server.handle());
         create_xdg_shell_global(&server, &manager, Duration::from_millis(5000)).unwrap();
         let outputs = server.with_state(|state| state.outputs.clone()).unwrap();
         let metrics = Output {
@@ -605,5 +630,207 @@ fn exclusive_layer_keyboard_is_lent_and_released_on_committed_policy() {
     );
     go.send(()).unwrap();
     assert_eq!(f.recv(&rx), 4);
+    client.join().unwrap();
+}
+
+#[test]
+fn overview_hidden_edge_layer_does_not_occlude_adjacent_output_input() {
+    use lawn_compositor::{
+        display::{display_manager::DisplayManager, display_runtime::initialize_virtual},
+        input::input_manager::InputManager,
+        scene::overview_node::{OverviewNode, desk_bar::OverviewDeskBarNode},
+        wm::types::ResizeEdge,
+    };
+    use lawn_toolkit::base::geometry::{Point, PointF};
+
+    let f = Fixture::new();
+    let display = Rc::new(DisplayManager::default());
+    let input = InputManager::new(
+        f.manager.seat().unwrap(),
+        f.dispatcher.clone(),
+        f._main.event_loop().clone(),
+    );
+    let left = Rect::new(0, 0, 1000, 800);
+    let right = Rect::new(1000, 0, 1000, 800);
+    let mut models = [left, right].map(|r| Output {
+        name: format!("Overview-{}", r.x()),
+        model: format!("Overview-{}", r.x()),
+        position: r.top_left(),
+        pixel_size: r.size(),
+        logical_extent: r.size(),
+        refresh_milli_hz: 60000,
+        preferred: true,
+        ..Default::default()
+    });
+    f._scene.set_size(left.united(right).size());
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_display_manager(t, Some(&display));
+            f.manager.set_output_bounds(t, left.united(right));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "edge-overview-test",
+                &[],
+                t,
+                &input
+            ));
+        })
+        .unwrap();
+    // The actual wl_output globals match the WindowManager's logical displays.
+    assert!(f.outputs.remove(&f.server.handle(), f.output).unwrap());
+    for model in models {
+        f.outputs
+            .create(&f.server.handle(), model, f._main.event_loop());
+    }
+    assert_eq!(f.manager.output_for_new_window(), left);
+
+    let node = f
+        ._scene
+        .root()
+        .add_child(OverviewNode::create(Some(Box::new(|| 1000))))
+        .unwrap();
+    let bar = f
+        ._scene
+        .root()
+        .add_child(OverviewDeskBarNode::create(node.clone()))
+        .unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            f.manager
+                .set_desk_overlays(t, vec![node.clone(), bar.clone()])
+        })
+        .unwrap();
+    f.manager
+        .overview()
+        .set_nodes(Some(node.clone()), Some(bar));
+
+    let (tx, rx) = mpsc::channel();
+    let (done, wait) = mpsc::channel();
+    let peer = f.peer();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let qh = q.handle();
+        let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let overview: overview::LawnLayerOverviewManagerV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let surface = co.create_surface(&qh, ());
+        let role = ls.get_layer_surface(
+            &surface,
+            None,
+            shell::Layer::Top,
+            "right-panel".into(),
+            &qh,
+            (),
+        );
+        role.set_size(32, 0);
+        role.set_anchor(layer::Anchor::Right | layer::Anchor::Top | layer::Anchor::Bottom);
+        role.set_exclusive_zone(32);
+        overview.set_behavior(&surface, overview::Behavior::Hide);
+        surface.commit();
+        let mut state = State::default();
+        q.roundtrip(&mut state).unwrap();
+        let config = state.configs.pop().unwrap();
+        assert_eq!((config.2, config.3), (32, 800));
+        role.ack_configure(config.1);
+        let pixels = buffer(&shm, &qh, 32, 800);
+        surface.attach(Some(&pixels), 0, 0);
+        surface.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    f.recv(&rx);
+    let panel = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.role() == WindowRole::Layer)
+        .unwrap();
+    assert_eq!(panel.bounds(), Rect::new(968, 0, 32, 800));
+    assert_eq!(
+        f.manager.work_area_for_output(left),
+        Rect::new(0, 0, 968, 800)
+    );
+    assert_eq!(f.manager.overview_output_areas()[0].work_area, left);
+
+    let app = f
+        .dispatcher
+        .mutate(|t| {
+            let surface = t.create_surface();
+            t.surface_mut(surface).unwrap().set_server_resize(true);
+            let w = f
+                .manager
+                .create_window(
+                    t,
+                    Some(surface),
+                    WindowInit {
+                        requested_size: Size::new(200, 300),
+                        output: right,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            w.set_bounds(t, Rect::new(1010, 100, 200, 300));
+            w
+        })
+        .unwrap();
+    let edge = PointF::new(1008., 250.);
+    let body = PointF::new(1012., 250.);
+    let panel_point = PointF::new(990., 250.);
+    assert_eq!(
+        f.manager.drawn_window_at(panel_point).unwrap().id(),
+        panel.id()
+    );
+    let assert_adjacent = || {
+        assert_eq!(f.manager.drawn_window_at(body).unwrap().id(), app.id());
+        let (target, resize) = f
+            .dispatcher
+            .read(|t| f.manager.resize_handle_at(t, edge, false))
+            .unwrap();
+        assert_eq!(target.id(), app.id());
+        assert_eq!(resize, ResizeEdge::Left);
+    };
+    assert_adjacent();
+
+    assert!(
+        f.dispatcher
+            .mutate(|t| f.manager.overview().enter(t))
+            .unwrap()
+    );
+    let advance = |progress, time| {
+        node.with(|n| n.behavior::<OverviewNode>().unwrap().jump_to(n, progress))
+            .unwrap();
+        f.dispatcher
+            .mutate(|t| f.manager.on_frame_started_at(t, time))
+            .unwrap();
+    };
+    // Halfway into Overview the panel's *unclipped* geometry overlaps the
+    // second monitor and its application's resize edge. It must not steal
+    // either the drawn-window hit or the resize handle.
+    advance(0.5, 1000.);
+    assert_eq!(panel.presentation_offset(), Point::new(16, 0));
+    assert!(!panel.is_presentation_hidden());
+    assert!(f.manager.drawn_window_at(panel_point).is_none());
+    assert_adjacent();
+    advance(1., 1200.);
+    assert_eq!(panel.presentation_offset(), Point::new(32, 0));
+    assert!(panel.is_presentation_hidden());
+    assert_adjacent();
+
+    f.dispatcher
+        .mutate(|t| f.manager.overview().exit_immediately(t))
+        .unwrap();
+    advance(0., 1400.);
+    assert_eq!(panel.presentation_offset(), Point::default());
+    assert!(!panel.is_presentation_hidden());
+    assert_eq!(
+        f.manager.drawn_window_at(panel_point).unwrap().id(),
+        panel.id()
+    );
+    assert_adjacent();
+    done.send(()).unwrap();
     client.join().unwrap();
 }

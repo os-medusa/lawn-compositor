@@ -74,6 +74,18 @@ impl WindowManager {
         };
         self.popup_surface(t, hit.map(|h| h.surface))
     }
+    // The scene's actual surface hit test checks the window's animation root
+    // before descending into the visual node. The WM frame/resize scans must
+    // use the same presentation gate, especially for a native edge layer
+    // sliding towards an adjacent output during Overview.
+    fn presentation_accepts(w: &Window, location: PointF) -> bool {
+        w.is_visible()
+            && !w.is_presentation_hidden()
+            && w.node().is_none_or(|node| {
+                node.with(|n| n.is_effectively_visible() && n.accepts_input(location))
+                    .unwrap_or(false)
+            })
+    }
     fn visual_accepts(w: &Window, location: PointF) -> bool {
         w.visual_node()
             .is_none_or(|node| node.with(|n| n.accepts_input(location)).unwrap_or(false))
@@ -87,7 +99,7 @@ impl WindowManager {
             return None;
         }
         for w in self.windows().into_iter().rev() {
-            if !w.is_visible() {
+            if !Self::presentation_accepts(&w, location) {
                 continue;
             }
             let point = location.to_point();
@@ -153,7 +165,7 @@ impl WindowManager {
             return None;
         }
         for w in self.windows().into_iter().rev() {
-            if !w.is_visible() {
+            if !Self::presentation_accepts(&w, location) {
                 continue;
             }
             let offset = w.presentation_offset();
@@ -185,7 +197,7 @@ impl WindowManager {
     }
     pub fn drawn_window_at(&self, location: PointF) -> Option<Rc<Window>> {
         self.windows().into_iter().rev().find(|w| {
-            if !w.is_visible() {
+            if !Self::presentation_accepts(w, location) {
                 return false;
             }
             let drawn = location.to_point() - w.presentation_offset();
