@@ -275,6 +275,84 @@ fn system_layout_applies_and_restores() {
     assert!(!Settings::new(d.file()).contains("Keyboard/layout"));
 }
 #[test]
+fn inherited_groups_variants_and_options_reach_both_native_trackers() {
+    use lawn_compositor::input::evdev_codes as ev;
+    use xkbcommon::xkb::keysyms::{KEY_Escape, KEY_Multi_key};
+
+    let d = Directory::new();
+    let p = d.0.join("keyboard");
+    fs::write(
+        &p,
+        "XKBLAYOUT=\"us,ru,de\" # positional groups\n\
+         XKBVARIANT=\",,nodeadkeys\"\n\
+         XKBOPTIONS=\"caps:escape,grp:alt_shift_toggle,compose:ralt\"",
+    )
+    .unwrap();
+    let s = K::with_system_files(Some(d.file()), &[&p]);
+    let seat = Seat::new();
+    s.attach_seat_layouts(&seat);
+    assert_eq!(s.layouts(), names(&["us", "ru", "de-nodeadkeys"]));
+    assert_eq!(s.saved_layout(), "");
+    assert_eq!(s.layout(), "us");
+    assert_eq!(s.layout_switch_shortcut(), "Alt+Shift");
+    for tracker in [seat.xkb_tracker(), seat.client_xkb_tracker()] {
+        assert_eq!(tracker.layout_name(), "us");
+        assert_eq!(tracker.keysym(ev::KEY_CAPSLOCK), KEY_Escape);
+        assert_eq!(tracker.keysym(ev::KEY_RIGHTALT), KEY_Multi_key);
+    }
+    {
+        // Group switching stays with the compositor's physical chord filter.
+        let mut tracker = seat.xkb_tracker_mut();
+        tracker.update_key(ev::KEY_LEFTALT, true);
+        tracker.update_key(ev::KEY_LEFTSHIFT, true);
+        tracker.update_key(ev::KEY_LEFTSHIFT, false);
+        tracker.update_key(ev::KEY_LEFTALT, false);
+        assert_eq!(tracker.layout_name(), "us");
+    }
+    let initial = seat.xkb_tracker().shared_keymap().unwrap();
+    assert!(Rc::ptr_eq(
+        &initial,
+        &seat.client_xkb_tracker().shared_keymap().unwrap()
+    ));
+    assert!(s.cycle_layout());
+    assert_eq!(s.layout(), "ru");
+    assert_eq!(seat.xkb_tracker().layout_name(), "ru");
+    assert_eq!(seat.client_xkb_tracker().layout_name(), "ru");
+    assert!(Rc::ptr_eq(
+        &initial,
+        &seat.xkb_tracker().shared_keymap().unwrap()
+    ));
+    assert_eq!(seat.xkb_tracker().keysym(ev::KEY_CAPSLOCK), KEY_Escape);
+    assert!(s.set_layout_switch_shortcut("Super+Space"));
+    assert!(s.set_layout("fr"));
+    assert!(s.set_layout(""));
+    assert_eq!(s.layout(), "us");
+    assert_eq!(s.layouts(), names(&["us", "ru", "de-nodeadkeys"]));
+    let reloaded = K::with_system_files(Some(d.file()), &[&p]);
+    assert_eq!(reloaded.layouts(), s.layouts());
+    assert_eq!(reloaded.layout_switch_shortcut(), "Super+Space");
+    assert!(!Settings::new(d.file()).contains("Keyboard/layouts"));
+}
+#[test]
+fn replacing_xkb_options_on_same_groups_rebuilds_the_shared_keymap() {
+    use lawn_compositor::input::evdev_codes::KEY_CAPSLOCK;
+    use xkbcommon::xkb::keysyms::{KEY_Caps_Lock, KEY_Escape};
+
+    let seat = Seat::new();
+    let layouts = names(&["us", "ru"]);
+    assert!(seat.set_keyboard_layouts(&layouts, "us"));
+    assert!(seat.set_keyboard_layouts_with_options(&layouts, "ru", "caps:escape"));
+    assert_eq!(seat.xkb_tracker().keysym(KEY_CAPSLOCK), KEY_Escape);
+    assert_eq!(seat.client_xkb_tracker().keysym(KEY_CAPSLOCK), KEY_Escape);
+    assert_eq!(seat.xkb_tracker().layout_name(), "ru");
+    assert!(seat.set_keyboard_layouts(&layouts, "us"));
+    assert_eq!(seat.xkb_tracker().keysym(KEY_CAPSLOCK), KEY_Caps_Lock);
+    assert_eq!(
+        seat.client_xkb_tracker().keysym(KEY_CAPSLOCK),
+        KEY_Caps_Lock
+    );
+}
+#[test]
 fn invalid_system_layout_falls_back() {
     let d = Directory::new();
     let p = d.0.join("keyboard");

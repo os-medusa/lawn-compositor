@@ -69,6 +69,7 @@ pub type SharedKeymap = Rc<CompiledKeymap>;
 pub struct CompiledKeymap {
     handle: xkb::Keymap,
     layouts: Vec<String>,
+    options: String,
     latin_groups: Vec<xkb::LayoutIndex>,
 }
 impl CompiledKeymap {
@@ -168,6 +169,13 @@ impl XkbTracker {
         )
     }
     pub fn compile_keymaps(&self, layouts: &[String]) -> Option<SharedKeymap> {
+        self.compile_keymaps_with_options(layouts, "")
+    }
+    pub fn compile_keymaps_with_options(
+        &self,
+        layouts: &[String],
+        options: &str,
+    ) -> Option<SharedKeymap> {
         if !Self::is_valid_layout_list(layouts) {
             return None;
         }
@@ -179,7 +187,7 @@ impl XkbTracker {
             "pc101",
             &names.join(","),
             &variants.join(","),
-            Some(String::new()),
+            Some(options.to_string()),
             layouts.to_vec(),
         )?;
         (result.handle.num_layouts() as usize == layouts.len()).then_some(result)
@@ -210,7 +218,9 @@ impl XkbTracker {
         options: Option<String>,
     ) -> Option<xkb::Keymap> {
         // wrapper uses CString::new; reject interior NUL rather than panicking.
-        if [model, layout, variant].iter().any(|s| s.contains('\0')) {
+        if [model, layout, variant].iter().any(|s| s.contains('\0'))
+            || options.as_deref().is_some_and(|s| s.contains('\0'))
+        {
             return None;
         }
         xkb::Keymap::new_from_names(
@@ -231,7 +241,7 @@ impl XkbTracker {
         options: Option<String>,
         layouts: Vec<String>,
     ) -> Option<SharedKeymap> {
-        let handle = self.native_keymap(model, layout, variant, options)?;
+        let handle = self.native_keymap(model, layout, variant, options.clone())?;
         let mut latin_groups = Vec::new();
         for group in 0..handle.num_layouts() {
             for code in ev::KEY_1..=ev::KEY_SLASH {
@@ -249,6 +259,7 @@ impl XkbTracker {
         Some(Rc::new(CompiledKeymap {
             handle,
             layouts,
+            options: options.unwrap_or_default(),
             latin_groups,
         }))
     }
@@ -323,7 +334,14 @@ impl XkbTracker {
         true
     }
     pub fn has_layouts(&self, layouts: &[String]) -> bool {
-        !layouts.is_empty() && self.keymap.as_ref().is_some_and(|k| k.layouts == layouts)
+        self.has_layouts_with_options(layouts, "")
+    }
+    pub fn has_layouts_with_options(&self, layouts: &[String], options: &str) -> bool {
+        !layouts.is_empty()
+            && self
+                .keymap
+                .as_ref()
+                .is_some_and(|k| k.layouts == layouts && k.options == options)
     }
     pub fn group_for(&self, name: &str) -> Option<u32> {
         self.keymap.as_ref()?.group_for(name)

@@ -260,13 +260,27 @@ impl Seat {
         keymap.is_some_and(|k| self.apply_keymap(k, name))
     }
     pub fn set_keyboard_layouts(&self, layouts: &[String], active: &str) -> bool {
+        self.set_keyboard_layouts_with_options(layouts, active, "")
+    }
+    pub fn set_keyboard_layouts_with_options(
+        &self,
+        layouts: &[String],
+        active: &str,
+        options: &str,
+    ) -> bool {
         if !XkbTracker::is_valid_layout_list(layouts)
             || (!active.is_empty() && !layouts.iter().any(|s| s == active))
         {
             return false;
         }
-        if self.physical_xkb.borrow().has_layouts(layouts)
-            && self.client_xkb.borrow().has_layouts(layouts)
+        if self
+            .physical_xkb
+            .borrow()
+            .has_layouts_with_options(layouts, options)
+            && self
+                .client_xkb
+                .borrow()
+                .has_layouts_with_options(layouts, options)
         {
             let group = self.physical_xkb.borrow().group_for(active);
             let Some(group) = group else {
@@ -279,7 +293,10 @@ impl Seat {
             }
             return true;
         }
-        let keymap = self.physical_xkb.borrow().compile_keymaps(layouts);
+        let keymap = self
+            .physical_xkb
+            .borrow()
+            .compile_keymaps_with_options(layouts, options);
         keymap.is_some_and(|k| self.apply_keymap(k, active))
     }
     fn apply_keymap(&self, keymap: SharedKeymap, active: &str) -> bool {

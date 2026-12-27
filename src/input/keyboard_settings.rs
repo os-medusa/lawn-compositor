@@ -37,30 +37,46 @@ fn valid(v: &[String]) -> bool {
 }
 fn unquote(s: &[u8]) -> &[u8] {
     let s = s.trim_ascii();
-    if s.len() >= 2 && matches!(s[0], b'\'' | b'"') && s[0] == s[s.len() - 1] {
-        &s[1..s.len() - 1]
-    } else {
-        s.split(|b| *b == b'#')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii()
+    if let Some(&quote @ (b'\'' | b'"')) = s.first() {
+        if let Some(end) = s[1..].iter().position(|&b| b == quote) {
+            return &s[1..end + 1];
+        }
+    }
+    s.split(|b| *b == b'#')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+}
+
+#[derive(Debug)]
+struct SystemKeyboard {
+    layouts: Vec<String>,
+    options: String,
+    shortcut: &'static str,
+}
+
+impl Default for SystemKeyboard {
+    fn default() -> Self {
+        Self {
+            layouts: Vec::new(),
+            options: String::new(),
+            shortcut: SWITCH,
+        }
     }
 }
-fn first(s: &[u8]) -> &str {
-    std::str::from_utf8(
-        s.split(|b| *b == b',')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii(),
-    )
-    .unwrap_or("")
+
+fn comma_list(value: &[u8]) -> impl Iterator<Item = &str> {
+    value
+        .split(|b| *b == b',')
+        .map(|part| std::str::from_utf8(part.trim_ascii()).unwrap_or(""))
 }
-pub fn read_system_keyboard_layout(files: &[impl AsRef<Path>]) -> String {
+
+fn read_system_keyboard(files: &[impl AsRef<Path>]) -> SystemKeyboard {
     for path in files {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        let (mut l, mut v): (&[u8], &[u8]) = (b"", b"");
+        let (mut names, mut variants, mut options): (&[u8], &[u8], &[u8]) = (b"", b"", b"");
         for line in bytes.split(|b| *b == b'\n') {
             let line = line.trim_ascii();
             if line.first() == Some(&b'#') {
@@ -70,30 +86,66 @@ pub fn read_system_keyboard_layout(files: &[impl AsRef<Path>]) -> String {
                 continue;
             };
             match line[..eq].trim_ascii() {
-                b"XKBLAYOUT" => l = unquote(&line[eq + 1..]),
-                b"XKBVARIANT" => v = unquote(&line[eq + 1..]),
+                b"XKBLAYOUT" => names = unquote(&line[eq + 1..]),
+                b"XKBVARIANT" => variants = unquote(&line[eq + 1..]),
+                b"XKBOPTIONS" => options = unquote(&line[eq + 1..]),
                 _ => (),
             }
         }
-        let l = first(l);
-        let v = first(v);
-        if !token(l) {
+        if names.is_empty() && options.is_empty() {
             continue;
         }
-        let combined = if token(v) {
-            format!("{l}-{v}")
-        } else {
-            l.to_string()
+        let variants: Vec<_> = comma_list(variants).collect();
+        let names = if names.is_empty() { b"us" } else { names };
+        let layouts: Vec<_> = comma_list(names)
+            .enumerate()
+            .map(|(i, name)| {
+                // An empty variant field belongs to its own group.
+                match variants.get(i).filter(|v| token(v)) {
+                    Some(variant) => format!("{name}-{variant}"),
+                    None => name.to_string(),
+                }
+            })
+            .collect();
+        if !valid(&layouts) {
+            continue;
+        }
+        let mut result = SystemKeyboard {
+            layouts,
+            ..Default::default()
         };
-        return if combined == "us" {
-            String::new()
-        } else {
-            combined
-        };
+        let mut non_group = Vec::new();
+        for option in comma_list(options) {
+            // The native shortcut controller owns layout switching; allowing
+            // XKB grp actions as well could switch twice or desynchronize clients.
+            if option.starts_with("grp:") {
+                match option {
+                    "grp:win_space_toggle" => result.shortcut = SWITCH,
+                    "grp:alt_shift_toggle" => result.shortcut = "Alt+Shift",
+                    "grp:ctrl_shift_toggle" => result.shortcut = "Ctrl+Shift",
+                    _ => (),
+                }
+            } else if !option.is_empty() && !option.contains('\0') {
+                non_group.push(option);
+            }
+        }
+        result.options = non_group.join(",");
+        return result;
     }
-    String::new()
+    SystemKeyboard::default()
 }
-type Applier = Rc<dyn Fn(&[String], &str) -> bool>;
+
+pub fn read_system_keyboard_layout(files: &[impl AsRef<Path>]) -> String {
+    read_system_keyboard(files)
+        .layouts
+        .into_iter()
+        .next()
+        .filter(|name| name != "us")
+        .unwrap_or_default()
+}
+
+type Applier = Rc<dyn Fn(&[String], &str, &str) -> bool>;
+type LayoutsApplier = Rc<dyn Fn(&[String], &str) -> bool>;
 pub struct KeyboardSettings {
     settings: RefCell<Settings>,
     export: RefCell<Option<DBusExport<Wire, Self>>>,
@@ -102,7 +154,9 @@ pub struct KeyboardSettings {
     delay: Cell<i32>,
     interval: Cell<i32>,
     active: RefCell<String>,
-    system: RefCell<String>,
+    system: RefCell<Vec<String>>,
+    system_options: RefCell<String>,
+    default_shortcut: &'static str,
     layouts: RefCell<Vec<String>>,
     shortcut: RefCell<String>,
     convention: Cell<ShortcutConvention>,
@@ -128,10 +182,14 @@ impl KeyboardSettings {
                 .clamp(min, max)
         };
         let mut active = get("layout");
-        let system = read_system_keyboard_layout(files);
+        let system = read_system_keyboard(files);
         let mut layouts = s.string_list_value("Keyboard/layouts", &[]);
         if !valid(&layouts) {
-            layouts = vec![effective(&active, &system)]
+            layouts = if active.is_empty() && !system.layouts.is_empty() {
+                system.layouts.clone()
+            } else {
+                vec![effective(&active, &system.layouts)]
+            }
         } else if active.is_empty() || !layouts.contains(&active) {
             active = layouts[0].clone()
         }
@@ -157,12 +215,14 @@ impl KeyboardSettings {
             )),
             num_lock: Cell::new(s.bool_value("Keyboard/numLock", false)),
             active: RefCell::new(active),
-            system: RefCell::new(system),
+            system: RefCell::new(system.layouts),
+            system_options: RefCell::new(system.options),
+            default_shortcut: system.shortcut,
             layouts: RefCell::new(layouts),
             shortcut: RefCell::new(if valid_switch(&shortcut) {
                 shortcut
             } else {
-                SWITCH.into()
+                system.shortcut.into()
             }),
             convention: Cell::new(convention),
             settings: RefCell::new(s),
@@ -233,30 +293,50 @@ impl KeyboardSettings {
         }
     }
     pub fn set_layout_applier(&self, f: Option<Rc<dyn Fn(&str) -> bool>>) {
-        self.set_layouts_applier(f.map(|f| Rc::new(move |_: &[String], s: &str| f(s)) as Applier))
+        self.set_layouts_applier(
+            f.map(|f| Rc::new(move |_: &[String], s: &str| f(s)) as LayoutsApplier),
+        )
     }
-    pub fn set_layouts_applier(&self, f: Option<Applier>) {
+    pub fn set_layouts_applier(&self, f: Option<LayoutsApplier>) {
+        self.install_layouts_applier(f.map(|f| {
+            Rc::new(move |list: &[String], active: &str, _: &str| f(list, active)) as Applier
+        }));
+    }
+    fn accepts(&self, f: &Applier, list: &[String], active: &str) -> bool {
+        let options = self.system_options.borrow().clone();
+        f(list, active, &options)
+    }
+    fn install_layouts_applier(&self, f: Option<Applier>) {
         self.applier.replace(f.clone());
         let Some(f) = f else { return };
-        if self.active.borrow().is_empty() && self.system.borrow().is_empty() {
+        if self.active.borrow().is_empty()
+            && self.system.borrow().is_empty()
+            && self.system_options.borrow().is_empty()
+        {
             return;
         }
         let old = self.layout();
         let current = self.layouts();
-        if f(&current, &old) {
+        if self.accepts(&f, &current, &old) {
             return;
         }
-        let saved = self.saved_layout();
-        if current.len() > 1 && f(std::slice::from_ref(&saved), &saved) {
-            self.layouts.replace(vec![saved]);
+        if current.len() > 1 && self.accepts(&f, std::slice::from_ref(&old), &old) {
+            self.active.replace(old.clone());
+            self.layouts.replace(vec![old.clone()]);
         } else {
-            let inherited = saved.is_empty();
             self.active.borrow_mut().clear();
             let sys = self.system.borrow().clone();
-            if inherited || (!sys.is_empty() && !f(std::slice::from_ref(&sys), &sys)) {
-                self.system.borrow_mut().clear()
+            if !sys.is_empty() && self.accepts(&f, &sys, &sys[0]) {
+                self.layouts.replace(sys);
+            } else {
+                self.system.borrow_mut().clear();
+                let fallback = vec!["us".into()];
+                if !self.accepts(&f, &fallback, "us") {
+                    self.system_options.borrow_mut().clear();
+                    self.accepts(&f, &fallback, "us");
+                }
+                self.layouts.replace(fallback);
             }
-            self.layouts.replace(vec![self.layout()]);
         }
         self.save_layouts();
         if self.layout() != old {
@@ -266,15 +346,18 @@ impl KeyboardSettings {
     }
     pub fn attach_seat_layouts(&self, seat: &Rc<Seat>) {
         let weak = Rc::downgrade(seat);
-        self.set_layouts_applier(Some(Rc::new(move |list, active| {
+        self.install_layouts_applier(Some(Rc::new(move |list, active, options| {
             weak.upgrade()
-                .is_some_and(|s| s.set_keyboard_layouts(list, active))
+                .is_some_and(|s| s.set_keyboard_layouts_with_options(list, active, options))
         })))
     }
     pub fn set_layout(&self, n: &str) -> bool {
         if n.is_empty() {
-            let system = effective("", &self.system.borrow());
-            return self.apply(vec![system], String::new());
+            let mut system = self.system.borrow().clone();
+            if system.is_empty() {
+                system.push("us".into());
+            }
+            return self.apply(system, String::new());
         }
         let list = self.layouts();
         if list.iter().any(|s| s == n) {
@@ -301,8 +384,11 @@ impl KeyboardSettings {
         if !valid(&v) {
             return false;
         }
-        if !f(&v, if active.is_empty() { &v[0] } else { &active }) {
-            if !active.is_empty() || self.system.borrow().is_empty() || !f(&["us".into()], "us") {
+        if !self.accepts(&f, &v, if active.is_empty() { &v[0] } else { &active }) {
+            if !active.is_empty()
+                || self.system.borrow().is_empty()
+                || !self.accepts(&f, &["us".into()], "us")
+            {
                 return false;
             }
             self.system.borrow_mut().clear();
@@ -323,7 +409,7 @@ impl KeyboardSettings {
         let v = self.layouts();
         let active = self.saved_layout();
         self.save(|s| {
-            if v.len() > 1 {
+            if v.len() > 1 && !active.is_empty() {
                 s.set_string_list("Keyboard/layouts", &v)
             } else {
                 s.remove("Keyboard/layouts")
@@ -340,7 +426,7 @@ impl KeyboardSettings {
         if v.len() < 2 {
             return false;
         }
-        let active = self.saved_layout();
+        let active = self.layout();
         let i = v
             .iter()
             .position(|s| s == &active)
@@ -354,7 +440,7 @@ impl KeyboardSettings {
         if *self.shortcut.borrow() != n {
             self.shortcut.replace(n.into());
             self.save(|s| {
-                if n == SWITCH {
+                if n == self.default_shortcut {
                     s.remove("Keyboard/layoutSwitchShortcut")
                 } else {
                     s.set_value("Keyboard/layoutSwitchShortcut", n)
@@ -433,15 +519,12 @@ impl KeyboardSettings {
         true
     }
 }
-fn effective(active: &str, sys: &str) -> String {
+fn effective(active: &str, sys: &[String]) -> String {
     if !active.is_empty() {
-        active
-    } else if !sys.is_empty() {
-        sys
+        active.to_string()
     } else {
-        "us"
+        sys.first().cloned().unwrap_or_else(|| "us".into())
     }
-    .to_string()
 }
 struct Wire {
     owner: LocalProxy<KeyboardSettings>,
