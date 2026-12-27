@@ -3,7 +3,10 @@
 //! Display-manager entry point for the native Lawn desktop. Never falls back
 //! to headless or acquires privilege. A ready-fd handshake precedes publishing
 //! the Wayland activation environment to the session's own D-Bus.
-use lawn_compositor::display::vrr_output_selection::VrrOutputSelection;
+use lawn_compositor::{
+    display::vrr_output_selection::VrrOutputSelection, xwayland::runtime_directory::PREFIX,
+};
+use lawn_toolkit::base::json::Value;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
@@ -17,6 +20,7 @@ use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
 const SOCKET: &str = "lawn-0";
+const XWAYLAND_READY_FILE: &str = "lawn-xwayland.json";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const DESKTOP: &str = "Lawn:Cutefish";
@@ -206,7 +210,7 @@ fn compositor_command(
             &ready_fd.to_string(),
             "--xwayland-ready-file",
         ])
-        .arg(runtime.join("lawn-xwayland.json"));
+        .arg(runtime.join(XWAYLAND_READY_FILE));
     command
 }
 
@@ -272,7 +276,7 @@ fn runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
             "XDG_RUNTIME_DIR must be a private 0700 directory owned by this user",
         ));
     }
-    for name in [SOCKET, "lawn-0.lock", "lawn-xwayland.json"] {
+    for name in [SOCKET, "lawn-0.lock", XWAYLAND_READY_FILE] {
         match fs::symlink_metadata(path.join(name)) {
             Ok(_) => {
                 return Err(io::Error::other(
@@ -285,6 +289,105 @@ fn runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
     }
     Ok(())
 }
+/// The compositor publishes its lazy X11 listener and private cookie file
+/// before sending the Wayland readiness byte. Only that exact local endpoint,
+/// not the launcher's inherited DISPLAY, is valid for activation.
+fn xwayland_endpoint(runtime: &Path, uid: u32) -> io::Result<Option<(String, PathBuf)>> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let fd = match open(
+        runtime.join(XWAYLAND_READY_FILE),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let file = fs::File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o600 {
+        return Err(io::Error::other("invalid Xwayland readiness file"));
+    }
+    // Bound the read even if another process changes the file after opening.
+    const MAX_BYTES: u64 = 4096;
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(io::Error::other("oversized Xwayland readiness file"));
+    }
+    let json =
+        Value::parse(&text).ok_or_else(|| io::Error::other("invalid Xwayland readiness JSON"))?;
+    let display = json["DISPLAY"].as_str("");
+    let number = display
+        .strip_prefix(':')
+        .and_then(|number| number.parse::<u16>().ok());
+    if number.is_none_or(|number| display != format!(":{number}")) {
+        return Err(io::Error::other("invalid local Xwayland display"));
+    }
+    let authority = PathBuf::from(json["XAUTHORITY"].as_str(""));
+    let directory = authority
+        .parent()
+        .filter(|parent| parent.parent() == Some(runtime))
+        .filter(|parent| {
+            parent
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    name.strip_prefix(PREFIX).is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                })
+        })
+        .filter(|_| authority.file_name() == Some(OsStr::new("Xauthority")))
+        .ok_or_else(|| io::Error::other("invalid Xwayland authority path"))?;
+    let parent = fs::symlink_metadata(directory)?;
+    let cookie = fs::symlink_metadata(&authority)?;
+    if !parent.is_dir()
+        || parent.uid() != uid
+        || parent.mode() & 0o777 != 0o700
+        || !cookie.is_file()
+        || cookie.uid() != uid
+        || cookie.mode() & 0o777 != 0o600
+    {
+        return Err(io::Error::other("nonprivate Xwayland authority"));
+    }
+    Ok(Some((display.to_owned(), authority)))
+}
+
+fn activation_command(
+    variables: &[(&'static str, OsString)],
+    runtime: &Path,
+    x11: Option<&(String, PathBuf)>,
+) -> Command {
+    let mut command = Command::new("/usr/bin/dbus-update-activation-environment");
+    // Don't overwrite user systemd's environment with PATH or other
+    // arbitrary inherited values. Only the actual desktop/display.
+    if runtime.join("systemd/private").exists() {
+        command.arg("--systemd");
+    }
+    command.args([
+        "WAYLAND_DISPLAY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+        "XDG_DATA_DIRS",
+        "DISPLAY",
+        "XAUTHORITY",
+    ]);
+    configure_child(&mut command, variables);
+    // dbus-update-activation-environment ignores unset variables. Replace
+    // a previous session's X11 values explicitly, using empty values when
+    // the optional frontend could not start.
+    command.env("DISPLAY", x11.map_or("", |(display, _)| display.as_str()));
+    command.env(
+        "XAUTHORITY",
+        x11.map_or(OsStr::new(""), |(_, authority)| authority.as_os_str()),
+    );
+    command
+}
+
 fn child_exit_status(status: ExitStatus) -> ExitCode {
     if let Some(code) = status.code() {
         ExitCode::from(code.clamp(0, 255) as u8)
@@ -452,21 +555,16 @@ mod supervisor {
             runtime: &Path,
             compositor: &mut Child,
         ) -> io::Result<()> {
-            let mut command = Command::new("/usr/bin/dbus-update-activation-environment");
-            // Don't overwrite user systemd's environment with PATH or other
-            // arbitrary inherited values. Only the actual desktop/display.
-            if runtime.join("systemd/private").exists() {
-                command.arg("--systemd");
-            }
-            command.args([
-                "WAYLAND_DISPLAY",
-                "XDG_CURRENT_DESKTOP",
-                "XDG_SESSION_TYPE",
-                "XDG_SESSION_DESKTOP",
-                "DESKTOP_SESSION",
-                "XDG_DATA_DIRS",
-            ]);
-            configure_child(&mut command, variables);
+            let x11 = match xwayland_endpoint(runtime, uid()) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    // Xwayland is optional. Do not block Wayland startup or
+                    // carry inherited/invalid X11 authority to activated apps.
+                    eprintln!("lawn-session: cannot use Xwayland activation endpoint: {error}");
+                    None
+                }
+            };
+            let mut command = activation_command(variables, runtime, x11.as_ref());
             self.watch_child(&mut command, None);
             let mut update = command.spawn()?;
             let deadline = Instant::now() + ACTIVATION_TIMEOUT;
@@ -968,6 +1066,89 @@ mod tests {
             "/usr/share/lawn-compositor:/opt/share:/usr/share:/usr/local/share"
         );
     }
+    #[test]
+    fn activation_uses_published_lazy_xwayland_endpoint_or_empty_values() {
+        use lawn_compositor::xwayland::{launch::write_readiness, xwayland_server::SessionFiles};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+        let runtime =
+            std::env::temp_dir().join(format!("lawn-session-activation-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        let _cleanup = Cleanup(runtime.clone());
+        let ready = runtime.join(XWAYLAND_READY_FILE);
+        let uid = supervisor::uid();
+        assert!(xwayland_endpoint(&runtime, uid).unwrap().is_none());
+
+        // Exercise the compositor's actual private X11 readiness writer and
+        // authentication owner, without acquiring a graphical seat.
+        let files = SessionFiles::create(&runtime).unwrap();
+        let authority = files.authority().to_str().unwrap();
+        write_readiness(&ready, ":12", authority).unwrap();
+        let endpoint = xwayland_endpoint(&runtime, uid).unwrap().unwrap();
+        assert_eq!(endpoint, (":12".to_owned(), files.authority().to_owned()));
+
+        let variables = session_environment(
+            Path::new("/usr/lib/lawn-compositor/bin"),
+            Path::new("/usr/share/lawn-compositor"),
+            None,
+            None,
+        )
+        .unwrap();
+        let command = activation_command(&variables, &runtime, Some(&endpoint));
+        for key in ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"] {
+            assert!(command.get_args().any(|arg| arg == key));
+        }
+        assert!(
+            command.get_envs().any(|(key, value)| {
+                key == "WAYLAND_DISPLAY" && value == Some(OsStr::new(SOCKET))
+            })
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| { key == "DISPLAY" && value == Some(OsStr::new(":12")) })
+        );
+        assert!(command.get_envs().any(|(key, value)| {
+            key == "XAUTHORITY" && value == Some(files.authority().as_os_str())
+        }));
+
+        // Never admit remote displays, a cookie outside the private session
+        // directory, a symbolic link or a non-private readiness file.
+        write_readiness(&ready, "other-host:0", authority).unwrap();
+        assert!(xwayland_endpoint(&runtime, uid).is_err());
+        write_readiness(&ready, ":12", "/tmp/Xauthority").unwrap();
+        assert!(xwayland_endpoint(&runtime, uid).is_err());
+        write_readiness(&ready, ":12", authority).unwrap();
+        fs::set_permissions(&ready, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(xwayland_endpoint(&runtime, uid).is_err());
+        fs::remove_file(&ready).unwrap();
+        symlink(files.authority(), &ready).unwrap();
+        assert!(xwayland_endpoint(&runtime, uid).is_err());
+        fs::remove_file(&ready).unwrap();
+        write_readiness(&ready, ":12", authority).unwrap();
+        drop(files);
+        assert!(xwayland_endpoint(&runtime, uid).is_err());
+        fs::remove_file(&ready).unwrap();
+
+        // Unavailable/withdrawn X11 never preserves the previous session's
+        // credentials in D-Bus activation (unset variables would be ignored).
+        assert!(xwayland_endpoint(&runtime, uid).unwrap().is_none());
+        let command = activation_command(&variables, &runtime, None);
+        for name in ["DISPLAY", "XAUTHORITY"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| { key == name && value == Some(OsStr::new("")) })
+            );
+        }
+    }
+
     #[test]
     fn runtime_path_refuses_relative_nonprivate_and_existing_socket() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
