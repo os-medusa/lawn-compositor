@@ -40,7 +40,7 @@ pub(super) fn display_around(displays: &[LogicalDisplay], rect: Rect) -> Option<
     }
     selected
 }
-fn successor_of<'a>(
+pub(super) fn successor_of<'a>(
     displays: &'a [LogicalDisplay],
     previous: &LogicalDisplay,
 ) -> Option<&'a LogicalDisplay> {

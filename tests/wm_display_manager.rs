@@ -181,3 +181,101 @@ fn source_multi_output_work_areas_and_windows_follow_display_identity() {
     assert_eq!(manager.output_bounds(), Rect::new(0, 0, 960, 540));
     assert_eq!(manager.output_areas().len(), 1);
 }
+
+#[test]
+fn remembered_window_placement_follows_the_monitor_not_its_old_coordinates() {
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(3840, 1080));
+    let compositor =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    let input = InputManager::new(seat.clone(), compositor.clone(), main.event_loop().clone());
+    let manager = WindowManager::new(compositor.clone(), main.event_loop().clone(), Some(seat));
+    let display = Rc::new(DisplayManager::default());
+    let backend = HeadlessBackend::new(compositor.clone(), main.event_loop(), 2);
+    let mut primary = Output::default();
+    let extra = backend.create_outputs(&mut primary);
+    let mut models = vec![primary];
+    models.extend(extra);
+    models[1].position = Point::new(1920, 0);
+    let left = Rect::new(0, 0, 1920, 1080);
+    let right = Rect::new(1920, 0, 1920, 1080);
+    let open = |tree: &mut lawn_compositor::compositor::sub_surface::SurfaceHierarchy,
+                restore_id: &str,
+                output: Rect| {
+        let surface = tree.create_surface();
+        tree.surface_mut(surface)
+            .unwrap()
+            .set_restore_id(restore_id.into());
+        manager
+            .create_window(
+                tree,
+                Some(surface),
+                WindowInit {
+                    application_id: "placement-test".into(),
+                    requested_size: Size::new(300, 200),
+                    position_managed: true,
+                    output,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    compositor
+        .mutate(|tree| {
+            manager.set_display_manager(tree, Some(&display));
+            manager.set_output_bounds(tree, Rect::new(0, 0, 3840, 1080));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "wm-remember-display",
+                &[],
+                tree,
+                &input
+            ));
+            for restore_id in ["swap", "disconnected"] {
+                let window = open(tree, restore_id, right);
+                window.set_bounds(tree, Rect::new(2100, 100, 300, 200));
+                manager.destroy_window(tree, &window);
+            }
+        })
+        .unwrap();
+
+    // Swap two same-size outputs. The old geometry is now taken by another
+    // monitor. Reopening must find the original connector and translate.
+    let mut applied = display.applied().unwrap();
+    let original = applied.logical_displays[1].id.clone();
+    applied.revision += 1;
+    applied.logical_displays[0].bounds = right;
+    applied.logical_displays[0].work_area = right;
+    applied.logical_displays[1].bounds = left;
+    applied.logical_displays[1].work_area = left;
+    applied.placements[0].edge = lawn_compositor::display::display_types::LayoutEdge::Left;
+    assert!(display.install_applied(applied, None));
+    compositor
+        .mutate(|tree| {
+            let window = open(tree, "swap", right);
+            assert_eq!(window.bounds(), Rect::new(180, 100, 300, 200));
+            manager.destroy_window(tree, &window);
+        })
+        .unwrap();
+
+    // Remove the original connector but keep its old coordinates occupied.
+    // The record must not override ordinary placement on the remaining output.
+    let mut applied = display.applied().unwrap();
+    applied.revision += 1;
+    applied.logical_displays.retain(|l| l.id != original);
+    applied.placements.clear();
+    assert!(display.install_applied(applied, None));
+    compositor
+        .mutate(|tree| {
+            let baseline = open(tree, "unremembered", right);
+            let expected = baseline.bounds();
+            manager.destroy_window(tree, &baseline);
+            let window = open(tree, "disconnected", right);
+            assert_eq!(window.bounds(), expected);
+            assert_ne!(window.bounds(), Rect::new(2100, 100, 300, 200));
+        })
+        .unwrap();
+}

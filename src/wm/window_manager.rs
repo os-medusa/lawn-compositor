@@ -122,10 +122,13 @@ impl Default for WindowInit {
         }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RememberedPlacement {
     bounds: Rect,
     output: Rect,
+    // Keep the same logical/physical identity used to relocate live windows.
+    // Screen coordinates can be reused by an unrelated display.
+    logical_output: Option<LogicalDisplay>,
 }
 pub struct WindowManager {
     this: Weak<Self>,
@@ -1499,11 +1502,13 @@ impl WindowManager {
         } else {
             return;
         };
+        let output = self.output_bounds_for(w);
         self.remembered.borrow_mut().insert(
             (app, surface.restore_id().into()),
             RememberedPlacement {
                 bounds,
-                output: self.output_bounds_for(w),
+                output,
+                logical_output: self.logical_for_output(output),
             },
         );
     }
@@ -1518,15 +1523,31 @@ impl WindowManager {
             .remembered
             .borrow()
             .get(&(w.application_id(), surface.restore_id().into()))
-            .copied()
+            .cloned()
         else {
             return false;
         };
-        let work = self.placement_work_area_for_output(record.output);
+        let output = if let Some(previous) = &record.logical_output {
+            let Some(applied) = self.display_manager().and_then(|display| display.applied()) else {
+                return false;
+            };
+            let Some(successor) =
+                super::display_follow::successor_of(&applied.logical_displays, previous)
+            else {
+                // A missing monitor is not the monitor at its old coordinates.
+                // Let normal placement pick an available output for now.
+                return false;
+            };
+            successor.bounds
+        } else {
+            record.output
+        };
+        let work = self.placement_work_area_for_output(output);
         if work.is_empty() {
             return false;
         }
-        bounds.move_top_left(record.bounds.top_left());
+        let offset = record.bounds.top_left() - record.output.top_left();
+        bounds.move_top_left(output.top_left() + offset);
         if surface.resize_anchor() == ResizeAnchor::Center {
             *bounds = bounds.translated(
                 (record.bounds.width() - bounds.width()) / 2,
