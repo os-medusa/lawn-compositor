@@ -236,7 +236,7 @@ fn native_opaque_subsurface_preserves_parent_rounded_edges() {
                 144 * 4,
                 PixelFormat::Rgba8888,
             )
-            .unwrap(),
+            .unwrap() as Box<dyn Texture>,
     );
     let child_texture: Rc<dyn Texture> = Rc::from(
         f.renderer
@@ -247,7 +247,7 @@ fn native_opaque_subsurface_preserves_parent_rounded_edges() {
                 72 * 4,
                 PixelFormat::Rgba8888,
             )
-            .unwrap(),
+            .unwrap() as Box<dyn Texture>,
     );
     SurfaceNode::set_texture(
         &parent,
