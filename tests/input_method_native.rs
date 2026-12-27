@@ -665,6 +665,8 @@ enum TypistAction {
     Paste,
     Blocked,
     Hold,
+    Control(bool),
+    Meta(bool),
     Destroy,
     Exit,
 }
@@ -742,6 +744,12 @@ fn native_virtual_typist_visibility_key_convention_restriction_and_release() {
                     keyboard.key(0, ev::KEY_A, 0);
                 }
                 TypistAction::Hold => keyboard.key(0, ev::KEY_LEFTSHIFT, 1),
+                TypistAction::Control(pressed) => {
+                    keyboard.key(0, ev::KEY_LEFTCTRL, u32::from(pressed))
+                }
+                TypistAction::Meta(pressed) => {
+                    keyboard.key(0, ev::KEY_LEFTMETA, u32::from(pressed))
+                }
                 TypistAction::Destroy => keyboard.destroy(),
                 TypistAction::Exit => break,
             }
@@ -769,16 +777,48 @@ fn native_virtual_typist_visibility_key_convention_restriction_and_release() {
     type_action(TypistAction::Blocked);
     assert_eq!(app_action(AppCommand::Sync).keys, original);
     seat.set_session_gate(None);
+
+    // Changing the convention while a virtual modifier is pressed must
+    // release the same translator key, not its newly remapped counterpart.
+    use lawn_compositor::input::types::ShortcutConvention;
+    seat.set_shortcut_convention(ShortcutConvention::Pc);
+    type_action(TypistAction::Control(true));
+    assert_eq!(
+        app_action(AppCommand::Sync).keys.last(),
+        Some(&(ev::KEY_LEFTCTRL, true))
+    );
+    seat.set_shortcut_convention(ShortcutConvention::Command);
+    type_action(TypistAction::Control(false));
+    assert_eq!(
+        app_action(AppCommand::Sync).keys.last(),
+        Some(&(ev::KEY_LEFTCTRL, false))
+    );
+    assert!(seat.client_pressed_keys().is_empty());
+
+    // Two original keys can share a mapped code across a convention
+    // change. It must stay down until the last virtual key is released.
+    seat.set_shortcut_convention(ShortcutConvention::Pc);
+    type_action(TypistAction::Control(true));
+    let held = app_action(AppCommand::Sync).keys;
+    assert_eq!(held.last(), Some(&(ev::KEY_LEFTCTRL, true)));
+    seat.set_shortcut_convention(ShortcutConvention::Command);
+    type_action(TypistAction::Meta(true));
+    type_action(TypistAction::Control(false));
+    assert_eq!(app_action(AppCommand::Sync).keys, held);
+    assert!(seat.client_pressed_keys().contains_key(&ev::KEY_LEFTCTRL));
+
     type_action(TypistAction::Hold);
     assert_eq!(
         app_action(AppCommand::Sync).keys.last(),
         Some(&(ev::KEY_LEFTSHIFT, true))
     );
+    // Destroying the keyboard after another convention change releases
+    // both the regular modifier and the original mapped code.
+    seat.set_shortcut_convention(ShortcutConvention::Pc);
     type_action(TypistAction::Destroy);
-    assert_eq!(
-        app_action(AppCommand::Sync).keys.last(),
-        Some(&(ev::KEY_LEFTSHIFT, false))
-    );
+    let released = app_action(AppCommand::Sync).keys;
+    assert!(released.ends_with(&[(ev::KEY_LEFTSHIFT, false), (ev::KEY_LEFTCTRL, false)]));
+    assert!(seat.client_pressed_keys().is_empty());
     tt.send(TypistAction::Exit).unwrap();
     at.send(AppCommand::Exit).unwrap();
     typist_thread.join().unwrap();

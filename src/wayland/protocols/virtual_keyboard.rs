@@ -7,7 +7,7 @@ use crate::input::{
     types::{ShortcutConvention, Timestamp},
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     os::fd::OwnedFd,
 };
 use wayland_server::protocol::wl_keyboard;
@@ -15,7 +15,7 @@ pub(super) struct VirtualKeyboard {
     keymap: bool,
     matches_seat_keymap: bool,
     typist: bool,
-    pressed: BTreeSet<u32>,
+    pressed: BTreeMap<u32, u32>,
 }
 impl VirtualKeyboard {
     pub fn new(typist: bool) -> Self {
@@ -23,7 +23,7 @@ impl VirtualKeyboard {
             keymap: false,
             matches_seat_keymap: false,
             typist,
-            pressed: BTreeSet::new(),
+            pressed: BTreeMap::new(),
         }
     }
     pub fn has_keymap(&self) -> bool {
@@ -74,23 +74,37 @@ impl VirtualKeyboard {
         true
     }
     pub fn type_key(&mut self, seat: &Seat, timestamp: Timestamp, key: u32, pressed: bool) {
-        if if pressed {
-            !self.pressed.insert(key)
-        } else {
-            !self.pressed.remove(&key)
-        } {
-            return;
-        }
-        let key = if seat.shortcut_convention() == ShortcutConvention::Command {
-            match key {
-                evdev_codes::KEY_LEFTCTRL => evdev_codes::KEY_LEFTMETA,
-                evdev_codes::KEY_RIGHTCTRL => evdev_codes::KEY_RIGHTMETA,
-                evdev_codes::KEY_LEFTMETA => evdev_codes::KEY_LEFTCTRL,
-                evdev_codes::KEY_RIGHTMETA => evdev_codes::KEY_RIGHTCTRL,
-                _ => key,
+        let key = if pressed {
+            if self.pressed.contains_key(&key) {
+                return;
             }
+            let mapped = if seat.shortcut_convention() == ShortcutConvention::Command {
+                match key {
+                    evdev_codes::KEY_LEFTCTRL => evdev_codes::KEY_LEFTMETA,
+                    evdev_codes::KEY_RIGHTCTRL => evdev_codes::KEY_RIGHTMETA,
+                    evdev_codes::KEY_LEFTMETA => evdev_codes::KEY_LEFTCTRL,
+                    evdev_codes::KEY_RIGHTMETA => evdev_codes::KEY_RIGHTCTRL,
+                    _ => key,
+                }
+            } else {
+                key
+            };
+            let already_held = self.pressed.values().any(|&code| code == mapped);
+            self.pressed.insert(key, mapped);
+            if already_held {
+                return;
+            }
+            mapped
         } else {
-            key
+            // Release the key that actually entered the translator, even if
+            // the shortcut convention changed while the client held it.
+            let Some(mapped) = self.pressed.remove(&key) else {
+                return;
+            };
+            if self.pressed.values().any(|&code| code == mapped) {
+                return;
+            }
+            mapped
         };
         seat.dispatch_key(timestamp, key, pressed);
     }
@@ -98,7 +112,7 @@ impl VirtualKeyboard {
         if seat.was_shutdown() {
             return;
         }
-        for key in self.pressed.clone() {
+        for key in self.pressed.keys().copied().collect::<Vec<_>>() {
             self.type_key(seat, timestamp, key, false);
         }
     }
