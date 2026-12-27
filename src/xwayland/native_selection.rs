@@ -358,6 +358,9 @@ impl SelectionBridge {
                 if e.owner == x11rb::NONE {
                     self.owner.owner_gone(&ctl);
                 } else {
+                    // The foreign owner has replaced our export. Do not serve
+                    // old MIME targets while its TARGETS reply is pending.
+                    r.exports.targets.borrow_mut().clear();
                     let _ = r.requests.discover(e.selection_timestamp);
                 }
                 Ok(true)

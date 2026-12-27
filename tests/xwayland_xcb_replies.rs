@@ -1535,6 +1535,167 @@ fn native_manager_rejects_failed_conversion_and_password_hints() {
 }
 
 #[test]
+fn external_x_owner_invalidates_old_export_before_targets_reply() {
+    use lawn_compositor::{
+        clipboard::{selection::SelectionController, stored_source::StoredSource},
+        xwayland::{
+            native_selection::SelectionBridge,
+            selection_bridge::{ATOM_NAMES, Atoms, Kind},
+        },
+    };
+    use lawn_toolkit::base::event_loop::EventLoop;
+    use x11rb::protocol::xfixes;
+
+    let atoms = Atoms::from_replies([101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
+    let primary = u32::from(AtomEnum::PRIMARY);
+    let (app, mut peer) = UnixStream::pair().unwrap();
+    let (done, wait) = mpsc::channel();
+    let (close, keep) = mpsc::channel();
+    let server = thread::spawn(move || {
+        begin(&mut peer);
+        let mut seq = 0u16;
+        let mut window = 0;
+        let word = |b: &[u8], i: usize| u32::from_ne_bytes(b[i..i + 4].try_into().unwrap());
+        let short = |b: &[u8], i: usize| u16::from_ne_bytes(b[i..i + 2].try_into().unwrap());
+        let msg = |p: &mut UnixStream, mut b: Vec<u8>| {
+            b.resize(b.len().max(32).next_multiple_of(4), 0);
+            p.write_all(&b).unwrap();
+        };
+        loop {
+            let mut h = [0; 4];
+            peer.read_exact(&mut h).unwrap();
+            seq += 1;
+            let mut r = vec![0; short(&h, 2) as usize * 4];
+            r[..4].copy_from_slice(&h);
+            peer.read_exact(&mut r[4..]).unwrap();
+            match h[0] {
+                QUERY_EXTENSION_REQUEST => {
+                    let yes = &r[8..8 + short(&r, 4) as usize] == b"XFIXES";
+                    msg(
+                        &mut peer,
+                        QueryExtensionReply {
+                            sequence: seq,
+                            length: 0,
+                            present: yes,
+                            major_opcode: if yes { 150 } else { 0 },
+                            first_event: if yes { 84 } else { 0 },
+                            first_error: 0,
+                        }
+                        .serialize()
+                        .to_vec(),
+                    );
+                }
+                INTERN_ATOM_REQUEST => {
+                    let name = &r[8..8 + short(&r, 4) as usize];
+                    let atom = if name == b"application/old" {
+                        400
+                    } else {
+                        101 + ATOM_NAMES.iter().position(|n| *n == name).unwrap() as u32
+                    };
+                    msg(
+                        &mut peer,
+                        InternAtomReply {
+                            sequence: seq,
+                            length: 0,
+                            atom,
+                        }
+                        .serialize()
+                        .to_vec(),
+                    );
+                }
+                GET_INPUT_FOCUS_REQUEST => msg(&mut peer, reply(seq, 1)),
+                CREATE_WINDOW_REQUEST => {
+                    if window == 0 {
+                        window = word(&r, 4);
+                    }
+                }
+                150 => assert_eq!(word(&r, 8), primary),
+                SET_SELECTION_OWNER_REQUEST => {
+                    assert_eq!((word(&r, 4), word(&r, 8)), (window, primary));
+                    msg(
+                        &mut peer,
+                        xfixes::SelectionNotifyEvent {
+                            response_type: 84,
+                            subtype: xfixes::SelectionEvent::SET_SELECTION_OWNER,
+                            sequence: seq,
+                            window,
+                            owner: 410,
+                            selection: primary,
+                            timestamp: 211,
+                            selection_timestamp: 211,
+                        }
+                        .serialize()
+                        .to_vec(),
+                    );
+                }
+                CONVERT_SELECTION_REQUEST => {
+                    assert_eq!((word(&r, 8), word(&r, 12)), (primary, atoms.targets));
+                    // Hold the new owner's TARGETS reply. The old controller
+                    // source has not been replaced yet, but its native export
+                    // must no longer expose application/old.
+                    msg(
+                        &mut peer,
+                        SelectionRequestEvent {
+                            response_type: SELECTION_REQUEST_EVENT,
+                            sequence: seq,
+                            time: 211,
+                            owner: window,
+                            requestor: 411,
+                            selection: primary,
+                            target: 400,
+                            property: 401,
+                        }
+                        .serialize()
+                        .to_vec(),
+                    );
+                }
+                SEND_EVENT_REQUEST => {
+                    assert_eq!(r[12], SELECTION_NOTIFY_EVENT);
+                    assert_eq!((word(&r, 28), word(&r, 32)), (400, 0));
+                    done.send(()).unwrap();
+                    break;
+                }
+                other => panic!("old native export was not retired: X request {other}"),
+            }
+        }
+        keep.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let pump = Rc::new(NativeConnection::connect(app).unwrap().into_pump());
+    let ev = EventLoop::new().unwrap();
+    let ctl = SelectionController::new();
+    let stored = StoredSource::new();
+    let source = stored.data_source();
+    source.offer(b"application/old");
+    assert!(ctl.set_source(Some(source.clone())));
+    let bridge = SelectionBridge::new(pump.clone(), ev.clone(), 1, Kind::Primary, &ctl);
+    let routed = bridge.clone();
+    let _driver = lawn_compositor::xwayland::xwm_loop::XwmLoop::attach(
+        pump.clone(),
+        ev.clone(),
+        move |e| routed.event(e).map(|_| ()),
+        || {},
+        |err| panic!("unexpected private connection failure: {err}"),
+    )
+    .unwrap();
+    bridge.start().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match wait.try_recv() {
+            Ok(()) => break,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("X owner failed"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        ev.dispatch().unwrap();
+        pump.connection().flush().unwrap();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert!(Rc::ptr_eq(&ctl.source().unwrap(), &source));
+    close.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn lock_then_unlock_requeries_actual_x_owner_without_reexporting_old_proxy() {
     primary_import_lifecycle(false);
 }
