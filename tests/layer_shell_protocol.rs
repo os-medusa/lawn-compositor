@@ -656,6 +656,7 @@ fn overview_hidden_edge_layer_does_not_occlude_adjacent_output_input() {
         name: format!("Overview-{}", r.x()),
         model: format!("Overview-{}", r.x()),
         position: r.top_left(),
+        physical_size_mm: Size::new(265, 212),
         pixel_size: r.size(),
         logical_extent: r.size(),
         refresh_milli_hz: 60000,
