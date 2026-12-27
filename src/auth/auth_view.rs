@@ -40,9 +40,7 @@ pub struct AuthenticationLook {
     pub password_collapsed: bool,
     pub reader_animated: bool,
 }
-/// Pattern/value pair for Toolkit's native ICU formatter. The current base
-/// build omits Toolkit's native-locale feature; don't approximate localized
-/// names with hardcoded English.
+/// Pattern/value pair for Toolkit's native ICU formatter.
 pub struct ClockTick {
     pub date: CalendarDate,
     pub date_pattern: &'static str,

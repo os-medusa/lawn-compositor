@@ -8,7 +8,7 @@ use super::{
     auth_controller::AccountSource,
     login_sessions::{self, LoginSession},
 };
-use lawn_toolkit::base::settings::Settings;
+use lawn_toolkit::base::{locale::RegionalPreferences, settings::Settings};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -129,6 +129,9 @@ impl AccountSource for LoginAccounts {
     fn remembered_session(&self, user: &str) -> String {
         login_sessions::last_login_session(&Settings::new(&self.paths.state), user)
     }
+    fn clock_format(&self, user: &str) -> Option<bool> {
+        RegionalPreferences::read(self.login_background_file(user)?).twenty_four_hour
+    }
     fn display_name(&self, user: &str) -> String {
         self.entry(user)
             .map(|e| {
@@ -200,7 +203,7 @@ mod tests {
         .unwrap();
         fs::write(
             paths.backgrounds.join("alice.conf"),
-            "[Keyboard]\nlayout=de\n[Language]\nLANG=de_DE.UTF-8",
+            "[Keyboard]\nlayout=de\n[Language]\nLANG=de_DE.UTF-8\n[Region]\ntwentyFourHour=false",
         )
         .unwrap();
         let records = vec![
@@ -231,6 +234,9 @@ mod tests {
         );
         assert_eq!(a.login_keyboard_layout("alice").as_deref(), Some("de"));
         assert!(a.login_background_file("../outside").is_none());
+        assert_eq!(a.clock_format("alice"), Some(false));
+        assert_eq!(a.clock_format("missing"), None);
+        assert_eq!(a.clock_format("../outside"), None);
         fs::write(d.0.join("home/.face.icon"), "fallback").unwrap();
         assert!(a.icon("alice").0.ends_with(".face.icon"));
         fs::write(d.0.join("home/.face"), "image").unwrap();

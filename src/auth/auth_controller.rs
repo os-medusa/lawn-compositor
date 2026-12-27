@@ -43,6 +43,9 @@ pub trait AccountSource {
     fn users(&self) -> Vec<String>;
     fn sessions(&self) -> Vec<LoginSession>;
     fn remembered_session(&self, user: &str) -> String;
+    fn clock_format(&self, _user: &str) -> Option<bool> {
+        None
+    }
     fn display_name(&self, user: &str) -> String;
     /// Path plus a file-identity stamp (the same filename may be overwritten).
     fn icon(&self, user: &str) -> (String, String);

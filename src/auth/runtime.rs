@@ -42,6 +42,7 @@ use lawn_toolkit::base::{
     event_loop::EventLoop,
     geometry::{Point, PointF, Rect},
     i18n::tr,
+    locale::{DateTime, Locale},
     signal::Subscription,
     timer::Timer,
 };
@@ -149,6 +150,9 @@ pub struct AuthRuntime {
     generation: Cell<u64>,
     repeat_timer: Rc<Timer>,
     repeat_key: Cell<Option<RepeatKey>>,
+    clock_timer: Rc<Timer>,
+    clock_format: Cell<Option<bool>>,
+    clock_labels: RefCell<Option<(String, String)>>,
     cycle: RefCell<Option<Cycle>>,
     editor: RefCell<Editor>,
     compose: RefCell<Option<xkb::compose::State>>,
@@ -330,6 +334,8 @@ impl AuthRuntime {
         }
         let timer = Timer::new(ev);
         timer.set_single_shot(true);
+        let clock_timer = Timer::new(ev);
+        clock_timer.set_single_shot(true);
         let this = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             ev: ev.clone(),
@@ -347,6 +353,9 @@ impl AuthRuntime {
             generation: Cell::new(0),
             repeat_timer: timer.clone(),
             repeat_key: Cell::new(None),
+            clock_timer: clock_timer.clone(),
+            clock_format: Cell::new(None),
+            clock_labels: RefCell::default(),
             cycle: RefCell::default(),
             editor: RefCell::default(),
             compose: RefCell::new(compose_state()),
@@ -361,6 +370,12 @@ impl AuthRuntime {
         timer.on_timeout(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.repeat_timeout();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        clock_timer.on_timeout(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_clock();
             }
         });
         let input: Rc<dyn EventSink> = this.clone();
@@ -378,6 +393,7 @@ impl AuthRuntime {
             return;
         }
         self.clear_editor();
+        self.stop_clock();
         self.user_text.borrow_mut().clear();
         self.cycle.take();
         self.clear_panels();
@@ -463,11 +479,73 @@ impl AuthRuntime {
             child.with(NodeView::notify_changed);
         }
     }
+    fn stop_clock(&self) {
+        self.clock_timer.stop();
+        self.clock_labels.take();
+    }
+    fn update_clock_format(&self, controller: &AuthController) {
+        // Like the source greeter, honor the selected account's saved format,
+        // never using a typed username as a pathname.
+        let format = if self.mode == Mode::Login && !controller.types_user_name() {
+            self.accounts.clock_format(&controller.user_name())
+        } else {
+            None
+        };
+        self.clock_format.set(format);
+    }
+    fn refresh_clock(&self) {
+        // Resample CLOCK_REALTIME, not elapsed monotonic timer time. Suspend
+        // can span days and localtime also accounts for timezone/DST changes.
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
+        let mut local = DateTime::from_seconds_since_epoch(now.tv_sec);
+        local.time.millisecond = (now.tv_nsec / 1_000_000) as i32;
+        self.refresh_clock_at(local);
+    }
+    fn refresh_clock_at(&self, local: DateTime) {
+        if self.stopped.get()
+            || !self.session.is_blocked()
+            || self.session.is_sleeping()
+            || !self.session.seat_active()
+        {
+            self.stop_clock();
+            return;
+        }
+        let locale = Locale::system();
+        let tick = {
+            let cycle = self.cycle.borrow();
+            let Some(cycle) = cycle.as_ref() else {
+                self.stop_clock();
+                return;
+            };
+            cycle.screen.tick(
+                local.date,
+                local.time,
+                self.clock_format.get(),
+                locale.uses_twenty_four_hour_time(),
+            )
+        };
+        let labels = (
+            locale.format_date_pattern(tick.date, tick.date_pattern),
+            locale.format_time_pattern(tick.time, tick.time_pattern),
+        );
+        if self.clock_labels.borrow().as_ref() != Some(&labels) {
+            self.clock_labels.replace(Some(labels));
+            self.dirty();
+        }
+        // A single wake just beyond the next wall-clock minute, never
+        // continuous rendering. A session resume independently rearms it.
+        if let Some(delay) = tick.next_tick {
+            let _ = self.clock_timer.start_with(delay);
+        } else {
+            self.stop_clock();
+        }
+    }
     fn controller(&self) -> Option<Rc<AuthController>> {
         self.cycle.borrow().as_ref().map(|c| c.controller.clone())
     }
     fn begin_cycle(&self) {
         self.clear_editor();
+        self.stop_clock();
         self.user_text.borrow_mut().clear();
         self.cycle.take();
         let generation = self
@@ -496,6 +574,8 @@ impl AuthRuntime {
             _subscription: subscription,
         }));
         self.rebuild_panels();
+        self.update_clock_format(&controller);
+        self.refresh_clock();
         controller.set_sleeping(self.session.is_sleeping() || !self.session.seat_active());
         // Do not offer credentials until a physical lock is acknowledged.
         if self.mode == Mode::Login || self.session.state() == SessionState::Locked {
@@ -537,6 +617,14 @@ impl AuthRuntime {
             // A new prompt/identity must itself be visible before we accept
             // credentials for it, even if an earlier greeter frame was shown.
             self.session.invalidate_auth_ui();
+        }
+        if event == Event::UserChanged {
+            if let Some(controller) = self.controller() {
+                self.update_clock_format(&controller);
+            }
+            self.refresh_clock();
+        } else if event == Event::SystemWoke {
+            self.refresh_clock();
         }
         self.dirty();
         if event != Event::AuthenticationSucceeded {
@@ -853,6 +941,7 @@ impl SessionObserver for AuthRuntime {
             }
             SessionState::Active | SessionState::Unlocking => {
                 self.clear_editor();
+                self.stop_clock();
                 self.user_text.borrow_mut().clear();
                 self.cycle.take();
                 self.clear_panels();
@@ -869,6 +958,7 @@ impl SessionObserver for AuthRuntime {
         if let Some(c) = self.controller() {
             c.set_sleeping(sleeping || !self.session.seat_active());
         }
+        self.refresh_clock();
         self.dirty();
     }
     fn on_session_seat_active_changed(&self, active: bool) {
@@ -890,6 +980,7 @@ impl SessionObserver for AuthRuntime {
         } else if let Some(c) = self.controller() {
             c.set_sleeping(!active || self.session.is_sleeping());
         }
+        self.refresh_clock();
         self.dirty();
     }
     fn on_auth_ui_presentation_changed(&self, presented: bool) {
@@ -1006,6 +1097,23 @@ struct PanelLayout {
     status: Rect,
 }
 impl PanelLayout {
+    fn clock_rects(&self, bounds: Rect) -> Option<(Rect, Rect)> {
+        // Preserve the trusted credential panel's geometry. On usual
+        // displays the clock begins at y=56 as in AuthScreen::layout;
+        // shorter outputs use only the space above the panel.
+        let space = self.panel.y() - bounds.y() - 8;
+        if space < 44 {
+            return None;
+        }
+        let date_height = 28;
+        let offset = (space - date_height - 112).clamp(0, 56);
+        let y = bounds.y() + offset;
+        let time_height = (space - offset - date_height).min(112);
+        Some((
+            Rect::new(bounds.x(), y, bounds.width(), date_height),
+            Rect::new(bounds.x(), y + date_height, bounds.width(), time_height),
+        ))
+    }
     fn new(bounds: Rect) -> Self {
         let w = bounds.width().min(460).max(1);
         let h = bounds.height().min(328).max(1);
@@ -1119,6 +1227,13 @@ impl NodeBehavior for PanelNode {
         let layout = PanelLayout::new(bounds);
         let white = color(1., 1., 1., 1.);
         let subdued = color(0.78, 0.81, 0.85, 1.);
+        if let Some((date, time)) = owner.clock_labels.borrow().as_ref()
+            && let Some((date_rect, time_rect)) = layout.clock_rects(bounds)
+        {
+            // Decoration only: never use the clock as credential UI proof.
+            text(r, &owner.text, date, date_rect, 20, white);
+            text(r, &owner.text, time, time_rect, 84, white);
+        }
         // Solid trusted panel over the shield; no client texture or input
         // method content participates in authentication.
         r.fill_rect(layout.panel, color(0.062, 0.078, 0.105, 0.98));
@@ -1417,6 +1532,7 @@ mod tests {
         assert_eq!(f.owner.editor.borrow().len, 0);
         old.events.emit(BackendEvent::Succeeded);
         assert_eq!(f.session.state(), SessionState::Unlocking);
+        assert!(!f.owner.clock_timer.is_active());
         f.acknowledge_shield();
         assert_eq!(f.session.state(), SessionState::Active);
         assert!(f.session.request_lock());
@@ -1429,6 +1545,76 @@ mod tests {
         assert!(current.correct.get());
         current.events.emit(BackendEvent::Succeeded);
         assert_eq!(f.session.state(), SessionState::Unlocking);
+    }
+    #[test]
+    fn clock_restarts_at_wall_time_after_sleep_without_opening_auth_gate() {
+        use lawn_toolkit::base::locale::{CalendarDate, ClockTime};
+
+        let f = Fixture::new(Mode::Lock);
+        assert!(!f.owner.clock_timer.is_active());
+        assert!(f.session.request_lock());
+        f.acknowledge_shield();
+        assert!(f.owner.clock_timer.is_active());
+        assert!(f.owner.clock_timer.is_single_shot());
+
+        let date = CalendarDate {
+            year: 2001,
+            month: 1,
+            day: 1,
+        };
+        let time = ClockTime {
+            hour: 23,
+            minute: 59,
+            second: 59,
+            millisecond: 900,
+        };
+        f.owner.clock_format.set(Some(true));
+        f.owner.refresh_clock_at(DateTime::utc(date, time));
+        assert_eq!(f.owner.clock_timer.interval(), Duration::from_millis(120));
+        let locale = Locale::system();
+        let expected = (
+            locale.format_date_pattern(date, "ddd MMM d"),
+            locale.format_time_pattern(time, "HH:mm"),
+        );
+        assert!(!expected.0.is_empty() && !expected.1.is_empty());
+        assert_eq!(*f.owner.clock_labels.borrow(), Some(expected));
+
+        f.session.set_sleeping(true);
+        assert!(!f.owner.clock_timer.is_active());
+        assert!(f.owner.clock_labels.borrow().is_none());
+        f.session.set_sleeping(false);
+        assert!(f.owner.clock_timer.is_active());
+        assert!(f.owner.clock_timer.interval() <= Duration::from_millis(60_020));
+        assert!(f.owner.clock_labels.borrow().is_some());
+        assert!(!f.session.auth_ui_presented());
+        // A backend wake also replaces even an old date and time immediately.
+        let stale = ("stale date".into(), "stale time".into());
+        f.owner.clock_labels.replace(Some(stale.clone()));
+        f.backends.borrow()[0].events.emit(BackendEvent::SystemWoke);
+        assert_ne!(*f.owner.clock_labels.borrow(), Some(stale));
+        assert!(!f.session.auth_ui_presented());
+
+        f.session.set_seat_active(false);
+        assert!(!f.owner.clock_timer.is_active());
+        f.session.set_seat_active(true);
+        assert!(f.owner.clock_timer.is_active());
+        f.owner.shutdown();
+        assert!(!f.owner.clock_timer.is_active());
+        assert!(f.owner.clock_labels.borrow().is_none());
+    }
+    #[test]
+    fn clock_layout_does_not_cover_credentials_on_small_or_offset_outputs() {
+        for bounds in [Rect::new(-1920, 50, 1920, 1080), Rect::new(0, 0, 640, 480)] {
+            let layout = PanelLayout::new(bounds);
+            let (date, time) = layout.clock_rects(bounds).unwrap();
+            for rect in [date, time] {
+                assert_eq!(rect.intersected(bounds), rect);
+                assert!(rect.intersected(layout.panel).is_empty());
+            }
+            assert!(date.intersected(time).is_empty());
+        }
+        let tiny = Rect::new(0, 0, 320, 240);
+        assert!(PanelLayout::new(tiny).clock_rects(tiny).is_none());
     }
     #[test]
     fn sleep_and_owner_shutdown_erase_editor_and_fail_closed() {
