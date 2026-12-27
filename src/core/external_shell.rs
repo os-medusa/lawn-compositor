@@ -78,7 +78,22 @@ fn trusted_bindir(bindir: &Path) -> bool {
 /// Preserve the session endpoints, locale and normal user configuration,
 /// not ambient loader/plugin injection or arbitrary inherited FD/token claims.
 fn supervised_environment(mut environment: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    environment.retain(|(key, _)| {
+    environment.retain_mut(|(key, value)| {
+        // The native launcher puts its private desktop-entry directory
+        // before the session's other application/icon roots. The Dock's
+        // registry and GIO launches must see that same order. As with
+        // lawn-session, ignore relative/empty roots, and leave the variable
+        // unset if none remain so clients retain their normal fallback.
+        if key == "XDG_DATA_DIRS" {
+            if let Ok(dirs) =
+                std::env::join_paths(std::env::split_paths(value).filter(|path| path.is_absolute()))
+                && !dirs.is_empty()
+            {
+                *value = dirs;
+                return true;
+            }
+            return false;
+        }
         matches!(
             key.to_str(),
             Some(
@@ -96,6 +111,7 @@ fn supervised_environment(mut environment: Vec<(OsString, OsString)>) -> Vec<(Os
                     | "XDG_CURRENT_DESKTOP"
                     | "XDG_SESSION_DESKTOP"
                     | "XDG_SESSION_TYPE"
+                    | "DESKTOP_SESSION"
                     | "DBUS_SESSION_BUS_ADDRESS"
                     | "WAYLAND_DISPLAY"
             )
@@ -374,6 +390,14 @@ mod tests {
             ("PATH", "/tmp"),
             ("LD_PRELOAD", "/tmp/inject.so"),
             ("VK_LAYER_PATH", "/tmp"),
+            ("GTK_PATH", "/tmp"),
+            ("GIO_EXTRA_MODULES", "/tmp"),
+            ("LD_LIBRARY_PATH", "/tmp"),
+            (
+                "XDG_DATA_DIRS",
+                "/usr/share/lawn-compositor:relative::/opt/apps/share:/usr/share",
+            ),
+            ("DESKTOP_SESSION", "lawn"),
             ("WAYLAND_SOCKET", "92"),
             ("DISPLAY", ":99"),
             ("XDG_ACTIVATION_TOKEN", "old"),
@@ -389,18 +413,37 @@ mod tests {
         assert_eq!(env.get(&OsString::from("PATH")).unwrap(), "/usr/bin:/bin");
         assert_eq!(env.get(&OsString::from("WAYLAND_SOCKET")).unwrap(), "3");
         assert_eq!(
+            env.get(&OsString::from("XDG_DATA_DIRS")).unwrap(),
+            "/usr/share/lawn-compositor:/opt/apps/share:/usr/share"
+        );
+        assert_eq!(env.get(&OsString::from("DESKTOP_SESSION")).unwrap(), "lawn");
+        assert_eq!(
             env.get(&OsString::from("WAYLAND_DISPLAY")).unwrap(),
             "lawn-fixture"
         );
         for forbidden in [
             "LD_PRELOAD",
             "VK_LAYER_PATH",
+            "GTK_PATH",
+            "GIO_EXTRA_MODULES",
+            "LD_LIBRARY_PATH",
             "DISPLAY",
             "XDG_ACTIVATION_TOKEN",
         ] {
             assert!(!env.contains_key(&OsString::from(forbidden)));
         }
         assert_eq!(env.get(&OsString::from("HOME")).unwrap(), "/home/fixture");
+    }
+    #[test]
+    fn supervised_environment_keeps_client_data_fallback_when_roots_are_missing() {
+        for roots in [None, Some(""), Some(":.:relative:")] {
+            let vars = roots
+                .map(|dirs| ("XDG_DATA_DIRS".into(), dirs.into()))
+                .into_iter()
+                .collect();
+            let env = supervised_environment(vars);
+            assert!(env.iter().all(|(name, _)| name != "XDG_DATA_DIRS"));
+        }
     }
     #[test]
     fn owned_child_gets_exact_environment_and_argument_then_stops_without_restart() {
