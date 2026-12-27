@@ -954,7 +954,11 @@ impl InputManager {
             if pressed {
                 self.seat.suppress_key(code);
             } else if !suppressed {
+                // Finish an earlier delivered press before changing focus.
                 self.seat.dispatch_key(timestamp, code, false);
+            }
+            if let Some(sink) = self.event_sink() {
+                sink.drag_key_in_tree(t, timestamp, code, pressed);
             }
             self.seat.sync_keyboard_locks();
             self.seat.drag().flush_pending(t);

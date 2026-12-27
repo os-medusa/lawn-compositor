@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.chromium.
 // Cutefish accelerator_filter.{h,cpp}; Chromium revision 8abbac30b9cf2fe976422c58c000c94685648b65.
 use super::{
-    accelerator::*, actions::Action, controller::AcceleratorController, layout_chord::LayoutSwitch,
+    accelerator::*,
+    actions::Action,
+    controller::{AcceleratorController, Restriction},
+    layout_chord::LayoutSwitch,
 };
 use crate::{
     compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy},
@@ -123,6 +126,10 @@ impl AcceleratorFilter {
                 // hierarchy is borrowed. A release, new press or disable
                 // must revoke that queued repeat, not start it again later.
                 if !c.repeat_is_current(repeat.generation) {
+                    return;
+                }
+                if c.seat.drag().grabs_input() {
+                    c.stop_repeat();
                     return;
                 }
                 let rearmed = c.timer.start_with(c.repeat_settings.get().interval).is_ok();
@@ -380,6 +387,65 @@ impl EventSink for AcceleratorFilter {
         self.next
             .as_ref()
             .is_some_and(|n| n.key_in_tree(t, time, code, pressed))
+    }
+    fn drag_key_in_tree(
+        &self,
+        t: &mut SurfaceHierarchy,
+        time: Timestamp,
+        code: u32,
+        pressed: bool,
+    ) {
+        // Do not run the normal accelerator chain: a data drag owns all
+        // input except window cycling, and must retain its modifier actions
+        // and Escape cancellation. Reset repeat and shortcut history for
+        // keys consumed by the drag so they cannot remain primed afterwards.
+        self.stop_repeat();
+        let a = accelerator_for_key(&self.seat.xkb_tracker(), code, pressed);
+        self.controller.history.borrow_mut().store(a);
+        self.controller
+            .launchpad
+            .borrow_mut()
+            .on_pointer_button(pressed, || !self.seat.pressed_keys().is_empty());
+
+        let Some(cycle) = &self.controller.context.cycle else {
+            return;
+        };
+        let drag = self.seat.drag();
+        if !drag.grabs_input()
+            || self.inhibited()
+            || !cycle.can_cycle()
+            || self.controller.restriction(t, Action::CycleForwardMru) != Restriction::None
+        {
+            // Escape and a re-entrant source cancellation have already been
+            // observed by DragController::key. Never complete an invalid cycle.
+            cycle.cancel_cycling(t);
+            return;
+        }
+        if !pressed {
+            let mods = self.cycle_mods.get();
+            if cycle.is_cycling() && mods != 0 && a.modifiers() & mods == 0 {
+                cycle.complete_cycling(t);
+                // Raising a different window changes the drop target even
+                // when the pointer is stationary. Refresh the same live drag
+                // before its eventual button/touch release.
+                if drag.grabs_input() {
+                    drag.motion(t, time, drag.location());
+                }
+            }
+            return;
+        }
+        let mods = a.modifiers() & !SHIFT;
+        let k = self.controller.resolve(a, Some(&self.seat.xkb_tracker()));
+        if mods != 0
+            && matches!(
+                self.controller.action(k),
+                Some(Action::CycleForwardMru | Action::CycleBackwardMru)
+            )
+            && self.process(t, k)
+            && cycle.is_cycling()
+        {
+            self.cycle_mods.set(mods);
+        }
     }
     fn secure_key_in_tree(
         &self,

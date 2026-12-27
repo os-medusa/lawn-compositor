@@ -85,6 +85,10 @@ pub trait EventSink {
     ) -> bool {
         self.on_key(timestamp, code, pressed)
     }
+    /// A native data drag owns keyboard input. An installed shortcut owner
+    /// may still cycle applications, but this notification never forwards a
+    /// key to another sink or to a client.
+    fn drag_key_in_tree(&self, _: &mut SurfaceHierarchy, _: Timestamp, _: u32, _: bool) {}
     fn secure_key_in_tree(
         &self,
         _: &mut SurfaceHierarchy,

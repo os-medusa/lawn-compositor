@@ -343,6 +343,184 @@ fn alt_tab_releases_accept_and_escape_cancels_real_mru() {
     assert_eq!(f.wm.activation().active_window().unwrap().id(), first.id());
     assert_ne!(first.id(), second.id());
 }
+fn drag_test_buffer() -> Rc<dyn lawn_compositor::compositor::surface::SurfaceBuffer> {
+    use lawn_compositor::{compositor::shm_pool::ShmPool, render::texture::PixelFormat};
+    let size = Size::new(300, 200);
+    let file = fs::File::from(
+        rustix::fs::memfd_create("lawn-switch-drag", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    let bytes = size.width * size.height * 4;
+    file.set_len(bytes as u64).unwrap();
+    let pool = ShmPool::create(file.into(), bytes).unwrap();
+    Rc::new(
+        pool.create_buffer(size, 0, size.width * 4, PixelFormat::Bgra8888)
+            .unwrap(),
+    )
+}
+fn map_drag_windows(
+    f: &F,
+    windows: &[&Window],
+) -> Vec<Rc<dyn lawn_compositor::compositor::surface::SurfaceBuffer>> {
+    use lawn_toolkit::base::geometry::Point;
+    f._scene.set_size(Size::new(1000, 800));
+    let buffers: Vec<_> = windows.iter().map(|_| drag_test_buffer()).collect();
+    f.tree
+        .mutate(|t| {
+            for (window, buffer) in windows.iter().zip(&buffers) {
+                let id = window.root_surface().unwrap();
+                t.surface_mut(id)
+                    .unwrap()
+                    .attach(Some(buffer), Point::default());
+                t.commit(id);
+                window.set_bounds(t, Rect::new(30, 30, 300, 200));
+            }
+            f.wm.activation().activate(t, windows.last().copied());
+        })
+        .unwrap();
+    buffers
+}
+fn start_native_drag(
+    f: &F,
+    origin: &Window,
+) -> Rc<lawn_compositor::clipboard::selection::DataSource> {
+    use lawn_compositor::{
+        clipboard::selection::{DataSource, DataSourceDelegate},
+        input::types::button_flag_from_evdev,
+    };
+    struct Data;
+    impl DataSourceDelegate for Data {
+        fn send(&self, _: &[u8], _: std::os::fd::OwnedFd) {}
+    }
+    let source = DataSource::new(Rc::new(Data));
+    source.offer("text/plain");
+    f.tree
+        .mutate(|t| {
+            f.input
+                .on_pointer_motion_logical(t, 1, PointF::new(120., 120.));
+            f.input.on_pointer_button(t, 2, BTN_LEFT, true);
+            let root = origin.root_surface().unwrap();
+            assert_eq!(f.seat.pointer_grab_surface(), Some(root));
+            assert!(f.seat.drag().start(
+                t,
+                root,
+                None,
+                Some(source.clone()),
+                3,
+                button_flag_from_evdev(BTN_LEFT),
+            ));
+            assert_eq!(f.seat.drag().target(), Some(root));
+        })
+        .unwrap();
+    source
+}
+#[test]
+fn native_data_drag_cycles_apps_and_refreshes_stationary_drop_target() {
+    use lawn_compositor::input::drag::DragOfferState;
+    let f = F::new(SessionState::Active);
+    let destination = f.window("destination");
+    let origin = f.window("origin");
+    let _buffers = map_drag_windows(&f, &[&destination, &origin]);
+    let (_keyboard, client) = f.client(&origin);
+    let cycle = f.c.context.cycle.as_ref().unwrap();
+    // A modifier delivered before the grab still needs its matching release.
+    f.key(KEY_LEFTALT, true);
+    let source = start_native_drag(&f, &origin);
+    let old_offer = f.seat.drag().create_offer(false).unwrap();
+    old_offer.accept(Some(b"text/plain"));
+    old_offer.set_actions(3, 2);
+
+    f.key(KEY_TAB, true);
+    f.key(KEY_TAB, false);
+    assert!(cycle.is_cycling());
+    // A destructive ordinary accelerator is not available in a data grab.
+    f.chord(KEY_LEFTMETA, KEY_L);
+    f.key(KEY_Q, true);
+    f.key(KEY_Q, false);
+    assert!(f.record.actions.borrow().is_empty());
+    assert!(cycle.is_cycling());
+    f.key(KEY_LEFTALT, false);
+    assert!(!cycle.is_cycling());
+    assert_eq!(
+        f.wm.activation().active_window().unwrap().id(),
+        destination.id()
+    );
+    assert!(f.seat.drag().grabs_input());
+    assert_eq!(f.seat.drag().origin(), origin.root_surface());
+    assert_eq!(f.seat.drag().target(), destination.root_surface());
+    assert_eq!(old_offer.state(), DragOfferState::Cancelled);
+    assert_eq!(client.0.take(), [(KEY_LEFTALT, true), (KEY_LEFTALT, false)]);
+
+    let offer = f.seat.drag().create_offer(false).unwrap();
+    offer.accept(Some(b"text/plain"));
+    offer.set_actions(3, 2);
+    assert!(f.seat.drag().target_accepts_drop());
+    let _dropped = f
+        .seat
+        .drag()
+        .dropped
+        .connect(|offer| assert!(offer.finish()));
+    f.tree
+        .mutate(|t| f.input.on_pointer_button(t, 3, BTN_LEFT, false))
+        .unwrap();
+    assert_eq!(offer.state(), DragOfferState::Finished);
+    assert!(!source.alive());
+    assert!(!f.seat.drag().busy());
+    assert!(f.seat.pressed_keys().is_empty());
+}
+#[test]
+fn native_data_drag_escape_cancels_cycle_and_respects_shortcut_inhibitor() {
+    struct Inhibitor(Option<SurfaceId>);
+    impl ShortcutsInhibitorDelegate for Inhibitor {
+        fn inhibited_surface(&self) -> Option<SurfaceId> {
+            self.0
+        }
+        fn on_inhibitor_activated(&self) {}
+        fn on_inhibitor_deactivated(&self) {}
+    }
+    let f = F::new(SessionState::Active);
+    let destination = f.window("destination");
+    let origin = f.window("origin");
+    let _buffers = map_drag_windows(&f, &[&destination, &origin]);
+    let (_keyboard, client) = f.client(&origin);
+    let source = start_native_drag(&f, &origin);
+    let cycle = f.c.context.cycle.as_ref().unwrap();
+    let inhibitor: Rc<dyn ShortcutsInhibitorDelegate> = Rc::new(Inhibitor(origin.root_surface()));
+    f.tree
+        .mutate(|t| assert!(f.seat.shortcuts_inhibition().add(t, &*f.seat, &inhibitor)))
+        .unwrap();
+    assert!(f.seat.shortcuts_inhibition().is_active());
+    f.chord(KEY_LEFTALT, KEY_TAB);
+    assert!(!cycle.is_cycling());
+    assert!(client.0.borrow().is_empty());
+    f.tree
+        .mutate(|t| f.seat.shortcuts_inhibition().remove(t, &inhibitor))
+        .unwrap();
+
+    let offer = f.seat.drag().create_offer(false).unwrap();
+    offer.accept(Some(b"text/plain"));
+    offer.set_actions(3, 1);
+    assert_eq!(offer.action(), 1);
+    f.key(KEY_LEFTALT, true);
+    f.key(KEY_LEFTSHIFT, true);
+    // Keep native drag action negotiation on the physical modifier state.
+    assert_eq!(offer.action(), 2);
+    f.key(KEY_TAB, true);
+    f.key(KEY_TAB, false);
+    assert!(cycle.is_cycling());
+    f.key(KEY_ESC, true);
+    f.key(KEY_ESC, false);
+    f.key(KEY_LEFTSHIFT, false);
+    f.key(KEY_LEFTALT, false);
+    assert!(!cycle.is_cycling());
+    assert!(!f.seat.drag().busy());
+    assert!(!source.alive());
+    assert_eq!(f.wm.activation().active_window().unwrap().id(), origin.id());
+    assert!(client.0.borrow().is_empty());
+    assert!(f.seat.pressed_keys().is_empty());
+    f.tree
+        .mutate(|t| f.input.on_pointer_button(t, 3, BTN_LEFT, false))
+        .unwrap();
+}
 #[test]
 fn fullscreen_keeps_nonmeta_but_meta_and_preferred_can_run() {
     let f = F::new(SessionState::Active);
