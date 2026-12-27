@@ -256,9 +256,33 @@ impl SurfaceObserver for XdgActivation {
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
         self.prune(t);
-        let pending = self.pending.borrow().contains_key(&id);
-        if pending && (!self.allowed() || self.activate_mapped(t, id)) {
+        let Some((_, observer)) = self.pending.borrow().get(&id).copied() else {
+            return;
+        };
+        if !self.allowed() || self.activate_mapped(t, id) {
             self.remove_pending(t, id);
+            return;
+        }
+        // A client may activate a wl_surface before assigning its xdg role.
+        // In that case our observer runs before the role's mapping callback
+        // on the first buffer commit. Retry after that commit's observers,
+        // without extending the lifetime or granting further authority.
+        if t.surface(id).is_some_and(|s| s.has_contents()) {
+            let weak = self.this.clone();
+            self.dispatcher.mutate_when_idle(move |t| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                this.prune(t);
+                let current = this
+                    .pending
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(|(_, registered)| *registered == observer);
+                if current && (!this.allowed() || this.activate_mapped(t, id)) {
+                    this.remove_pending(t, id);
+                }
+            });
         }
     }
 }

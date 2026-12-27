@@ -2074,6 +2074,60 @@ fn native_shell_token_pending_mapping_destroy_and_expiry() {
     f.drain();
 }
 #[test]
+fn native_pending_activation_before_role_assignment_applies_on_first_map() {
+    let f = Fixture::new();
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel::<String>();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let source = c.map(200, 150);
+        source.t.set_title("early-activation-source".into());
+        c.sync();
+        tx.send(()).unwrap();
+
+        // Install the activation observer before the xdg role exists, so it
+        // runs before the role's first-map callback.
+        let surface = c.co.create_surface(&c.q.handle(), ());
+        c.activation.activate(permit.recv().unwrap(), &surface);
+        c.sync();
+        let x = c.base.get_xdg_surface(&surface, &c.q.handle(), ());
+        let target = x.get_toplevel(&c.q.handle(), ());
+        target.set_title("early-activation-target".into());
+        target.set_minimized();
+        surface.commit();
+        c.sync();
+        c.ack_attach(&surface, &x, 200, 150);
+        tx.send(()).unwrap();
+        permit.recv().unwrap();
+    });
+
+    f.recv(&rx);
+    let source = f.only();
+    assert!(source.is_active());
+    let token = f
+        .dispatcher
+        .mutate(|t| f.activation.create_shell_token(t))
+        .unwrap();
+    go.send(token).unwrap();
+    f.recv(&rx);
+    let target = f
+        .manager
+        .windows()
+        .into_iter()
+        .find(|w| w.title() == "early-activation-target")
+        .unwrap();
+    // No extra surface commit: restoring the minimized target must already
+    // have happened on first map, while the one-use token is still valid.
+    assert!(!target.state().is_minimized());
+    assert!(target.is_active());
+    assert!(!source.is_active());
+    go.send(String::new()).unwrap();
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
 fn native_activation_request_survives_destroyed_manager_parameters_and_committed_errors() {
     for case in 0..5 {
         let f = Fixture::new();
