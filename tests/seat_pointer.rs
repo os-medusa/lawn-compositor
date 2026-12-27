@@ -7,6 +7,7 @@ use lawn_compositor::{
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface::SurfaceBuffer,
     },
+    core::client_work::ClientWorkScope,
     input::{
         cursor_shape::CursorShape,
         evdev_codes as ev,
@@ -338,6 +339,39 @@ fn original_cursor_surface_with_role_is_rejected_and_destruction_clears_request(
     f.tree.destroy_surface(s);
     assert_eq!(f.seat.pointer_grab_surface(), None);
     assert_eq!(f.seat.pointer_focus(), None);
+}
+#[test]
+fn cursor_surface_motion_damages_scene_as_client_work_without_leaking_scope() {
+    let mut f = Fixture::new();
+    let s = f.surface(0, 0, 200, 200);
+    let image = f.surface(300, 300, 24, 24);
+    let (pointer, r) = f.pointer(None);
+    f.motion(1, 50., 60.);
+    assert_eq!(pointer.focused_surface(), Some(s));
+    pointer.set_cursor(&mut f.tree, Some(image), Point::new(4, 4));
+    r.take();
+
+    // Native output scheduling observes this same root change callback.
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    f._scene.root().set_change_callback(Some(Rc::new({
+        let changes = changes.clone();
+        move || changes.borrow_mut().push(ClientWorkScope::active())
+    })));
+    f.seat.update_cursor_position(&mut f.tree, p(100.25, 90.75));
+    assert_eq!(f.tree.position(image), Some(Point::new(96, 87)));
+    assert!(r.take().is_empty());
+    assert!(
+        !changes.borrow().is_empty(),
+        "cursor still damages its output"
+    );
+    assert!(changes.borrow().iter().all(|&client| client));
+    assert!(!ClientWorkScope::active());
+
+    // A following ordinary compositor mutation keeps its own attribution.
+    changes.borrow_mut().clear();
+    f.tree.set_surface_position(s, Point::new(20, 30));
+    assert!(!changes.borrow().is_empty());
+    assert!(changes.borrow().iter().all(|&client| !client));
 }
 #[derive(Default)]
 struct Relative(RefCell<Vec<(Timestamp, RelativeMotion)>>);

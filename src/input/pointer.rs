@@ -18,6 +18,7 @@ use crate::{
         sub_surface::{AuxiliaryRoleKind, SurfaceHierarchy, SurfaceId},
         surface_observer::{ObserverId, SurfaceObserver},
     },
+    core::client_work::ClientWorkScope,
     render::output_scheduler::monotonic_now,
     scene::node::NodeRef,
 };
@@ -222,6 +223,9 @@ impl Pointer {
         let top_left = self.cursor_position.get() - PointF::from(self.hotspot.get());
         let position = Point::new(round_to_int(top_left.x), round_to_int(top_left.y));
         if tree.position(surface) != Some(position) {
+            // Repositioning a client's cursor surface must still damage the
+            // scene, but it is not compositor animation/deadline pressure.
+            let _client_work = ClientWorkScope::new();
             tree.set_surface_position(surface, position);
         }
     }
