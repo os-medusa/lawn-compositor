@@ -8,7 +8,9 @@ use super::{
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
 };
 use crate::{
-    compositor::{fence_watch::SurfaceDispatcher, output::OutputTransform},
+    compositor::{
+        fence_watch::SurfaceDispatcher, output::OutputTransform, sub_surface::SurfaceHierarchy,
+    },
     core::{capture_runtime::CaptureRuntime, shell_desks_runtime::ShellDesksRuntime},
     scene::{
         node::NodeRef,
@@ -18,11 +20,13 @@ use crate::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
     },
+    wayland::privileged_client::ShellComponent,
     wm::{types::WindowRole, window_manager::WindowManager},
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect, timer::Timer};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     io,
     rc::{Rc, Weak},
     time::Duration,
@@ -251,45 +255,58 @@ impl NativeRotationTransition {
     fn tracked(
         &self,
         outgoing: &[Rect],
-        mut covers: Vec<Rect>,
+        covers: Vec<Rect>,
     ) -> Option<(Vec<TrackedSurface>, Vec<Rect>)> {
         let windows = self.windows.upgrade()?;
+        let supervised = self.capture.upgrade()?.rotation_shell_windows()?;
         self.compositor
             .try_read(|tree| {
-                let mut tracked = Vec::new();
-                let mut has_desktop = false;
-                for window in windows.windows() {
-                    if !matches!(
-                        window.role(),
-                        WindowRole::Desktop | WindowRole::Panel | WindowRole::Dock
-                    ) {
-                        continue;
-                    }
-                    let Some(node) = window.surface_node(tree) else {
-                        continue;
-                    };
-                    node.with(|node| {
-                        if !node.is_effectively_visible() {
-                            return;
-                        }
-                        has_desktop |= window.role() == WindowRole::Desktop;
-                        if outgoing
-                            .iter()
-                            .any(|bounds| node.absolute_geometry().intersects(*bounds))
-                        {
-                            tracked.push(TrackedSurface {
-                                window: window.id(),
-                                revision: node.content_revision(),
-                            });
-                        }
-                    });
-                }
-                if !has_desktop {
-                    covers.clear();
-                }
-                (tracked, covers)
+                Self::track_shell_surfaces(tree, &windows, &supervised, outgoing, covers)
             })
             .ok()
+    }
+    // Wait only for the shell components whose old pixels participate in the
+    // outgoing image. Ordinary layer-shell applications retain their own timing.
+    fn track_shell_surfaces(
+        tree: &SurfaceHierarchy,
+        windows: &WindowManager,
+        supervised: &BTreeMap<u64, ShellComponent>,
+        outgoing: &[Rect],
+        mut covers: Vec<Rect>,
+    ) -> (Vec<TrackedSurface>, Vec<Rect>) {
+        let mut tracked = Vec::new();
+        let mut has_desktop = false;
+        for window in windows.windows() {
+            if !matches!(
+                window.role(),
+                WindowRole::Desktop | WindowRole::Panel | WindowRole::Dock
+            ) && !(window.role() == WindowRole::Layer && supervised.contains_key(&window.id()))
+            {
+                continue;
+            }
+            let Some(node) = window.surface_node(tree) else {
+                continue;
+            };
+            node.with(|node| {
+                if !node.is_effectively_visible() {
+                    return;
+                }
+                has_desktop |= window.role() == WindowRole::Desktop;
+                if outgoing
+                    .iter()
+                    .any(|bounds| node.absolute_geometry().intersects(*bounds))
+                {
+                    tracked.push(TrackedSurface {
+                        window: window.id(),
+                        revision: node.content_revision(),
+                    });
+                }
+            });
+        }
+        if !has_desktop {
+            covers.clear();
+        }
+        (tracked, covers)
     }
     fn ready(&self, tracked: &[TrackedSurface], covers: &[Rect]) -> bool {
         if !self.allowed() || !(self.background_ready)() {
@@ -299,36 +316,41 @@ impl NativeRotationTransition {
             return false;
         };
         self.compositor
-            .try_read(|tree| {
-                for old in tracked {
-                    if windows
-                        .window_by_id(old.window)
-                        .and_then(|window| window.surface_node(tree))
-                        .is_some_and(|node| {
-                            node.with(|node| {
-                                node.is_effectively_visible()
-                                    && node.content_revision() == old.revision
-                            })
-                            .unwrap_or(false)
-                        })
-                    {
-                        return false;
-                    }
-                }
-                covers.iter().all(|bounds| {
-                    windows.windows().iter().any(|window| {
-                        window.role() == WindowRole::Desktop
-                            && window.surface_node(tree).is_some_and(|node| {
-                                node.with(|node| {
-                                    node.is_effectively_visible()
-                                        && node.absolute_geometry().contains_rect(*bounds)
-                                })
-                                .unwrap_or(false)
-                            })
-                    })
-                })
-            })
+            .try_read(|tree| Self::shell_surfaces_ready(tree, &windows, tracked, covers))
             .unwrap_or(false)
+    }
+    fn shell_surfaces_ready(
+        tree: &SurfaceHierarchy,
+        windows: &WindowManager,
+        tracked: &[TrackedSurface],
+        covers: &[Rect],
+    ) -> bool {
+        for old in tracked {
+            if windows
+                .window_by_id(old.window)
+                .and_then(|window| window.surface_node(tree))
+                .is_some_and(|node| {
+                    node.with(|node| {
+                        node.is_effectively_visible() && node.content_revision() == old.revision
+                    })
+                    .unwrap_or(false)
+                })
+            {
+                return false;
+            }
+        }
+        covers.iter().all(|bounds| {
+            windows.windows().iter().any(|window| {
+                window.role() == WindowRole::Desktop
+                    && window.surface_node(tree).is_some_and(|node| {
+                        node.with(|node| {
+                            node.is_effectively_visible()
+                                && node.absolute_geometry().contains_rect(*bounds)
+                        })
+                        .unwrap_or(false)
+                    })
+            })
+        })
     }
     pub(crate) fn capture_outgoing(
         &self,
@@ -510,5 +532,144 @@ impl Drop for NativeRotationTransition {
         if let Some(observer) = self.observer.take() {
             self.session.remove_observer(observer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        compositor::{shm_pool::ShmPool, surface::SurfaceBuffer},
+        core::main_loop::MainLoop,
+        render::texture::PixelFormat,
+        scene::scene::Scene,
+        wm::{window::Window, window_manager::WindowInit},
+    };
+    use lawn_toolkit::base::geometry::{Point, Size};
+    use std::fs::File;
+
+    #[test]
+    fn rotation_waits_for_supervised_layers_on_participating_output_only() {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let compositor =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let windows = WindowManager::new(compositor.clone(), main.event_loop().clone(), None);
+        let left = Rect::new(0, 0, 1000, 800);
+        let right = Rect::new(1000, 0, 1000, 800);
+        let size = Size::new(100, 32);
+        let file = File::from(
+            rustix::fs::memfd_create("rotation-shell-test", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap(),
+        );
+        let bytes = size.width * size.height * 4;
+        file.set_len(bytes as u64).unwrap();
+        let pool = ShmPool::create(file.into(), bytes).unwrap();
+        let pixels: Rc<dyn SurfaceBuffer> = Rc::new(
+            pool.create_buffer(size, 0, size.width * 4, PixelFormat::Bgra8888)
+                .unwrap(),
+        );
+        compositor
+            .mutate(|tree| {
+                windows.set_output_bounds(tree, left.united(right));
+                let make_layer = |tree: &mut SurfaceHierarchy,
+                                  application_id: &str,
+                                  position: Point|
+                 -> Rc<Window> {
+                    let surface = tree.create_surface();
+                    let window = windows
+                        .create_window(
+                            tree,
+                            Some(surface),
+                            WindowInit {
+                                application_id: application_id.into(),
+                                requested_size: size,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    window.set_role(tree, WindowRole::Layer);
+                    tree.surface_mut(surface)
+                        .unwrap()
+                        .attach(Some(&pixels), Point::default());
+                    tree.commit(surface);
+                    window.set_bounds(tree, Rect::from_origin_size(position, size));
+                    assert!(tree.is_mapped(surface));
+                    let node = window.surface_node(tree).unwrap();
+                    assert_eq!(
+                        node.with(|n| n.absolute_geometry()),
+                        Some(Rect::from_origin_size(position, size))
+                    );
+                    assert!(node.with(|n| n.is_effectively_visible()).unwrap());
+                    window
+                };
+                let panel = make_layer(tree, "panel", Point::new(0, 0));
+                let dock = make_layer(tree, "dock", Point::new(10, 700));
+                let ordinary = make_layer(tree, "ru.medusium.lawn.Panel", Point::new(200, 0));
+                let other_panel = make_layer(tree, "panel", Point::new(1000, 0));
+                // This map is the result of the existing supervised-client
+                // authorization lookup; the application IDs above have no
+                // effect on membership.
+                let supervised = BTreeMap::from([
+                    (panel.id(), ShellComponent::Panel),
+                    (dock.id(), ShellComponent::Dock),
+                    (other_panel.id(), ShellComponent::Panel),
+                ]);
+                let (tracked, covers) = NativeRotationTransition::track_shell_surfaces(
+                    tree,
+                    &windows,
+                    &supervised,
+                    &[left],
+                    vec![left],
+                );
+                let mut ids = tracked.iter().map(|old| old.window).collect::<Vec<_>>();
+                ids.sort_unstable();
+                let mut expected = [panel.id(), dock.id()];
+                expected.sort_unstable();
+                assert_eq!(ids, expected);
+                assert!(covers.is_empty());
+                let ready = |tree: &SurfaceHierarchy| {
+                    NativeRotationTransition::shell_surfaces_ready(
+                        tree, &windows, &tracked, &covers,
+                    )
+                };
+                assert!(!ready(tree));
+                // Geometry changes and callback-only commits do not count
+                // as a newly drawn shell frame.
+                panel.set_bounds(tree, Rect::new(50, 0, size.width, size.height));
+                let root = panel.root_surface().unwrap();
+                tree.commit(root);
+                assert!(!ready(tree));
+                let redraw = |tree: &mut SurfaceHierarchy, window: &Window| {
+                    let root = window.root_surface().unwrap();
+                    tree.surface_mut(root).unwrap().damage(Rect::from(size));
+                    tree.commit(root);
+                };
+                redraw(tree, &panel);
+                assert!(!ready(tree));
+                // No need to wait for unrelated layer clients or the same
+                // supervised Panel process on a stationary output.
+                redraw(tree, &dock);
+                assert!(ready(tree));
+                assert!(ordinary.surface_node(tree).is_some());
+                assert!(other_panel.surface_node(tree).is_some());
+
+                // If a participating shell surface disappears, it cannot
+                // contribute stale pixels to the incoming image.
+                let (tracked, covers) = NativeRotationTransition::track_shell_surfaces(
+                    tree,
+                    &windows,
+                    &supervised,
+                    &[left],
+                    vec![left],
+                );
+                redraw(tree, &panel);
+                windows.destroy_window(tree, &dock);
+                assert!(NativeRotationTransition::shell_surfaces_ready(
+                    tree, &windows, &tracked, &covers,
+                ));
+                windows.shutdown(tree);
+            })
+            .unwrap();
     }
 }

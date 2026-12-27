@@ -35,7 +35,7 @@ use crate::{
     },
     session::{session_controller::SessionController, session_teardown::SessionTeardown},
     wayland::{
-        privileged_client::ShellComponent,
+        privileged_client::{PrivilegeGate, ShellComponent},
         protocols::{
             ProtocolState,
             foreign_toplevel_list::{
@@ -55,6 +55,7 @@ use crate::{
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect, signal::Subscription};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     io,
     rc::{Rc, Weak},
     sync::Arc,
@@ -109,6 +110,8 @@ impl From<&ShellLayers> for CaptureLayers {
 pub struct CaptureRuntime {
     pub manager: Rc<ImageCaptureManager>,
     pub toplevel: Rc<ForeignToplevelList>,
+    server: Weak<Server<ProtocolState>>,
+    shell_gate: PrivilegeGate,
     scene: Rc<Scene>,
     layers: CaptureLayers,
     session: Rc<SessionController>,
@@ -280,8 +283,9 @@ impl CaptureRuntime {
         )?;
         manager.observe_session(d.session.clone());
         let gate = d.restricted.privileged.gate();
+        let dock_gate = gate.clone();
         let dock: ClientAuthorizer =
-            Arc::new(move |c| gate.is_supervised_shell(c, ShellComponent::Dock));
+            Arc::new(move |c| dock_gate.is_supervised_shell(c, ShellComponent::Dock));
         let (_, toplevel) =
             create_foreign_toplevel_list_with_tasks(d.server, &d.windows, authorize, Some(dock))?;
         toplevel.observe_session(d.session.clone());
@@ -303,6 +307,8 @@ impl CaptureRuntime {
         let this = Rc::new_cyclic(|weak| Self {
             manager,
             toplevel,
+            server: Rc::downgrade(d.server),
+            shell_gate: gate,
             scene: d.scene,
             layers,
             session: d.session,
@@ -548,6 +554,14 @@ impl CaptureRuntime {
     }
     pub(crate) fn screen_transition_node(&self) -> NodeRef {
         self.layers.screen_transition.clone()
+    }
+    // External Panel/Dock have a Layer WM role. Use the existing supervised
+    // connection identity, never a layer namespace or application ID.
+    pub(crate) fn rotation_shell_windows(&self) -> Option<BTreeMap<u64, ShellComponent>> {
+        self.server
+            .upgrade()?
+            .with_state(|state| state.supervised_layer_windows(&self.shell_gate, &self.session))
+            .ok()
     }
     /// Use the exact same capture/seat/privacy owner as desk snapshots.
     /// The two owned desk-transition exclusions may be present but must be
