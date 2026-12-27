@@ -23,6 +23,7 @@ pub struct CompositorOptions {
     pub drm_device: String,
     pub no_drm: bool,
     pub renderer: RendererBackend,
+    pub backdrop_scratch_cache_cap_bytes: u64,
     /// Explicit persistent physical output selection, not accepted KMS state.
     pub vrr_outputs: VrrOutputSelection,
     pub headless_outputs: i32,
@@ -70,6 +71,12 @@ impl CompositorOptions {
             "",
         );
         add("renderer", "Render backend: gles.", "backend", "gles");
+        add(
+            "backdrop-scratch-cache-mib",
+            "Soft cap on historical backdrop scratch textures in MiB (0 disables).",
+            "mib",
+            "0",
+        );
         add(
             "vrr-output",
             "Request experimental VRR for an exact persistent physical display key (repeatable, default fixed refresh).",
@@ -233,6 +240,12 @@ impl CompositorOptions {
             }
             _ => return invalid("Invalid --renderer; expected gles"),
         };
+        let Some(backdrop_scratch_cache_cap_mib) =
+            to_number::<u64>(parser.value("backdrop-scratch-cache-mib"), 10)
+                .filter(|mib| *mib <= 4096)
+        else {
+            return invalid("Invalid --backdrop-scratch-cache-mib; expected 0 through 4096");
+        };
         let headless_outputs = if no_drm {
             let Some(count) = to_number::<i32>(parser.value("headless-outputs"), 10)
                 .filter(|count| (1..=16).contains(count))
@@ -251,6 +264,7 @@ impl CompositorOptions {
             drm_device: value("drm-device"),
             no_drm,
             renderer,
+            backdrop_scratch_cache_cap_bytes: backdrop_scratch_cache_cap_mib << 20,
             vrr_outputs,
             headless_outputs,
             wm_demo: is_set("wm-demo"),

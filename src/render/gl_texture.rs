@@ -69,6 +69,15 @@ pub struct TextureState {
     pub named_color_rgb: Cell<bool>,
     pub warned_unsupported_color: Cell<bool>,
 }
+// Only used for allocations held by renderer-owned backdrop caches, not
+// external textures and not transient aliases to those allocations.
+pub(super) fn owned_backdrop_bytes(texture: Option<&dyn Texture>) -> u64 {
+    texture
+        .and_then(|texture| texture.downcast_ref::<GlTexture>())
+        .filter(|texture| texture.target() == glow::TEXTURE_2D)
+        .map_or(0, GlTexture::bytes)
+}
+
 impl TextureState {
     fn bytes(&self) -> u64 {
         let texels =

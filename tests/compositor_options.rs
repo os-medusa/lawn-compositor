@@ -73,6 +73,21 @@ fn source_values_repeats_and_capture_paths() {
     assert!(o.demo_enabled());
 }
 #[test]
+fn source_backdrop_scratch_cap_option_is_bounded_and_opt_in() {
+    assert_eq!(parse(&[]).unwrap().backdrop_scratch_cache_cap_bytes, 0);
+    for mib in [0u64, 1, 32, 4096] {
+        let arg = format!("--backdrop-scratch-cache-mib={mib}");
+        assert_eq!(
+            parse(&[&arg]).unwrap().backdrop_scratch_cache_cap_bytes,
+            mib << 20,
+        );
+    }
+    for invalid in ["-1", "4097", "1.5", "invalid", "18446744073709551616"] {
+        let arg = format!("--backdrop-scratch-cache-mib={invalid}");
+        assert!(parse(&[&arg]).is_none());
+    }
+}
+#[test]
 fn source_rejects_invalid_options() {
     for args in [
         &["--scale", "5"][..],

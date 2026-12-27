@@ -775,6 +775,73 @@ fn source_backdrop_release_stale_sizes_shared_masks_and_anonymous_cache() {
     assert_eq!(f.renderer.backdrop_holding().masks, 0);
 }
 #[test]
+fn source_backdrop_scratch_cap_retires_historical_sets_and_preserves_recent_frames() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    assert!(f.renderer.end_frame(&f.target));
+    let glass = GlassParams {
+        enabled: true,
+        ..Default::default()
+    };
+    let small = Rect::new(10, 10, 40, 24);
+    let medium = Rect::new(10, 10, 60, 32);
+    let large = Rect::new(10, 10, 80, 40);
+    assert_eq!(f.renderer.backdrop_memory_stats().scratch_cap_bytes, 0);
+    f.renderer.set_backdrop_scratch_cache_cap(1);
+    release_frame(&mut f, 1, &[(7, small)], glass);
+    let first = f.renderer.backdrop_memory_stats();
+    assert!(first.scratch_bytes > 1);
+    assert_eq!(first.frame_protected_overage_bytes, first.scratch_bytes - 1);
+    assert_eq!(first.frame_cap_evictions, 0);
+    release_frame(&mut f, 1, &[(7, medium)], glass);
+    assert_eq!(f.renderer.backdrop_holding().scratch, 2);
+    assert_eq!(f.renderer.backdrop_memory_stats().frame_cap_evictions, 0);
+    let existing_release = f.renderer.backdrop_release_deadline();
+    release_frame(&mut f, 1, &[(7, large)], glass);
+    let trimmed = f.renderer.backdrop_memory_stats();
+    let holding = f.renderer.backdrop_holding();
+    assert_eq!((holding.scratch, holding.masks, holding.kept), (2, 3, 1));
+    assert_eq!(trimmed.frame_cap_evictions, 1);
+    assert_eq!(trimmed.frame_cap_evicted_bytes, first.scratch_bytes);
+    assert_eq!(trimmed.cap_evictions, 1);
+    assert_eq!(trimmed.cap_evicted_bytes, first.scratch_bytes);
+    assert_eq!(trimmed.frame_scratch_bytes, trimmed.scratch_bytes);
+    assert_eq!(
+        trimmed.frame_protected_overage_bytes,
+        trimmed.scratch_bytes - 1
+    );
+    assert_eq!(f.renderer.backdrop_release_deadline(), existing_release);
+}
+
+#[test]
+fn source_backdrop_scratch_cap_preserves_anonymous_and_idle_scope_sets() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(256, 256), 8);
+    assert!(f.renderer.end_frame(&f.target));
+    let glass = GlassParams {
+        enabled: true,
+        ..Default::default()
+    };
+    let small = Rect::new(10, 10, 40, 24);
+    let anonymous = Rect::new(10, 10, 48, 28);
+    let medium = Rect::new(10, 10, 60, 32);
+    let large = Rect::new(10, 10, 80, 40);
+    f.renderer.set_backdrop_scratch_cache_cap(1);
+    release_frame(&mut f, 1, &[(7, small)], glass);
+    release_frame(&mut f, 2, &[(0, anonymous)], glass);
+    release_frame(&mut f, 2, &[(8, medium)], glass);
+    release_frame(&mut f, 2, &[(8, large)], glass);
+    release_frame(&mut f, 2, &[(8, large)], glass);
+    assert_eq!(f.renderer.backdrop_holding().scratch, 3);
+    assert_eq!(f.renderer.backdrop_holding().kept, 2);
+    assert!(f.renderer.keeps_backdrop(1, 7));
+    assert!(f.renderer.keeps_backdrop(2, 8));
+    assert_eq!(f.renderer.backdrop_memory_stats().cap_evictions, 1);
+    release_frame(&mut f, 1, &[], glass);
+    assert_eq!(f.renderer.backdrop_holding().scratch, 2);
+    assert_eq!(f.renderer.backdrop_memory_stats().cap_evictions, 2);
+}
+#[test]
 fn source_backdrop_release_restarts_while_frames_continue_and_drop_cancels() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let loop_ = MainLoop::new().unwrap();

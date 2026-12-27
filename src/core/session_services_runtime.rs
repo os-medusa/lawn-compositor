@@ -43,6 +43,24 @@ fn warn(message: &str) {
     });
 }
 
+fn process_memory_stats() -> Vec<String> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .into_iter()
+        .flat_map(|status| {
+            status
+                .lines()
+                .filter(|line| {
+                    ["VmRSS:", "VmSize:", "VmData:", "Threads:"]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                })
+                .map(|line| format!("Compositor process {line}"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct LaunchContext {
     socket: RefCell<Option<String>>,
@@ -468,23 +486,7 @@ impl SessionServicesRuntime {
                         .unwrap_or_default()
                 }));
             }
-            debug.set_memory_stats(Some(Rc::new(|| {
-                std::fs::read_to_string("/proc/self/status")
-                    .ok()
-                    .into_iter()
-                    .flat_map(|status| {
-                        status
-                            .lines()
-                            .filter(|line| {
-                                ["VmRSS:", "VmSize:", "VmData:", "Threads:"]
-                                    .iter()
-                                    .any(|prefix| line.starts_with(prefix))
-                            })
-                            .map(|line| format!("Compositor process {line}"))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect()
-            })));
+            debug.set_memory_stats(Some(Rc::new(process_memory_stats)));
             if self.bus.is_some() && !debug.register_service() {
                 warn("Window diagnostics service unavailable");
             }
@@ -562,6 +564,36 @@ impl SessionServicesRuntime {
                         .ok()
                 })
                 .collect()
+        })));
+    }
+
+    /// Source window diagnostics: retain no renderer owner and report the
+    /// actual backdrop estimates alongside the process diagnostics.
+    pub fn set_native_render_memory_stats(
+        &self,
+        renderer: &Rc<RefCell<crate::render::egl_renderer::EglRenderer>>,
+    ) {
+        let Some(debug) = self.debug.borrow().clone() else {
+            return;
+        };
+        let renderer = Rc::downgrade(renderer);
+        debug.set_memory_stats(Some(Rc::new(move || {
+            let mut lines = process_memory_stats();
+            if let Some(renderer) = renderer.upgrade()
+                && let Ok(renderer) = renderer.try_borrow()
+            {
+                let stats = renderer.backdrop_memory_stats();
+                lines.push(format!(
+                    "backdrop owned estimate bytes: scratch={} mask={} kept={} opaque={}",
+                    stats.scratch_bytes, stats.mask_bytes, stats.kept_bytes, stats.opaque_bytes,
+                ));
+                lines.push(format!(
+                    "backdrop scratch cap: bytes={} last_frame_bytes={} protected_overage_bytes={} last_frame_evicted_sets={} last_frame_evicted_bytes={} total_evicted_sets={} total_evicted_bytes={}",
+                    stats.scratch_cap_bytes, stats.frame_scratch_bytes, stats.frame_protected_overage_bytes,
+                    stats.frame_cap_evictions, stats.frame_cap_evicted_bytes, stats.cap_evictions, stats.cap_evicted_bytes,
+                ));
+            }
+            lines
         })));
     }
 

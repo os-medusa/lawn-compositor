@@ -12,7 +12,7 @@ use super::{
     gaussian_kernel::{set_gaussian_clamp, set_gaussian_kernel},
     gl_program::{GlProgram, clipped_fragment, fragment_precision_defines},
     gl_render_pass::BackdropSource,
-    gl_texture::GlTexture,
+    gl_texture::{GlTexture, owned_backdrop_bytes},
     glass::{BackdropItem, GlassParams, GlassRim},
     renderer::{Color, KeptBackdrop, Renderer, opaque_backdrop},
     rounded_shape::{RoundedShape, continuous_corners},
@@ -62,6 +62,14 @@ struct Frost {
     temp: Option<Box<dyn Texture>>,
     result: Option<Box<dyn Texture>>,
 }
+impl Frost {
+    fn bytes(&self) -> u64 {
+        owned_backdrop_bytes(self.wide.as_deref())
+            + owned_backdrop_bytes(self.reduced.as_deref())
+            + owned_backdrop_bytes(self.temp.as_deref())
+            + owned_backdrop_bytes(self.result.as_deref())
+    }
+}
 struct Scratch {
     coverage: Size,
     size: Size,
@@ -73,6 +81,13 @@ struct Scratch {
     users: Users,
 }
 impl Scratch {
+    fn bytes(&self) -> u64 {
+        self.capture.bytes()
+            + owned_backdrop_bytes(self.temp.as_deref())
+            + owned_backdrop_bytes(self.result.as_deref())
+            + self.frost.bytes()
+    }
+
     fn new(coverage: Size, size: Size) -> Self {
         Self {
             coverage,
@@ -130,6 +145,21 @@ pub struct BackdropHolding {
     pub masks: usize,
     pub kept: usize,
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct BackdropMemoryStats {
+    pub scratch_bytes: u64,
+    pub mask_bytes: u64,
+    pub kept_bytes: u64,
+    pub opaque_bytes: u64,
+    pub scratch_cap_bytes: u64,
+    pub frame_scratch_bytes: u64,
+    pub frame_protected_overage_bytes: u64,
+    pub frame_cap_evictions: u64,
+    pub frame_cap_evicted_bytes: u64,
+    pub cap_evictions: u64,
+    pub cap_evicted_bytes: u64,
+}
+
 pub(super) struct BackdropFilter {
     context: Rc<EglContext>,
     blur_program: GlProgram,
@@ -138,6 +168,7 @@ pub(super) struct BackdropFilter {
     frame: u64,
     next_mask_id: u64,
     scratch: VecDeque<Scratch>,
+    memory: BackdropMemoryStats,
     masks: VecDeque<Mask>,
     kept: VecDeque<Kept>,
     may_hold_unshown: bool,
@@ -150,6 +181,14 @@ pub(super) struct BackdropFilter {
 }
 fn has_kept(kept: &VecDeque<Kept>, user: User) -> bool {
     kept.iter().any(|entry| entry.user == user)
+}
+fn fits_kept(kept: &VecDeque<Kept>, entry: &Scratch) -> bool {
+    entry.users.anonymous
+        || kept.iter().any(|k| {
+            k.allocated == entry.size
+                && (entry.coverage.is_empty() || entry.coverage == k.coverage.size())
+                && entry.users.users.contains(&k.user)
+        })
 }
 fn add_user(kept: &VecDeque<Kept>, users: &mut Users, user: User) {
     if users.anonymous {
@@ -195,6 +234,7 @@ impl BackdropFilter {
             frame: 0,
             next_mask_id: 1,
             scratch: VecDeque::new(),
+            memory: BackdropMemoryStats::default(),
             masks: VecDeque::new(),
             kept: VecDeque::new(),
             may_hold_unshown: false,
@@ -226,6 +266,60 @@ impl BackdropFilter {
         let old = self.kept.len();
         self.kept.retain(|e| frame - e.used <= UNUSED_FRAMES);
         self.may_hold_unshown |= self.kept.len() != old;
+        self.trim_scratch_cache();
+    }
+    fn scratch_bytes(&self) -> u64 {
+        self.scratch.iter().map(Scratch::bytes).sum()
+    }
+    pub(super) fn set_scratch_cache_cap(&mut self, bytes: u64) {
+        self.memory.scratch_cap_bytes = bytes;
+    }
+    pub(super) fn memory_stats(&self) -> BackdropMemoryStats {
+        BackdropMemoryStats {
+            scratch_bytes: self.scratch_bytes(),
+            mask_bytes: self
+                .masks
+                .iter()
+                .map(|mask| owned_backdrop_bytes(Some(mask.texture.as_ref())))
+                .sum(),
+            kept_bytes: self
+                .kept
+                .iter()
+                .map(|entry| owned_backdrop_bytes(entry.result.as_deref()) + entry.frost.bytes())
+                .sum(),
+            opaque_bytes: owned_backdrop_bytes(self.opaque.as_deref()),
+            ..self.memory
+        }
+    }
+    fn trim_scratch_cache(&mut self) {
+        let mut bytes = self.scratch_bytes();
+        let limit = self.memory.scratch_cap_bytes;
+        self.memory.frame_cap_evictions = 0;
+        self.memory.frame_cap_evicted_bytes = 0;
+        // After frame completion no draw aliases a scratch set. Preserve this
+        // frame and its predecessor, plus retained users on any (even idle)
+        // output and anonymous draws. A protected overage is intentional.
+        for index in (0..self.scratch.len()).rev() {
+            if limit == 0 || bytes <= limit {
+                break;
+            }
+            let entry = &self.scratch[index];
+            if self.frame - entry.used <= 2 || fits_kept(&self.kept, entry) {
+                continue;
+            }
+            let removed = self.scratch.remove(index).unwrap().bytes();
+            bytes -= removed;
+            self.memory.frame_cap_evictions += 1;
+            self.memory.frame_cap_evicted_bytes += removed;
+        }
+        self.memory.frame_scratch_bytes = bytes;
+        self.memory.frame_protected_overage_bytes = if limit == 0 {
+            0
+        } else {
+            bytes.saturating_sub(limit)
+        };
+        self.memory.cap_evictions += self.memory.frame_cap_evictions;
+        self.memory.cap_evicted_bytes += self.memory.frame_cap_evicted_bytes;
     }
     pub(super) fn set_drawing(&mut self, drawing: bool) {
         self.drawing = drawing;
@@ -300,18 +394,7 @@ impl BackdropFilter {
     }
     pub(super) fn release_unshown(&mut self) {
         let kept = &self.kept;
-        self.scratch.retain(|entry| {
-            if entry.users.anonymous {
-                return true;
-            }
-            let shown = entry.users.users.iter().any(|&user| has_kept(kept, user));
-            let fits = kept.iter().any(|k| {
-                k.allocated == entry.size
-                    && (entry.coverage.is_empty() || entry.coverage == k.coverage.size())
-                    && entry.users.users.contains(&k.user)
-            });
-            shown && fits
-        });
+        self.scratch.retain(|entry| fits_kept(kept, entry));
         self.masks
             .retain(|mask| mask.anonymous || kept.iter().any(|k| k.mask_id == mask.id));
         self.may_hold_unshown = false;

@@ -6,7 +6,7 @@
 //! and pixel ownership use the separately ported native glow/EGL modules.
 #![allow(unsafe_code)]
 use super::{
-    backdrop_filter::{BackdropFilter, BackdropHolding},
+    backdrop_filter::{BackdropFilter, BackdropHolding, BackdropMemoryStats},
     color_description::OutputColorMode,
     color_transform::ColorTransform,
     damage::{logical_repaint, physical_damage},
@@ -262,6 +262,7 @@ pub struct EglRenderer {
     pub(super) programs: Option<Programs>,
     pub(super) drop_shadow: Option<Rc<DropShadow>>,
     pub(super) backdrop: Option<Rc<RefCell<BackdropFilter>>>,
+    backdrop_scratch_cache_cap: u64,
     pub(super) buffers: Option<DrawBuffers>,
     pub(super) frame_failed: bool,
     pub(super) managed: ManagedColor,
@@ -304,6 +305,7 @@ impl EglRenderer {
             programs: None,
             drop_shadow: None,
             backdrop: None,
+            backdrop_scratch_cache_cap: 0,
             buffers: None,
             pass: GlRenderPass::default(),
             frame_failed: false,
@@ -392,6 +394,7 @@ impl EglRenderer {
         };
         self.backdrop = BackdropFilter::initialize(&self.context, None).map(|mut filter| {
             filter.set_drawing(self.current.is_some());
+            filter.set_scratch_cache_cap(self.backdrop_scratch_cache_cap);
             Rc::new(RefCell::new(filter))
         });
         self.drop_shadow = DropShadow::initialize(&self.context).map(Rc::new);
@@ -464,6 +467,21 @@ impl EglRenderer {
     /// BackdropFilter owns the existing Toolkit single-shot timer.
     pub fn backdrop_release_deadline(&self) -> Option<std::time::Instant> {
         self.backdrop.as_ref()?.borrow().release_deadline()
+    }
+    pub fn set_backdrop_scratch_cache_cap(&mut self, bytes: u64) {
+        self.backdrop_scratch_cache_cap = bytes;
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.borrow_mut().set_scratch_cache_cap(bytes);
+        }
+    }
+    pub fn backdrop_memory_stats(&self) -> BackdropMemoryStats {
+        self.backdrop.as_ref().map_or(
+            BackdropMemoryStats {
+                scratch_cap_bytes: self.backdrop_scratch_cache_cap,
+                ..Default::default()
+            },
+            |backdrop| backdrop.borrow().memory_stats(),
+        )
     }
     pub fn backdrop_holding(&self) -> BackdropHolding {
         self.backdrop

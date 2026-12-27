@@ -9,7 +9,7 @@ use super::{
     egl_context::EglContext,
     egl_renderer::EglRenderer,
     gl_render_pass::BackdropSource,
-    gl_texture::GlTexture,
+    gl_texture::{GlTexture, owned_backdrop_bytes},
     renderer::Renderer,
     texture::{PixelFormat, Texture},
 };
@@ -136,6 +136,12 @@ fn opaque_capture(context: &Rc<EglContext>, size: Size) -> Option<GlTexture> {
     Some(texture)
 }
 impl BackdropCapture {
+    pub(super) fn bytes(&self) -> u64 {
+        owned_backdrop_bytes(self.capture.as_deref())
+            + owned_backdrop_bytes(self.opaque_capture.as_ref().map(|t| t as &dyn Texture))
+            + owned_backdrop_bytes(self.source.as_deref())
+    }
+
     pub(super) fn label_textures(&self) {
         for texture in [
             self.capture.as_deref(),

@@ -124,6 +124,12 @@ impl NativeShell {
             d.event_loop,
             d.options.renderer,
         )?;
+        if let Some(renderer) = backend.renderer.egl() {
+            renderer
+                .borrow_mut()
+                .set_backdrop_scratch_cache_cap(d.options.backdrop_scratch_cache_cap_bytes);
+            common.services.set_native_render_memory_stats(&renderer);
+        }
         // A native package must actually resolve its installed source artwork.
         // This happens after real seat/device acquisition, but before initial
         // layout, named listener or readiness are published.
