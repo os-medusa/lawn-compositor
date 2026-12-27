@@ -4180,6 +4180,128 @@ fn native_vrr_opt_in_drains_old_cookies_and_keeps_fixed_sibling_on_rejection() {
 }
 
 #[test]
+fn native_variable_callback_only_demand_is_paced_without_extra_gpu_or_kms_work() {
+    use lawn_compositor::{
+        backend::drm::{
+            drm_properties::Property,
+            frame_plan::{FrameDemand, FramePlan},
+        },
+        render::refresh_mode::RefreshMode,
+    };
+    struct CallbackHost {
+        inner: DrawHost,
+        demand: Rc<Cell<FrameDemand>>,
+        plans: Rc<Cell<usize>>,
+        callbacks: Rc<RefCell<Vec<i64>>>,
+    }
+    impl OutputDrawHost for CallbackHost {
+        fn plan_frame(&mut self, _: i64) -> FramePlan {
+            self.plans.set(self.plans.get() + 1);
+            self.demand.get().plan(false)
+        }
+        fn pending_frame_demand(&self) -> Option<FrameDemand> {
+            Some(self.demand.get())
+        }
+        fn dispatch_callbacks_only(&mut self, _: i64) -> bool {
+            self.callbacks.borrow_mut().push(monotonic_now());
+            true
+        }
+        fn render_attempt(
+            &mut self,
+            request: DrawRequest,
+            prepared: &mut bool,
+            controller: &mut ScanoutController,
+        ) -> Option<PreparedFrame> {
+            self.inner.render_attempt(request, prepared, controller)
+        }
+    }
+    let mut config = commit_config();
+    config.crtc_properties.insert_property(
+        "VRR_ENABLED",
+        Property {
+            id: 333,
+            value: 0,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE,
+            range: Some((0, 1)),
+            ..Default::default()
+        },
+    );
+    config.connector_properties.insert_property(
+        "vrr_capable",
+        Property {
+            id: 334,
+            value: 1,
+            flags: drm_ffi::DRM_MODE_PROP_RANGE | drm_ffi::DRM_MODE_PROP_IMMUTABLE,
+            range: Some((0, 1)),
+            ..Default::default()
+        },
+    );
+    let demand = Rc::new(Cell::new(FrameDemand {
+        scene_damage: true,
+        ..Default::default()
+    }));
+    let plans = Rc::new(Cell::new(0));
+    let callbacks = Rc::new(RefCell::new(Vec::new()));
+    let host = CallbackHost {
+        inner: DrawHost::default(),
+        demand: demand.clone(),
+        plans: plans.clone(),
+        callbacks: callbacks.clone(),
+    };
+    let (f, ()) = NativeRuntimeFixture::new_with_clock_marks(
+        MainLoop::new().unwrap(),
+        config,
+        true,
+        false,
+        |driver, loop_| (DrmOutputRuntime::new(driver, host, loop_), ()),
+    );
+    f.runtime.set_vrr_session_allowed(true);
+    f.runtime.set_vrr_topology_allowed(true);
+    f.runtime.set_vrr_mapping_allowed(true);
+    assert!(f.runtime.enable().unwrap());
+    f.raw_flip(commits(&f.device)[0].2, 1);
+    f.runtime.set_vrr_requested(true);
+    f.drive_to_commit(2);
+    assert_eq!(
+        f.runtime.inspect(|d| d.accepted_refresh_mode()).unwrap(),
+        Some(RefreshMode::Variable)
+    );
+    f.raw_flip(commits(&f.device)[1].2, 2);
+    let period = f.runtime.inspect(|d| d.scheduler().period()).unwrap();
+    let before = f.runtime.inspect(|d| d.statistics()).unwrap();
+    let planned = plans.get();
+    let committed = commits(&f.device).len();
+    demand.set(FrameDemand {
+        callbacks: true,
+        ..Default::default()
+    });
+    for delivered in 1..=4 {
+        f.runtime.schedule_demand_check(Reason::Surface, false);
+        readiness_until(&f, || callbacks.borrow().len() == delivered);
+    }
+    let timestamps = callbacks.borrow();
+    assert!(
+        timestamps
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= period)
+    );
+    // The known callback-only hint can wait without an extra early frame
+    // tick, and no KMS page flip has been presented in the meantime.
+    assert_eq!(plans.get(), planned + 4);
+    let after = f.runtime.inspect(|d| d.statistics()).unwrap();
+    assert_eq!(
+        after.frame_plans.callbacks_only,
+        before.frame_plans.callbacks_only + 4
+    );
+    assert_eq!(after.renders, before.renders);
+    assert_eq!(after.kms_commits, before.kms_commits);
+    assert_eq!(after.unique_completions, before.unique_completions);
+    assert_eq!(commits(&f.device).len(), committed);
+    assert_eq!(f.runtime.wakeup_armed(), None);
+    assert_eq!(f.runtime.timeout_armed(), None);
+}
+
+#[test]
 fn native_pacing_requires_current_refresh_authority_at_exact_flip_retirement() {
     use lawn_compositor::{
         backend::drm::drm_properties::Property, render::refresh_mode::RefreshMode,

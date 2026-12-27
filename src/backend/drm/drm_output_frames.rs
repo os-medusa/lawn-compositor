@@ -1497,6 +1497,14 @@ impl DrmOutputFrames {
         self.renderer_issue.get() && !self.retiring && !self.blanked && !self.recovering_flip
     }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
+        self.schedule_frame_with_hint(reason, full_repaint, false);
+    }
+    pub(crate) fn schedule_frame_with_hint(
+        &mut self,
+        reason: Reason,
+        full_repaint: bool,
+        callbacks_only: bool,
+    ) {
         if !self.accepts_frame_requests() {
             return;
         }
@@ -1507,7 +1515,17 @@ impl DrmOutputFrames {
             .full_repaint_query
             .as_ref()
             .is_some_and(|query| query());
-        self.scheduler.request(reason, full_repaint || scene_full);
+        if callbacks_only
+            && !full_repaint
+            && !scene_full
+            && !self.force_frame
+            && !self.vrr_force_frame
+            && !self.retry_full_repaint
+        {
+            self.scheduler.request_callbacks_only(reason);
+        } else {
+            self.scheduler.request(reason, full_repaint || scene_full);
+        }
     }
     pub fn warm_up(&mut self) {
         if self.accepts_frame_requests() {
@@ -2004,16 +2022,20 @@ impl DrmOutputFrames {
                 return;
             }
             if matches!(plan, FramePlan::Idle | FramePlan::CallbacksOnly) {
-                if matches!(plan, FramePlan::CallbacksOnly)
-                    && !host.dispatch_callbacks_only(sample_time)
-                {
+                let callbacks = matches!(plan, FramePlan::CallbacksOnly);
+                let deferred = callbacks && !self.scheduler.callbacks_only_ready(frame);
+                if callbacks && !deferred && !host.dispatch_callbacks_only(sample_time) {
                     self.scheduler.failed(frame);
                     return;
                 }
                 self.counters.frame_plans.copies_only =
                     self.counters.frame_plans.copies_only.saturating_add(1);
                 self.report_deadline_pressure(false);
-                self.scheduler.skipped(frame);
+                if callbacks && !deferred {
+                    self.scheduler.callbacks_only_completed(frame);
+                } else if !callbacks {
+                    self.scheduler.skipped(frame);
+                }
                 return;
             }
             // Newly exposed visual work needs the ordinary Present path.
@@ -2025,15 +2047,19 @@ impl DrmOutputFrames {
                 self.scheduler.skipped(frame);
                 return;
             }
-            FramePlan::CallbacksOnly if host.dispatch_callbacks_only(sample_time) => {
-                // No presentation event, GPU draw, or atomic submission.
-                self.counters.frame_plans.callbacks_only =
-                    self.counters.frame_plans.callbacks_only.saturating_add(1);
-                self.report_deadline_pressure(false);
-                self.scheduler.skipped(frame);
-                return;
-            }
             FramePlan::CallbacksOnly => {
+                if !self.scheduler.callbacks_only_ready(frame) {
+                    self.report_deadline_pressure(false);
+                    return;
+                }
+                if host.dispatch_callbacks_only(sample_time) {
+                    // No presentation event, GPU draw, or atomic submission.
+                    self.counters.frame_plans.callbacks_only =
+                        self.counters.frame_plans.callbacks_only.saturating_add(1);
+                    self.report_deadline_pressure(false);
+                    self.scheduler.callbacks_only_completed(frame);
+                    return;
+                }
                 self.counters.frame_plans.callback_fallback = self
                     .counters
                     .frame_plans

@@ -421,6 +421,66 @@ fn accepted_variable_refresh_retires_exact_frames_and_wakes_only_on_demand() {
     assert_eq!(f.s.deadline(), None);
 }
 #[test]
+fn variable_callback_only_clock_is_bounded_and_visual_demand_can_preempt() {
+    use lawn_compositor::render::refresh_mode::RefreshMode;
+    let mut f = Fixture::new();
+    f.start();
+    assert!(f.s.set_refresh_mode(RefreshMode::Variable));
+    f.s.request_callbacks_only(Reason::Surface);
+    let callback = f.s.begin();
+    assert_ne!(callback, 0);
+    assert!(f.s.callbacks_only_ready(callback));
+    f.s.callbacks_only_completed(callback);
+    assert_eq!(f.s.deadline(), None);
+    assert_eq!(f.s.pending_frames(), 0);
+
+    // Positive callback-only look-ahead avoids even starting a new frame
+    // tick until the logical refresh period, despite repeated requests.
+    f.s.request_callbacks_only(Reason::Surface);
+    let deadline = f.deadline();
+    assert_eq!(deadline, PERIOD + K_WAKEUP_SLACK);
+    for _ in 0..100 {
+        f.s.request_callbacks_only(Reason::Surface);
+        assert_eq!(f.deadline(), deadline);
+        assert_eq!(f.s.begin(), 0);
+    }
+    f.at(PERIOD - 1);
+    assert_eq!(f.s.begin(), 0);
+    f.due();
+    let callback = f.s.begin();
+    assert_ne!(callback, 0);
+    assert!(f.s.callbacks_only_ready(callback));
+    f.s.callbacks_only_completed(callback);
+    assert_eq!(f.s.deadline(), None);
+    assert_eq!(f.s.pending_frames(), 0);
+    assert_eq!(f.s.stats().timed_draws, 0);
+
+    // Unknown or newly visual work can wake immediately. If the actual
+    // plan is still only callbacks, retain it instead of issuing a flip
+    // or acknowledging a second callback before the logical deadline.
+    f.s.request_callbacks_only(Reason::Surface);
+    let delayed = f.deadline();
+    f.request();
+    assert_eq!(f.deadline(), f.now.get());
+    let callback = f.s.begin();
+    assert_ne!(callback, 0);
+    assert!(!f.s.callbacks_only_ready(callback));
+    assert_eq!(f.deadline(), delayed);
+    assert_eq!(f.s.pending_frames(), 0);
+
+    // A true visual change can preempt that deferred callback plan now.
+    f.request();
+    assert_eq!(f.deadline(), f.now.get());
+    let visual = f.s.begin();
+    assert_ne!(visual, 0);
+    assert!(f.s.submitted(visual));
+    assert_eq!(f.s.pending_frames(), 1);
+    assert_eq!(f.s.aimed_presentation_time(), None);
+    assert!(f.s.complete(visual, None));
+    assert_eq!(f.s.deadline(), None);
+}
+
+#[test]
 fn adaptive_queue_requires_measured_local_presents_and_preserves_demand_on_pressure() {
     let mut f = Fixture::new();
     f.s.set_max_pending_frames(2);

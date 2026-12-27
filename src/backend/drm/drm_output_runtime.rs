@@ -116,7 +116,8 @@ struct Inner {
     fatal_render: Cell<bool>,
     pending_render_fault: RefCell<Option<String>>,
     render_prepare_hook: Cell<Option<u64>>,
-    pending_requests: RefCell<Vec<(Reason, bool)>>,
+    // reason, full repaint, positively callback-only look-ahead
+    pending_requests: RefCell<Vec<(Reason, bool, bool)>>,
     demand_hints: Cell<DemandHints>,
     demand_check_posted: Cell<bool>,
     pending_probe_counts: Cell<(u64, u64, u64)>,
@@ -165,7 +166,8 @@ impl Inner {
                 .ok()
                 .and_then(|host| host.pending_frame_demand())
         };
-        let suppressed = demand.is_some_and(|demand| demand.plan(false) == FramePlan::Idle);
+        let plan = demand.map(|demand| demand.plan(false));
+        let suppressed = plan == Some(FramePlan::Idle);
         if !suspended {
             let (probes, skipped, conservative) = self.pending_probe_counts.get();
             self.pending_probe_counts.set((
@@ -186,7 +188,7 @@ impl Inner {
             let mut requests = self.pending_requests.borrow_mut();
             for reason in [Reason::Scene, Reason::Surface, Reason::Decoration] {
                 if hints.contains(reason) {
-                    requests.push((reason, false));
+                    requests.push((reason, false, plan == Some(FramePlan::CallbacksOnly)));
                 }
             }
         }
@@ -626,8 +628,8 @@ impl Inner {
                 self.refresh_retired_route_gpu_work();
             }
             if accepts_requests && !self.fatal_render.get() {
-                for (reason, full) in requests {
-                    driver.schedule_frame(reason, full);
+                for (reason, full, callbacks_only) in requests {
+                    driver.schedule_frame_with_hint(reason, full, callbacks_only);
                 }
             }
             if self.must_stop_before_issue() {
@@ -967,7 +969,7 @@ impl DrmOutputRuntime {
         self.0
             .pending_requests
             .borrow_mut()
-            .push((reason, full_repaint));
+            .push((reason, full_repaint, false));
         self.0.service();
     }
     pub fn set_color_transform(&self, transform: ColorTransform) {

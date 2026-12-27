@@ -90,6 +90,10 @@ pub struct OutputScheduler {
     now: Box<dyn Fn() -> Time>,
     state: State,
     next: Time,
+    // No hardware flip paces a callback-only VRR frame. Keep its logical
+    // callback clock separate from real presentation/backoff deadlines.
+    last_callbacks_at: Option<Time>,
+    callback_wait: Option<Time>,
     deadline: Time,
     frame_time: Time,
     sample_time: Time,
@@ -132,6 +136,8 @@ impl OutputScheduler {
             now: Box::new(now),
             state: State::Suspended,
             next: 0,
+            last_callbacks_at: None,
+            callback_wait: None,
             deadline: 0,
             frame_time: 0,
             sample_time: 0,
@@ -249,6 +255,8 @@ impl OutputScheduler {
             .expect("output timing epoch exhaustion");
         self.vblank = None;
         self.landed = None;
+        self.last_callbacks_at = None;
+        self.callback_wait = None;
         self.draw_times.clear();
         self.full_draw_times.clear();
         self.drawn_budget = self.period / 3;
@@ -287,6 +295,37 @@ impl OutputScheduler {
         vblank + (time - vblank).div_euclid(self.period) * self.period
     }
     pub fn request(&mut self, reason: Reason, full_repaint: bool) {
+        self.request_with_hint(reason, full_repaint, false);
+    }
+
+    /// Positive output-local look-ahead; this is only a scheduling hint.
+    /// An unknown or visual request can preempt the wait, and the fresh
+    /// frame plan is always authoritative.
+    pub fn request_callbacks_only(&mut self, reason: Reason) {
+        self.request_with_hint(reason, false, true);
+    }
+
+    fn callback_deadline(&self) -> Option<Time> {
+        if self.refresh_mode != RefreshMode::Variable {
+            return None;
+        }
+        let due = self.last_callbacks_at?.saturating_add(self.period);
+        // Compensate the normal early wakeup tolerance: unlike a draw
+        // aimed at vblank, these callbacks must not run before their
+        // nominal period, even when the millisecond timer fires early.
+        ((self.now)() < due).then(|| due.saturating_add(K_WAKEUP_SLACK))
+    }
+
+    fn request_with_hint(&mut self, reason: Reason, full_repaint: bool, callbacks_only: bool) {
+        if !callbacks_only || full_repaint || matches!(reason, Reason::Startup | Reason::Resume) {
+            if self.callback_wait.take().is_some() && self.state == State::Scheduled {
+                self.state = State::Idle;
+            }
+        } else if self.state == State::Idle && self.requested == self.consumed {
+            // Do not postpone an already scheduled unknown/visual request
+            // just because another callback hint arrived.
+            self.callback_wait = self.callback_deadline();
+        }
         self.stats.requests += 1;
         self.stats.reasons[reason as usize] += 1;
         if self.requested != self.consumed {
@@ -324,7 +363,7 @@ impl OutputScheduler {
             // The accepted hardware state owns its actual cadence/range.
             // Demand may draw immediately after retirement; next also
             // preserves the source's existing failure retry backoff.
-            self.deadline = now.max(self.next);
+            self.deadline = now.max(self.next).max(self.callback_wait.unwrap_or(now));
             self.state = State::Scheduled;
             return;
         }
@@ -462,6 +501,7 @@ impl OutputScheduler {
             return 0;
         }
         self.snapshot = self.requested;
+        self.callback_wait = None;
         self.began = now;
         self.serial += 1;
         self.frame = self.serial;
@@ -710,6 +750,37 @@ impl OutputScheduler {
         self.drawn_budget =
             (self.slowest_draw_time() + K_LATCH_MARGIN).clamp(self.period / 3, self.period);
     }
+    /// A fresh callback-only plan found no actual image for KMS to pace.
+    /// If the previous callback-only delivery was too recent in VRR mode,
+    /// retain the current request and wait for its logical deadline. New
+    /// potentially visual demand can still request an immediate replan.
+    pub fn callbacks_only_ready(&mut self, frame: u64) -> bool {
+        if frame == 0 || frame != self.frame || self.state != State::Rendering {
+            return false;
+        }
+        let Some(deadline) = self.callback_deadline() else {
+            return true;
+        };
+        self.frame = 0;
+        self.state = State::Idle;
+        // A more recent, unplanned request must not inherit this wait.
+        self.callback_wait = (self.requested == self.snapshot).then_some(deadline);
+        self.settle();
+        false
+    }
+
+    /// Pace subsequent callback-only work from the actual delivery time,
+    /// never an invented present/vblank stamp. Fixed mode still uses its
+    /// original slot clock and skipped-frame semantics.
+    pub fn callbacks_only_completed(&mut self, frame: u64) {
+        if frame != 0 && frame == self.frame && self.state == State::Rendering {
+            if self.refresh_mode == RefreshMode::Variable {
+                self.last_callbacks_at = Some((self.now)());
+            }
+            self.skipped(frame);
+        }
+    }
+
     pub fn skipped(&mut self, frame: u64) {
         if frame == 0 || frame != self.frame || self.state != State::Rendering {
             return;
