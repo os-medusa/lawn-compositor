@@ -158,20 +158,20 @@ fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> bool {
         && file::write_atomically(path, bytes).is_ok()
         && fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_ok()
 }
-fn entry_to_json(entry: &ClipboardEntry) -> Value {
+fn entry_to_json(entry: ClipboardEntry) -> Value {
     let mut v = Value::object(vec![
-        ("key".into(), Value::String(entry.key.clone())),
+        ("key".into(), Value::String(entry.key)),
         ("kind".into(), Value::Number(entry.kind as u8 as f64)),
     ]);
     if let Some(ms) = entry.copied {
         v.insert("copied".into(), Value::Number(ms as f64));
     }
-    v.insert("text".into(), Value::String(entry.text.clone()));
+    v.insert("text".into(), Value::String(entry.text));
     v.insert(
         "files".into(),
-        Value::Array(entry.files.iter().cloned().map(Value::String).collect()),
+        Value::Array(entry.files.into_iter().map(Value::String).collect()),
     );
-    v.insert("imageType".into(), Value::String(entry.image_type.clone()));
+    v.insert("imageType".into(), Value::String(entry.image_type));
     v
 }
 fn entry_from_json(v: &Value) -> Option<ClipboardEntry> {
@@ -431,10 +431,14 @@ impl ClipboardStore {
         if !self.loaded.get() {
             return;
         }
-        let index =
-            Value::Array(self.entries.borrow().iter().map(entry_to_json).collect()).serialize(true);
+        // Only snapshot metadata here. JSON construction and escaping can
+        // take time for a full history; keep both serialization and the
+        // atomic write on the same ordered file worker as body mutations.
+        let entries = self.entries.borrow().clone();
         let dir = self.dir.clone();
         file_thread().post(move || {
+            let index =
+                Value::Array(entries.into_iter().map(entry_to_json).collect()).serialize(true);
             write_private(&dir, &dir.join(INDEX_NAME), index.as_bytes());
         });
     }

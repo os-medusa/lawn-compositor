@@ -146,6 +146,76 @@ fn reads_and_writes_its_history() {
     assert!(!dir.join(key).exists());
 }
 #[test]
+fn ordered_index_snapshots_keep_unicode_private_and_do_not_restore_removed_entries() {
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let dir = tmp.path().join("history");
+    let ev = EventLoop::new().unwrap();
+    // The final character occupies two UTF-16 units; its body tail is not
+    // indexed, but must remain in the original payload.
+    let preview = format!("{}🐠", "a".repeat(INDEXED_TEXT_LENGTH - 2));
+    let first = text(&format!("{preview} body tail"));
+    let second = text("remove me");
+    let key = key_for(&first);
+    {
+        let store = ClipboardStore::new(&ev, dir.clone(), DEFAULT_LIMIT);
+        until(&ev, || store.is_loaded());
+        assert!(store.add(&first, Some(42)));
+        until(&ev, || store.entries().len() == 1);
+        assert!(store.add(&second, None));
+        until(&ev, || store.entries().len() == 2);
+        // Queue these snapshots without explicitly waiting. Store destruction
+        // must drain the last one, not let an older reorder win over removal.
+        store.move_to_top(&key);
+        store.remove(&key_for(&second));
+    }
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(dir.join("index.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let reopened = ClipboardStore::new(&ev, dir, DEFAULT_LIMIT);
+    until(&ev, || reopened.is_loaded());
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(reopened.entries()[0].key, key);
+    assert_eq!(reopened.entries()[0].text, preview);
+    assert_eq!(reopened.entries()[0].copied, Some(42));
+    assert_eq!(read_body(&reopened.body_path(&key)), first);
+    assert!(!reopened.body_path(&key_for(&second)).exists());
+}
+
+#[test]
+fn failed_index_snapshot_does_not_poison_later_snapshots_or_lose_body() {
+    let tmp = file::TemporaryDirectory::new().unwrap();
+    let dir = tmp.path().join("history");
+    let index = dir.join("index.json");
+    let ev = EventLoop::new().unwrap();
+    let store = ClipboardStore::new(&ev, dir.clone(), DEFAULT_LIMIT);
+    until(&ev, || store.is_loaded());
+    // A directory cannot be replaced by an atomic file rename.
+    fs::create_dir_all(&index).unwrap();
+    let first = text("preserve this");
+    assert!(store.add(&first, None));
+    until(&ev, || store.entries().len() == 1);
+    wait_for_file_thread();
+    assert!(index.is_dir());
+    assert_eq!(read_body(&store.body_path(&key_for(&first))), first);
+    fs::remove_dir(&index).unwrap();
+    assert!(store.add(&text("next"), None));
+    until(&ev, || store.entries().len() == 2);
+    wait_for_file_thread();
+    let records = Value::parse(&fs::read_to_string(index).unwrap()).unwrap();
+    assert_eq!(records.size(), 2);
+    assert_eq!(records[1]["text"].as_str(""), "preserve this");
+}
+
+#[test]
 fn clear_discards_pending_copies_and_preserves_later_copies() {
     let tmp = file::TemporaryDirectory::new().unwrap();
     let dir = tmp.path().join("history");
