@@ -25,7 +25,7 @@ use lawn_toolkit::base::{
     settings::Settings,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     thread,
@@ -44,6 +44,7 @@ struct Fixture {
     manager: Rc<WindowManager>,
     _seat: Rc<Seat>,
     directory: file::TemporaryDirectory,
+    frame_time: Cell<f64>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -74,6 +75,7 @@ impl Fixture {
             manager,
             _seat: seat,
             directory,
+            frame_time: Cell::new(1000.),
         }
     }
     fn edit<T>(&self, f: impl FnOnce(&mut SurfaceHierarchy) -> T) -> T {
@@ -128,12 +130,15 @@ impl Fixture {
             self.manager.on_pointer_motion(t, 0, PointF::new(x, y));
         });
     }
-    fn advance(&self, time: f64) {
+    fn advance_by(&self, delta_ms: f64) {
+        let time = self.frame_time.get() + delta_ms;
+        self.frame_time.set(time);
         self.edit(|t| self.manager.on_frame_started_at(t, time));
     }
     fn finish_slide(&self) {
-        self.advance(1000.);
-        self.advance(1000. + f64::from(SLIDE_DURATION_MS));
+        // Frame clocks are monotonic even when a new slide starts.
+        self.advance_by(1.);
+        self.advance_by(f64::from(SLIDE_DURATION_MS));
     }
     fn hide(&self, w: &Window) -> Hide {
         self.manager.dock_layout().auto_hide_state(w)
@@ -351,17 +356,17 @@ fn source_slide_easing_reversal_and_reached_side_geometry() {
     let dock = f.dock();
     f.finish_slide();
     f.behavior(Behavior::Always);
-    f.advance(1000.);
+    f.advance_by(1.);
     assert_eq!(dock.presentation_offset(), Point::default());
-    f.advance(1100.);
+    f.advance_by(100.);
     let mid = dock.presentation_offset();
     assert_eq!(mid, Point::new(0, 70));
     assert!(!dock.is_presentation_hidden());
     f.pointer(500., 799.);
     f.until(|| f.hide(&dock) == Hide::Shown);
-    f.advance(2000.);
+    f.advance_by(1.);
     assert_eq!(dock.presentation_offset(), mid);
-    f.advance(2200.);
+    f.advance_by(200.);
     assert_eq!(dock.presentation_offset(), Point::default());
     f.pointer(500., 400.);
     f.until(|| f.hide(&dock) == Hide::Hidden);
@@ -453,9 +458,9 @@ fn source_top_panel_fullscreen_reveal_push_and_bars_withdrawal() {
         reveals.0.borrow().as_slice(),
         &[(w.id(), 30, SLIDE_DURATION_MS)]
     );
-    f.advance(2000.);
+    f.advance_by(1.);
     assert_eq!(w.presentation_offset(), Point::default());
-    f.advance(2200.);
+    f.advance_by(200.);
     assert_eq!(w.presentation_offset(), Point::new(0, 30));
     // Narrow banners never send a fullscreen reveal/push despite also being panels.
     assert_ne!(banner.bounds().width(), output().width());
