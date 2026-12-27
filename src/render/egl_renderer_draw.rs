@@ -19,7 +19,7 @@ use super::{
     gl_texture::GlTexture,
     output_render_context::OutputRenderContext,
     renderer::{Color, MappedRect, RenderState, Renderer},
-    rounded_shape::{RoundedShape, continuous_corners},
+    rounded_shape::{RoundedShape, continuous_corners, corner_extent},
     texture::Texture,
 };
 use glow::HasContext;
@@ -764,6 +764,129 @@ impl Renderer for EglRenderer {
             &AffineTransform::default(),
             alpha,
         );
+    }
+    fn draw_covered_texture(
+        &mut self,
+        texture: &dyn Texture,
+        covering: &dyn Texture,
+        target: Rect,
+        alpha: f32,
+        mapping: &AffineTransform,
+    ) -> bool {
+        let Some((texture, covering)) = texture
+            .downcast_ref::<GlTexture>()
+            .zip(covering.downcast_ref::<GlTexture>())
+        else {
+            return false;
+        };
+        let scale = self.state.raster_scale();
+        let clips = self.state.rounded_clips();
+        if !self.current_draw()
+            || !self.can_reuse_texture(texture)
+            || !self.can_reuse_texture(covering)
+            || texture.size().is_empty()
+            || covering.size().is_empty()
+            || self.outline_width > 0.
+            || clips.len() > 16
+            || !scale.is_finite()
+            || scale <= 0.
+            || self.state.output_context().transform != 0
+            || self.state.overwrite_opaque
+            || self.state.opacity_scale != 1.
+            || self.state.capturing
+            || self.state.color_managed()
+            || self.state.source_color_description() != ColorDescription::default()
+            || texture.properties().working_color.get().is_some()
+            || covering.properties().working_color.get().is_some()
+            || (covering.format().has_alpha() && !covering.metadata().content_opaque.get())
+            || (covering.target() != glow::TEXTURE_2D
+                && self.programs.as_ref().is_none_or(|p| p.external.is_none()))
+        {
+            return false;
+        }
+
+        // The two buffers may align differently despite identical logical
+        // bounds. Only discard pixels inside both of their actual draws.
+        let target = RectF::from(target);
+        let (outer, uv) = self.align_texture_draw(texture, target, mapping);
+        let (cover, _) = self.align_texture_draw(covering, target, &AffineTransform::default());
+        if outer.is_empty() || cover.is_empty() {
+            return false;
+        }
+        let mut hole = self
+            .state
+            .pixels_inside(target)
+            .intersected(self.state.pixels_inside(cover));
+        if clips.is_empty() {
+            return hole == outer && hole == self.state.pixels_around(target);
+        }
+
+        // Both layers contribute to antialiased rounded edges. Keep a
+        // conservative margin for corner coverage, filtering and alignment.
+        for clip in clips {
+            if clip.excluded {
+                return false;
+            }
+            let x = corner_extent(
+                clip.radius * clip.radius_scale.width,
+                clip.bounds.width() / 2.,
+            ) + 2. / scale;
+            let y = corner_extent(
+                clip.radius * clip.radius_scale.height,
+                clip.bounds.height() / 2.,
+            ) + 2. / scale;
+            if !x.is_finite()
+                || !y.is_finite()
+                || clip.bounds.width() <= 2. * x
+                || clip.bounds.height() <= 2. * y
+            {
+                return false;
+            }
+            hole = hole.intersected(clip.bounds.adjusted(x, y, -x, -y));
+        }
+        let inside = self.state.pixels_inside(hole).intersected(outer);
+        if hole.is_empty() || inside.is_empty() {
+            return false;
+        }
+
+        // Align once, so every strip samples the original mapping and its
+        // neighbours agree on shared edges. Batch all four strips together.
+        let mut vertices = [0.; 48];
+        let mut coords = [0.; 48];
+        let mut count = 0;
+        for strip in [
+            RectF::from_edges(outer.left(), outer.top(), outer.right(), inside.top()),
+            RectF::from_edges(outer.left(), inside.bottom(), outer.right(), outer.bottom()),
+            RectF::from_edges(outer.left(), inside.top(), inside.left(), inside.bottom()),
+            RectF::from_edges(inside.right(), inside.top(), outer.right(), inside.bottom()),
+        ] {
+            if strip.is_empty() {
+                continue;
+            }
+            let part = AffineTransform::new(
+                strip.width() / outer.width(),
+                0.,
+                0.,
+                strip.height() / outer.height(),
+                (strip.left() - outer.left()) / outer.width(),
+                (strip.top() - outer.top()) / outer.height(),
+            );
+            let (v, t) = self.texture_quad(
+                texture,
+                strip,
+                &(part * uv.clone()),
+                &AffineTransform::default(),
+            );
+            for i in QUAD_TRIANGLES {
+                vertices[count..count + 2].copy_from_slice(&v[2 * i..2 * i + 2]);
+                coords[count..count + 2].copy_from_slice(&t[2 * i..2 * i + 2]);
+                count += 2;
+            }
+        }
+        if count != 0 {
+            self.texture_triangles(texture, &vertices[..count], &coords[..count], None, alpha);
+        }
+        true
     }
     fn draw_texture_mapped_rects(
         &mut self,

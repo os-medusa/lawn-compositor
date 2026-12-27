@@ -325,6 +325,20 @@ pub trait Renderer {
         mapping: &AffineTransform,
     );
 
+    /// Draw only the parent pixels not guaranteed to be overwritten by
+    /// an immediately following opaque surface. Returning false leaves the
+    /// ordinary mapped draw to the caller.
+    fn draw_covered_texture(
+        &mut self,
+        _: &dyn Texture,
+        _: &dyn Texture,
+        _: Rect,
+        _: f32,
+        _: &AffineTransform,
+    ) -> bool {
+        false
+    }
+
     fn prepare_damage(&mut self, _: &Region, _: &[Rect]) {}
     /// Scene opt-in: only audited independent paints may split physical
     /// writes into distinct scissors. Other renderers remain conservative.

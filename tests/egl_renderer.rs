@@ -209,6 +209,166 @@ fn native_texture_pixels_bgr_mapping_and_opaque_dimming() {
 }
 
 #[test]
+fn native_opaque_subsurface_preserves_parent_rounded_edges() {
+    use lawn_compositor::scene::{
+        node_behavior::NodeBehavior,
+        surface_node::{SurfaceNode, SurfaceTexture},
+    };
+
+    let mut f = Frame::new(Size::new(160, 160));
+    let bounds = Rect::new(4, 4, 72, 72);
+    let parent = SurfaceNode::create("parent");
+    parent.set_geometry(bounds);
+    let child = SurfaceNode::create("opaque child");
+    child.set_geometry(Rect::new(0, 0, 72, 72));
+
+    let pixels = |side: usize| {
+        (0..side * side)
+            .flat_map(|i| [i as u8, 0, 255, 255])
+            .collect::<Vec<_>>()
+    };
+    let parent_texture: Rc<dyn Texture> = Rc::from(
+        f.renderer
+            .uploader()
+            .create(
+                Size::new(144, 144),
+                &pixels(144),
+                144 * 4,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap(),
+    );
+    let child_texture: Rc<dyn Texture> = Rc::from(
+        f.renderer
+            .uploader()
+            .create(
+                Size::new(72, 72),
+                &pixels(72),
+                72 * 4,
+                PixelFormat::Rgba8888,
+            )
+            .unwrap(),
+    );
+    SurfaceNode::set_texture(
+        &parent,
+        Some(SurfaceTexture::Texture(parent_texture.clone())),
+    );
+    SurfaceNode::set_texture(&child, Some(SurfaceTexture::Texture(child_texture.clone())));
+    let child = parent.add_child(child).ok().unwrap();
+    let opaque = |value| {
+        child
+            .with(|node| SurfaceNode::set_opaque(node, value))
+            .unwrap();
+    };
+    let paint = |f: &mut Frame, value| {
+        opaque(value);
+        f.renderer.clear(GREEN);
+        parent.render(&mut f.renderer);
+        read_output(f)
+    };
+    let covered = |f: &mut Frame| {
+        opaque(true);
+        f.renderer.clear(GREEN);
+        parent
+            .behavior::<SurfaceNode>()
+            .unwrap()
+            .paint(&parent, &mut f.renderer, bounds);
+        // Prove we actually skipped the hidden body, not just produced the
+        // correct final image by drawing the full parent as before.
+        assert_eq!(f.pixel(40, 40), [0, 255, 0, 255]);
+    };
+
+    for scale in [1., 1.25, 1.5, 2.] {
+        f.renderer.set_output_context(OutputRenderContext {
+            output_id: "opaque-subsurface".into(),
+            logical_viewport: Rect::new(0, 0, 80, 80),
+            native_target_size: f.size,
+            scale,
+            ..Default::default()
+        });
+        covered(&mut f);
+        assert_eq!(
+            paint(&mut f, false).bits(),
+            paint(&mut f, true).bits(),
+            "scale {scale}"
+        );
+        f.renderer.push_rounded_clip(RoundedShape {
+            bounds: RectF::from(bounds),
+            radius: 10.,
+            ..Default::default()
+        });
+        covered(&mut f);
+        assert_eq!(
+            paint(&mut f, false).bits(),
+            paint(&mut f, true).bits(),
+            "round {scale}"
+        );
+        child
+            .with(|node| SurfaceNode::set_alpha(node, 0.5))
+            .unwrap();
+        assert_eq!(
+            paint(&mut f, false).bits(),
+            paint(&mut f, true).bits(),
+            "alpha {scale}"
+        );
+        child
+            .with(|node| {
+                SurfaceNode::set_alpha(node, 1.);
+                node.set_geometry(Rect::new(1, 0, 72, 72));
+            })
+            .unwrap();
+        assert_eq!(
+            paint(&mut f, false).bits(),
+            paint(&mut f, true).bits(),
+            "offset {scale}"
+        );
+        child
+            .with(|node| node.set_geometry(Rect::new(0, 0, 72, 72)))
+            .unwrap();
+        f.renderer.pop_rounded_clip();
+
+        // A promoted or hidden child will not actually repaint the cover.
+        for promoted in [true, false] {
+            child
+                .with(|node| {
+                    node.set_promoted_to_overlay(promoted);
+                    node.set_visible(promoted);
+                })
+                .unwrap();
+            f.renderer.clear(GREEN);
+            parent
+                .behavior::<SurfaceNode>()
+                .unwrap()
+                .paint(&parent, &mut f.renderer, bounds);
+            assert_ne!(f.pixel(40, 40), [0, 255, 0, 255]);
+        }
+        child.with(|node| node.set_visible(true)).unwrap();
+
+        // Excluded clips may expose a curved hole; keep the original draw.
+        f.renderer.push_excluded_rounded_clip(RoundedShape {
+            bounds: RectF::new(20., 20., 20., 20.),
+            radius: 5.,
+            ..Default::default()
+        });
+        assert!(!f.renderer.draw_covered_texture(
+            parent_texture.as_ref(),
+            child_texture.as_ref(),
+            bounds,
+            1.,
+            &AffineTransform::default(),
+        ));
+        assert_eq!(
+            paint(&mut f, false).bits(),
+            paint(&mut f, true).bits(),
+            "excluded {scale}"
+        );
+        f.renderer.pop_rounded_clip();
+    }
+    assert!(!f.renderer.frame_failed());
+    f.renderer.cancel_frame();
+}
+
+#[test]
 fn native_grid_and_crossfade_source_programs() {
     let mut f = Frame::new(Size::new(8, 8));
     let red = f

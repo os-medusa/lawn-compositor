@@ -416,6 +416,59 @@ impl SurfaceNode {
         node.notify_damage(&repaint);
     }
 
+    /// A child's opaque body may hide the parent's texture only if it
+    /// paints next. An intervening draw could need the parent as a backdrop.
+    fn covering_child(&self, node: &NodeView, renderer: &dyn Renderer) -> Option<SurfaceTexture> {
+        let state = renderer.state();
+        if state.capturing
+            || state.reveal_hidden_surfaces
+            || state.opacity_scale != 1.0
+            || state.overwrite_opaque
+            || !self.content_glass.borrow().rect.is_empty()
+        {
+            return None;
+        }
+        let children = node.children();
+        let above = children.get(node.children_below_parent()..)?;
+        // Non-surface siblings may replace the ordinary draw traversal.
+        if !above.iter().all(|child| {
+            child
+                .with(|node| node.behavior::<Self>().is_some())
+                .unwrap_or(false)
+        }) {
+            return None;
+        }
+        above.first()?.with(|child| {
+            let surface = child.behavior::<Self>()?;
+            if !child.is_visible()
+                || child.children_below_parent() != 0
+                || child.is_promoted_to_overlay()
+                || child.is_excluded_from_capture()
+                || child.overview_clip().is_some()
+                || child.geometry() != Rect::from(node.geometry().size())
+                || surface.content() != Content::Opaque
+                || surface.alpha() != 1.0
+                || surface.has_subsurface_blur()
+                || !surface.content_glass.borrow().rect.is_empty()
+                || !surface.texture_mapping().is_identity()
+                || surface.color.get() != ColorDescription::default()
+                || !child.children().iter().all(|grandchild| {
+                    grandchild
+                        .with(|node| node.behavior::<Self>().is_some())
+                        .unwrap_or(false)
+                })
+            {
+                return None;
+            }
+            let texture = surface.texture()?;
+            // Keep the imported child's normal fence wait and GPU read pin
+            // in its actual paint. A failure there rejects the frame on GLES.
+            renderer
+                .can_reuse_texture(texture.texture())
+                .then_some(texture)
+        })?
+    }
+
     fn paint_content_glass(&self, renderer: &mut dyn Renderer, absolute: Rect) {
         if !self.reads_content_glass() {
             return;
@@ -530,9 +583,25 @@ impl NodeBehavior for SurfaceNode {
                     restore.renderer.pop_rounded_clip();
                 }
             } else {
-                restore
-                    .renderer
-                    .draw_texture_mapped(texture.texture(), absolute, alpha, &mapping);
+                let covered = self
+                    .covering_child(node, restore.renderer)
+                    .is_some_and(|cover| {
+                        restore.renderer.draw_covered_texture(
+                            texture.texture(),
+                            cover.texture(),
+                            absolute,
+                            alpha,
+                            &mapping,
+                        )
+                    });
+                if !covered {
+                    restore.renderer.draw_texture_mapped(
+                        texture.texture(),
+                        absolute,
+                        alpha,
+                        &mapping,
+                    );
+                }
             }
         }
         self.paint_content_glass(renderer, absolute);
