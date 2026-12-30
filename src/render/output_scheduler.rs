@@ -783,6 +783,7 @@ impl OutputScheduler {
                         && front.punctual
                         && !front.queued
                         && front.period == self.period
+                        && snapshot.draw.is_some_and(|draw| draw.done <= now)
                 })
                 .and_then(|presented| {
                     snapshot.sample(

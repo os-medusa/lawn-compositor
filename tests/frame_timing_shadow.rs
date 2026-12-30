@@ -172,6 +172,39 @@ fn invalid_and_old_epoch_evidence_never_train_new_route() {
 }
 
 #[test]
+fn draw_evidence_cannot_extend_beyond_current_processing_time() {
+    let mut h = Head::new(true);
+    // A kernel presentation stamp truncated to microseconds may be 500ns
+    // earlier than a real draw mark, but neither event can be in our future.
+    let (frame, _, aimed) = h.submit(false);
+    h.scheduler.drawn_observed(
+        frame,
+        DrawObservation {
+            done: aimed + 500,
+            source: DrawTimeSource::GpuMark,
+            route: Some(DrawRoute::Composited),
+        },
+    );
+    h.now.set(aimed);
+    assert!(h.scheduler.complete(frame, Some(aimed)));
+    assert_eq!(h.scheduler.cost_shadow_samples().count(), 0);
+
+    let (frame, _, aimed) = h.submit(false);
+    h.scheduler.drawn_observed(
+        frame,
+        DrawObservation {
+            done: aimed + 500,
+            source: DrawTimeSource::GpuMark,
+            route: Some(DrawRoute::Composited),
+        },
+    );
+    h.now.set(aimed + 1000);
+    assert!(h.scheduler.complete(frame, Some(aimed)));
+    assert_eq!(h.scheduler.cost_shadow_samples().count(), 1);
+    assert_eq!(h.latest().done, aimed + 500);
+}
+
+#[test]
 fn measured_miss_and_timestamp_provenance_survive_retirement_once() {
     let mut h = Head::new(true);
     let (frame, start, aimed) = h.submit(false);
