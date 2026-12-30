@@ -5,7 +5,7 @@
 //! when it samples nothing. Neither barrier proves opacity for presentation.
 use super::{NodeView, Rect, RectF, Size, SurfaceNode};
 use crate::render::{
-    damage::BackdropFootprint,
+    damage::{SurfaceBackdropFootprint, backdrop_output_source},
     glass::{BackdropItem, GlassParams},
 };
 use lawn_toolkit::{
@@ -39,21 +39,9 @@ pub(super) struct EffectPlan {
 
 impl EffectPlan {
     pub(super) fn new(viewport: Rect, pixels: Size, scale: f64) -> Self {
-        // Same origin as BackdropSource::source_rect on this untransformed output.
-        let origin = PointF::from(viewport.top_left()) * scale;
-        // Very distant, greatly scaled global coordinates may not fit an EGL
-        // source rect. A truncated origin is not a non-intersection proof.
-        let fits = |v: f64, extent: i32| {
-            v.round() >= f64::from(i32::MIN) && v.round() + f64::from(extent) <= f64::from(i32::MAX)
-        };
         Self {
             viewport,
-            source: (fits(origin.x, pixels.width) && fits(origin.y, pixels.height)).then(|| {
-                Rect::from_origin_size(
-                    Point::new(origin.x.round() as i32, origin.y.round() as i32),
-                    pixels,
-                )
-            }),
+            source: backdrop_output_source(viewport, pixels, scale),
             scale,
             barriers: Vec::new(),
         }
@@ -128,22 +116,19 @@ impl EffectPlan {
             let scale = self.scale;
             let anchor = PointF::from(absolute.top_left());
             let viewport_origin = PointF::from(self.viewport.top_left());
-            let p = (anchor - viewport_origin) * scale;
-            // Match EglRenderer::draw_backdrop_common's pixel_aligned(anchor).
-            let snap = viewport_origin + PointF::new(p.x.round(), p.y.round()) / scale - anchor;
-            let geometric_clip = RectF::from(absolute).scaled(scale).to_enclosing_rect();
-            let lens = RectF::from(local.translated(absolute.x(), absolute.y()))
-                .translated(snap.x, snap.y)
-                .scaled(scale);
-            let shape = shape
-                .filter(|shape| glass.enabled && !shape.is_empty())
-                .map(|shape| {
-                    let shape = shape
-                        .translated(anchor.x, anchor.y)
-                        .translated(snap.x, snap.y);
-                    RectF::from(shape.bounding_rect()).scaled(scale)
-                });
-            let Some(area) = BackdropFootprint::new(lens, shape, geometric_clip, source) else {
+            let Some(SurfaceBackdropFootprint {
+                area,
+                snap,
+                clip: geometric_clip,
+            }) = SurfaceBackdropFootprint::new(
+                local,
+                shape.filter(|_| glass.enabled),
+                absolute,
+                self.viewport,
+                source,
+                scale,
+            )
+            else {
                 return;
             };
             // Capture and GL scissor use BackdropSource::framebuffer_rect

@@ -10,6 +10,7 @@ use super::{
     color_description::ColorDescription,
     color_description::OutputColorMode,
     color_transform::ColorTransform,
+    damage::backdrop_output_source,
     egl_renderer::{ClipState, EglRenderer, TextureUniformState},
     gl_hdr_color::{
         compatible_working_texture, layer_description, solid_color, working_reference_white,
@@ -669,6 +670,25 @@ impl Renderer for EglRenderer {
     }
     fn viewport_size(&self) -> Size {
         self.pass.viewport()
+    }
+    fn output_backdrop_source(&self) -> Option<Rect> {
+        let context = self.state.output_context();
+        let viewport = context.logical_viewport;
+        let pixels = self.pass.viewport();
+        if self.current.is_none()
+            || self.state.capturing
+            || !self.pass.is_output_pass()
+            || self.state.raster_scale() != context.scale
+            || context.transform != 0
+            || pixels != context.native_target_size
+            || (!context.native_content_rect.is_empty()
+                && context.native_content_rect != Rect::from(pixels))
+            || self.pass.offset() != PointF::from(viewport.top_left())
+        {
+            return None;
+        }
+        // The current repair scissor clips writes, not the root capture.
+        backdrop_output_source(viewport, pixels, context.scale)
     }
     fn fail_frame(&mut self) {
         self.frame_failed = true;

@@ -1792,3 +1792,165 @@ fn hidden_frost_is_invalidated_by_base_update_before_reveal() {
         "revealed frost differs from always-visible control"
     );
 }
+
+#[test]
+fn shifted_edge_capture_propagates_damage_from_its_interior_strip() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(400, 400);
+    let glass = GlassParams {
+        blur_sigma: 0.05,
+        displacement: 0.,
+        aura_spread: 20.,
+        aura_sigma: 80.,
+        items_read_aura: true,
+        ..bare_glass()
+    };
+    // Test two orientations, including a corner where both axes of capture
+    // shift. The source is outside a nominal 92px growth of the lens but
+    // inside the capture texture which preserves its size near an edge.
+    for (lens, old_patch, new_patch, item) in [
+        (
+            Rect::new(0, 140, 120, 120),
+            Rect::new(310, 160, 80, 80),
+            Rect::new(215, 160, 80, 80),
+            RectF::new(80., 25., 34., 70.),
+        ),
+        (
+            Rect::new(280, 0, 120, 120),
+            Rect::new(10, 10, 80, 80),
+            Rect::new(105, 10, 80, 80),
+            RectF::new(6., 25., 34., 70.),
+        ),
+    ] {
+        let mut f = Frame::new(size, 8);
+        let mut scene = Scene::default();
+        scene.set_size(size);
+        scene.set_background(BLACK);
+        let patch = add_color(&scene, WHITE, old_patch);
+        let lens_node = add_blur(&mut f, &scene, lens, glass);
+        lens_node.with(|node| {
+            SurfaceNode::set_background_blur(
+                node,
+                Blur {
+                    rect: Rect::from(lens.size()),
+                    glass,
+                    items: vec![BackdropItem {
+                        rect: item,
+                        radius: 8.,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        });
+        scene.render(&mut f.renderer);
+        let before = f.pixels();
+        assert!(f.renderer.end_frame(&f.target));
+        patch.with(|node| node.set_geometry(new_patch));
+        assert!(f.renderer.begin_frame(f.target.clone()));
+        scene.render(&mut f.renderer);
+        let partial = f.pixels();
+        let full = f.renderer.capture_frame(|r| scene.render(r));
+        // First prove the source change genuinely influences the lens. The
+        // tiny base sigma makes raw and filtered reference input equivalent.
+        let (mut changed, mut error) = (0, 0);
+        for y in lens.top()..lens.bottom() {
+            for x in lens.left()..lens.right() {
+                for c in 0..3 {
+                    changed =
+                        changed.max((channel(&before, x, y, c) - channel(&full, x, y, c)).abs());
+                    error = error.max((channel(&partial, x, y, c) - channel(&full, x, y, c)).abs());
+                }
+            }
+        }
+        assert!(
+            changed > 4,
+            "the shifted strip has no visible influence: {changed}"
+        );
+        assert!(
+            error <= 1,
+            "retained effect disagrees with full draw: {error}"
+        );
+    }
+}
+
+#[test]
+fn preprepared_repair_preserves_source_identity_and_ignores_off_output_dirt() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(400, 400);
+    let context = OutputRenderContext {
+        logical_viewport: Rect::from(size),
+        native_target_size: size,
+        ..Default::default()
+    };
+    let mut f = Frame::new(size, 8);
+    let mut scene = Scene::default();
+    scene.set_size(Size::new(800, 400));
+    scene.set_background(BLACK);
+    let outside = add_color(&scene, WHITE, Rect::new(400, 150, 20, 20));
+    let _lens = add_blur(
+        &mut f,
+        &scene,
+        Rect::new(280, 120, 120, 160),
+        GlassParams {
+            blur_sigma: 1.,
+            displacement: 50.,
+            ..bare_glass()
+        },
+    );
+    scene.render(&mut f.renderer);
+    assert!(f.renderer.end_frame(&f.target));
+    assert!(!scene.has_damage(&context));
+
+    // SceneOutputHost may pre-prepare repair for retry/overlay transitions.
+    // That scissor is not a new capture source or a scene mutation.
+    assert!(f.renderer.begin_frame(f.target.clone()));
+    f.renderer.apply_repaint(Rect::new(280, 120, 120, 160));
+    assert_eq!(f.renderer.output_backdrop_source(), Some(Rect::from(size)));
+    scene.render(&mut f.renderer);
+    assert!(f.renderer.end_frame(&f.target));
+    assert!(!scene.has_damage(&context));
+
+    // An integer edge capture cannot depend on pixels beyond this output,
+    // even if a nominal logical halo intersects an adjacent output.
+    outside.with(|node| node.set_geometry(Rect::new(400, 170, 20, 20)));
+    assert!(!scene.has_damage(&context));
+}
+
+#[test]
+fn undrawn_invalidated_backdrop_is_not_a_retained_read_proof() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(128, 128);
+    let mut f = Frame::new(size, 8);
+    let lens = Rect::new(10, 10, 80, 80);
+    {
+        let mut pass = BackdropPass::new(&mut f.renderer, 1, &[]);
+        pass.renderer().clear(BLUE);
+        pass.renderer().draw_background_blur(
+            lens,
+            12,
+            lens,
+            &GlassParams::default(),
+            &Path::new(),
+            7,
+        );
+    }
+    assert!(f.renderer.end_frame(&f.target));
+    assert!(f.renderer.keeps_backdrop(1, 7));
+
+    assert!(f.renderer.begin_frame(f.target.clone()));
+    {
+        let _pass = BackdropPass::new(
+            &mut f.renderer,
+            1,
+            &[lawn_compositor::render::renderer::KeptBackdrop {
+                owner: 7,
+                stale: true,
+                ..Default::default()
+            }],
+        );
+        // The invalidated effect was not reached in this repair pass.
+    }
+    assert!(f.renderer.end_frame(&f.target));
+    assert!(!f.renderer.keeps_backdrop(1, 7));
+}

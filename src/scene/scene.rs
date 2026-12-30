@@ -3,11 +3,12 @@
 
 //! Original scene root/size, per-output damage and draw traversal.
 use super::{
-    damage_tracker::{DamageTracker, DamageViewport},
+    damage_tracker::{BackdropProjection, DamageTracker, DamageViewport},
     node::{Node, NodeView},
     overlay_candidate::remove_occluded_presentation_in_viewport,
 };
 use crate::render::{
+    damage::backdrop_output_source,
     output_render_context::OutputRenderContext,
     renderer::{BackdropPass, Color, Renderer},
 };
@@ -98,11 +99,39 @@ impl Scene {
         if context.logical_viewport.is_empty() {
             DamageViewport::Geometry(self.root.geometry())
         } else {
-            DamageViewport::SceneOutput(context.logical_viewport)
+            let viewport = context.logical_viewport;
+            let scale = context.scale;
+            let overhang = if scale.fract() == 0. { 0. } else { 1. };
+            // Logical repaint mapping must cover every source pixel. Keep
+            // alternate content rectangles and unproved maps conservative.
+            let source = if context.transform == 0
+                && (context.native_content_rect.is_empty()
+                    || context.native_content_rect == Rect::from(context.native_target_size))
+                && (f64::from(viewport.width()) * scale + overhang).ceil()
+                    >= f64::from(context.native_target_size.width)
+                && (f64::from(viewport.height()) * scale + overhang).ceil()
+                    >= f64::from(context.native_target_size.height)
+            {
+                backdrop_output_source(
+                    context.logical_viewport,
+                    context.native_target_size,
+                    context.scale,
+                )
+            } else {
+                None
+            };
+            DamageViewport::SceneOutput(
+                context.logical_viewport,
+                source.map(BackdropProjection::Proven),
+            )
         }
     }
     pub fn viewport_for(&self, context: &OutputRenderContext) -> Rect {
-        self.damage_viewport(context).rect()
+        if context.logical_viewport.is_empty() {
+            self.root.geometry()
+        } else {
+            context.logical_viewport
+        }
     }
 
     pub fn requires_full_repaint(&self, viewport: Rect) -> bool {
@@ -299,7 +328,9 @@ impl Scene {
         let ((damage, body_coverage), samples, scope, kept) = {
             let mut trackers = self.damage_trackers.borrow_mut();
             let tracker = trackers.entry(context.output_id.clone()).or_default();
-            let viewport = self.damage_viewport(&context);
+            let viewport = self
+                .damage_viewport(&context)
+                .verify_backdrop(renderer.output_backdrop_source());
             let damage = if context.frame == 0 {
                 // Stand-alone renderer/tests have no display submission token.
                 tracker.update_for_draw(

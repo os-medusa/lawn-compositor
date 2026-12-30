@@ -11,7 +11,7 @@ fn observe(tracker: &mut DamageTracker, root: &NodeView, viewport: Rect) -> Regi
     tracker
         .update_for_draw(
             root,
-            DamageViewport::SceneOutput(viewport),
+            DamageViewport::SceneOutput(viewport, None),
             1.,
             0,
             None,
@@ -112,7 +112,7 @@ fn unknown_and_offscreen_passes_keep_conservative_cross_output_damage() {
         let domain = if viewport_fallback {
             DamageViewport::Geometry(viewport)
         } else {
-            DamageViewport::SceneOutput(viewport)
+            DamageViewport::SceneOutput(viewport, None)
         };
         tracker.update_for_draw(&root, domain, scale, transform, None, None);
         panel.with(|p| p.set_geometry(Rect::new(10, 95 + offset, 50, 12)));
@@ -161,7 +161,7 @@ fn caller_and_viewport_provenance_separate_capture_and_display_lookahead() {
     assert!(scene.has_damage(&fallback));
 
     let mut tracker = DamageTracker::default();
-    let domain = DamageViewport::SceneOutput(rect);
+    let domain = DamageViewport::SceneOutput(rect, None);
     observe(&mut tracker, scene.root(), rect);
     assert!(!tracker.has_damage_in(scene.root(), domain, 1., 0));
     // The cached empty display result is NOT valid for generic capture.
@@ -186,7 +186,13 @@ fn losing_visibility_does_not_pay_old_display_debt() {
     let panel = root.add_child(panel).unwrap();
     let mut tracker = DamageTracker::default();
     let stage = |t: &mut DamageTracker, token| {
-        t.stage_output(token, &root, DamageViewport::SceneOutput(output), 1., 0)
+        t.stage_output(
+            token,
+            &root,
+            DamageViewport::SceneOutput(output, None),
+            1.,
+            0,
+        )
     };
     stage(&mut tracker, 1);
     assert!(tracker.accept_output(1));
@@ -196,7 +202,7 @@ fn losing_visibility_does_not_pay_old_display_debt() {
     assert_eq!(stage(&mut tracker, 2), old);
     assert!(tracker.discard_output(2));
     // No fresh scene writes: the same pixels are still owed until presented.
-    assert!(!tracker.has_damage_in(&root, DamageViewport::SceneOutput(output), 1., 0));
+    assert!(!tracker.has_damage_in(&root, DamageViewport::SceneOutput(output, None), 1., 0));
     assert_eq!(stage(&mut tracker, 3), old);
     assert!(tracker.accept_output(3));
     assert!(tracker.present_output(3));
@@ -266,4 +272,51 @@ fn clipped_opaque_foreground_partial_repair_matches_full_rgba() {
     assert_eq!(full.pixel(12, 1), 0xff00ff00);
     assert_eq!(partial.bits(), full.bits());
     renderer.cancel_frame();
+}
+
+#[test]
+fn changing_source_proof_is_not_a_layout_or_display_damage_change() {
+    use super::BackdropProjection;
+    use crate::{
+        render::glass::GlassParams,
+        scene::surface_node::{Blur, SurfaceNode},
+    };
+
+    let root = Node::default();
+    let viewport = Rect::new(0, 0, 400, 400);
+    let lens = SurfaceNode::create("glass");
+    lens.set_geometry(Rect::new(100, 100, 120, 120));
+    SurfaceNode::set_background_blur(
+        &lens,
+        Blur {
+            rect: Rect::new(0, 0, 120, 120),
+            glass: GlassParams {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    root.add_child(lens).unwrap();
+    let proven = DamageViewport::SceneOutput(viewport, Some(BackdropProjection::Proven(viewport)));
+    let mut tracker = DamageTracker::default();
+    let observe = |tracker: &mut DamageTracker, projection| {
+        tracker
+            .update_for_draw(&root, projection, 1., 0, None, None)
+            .0
+    };
+    assert_eq!(observe(&mut tracker, proven), Region::from(viewport));
+    let unproved = proven.verify_backdrop(None);
+    assert!(observe(&mut tracker, unproved).is_empty());
+    assert!(tracker.kept_backdrops(&|_| true)[0].stale);
+    assert!(!tracker.has_damage_in(&root, proven, 1., 0));
+    assert!(observe(&mut tracker, proven).is_empty());
+    assert!(tracker.kept_backdrops(&|_| true)[0].stale);
+
+    // A real source layout change can invalidate retained captures.
+    let changed = DamageViewport::SceneOutput(
+        viewport,
+        Some(BackdropProjection::Proven(Rect::new(0, 0, 399, 400))),
+    );
+    assert_eq!(observe(&mut tracker, changed), Region::from(viewport));
 }

@@ -6,9 +6,10 @@
 use super::glass::{BackdropItem, GlassParams, GlassRim};
 use super::output_render_context::OutputRenderContext;
 use lawn_toolkit::base::{
-    geometry::{Rect, RectF, Size},
+    geometry::{Point, PointF, Rect, RectF, Size},
     region::Region,
 };
+use lawn_toolkit::ui::path::Path;
 use std::collections::VecDeque;
 
 pub const K_BACKDROP_BLUR_SUPPORT: i32 = 90;
@@ -107,6 +108,94 @@ impl BackdropFootprint {
         );
         let reads = Rect::from_edges(x, y, r, b);
         (!reads.is_empty()).then_some(reads)
+    }
+}
+
+/// The framebuffer source of an unrotated output. Global device coordinates
+/// use the same rounded origin as BackdropSource::framebuffer_rect.
+pub(crate) fn backdrop_output_source(viewport: Rect, pixels: Size, scale: f64) -> Option<Rect> {
+    if viewport.is_empty() || pixels.is_empty() || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let origin = PointF::from(viewport.top_left()) * scale;
+    let fits = |v: f64, extent: i32| {
+        v.round() > f64::from(i32::MIN) && v.round() + f64::from(extent) <= f64::from(i32::MAX)
+    };
+    (fits(origin.x, pixels.width) && fits(origin.y, pixels.height)).then(|| {
+        Rect::from_origin_size(
+            Point::new(origin.x.round() as i32, origin.y.round() as i32),
+            pixels,
+        )
+    })
+}
+
+/// Compute the very same snapped surface lens and clip for pre-render users
+/// that do not have a live GLES pass. The shared BackdropFootprint then
+/// determines the read extent, including source-edge shifts.
+pub(crate) struct SurfaceBackdropFootprint {
+    pub area: BackdropFootprint,
+    pub snap: PointF,
+    pub clip: Rect,
+}
+
+impl SurfaceBackdropFootprint {
+    pub fn new(
+        lens: Rect,
+        shape: Option<&Path>,
+        surface: Rect,
+        viewport: Rect,
+        source: Rect,
+        scale: f64,
+    ) -> Option<Self> {
+        let anchor = PointF::from(surface.top_left());
+        let origin = PointF::from(viewport.top_left());
+        let p = (anchor - origin) * scale;
+        let snap = origin + PointF::new(p.x.round(), p.y.round()) / scale - anchor;
+        let clip = RectF::from(surface).scaled(scale).to_enclosing_rect();
+        let lens = RectF::from(lens.translated(surface.x(), surface.y()))
+            .translated(snap.x, snap.y)
+            .scaled(scale);
+        let shape = shape.filter(|s| !s.is_empty()).map(|s| {
+            let shape = s.translated(anchor.x, anchor.y).translated(snap.x, snap.y);
+            RectF::from(shape.bounding_rect()).scaled(scale)
+        });
+        Some(Self {
+            area: BackdropFootprint::new(lens, shape, clip, source)?,
+            snap,
+            clip,
+        })
+    }
+
+    pub fn logical_reads(
+        &self,
+        viewport: Rect,
+        source: Rect,
+        scale: f64,
+        glass: &GlassParams,
+    ) -> Option<Rect> {
+        let read = self.area.reads(scale, glass)?;
+        // Reuse the output repair inverse, including fractional rounding.
+        let context = OutputRenderContext {
+            logical_viewport: viewport,
+            native_target_size: source.size(),
+            scale,
+            ..Default::default()
+        };
+        let logical = logical_repaint(
+            read.translated(-source.x(), -source.y()),
+            &context,
+            source.size(),
+        )?;
+        // At integral, exact output mapping no read can depend on an adjacent
+        // logical pixel outside the viewport. Preserve fractional overhang.
+        if scale.fract() == 0.
+            && f64::from(viewport.width()) * scale == f64::from(source.width())
+            && f64::from(viewport.height()) * scale == f64::from(source.height())
+        {
+            Some(logical.intersected(viewport))
+        } else {
+            Some(logical)
+        }
     }
 }
 
@@ -403,5 +492,59 @@ impl BufferDamageHistory {
 
     pub fn reset(&mut self) {
         self.history.clear();
+    }
+}
+
+#[cfg(test)]
+mod backdrop_projection_tests {
+    use super::*;
+
+    #[test]
+    fn logical_repair_encloses_shifted_and_fractional_capture_reads() {
+        let glass = GlassParams {
+            enabled: true,
+            ..Default::default()
+        };
+        for origin in [Point::new(-401, -33), Point::new(37, 61)] {
+            let viewport = Rect::from_origin_size(origin, Size::new(400, 320));
+            for scale in [1., 1.25, 1.5, 2.] {
+                let pixels = Size::new((400. * scale) as i32, (320. * scale) as i32);
+                let source = backdrop_output_source(viewport, pixels, scale).unwrap();
+                let context = OutputRenderContext {
+                    logical_viewport: viewport,
+                    native_target_size: pixels,
+                    scale,
+                    ..Default::default()
+                };
+                for position in [(-20, -10), (290, 250), (160, 90)] {
+                    let surface = Rect::new(origin.x + position.0, origin.y + position.1, 120, 100);
+                    let lens = Rect::new(-5, -5, 130, 110);
+                    let mut shape = Path::new();
+                    shape.add_ellipse(RectF::new(0., 0., 120., 100.).into());
+                    let geometry = SurfaceBackdropFootprint::new(
+                        lens,
+                        Some(&shape),
+                        surface,
+                        viewport,
+                        source,
+                        scale,
+                    )
+                    .unwrap();
+                    let read = geometry.area.reads(scale, &glass).unwrap();
+                    let expected_physical = read.translated(-source.x(), -source.y());
+                    let logical = geometry
+                        .logical_reads(viewport, source, scale, &glass)
+                        .unwrap();
+                    if scale.fract() == 0. {
+                        assert!(viewport.contains_rect(logical));
+                    }
+                    assert!(
+                        physical_damage(&Region::from(logical), &context, pixels)
+                            .contains_rect(expected_physical),
+                        "viewport={viewport:?} scale={scale} surface={surface:?}"
+                    );
+                }
+            }
+        }
     }
 }

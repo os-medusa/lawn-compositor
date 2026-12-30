@@ -481,7 +481,10 @@ impl BackdropFilter {
     }
     pub(super) fn keeps(&self, scope: u64, owner: u64) -> bool {
         self.kept.iter().any(|e| {
-            e.user == User { scope, owner } && e.result.base.is_some() && e.changed.is_empty()
+            e.user == User { scope, owner }
+                && e.result.base.is_some()
+                && !e.coverage.is_empty()
+                && e.changed.is_empty()
         })
     }
     pub(super) fn kept_change(&self, scope: u64, owner: u64) -> Option<Rect> {

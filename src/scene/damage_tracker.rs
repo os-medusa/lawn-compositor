@@ -10,9 +10,10 @@ use super::{
 };
 use crate::render::{
     damage::{
-        BackdropReach, K_BACKDROP_BLUR_SUPPORT, backdrop_reach, backdrop_reach_with_items,
-        backdrop_support,
+        BackdropReach, K_BACKDROP_BLUR_SUPPORT, SurfaceBackdropFootprint, backdrop_reach,
+        backdrop_reach_with_items, backdrop_support,
     },
+    glass::GlassParams,
     renderer::{KeptBackdrop, Renderer, opaque_backdrop},
 };
 use lawn_toolkit::base::{
@@ -20,6 +21,7 @@ use lawn_toolkit::base::{
     region::Region,
     transform::AffineTransform,
 };
+use lawn_toolkit::ui::path::Path;
 use std::{
     cell::{OnceCell, RefCell},
     collections::BTreeMap,
@@ -59,18 +61,67 @@ pub(super) struct BodyCoverage {
     pub bounds: Rect,
     pub uncovered: Region,
 }
+/// A physical layout has a stable identity independent of whether this
+/// particular renderer can prove its root source geometry.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum BackdropProjection {
+    Proven(Rect),
+    Unproved(Rect),
+}
+impl BackdropProjection {
+    fn layout(self) -> Rect {
+        match self {
+            Self::Proven(rect) | Self::Unproved(rect) => rect,
+        }
+    }
+    fn read_source(self) -> Option<Rect> {
+        match self {
+            Self::Proven(rect) => Some(rect),
+            Self::Unproved(_) => None,
+        }
+    }
+}
+
 /// Only the normal scene-output traversal has the same viewport as the CPU
 /// clip in Node::render. Capture/snapshot callers supply geometry, not that
 /// proof, even when their Rect happens to equal a live output's viewport.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum DamageViewport {
     Geometry(Rect),
-    SceneOutput(Rect),
+    SceneOutput(Rect, Option<BackdropProjection>),
 }
 impl DamageViewport {
     pub(super) fn rect(self) -> Rect {
         match self {
-            Self::Geometry(r) | Self::SceneOutput(r) => r,
+            Self::Geometry(r) | Self::SceneOutput(r, _) => r,
+        }
+    }
+    fn backdrop_projection(self) -> Option<BackdropProjection> {
+        match self {
+            Self::SceneOutput(_, projection) => projection,
+            Self::Geometry(_) => None,
+        }
+    }
+    pub(super) fn verify_backdrop(self, actual: Option<Rect>) -> Self {
+        match self {
+            Self::SceneOutput(viewport, Some(BackdropProjection::Proven(source)))
+                if actual != Some(source) =>
+            {
+                Self::SceneOutput(viewport, Some(BackdropProjection::Unproved(source)))
+            }
+            _ => self,
+        }
+    }
+    fn remember_backdrop_proof(self, previous: Option<BackdropProjection>) -> Self {
+        // A renderer that could not certify this layout's source must not
+        // inherit a tighter scheduling footprint merely from context geometry.
+        match self {
+            Self::SceneOutput(viewport, Some(BackdropProjection::Proven(source)))
+                if previous == Some(BackdropProjection::Unproved(source)) =>
+            {
+                Self::SceneOutput(viewport, previous)
+            }
+            _ => self,
         }
     }
 }
@@ -259,6 +310,7 @@ pub struct DamageTracker {
     child_end: usize,
     history: BTreeMap<DamageId, Entry>,
     viewport: Rect,
+    backdrop_projection: Option<BackdropProjection>,
     scale: f64,
     transform: u32,
     blurs: Vec<Blur>,
@@ -279,6 +331,7 @@ impl DamageTracker {
             child_end: usize::MAX,
             history: BTreeMap::new(),
             viewport: Rect::default(),
+            backdrop_projection: None,
             scale: 1.0,
             transform: 0,
             blurs: Vec::new(),
@@ -351,6 +404,7 @@ impl DamageTracker {
         };
         self.history = frame.history;
         self.viewport = viewport.rect();
+        self.backdrop_projection = viewport.backdrop_projection();
         self.scale = scale;
         self.transform = transform;
         self.blurs = frame.blurs;
@@ -437,6 +491,7 @@ impl DamageTracker {
         scale: f64,
         transform: u32,
     ) -> bool {
+        let viewport = viewport.remember_backdrop_proof(self.backdrop_projection);
         let frame = self.collect(root, viewport, scale, transform, None, None);
         let damaged = !frame.damage.is_empty();
         *self.cached.borrow_mut() = Some(Cached {
@@ -489,7 +544,8 @@ impl DamageTracker {
         // not enter a subtree at all. A partial shader clip is NOT a tighter
         // damage bound. Keep the original path when another pass might sample
         // the subtree (backdrop, snapshot, fractional/rotated output, etc.).
-        let scene_output = matches!(viewport, DamageViewport::SceneOutput(_));
+        let scene_output = matches!(viewport, DamageViewport::SceneOutput(..));
+        let projection = viewport.backdrop_projection();
         let viewport = viewport.rect();
         let ordinary = OnceCell::new();
         let can_skip = || {
@@ -507,6 +563,8 @@ impl DamageTracker {
             tracker: self,
             root: root.damage_id(),
             viewport,
+            scene_output,
+            projection,
             origin: viewport.top_left(),
             scale,
             transform,
@@ -540,6 +598,8 @@ struct Collector<'a> {
     tracker: &'a DamageTracker,
     root: DamageId,
     viewport: Rect,
+    scene_output: bool,
+    projection: Option<BackdropProjection>,
     origin: Point,
     scale: f64,
     transform: u32,
@@ -551,6 +611,45 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    /// A native output's logical damage samples the same source rectangle
+    /// as GLES and its plane exclusions. Captures without this projection
+    /// still need the existing external-parent damage callback's envelope.
+    fn sampled_read(
+        &mut self,
+        node: &NodeView,
+        lens: Rect,
+        shape: Option<&Path>,
+        glass: &GlassParams,
+        fallback: Rect,
+        redrawn: bool,
+    ) -> Rect {
+        if !self.scene_output || self.tracker.root_is_viewport || redrawn {
+            return fallback;
+        }
+        if let Some(source) = self.projection.and_then(BackdropProjection::read_source) {
+            if let Some(reads) = SurfaceBackdropFootprint::new(
+                lens,
+                shape.filter(|_| glass.enabled),
+                node.absolute_geometry(),
+                self.viewport,
+                source,
+                self.scale,
+            )
+            .and_then(|geometry| geometry.logical_reads(self.viewport, source, self.scale, glass))
+            {
+                return reads;
+            }
+        } else {
+            // Without a proved native source, don't certify a regional read.
+            // The complete redraw still depends on actual scene damage.
+            if node.absolute_geometry().intersects(self.viewport) {
+                self.filtered = true;
+                return self.viewport.united(fallback);
+            }
+        }
+        fallback
+    }
+
     fn push_blur(
         &mut self,
         blurred: Rect,
@@ -660,9 +759,17 @@ impl Collector<'_> {
                         let blurred = absolute(blur.rect, node.absolute_position());
                         let halo = K_BACKDROP_BLUR_SUPPORT
                             .saturating_add((2.0 / self.scale).ceil() as i32);
+                        let sampled = self.sampled_read(
+                            node,
+                            blur.rect,
+                            Some(&blur.shape),
+                            &blur.glass,
+                            grown(blurred, halo),
+                            redrawn,
+                        );
                         self.push_blur(
                             blurred,
-                            grown(blurred, halo),
+                            sampled,
                             surface.subsurface_blur_id(),
                             changed || redrawn,
                             backdrop_reach(&blur.glass, self.scale),
@@ -685,9 +792,17 @@ impl Collector<'_> {
                         } else {
                             let halo = K_BACKDROP_BLUR_SUPPORT
                                 .saturating_add((2.0 / self.scale).ceil() as i32);
+                            let sampled = self.sampled_read(
+                                node,
+                                blur.rect,
+                                blur.items.is_empty().then_some(&blur.shape),
+                                &blur.glass,
+                                grown(blurred, halo),
+                                redrawn,
+                            );
                             self.push_blur(
                                 blurred,
-                                grown(blurred, halo),
+                                sampled,
                                 node.damage_id().value(),
                                 changed || redrawn,
                                 backdrop_reach_with_items(&blur.glass, &blur.items, self.scale),
@@ -740,9 +855,17 @@ impl Collector<'_> {
                         let remade = previous.is_none_or(|old| {
                             old.content_glass_revision != surface.content_glass_revision()
                         });
+                        let sampled = self.sampled_read(
+                            node,
+                            glass.rect,
+                            None,
+                            &glass.glass,
+                            grown(lens, halo),
+                            redrawn,
+                        );
                         self.push_blur(
                             lens,
-                            grown(lens, halo),
+                            sampled,
                             surface.content_glass_id(),
                             changed || remade || redrawn,
                             backdrop_reach_with_items(&glass.glass, &glass.items, self.scale),
@@ -772,6 +895,12 @@ impl Collector<'_> {
         }
         let full = self.tracker.history.is_empty()
             || self.viewport != self.tracker.viewport
+            || (!self.frame.blurs.is_empty()
+                && self.projection.map(BackdropProjection::layout)
+                    != self
+                        .tracker
+                        .backdrop_projection
+                        .map(BackdropProjection::layout))
             || self.scale != self.tracker.scale
             || self.transform != self.tracker.transform;
         for step in self.steps {
@@ -810,6 +939,24 @@ impl Collector<'_> {
         *damage = damage.intersected(&local_viewport);
         if full || (self.filtered && !damage.is_empty()) {
             *damage = local_viewport;
+            for blur in &mut self.frame.blurs {
+                blur.stale = true;
+            }
+        }
+        // A retry/repair can visit an effect even without new display
+        // damage. An unproved native source must not certify retained pixels,
+        // and the first proved draw after it must start a fresh capture.
+        // This changes private texture validity, not whether an output wakes.
+        if self.scene_output
+            && (self
+                .projection
+                .and_then(BackdropProjection::read_source)
+                .is_none()
+                || matches!(
+                    self.tracker.backdrop_projection,
+                    Some(BackdropProjection::Unproved(_))
+                ))
+        {
             for blur in &mut self.frame.blurs {
                 blur.stale = true;
             }

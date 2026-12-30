@@ -309,6 +309,11 @@ pub trait Renderer {
     fn state(&self) -> &RenderState;
     fn state_mut(&mut self) -> &mut RenderState;
     fn viewport_size(&self) -> Size;
+    /// The live output pass can prove its root backdrop source in global
+    /// device pixels. Captures and other unproved targets return None.
+    fn output_backdrop_source(&self) -> Option<Rect> {
+        None
+    }
 
     /// Security-critical scene content failed to render. A native renderer
     /// must reject this frame, never publish an incomplete secure interface.
