@@ -1188,6 +1188,38 @@ fn pipe_fenced(
 }
 
 #[test]
+fn sibling_capture_skips_a_tail_owned_by_a_previous_parent() {
+    let mut f = Fixture::new();
+    attach(&mut f.t, f.child, &f.a);
+    f.t.commit(f.child);
+    let mut old_parent = pipe_fenced(&mut f.t, f.parent, &f.b);
+
+    let new_parent = f.t.create_surface();
+    f.t.destroy_subsurface(f.sub);
+    f.t.create_subsurface(f.child, new_parent).unwrap();
+    let fresh = f.t.create_surface();
+    f.t.create_subsurface(fresh, new_parent).unwrap();
+    attach(&mut f.t, fresh, &f.b);
+    f.t.commit(fresh);
+    f.t.commit(new_parent);
+    assert!(equals(&f.t, fresh, &f.b));
+    assert!(!f.t.surface(f.child).unwrap().has_contents());
+
+    // A claim on the older tail must not bar a newer one on the same child.
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    attach(&mut f.t, fresh, &f.a);
+    f.t.commit(fresh);
+    f.t.commit(new_parent);
+    assert!(equals(&f.t, f.child, &f.b));
+    assert!(equals(&f.t, fresh, &f.a));
+    old_parent.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.parent, &f.b));
+    assert!(equals(&f.t, f.child, &f.b));
+}
+
+#[test]
 fn blocked_grandchild_captured_by_child_blocks_entire_parent_batch() {
     let mut f = Fixture::new();
     let g = f.t.create_surface();

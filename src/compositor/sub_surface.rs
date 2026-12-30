@@ -1514,36 +1514,63 @@ impl SurfaceHierarchy {
         batch
     }
 
+    fn captured_cutoffs(&self) -> impl Iterator<Item = &CuId> {
+        self.active_cus
+            .iter()
+            .flat_map(|id| self.surfaces[id].held.iter())
+            .flat_map(|cu| cu.children.iter())
+    }
+
     // A cutoff, including one whose cancelled tail has surviving older
     // predecessors, protects this boundary. An edge to the *next* CU already
     // includes the predecessor and does not prohibit unclaimed coalescing.
     fn protected_cutoff(&self, id: CuId, next: Option<u64>) -> bool {
-        self.active_cus.iter().any(|owner| {
-            self.surfaces[owner].held.iter().any(|cu| {
-                cu.children.iter().any(|edge| {
-                    edge.surface == id.surface
-                        && edge.sequence >= id.sequence
-                        && next.is_none_or(|next| edge.sequence < next)
-                })
-            })
+        self.captured_cutoffs().any(|edge| {
+            edge.surface == id.surface
+                && edge.sequence >= id.sequence
+                && next.is_none_or(|next| edge.sequence < next)
         })
     }
 
     fn capture_children(&mut self, id: SurfaceId) -> Vec<CuId> {
-        let children: Vec<_> = self.surfaces[&id]
+        let mut children: Vec<_> = self.surfaces[&id]
             .pending_layout
             .iter()
             .filter(|entry| entry.surface != id)
             .filter_map(|entry| {
                 let tail = self.surfaces.get(&entry.surface)?.held.back()?;
-                let target = CuId {
+                (tail.kind == CuKind::Sync).then_some(CuId {
                     sequence: tail.sequence,
                     surface: entry.surface,
-                };
-                (tail.kind == CuKind::Sync && !self.protected_cutoff(target, None))
-                    .then_some(target)
+                })
             })
             .collect();
+        match children.as_slice() {
+            [] => return children,
+            &[tail] => {
+                if self.protected_cutoff(tail, None) {
+                    children.clear();
+                }
+            }
+            tails => {
+                // A previous parent may own a cutoff after reparenting. Scan all
+                // live captures once for these siblings, not once per child.
+                let mut unclaimed: BTreeMap<_, _> =
+                    tails.iter().map(|cu| (cu.surface, cu.sequence)).collect();
+                for edge in self.captured_cutoffs() {
+                    if let std::collections::btree_map::Entry::Occupied(entry) =
+                        unclaimed.entry(edge.surface)
+                        && edge.sequence >= *entry.get()
+                    {
+                        entry.remove();
+                        if unclaimed.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                children.retain(|cu| unclaimed.contains_key(&cu.surface));
+            }
+        }
         for target in &children {
             // The captured tail's own marker identifies its exact live
             // segment, even if its original endpoint was cancelled. A
