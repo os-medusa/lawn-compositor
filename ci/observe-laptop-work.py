@@ -32,6 +32,14 @@ COUNTERS = (
     "demand-probes", "demand-suppressed", "demand-conservative",
 )
 GAUGES = ("pending-current", "pending-limit", "pending-high-water")
+TIMING_COUNTERS = ("fixed-measured-presents", "fixed-measured-misses", "fixed-measured-late-demand",
+                   "fixed-unobservable-presents", "fixed-completion-late-without-stamp")
+SHADOW_COUNTERS = ("shadow-eligible", "shadow-excluded", "shadow-compared",
+                   "shadow-baseline-overruns", "shadow-conditional-overruns")
+REPLAY_FIELDS = ("frame", "epoch", "class", "source", "began", "done", "aimed", "presented",
+                 "period", "baseline_budget", "conditional_budget")
+REPLAY_CLASSES = {"Composited", "CompositedFullDemand", "Hybrid", "HybridFullDemand"}
+REPLAY_SOURCES = {"GpuMark", "RendererTimestamp", "FenceSignal"}
 CONDITION_KEYS = {"workload_id", "outputs", "brightness", "power_profile", "power_source",
                   "warmup_seconds", "color_mode", "background"}
 
@@ -62,6 +70,38 @@ def owner_identity():
     return owner[1], pid[1], digest(f"/proc/{int(pid[1])}/exe")
 
 
+def parse_replay(value):
+    """Bounded, already observed tail; not the full run or a hypothetical flip."""
+    if value == "-":
+        return []
+    entries=value.split(";")
+    require(len(entries) <= 128, "oversized timing replay")
+    samples=[]
+    for entry in entries:
+        fields=entry.split(":")
+        require(len(fields)==len(REPLAY_FIELDS), "malformed timing replay")
+        sample=dict(zip(REPLAY_FIELDS,fields))
+        require(sample["class"] in REPLAY_CLASSES and sample["source"] in REPLAY_SOURCES,
+                "invalid timing class/provenance")
+        for key in REPLAY_FIELDS:
+            if key in ("class","source"):
+                continue
+            elif key=="conditional_budget" and sample[key]=="-":
+                sample[key]=None
+            else:
+                raw=sample[key]
+                require(raw.isascii() and raw.isdecimal(), "invalid timing replay number")
+                sample[key]=int(raw)
+        require(sample["frame"]>0 and (not samples or sample["frame"]>samples[-1]["frame"])
+                and sample["began"]<=sample["done"]<=sample["presented"]+999
+                and sample["period"]>0
+                and sample["baseline_budget"]<=sample["period"]
+                and (sample["conditional_budget"] is None or sample["conditional_budget"]<=sample["period"]),
+                "invalid timing replay order or bounds")
+        samples.append(sample)
+    return samples
+
+
 def parse_stats(reply):
     fields = shlex.split(reply)
     require(len(fields) > 2 and fields[0] == "as" and fields[1].isascii()
@@ -77,6 +117,22 @@ def parse_stats(reply):
             value = float(tokens[tokens.index(key)+1])
             require(math.isfinite(value) and value > 0, f"invalid {key}")
             record[key] = value
+        # Older releases remain valid; new fields are an atomic optional
+        # extension. An incomplete new record is not valid evidence.
+        extras=TIMING_COUNTERS+("shadow-enabled",)
+        if any(key in tokens for key in extras+SHADOW_COUNTERS+("shadow-replay",)):
+            _, values = output_record(row, extras)
+            record.update(zip(extras,values))
+            require(record["shadow-enabled"] in (0,1), "invalid shadow mode")
+            if record["shadow-enabled"]:
+                _, values = output_record(row, SHADOW_COUNTERS)
+                record.update(zip(SHADOW_COUNTERS,values))
+                require(tokens.count("shadow-replay")==1 and tokens.index("shadow-replay")+1<len(tokens),
+                        "missing or duplicate timing replay")
+                record["shadow-replay"]=parse_replay(tokens[tokens.index("shadow-replay")+1])
+            else:
+                require(not any(key in tokens for key in SHADOW_COUNTERS+("shadow-replay",)),
+                        "unexpected inactive shadow data")
         outputs[name] = record
     return outputs
 
@@ -107,6 +163,13 @@ def battery_sample(root=Path("/sys/class/power_supply"), stamp=None):
     result = {"monotonic_ns": time.monotonic_ns() if stamp is None else stamp, "batteries": {}}
     for entry in sorted(root.iterdir()):
         kind = (entry / "type").read_text().strip()
+        # UCSI connector source roles and peripheral batteries marked Device
+        # describe that device, not the system's supplying/discharging path.
+        # Missing or unknown scope is NOT proof that an online supply can
+        # be ignored. Keep the existing system-wide fail-closed checks.
+        scope=entry/"scope"
+        if scope.is_file() and scope.read_text().strip()=="Device":
+            continue
         if kind != "Battery":
             if (entry / "online").is_file():
                 require(integer_file(entry / "online") == 0, "external power supply online")
@@ -171,6 +234,15 @@ def work_delta(before, after, conditions, scenario, backend):
         require(abs(a["refresh-Hz"]-b["refresh-Hz"]) <= 0.02 and abs(a["refresh-Hz"]-nominal) <= 0.2,
                 f"{name}: unmatched or changed physical refresh")
         delta = {key: b[key]-a[key] for key in COUNTERS}
+        if any(key in a or key in b for key in TIMING_COUNTERS+("shadow-enabled",)):
+            require(all(key in a and key in b for key in TIMING_COUNTERS+("shadow-enabled",))
+                    and a["shadow-enabled"] == b["shadow-enabled"] in (0,1),
+                    f"{name}: timing schema/shadow mode changed")
+            delta.update({key:b[key]-a[key] for key in TIMING_COUNTERS})
+            if a["shadow-enabled"]:
+                require(all(key in a and key in b for key in SHADOW_COUNTERS+("shadow-replay",)),
+                        f"{name}: incomplete shadow observation")
+                delta.update({key:b[key]-a[key] for key in SHADOW_COUNTERS})
         require(delta["duration-ms"] > 0 and min(delta.values()) >= 0, f"{name}: output/counter reset")
         if scenario == "composited":
             require(delta["direct-scanout-frames"] == delta["overlay-frames"] == 0,
@@ -228,6 +300,8 @@ def record(args):
                    "output_stats_before":before,"output_stats_after":after,
                    "upload_telemetry": "N/A: no cumulative uploads in OutputStats; use actual software upload fixtures",
                    "battery": None, "battery_unavailable": battery_error if args.battery else "not requested"}
+    if args.variant:
+        observation["operator_variant"] = args.variant
     if args.battery:
         observation["battery_samples"] = samples
     if args.battery and battery_error is None:
@@ -249,7 +323,18 @@ def record(args):
     print("Observation saved; backend label operator-selected, no GPU wattage estimate")
 
 
+BUILD_KEYS = ("source_sha","package_sha256","running_executable_sha256")
+
+
 def pair(gles,vulkan):
+    return compare_pair(gles,vulkan,same_renderer=False)
+
+
+def pair_same_renderer(baseline,candidate):
+    return compare_pair(baseline,candidate,same_renderer=True)
+
+
+def compare_pair(gles,vulkan,same_renderer):
     require(gles.get("valid") and vulkan.get("valid"), "both observations must be valid")
     verify_conditions(gles["conditions"]); verify_conditions(vulkan["conditions"])
     for observation in (gles, vulkan):
@@ -257,23 +342,51 @@ def pair(gles,vulkan):
         require(type(observation["elapsed_seconds"]) in (int,float)
                 and math.isfinite(observation["elapsed_seconds"])
                 and observation["elapsed_seconds"] > 0, "invalid observation duration")
-    require(gles["operator_renderer"] == "gles" and vulkan["operator_renderer"] == "vulkan", "expected GLES then Vulkan observations")
-    for key in ("schema","source_sha","package_sha256","running_executable_sha256","scenario","requested_seconds","conditions","settings_before","settings_after"):
+    keys=("schema","scenario","requested_seconds","conditions","settings_before","settings_after")
+    if same_renderer:
+        require(gles["operator_renderer"]==vulkan["operator_renderer"] in ("gles","vulkan"),
+                "same-renderer comparison requires identical declared backend")
+        for row in (gles,vulkan):
+            for key,length in zip(BUILD_KEYS,(40,64,64)):
+                require(isinstance(row[key],str) and re.fullmatch(r"[0-9a-f]{"+str(length)+"}",row[key]),
+                        f"invalid exact build identity: {key}")
+        if all(gles[key]==vulkan[key] for key in BUILD_KEYS):
+            a,b=(row.get("operator_variant") for row in (gles,vulkan))
+            require(isinstance(a,str) and isinstance(b,str) and a.strip() and b.strip() and a!=b,
+                    "same build requires distinct declared --variant labels")
+        labels=("baseline","candidate")
+    else:
+        require(gles["operator_renderer"] == "gles" and vulkan["operator_renderer"] == "vulkan",
+                "expected GLES then Vulkan observations")
+        keys+=BUILD_KEYS
+        labels=("gles","vulkan")
+    for key in keys:
         require(gles[key] == vulkan[key], f"unmatched pair condition: {key}")
     require(abs(gles["elapsed_seconds"]-vulkan["elapsed_seconds"]) <= 0.02*gles["requested_seconds"], "unmatched measured durations; repeat pair")
     work = {}
-    for profile,row in (("gles",gles),("vulkan",vulkan)):
-        work[profile] = work_delta(row["output_stats_before"], row["output_stats_after"], row["conditions"],row["scenario"],profile)
-    for name in work["gles"]:
-        require(abs(work["gles"][name]["refresh_hz"]-work["vulkan"][name]["refresh_hz"]) <= 0.02, "unmatched actual output refresh")
-    result = {"scenario":gles["scenario"],"source_sha":gles["source_sha"],"per_output_work":work,
-              "elapsed_seconds":{"gles":gles["elapsed_seconds"],"vulkan":vulkan["elapsed_seconds"]},
+    for profile,row in zip(labels,(gles,vulkan)):
+        work[profile] = work_delta(row["output_stats_before"], row["output_stats_after"],
+                                   row["conditions"],row["scenario"],row["operator_renderer"])
+    first,second=labels
+    for name in work[first]:
+        require(abs(work[first][name]["refresh_hz"]-work[second][name]["refresh_hz"]) <= 0.02,
+                "unmatched actual output refresh")
+    result = {"scenario":gles["scenario"],"per_output_work":work,
+              "elapsed_seconds":{label:row["elapsed_seconds"] for label,row in zip(labels,(gles,vulkan))},
               "upload_telemetry":gles["upload_telemetry"],"battery":None,
               "interpretation":"work counts and whole-system battery only; route differences may explain fullscreen results, not intrinsic GPU API energy"}
+    if same_renderer:
+        result["operator_renderer"]=gles["operator_renderer"]
+        result["builds"]={label:{key:row[key] for key in BUILD_KEYS} |
+                           {"operator_variant":row.get("operator_variant")} for label,row in zip(labels,(gles,vulkan))}
+        result["interpretation"]=("same declared renderer, matching measured/declared conditions; compare actual cadence/work "
+                                  "before energy; shadow overruns are budget predictions, not hypothetical flips")
+    else:
+        result["source_sha"]=gles["source_sha"]
     if gles["battery"] is not None and vulkan["battery"] is not None:
         # Recompute from the recorded actual discharging readings, not a CPU/GPU
         # busy percentage or a standalone reported average.
-        result["battery"]={"gles":battery_result(gles["battery_samples"]),"vulkan":battery_result(vulkan["battery_samples"])}
+        result["battery"]={label:battery_result(row["battery_samples"]) for label,row in zip(labels,(gles,vulkan))}
     return result
 
 
@@ -303,6 +416,54 @@ class MetadataTests(unittest.TestCase):
             (ac/"online").write_text("0");(b/"energy_now").unlink()
             with self.assertRaises(OSError): battery_sample(root,1)
 
+    def test_device_scope_power_is_not_system_input(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name,fields in {
+                "BAT1":{"type":"Battery","status":"Discharging","energy_now":"500","energy_full":"1000"},
+                "ACAD":{"type":"Mains","online":"0"},
+                "ucsi-source-psy-USBC000:002":{"type":"USB","online":"1","scope":"Device","status":"Charging"},
+                "wireless-headset":{"type":"Battery","scope":"Device","status":"Charging"},
+            }.items():
+                entry=root/name; entry.mkdir()
+                for key,value in fields.items():
+                    (entry/key).write_text(value)
+            result=battery_sample(root,1)
+            self.assertEqual(list(result["batteries"]),["BAT1"])
+            scope=root/"ucsi-source-psy-USBC000:002"/"scope"
+            for unproved in ("System","Unknown"):
+                scope.write_text(unproved)
+                with self.assertRaises(ValueError):
+                    battery_sample(root,1)
+            scope.unlink()
+            with self.assertRaises(ValueError):
+                battery_sample(root,1)
+
+    def test_shadow_wire_validation_and_optional_comparisons(self):
+        counters=dict.fromkeys(COUNTERS+GAUGES+(
+            "fixed-measured-presents","fixed-measured-misses","fixed-measured-late-demand",
+            "fixed-unobservable-presents","fixed-completion-late-without-stamp",
+            "shadow-eligible","shadow-excluded","shadow-compared","shadow-baseline-overruns",
+            "shadow-conditional-overruns"),0)
+        counters.update({"duration-ms":10,"shadow-enabled":1,"refresh-Hz":60,"pacing-Hz":60})
+        row="Output scheduling eDP-1 "+ " ".join(f"{key} {value}" for key,value in counters.items())
+        valid="1:2:Composited:GpuMark:1000000:2000000:10000000:10000000:10000000:3333333:-"
+        def parse(replay):
+            return parse_stats("as 1 "+shlex.quote(row+" shadow-replay "+replay))
+        parsed=parse(valid)["eDP-1"]
+        self.assertEqual(parsed["shadow-replay"][0]["frame"],1)
+        self.assertIsNone(parsed["shadow-replay"][0]["conditional_budget"])
+        for malformed in (valid.replace("GpuMark","invented"), valid+";"+valid, valid.replace(":2000000:",":20000000:")):
+            with self.assertRaises(ValueError):
+                parse(malformed)
+        old={"eDP-1":parsed}
+        new={"eDP-1":parsed|{"duration-ms":1010,"unique-completions":1,
+                                "fixed-measured-presents":1,"shadow-eligible":1}}
+        delta=work_delta(old,new,{"outputs":{"eDP-1":{"refresh_hz":60}}},"composited","gles")["eDP-1"]["delta"]
+        self.assertEqual(delta["fixed-measured-presents"],1)
+        self.assertEqual(delta["shadow-eligible"],1)
+
     def test_output_route_and_missing_counters(self):
         state=dict.fromkeys(COUNTERS+GAUGES,0);state.update({"refresh-Hz":60.0,"pacing-Hz":60.0})
         old={"eDP-1":state}; after={"eDP-1":state|{"duration-ms":1000,"KMS-commits":1,"unique-completions":1,"direct-scanout-frames":1}}
@@ -329,6 +490,17 @@ class MetadataTests(unittest.TestCase):
         result=pair(g,v)
         self.assertIsNone(result["battery"])
         self.assertEqual(result["per_output_work"]["gles"]["eDP-1"]["delta"]["direct-scanout-frames"],1)
+        # Compare the same renderer explicitly, allowing different exact
+        # build identities but requiring identical conditions.
+        candidate=g|{"source_sha":"d"*40,"package_sha256":"e"*64,"running_executable_sha256":"f"*64}
+        same=pair_same_renderer(g,candidate)
+        self.assertEqual(same["operator_renderer"],"gles")
+        self.assertEqual(same["builds"]["candidate"]["source_sha"],"d"*40)
+        for invalid in (v,g,candidate|{"running_executable_sha256":"not-a-hash"},
+                        candidate|{"conditions":conditions|{"brightness":"changed"}}):
+            with self.assertRaises(ValueError):
+                pair_same_renderer(g,invalid)
+        pair_same_renderer(g|{"operator_variant":"baseline"},g|{"operator_variant":"experiment"})
         for altered in (v|{"running_executable_sha256":"d"*64},v|{"conditions":conditions|{"brightness":"different"}},v|{"elapsed_seconds":200.0}):
             with self.assertRaises(ValueError): pair(g,altered)
 
@@ -347,11 +519,15 @@ def main():
     sample.add_argument("--conditions",type=Path,required=True)
     sample.add_argument("--output",type=Path,required=True)
     sample.add_argument("--battery",action="store_true")
+    sample.add_argument("--variant",help="operator-declared policy/variant (required for same-build differences)")
     compare=sub.add_parser("compare");compare.add_argument("gles",type=Path);compare.add_argument("vulkan",type=Path)
+    same=sub.add_parser("compare-same-renderer")
+    same.add_argument("baseline",type=Path);same.add_argument("candidate",type=Path)
     args=p.parse_args()
     try:
         if args.command == "record": record(args)
-        else: print(json.dumps(pair(json.loads(args.gles.read_text()),json.loads(args.vulkan.read_text())),sort_keys=True,indent=2))
+        elif args.command == "compare": print(json.dumps(pair(json.loads(args.gles.read_text()),json.loads(args.vulkan.read_text())),sort_keys=True,indent=2))
+        else: print(json.dumps(pair_same_renderer(json.loads(args.baseline.read_text()),json.loads(args.candidate.read_text())),sort_keys=True,indent=2))
     except (OSError,ValueError,subprocess.SubprocessError,KeyError) as error:
         sys.exit(f"LAPTOP_OBSERVATION_UNAVAILABLE: {error}")
 
