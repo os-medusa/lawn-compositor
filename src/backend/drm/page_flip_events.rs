@@ -7,6 +7,7 @@
 //! The original output identifies a completion by its exact submitted
 //! token, even after suspend/resume. Keep one reader on this file instead
 //! of guessing by CRTC or competing with a Smithay notifier.
+use crate::core::logging::{LogLevel, cf_drm};
 use lawn_toolkit::base::event_loop::EventLoop;
 use std::{
     cell::{Cell, RefCell},
@@ -39,7 +40,8 @@ const _: () = {
 
 /// Kernel reads deliver complete events. Validate lengths and every fixed
 /// offset before decoding native-endian values; skip unrelated event types
-/// as the source's page-flip-only drmEventContext did.
+/// as the source's page-flip-only drmEventContext did. A malformed batch is
+/// untrusted as a whole; no callback is dispatched from its valid-looking prefix.
 pub fn parse_page_flips(mut bytes: &[u8]) -> io::Result<Vec<PageFlipEvent>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DRM event length");
     let mut result = Vec::new();
@@ -136,18 +138,24 @@ impl Inner {
                     self.dispatch(event)
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) => {}
-            Err(error) => {
-                *self.last_error.borrow_mut() = Some(error);
-                // Don't spin forever on a removed/hung-up native DRM fd.
-                if let Some(watch) = self.watch.take() {
-                    self.event_loop.unwatch(watch);
-                }
-            }
+            Err(error) => self.read_failed(error),
+        }
+    }
+    fn read_failed(&self, error: io::Error) {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+        ) {
+            return;
+        }
+        // Revoke event-dependent issue before reporting the loss. It is not
+        // proof of physical removal or KMS detachment: keep every completion.
+        if let Some(watch) = self.watch.take() {
+            self.event_loop.unwatch(watch);
+            cf_drm().log(LogLevel::Warning, |log| {
+                log.append(&format!("DRM page-flip reader stopped: {error}"));
+            });
+            *self.last_error.borrow_mut() = Some(error);
         }
     }
 }
@@ -188,7 +196,7 @@ impl DrmPageFlipSource {
     }
     /// Tokens never reuse an earlier output address or CRTC. A late record
     /// cannot dispatch to another output after its original owner is gone.
-    pub fn register(&self, callback: impl FnOnce(PageFlipEvent) + 'static) -> u64 {
+    fn register(&self, callback: impl FnOnce(PageFlipEvent) + 'static) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut token = NEXT.load(Ordering::Relaxed);
         loop {
@@ -212,6 +220,12 @@ impl DrmPageFlipSource {
         let callback = self.0.completions.borrow_mut().remove(&token);
         callback.is_some()
     }
+    /// A live watch on this DRM file is required for an event-bearing commit.
+    /// Reading the diagnostic does not restore admission. Synchronous detach
+    /// does not use this gate: it has its own authority and completion proof.
+    pub(super) fn accepts_event_commits(&self) -> bool {
+        self.0.watch.get().is_some()
+    }
     /// Register the callback before the native atomic commit. On failure
     /// retire the token immediately; successful tokens remain registered.
     pub fn submit(
@@ -219,7 +233,7 @@ impl DrmPageFlipSource {
         callback: impl FnOnce(PageFlipEvent) + 'static,
         commit: impl FnOnce(u64) -> bool,
     ) -> Option<u64> {
-        if self.0.removed.get() {
+        if !self.accepts_event_commits() {
             return None;
         }
         let token = self.register(callback);
@@ -250,5 +264,25 @@ impl DrmPageFlipSource {
     }
     pub fn take_error(&self) -> Option<io::Error> {
         self.0.last_error.borrow_mut().take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn interrupted_and_would_block_reads_keep_admission_open() {
+        let main = crate::core::main_loop::MainLoop::new().unwrap();
+        let (reader, _writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let source = DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap();
+        source
+            .0
+            .read_failed(io::Error::from(io::ErrorKind::Interrupted));
+        source.0.ready(); // Real read on the empty socket returns WouldBlock.
+        assert!(source.take_error().is_none());
+        assert!(source.submit(|_| {}, |_| true).is_some());
     }
 }

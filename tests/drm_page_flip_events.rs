@@ -21,7 +21,7 @@ use lawn_compositor::{
 use std::{
     cell::{Cell, RefCell},
     io,
-    os::unix::net::UnixDatagram,
+    os::unix::net::{UnixDatagram, UnixStream},
     rc::Rc,
 };
 
@@ -93,6 +93,11 @@ fn malformed_and_truncated_records_are_rejected_without_out_of_bounds() {
     assert!(parse_page_flips(&[]).unwrap().is_empty());
 }
 
+// Simulate a successful native commit through the same gate as production.
+fn accepted(source: &DrmPageFlipSource, callback: impl FnOnce(PageFlipEvent) + 'static) -> u64 {
+    source.submit(callback, |_| true).unwrap()
+}
+
 fn pending(
     source: &DrmPageFlipSource,
     tracker: &Rc<RefCell<PresentationTracker>>,
@@ -101,7 +106,7 @@ fn pending(
     label: u64,
 ) -> u64 {
     let tracker_weak = Rc::downgrade(tracker);
-    let token = source.register(move |e| {
+    let token = accepted(source, move |e| {
         if let Some(tracker) = tracker_weak.upgrade() {
             tracker.borrow_mut().complete(
                 e.token,
@@ -199,7 +204,7 @@ fn submit_cancels_failed_native_commit_and_dispatch_is_reentrant() {
             .is_none()
     );
     assert_eq!(source.pending(), 0);
-    let reserved = source.register(|_| panic!("callback retired before event"));
+    let reserved = accepted(&source, |_| panic!("callback retired before event"));
     let weak = Rc::downgrade(&source);
     let seen = Rc::new(Cell::new(0));
     let nested = Rc::new(Cell::new(0));
@@ -212,7 +217,7 @@ fn submit_cancels_failed_native_commit_and_dispatch_is_reentrant() {
                     seen.set(e.token);
                     let source = weak.upgrade().unwrap();
                     assert!(source.retire(reserved));
-                    nested.set(source.register(|_| {}));
+                    nested.set(accepted(&source, |_| {}));
                 }
             },
             |_| true,
@@ -240,11 +245,11 @@ fn source_rejects_second_reader_on_same_file_and_drop_unwatches() {
         Err(error) => assert_eq!(error.kind(), io::ErrorKind::AlreadyExists),
         Ok(_) => panic!("duplicate reader"),
     }
-    let stale = source.register(|_| panic!("destroyed source"));
+    let stale = accepted(&source, |_| panic!("destroyed source"));
     drop(source);
     let fresh = DrmPageFlipSource::new(main.event_loop().clone(), reader).unwrap();
     let delivered = Rc::new(Cell::new(0));
-    let token = fresh.register({
+    let token = accepted(&fresh, {
         let delivered = delivered.clone();
         move |_| delivered.set(1)
     });
@@ -260,4 +265,55 @@ fn native_reader_invalid_record_stores_error_and_stops_watch() {
         source.take_error().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn eof_refuses_new_native_issue_but_retains_previous_owner_until_confirmed_removal() {
+    let main = MainLoop::new().unwrap();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let source = DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap();
+
+    let lease = Rc::new(());
+    let retained = Rc::downgrade(&lease);
+    let accepted = source.submit(move |_| drop(lease), |_| true).unwrap();
+    assert_ne!(accepted, 0);
+    drop(writer);
+    main.event_loop().dispatch().unwrap();
+    assert_eq!(
+        source.take_error().unwrap().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert!(!source.is_removed());
+
+    let issued = Cell::new(false);
+    let receipt = source.submit(
+        |_| {},
+        |_| {
+            issued.set(true);
+            true
+        },
+    );
+    assert!(
+        !issued.get(),
+        "issued native commit after losing its event reader"
+    );
+    assert!(receipt.is_none());
+    assert_eq!(source.pending(), 1);
+    assert!(retained.upgrade().is_some());
+    main.event_loop().dispatch().unwrap();
+    assert!(
+        source.take_error().is_none(),
+        "report reader loss only once"
+    );
+    let (_other_loop, _reader, _writer, other) = fixture();
+    assert!(
+        other.submit(|_| {}, |_| true).is_some(),
+        "another DRM file is unaffected"
+    );
+
+    source.stop_removed_device();
+    assert!(source.is_removed());
+    assert_eq!(source.pending(), 0);
+    assert!(retained.upgrade().is_none());
 }

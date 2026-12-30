@@ -5032,9 +5032,15 @@ fn runtime_native_shared_fault_precedes_ready_sibling_flip_and_queued_commit() {
     // another output/import discovering the shared device fault, the next
     // is this output's matching KMS event. No prepare hook or posted stop
     // runs between them. Old code committed queued before noticing fault.
-    let sibling = f._source.register(move |_| {
-        state.borrow_mut().fatal = Some("shared native device failed".into());
-    });
+    let sibling = f
+        ._source
+        .submit(
+            move |_| {
+                state.borrow_mut().fatal = Some("shared native device failed".into());
+            },
+            |_| true,
+        )
+        .unwrap();
     let mut batch = NativeRuntimeFixture::flip_record(sibling, 2);
     batch.extend(NativeRuntimeFixture::flip_record(token, 3));
     f.writer.send(&batch).unwrap();
@@ -5110,7 +5116,7 @@ fn runtime_native_flip_validates_exact_committed_acquire_before_other_ready_watc
             // peer (real HUP), so the fence watcher cannot run before the
             // next matching flip callback sees the now-failed input proof.
             let peer = live_peer.take().unwrap();
-            let sibling = f._source.register(move |_| drop(peer));
+            let sibling = f._source.submit(move |_| drop(peer), |_| true).unwrap();
             let mut batch = NativeRuntimeFixture::flip_record(sibling, 2);
             batch.extend(NativeRuntimeFixture::flip_record(token, 3));
             f.writer.send(&batch).unwrap();
@@ -7813,6 +7819,197 @@ fn source_output_software_tint_removal_repaints_four_successful_swaps_including_
         assert_eq!(f.host.color_requests.last().unwrap().2, frame < 5);
         f.flip(frame, frame as u32);
     }
+}
+
+#[test]
+fn reader_loss_blocks_visual_retries_not_eventless_frame_callbacks() {
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    f.flip(2, 2);
+
+    f.writer.send(&[1, 2, 3]).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    let before = (commits(&f.device).len(), f.host.drawn);
+    f.request();
+    f.draw_due();
+    assert_eq!((commits(&f.device).len(), f.host.drawn), before);
+    assert_eq!(
+        f.driver.scheduler().deadline(),
+        None,
+        "terminal loss is not a transient render retry"
+    );
+
+    f.host.callbacks_only = true;
+    f.request();
+    f.draw_due();
+    assert_eq!(f.host.callback_dispatches, 1);
+    assert_eq!(f.driver.scheduler().deadline(), None);
+}
+
+#[test]
+fn reader_loss_quarantines_frames_until_blocking_detach_succeeds() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.driver.set_secure_scanout(true);
+    f.draw_due();
+    let token = f.driver.token_for_frame(2).unwrap();
+    f.writer.send(&[1, 2, 3]).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    f.driver.take_events();
+
+    f.device.real_results.borrow_mut().extend([false, true]);
+    f.now.set(f.driver.flip_timeout_deadline().unwrap());
+    f.driver.on_flip_timeout();
+    assert_eq!(f.driver.route_proof(), RouteProof::Unknown);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    assert_eq!(f.driver.token_for_frame(2), Some(token));
+
+    f.now.set(f.driver.flip_timeout_deadline().unwrap());
+    f.driver.on_flip_timeout();
+    assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
+    assert_eq!(f.driver.frames().scanout_frame(), None);
+    assert_eq!(f.driver.frames().pending_frame(), None);
+    assert!(f.driver.token_for_frame(2).is_none());
+    assert_eq!(
+        f.driver.scheduler().deadline(),
+        None,
+        "detach does not restore the lost reader"
+    );
+    let (_, flags, cookie, _) = commits(&f.device).last().unwrap().clone();
+    assert_eq!((flags & FLIP_EVENT, cookie), (0, 0));
+    assert!(!f.driver.take_events().iter().any(|e| matches!(
+        e,
+        OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
+    )));
+}
+
+#[test]
+fn reader_loss_then_lock_preserves_an_existing_recovery_timer_on_detach_refusal() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    f.request();
+    f.draw_due();
+    let token = f.driver.token_for_frame(2).unwrap();
+    let deadline = f.driver.flip_timeout_deadline().unwrap();
+    f.writer.send(&[1, 2, 3]).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    f.device.real_results.borrow_mut().push_back(false);
+    f.driver.set_secure_scanout(true);
+    assert_eq!(f.driver.route_proof(), RouteProof::Unknown);
+    assert!(!f.driver.last_presented_secure());
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+    assert_eq!(f.driver.frames().pending_frame(), Some(2));
+    assert_eq!(f.driver.token_for_frame(2), Some(token));
+    assert_eq!(f.driver.flip_timeout_deadline(), Some(deadline));
+
+    f.now.set(deadline);
+    f.driver.on_flip_timeout();
+    assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
+    assert_eq!(f.driver.frames().pending_frame(), None);
+    assert_eq!(f.driver.frames().scanout_frame(), None);
+    assert_eq!(f.driver.flip_timeout_deadline(), None);
+    assert_eq!(f.driver.scheduler().deadline(), None);
+}
+
+#[test]
+fn idle_reader_loss_then_lock_uses_blocking_detach_without_a_pending_cookie() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.flip(1, 1);
+    assert_eq!(f.driver.flip_timeout_deadline(), None);
+    f.writer.send(&[1, 2, 3]).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    f.driver.take_events();
+    let before = commits(&f.device).len();
+    f.device.real_results.borrow_mut().push_back(false);
+    f.driver.set_secure_scanout(true);
+
+    let requests = commits(&f.device);
+    assert_eq!(requests.len(), before + 1);
+    assert_eq!(requests.last().unwrap().1, ALLOW_MODESET);
+    assert_eq!(requests.last().unwrap().2, 0);
+    assert_eq!(prop(&requests.last().unwrap().0, CRTC, ACTIVE), Some(0));
+    assert_eq!(f.driver.route_proof(), RouteProof::Unknown);
+    assert!(!f.driver.last_presented_secure());
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+    assert_eq!(f.driver.scheduler().deadline(), None);
+    assert_eq!(f.driver.flip_timeout_deadline(), None);
+    f.driver.wakeup(&mut f.host);
+    f.driver.on_flip_timeout();
+    assert_eq!(commits(&f.device).len(), before + 1);
+
+    // A new explicit secure reconciliation may retry, not an ordinary tick.
+    f.driver.withdraw_secure_presentation();
+    assert_eq!(commits(&f.device).len(), before + 2);
+    assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
+    assert!(f.driver.last_presented_secure()); // Darkness, not a visible auth UI.
+    assert_eq!(f.driver.frames().scanout_frame(), None);
+    assert_eq!(f.driver.scheduler().deadline(), None);
+    assert!(!f.driver.take_events().iter().any(|e| matches!(
+        e,
+        OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
+    )));
+}
+
+#[test]
+fn reader_lost_during_modeset_test_does_not_issue_the_event_commit() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    for secure in [false, true] {
+        let mut f = OutputFixture::new(true, true);
+        f.driver.set_secure_scanout(secure);
+        f.driver.set_hdr_metadata(Some(77)); // This modeset exercises TEST_ONLY.
+        let writer = f.writer.try_clone().unwrap();
+        let event_loop = f.main.event_loop().clone();
+        *f.device.test_hook.borrow_mut() = Some(Box::new(move || {
+            writer.send(&[1, 2, 3]).unwrap(); // terminal InvalidData from the real reader
+            event_loop.dispatch().unwrap();
+        }));
+        let enabled = f.driver.enable(&mut f.host);
+        assert!(!tests(&f.device).is_empty());
+        let requests = commits(&f.device);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, flags, _, _)| flags & FLIP_EVENT == 0),
+            "event-dependent commit reached KMS after reader loss during TEST_ONLY"
+        );
+        assert_eq!(requests.len(), usize::from(secure));
+        if secure {
+            assert_eq!(requests[0].2, 0);
+            assert_eq!(prop(&requests[0].0, CRTC, ACTIVE), Some(0));
+            assert_eq!(f.driver.route_proof(), RouteProof::ConfirmedDark);
+        }
+        assert!(!enabled);
+    }
+}
+
+#[test]
+fn reader_loss_secure_detach_rechecks_authority_after_hdr_test() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let mut f = OutputFixture::new(true, true);
+    f.driver.set_hdr_metadata(Some(77));
+    f.enable();
+    f.flip(1, 1);
+    f.writer.send(&[1, 2, 3]).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    let before = commits(&f.device).len();
+    let seat = f.session_active.clone();
+    *f.device.test_hook.borrow_mut() = Some(Box::new(move || seat.set(false)));
+    f.driver.set_secure_scanout(true);
+    assert!(!f.session_active.get());
+    assert_eq!(commits(&f.device).len(), before);
+    assert_eq!(f.driver.route_proof(), RouteProof::Unknown);
+    assert!(!f.driver.last_presented_secure());
+    assert_eq!(f.driver.frames().scanout_frame(), Some(1));
 }
 
 #[test]

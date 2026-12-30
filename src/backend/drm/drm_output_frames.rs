@@ -895,7 +895,10 @@ impl DrmOutputFrames {
         let transition = self.refresh_transition();
         self.set_vrr_drain(transition.is_some());
         self.sync_refresh_clock_authority();
-        if transition.is_none() || !self.vrr_admission.get().topology {
+        if transition.is_none()
+            || !self.vrr_admission.get().topology
+            || !self.source.accepts_event_commits()
+        {
             // An invalidated route cannot owe a new optional modeset.
             // Already-posted scene work can still reach ordinary source
             // planning; don't force pixels solely for stale VRR demand.
@@ -1015,7 +1018,9 @@ impl DrmOutputFrames {
         true
     }
     pub fn finish_configuration(&mut self) {
-        self.configuring = false;
+        if std::mem::take(&mut self.configuring) {
+            self.protect_without_reader();
+        }
     }
     pub fn configuration_valid(&self) -> bool {
         self.configuring && !self.retiring && self.renderer_issue.get() && (self.session_active)()
@@ -1393,7 +1398,9 @@ impl DrmOutputFrames {
     pub fn withdraw_secure_presentation(&mut self) {
         self.frames.withdraw_secure();
         self.force_frame = true;
-        self.schedule_frame(Reason::Scene, false);
+        if !self.protect_without_reader() {
+            self.schedule_frame(Reason::Scene, false);
+        }
     }
     pub fn route_proof(&self) -> RouteProof {
         self.route_proof
@@ -1615,6 +1622,7 @@ impl DrmOutputFrames {
                     let gate = admission.get();
                     gate.topology && gate.topology_epoch == epoch
                 })
+                && self.source.accepts_event_commits()
         };
         let variable_allowed = || {
             alive() && admission.get().allowed() && admission.get().revision == expected.revision
@@ -1722,6 +1730,10 @@ impl DrmOutputFrames {
         if self.retiring || !self.renderer_issue.get() {
             return false;
         }
+        if !self.source.accepts_event_commits() {
+            self.protect_without_reader();
+            return false;
+        }
         if self.enabled {
             return true;
         }
@@ -1761,6 +1773,7 @@ impl DrmOutputFrames {
             if frame != 0 {
                 self.discard(frame);
             }
+            self.protect_without_reader(); // Reader may have failed inside TEST_ONLY.
             self.enabled = false;
             self.scheduler.suspend();
             return false;
@@ -1796,7 +1809,8 @@ impl DrmOutputFrames {
         prepared: &mut bool,
         host: &mut (impl OutputDrawHost + ?Sized),
     ) -> bool {
-        if !self.optional_topology_current(optional_topology)
+        if !self.source.accepts_event_commits()
+            || !self.optional_topology_current(optional_topology)
             || !self.enabled
             || self.blanked
             || !self.renderer_issue.get()
@@ -1846,6 +1860,7 @@ impl DrmOutputFrames {
             return false;
         };
         if !self.renderer_issue.get()
+            || !self.source.accepts_event_commits()
             || (host.requires_native_readiness() && host.fatal_error().is_some())
         {
             // This result may own actual GPU work. Dropping the uncommitted
@@ -2098,10 +2113,15 @@ impl DrmOutputFrames {
             }
         } else {
             self.discard(frame);
-            if !self.optional_topology_current(optional_topology) {
+            if self.protect_without_reader() {
+                return;
+            }
+            if !self.source.accepts_event_commits()
+                || !self.optional_topology_current(optional_topology)
+            {
                 // An already prepared target may need future repair, but
-                // the withdrawn optional request cannot retry-force KMS
-                // on an unbound route. A fresh actual binding may rearm.
+                // neither a lost reader nor a withdrawn optional request can
+                // retry-force KMS. A fresh actual binding may rearm.
                 self.scheduler.skipped(frame);
                 self.retry_full_repaint = true;
                 self.vrr_force_frame = false;
@@ -2135,7 +2155,10 @@ impl DrmOutputFrames {
             drop(queued);
             self.discard(frame);
             self.scheduler.failed(frame);
-            if self.enabled && !self.blanked {
+            if self.protect_without_reader() {
+                return;
+            }
+            if self.enabled && !self.blanked && self.source.accepts_event_commits() {
                 self.force_frame = true;
                 self.retry_full_repaint = true;
                 self.scheduler.request(Reason::Scene, true);
@@ -2278,21 +2301,8 @@ impl DrmOutputFrames {
         }
         self.reconcile_vrr_admission();
     }
-    /// Only the explicit source timer can abandon a lost flip. Ordinary
-    /// elapsed time or an unrelated cookie must never finish another frame.
-    pub fn on_flip_timeout(&mut self) {
-        if !self.renderer_issue.get() {
-            return;
-        }
-        if self
-            .timeout_deadline
-            .is_none_or(|deadline| (self.now)() < deadline)
-        {
-            return;
-        }
-        if self.tokens.is_empty() {
-            return;
-        }
+    /// Stop pacing and abandon presentation feedback, not native storage.
+    fn quarantine_flip(&mut self) {
         if !self.recovering_flip {
             self.report_deadline_pressure(false);
             self.recovering_flip = true;
@@ -2310,6 +2320,76 @@ impl DrmOutputFrames {
                 self.events.push(OutputFrameEvent::Discarded { frame });
             }
         }
+    }
+
+    /// The same tokenless, blocking KMS proof for a timed-out secure flip and
+    /// a lock transition which has no usable event reader in the first place.
+    fn confirm_secure_dark(&mut self) -> bool {
+        let hdr = self.hdr_active().then_some(0);
+        let authorized = || {
+            self.renderer_issue.get()
+                && (self.session_active)()
+                && !self.retiring
+                && !self.configuring
+                && self.vrr_admission.get().secure
+                && !self.source.is_removed()
+        };
+        if !self.controller.disable_while(hdr, authorized) {
+            return false;
+        }
+        self.acknowledge_fixed_refresh();
+        self.retire_previous_tokens(None);
+        self.frames.release_scanout_buffers();
+        self.frames.confirm_route_dark();
+        self.confirm_cursor_route_dark();
+        self.finish_recovery(RouteProof::ConfirmedDark);
+        true
+    }
+
+    /// A lock is not allowed to rely on an unobservable event; even an idle
+    /// output with no flip timer may still be showing the desktop. Make one
+    /// blocking detach attempt on this explicit transition. On refusal, no
+    /// dark acknowledgement and no autonomous render/disable retry storm.
+    fn protect_without_reader(&mut self) -> bool {
+        if self.source.accepts_event_commits()
+            || !self.secure_scanout
+            || !self.vrr_admission.get().secure
+            || self.source.is_removed()
+            || self.retiring
+            || self.configuring
+            || self.blanked
+            || self.route_proof == RouteProof::ConfirmedDark
+            || !(self.enabled || self.frames.retained_planes().is_some())
+        {
+            return false;
+        }
+        self.quarantine_flip();
+        // A previously accepted flip already has an authorised recovery timer.
+        // Preserve it on refusal; an idle output gets no new timer here.
+        if !self.confirm_secure_dark() {
+            crate::core::logging::cf_drm().log(crate::core::logging::LogLevel::Warning, |log| {
+                log.append("Cannot confirm a dark DRM route after page-flip reader loss");
+            });
+        }
+        true
+    }
+
+    /// Only the explicit source timer can abandon a lost flip. Ordinary
+    /// elapsed time or an unrelated cookie must never finish another frame.
+    pub fn on_flip_timeout(&mut self) {
+        if !self.renderer_issue.get() {
+            return;
+        }
+        if self
+            .timeout_deadline
+            .is_none_or(|deadline| (self.now)() < deadline)
+        {
+            return;
+        }
+        if self.tokens.is_empty() {
+            return;
+        }
+        self.quarantine_flip();
         if !(self.session_active)() {
             self.timeout_deadline = None;
             return;
@@ -2320,14 +2400,7 @@ impl DrmOutputFrames {
         // render/modeset. On failure retain every possible storage owner and
         // never acknowledge a secure presentation.
         if self.secure_scanout {
-            if self.controller.disable(self.hdr_active().then_some(0)) {
-                self.acknowledge_fixed_refresh();
-                self.retire_previous_tokens(None);
-                self.frames.release_scanout_buffers();
-                self.frames.confirm_route_dark();
-                self.confirm_cursor_route_dark();
-                self.finish_recovery(RouteProof::ConfirmedDark);
-            } else {
+            if !self.confirm_secure_dark() {
                 self.timeout_deadline = Some((self.now)() + self.flip_timeout);
             }
             return;
@@ -2366,7 +2439,12 @@ impl DrmOutputFrames {
         self.settle_cursor_flip();
         self.force_frame = true;
         self.retry_full_repaint = true;
-        if self.renderer_issue.get() && self.enabled && (self.session_active)() && !self.blanked {
+        if self.renderer_issue.get()
+            && self.enabled
+            && (self.session_active)()
+            && !self.blanked
+            && self.source.accepts_event_commits()
+        {
             self.scheduler.resume();
             self.schedule_frame(Reason::Scene, true);
         }

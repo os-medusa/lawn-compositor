@@ -806,6 +806,17 @@ impl ScanoutController {
         true
     }
     pub fn disable(&mut self, hdr_metadata: Option<u32>) -> bool {
+        self.disable_while(hdr_metadata, || true)
+    }
+
+    pub(super) fn disable_while(
+        &mut self,
+        hdr_metadata: Option<u32>,
+        authorized: impl Fn() -> bool,
+    ) -> bool {
+        if !authorized() {
+            return false;
+        }
         let planes = self
             .primary_plane
             .map(|id| PlaneContent {
@@ -820,6 +831,9 @@ impl ScanoutController {
                 .importer
                 .test_atomic(AtomicTestRequest::with_modeset(&request))
         {
+            return false;
+        }
+        if !authorized() {
             return false;
         }
         if self
