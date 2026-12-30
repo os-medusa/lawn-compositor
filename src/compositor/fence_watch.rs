@@ -26,6 +26,7 @@ struct Inner {
     watches: RefCell<BTreeMap<FenceKey, u64>>,
     fired: RefCell<BTreeSet<FenceKey>>,
     wake_posted: Cell<bool>,
+    advance_after_borrow: Cell<bool>,
     last_error: RefCell<Option<io::Error>>,
     deferred: RefCell<VecDeque<DeferredEdit>>,
     deferred_posted: Cell<bool>,
@@ -85,7 +86,8 @@ impl Inner {
     }
 
     fn finish_deferred(self: &Rc<Self>) {
-        if self.deferred.borrow().is_empty() {
+        let has_edits = !self.deferred.borrow().is_empty();
+        if !has_edits && !self.advance_after_borrow.get() {
             return;
         }
         let Ok(mut tree) = self.tree.try_borrow_mut() else {
@@ -102,6 +104,12 @@ impl Inner {
             }
         }
         drop(tree);
+        if self.advance_after_borrow.replace(false) {
+            self.post_advance();
+        }
+        if !has_edits {
+            return;
+        }
         match self.sync_watches() {
             Ok(true) => self.post_advance(),
             Ok(false) => (),
@@ -129,8 +137,8 @@ impl Inner {
         let _client_work = ClientWorkScope::new();
         let Ok(mut tree) = self.tree.try_borrow_mut() else {
             // An observer may run a nested event-loop dispatch. The outer
-            // operation still owns the tree; advance on the next loop turn.
-            self.post_advance();
+            // operation still owns the tree; only it can make retry useful.
+            self.advance_after_borrow.set(true);
             return;
         };
         tree.apply_ready_commits();
@@ -191,6 +199,7 @@ impl SurfaceDispatcher {
             watches: RefCell::default(),
             fired: RefCell::default(),
             wake_posted: Cell::new(false),
+            advance_after_borrow: Cell::new(false),
             last_error: RefCell::new(None),
             deferred: RefCell::default(),
             deferred_posted: Cell::new(false),

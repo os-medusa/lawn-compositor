@@ -344,3 +344,33 @@ fn deferred_role_destruction_wakes_a_prepared_child_without_any_fence() {
     d.read(|t| assert!(t.surface(c).unwrap().has_contents()));
     assert!(!native_work_pending(&main));
 }
+
+#[test]
+fn nested_fence_dispatch_sleeps_until_the_outer_read_releases_the_hierarchy() {
+    let main = MainLoop::new().unwrap();
+    let dispatcher = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (surface, mut writer) = dispatcher
+        .mutate(|tree| {
+            let surface = tree.create_surface();
+            (surface, fenced(tree, surface, &b))
+        })
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+
+    dispatcher.read(|tree| {
+        writer.write_all(&[1]).unwrap();
+        main.event_loop().dispatch().unwrap();
+        assert_eq!(dispatcher.watch_count(), 0);
+        assert!(!tree.surface(surface).unwrap().has_contents());
+        assert!(
+            !native_work_pending(&main),
+            "retry spins under the outer borrow"
+        );
+    });
+
+    assert!(native_work_pending(&main));
+    main.event_loop().dispatch().unwrap();
+    assert!(dispatcher.read(|tree| tree.surface(surface).unwrap().has_contents()));
+    assert!(!native_work_pending(&main));
+}
