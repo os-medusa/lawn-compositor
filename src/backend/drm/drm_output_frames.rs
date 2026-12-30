@@ -184,6 +184,9 @@ pub enum OutputFrameEvent {
     /// an earlier pressure streak. Ordinary frames emit no extra event.
     DeadlinePressure(bool),
     HdrRenderFailed,
+    /// A blocking secure detach succeeded. This is a hint to resample the
+    /// live physical route, not a presentation/refresh or credential receipt.
+    SecureDarkChanged,
     /// The old hardware cursor is positively hidden/dark after a terminal
     /// failure. Notify the exact live router only after driver borrows end.
     CursorFallbackReady,
@@ -1398,7 +1401,12 @@ impl DrmOutputFrames {
     pub fn withdraw_secure_presentation(&mut self) {
         self.frames.withdraw_secure();
         self.force_frame = true;
-        if !self.protect_without_reader() {
+        if !self.source.accepts_event_commits() && self.secure_route_confirmed_dark() {
+            // Each lock/unlock phase has a fresh privacy barrier. An already
+            // dark, reader-less head has no flip to offer, and no reason to
+            // touch KMS again. Prompt the owner to resample the current fact.
+            self.events.push(OutputFrameEvent::SecureDarkChanged);
+        } else if !self.protect_without_reader() {
             self.schedule_frame(Reason::Scene, false);
         }
     }
@@ -1415,6 +1423,15 @@ impl DrmOutputFrames {
             && !self.blanked()
             && self.route_proof == RouteProof::Configured
             && self.frames.scanout_composited_primary().is_some()
+    }
+    pub(crate) fn secure_route_confirmed_dark(&self) -> bool {
+        !self.retiring
+            && !self.configuring
+            && !self.source.is_removed()
+            && self.secure_scanout
+            && self.vrr_admission.get().secure
+            && self.route_proof == RouteProof::ConfirmedDark
+            && self.last_presented_secure()
     }
     pub fn last_presented_secure(&self) -> bool {
         (self.session_active)()
@@ -2343,6 +2360,7 @@ impl DrmOutputFrames {
         self.frames.confirm_route_dark();
         self.confirm_cursor_route_dark();
         self.finish_recovery(RouteProof::ConfirmedDark);
+        self.events.push(OutputFrameEvent::SecureDarkChanged);
         true
     }
 

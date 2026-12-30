@@ -6232,8 +6232,17 @@ fn native_deadline_pressure_requires_current_bound_topology() {
     assert_eq!(calls.recv_timeout(Duration::from_secs(1)), Ok(false));
 }
 
-#[test]
-fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark_route() {
+struct BoundSecureHeadFixture {
+    native: NativeRuntimeFixture,
+    session: Rc<lawn_compositor::session::session_controller::SessionController>,
+    owner: Rc<lawn_compositor::core::native_session_runtime::NativeSessionRuntime>,
+    compositor: lawn_compositor::compositor::fence_watch::SurfaceDispatcher,
+    native_seat: Rc<ControlledNativeSeat>,
+    native_receipts: Rc<Cell<u32>>,
+    _receipts: lawn_toolkit::base::signal::Subscription,
+}
+
+fn bound_secure_head_fixture(with_peer: bool) -> BoundSecureHeadFixture {
     use lawn_compositor::{
         backend::drm::{
             composited_buffer::CompositedBuffer,
@@ -6253,7 +6262,6 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         input::{input_manager::InputManager, seat::Seat},
         render::{
             egl_context::EglContext, egl_render_target::EglRenderTarget, egl_renderer::EglRenderer,
-            refresh_mode::RefreshMode,
         },
         scene::scene::Scene,
         session::{session_controller::SessionController, session_state::SessionState},
@@ -6372,7 +6380,35 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     }]));
     let seat = Seat::new();
     let native_seat = Rc::new(ControlledNativeSeat::new());
-    let session = SessionController::new(None, None, SessionState::Active);
+    let secure = with_peer.then(|| {
+        use lawn_compositor::{scene::node::Node, session::secure_container::SecureContainer};
+        let root = scene
+            .root()
+            .add_child(Node::new("test-privacy-barrier"))
+            .unwrap();
+        SecureContainer::with_settings(root, f.main.event_loop(), "/dev/null".into())
+    });
+    let session = SessionController::new(secure, None, SessionState::Active);
+    if with_peer {
+        use lawn_compositor::session::secure_container::SecureOutput;
+        use lawn_toolkit::base::geometry::Rect;
+        // The reader-less head follows the native output path; the healthy
+        // head's per-phase presentation receipt is supplied at the session
+        // boundary so the dark signal alone cannot complete two-head privacy.
+        session.set_outputs(
+            ["secure-head", "healthy-head"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| SecureOutput {
+                    name: id.into(),
+                    bounds: Rect::new(index as i32 * 64, 0, 64, 48),
+                    scale: 1.0,
+                    primary: index == 0,
+                    pixel_size: SIZE,
+                })
+                .collect(),
+        );
+    }
     // The real observer registration seeds only SessionState. The native
     // policy must also read the already-current sleep flag on attach.
     session.set_sleeping(true);
@@ -6395,6 +6431,137 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
         },
         None,
     );
+    BoundSecureHeadFixture {
+        native: f,
+        session,
+        owner,
+        compositor,
+        native_seat,
+        native_receipts,
+        _receipts,
+    }
+}
+
+#[test]
+fn reader_loss_proven_dark_notifies_only_its_current_privacy_barrier() {
+    use lawn_compositor::{
+        backend::drm::drm_output_frames::RouteProof, session::session_state::SessionState,
+    };
+    // Each case has an independent head, compositor and real event loop.
+    #[derive(Clone, Copy)]
+    enum AfterDetach {
+        Unchanged,
+        TopologyInvalidated,
+        RouteRetired,
+        EpochRevoked,
+    }
+    use AfterDetach::*;
+    for next in [Unchanged, TopologyInvalidated, RouteRetired, EpochRevoked] {
+        let fixture = bound_secure_head_fixture(true);
+        let f = &fixture.native;
+        let session = &fixture.session;
+        session.set_sleeping(false);
+        assert!(f.runtime.enable().unwrap());
+        f.flip(1, 1);
+        f.writer.send(&[1, 2, 3]).unwrap();
+        f.main.event_loop().dispatch().unwrap();
+
+        // None of the explicit lock/withdraw attempts may report privacy
+        // while native disable refuses every transaction.
+        f.device.real_results.borrow_mut().extend([false; 8]);
+        let acknowledge_peer = |epoch| {
+            fixture
+                .compositor
+                .mutate(|tree| {
+                    session.notify_output_presented_for_epoch_in_tree(tree, "healthy-head", epoch);
+                })
+                .unwrap()
+        };
+        assert!(session.request_lock());
+        let locking_epoch = session.transition_epoch();
+        acknowledge_peer(locking_epoch);
+        f.main.event_loop().dispatch().unwrap();
+        assert_eq!(session.state(), SessionState::Locking);
+        assert!(!f.runtime.last_presented_secure());
+
+        f.device.real_results.borrow_mut().clear();
+        f.runtime.withdraw_secure_presentation();
+        assert_eq!(
+            f.runtime.inspect(|d| d.route_proof()).unwrap(),
+            RouteProof::ConfirmedDark
+        );
+        assert!(f.runtime.last_presented_secure());
+        assert!(!f.runtime.last_presented_visible_secure());
+        assert_eq!(
+            session.state(),
+            SessionState::Locking,
+            "do not reenter a session observer synchronously"
+        );
+        match next {
+            Unchanged => {}
+            TopologyInvalidated => fixture.owner.invalidate_outputs(),
+            RouteRetired => f.runtime.retire_removed_device().unwrap(),
+            EpochRevoked => session.withdraw_route_presentations(),
+        }
+        acknowledge_peer(session.transition_epoch());
+        f.main.event_loop().dispatch().unwrap();
+        assert_eq!(
+            session.state(),
+            if matches!(next, Unchanged) {
+                SessionState::Locked
+            } else {
+                SessionState::Locking
+            }
+        );
+        if matches!(next, Unchanged) {
+            let commits_before = commits(&f.device).len();
+            assert!(session.request_unlock());
+            let unlocking_epoch = session.transition_epoch();
+            acknowledge_peer(locking_epoch); // the prior phase is not proof
+            assert_eq!(session.state(), SessionState::Unlocking);
+            f.main.event_loop().dispatch().unwrap();
+            assert_eq!(
+                session.state(),
+                SessionState::Unlocking,
+                "dark cannot credit the healthy peer"
+            );
+            acknowledge_peer(unlocking_epoch);
+            assert_eq!(
+                session.state(),
+                SessionState::Active,
+                "fresh phase reused a current observation of darkness"
+            );
+            assert_eq!(
+                commits(&f.device).len(),
+                commits_before,
+                "re-observing darkness is KMS-free"
+            );
+        }
+        assert!(!session.auth_ui_presented());
+        assert_eq!(
+            fixture.native_receipts.get(),
+            0,
+            "dark is not a page-flip receipt"
+        );
+    }
+}
+
+#[test]
+fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark_route() {
+    use lawn_compositor::{
+        render::refresh_mode::RefreshMode, session::session_state::SessionState,
+    };
+    const VRR_ENABLED: u32 = 333;
+    let fixture = bound_secure_head_fixture(false);
+    let BoundSecureHeadFixture {
+        native: f,
+        session,
+        owner,
+        compositor,
+        native_seat,
+        native_receipts,
+        _receipts,
+    } = fixture;
     let gate = || {
         f.runtime
             .inspect(|driver| (driver.vrr_session_allowed(), driver.vrr_topology_allowed()))

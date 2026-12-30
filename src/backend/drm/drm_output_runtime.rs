@@ -1045,6 +1045,16 @@ impl DrmOutputRuntime {
             .try_borrow()
             .is_ok_and(|driver| driver.last_presented_secure())
     }
+    /// Positive physical darkness only; an old secure image or a logical
+    /// blank flag cannot answer a blocking-detach observation.
+    pub(crate) fn secure_route_confirmed_dark(&self) -> bool {
+        self.0.secure_changes.borrow().is_empty()
+            && self
+                .0
+                .driver
+                .try_borrow()
+                .is_ok_and(|driver| driver.secure_route_confirmed_dark())
+    }
     pub fn last_presented_visible_secure(&self) -> bool {
         if !self.0.secure_changes.borrow().is_empty() {
             return false;

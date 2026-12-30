@@ -4,7 +4,10 @@
 //! observers around the actual bound DRM output runtimes.
 use crate::{
     backend::{
-        drm::{amdgpu_boost::AmdgpuBoost, drm_output_frames::OutputFrameEvent},
+        drm::{
+            amdgpu_boost::AmdgpuBoost, drm_output_frames::OutputFrameEvent,
+            drm_output_runtime::DrmOutputRuntime,
+        },
         input::libinput_backend::LibinputBackend,
         session::session::Session,
     },
@@ -303,16 +306,13 @@ impl NativeSessionRuntime {
                         // the old binding, not to a newly invalidated epoch.
                         this.hdr_render_failed.emit((topology, event_head.clone()));
                     }
-                    OutputFrameEvent::Discarded { .. }
-                        if this.context.session.auth_ui_presented()
-                            && !this.outputs.heads().iter().any(|head| {
-                                head.output.runtime.last_presented_visible_secure()
-                            }) =>
-                    {
-                        // A lost flip can make the previously lit secure
-                        // route unknown/dark. Do not keep accepting secrets.
-                        this.context.session.invalidate_auth_ui();
+                    OutputFrameEvent::SecureDarkChanged => {
+                        let Some(head) = event_head.upgrade() else {
+                            return;
+                        };
+                        this.observe_secure_dark_change(&head, topology);
                     }
+                    OutputFrameEvent::Discarded { .. } => this.withdraw_unseen_auth_ui(),
                     _ => {}
                 }
             });
@@ -520,35 +520,92 @@ impl NativeSessionRuntime {
                 .iter()
                 .any(|current| Rc::ptr_eq(current, head))
     }
+    fn withdraw_unseen_auth_ui(&self) {
+        if self.context.session.auth_ui_presented()
+            && !self
+                .outputs
+                .heads()
+                .iter()
+                .any(|head| head.output.runtime.last_presented_visible_secure())
+        {
+            self.context.session.invalidate_auth_ui();
+        }
+    }
+    /// The event itself conveys no authority. Sample the exact live head in
+    /// this session phase now, then repeat that observation just before use.
+    /// In particular a later visible secure frame cannot stand in for dark.
+    fn observe_secure_dark_change(self: &Rc<Self>, head: &Rc<NativeBoundHead>, topology: u64) {
+        let epoch = self.context.session.transition_epoch();
+        if !self.secure_route_current(head, topology, epoch)
+            || !head.output.runtime.secure_route_confirmed_dark()
+        {
+            return;
+        }
+        self.withdraw_unseen_auth_ui();
+        if !matches!(
+            self.context.session.state(),
+            SessionState::Locking | SessionState::Unlocking
+        ) {
+            return;
+        }
+        let id = head.output.binding.model().display_id;
+        let weak = Rc::downgrade(self);
+        let head = Rc::downgrade(head);
+        // Secure policy can detach synchronously inside set_state's observer
+        // loop. Never complete that same transition on its callback stack.
+        self.context.window_manager.event_loop().post(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            this.acknowledge_route_when_idle(
+                head,
+                id,
+                topology,
+                epoch,
+                DrmOutputRuntime::secure_route_confirmed_dark,
+            );
+        });
+    }
     pub fn acknowledge_secure_dark_outputs(self: &Rc<Self>) {
         let topology = self.topology_epoch.get();
-        let session = &self.context.session;
-        let epoch = session.transition_epoch();
+        let epoch = self.context.session.transition_epoch();
         for head in self.outputs.heads() {
             if self.secure_route_current(&head, topology, epoch)
                 && head.output.runtime.last_presented_secure()
             {
                 let id = head.output.binding.model().display_id;
-                let weak = Rc::downgrade(self);
-                let head = Rc::downgrade(&head);
-                self.context.compositor.mutate_when_idle(move |tree| {
-                    let (Some(this), Some(head)) = (weak.upgrade(), head.upgrade()) else {
-                        return;
-                    };
-                    // Power/probe callbacks may change the KMS proof while
-                    // the surface hierarchy is busy. Never credit the old
-                    // dark/visible frame purely by connector name.
-                    if this.secure_route_current(&head, topology, epoch)
-                        && head.output.binding.model().display_id == id
-                        && head.output.runtime.last_presented_secure()
-                    {
-                        this.context
-                            .session
-                            .notify_output_presented_for_epoch_in_tree(tree, &id, epoch);
-                    }
-                });
+                self.acknowledge_route_when_idle(
+                    Rc::downgrade(&head),
+                    id,
+                    topology,
+                    epoch,
+                    DrmOutputRuntime::last_presented_secure,
+                );
             }
         }
+    }
+    fn acknowledge_route_when_idle(
+        self: &Rc<Self>,
+        head: Weak<NativeBoundHead>,
+        id: String,
+        topology: u64,
+        epoch: u64,
+        has_proof: fn(&DrmOutputRuntime) -> bool,
+    ) {
+        let weak = Rc::downgrade(self);
+        self.context.compositor.mutate_when_idle(move |tree| {
+            let (Some(this), Some(head)) = (weak.upgrade(), head.upgrade()) else {
+                return;
+            };
+            // The observed physical fact and route identity must both survive
+            // deferral. A dark acknowledgement never grants credential input.
+            if this.secure_route_current(&head, topology, epoch)
+                && head.output.binding.model().display_id == id
+                && has_proof(&head.output.runtime)
+            {
+                this.context
+                    .session
+                    .notify_output_presented_for_epoch_in_tree(tree, &id, epoch);
+            }
+        });
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.get() || self.terminal_pending.get()
