@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 use super::{
     backdrop_capture::BackdropCapture,
-    damage::{K_GAUSSIAN_MAX_REACH, backdrop_quality, backdrop_support},
+    damage::{BackdropFootprint, K_GAUSSIAN_MAX_REACH, backdrop_quality},
     egl_context::EglContext,
     egl_renderer::EglRenderer,
     gaussian_kernel::{set_gaussian_clamp, set_gaussian_kernel},
@@ -1131,14 +1131,18 @@ impl BackdropFilter {
         };
         let lens = exact_lens.to_enclosing_rect();
         let shaped = !shape.is_empty();
-        let bounds = if glass.enabled && shaped {
-            lens.united(shape_bounds(shape).scaled(scale).to_enclosing_rect())
-        } else {
-            lens
-        };
-        if bounds.is_empty() || !bounds.intersects(clip) {
+        let Some(area) = BackdropFootprint::new(
+            exact_lens,
+            (glass.enabled && shaped).then(|| shape_bounds(shape).scaled(scale)),
+            clip,
+            source_rect(&sources[0]),
+            scale,
+            glass,
+        ) else {
             return;
-        }
+        };
+        let bounds = area.bounds;
+        let coverage = area.reads;
         let sigma = ((if glass.enabled {
             glass.blur_sigma.max(0.05)
         } else {
@@ -1146,42 +1150,6 @@ impl BackdropFilter {
         }) as f64
             * scale) as f32;
         let quality = backdrop_quality(glass, scale);
-        let output = source_rect(&sources[0]);
-        let visible = bounds.intersected(clip).intersected(output);
-        if visible.is_empty() {
-            return;
-        }
-        let mut captured = visible.size();
-        if scale != scale.floor() {
-            let exact = if bounds != lens {
-                exact_lens.united(shape_bounds(shape).scaled(scale))
-            } else {
-                exact_lens
-            };
-            captured = captured.expanded_to(Size::new(
-                exact.width().ceil() as i32 + 1,
-                exact.height().ceil() as i32 + 1,
-            ));
-        }
-        let halo = (backdrop_support(glass) as f64 * scale).ceil() as i32;
-        let mut coverage = Rect::new(
-            visible.x() - halo,
-            visible.y() - halo,
-            captured.width + 2 * halo,
-            captured.height + 2 * halo,
-        );
-        coverage.move_left(coverage.left().clamp(
-            output.left(),
-            output.left().max(output.right() - coverage.width()),
-        ));
-        coverage.move_top(coverage.top().clamp(
-            output.top(),
-            output.top().max(output.bottom() - coverage.height()),
-        ));
-        coverage = coverage.intersected(output);
-        if coverage.is_empty() {
-            return;
-        }
         let opaque = if glass.ignores_opaque_backdrop {
             None
         } else {

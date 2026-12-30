@@ -10,6 +10,9 @@
 
 //! Original scene overlay strategy. The native display controller may still
 //! reject a proposed plane; composition is always a valid fallback.
+mod backdrop_reads;
+use backdrop_reads::ReadPlan;
+
 use super::{
     node::{Content, NodeRef, NodeView},
     surface_node::SurfaceNode,
@@ -17,7 +20,6 @@ use super::{
 use crate::{
     compositor::surface::SurfaceBuffer,
     render::{
-        damage::K_BACKDROP_BLUR_SUPPORT,
         presentation::{PresentationContent, PresentationSubmission},
         sync_fence::SyncFence,
     },
@@ -60,21 +62,41 @@ struct SceneItem {
     surface: Option<NodeRef>,
     presentation: Option<Rc<PresentationContent>>,
 }
-#[derive(Clone, Copy)]
-enum ContentSource {
-    Committed,
+enum ContentSource<'a> {
+    Committed(&'a mut ReadPlan),
     Sampled,
 }
-fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>, source: ContentSource) {
+fn flatten(
+    node: &NodeView,
+    output: Rect,
+    items: &mut Vec<SceneItem>,
+    source: &mut ContentSource<'_>,
+) {
     let output = node.clipped_area(output);
-    if output.is_empty() {
+    // The logical intersection is a WRITE bound, not the CPU traversal's
+    // read eligibility. Nested shader clips may touch, and GLES may capture
+    // even when all final fragments are masked. Only the renderer's explicit
+    // per-node viewport rejection proves that this subtree cannot read.
+    if match source {
+        ContentSource::Sampled => output.is_empty(),
+        ContentSource::Committed(plan) => plan.skips_output(node),
+    } {
         return;
     }
     if !node.is_visible() && !node.paints_when_hidden() {
         return;
     }
-    let bounds = node.absolute_paint_bounds().intersected(output);
+    let paint_bounds = node.absolute_paint_bounds();
+    let bounds = paint_bounds.intersected(output);
     if node.paints_subtree() {
+        if let ContentSource::Committed(plan) = source {
+            // A wrapper's own paint bounds do not bound its descendants.
+            // Preserve the existing local-animation guard for a declared
+            // leaf; any other unproved subtree carries a read barrier.
+            if !plan.off_output_animation_leaf(node, paint_bounds) {
+                plan.unknown(items.len());
+            }
+        }
         if !bounds.is_empty() {
             items.push(SceneItem {
                 bounds,
@@ -91,8 +113,8 @@ fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>, source: Co
         child.with(|node| flatten(node, output, items, source));
     }
     let surface = node.behavior::<SurfaceNode>();
-    let content = match (&source, &surface) {
-        (ContentSource::Committed, Some(surface)) => surface.committed_content(),
+    let content = match (&*source, &surface) {
+        (ContentSource::Committed(_), Some(surface)) => surface.committed_content(),
         _ => node.content(),
     };
     if content != Content::None && !bounds.is_empty() {
@@ -104,11 +126,20 @@ fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>, source: Co
                     .as_ref()
                     .is_some_and(|s| s.scanout_buffer().is_some()))
             .then(|| node.reference()),
-            presentation: surface.and_then(|s| s.presentation_content()),
+            presentation: surface.as_ref().and_then(|s| s.presentation_content()),
         });
     }
     for child in children.iter().skip(split) {
         child.with(|node| flatten(node, output, items, source));
+    }
+    if let ContentSource::Committed(plan) = source {
+        if let Some(surface) = surface {
+            // Conservatively include all descendants in this surface's scope;
+            // paint_over_children_below and content glass may read them.
+            plan.surface(items.len(), node, &surface);
+        } else if !node.proven_local_backdrop_behavior() {
+            plan.unknown(items.len());
+        }
     }
 }
 
@@ -128,7 +159,7 @@ pub fn remove_occluded_presentation_in_viewport(
     submission: &mut PresentationSubmission,
 ) {
     let mut items = Vec::new();
-    flatten(root, viewport, &mut items, ContentSource::Sampled);
+    flatten(root, viewport, &mut items, &mut ContentSource::Sampled);
     let mut covered = Region::default();
     for item in items.iter().rev() {
         if Region::from(item.bounds).subtracted(&covered).is_empty() {
@@ -160,63 +191,6 @@ fn has_animation(node: &NodeView, viewport: Rect) -> bool {
                 .with(|node| has_animation(node, viewport))
                 .unwrap_or(false)
         })
-}
-
-fn collect_blur_samples(node: &NodeView, output: Rect, samples: &mut Vec<Rect>) {
-    let output = node
-        .overview_clip()
-        .map_or(output, |clip| clip.intersected(output));
-    if output.is_empty() {
-        return;
-    }
-    if !node.is_visible() {
-        return;
-    }
-    if let Some(surface) = node.behavior::<SurfaceNode>() {
-        let absolute = node.absolute_geometry();
-        let position = node.absolute_position();
-        let mut add = |rect: Rect| {
-            let visible = rect.intersected(absolute).intersected(output);
-            if visible.is_empty() {
-                return;
-            }
-            // Match the original BackdropFilter edge-clamped capture coverage.
-            let halo = K_BACKDROP_BLUR_SUPPORT + 2;
-            let mut coverage = visible.adjusted(-halo, -halo, halo, halo);
-            coverage.move_left(coverage.left().clamp(
-                output.left(),
-                output.left().max(output.right() - coverage.width()),
-            ));
-            coverage.move_top(coverage.top().clamp(
-                output.top(),
-                output.top().max(output.bottom() - coverage.height()),
-            ));
-            samples.push(coverage.intersected(output));
-        };
-        if surface.reads_background_blur() {
-            let blur = surface.background_blur();
-            add(blur.rect.translated(position.x, position.y).united(
-                RectF::from(blur.shape.bounding_rect())
-                    .translated(f64::from(position.x), f64::from(position.y))
-                    .to_enclosing_rect(),
-            ));
-        }
-        if surface.reads_subsurface_blur() {
-            add(surface
-                .subsurface_blur()
-                .rect
-                .translated(position.x, position.y));
-        }
-        if surface.reads_content_glass() {
-            add(surface
-                .content_glass()
-                .rect
-                .translated(position.x, position.y));
-        }
-    }
-    for child in node.children() {
-        child.with(|node| collect_blur_samples(node, output, samples));
-    }
 }
 
 fn is_unscaled(surface: &SurfaceNode, pixels: Size) -> bool {
@@ -351,10 +325,20 @@ pub fn propose_overlays_in_viewport(
     let local =
         |rect: Rect| rect.translated(output.x().saturating_neg(), output.y().saturating_neg());
     let mut items = Vec::new();
-    flatten(root, output, &mut items, ContentSource::Committed);
+    let mut reads = ReadPlan::new(output, output_pixels, scale);
+    flatten(
+        root,
+        output,
+        &mut items,
+        &mut ContentSource::Committed(&mut reads),
+    );
 
     if let Some(item) = items.last() {
-        if item.opaque && item.bounds == output && item_is_unscaled(item, output_pixels) {
+        if item.opaque
+            && item.bounds == output
+            && item_is_unscaled(item, output_pixels)
+            && !reads.blocks(items.len() - 1, Rect::from(output_pixels))
+        {
             plan.primary = make_candidate(item, Rect::from(output_pixels), 0);
             if plan.has_direct_scanout() {
                 return plan;
@@ -365,8 +349,6 @@ pub fn propose_overlays_in_viewport(
     if max_overlays == 0 {
         return plan;
     }
-    let mut blur_samples = Vec::new();
-    collect_blur_samples(root, output, &mut blur_samples);
     let mut promoted = Vec::new();
     for (i, item) in items.iter().enumerate().rev() {
         if promoted.len() == max_overlays {
@@ -384,9 +366,7 @@ pub fn propose_overlays_in_viewport(
         let occluded = items[i + 1..]
             .iter()
             .any(|above| device_pixels_around(local(above.bounds), scale).intersects(display))
-            || blur_samples
-                .iter()
-                .any(|sample| sample.intersects(item.bounds));
+            || reads.blocks(i, display);
         if !occluded {
             promoted.push((item, display));
         }
@@ -397,4 +377,155 @@ pub fn propose_overlays_in_viewport(
         }
     }
     plan
+}
+
+#[cfg(test)]
+mod backdrop_read_tests {
+    use super::*;
+    use crate::{
+        render::{glass::GlassParams, renderer::Color},
+        scene::{node::Node, node_behavior::ColorNode, surface_node::Blur},
+    };
+
+    #[test]
+    fn inherited_write_clip_does_not_clip_inputs_from_the_same_output() {
+        let viewport = Rect::new(-40, 10, 256, 96);
+        let root = Node::default();
+        let source = Rect::new(40, 26, 48, 64);
+        let lens = Rect::new(88, 26, 80, 64);
+        let below = ColorNode::create(
+            Color {
+                r: 1.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+            "primary source",
+        );
+        below.set_geometry(source);
+        root.add_child(below).unwrap();
+        let group = Node::default();
+        group.set_overview_presentation(Some(lens), false);
+        let glass = SurfaceNode::create("glass");
+        glass.set_geometry(lens);
+        SurfaceNode::set_background_blur(
+            &glass,
+            Blur {
+                rect: Rect::from(lens.size()),
+                glass: GlassParams {
+                    plain_sigma: 8.,
+                    ignores_opaque_backdrop: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        group.add_child(glass).unwrap();
+        let group = root.add_child(group).unwrap();
+        for (scale, pixels) in [(1., Size::new(256, 96)), (1.25, Size::new(320, 120))] {
+            let collect = || {
+                let mut reads = ReadPlan::new(viewport, pixels, scale);
+                let mut items = Vec::new();
+                flatten(
+                    &root,
+                    viewport,
+                    &mut items,
+                    &mut ContentSource::Committed(&mut reads),
+                );
+                assert!(items[0].opaque);
+                reads
+            };
+            let placed = |r: Rect| {
+                RectF::from(r.translated(-viewport.x(), -viewport.y()))
+                    .scaled(scale)
+                    .to_enclosing_rect()
+            };
+            assert!(collect().blocks(0, placed(source)));
+            assert!(!collect().blocks(0, placed(Rect::new(-40, 10, 8, 8))));
+            // Masking every final fragment does not cancel the capture.
+            group.with(|n| n.set_overview_presentation(Some(Rect::new(-40, 10, 8, 8)), false));
+            assert!(collect().blocks(0, placed(source)));
+            // A clip outside this viewport actually rejects CPU traversal.
+            group.with(|n| n.set_overview_presentation(Some(Rect::new(-80, 10, 8, 8)), false));
+            assert!(!collect().blocks(0, placed(source)));
+            group.with(|n| n.set_overview_presentation(Some(lens), false));
+        }
+    }
+
+    #[test]
+    fn touching_shader_masks_keep_their_read_dependency_at_fractional_origin() {
+        let viewport = Rect::new(-202, 0, 256, 96);
+        let pixels = Size::new(320, 120);
+        let body = Rect::new(-142, 10, 60, 40);
+        let lens = Rect::new(-136, 10, 40, 40);
+        let clip = Rect::new(-142, 10, 6, 40);
+        let root = Node::default();
+        let source = ColorNode::create(
+            Color {
+                r: 1.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+            "red source",
+        );
+        source.set_geometry(Rect::new(-202, 0, 64, 96));
+        root.add_child(source).unwrap();
+        let outer = Node::default();
+        let inner = Node::default();
+        let glass = SurfaceNode::create("glass");
+        glass.set_geometry(body);
+        SurfaceNode::set_background_blur(
+            &glass,
+            Blur {
+                rect: lens.translated(-body.x(), -body.y()),
+                glass: GlassParams {
+                    plain_sigma: 8.,
+                    ignores_opaque_backdrop: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        inner.add_child(glass).unwrap();
+        let inner = outer.add_child(inner).unwrap();
+        outer.set_overview_presentation(Some(clip), false);
+        let outer = root.add_child(outer).unwrap();
+        let collect = || {
+            let mut reads = ReadPlan::new(viewport, pixels, 1.25);
+            let mut items = Vec::new();
+            flatten(
+                &root,
+                viewport,
+                &mut items,
+                &mut ContentSource::Committed(&mut reads),
+            );
+            assert!(items[0].opaque);
+            reads
+        };
+        let red = Rect::new(0, 0, 80, 120);
+        assert!(!clip.intersects(lens));
+        let reads = collect();
+        assert!(
+            reads.blocks(0, red),
+            "one touching mask has a partially covered edge"
+        );
+        // Round-trip the renderer's capture pixel rectangle, not the
+        // unrounded quad offset. Global bounds [-200,-89) map to [53,164).
+        assert!(!reads.blocks(0, Rect::new(52, 40, 1, 1)));
+        assert!(reads.blocks(0, Rect::new(53, 40, 1, 1)));
+        assert!(reads.blocks(0, Rect::new(163, 40, 1, 1)));
+        assert!(!reads.blocks(0, Rect::new(164, 40, 1, 1)));
+        assert!(!reads.blocks(1, red));
+        // Nested masks can both cover the edge despite an empty logical
+        // intersection. This subtree still owes a read dependency.
+        inner.with(|n| n.set_overview_presentation(Some(lens), false));
+        assert!(collect().blocks(0, red));
+        // A separated shader mask alone may still issue the capture.
+        outer.with(|n| n.set_overview_presentation(Some(Rect::new(-142, 10, 2, 40)), false));
+        assert!(collect().blocks(0, red));
+        // The CPU rejects a clip wholly off-output instead.
+        outer.with(|n| n.set_overview_presentation(Some(Rect::new(-242, 10, 2, 40)), false));
+        assert!(!collect().blocks(0, red));
+    }
 }

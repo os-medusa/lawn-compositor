@@ -528,6 +528,12 @@ impl NodeView {
             && !behavior.paints_when_hidden()
             && self.children().is_empty()
     }
+    /// An own paint with no non-local background reads. A subtree replacement
+    /// needs an independent proof; the plane planner never descends through it.
+    pub(super) fn proven_local_backdrop_behavior(&self) -> bool {
+        let b = self.virtual_behavior();
+        self.idle_render_leaf_with(b.as_ref()) || b.sparse_repaint_safe()
+    }
     fn ordinary_geometry(&self, behavior: &dyn NodeBehavior) -> bool {
         !behavior.paints_subtree()
             && !behavior.paints_when_hidden()

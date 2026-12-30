@@ -1220,3 +1220,129 @@ fn native_committed_surface_region_blurs_only_region_pixels() {
     let cleared = f.renderer.capture_frame(|r| scene.render(r));
     assert_eq!(cleared.bits(), pristine.bits());
 }
+
+#[test]
+fn backdrop_pixel_inside_write_clip_depends_on_source_outside_it() {
+    use lawn_compositor::render::rounded_shape::RoundedShape;
+    use lawn_toolkit::base::geometry::RectF;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(256, 96);
+    let mut f = Frame::new(size, 8);
+    let panel = Rect::new(128, 16, 80, 64);
+    let source = Rect::new(80, 16, 48, 64);
+    assert!(!source.intersects(panel));
+    let run = |f: &mut Frame, source_on_primary| {
+        f.renderer.clear(BLACK);
+        if source_on_primary {
+            f.renderer.fill_rect(source, RED);
+        }
+        // NodeView applies the inherited overview clip at the final draw, not
+        // to the primary framebuffer from which BackdropFilter takes its input.
+        f.renderer.push_rounded_clip(RoundedShape {
+            bounds: RectF::from(panel),
+            ..Default::default()
+        });
+        f.blur(
+            panel,
+            0,
+            &GlassParams {
+                plain_sigma: 8.,
+                ignores_opaque_backdrop: true,
+                ..Default::default()
+            },
+        );
+        f.renderer.pop_rounded_clip();
+        if !source_on_primary {
+            f.renderer.fill_rect(source, RED); // simulated hardware overlay
+        }
+        f.pixels()
+    };
+    let full = run(&mut f, true);
+    let promoted = run(&mut f, false);
+    assert_eq!(full.pixel(110, 48), promoted.pixel(110, 48)); // unchanged video
+    assert_eq!(full.pixel(240, 48), promoted.pixel(240, 48)); // unchanged background
+    let actual = channel(&full, 130, 48, 0);
+    let missing = channel(&promoted, 130, 48, 0);
+    assert!(
+        actual > missing + 12,
+        "red at (130,48): {actual} vs {missing}"
+    );
+}
+
+/// The rectangular mask AA uses unrounded output origins. Touching logical
+/// bounds need not be disjoint at the pixel level.
+#[test]
+fn touching_shader_masks_still_sample_the_backdrop_at_half_pixel_origin() {
+    use lawn_compositor::render::rounded_shape::RoundedShape;
+    use lawn_toolkit::base::geometry::RectF;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Frame::new(Size::new(320, 120), 8);
+    let viewport = Rect::new(-202, 0, 256, 96);
+    let source = Rect::new(-202, 0, 64, 96);
+    let body = Rect::new(-142, 10, 60, 40);
+    let lens = Rect::new(-136, 10, 40, 40);
+    let clip = Rect::new(-142, 10, 6, 40);
+    f.renderer.cancel_frame();
+    f.renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_target_size: f.size,
+        scale: 1.25,
+        ..Default::default()
+    });
+    assert!(f.renderer.begin_frame(f.target.clone()));
+    let run = |f: &mut Frame, source_on_primary, clip: Rect, nested: bool| {
+        f.renderer.clear(BLACK);
+        if source_on_primary {
+            f.renderer.fill_rect(source, RED);
+        }
+        f.renderer.push_rounded_clip(RoundedShape {
+            bounds: RectF::from(clip),
+            ..Default::default()
+        });
+        if nested {
+            f.renderer.push_rounded_clip(RoundedShape {
+                bounds: RectF::from(lens),
+                ..Default::default()
+            });
+        }
+        f.renderer.draw_background_blur(
+            lens,
+            0,
+            body,
+            &GlassParams {
+                plain_sigma: 8.,
+                ignores_opaque_backdrop: true,
+                ..Default::default()
+            },
+            &Path::default(),
+            0,
+        );
+        if nested {
+            f.renderer.pop_rounded_clip();
+        }
+        f.renderer.pop_rounded_clip();
+        if !source_on_primary {
+            f.renderer.fill_rect(source, RED);
+        }
+        f.pixels()
+    };
+    for nested in [false, true] {
+        let full = run(&mut f, true, clip, nested);
+        let promoted = run(&mut f, false, clip, nested);
+        assert_eq!(full.pixel(65, 40), promoted.pixel(65, 40));
+        assert_eq!(full.pixel(90, 40), promoted.pixel(90, 40));
+        let actual = channel(&full, 82, 40, 0);
+        let missing = channel(&promoted, 82, 40, 0);
+        assert!(
+            actual > missing + 8,
+            "nested={nested}: red at (82,40) {actual} vs {missing}"
+        );
+        let far_clip = Rect::new(-142, 10, 2, 40);
+        let full = run(&mut f, true, far_clip, nested);
+        let promoted = run(&mut f, false, far_clip, nested);
+        assert!(
+            full.bits() == promoted.bits(),
+            "separated masks must not sample the red source"
+        );
+    }
+}

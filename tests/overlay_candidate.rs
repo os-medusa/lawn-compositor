@@ -430,6 +430,10 @@ fn original_subtree_and_animation_hooks_distinguish_visual_effect_from_active_an
         active: Cell<bool>,
     }
     impl NodeBehavior for Effect {
+        // When inactive this particular test role only uses default rendering.
+        fn sparse_repaint_safe(&self) -> bool {
+            !self.active.get()
+        }
         fn is_window_animation(&self) -> bool {
             self.animation
         }
@@ -832,4 +836,89 @@ fn output_local_fractional_overlay_and_blur_preserve_native_coordinates() {
     glass.with(|node| node.set_visible(false));
     video.with(|node| node.set_geometry(r(1900, -30, 400, 300)));
     assert!(propose().is_empty()); // clipped cross-output video cannot promote
+}
+
+#[test]
+fn undeclared_backdrop_reader_blocks_lower_planes_but_not_a_later_plane() {
+    use lawn_compositor::{render::renderer::Renderer, scene::node::Content};
+    use lawn_toolkit::ui::path::Path;
+    let _lock = lock();
+    // Same paint operation as a switcher panel, outside SurfaceNode's three known reads.
+    struct CustomGlass;
+    impl NodeBehavior for CustomGlass {
+        fn content(&self) -> Content {
+            Content::Translucent
+        }
+        fn paint(&self, _: &NodeView, r: &mut dyn Renderer, rect: Rect) {
+            r.draw_background_blur(rect, 0, rect, &GlassParams::default(), &Path::default(), 0);
+        }
+    }
+    let s = scene();
+    let lower = add_surface(s.root(), r(260, 60, 32, 32), true);
+    let glass = Node::with_behavior("custom glass", Rc::new(CustomGlass));
+    glass.set_geometry(r(292, 60, 32, 32)); // disjoint writes, unknown reads
+    let glass = s.root().add_child(glass).unwrap();
+    let upper = add_surface(s.root(), r(420, 60, 32, 32), true);
+    let promoted = || {
+        propose(&s)
+            .overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(promoted(), [upper.clone()]);
+    // No proof bounds this custom role's reads by its own geometry.
+    glass.with(|n| n.set_geometry(r(2100, 60, 32, 32)));
+    assert_eq!(promoted(), [upper.clone()]);
+    glass.with(|n| n.set_visible(false));
+    assert_eq!(promoted(), [lower, upper]);
+}
+
+#[test]
+fn offscreen_outline_is_not_a_clip_or_read_bound_for_its_children() {
+    use lawn_compositor::{
+        render::rounded_shape::RoundedShape,
+        scene::window_visual_node::{WindowVisualNode, WindowVisualState},
+    };
+    let _lock = lock();
+    let s = scene();
+    let lower = add_surface(s.root(), r(260, 60, 32, 32), true);
+    let wrapper = WindowVisualNode::create();
+    WindowVisualNode::set_state(
+        &wrapper,
+        WindowVisualState {
+            shape: RoundedShape {
+                bounds: RectF::new(2100., 40., 90., 90.),
+                ..Default::default()
+            },
+            draw_outline: true,
+            clip_content: false,
+            ..Default::default()
+        },
+    );
+    assert!(wrapper.paints_subtree());
+    assert!(!wrapper.absolute_paint_bounds().is_empty());
+    assert!(
+        !wrapper
+            .absolute_paint_bounds()
+            .intersects(Rect::from(OUTPUT))
+    );
+    let glass = add_surface(&wrapper, r(292, 60, 32, 32), false);
+    blur(&glass, r(0, 0, 32, 32), GlassParams::default());
+    assert_eq!(
+        glass.with(NodeView::absolute_geometry),
+        Some(r(292, 60, 32, 32))
+    );
+    let wrapper = s.root().add_child(wrapper).unwrap();
+    let upper = add_surface(s.root(), r(420, 60, 32, 32), true);
+    let promoted = || {
+        propose(&s)
+            .overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(promoted(), [upper.clone()]);
+    wrapper.with(|n| n.set_visible(false));
+    assert_eq!(promoted(), [lower, upper]);
 }

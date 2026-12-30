@@ -36,6 +36,68 @@ pub fn backdrop_support(glass: &GlassParams) -> f32 {
     }
 }
 
+/// Backdrop geometry in framebuffer pixels. The shader's final write mask is
+/// not a clip on its source image. Both GLES and plane admission use the same
+/// fractional capture sizing and source-edge clamping.
+pub(crate) struct BackdropFootprint {
+    pub bounds: Rect,
+    pub reads: Rect,
+}
+
+impl BackdropFootprint {
+    pub fn new(
+        exact_lens: RectF,
+        shape: Option<RectF>,
+        clip: Rect,
+        output: Rect,
+        scale: f64,
+        glass: &GlassParams,
+    ) -> Option<Self> {
+        let lens = exact_lens.to_enclosing_rect();
+        let bounds = shape.map_or(lens, |s| lens.united(s.to_enclosing_rect()));
+        let visible = bounds.intersected(clip).intersected(output);
+        if visible.is_empty() {
+            return None;
+        }
+        let exact = if bounds != lens {
+            exact_lens.united(shape?)
+        } else {
+            exact_lens
+        };
+        let halo = (f64::from(backdrop_support(glass)) * scale).ceil() as i32;
+        // Wider arithmetic keeps the final intersection inside the output even
+        // for a lens much larger than the viewport.
+        let axis = |pos: i32, visible: i32, exact: f64, lo: i32, hi: i32| {
+            let captured = if scale.fract() != 0. {
+                i64::from(visible).max(i64::from(exact.ceil() as i32) + 1)
+            } else {
+                i64::from(visible)
+            };
+            let width = captured + 2 * i64::from(halo);
+            let lo = i64::from(lo);
+            let hi = i64::from(hi);
+            let start = (i64::from(pos) - i64::from(halo)).clamp(lo, lo.max(hi - width));
+            (start as i32, (start + width).min(hi) as i32)
+        };
+        let (x, r) = axis(
+            visible.x(),
+            visible.width(),
+            exact.width(),
+            output.left(),
+            output.right(),
+        );
+        let (y, b) = axis(
+            visible.y(),
+            visible.height(),
+            exact.height(),
+            output.top(),
+            output.bottom(),
+        );
+        let reads = Rect::from_edges(x, y, r, b);
+        (!reads.is_empty()).then_some(Self { bounds, reads })
+    }
+}
+
 /// Samples per output pixel until the glass sigma passes Skia's kMaxLinearSigma.
 /// The original caller supplies a valid positive output scale.
 pub fn backdrop_quality(glass: &GlassParams, scale: f64) -> f32 {
