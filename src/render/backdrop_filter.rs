@@ -54,21 +54,63 @@ struct Users {
     anonymous: bool,
 }
 #[derive(Default)]
-struct Frost {
+struct FrostResult {
     size: Size,
     sigma: f32,
+    result: Option<Box<dyn Texture>>,
+}
+impl FrostResult {
+    fn bytes(&self) -> u64 {
+        owned_backdrop_bytes(self.result.as_deref())
+    }
+}
+
+/// Private transient images. All four frost passes are ordered in the
+/// renderer's context; the last pass reads `temp` into a distinct retained
+/// result. None of these intermediate images escapes to another consumer.
+struct FrostScratch {
+    wide_size: Size,
+    size: Size,
+    used: u64,
     wide: Option<Box<dyn Texture>>,
     reduced: Option<Box<dyn Texture>>,
     temp: Option<Box<dyn Texture>>,
-    result: Option<Box<dyn Texture>>,
 }
-impl Frost {
+impl FrostScratch {
     fn bytes(&self) -> u64 {
         owned_backdrop_bytes(self.wide.as_deref())
             + owned_backdrop_bytes(self.reduced.as_deref())
             + owned_backdrop_bytes(self.temp.as_deref())
-            + owned_backdrop_bytes(self.result.as_deref())
     }
+}
+fn frost_scratch(
+    pool: &mut VecDeque<FrostScratch>,
+    wide_size: Size,
+    size: Size,
+    frame: u64,
+) -> &mut FrostScratch {
+    if let Some(i) = pool
+        .iter()
+        .position(|s| s.wide_size == wide_size && s.size == size)
+    {
+        let entry = pool.remove(i).unwrap();
+        pool.push_front(entry);
+    } else {
+        if pool.len() == CACHED_SIZES {
+            pool.pop_back();
+        }
+        pool.push_front(FrostScratch {
+            wide_size,
+            size,
+            used: frame,
+            wide: None,
+            reduced: None,
+            temp: None,
+        });
+    }
+    let entry = pool.front_mut().unwrap();
+    entry.used = frame;
+    entry
 }
 struct Scratch {
     coverage: Size,
@@ -77,7 +119,7 @@ struct Scratch {
     capture: BackdropCapture,
     temp: Option<Box<dyn Texture>>,
     result: Option<Box<dyn Texture>>,
-    frost: Frost,
+    frost: FrostResult,
     users: Users,
 }
 impl Scratch {
@@ -96,7 +138,7 @@ impl Scratch {
             capture: BackdropCapture::default(),
             temp: None,
             result: None,
-            frost: Frost::default(),
+            frost: FrostResult::default(),
             users: Users::default(),
         }
     }
@@ -120,7 +162,7 @@ struct Kept {
     mask_id: u64,
     used: u64,
     result: Option<Box<dyn Texture>>,
-    frost: Frost,
+    frost: FrostResult,
 }
 impl Kept {
     fn new(user: User) -> Self {
@@ -135,7 +177,7 @@ impl Kept {
             mask_id: 0,
             used: 0,
             result: None,
-            frost: Frost::default(),
+            frost: FrostResult::default(),
         }
     }
 }
@@ -168,6 +210,7 @@ pub(super) struct BackdropFilter {
     frame: u64,
     next_mask_id: u64,
     scratch: VecDeque<Scratch>,
+    frost_scratch: VecDeque<FrostScratch>,
     memory: BackdropMemoryStats,
     masks: VecDeque<Mask>,
     kept: VecDeque<Kept>,
@@ -234,6 +277,7 @@ impl BackdropFilter {
             frame: 0,
             next_mask_id: 1,
             scratch: VecDeque::new(),
+            frost_scratch: VecDeque::new(),
             memory: BackdropMemoryStats::default(),
             masks: VecDeque::new(),
             kept: VecDeque::new(),
@@ -249,6 +293,7 @@ impl BackdropFilter {
     pub(super) fn reset_textures(&mut self) {
         self.opaque = None;
         self.scratch.clear();
+        self.frost_scratch.clear();
         self.masks.clear();
         self.kept.clear();
         self.may_hold_unshown = false;
@@ -262,6 +307,8 @@ impl BackdropFilter {
         self.frame += 1;
         let frame = self.frame;
         self.scratch.retain(|e| frame - e.used <= UNUSED_FRAMES);
+        self.frost_scratch
+            .retain(|e| frame - e.used <= UNUSED_FRAMES);
         self.masks.retain(|e| frame - e.used <= UNUSED_FRAMES);
         let old = self.kept.len();
         self.kept.retain(|e| frame - e.used <= UNUSED_FRAMES);
@@ -269,7 +316,12 @@ impl BackdropFilter {
         self.trim_scratch_cache();
     }
     fn scratch_bytes(&self) -> u64 {
-        self.scratch.iter().map(Scratch::bytes).sum()
+        self.scratch.iter().map(Scratch::bytes).sum::<u64>()
+            + self
+                .frost_scratch
+                .iter()
+                .map(FrostScratch::bytes)
+                .sum::<u64>()
     }
     pub(super) fn set_scratch_cache_cap(&mut self, bytes: u64) {
         self.memory.scratch_cap_bytes = bytes;
@@ -296,9 +348,22 @@ impl BackdropFilter {
         let limit = self.memory.scratch_cap_bytes;
         self.memory.frame_cap_evictions = 0;
         self.memory.frame_cap_evicted_bytes = 0;
-        // After frame completion no draw aliases a scratch set. Preserve this
-        // frame and its predecessor, plus retained users on any (even idle)
-        // output and anonymous draws. A protected overage is intentional.
+        // The transient frost pool has no retained users. Prefer retiring its
+        // older sets under the scratch budget.
+        for index in (0..self.frost_scratch.len()).rev() {
+            if limit == 0 || bytes <= limit {
+                break;
+            }
+            if self.frame - self.frost_scratch[index].used <= 2 {
+                continue;
+            }
+            let removed = self.frost_scratch.remove(index).unwrap().bytes();
+            bytes -= removed;
+            self.memory.frame_cap_evictions += 1;
+            self.memory.frame_cap_evicted_bytes += removed;
+        }
+        // Preserve recent sets and retained users on any (even idle) output,
+        // plus anonymous draws. A protected overage is intentional.
         for index in (0..self.scratch.len()).rev() {
             if limit == 0 || bytes <= limit {
                 break;
@@ -387,7 +452,7 @@ impl BackdropFilter {
     }
     pub(super) fn holding(&self) -> BackdropHolding {
         BackdropHolding {
-            scratch: self.scratch.len(),
+            scratch: self.scratch.len() + self.frost_scratch.len(),
             masks: self.masks.len(),
             kept: self.kept.len(),
         }
@@ -395,6 +460,7 @@ impl BackdropFilter {
     pub(super) fn release_unshown(&mut self) {
         let kept = &self.kept;
         self.scratch.retain(|entry| fits_kept(kept, entry));
+        self.frost_scratch.clear();
         self.masks
             .retain(|mask| mask.anonymous || kept.iter().any(|k| k.mask_id == mask.id));
         self.may_hold_unshown = false;
@@ -648,7 +714,9 @@ fn filter(
 fn blur_frost(
     renderer: &mut EglRenderer,
     program: &GlProgram,
-    frost: &mut Frost,
+    frost: &mut FrostResult,
+    pool: &mut VecDeque<FrostScratch>,
+    frame: u64,
     captured: &dyn Texture,
     allocated: Size,
     texels: Rect,
@@ -676,6 +744,7 @@ fn blur_frost(
         .sqrt()
         / factor as f32;
     let wide = Size::new(size.width, reduced.height);
+    let scratch = frost_scratch(pool, wide, size, frame);
     let context = renderer.context().clone();
     let gl = context.gl()?;
     let pass = |renderer: &mut EglRenderer,
@@ -725,33 +794,33 @@ fn blur_frost(
         allocated,
         texels,
         used,
-        &mut frost.wide,
+        &mut scratch.wide,
         wide,
         prefilter,
         true,
     ) || !pass(
         renderer,
-        frost.wide.as_deref()?,
+        scratch.wide.as_deref()?,
         wide,
         Rect::from(wide),
         [1., 1.],
-        &mut frost.reduced,
+        &mut scratch.reduced,
         size,
         prefilter,
         false,
     ) || !pass(
         renderer,
-        frost.reduced.as_deref()?,
+        scratch.reduced.as_deref()?,
         size,
         Rect::from(size),
         [1., 1.],
-        &mut frost.temp,
+        &mut scratch.temp,
         size,
         rest,
         true,
     ) || !pass(
         renderer,
-        frost.temp.as_deref()?,
+        scratch.temp.as_deref()?,
         size,
         Rect::from(size),
         [1., 1.],
@@ -760,6 +829,9 @@ fn blur_frost(
         rest,
         false,
     ) {
+        return None;
+    }
+    if renderer.frame_failed() || context.observed_loss() {
         return None;
     }
     frost.size = size;
@@ -1412,6 +1484,8 @@ impl BackdropFilter {
                 r,
                 &self.blur_program,
                 frost,
+                &mut self.frost_scratch,
+                self.frame,
                 captured.as_ref().unwrap_or(&result),
                 allocated,
                 texels,
@@ -1421,6 +1495,12 @@ impl BackdropFilter {
                 !reused || redoing,
             );
             frost_size = frost.size;
+            // The shared working images can be released while idle even when
+            // the final cached results remain visible.
+            self.may_hold_unshown |= self
+                .frost_scratch
+                .front()
+                .is_some_and(|s| s.used == self.frame);
         }
         let program = if glass.enabled {
             &self.glass_program

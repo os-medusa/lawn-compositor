@@ -1620,3 +1620,112 @@ fn touching_shader_masks_still_write_constant_backdrop_pixels() {
         assert_eq!(image.pixel(60, 40), 0xffff_0000);
     }
 }
+
+#[test]
+fn scoped_frost_results_share_transients_without_sharing_pixels() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(256, 128);
+    let bounds = Rect::from(size);
+    let glass = GlassParams {
+        blur_sigma: 1.,
+        displacement: 0.,
+        aura_spread: 24.,
+        aura_sigma: 24.,
+        ..bare_glass()
+    };
+    let item = BackdropItem {
+        rect: RectF::new(84., 40., 60., 48.),
+        radius: 12.,
+        ..Default::default()
+    };
+    let draw = |f: &mut Frame, scope: u64, owner: u64, color: Color, stale: bool| {
+        assert!(f.renderer.begin_frame(f.target.clone()));
+        {
+            let kept = [lawn_compositor::render::renderer::KeptBackdrop {
+                owner,
+                changed: Rect::default(),
+                stale,
+            }];
+            let mut pass = BackdropPass::new(&mut f.renderer, scope, &kept);
+            let r = pass.renderer();
+            r.clear(BLACK);
+            r.fill_rect(Rect::new(128, 0, 128, 128), color);
+            r.draw_background_blur_items(
+                bounds,
+                std::slice::from_ref(&item),
+                bounds,
+                &glass,
+                owner,
+            );
+        }
+        let pixels = f.pixels();
+        assert!(f.renderer.end_frame(&f.target));
+        pixels
+    };
+    let fresh = |color| {
+        let mut f = Frame::new(size, 8);
+        assert!(f.renderer.end_frame(&f.target));
+        draw(&mut f, 0, 0, color, false)
+    };
+    let red = fresh(RED);
+    let blue = fresh(BLUE);
+    let green = fresh(GREEN);
+    assert_ne!(red.bits(), blue.bits());
+    assert_ne!(red.bits(), green.bits());
+
+    let mut f = Frame::new(size, 8);
+    assert!(f.renderer.end_frame(&f.target));
+    assert_eq!(draw(&mut f, 1, 7, RED, false).bits(), red.bits());
+
+    // At scale one and sigma <= 4 the main result is 256x128. The frost
+    // filter downsamples by 4, retaining only its 64x32 final texture.
+    let base_bytes = 256 * 128 * 4;
+    let frost_bytes = 64 * 32 * 4;
+    let first = f.renderer.backdrop_memory_stats();
+    assert_eq!(first.kept_bytes, base_bytes + frost_bytes);
+
+    assert_eq!(draw(&mut f, 2, 8, BLUE, false).bits(), blue.bits());
+    let second = f.renderer.backdrop_memory_stats();
+    assert_eq!(second.kept_bytes, 2 * (base_bytes + frost_bytes));
+    assert_eq!(second.scratch_bytes, first.scratch_bytes);
+    assert_eq!(f.renderer.backdrop_holding().scratch, 2);
+
+    // Reuse the first owner's retained result after the second owner has
+    // overwritten the shared transient images, and then the other way round.
+    assert_eq!(draw(&mut f, 1, 7, RED, false).bits(), red.bits());
+    assert_eq!(draw(&mut f, 2, 8, BLUE, false).bits(), blue.bits());
+    // A stale result must be recomputed without disturbing the other owner.
+    assert_eq!(draw(&mut f, 1, 7, GREEN, true).bits(), green.bits());
+    assert_eq!(draw(&mut f, 2, 8, BLUE, false).bits(), blue.bits());
+
+    // Deliver the idle release deadline deterministically. The first service
+    // may rearm because other frames finished since it was initially armed.
+    let before_idle = f.renderer.backdrop_memory_stats();
+    for _ in 0..2 {
+        if let Some(deadline) = f.renderer.backdrop_release_deadline() {
+            f.renderer.service_backdrop_release(deadline);
+        }
+    }
+    assert!(f.renderer.backdrop_release_deadline().is_none());
+    let idle = f.renderer.backdrop_memory_stats();
+    assert_eq!(idle.kept_bytes, before_idle.kept_bytes);
+    assert_eq!(
+        idle.scratch_bytes,
+        before_idle.scratch_bytes - (64 * 128 * 4 + 2 * frost_bytes)
+    );
+    assert_eq!(f.renderer.backdrop_holding().scratch, 1);
+    // No recomputation on a warm hit merely because its scratch was evicted.
+    assert_eq!(draw(&mut f, 1, 7, GREEN, false).bits(), green.bits());
+    assert_eq!(draw(&mut f, 2, 8, BLUE, false).bits(), blue.bits());
+    assert_eq!(
+        f.renderer.backdrop_memory_stats().scratch_bytes,
+        idle.scratch_bytes
+    );
+    // The next actually changed owner borrows fresh temporaries.
+    assert_eq!(draw(&mut f, 1, 7, RED, true).bits(), red.bits());
+    assert_eq!(
+        f.renderer.backdrop_memory_stats().scratch_bytes,
+        before_idle.scratch_bytes
+    );
+    assert_eq!(draw(&mut f, 2, 8, BLUE, false).bits(), blue.bits());
+}
