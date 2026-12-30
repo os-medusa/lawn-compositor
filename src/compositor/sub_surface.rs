@@ -187,6 +187,22 @@ impl HeldCommit {
     }
 }
 
+// A prepared SCU and its successor can overlap during ordinary compaction.
+// Keep room for that pair; do not retain an emptied blocked queue's peak.
+fn retire_empty_queue(
+    id: SurfaceId,
+    held: &mut VecDeque<HeldCommit>,
+    active: &mut BTreeSet<SurfaceId>,
+) {
+    const SHALLOW_SLOTS: usize = 2;
+    if held.is_empty() {
+        active.remove(&id);
+        if held.capacity() > SHALLOW_SLOTS {
+            held.shrink_to(SHALLOW_SLOTS);
+        }
+    }
+}
+
 /// Ephemeral observation while the hierarchy is borrowed; owns no CU or FD.
 #[derive(Default)]
 pub(super) struct NativeCommitWork<'a> {
@@ -2059,9 +2075,7 @@ impl SurfaceHierarchy {
             let lost = cancelled.children;
             drop(state);
             drop(role_state);
-            if held.is_empty() {
-                self.active_cus.remove(&id);
-            }
+            retire_empty_queue(id, held, &mut self.active_cus);
             self.record_capture_loss(lost);
             self.repair_lost_captures();
         } else {
@@ -2250,9 +2264,7 @@ impl SurfaceHierarchy {
                 }
                 true
             });
-            if held.is_empty() {
-                self.active_cus.remove(&id);
-            }
+            retire_empty_queue(id, held, &mut self.active_cus);
         }
         if cancelled {
             self.record_capture_loss(lost);
@@ -2470,9 +2482,7 @@ impl SurfaceHierarchy {
                     }
                 }
             }
-            if s.held.is_empty() {
-                self.active_cus.remove(&id);
-            }
+            retire_empty_queue(id, &mut s.held, &mut self.active_cus);
             let attaching = s.surface.cached_attachment_pending();
             if attaching {
                 s.moved_ahead_of_content = false;
@@ -3425,5 +3435,44 @@ mod texture_upload_debt_tests {
             writer.write(&[1]).unwrap_err().kind(),
             std::io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn draining_or_cancelling_a_burst_retains_only_small_queue_storage() {
+        for apply in [true, false] {
+            let mut tree = SurfaceHierarchy::default();
+            let id = tree.create_surface();
+            tree.commit(id);
+            let steady = tree.surfaces[&id].held.capacity();
+            assert!(steady > 0, "keep an allocation for ordinary commits");
+
+            let buf = shm(1);
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            for _ in 0..32 {
+                attach(&mut tree, id, &buf);
+                let fence = SyncFence::new(reader.try_clone().unwrap().into());
+                tree.surface_mut(id).unwrap().set_acquire_fence(fence);
+                tree.commit(id);
+            }
+            assert_eq!(tree.surfaces[&id].held.len(), 32);
+            if apply {
+                writer.write_all(&[1]).unwrap();
+            } else {
+                drop(writer);
+            }
+            tree.apply_ready_commits();
+            let s = &tree.surfaces[&id];
+            assert_eq!(s.surface.buffer().is_some(), apply);
+            assert!(s.held.is_empty());
+            let retained = s.held.capacity();
+            assert!(
+                (1..=2).contains(&retained),
+                "empty queue retained {retained} slots"
+            );
+            for _ in 0..3 {
+                tree.commit(id);
+                assert_eq!(tree.surfaces[&id].held.capacity(), retained);
+            }
+        }
     }
 }
