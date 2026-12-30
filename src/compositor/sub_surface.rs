@@ -1588,7 +1588,22 @@ impl SurfaceHierarchy {
                 }
             }
         }
+        // Capture order is independent of placement order. Keep exact
+        // cutoffs canonical from receipt, not on an unrelated admission.
+        children.sort_unstable();
         children
+    }
+
+    fn prune_applied_edges(&mut self, batch: &ReadyBatch) {
+        // A remaining capture can lose its endpoint only when the batch
+        // consumes a surface that has ever been a child. Cancellation and
+        // mode loss still project all edges at their own transition.
+        if batch.0.keys().any(|id| {
+            let surface = &self.surfaces[id];
+            surface.had_subsurface_role || surface.had_status_role
+        }) {
+            self.prune_consumed_edges();
+        }
     }
 
     fn prune_consumed_edges(&mut self) {
@@ -2498,7 +2513,7 @@ impl SurfaceHierarchy {
             self.update_mapping(root);
         }
         repaint |= batch.0.keys().any(|&id| self.effectively_visible(id));
-        self.prune_consumed_edges();
+        self.prune_applied_edges(&batch);
         // Nothing after here can publish another CU until the owner finishes
         // all external callbacks for this graph.
         if repaint {
@@ -3006,6 +3021,117 @@ mod texture_upload_debt_tests {
                 &tree.surface(child).unwrap().buffer().unwrap(),
                 &last
             ));
+        }
+    }
+
+    #[test]
+    fn independent_admission_preserves_the_captured_sibling_cutoffs() {
+        let mut tree = SurfaceHierarchy::default();
+        let parent = tree.create_surface();
+        let a = tree.create_surface();
+        let b = tree.create_surface();
+        let independent = tree.create_surface();
+        tree.create_subsurface(a, parent).unwrap();
+        tree.create_subsurface(b, parent).unwrap();
+        let mut captures = Vec::new();
+        let mut children = Vec::new();
+        // Receive in reverse stacking order; capture order is not layout.
+        for (id, byte) in [(b, 1), (a, 2)] {
+            let buffer = shm(byte);
+            let (reader, writer) = std::io::pipe().unwrap();
+            attach(&mut tree, id, &buffer);
+            tree.surface_mut(id)
+                .unwrap()
+                .set_acquire_fence(SyncFence::new(reader.into()));
+            tree.commit(id);
+            captures.push(CuId {
+                sequence: tree.surfaces[&id].held[0].sequence,
+                surface: id,
+            });
+            children.push((id, buffer, writer));
+        }
+        tree.commit(parent);
+        assert_eq!(tree.surfaces[&parent].held[0].children, captures);
+        let own = shm(3);
+        attach(&mut tree, independent, &own);
+        tree.commit(independent);
+        assert!(Rc::ptr_eq(
+            &tree.surface(independent).unwrap().buffer().unwrap(),
+            &own
+        ));
+        assert_eq!(tree.surfaces[&parent].held[0].children, captures);
+        for (id, _, writer) in &mut children {
+            assert!(!tree.surface(*id).unwrap().has_contents());
+            writer.write_all(&[1]).unwrap();
+        }
+        tree.apply_ready_commits();
+        for (id, buffer, _) in children {
+            assert!(Rc::ptr_eq(
+                &tree.surface(id).unwrap().buffer().unwrap(),
+                &buffer
+            ));
+        }
+        assert!(tree.active_cus.is_empty());
+    }
+
+    #[test]
+    fn detached_child_admission_prunes_a_second_projected_capture() {
+        for status in [false, true] {
+            let mut tree = SurfaceHierarchy::default();
+            let first = tree.create_surface();
+            let second = tree.create_surface();
+            let child = tree.create_surface();
+            let bind = |tree: &mut SurfaceHierarchy, parent| {
+                if status {
+                    tree.create_status_subsurface(child, parent, false)
+                } else {
+                    tree.create_subsurface(child, parent)
+                }
+                .unwrap()
+            };
+            if status {
+                assert!(tree.claim_status_role(child));
+            }
+            let role = bind(&mut tree, first);
+            let fenced = |tree: &mut SurfaceHierarchy, id, buffer| {
+                let (reader, writer) = std::io::pipe().unwrap();
+                attach(tree, id, buffer);
+                tree.surface_mut(id)
+                    .unwrap()
+                    .set_acquire_fence(SyncFence::new(reader.into()));
+                tree.commit(id);
+                writer
+            };
+            let old = shm(1);
+            let mut old_fence = fenced(&mut tree, child, &old);
+            tree.commit(first);
+            let retained = tree.surfaces[&first].held[0].children.clone();
+            tree.destroy_subsurface(role);
+            let role = bind(&mut tree, second);
+            let cancelled = shm(2);
+            let cancelled_fence = fenced(&mut tree, child, &cancelled);
+            let owner = shm(3);
+            let mut owner_fence = fenced(&mut tree, second, &owner);
+            drop(cancelled_fence);
+            tree.apply_ready_commits(); // both edges now name the surviving prefix
+            assert_eq!(tree.surfaces[&second].held[0].children, retained);
+            tree.destroy_subsurface(role);
+            assert!(tree.parent_surface(child).is_none());
+            old_fence.write_all(&[1]).unwrap();
+            tree.apply_ready_commits();
+            assert!(Rc::ptr_eq(
+                &tree.surface(child).unwrap().buffer().unwrap(),
+                &old
+            ));
+            assert!(!tree.surface(second).unwrap().has_contents());
+            assert!(tree.surfaces[&second].held[0].children.is_empty());
+            owner_fence.write_all(&[1]).unwrap();
+            tree.apply_ready_commits();
+            assert!(Rc::ptr_eq(
+                &tree.surface(second).unwrap().buffer().unwrap(),
+                &owner
+            ));
+            assert!(tree.active_cus.is_empty());
         }
     }
 
