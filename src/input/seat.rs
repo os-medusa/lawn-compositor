@@ -63,6 +63,7 @@ struct PointerTarget {
 struct ObserverEntry {
     id: SeatObserverId,
     observer: Weak<dyn SeatObserver>,
+    delivered_focus: (Option<SurfaceId>, bool),
 }
 pub struct Seat {
     this: Weak<Seat>,
@@ -221,20 +222,25 @@ impl Seat {
         let next = self.next_observer.get() + 1;
         self.next_observer.set(next);
         let id = SeatObserverId(next);
-        list.push(ObserverEntry { id, observer: weak });
+        list.push(ObserverEntry {
+            id,
+            observer: weak,
+            delivered_focus: (self.focused_surface.get(), self.focus_borrowed.get()),
+        });
         id
     }
     pub fn remove_observer(&self, id: SeatObserverId) {
         self.observers.borrow_mut().retain(|entry| entry.id != id);
     }
-    fn notify_observers(&self, mut callback: impl FnMut(&dyn SeatObserver)) {
-        let ids: Vec<_> = self
-            .observers
+    fn observer_ids(&self) -> Vec<SeatObserverId> {
+        self.observers
             .borrow()
             .iter()
             .map(|entry| entry.id)
-            .collect();
-        for id in ids {
+            .collect()
+    }
+    fn notify_observers(&self, mut callback: impl FnMut(&dyn SeatObserver)) {
+        for id in self.observer_ids() {
             let live = self
                 .observers
                 .borrow()
@@ -446,13 +452,38 @@ impl Seat {
             .checked_add(1)
             .expect("focus change exhausted");
         self.focus_change.set(change);
-        self.notify_observers(|o| {
-            if self.focus_change.get() == change && !self.was_shutdown() {
-                o.on_surface_focused(self, tree, surface, lost);
-            }
-        });
+        self.notify_focus_change(tree, change, surface, borrowed);
         self.shortcuts_inhibition.update(tree, self);
         self.pointer_constraints.update(tree, self);
+    }
+    fn notify_focus_change(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        change: u64,
+        surface: Option<SurfaceId>,
+        borrowed: bool,
+    ) {
+        for id in self.observer_ids() {
+            if self.focus_change.get() != change || self.was_shutdown() {
+                break;
+            }
+            // A redirection may skip an intermediate surface for this
+            // observer. Report the surface it actually saw leave.
+            let recipient = self
+                .observers
+                .borrow_mut()
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| {
+                    let observer = entry.observer.upgrade()?;
+                    let next = (surface, borrowed);
+                    let last = std::mem::replace(&mut entry.delivered_focus, next);
+                    (next != last).then_some((observer, last.0))
+                });
+            if let Some((observer, lost)) = recipient {
+                observer.on_surface_focused(self, tree, surface, lost);
+            }
+        }
     }
     pub fn update_key_state(&self, code: u32, pressed: bool) -> bool {
         if self.was_shutdown() {

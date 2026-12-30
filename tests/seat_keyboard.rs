@@ -546,20 +546,20 @@ fn nested_focus_change_is_final_for_later_keyboards() {
     }
 }
 
+struct Changes(RefCell<Vec<(Option<SurfaceId>, Option<SurfaceId>)>>);
+impl SeatObserver for Changes {
+    fn on_surface_focused(
+        &self,
+        _: &Seat,
+        _: &mut SurfaceHierarchy,
+        gained: Option<SurfaceId>,
+        lost: Option<SurfaceId>,
+    ) {
+        self.0.borrow_mut().push((gained, lost));
+    }
+}
 #[test]
 fn returning_to_the_original_target_does_not_replay_the_old_focus_change() {
-    struct Changes(RefCell<Vec<(Option<SurfaceId>, Option<SurfaceId>)>>);
-    impl SeatObserver for Changes {
-        fn on_surface_focused(
-            &self,
-            _: &Seat,
-            _: &mut SurfaceHierarchy,
-            gained: Option<SurfaceId>,
-            lost: Option<SurfaceId>,
-        ) {
-            self.0.borrow_mut().push((gained, lost));
-        }
-    }
     let mut f = Fixture::new();
     let a = f.surface();
     let b = f.surface();
@@ -573,10 +573,39 @@ fn returning_to_the_original_target_does_not_replay_the_old_focus_change() {
     let observer: Rc<dyn SeatObserver> = changes.clone();
     f.seat.add_observer(&observer);
     f.focus(Some(a), false);
-    assert_eq!(
-        *changes.0.borrow(),
-        [(Some(b), Some(a)), (Some(a), Some(b))]
-    );
+    assert_eq!(*changes.0.borrow(), [(Some(b), None), (Some(a), Some(b))]);
+}
+
+#[test]
+fn nested_redirect_uses_each_observers_last_delivered_surface() {
+    let mut f = Fixture::new();
+    let a = f.surface();
+    let b = f.surface();
+    let c = f.surface();
+    let redirect = Rc::new(RedirectOnce {
+        replacement: c,
+        armed: Cell::new(false),
+        return_to_gained: false,
+    });
+    let observer: Rc<dyn SeatObserver> = redirect.clone();
+    f.seat.add_observer(&observer);
+    let changes = Rc::new(Changes(RefCell::default()));
+    let observer: Rc<dyn SeatObserver> = changes.clone();
+    f.seat.add_observer(&observer);
+    f.focus(Some(a), false);
+    redirect.armed.set(true);
+    f.focus(Some(b), false);
+    assert_eq!(*changes.0.borrow(), [(Some(a), None), (Some(c), Some(a))]);
+
+    // Subscription itself is silent. Its baseline is the current seat
+    // focus, including for a later change in borrowing of the same surface.
+    let late = Rc::new(Changes(RefCell::default()));
+    let observer: Rc<dyn SeatObserver> = late.clone();
+    f.seat.add_observer(&observer);
+    assert!(late.0.borrow().is_empty());
+    f.focus(Some(c), true);
+    f.focus(None, false);
+    assert_eq!(*late.0.borrow(), [(Some(c), Some(c)), (None, Some(c))]);
 }
 
 #[test]
