@@ -250,6 +250,9 @@ impl ScanoutController {
             self.primary_plane.unwrap_or(0),
         )
     }
+    pub(super) fn crtc_id(&self) -> u32 {
+        self.config.crtc_id
+    }
     pub fn has_primary_plane(&self) -> bool {
         self.primary_plane.is_some()
     }

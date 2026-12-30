@@ -11,8 +11,9 @@ use crate::core::logging::{LogLevel, cf_drm};
 use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     io,
+    num::NonZeroU32,
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -111,7 +112,25 @@ impl Drop for ReaderIdentity {
         READERS.with(|set| set.borrow_mut().remove(&self.0));
     }
 }
-type Completion = Box<dyn FnOnce(PageFlipEvent)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CrtcReporting {
+    Required,
+    LegacyOptional,
+}
+impl CrtcReporting {
+    pub(super) fn from_capability(cap: io::Result<u64>) -> Self {
+        match cap {
+            Ok(0) => Self::LegacyOptional,
+            // Older kernels reject GET_CAP for an unknown capability.
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Self::LegacyOptional,
+            _ => Self::Required,
+        }
+    }
+}
+struct Completion {
+    crtc: NonZeroU32,
+    callback: Box<dyn FnOnce(PageFlipEvent)>,
+}
 struct Inner {
     // Retain the actual file owner; Smithay's DrmDeviceFd implements AsFd.
     fd: Rc<dyn AsFd>,
@@ -121,6 +140,7 @@ struct Inner {
     removed: Cell<bool>,
     dispatching_batch: Cell<bool>,
     reader_lost: Signal<()>,
+    crtc_reporting: CrtcReporting,
     completions: RefCell<BTreeMap<u64, Completion>>,
     last_error: RefCell<Option<io::Error>>,
 }
@@ -128,10 +148,17 @@ impl Inner {
     fn dispatch(&self, event: PageFlipEvent) {
         // End the map borrow before calling external output code: callbacks
         // can retire other tokens or register another flip.
-        let callback = self.completions.borrow_mut().remove(&event.token);
-        if let Some(callback) = callback {
-            callback(event);
-        }
+        let completion = match self.completions.borrow_mut().entry(event.token) {
+            Entry::Occupied(entry)
+                if event.crtc_id == entry.get().crtc.get()
+                    || (event.crtc_id == 0
+                        && self.crtc_reporting == CrtcReporting::LegacyOptional) =>
+            {
+                entry.remove()
+            }
+            _ => return,
+        };
+        (completion.callback)(event);
     }
     fn ready(&self) {
         if self.watch.get().is_none() {
@@ -188,6 +215,13 @@ impl Drop for Inner {
 pub struct DrmPageFlipSource(Rc<Inner>);
 impl DrmPageFlipSource {
     pub fn new(event_loop: Rc<EventLoop>, fd: Rc<dyn AsFd>) -> io::Result<Self> {
+        Self::with_crtc_reporting(event_loop, fd, CrtcReporting::Required)
+    }
+    pub(super) fn with_crtc_reporting(
+        event_loop: Rc<EventLoop>,
+        fd: Rc<dyn AsFd>,
+        crtc_reporting: CrtcReporting,
+    ) -> io::Result<Self> {
         let identity = ReaderIdentity::claim(fd.as_fd())?;
         let inner = Rc::new(Inner {
             fd,
@@ -197,6 +231,7 @@ impl DrmPageFlipSource {
             removed: Cell::new(false),
             dispatching_batch: Cell::new(false),
             reader_lost: Signal::default(),
+            crtc_reporting,
             completions: RefCell::default(),
             last_error: RefCell::default(),
         });
@@ -222,7 +257,7 @@ impl DrmPageFlipSource {
     }
     /// Tokens never reuse an earlier output address or CRTC. A late record
     /// cannot dispatch to another output after its original owner is gone.
-    fn register(&self, callback: impl FnOnce(PageFlipEvent) + 'static) -> u64 {
+    fn register(&self, crtc: NonZeroU32, callback: impl FnOnce(PageFlipEvent) + 'static) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut token = NEXT.load(Ordering::Relaxed);
         loop {
@@ -234,10 +269,13 @@ impl DrmPageFlipSource {
                 Err(actual) => token = actual,
             }
         }
-        self.0
-            .completions
-            .borrow_mut()
-            .insert(token, Box::new(callback));
+        self.0.completions.borrow_mut().insert(
+            token,
+            Completion {
+                crtc,
+                callback: Box::new(callback),
+            },
+        );
         token
     }
     pub fn retire(&self, token: u64) -> bool {
@@ -252,17 +290,18 @@ impl DrmPageFlipSource {
     pub(super) fn accepts_event_commits(&self) -> bool {
         self.0.watch.get().is_some()
     }
-    /// Register the callback before the native atomic commit. On failure
-    /// retire the token immediately; successful tokens remain registered.
+    /// Register one single-CRTC commit. A record for a different CRTC leaves
+    /// the cookie live for the matching completion or confirmed retirement.
     pub fn submit(
         &self,
+        crtc_id: u32,
         callback: impl FnOnce(PageFlipEvent) + 'static,
         commit: impl FnOnce(u64) -> bool,
     ) -> Option<u64> {
         if !self.accepts_event_commits() {
             return None;
         }
-        let token = self.register(callback);
+        let token = self.register(NonZeroU32::new(crtc_id)?, callback);
         if commit(token) {
             Some(token)
         } else {
@@ -313,6 +352,7 @@ mod tests {
         let writer = Rc::new(writer);
         let first = source
             .submit(
+                10,
                 {
                     let source = Rc::downgrade(&source);
                     let ev = ev.clone();
@@ -332,6 +372,7 @@ mod tests {
             .unwrap();
         let second = source
             .submit(
+                10,
                 {
                     let observed = observed.clone();
                     move |_| observed.borrow_mut().push("second")
@@ -340,14 +381,15 @@ mod tests {
             )
             .unwrap();
         let undelivered = source
-            .submit(|_| panic!("manufactured completion"), |_| true)
+            .submit(10, |_| panic!("manufactured completion"), |_| true)
             .unwrap();
         let mut batch = Vec::new();
         for token in [first, second] {
             batch.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
             batch.extend(32_u32.to_ne_bytes());
             batch.extend(token.to_ne_bytes());
-            batch.extend([0; 16]);
+            batch.extend([0; 12]);
+            batch.extend(10u32.to_ne_bytes());
         }
         writer.send(&batch).unwrap();
         ev.dispatch().unwrap();
@@ -360,6 +402,56 @@ mod tests {
         source.stop_removed_device();
         assert!(!source.loss_observable());
         assert_eq!(&*observed.borrow(), &["first", "second", "lost"]);
+    }
+
+    #[test]
+    fn only_a_legacy_file_can_complete_a_known_output_with_an_unlabelled_event() {
+        for (cap, accepts_zero) in [
+            (Ok(0), true),
+            (Err(io::Error::from_raw_os_error(libc::EINVAL)), true),
+            (Ok(1), false),
+            (Err(io::Error::from_raw_os_error(libc::EIO)), false),
+        ] {
+            let main = crate::core::main_loop::MainLoop::new().unwrap();
+            let (reader, _writer) = UnixDatagram::pair().unwrap();
+            let source = DrmPageFlipSource::with_crtc_reporting(
+                main.event_loop().clone(),
+                Rc::new(reader),
+                CrtcReporting::from_capability(cap),
+            )
+            .unwrap();
+            assert!(
+                source
+                    .submit(0, |_| {}, |_| panic!("commit without target CRTC"))
+                    .is_none()
+            );
+            let seen = Rc::new(Cell::new(false));
+            let token = source
+                .submit(
+                    10,
+                    {
+                        let seen = seen.clone();
+                        move |_| seen.set(true)
+                    },
+                    |_| true,
+                )
+                .unwrap();
+            let event = PageFlipEvent {
+                token,
+                seconds: 1,
+                microseconds: 0,
+                sequence: 1,
+                crtc_id: 11,
+            };
+            source.0.dispatch(event);
+            assert!(!seen.get());
+            source.0.dispatch(PageFlipEvent {
+                crtc_id: 0,
+                ..event
+            });
+            assert_eq!(seen.get(), accepts_zero);
+            assert_eq!(source.pending(), usize::from(!accepts_zero));
+        }
     }
 
     #[test]
@@ -376,7 +468,7 @@ mod tests {
             .read_failed(io::Error::from(io::ErrorKind::Interrupted));
         source.0.ready(); // Real read on the empty socket returns WouldBlock.
         assert!(source.take_error().is_none());
-        assert!(source.submit(|_| {}, |_| true).is_some());
+        assert!(source.submit(10, |_| {}, |_| true).is_some());
         source.stop_removed_device();
     }
 }

@@ -10,7 +10,7 @@ use super::{
         DrmDiscoveryResult, PreviousOutput, discover_outputs, read_drm_snapshot,
     },
     drm_selection::{DrmDeviceCandidate, order_display_devices},
-    page_flip_events::DrmPageFlipSource,
+    page_flip_events::{CrtcReporting, DrmPageFlipSource},
 };
 use crate::backend::session::session::{DeviceId, Session};
 use lawn_toolkit::base::event_loop::EventLoop;
@@ -206,9 +206,13 @@ impl NativeBackendDevice {
                 let device = Rc::new(NativeDrmDevice::new_unshared(fd.clone()));
                 (device.clone(), device)
             };
-        let page_flips = Rc::new(DrmPageFlipSource::new(
+        let crtc_reporting = CrtcReporting::from_capability(
+            fd.get_driver_capability(DriverCapability::CRTCInVBlankEvent),
+        );
+        let page_flips = Rc::new(DrmPageFlipSource::with_crtc_reporting(
             event_loop.clone(),
             Rc::new(fd.clone()),
+            crtc_reporting,
         )?);
         let boost = if renderer_device && driver == "amdgpu" {
             AmdgpuBoost::create(&event_loop, fd.as_fd())

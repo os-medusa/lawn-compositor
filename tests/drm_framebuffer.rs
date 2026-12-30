@@ -1952,6 +1952,7 @@ fn actual_controller_submission_and_native_event_source_share_one_exact_token() 
     assert!(
         source
             .submit(
+                CRTC,
                 |_| panic!("failed commit"),
                 |token| ctl.commit(&[composed(55)], true, Some(token), 77, None, false, None)
             )
@@ -1960,6 +1961,7 @@ fn actual_controller_submission_and_native_event_source_share_one_exact_token() 
     let seen = Rc::new(Cell::new(0));
     let token = source
         .submit(
+            CRTC,
             {
                 let seen = seen.clone();
                 move |event| seen.set(event.token)
@@ -2228,6 +2230,7 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
     let mut fence = SyncFence::default();
     let token = source
         .submit(
+            CRTC,
             {
                 let frames = frames.clone();
                 move |event| {
@@ -5040,6 +5043,7 @@ fn runtime_native_shared_fault_precedes_ready_sibling_flip_and_queued_commit() {
     let sibling = f
         ._source
         .submit(
+            CRTC,
             move |_| {
                 state.borrow_mut().fatal = Some("shared native device failed".into());
             },
@@ -5121,7 +5125,10 @@ fn runtime_native_flip_validates_exact_committed_acquire_before_other_ready_watc
             // peer (real HUP), so the fence watcher cannot run before the
             // next matching flip callback sees the now-failed input proof.
             let peer = live_peer.take().unwrap();
-            let sibling = f._source.submit(move |_| drop(peer), |_| true).unwrap();
+            let sibling = f
+                ._source
+                .submit(CRTC, move |_| drop(peer), |_| true)
+                .unwrap();
             let mut batch = NativeRuntimeFixture::flip_record(sibling, 2);
             batch.extend(NativeRuntimeFixture::flip_record(token, 3));
             f.writer.send(&batch).unwrap();
@@ -10760,6 +10767,7 @@ fn source_reprobe_reappeared_path_reopens_after_retired_owner_survives_failed_pu
     assert!(
         old._source
             .submit(
+                CRTC,
                 |_| panic!("removed callback"),
                 |_| panic!("removed KMS commit")
             )

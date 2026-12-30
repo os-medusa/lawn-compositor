@@ -1725,6 +1725,7 @@ impl DrmOutputFrames {
         let ready = self.event_ready.clone();
         let issued_at = (self.now)();
         let token = self.source.submit(
+            self.controller.crtc_id(),
             move |event| {
                 incoming.borrow_mut().push_back((frame, event));
                 if let Some(ready) = &ready {

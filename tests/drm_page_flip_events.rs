@@ -97,7 +97,7 @@ fn malformed_and_truncated_records_are_rejected_without_out_of_bounds() {
 
 // Simulate a successful native commit through the same gate as production.
 fn accepted(source: &DrmPageFlipSource, callback: impl FnOnce(PageFlipEvent) + 'static) -> u64 {
-    source.submit(callback, |_| true).unwrap()
+    source.submit(10, callback, |_| true).unwrap()
 }
 
 fn pending(
@@ -194,6 +194,7 @@ fn submit_cancels_failed_native_commit_and_dispatch_is_reentrant() {
     assert!(
         source
             .submit(
+                10,
                 |_| panic!("failed commit must never present"),
                 |token| {
                     failed.set(token);
@@ -209,6 +210,7 @@ fn submit_cancels_failed_native_commit_and_dispatch_is_reentrant() {
     let nested = Rc::new(Cell::new(0));
     let first = source
         .submit(
+            10,
             {
                 let seen = seen.clone();
                 let nested = nested.clone();
@@ -237,6 +239,33 @@ fn submit_cancels_failed_native_commit_and_dispatch_is_reentrant() {
     send(&main, &writer, &[event(nested.get(), 5)]);
     assert_eq!(source.pending(), 0);
 }
+#[test]
+fn a_foreign_crtc_cannot_consume_the_completion_for_a_matching_cookie() {
+    let (main, _reader, writer, source) = fixture();
+    let seen = Rc::new(Cell::new(None));
+    let token = accepted(&source, {
+        let seen = seen.clone();
+        move |event| seen.set(Some(event.sequence))
+    });
+    let correct = event(token, 3);
+    let foreign = PageFlipEvent {
+        crtc_id: correct.crtc_id + 1,
+        sequence: 1,
+        ..correct
+    };
+    let missing = PageFlipEvent {
+        crtc_id: 0,
+        sequence: 2,
+        ..correct
+    };
+    send(&main, &writer, &[foreign, missing]);
+    assert_eq!(seen.get(), None);
+    assert_eq!(source.pending(), 1);
+    send(&main, &writer, &[correct, correct]);
+    assert_eq!(seen.get(), Some(3));
+    assert_eq!(source.pending(), 0);
+}
+
 #[test]
 fn source_rejects_second_reader_on_same_file_and_drop_unwatches() {
     let (main, reader, writer, source) = fixture();
@@ -275,7 +304,7 @@ fn eof_refuses_new_native_issue_but_retains_previous_owner_until_confirmed_remov
 
     let lease = Rc::new(());
     let retained = Rc::downgrade(&lease);
-    let accepted = source.submit(move |_| drop(lease), |_| true).unwrap();
+    let accepted = source.submit(10, move |_| drop(lease), |_| true).unwrap();
     assert_ne!(accepted, 0);
     drop(writer);
     main.event_loop().dispatch().unwrap();
@@ -287,6 +316,7 @@ fn eof_refuses_new_native_issue_but_retains_previous_owner_until_confirmed_remov
 
     let issued = Cell::new(false);
     let receipt = source.submit(
+        10,
         |_| {},
         |_| {
             issued.set(true);
@@ -307,7 +337,7 @@ fn eof_refuses_new_native_issue_but_retains_previous_owner_until_confirmed_remov
     );
     let (_other_loop, _reader, _writer, other) = fixture();
     assert!(
-        other.submit(|_| {}, |_| true).is_some(),
+        other.submit(10, |_| {}, |_| true).is_some(),
         "another DRM file is unaffected"
     );
 
