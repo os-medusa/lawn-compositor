@@ -8,7 +8,8 @@
 //! Original framebuffer import for both GBM-shared and unshared DRM files.
 //! Preserve separate ownership paths; never close Mesa's handles through PRIME.
 use super::drm_device_api::{
-    AtomicCommitRequest, AtomicTestRequest, DrmFramebufferDevice, FramebufferParams,
+    AtomicCommitReceipt, AtomicCommitRequest, AtomicTestRequest, DrmFramebufferDevice,
+    FramebufferParams,
 };
 use super::drm_multi_device_planner::MAXIMUM_CPU_COPY_PIXELS;
 use super::dumb_buffer::DumbBufferStorage;
@@ -200,7 +201,7 @@ impl DrmFramebufferImporter {
     pub(super) fn commit_atomic(
         &self,
         request: AtomicCommitRequest<'_>,
-    ) -> Option<crate::render::sync_fence::SyncFence> {
+    ) -> Option<AtomicCommitReceipt> {
         self.0.device.commit_atomic(request)
     }
     pub(super) fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {

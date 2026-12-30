@@ -11,8 +11,8 @@
 use lawn_compositor::{
     backend::drm::{
         drm_device_api::{
-            AtomicCommitRequest, AtomicProperty, AtomicTestRequest, DrmFramebufferDevice,
-            FramebufferParams, NativeDrmDevice,
+            AtomicCommitReceipt, AtomicCommitRequest, AtomicProperty, AtomicTestRequest,
+            DrmFramebufferDevice, FramebufferParams, NativeDrmDevice,
         },
         drm_framebuffer::DrmFramebufferImporter,
         dumb_buffer::{DumbBufferInfo, DumbBufferStorage},
@@ -184,17 +184,22 @@ impl DrmFramebufferDevice for FakeDevice {
         }
         accepted
     }
-    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
-        self.events.borrow_mut().push(Event::Commit(
-            request.properties().to_vec(),
-            request.flags(),
-            request.event_token(),
-            request.out_fence_property(),
-        ));
-        if !self.real_results.borrow_mut().pop_front().unwrap_or(true) {
-            return None;
-        }
-        if request.out_fence_property().is_some() {
+    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<AtomicCommitReceipt> {
+        let mut accepted = request
+            .issue(|| {
+                self.events.borrow_mut().push(Event::Commit(
+                    request.properties().to_vec(),
+                    request.flags(),
+                    request.event_token(),
+                    request.out_fence_property(),
+                ));
+                if !self.real_results.borrow_mut().pop_front().unwrap_or(true) {
+                    return Err(());
+                }
+                Ok(())
+            })
+            .ok()?;
+        accepted.fence = if request.out_fence_property().is_some() {
             // The controlled recording KMS device models a completed
             // out-fence. Dropping a socket peer would model POLLHUP/failure,
             // not successful completion, under strict fence validation.
@@ -203,10 +208,11 @@ impl DrmFramebufferDevice for FakeDevice {
                 rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
             )
             .unwrap();
-            Some(SyncFence::new(fd))
+            SyncFence::new(fd)
         } else {
-            Some(SyncFence::default())
-        }
+            SyncFence::default()
+        };
+        Some(accepted)
     }
     fn create_property_blob(&self, data: &mut [u8]) -> Option<u32> {
         if self.fail_blob.get() {
@@ -8459,6 +8465,30 @@ fn idle_reader_loss_then_lock_uses_blocking_detach_without_a_pending_cookie() {
         e,
         OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
     )));
+}
+
+#[test]
+fn flip_time_before_the_real_modeset_cannot_certify_presentation() {
+    for (stamp, valid) in [(2 * MILLISECOND, false), (4 * MILLISECOND, true)] {
+        let mut f = OutputFixture::new(true, true);
+        f.driver.set_hdr_metadata(Some(77));
+        f.now.set(MILLISECOND);
+        let now = f.now.clone();
+        *f.device.test_hook.borrow_mut() = Some(Box::new(move || now.set(3 * MILLISECOND)));
+        let feedback = f.feedback();
+        f.enable();
+        assert_eq!(f.now.get(), 3 * MILLISECOND, "TEST_ONLY must have run");
+        let token = f.driver.token_for_frame(1).unwrap();
+        f.now.set(5 * MILLISECOND);
+        f.send_with_stamp(token, 1, stamp);
+        assert_eq!(feedback.borrow().len(), 1);
+        assert_eq!(feedback.borrow()[0].valid(), valid);
+        assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+        assert!(f.driver.events.contains(&OutputFrameEvent::ImagePresented {
+            frame: 1,
+            monotonic_ns: valid.then_some(stamp as u64),
+        }));
+    }
 }
 
 #[test]

@@ -9,7 +9,10 @@
 //! used by Smithay for native requests without a page-flip user-data token.
 use super::dumb_buffer::{DumbBufferStorage, allocate_native, allocate_native_mapped};
 use super::gbm_import::{NativeSharedGbm, SharedGbmDevice};
-use crate::render::sync_fence::SyncFence;
+use crate::render::{
+    output_scheduler::{Time, monotonic_now},
+    sync_fence::SyncFence,
+};
 use lawn_toolkit::base::geometry::{Point, Size};
 use smithay::reexports::drm::control::{atomic::AtomicModeReq, from_u32};
 use std::{cell::Cell, io, num::NonZeroU32};
@@ -105,6 +108,13 @@ pub struct AtomicCommitRequest<'a> {
     flags: u32,
     event_token: u64,
     out_fence: Option<(u32, u32)>,
+    clock: &'a dyn Fn() -> Time,
+}
+
+/// Acceptance of one real ioctl, not evidence of presentation.
+pub struct AtomicCommitReceipt {
+    pub fence: SyncFence,
+    pub(super) issued_at: Time,
 }
 impl<'a> AtomicCommitRequest<'a> {
     pub(super) fn new(
@@ -118,7 +128,24 @@ impl<'a> AtomicCommitRequest<'a> {
             flags,
             event_token,
             out_fence,
+            clock: &monotonic_now,
         }
+    }
+    pub(super) fn with_clock(mut self, clock: &'a dyn Fn() -> Time) -> Self {
+        self.clock = clock;
+        self
+    }
+    /// Sample immediately before one real attempt, not during TEST_ONLY,
+    /// request construction, or after the driver returns.
+    pub fn issue<E>(
+        &self,
+        attempt: impl FnOnce() -> Result<(), E>,
+    ) -> Result<AtomicCommitReceipt, E> {
+        let issued_at = (self.clock)();
+        attempt().map(|()| AtomicCommitReceipt {
+            issued_at,
+            fence: SyncFence::default(),
+        })
     }
     pub fn properties(&self) -> &[AtomicProperty] {
         &self.request.properties
@@ -180,8 +207,8 @@ pub trait DrmFramebufferDevice {
     fn test_atomic(&self, _request: AtomicTestRequest<'_>) -> bool {
         false
     }
-    /// None means failed, Some(invalid fence) means successful without a release fd.
-    fn commit_atomic(&self, _request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
+    /// Only an accepted real attempt returns a receipt; its fence may be absent.
+    fn commit_atomic(&self, _request: AtomicCommitRequest<'_>) -> Option<AtomicCommitReceipt> {
         None
     }
     fn create_property_blob(&self, _data: &mut [u8]) -> Option<u32> {
@@ -420,7 +447,7 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
             .to_native()
             .is_ok_and(|req| self.device.atomic_commit(flags, req).is_ok())
     }
-    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<SyncFence> {
+    fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<AtomicCommitReceipt> {
         if !self.valid.get() {
             return None;
         }
@@ -461,7 +488,7 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
 
 #[allow(unsafe_code)]
 mod native {
-    use super::{AtomicCommitRequest, AtomicRequest, SyncFence};
+    use super::{AtomicCommitReceipt, AtomicCommitRequest, AtomicRequest, SyncFence};
     use smithay::reexports::drm::control::{AtomicCommitFlags, Device};
     use std::{
         collections::BTreeMap,
@@ -514,37 +541,40 @@ mod native {
     fn commit_with_token(
         device: &impl Device,
         request: &AtomicRequest,
-        flags: u32,
-        token: u64,
-    ) -> bool {
-        let Some(data) = arrays(request) else {
-            return false;
-        };
-        let Ok(count) = u32::try_from(data.objects.len()) else {
-            return false;
-        };
+        commit: &AtomicCommitRequest<'_>,
+    ) -> Option<AtomicCommitReceipt> {
+        let data = arrays(request)?;
+        let count = u32::try_from(data.objects.len()).ok()?;
         let mut raw = drm_ffi::drm_mode_atomic {
-            flags,
+            flags: commit.flags,
             count_objs: count,
             objs_ptr: data.objects.as_ptr() as u64,
             count_props_ptr: data.counts.as_ptr() as u64,
             props_ptr: data.properties.as_ptr() as u64,
             prop_values_ptr: data.values.as_ptr() as u64,
-            user_data: token,
+            user_data: commit.event_token,
             ..Default::default()
         };
-        loop {
+        issue_token_ioctl(commit, || {
             // SAFETY: exact kernel ABI struct and bounded arrays remain
             // live throughout the synchronous ioctl. The integer token is
             // never a Rust reference and is returned verbatim in the event.
             if unsafe { libc::ioctl(device.as_fd().as_raw_fd(), ATOMIC, &mut raw) } == 0 {
-                return true;
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
             }
-            if !matches!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::EINTR | libc::EAGAIN)
-            ) {
-                return false;
+        })
+    }
+    fn issue_token_ioctl(
+        commit: &AtomicCommitRequest<'_>,
+        mut ioctl: impl FnMut() -> io::Result<()>,
+    ) -> Option<AtomicCommitReceipt> {
+        loop {
+            match commit.issue(&mut ioctl) {
+                Ok(accepted) => return Some(accepted),
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) => (),
+                Err(_) => return None,
             }
         }
     }
@@ -552,7 +582,7 @@ mod native {
     pub(super) fn commit_atomic(
         device: &impl Device,
         request: AtomicCommitRequest<'_>,
-    ) -> Option<SyncFence> {
+    ) -> Option<AtomicCommitReceipt> {
         let mut props = request.request.clone();
         let mut out_fd: i32 = -1;
         if let Some((object, property)) = request.out_fence {
@@ -561,14 +591,13 @@ mod native {
             // a non-blocking flip. No pointer escapes in the public request.
             props.add(object, property, (&mut out_fd as *mut i32) as u64);
         }
-        let success = if request.event_token == 0 {
-            props.to_native().is_ok_and(|native| {
-                device
-                    .atomic_commit(AtomicCommitFlags::from_bits_retain(request.flags), native)
-                    .is_ok()
+        let accepted = if request.event_token == 0 {
+            props.to_native().ok().and_then(|native| {
+                let flags = AtomicCommitFlags::from_bits_retain(request.flags);
+                request.issue(|| device.atomic_commit(flags, native)).ok()
             })
         } else {
-            commit_with_token(device, &props, request.flags, request.event_token)
+            commit_with_token(device, &props, &request)
         };
         // SAFETY: DRM OUT_FENCE_PTR transfers ownership of the fd it writes,
         // initialized to -1. On failure it is still dropped if one was returned.
@@ -577,7 +606,31 @@ mod native {
         } else {
             SyncFence::default()
         };
-        success.then_some(fence)
+        accepted.map(|mut receipt| {
+            receipt.fence = fence;
+            receipt
+        })
+    }
+
+    #[test]
+    fn token_ioctl_dates_only_the_accepted_attempt() {
+        let props = AtomicRequest::default();
+        let now = std::cell::Cell::new(1_000);
+        let clock = || now.get();
+        let request = AtomicCommitRequest::new(&props, 0, 42, None).with_clock(&clock);
+        let mut replies = [Some(libc::EINTR), Some(libc::EAGAIN), None].into_iter();
+        let receipt = issue_token_ioctl(&request, || {
+            now.set(now.get() + 1_000);
+            match replies.next().unwrap() {
+                Some(error) => Err(io::Error::from_raw_os_error(error)),
+                None => Ok(()),
+            }
+        });
+        assert_eq!(receipt.map(|r| r.issued_at), Some(3_000)); // neither the first attempt nor return time
+        assert!(
+            issue_token_ioctl(&request, || Err(io::Error::from_raw_os_error(libc::EINVAL)))
+                .is_none()
+        );
     }
 
     #[test]

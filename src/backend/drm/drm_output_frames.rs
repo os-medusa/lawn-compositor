@@ -1713,7 +1713,7 @@ impl DrmOutputFrames {
         let mut fence = SyncFence::default();
         let incoming = self.incoming.clone();
         let ready = self.event_ready.clone();
-        let issued_at = (self.now)();
+        let mut issued_at = None;
         let token = self.source.submit(
             self.controller.crtc_id(),
             move |event| {
@@ -1723,7 +1723,7 @@ impl DrmOutputFrames {
                 }
             },
             |token| {
-                let rejected = !self.controller.commit_for_refresh(
+                issued_at = self.controller.commit_for_refresh(
                     planes,
                     modeset,
                     Some(token),
@@ -1732,9 +1732,10 @@ impl DrmOutputFrames {
                     self.secure_scanout,
                     self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
                     refresh,
+                    self.now.as_ref(),
                     || alive() && (refresh != Some(RefreshMode::Variable) || variable_allowed()),
                 );
-                if !rejected {
+                if issued_at.is_some() {
                     if refresh == Some(RefreshMode::Variable) {
                         accepted_mode = Some(RefreshMode::Variable);
                     }
@@ -1751,7 +1752,7 @@ impl DrmOutputFrames {
                 }
                 accepted_epoch = admission.get().topology_epoch;
                 accepted_mode = self.controller.fixed_refresh_after_modeset();
-                self.controller.commit_for_refresh(
+                issued_at = self.controller.commit_for_refresh(
                     planes,
                     true,
                     Some(token),
@@ -1760,10 +1761,13 @@ impl DrmOutputFrames {
                     self.secure_scanout,
                     self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
                     None,
+                    self.now.as_ref(),
                     alive,
-                )
+                );
+                issued_at.is_some()
             },
-        )?;
+        );
+        let (token, issued_at) = token.zip(issued_at)?;
         self.counters.kms_commits = self.counters.kms_commits.saturating_add(1);
         if !modeset {
             self.counters.normal_commits = self.counters.normal_commits.saturating_add(1);

@@ -26,6 +26,7 @@ use crate::{
     render::{
         color_transform::ColorTransform,
         dmabuf_color_formats::is_unconverted_sdr_scanout_format,
+        output_scheduler::{Time, monotonic_now},
         presentation::PresentationContent,
         refresh_mode::RefreshMode,
         sync_fence::{FenceStatus, SyncFence},
@@ -665,8 +666,10 @@ impl ScanoutController {
             secure,
             hdr_metadata,
             None,
+            &monotonic_now,
             || true,
         )
+        .is_some()
     }
 
     /// One atomic request and its exact event cookie. An explicit refresh
@@ -682,8 +685,9 @@ impl ScanoutController {
         secure: bool,
         hdr_metadata: Option<u32>,
         refresh: Option<RefreshMode>,
+        clock: &dyn Fn() -> Time,
         valid: impl Fn() -> bool,
-    ) -> bool {
+    ) -> Option<Time> {
         if planes.iter().any(|plane| {
             plane
                 .acquire_fence
@@ -699,7 +703,7 @@ impl ScanoutController {
                     FenceStatus::Signaled => false,
                 })
         }) {
-            return false;
+            return None;
         }
         let token = event_token.unwrap_or(0);
         let flags = if modeset {
@@ -739,45 +743,45 @@ impl ScanoutController {
             if !valid() {
                 return None;
             }
-            controller
-                .importer
-                .commit_atomic(AtomicCommitRequest::new(&request, flags, token, out_fence))
+            controller.importer.commit_atomic(
+                AtomicCommitRequest::new(&request, flags, token, out_fence).with_clock(clock),
+            )
         };
-        let fence = if let Some(fence) = attempt(self) {
-            fence
+        let accepted = if let Some(receipt) = attempt(self) {
+            receipt
         } else {
             if refresh == Some(RefreshMode::Variable)
                 || hdr_metadata.unwrap_or(0) != 0
                 || !(modeset || self.color_pending)
                 || self.color.transform.is_identity()
             {
-                return false;
+                return None;
             }
             // The driver can reject an advertised CTM/LUT; preserve a frame
             // by trying identity, and disable future hardware tint only when
             // that retry succeeds. A failed retry retains the current tint.
             let color = std::mem::take(&mut self.color);
             let pending = std::mem::replace(&mut self.color_pending, true);
-            let Some(fence) = attempt(self) else {
+            let Some(receipt) = attempt(self) else {
                 self.color = color;
                 self.color_pending = pending;
-                return false;
+                return None;
             };
             drop(color);
             self.color_rejected = true;
-            fence
+            receipt
         };
         self.color_pending = false;
         if let Some(target) = release_fence {
-            if fence.is_valid() {
-                *target = fence;
+            if accepted.fence.is_valid() {
+                *target = accepted.fence;
             }
         }
         self.active_planes = planes
             .iter()
             .filter_map(|c| (c.plane_id != 0).then_some(c.plane_id))
             .collect();
-        true
+        Some(accepted.issued_at)
     }
 
     /// Source retireForReprobe: one blocking, tokenless modeset. A connector
