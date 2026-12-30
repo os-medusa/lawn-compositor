@@ -207,6 +207,65 @@ fn native_visual_node_clip_dim_animation_and_one_shot_window_corners() {
     assert_eq!(f.rgba(70, 70), [255, 255, 255, 255]);
 }
 #[test]
+fn dim_fade_retargets_from_latest_output_sample_without_changing_older_output_pixels() {
+    let size = Size::new(100, 100);
+    let mut f = Frame::new(size);
+    let visual = WindowVisualNode::create();
+    let mut visual_state = state(RectF::new(0., 0., 100., 100.));
+    visual_state.draw_outline = false;
+    visual_state.dim_opacity = 0.4;
+    WindowVisualNode::set_state(&visual, visual_state.clone());
+    let content = ColorNode::create(WHITE, "content");
+    content.set_geometry(Rect::from(size));
+    visual.add_child(content).unwrap();
+
+    let mut draw = |output: &str, time: f64, dim: f32| {
+        f.renderer.set_output_context(OutputRenderContext {
+            output_id: output.into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        f.renderer.state_mut().frame_time = time;
+        f.renderer.clear(RED);
+        visual.render(&mut f.renderer);
+        let expected = (255. * (1. - dim)).round() as i32;
+        let pixel = f.rgba(50, 50);
+        assert!(
+            pixel[..3]
+                .iter()
+                .all(|&v| (i32::from(v) - expected).abs() <= 1),
+            "{output}, {time} ms: {pixel:?}, expected {expected}"
+        );
+    };
+    draw("fast", 1000., 0.);
+    draw("fast", 1150., 0.3);
+    draw("slow", 1100., 0.2);
+
+    // The modal closes. Its fade must start at .3, not the slow head's .2.
+    visual_state.dim_opacity = 0.;
+    WindowVisualNode::set_state(&visual, visual_state.clone());
+    draw("slow", 1125., 0.3);
+    draw("fast", 1160., 0.3);
+    draw("fast", 1260., 0.15);
+    draw("slow", 1210., 0.225);
+
+    // Reopening the modal reverses the direction; the last shared sample
+    // remains the latest one, not the brightest or darkest value.
+    visual_state.dim_opacity = 0.4;
+    WindowVisualNode::set_state(&visual, visual_state.clone());
+    draw("fast", 1270., 0.15);
+    draw("fast", 1370., 0.275);
+    draw("slow", 1320., 0.2125);
+    draw("fast", 1470., 0.4);
+    draw("fast", 2000., 0.4);
+    visual_state.dim_opacity = 0.;
+    WindowVisualNode::set_state(&visual, visual_state);
+    draw("slow", 1990., 0.4);
+    draw("fast", 2010., 0.4);
+    draw("fast", 2210., 0.);
+}
+#[test]
 fn source_outline_blends_once_with_client_color_at_five_scales() {
     let mut f = Frame::new(Size::new(900, 650));
     let color = WindowVisualStyle::default().active_outline;

@@ -171,6 +171,7 @@ pub struct WindowVisualNode {
     state: RefCell<WindowVisualState>,
     dim_from: Cell<f32>,
     dim_presented: Cell<f32>,
+    dim_presented_at: Cell<f64>,
     dim_started: Cell<f64>,
     dim_fading: Cell<bool>,
 }
@@ -182,6 +183,7 @@ impl WindowVisualNode {
                 state: RefCell::default(),
                 dim_from: Cell::new(0.),
                 dim_presented: Cell::new(0.),
+                dim_presented_at: Cell::new(-1.),
                 dim_started: Cell::new(-1.),
                 dim_fading: Cell::new(false),
             }),
@@ -216,21 +218,35 @@ impl WindowVisualNode {
         renderer: &dyn Renderer,
         state: &WindowVisualState,
     ) -> f32 {
+        let time = renderer.state().frame_time;
         if !self.dim_fading.get() {
+            if time > self.dim_presented_at.get() {
+                self.dim_presented_at.set(time);
+            }
             return self.dim_presented.get();
         }
-        let time = renderer.state().frame_time;
         if time < 0. {
             self.dim_fading.set(false);
             self.dim_presented.set(state.dim_opacity);
             return state.dim_opacity;
         }
         if self.dim_started.get() < 0. {
+            // The next target starts from the latest shared sample, not from
+            // an older slot of a delayed output.
+            if time < self.dim_presented_at.get() {
+                node.notify_changed();
+                return self.dim_from.get();
+            }
             self.dim_started.set(time);
         }
         let progress = ((time - self.dim_started.get()) / DIM_DURATION_MS).clamp(0., 1.);
         let dim = self.dim_from.get() + (state.dim_opacity - self.dim_from.get()) * progress as f32;
-        self.dim_presented.set(dim);
+        // Each output paints its own sample, but retargeting must use the
+        // newest progress even if an older slot is drawn afterwards.
+        if time >= self.dim_presented_at.get() {
+            self.dim_presented_at.set(time);
+            self.dim_presented.set(dim);
+        }
         if progress >= 1. {
             self.dim_fading.set(false);
         } else {
