@@ -311,6 +311,18 @@ impl Frame {
                 .and_then(|r| r.client())
                 .is_some_and(|c| (m.authorize)(&c))
     }
+    fn may_publish(&self, m: &ImageCaptureManager, epoch: u64) -> bool {
+        if self.finished.get() {
+            return false;
+        }
+        // Policy callbacks can synchronously retire this frame. Check only
+        // owner-local state after they return, before publishing any pixels.
+        m.allowed()
+            && self.authorized(m)
+            && self.session.active()
+            && !self.finished.get()
+            && m.capture_epoch() == epoch
+    }
     fn buffer(&self) -> Option<Rc<dyn SurfaceBuffer>> {
         self.buffer.borrow().as_ref()?.upgrade()
     }
@@ -438,7 +450,7 @@ impl Frame {
         if self.finished.get() || self.writing.get() {
             return;
         }
-        if !m.allowed() || !self.authorized(&m) || !self.session.active() {
+        if !self.may_publish(&m, m.capture_epoch()) {
             self.fail(frame::FailureReason::Stopped);
             return;
         }
@@ -843,14 +855,7 @@ impl ImageCaptureManager {
                 f.writing.set(true);
                 let outcome = write.write(
                     &buffer,
-                    &|| {
-                        self.allowed()
-                            && f.session.active()
-                            && f.authorized(self)
-                            && !f.finished.get()
-                            && self.capture_epoch() == epoch
-                            && f.drawn.borrow().generation == generation
-                    },
+                    &|| f.may_publish(self, epoch) && f.drawn.borrow().generation == generation,
                     Box::new(self.capture_write_retirement(&f)),
                 );
                 if !self.finish_capture_write(&f, outcome) {
@@ -865,15 +870,7 @@ impl ImageCaptureManager {
                 // owner loss or a withdrawn capture generation. Never write
                 // client SHM or publish an internal bitmap using the earlier
                 // authorization; revalidate after the exact proof.
-                if f.finished.get() {
-                    continue;
-                }
-                if self.capture_epoch() != epoch
-                    || f.drawn.borrow().generation != generation
-                    || !self.allowed()
-                    || !f.authorized(self)
-                    || !f.session.active()
-                {
+                if !f.may_publish(self, epoch) || f.drawn.borrow().generation != generation {
                     f.fail(frame::FailureReason::Stopped);
                     continue;
                 }
@@ -1508,6 +1505,7 @@ impl ImageCaptureManager {
                     }
                 }
             };
+            let epoch = self.capture_epoch();
             let copied = if dma.is_some() {
                 let destination = buffer.as_ref().expect("validated capture buffer");
                 // A context failure may leave hardware still writing. Keep
@@ -1515,19 +1513,12 @@ impl ImageCaptureManager {
                 // tracker releases the actual destination. The callback is
                 // posted to avoid reentrant protocol work during rendering.
                 f.writing.set(true);
-                let epoch = self.capture_epoch();
                 match renderer.capture_to_buffer(
                     &context,
                     size,
                     destination,
                     paint,
-                    || {
-                        self.allowed()
-                            && s.active()
-                            && f.authorized(self)
-                            && !f.finished.get()
-                            && self.capture_epoch() == epoch
-                    },
+                    || f.may_publish(self, epoch),
                     self.capture_write_retirement(&f),
                 ) {
                     CaptureWriteResult::Immediate(outcome) => {
@@ -1556,10 +1547,7 @@ impl ImageCaptureManager {
                     }
                     cached.clone()
                 };
-                if f.finished.get() {
-                    continue;
-                }
-                if !self.allowed() || !f.authorized(self) {
+                if !f.may_publish(self, epoch) {
                     f.fail(frame::FailureReason::Stopped);
                     continue;
                 }
@@ -1613,12 +1601,14 @@ mod private_capture_proof_tests {
     struct Readback {
         owner: Weak<ImageCaptureManager>,
         edge: Edge,
+        on_check: Rc<Cell<Option<Weak<ImageCaptureManager>>>>,
     }
     #[derive(Clone, Copy)]
     enum Edge {
         None,
         EpochChanged,
         Retired,
+        RetireOnNextCheck,
     }
     impl PendingCapturePixels for Readback {
         fn take(&self) -> Bitmap<'static> {
@@ -1633,6 +1623,7 @@ mod private_capture_proof_tests {
                         .set(owner.capture_epoch().wrapping_add(1));
                 }
                 Edge::Retired => owner.invalidate_output_generation(),
+                Edge::RetireOnNextCheck => self.on_check.set(Some(Rc::downgrade(&owner))),
             }
             Bitmap::new(1, 1, Format::Rgba8888Premultiplied)
         }
@@ -1721,12 +1712,19 @@ mod private_capture_proof_tests {
         let tree =
             SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
         let server = ProtocolState::create_server(tree, false).unwrap();
+        let on_check = Rc::new(Cell::new(None::<Weak<ImageCaptureManager>>));
+        let hook = on_check.clone();
         let owner = ImageCaptureManager::new(
             &server,
             main.event_loop(),
             Arc::new(|_| true),
             None,
-            Rc::new(|| true),
+            Rc::new(move || {
+                if let Some(owner) = hook.take().and_then(|w| w.upgrade()) {
+                    owner.invalidate_output_generation();
+                }
+                true
+            }),
             Rc::new(|| {}),
         )
         .unwrap();
@@ -1734,6 +1732,7 @@ mod private_capture_proof_tests {
             (Edge::None, true),
             (Edge::EpochChanged, false),
             (Edge::Retired, false),
+            (Edge::RetireOnNextCheck, false),
         ] {
             let delivered = Rc::new(Cell::new(None));
             let _handle = owner.capture(
@@ -1753,6 +1752,7 @@ mod private_capture_proof_tests {
                 drawn.pixels = Some(Rc::new(Readback {
                     owner: Rc::downgrade(&owner),
                     edge,
+                    on_check: on_check.clone(),
                 }));
             }
             owner.presented(42, 1_000_000_001);
