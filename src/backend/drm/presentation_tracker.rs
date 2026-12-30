@@ -13,25 +13,13 @@ use crate::render::{
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-#[derive(Default)]
-struct SequenceEpoch {
-    counter: PresentationSequence,
-    previous: Option<Rc<RefCell<SequenceEpoch>>>,
-}
-
-impl SequenceEpoch {
-    fn extend(&mut self, value: u32) -> Option<u64> {
-        if let Some(previous) = self.previous.take() {
-            self.counter = previous.borrow().counter.clone();
-            self.counter.reset();
-        }
-        self.counter.extend(value)
-    }
-}
+// Kept only by the tracker and submissions that still need this epoch.
+// Some is an observed clock, possibly reanchored from a retired predecessor.
+type Epoch = Rc<RefCell<Option<PresentationSequence>>>;
 
 struct Pending {
     submission: PresentationSubmission,
-    sequence: Rc<RefCell<SequenceEpoch>>,
+    sequence: Epoch,
     state: PresentationCommitState,
 }
 
@@ -81,10 +69,19 @@ impl PresentationCommitState {
 }
 
 /// DRM completion bookkeeping. The actual page flip event source owns this.
-#[derive(Default)]
 pub struct PresentationTracker {
-    sequence: Rc<RefCell<SequenceEpoch>>,
+    // Oldest first. Every non-current slot has at least one outstanding token.
+    epochs: Vec<Epoch>,
     pending: BTreeMap<u64, Pending>,
+}
+
+impl Default for PresentationTracker {
+    fn default() -> Self {
+        Self {
+            epochs: vec![Epoch::default()],
+            pending: BTreeMap::new(),
+        }
+    }
 }
 
 impl PresentationTracker {
@@ -94,7 +91,7 @@ impl PresentationTracker {
         submission: PresentationSubmission,
         state: PresentationCommitState,
     ) {
-        let sequence = self.sequence.clone();
+        let sequence = self.epochs.last().unwrap().clone();
         self.pending.entry(token).or_insert(Pending {
             submission,
             sequence,
@@ -103,10 +100,52 @@ impl PresentationTracker {
     }
 
     pub fn discontinuity(&mut self) {
-        self.sequence = Rc::new(RefCell::new(SequenceEpoch {
-            previous: Some(self.sequence.clone()),
-            ..SequenceEpoch::default()
-        }));
+        let current = self.epochs.last().unwrap();
+        if Rc::strong_count(current) == 1 {
+            if let Some(counter) = &mut *current.borrow_mut() {
+                counter.reset();
+            }
+        } else {
+            self.epochs.push(Epoch::default());
+        }
+    }
+
+    fn epoch_index(&self, epoch: &Epoch) -> usize {
+        self.epochs
+            .iter()
+            .rposition(|e| Rc::ptr_eq(e, epoch))
+            .unwrap()
+    }
+
+    fn extend(&self, index: usize, value: u32) -> Option<u64> {
+        let mut slot = self.epochs[index].borrow_mut();
+        let counter = slot.get_or_insert_with(|| {
+            let mut anchor = self.epochs[..index]
+                .iter()
+                .rev()
+                .find_map(|epoch| epoch.borrow().clone())
+                .unwrap_or_default();
+            anchor.reset();
+            anchor
+        });
+        counter.extend(value)
+    }
+
+    // Called while the completing/abandoned token still holds one reference.
+    // A retired epoch donates its clock only to an unsampled successor:
+    // never change an epoch which already established its own counter.
+    fn retire(&mut self, index: usize) {
+        if index + 1 == self.epochs.len() || Rc::strong_count(&self.epochs[index]) != 2 {
+            return;
+        }
+        let retired = self.epochs.remove(index);
+        let mut next = self.epochs[index].borrow_mut();
+        if next.is_none() {
+            *next = retired.borrow_mut().take().map(|mut counter| {
+                counter.reset();
+                counter
+            });
+        }
     }
 
     pub fn complete(
@@ -121,6 +160,9 @@ impl PresentationTracker {
         let Some(mut entry) = self.pending.remove(&token) else {
             return false;
         };
+        let index = self.epoch_index(&entry.sequence);
+        let sequence = self.extend(index, sequence).unwrap_or(sequence.into());
+        self.retire(index);
         let result = PresentationResult {
             presented: monotonic && microseconds < 1_000_000,
             seconds: seconds.into(),
@@ -129,11 +171,7 @@ impl PresentationTracker {
             } else {
                 0
             },
-            sequence: entry
-                .sequence
-                .borrow_mut()
-                .extend(sequence)
-                .unwrap_or(sequence.into()),
+            sequence,
             refresh: entry.state.refresh(unsynced),
             flags: PresentationResult::VSYNC
                 | PresentationResult::HW_CLOCK
@@ -146,12 +184,14 @@ impl PresentationTracker {
 
     pub fn abandon(&mut self) {
         for (_, mut entry) in std::mem::take(&mut self.pending) {
+            self.retire(self.epoch_index(&entry.sequence));
             entry.submission.complete(PresentationResult::default());
         }
     }
 
     pub fn abandon_token(&mut self, token: u64) {
         if let Some(mut entry) = self.pending.remove(&token) {
+            self.retire(self.epoch_index(&entry.sequence));
             entry.submission.complete(PresentationResult::default());
         }
     }
@@ -160,5 +200,33 @@ impl PresentationTracker {
 impl Drop for PresentationTracker {
     fn drop(&mut self) {
         self.abandon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_storage_tracks_live_submissions_not_reset_history() {
+        let mut tracker = PresentationTracker::default();
+        let submit = |tracker: &mut PresentationTracker, token| {
+            tracker.submitted(
+                token,
+                PresentationSubmission::default(),
+                PresentationCommitState::from_accepted(None, 60., None),
+            );
+        };
+        submit(&mut tracker, 0);
+        tracker.discontinuity();
+        // Keep the original epoch live while intermediate epochs churn.
+        for token in 1..=512 {
+            submit(&mut tracker, token);
+            tracker.discontinuity();
+            tracker.abandon_token(token);
+            assert_eq!(tracker.epochs.len(), 2);
+        }
+        tracker.abandon();
+        assert_eq!(tracker.epochs.len(), 1);
     }
 }

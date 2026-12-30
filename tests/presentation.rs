@@ -295,6 +295,43 @@ fn discontinuity_and_delayed_old_epoch_completion() {
 }
 
 #[test]
+fn consecutive_modesets_keep_the_last_observed_msc() {
+    let (mut surface, _buffer, results) = fixture();
+    let mut tracker = PresentationTracker::default();
+    let output = Rc::new(PresentationOutput::default());
+    let mut submit = |tracker: &mut PresentationTracker, token| {
+        request(&mut surface, &results);
+        surface.commit();
+        tracker.submitted(token, draw(&surface), fixed_presentation(&output));
+    };
+    submit(&mut tracker, 1);
+    complete(&mut tracker, 1, 500);
+    // Two resets with neither an intervening submission nor a completion.
+    tracker.discontinuity();
+    tracker.discontinuity();
+    submit(&mut tracker, 2);
+    complete(&mut tracker, 2, 2);
+    assert_eq!(results.borrow()[1].sequence, 501);
+
+    // Keep two pending epochs. The intervening epoch has no clock sample
+    // when the newest completion arrives. Do not lose the older anchor.
+    submit(&mut tracker, 3);
+    tracker.discontinuity();
+    submit(&mut tracker, 4);
+    tracker.discontinuity();
+    submit(&mut tracker, 5);
+    complete(&mut tracker, 3, 3);
+    complete(&mut tracker, 5, 1);
+    assert_eq!(results.borrow()[2].sequence, 502);
+    assert_eq!(results.borrow()[3].sequence, 503);
+    // Abandoning the intermediate request cannot reset the current clock.
+    tracker.abandon_token(4);
+    submit(&mut tracker, 6);
+    complete(&mut tracker, 6, 2);
+    assert_eq!(results.borrow().last().unwrap().sequence, 504);
+}
+
+#[test]
 fn buffer_release_does_not_wait_for_feedback() {
     let (mut surface, buffer, results) = fixture();
     let mut tracker = PresentationTracker::default();
