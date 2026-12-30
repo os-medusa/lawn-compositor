@@ -127,25 +127,28 @@ impl<T: 'static> GpuReads<T> {
             },
         );
     }
+    fn needs_finish(&self) -> bool {
+        let pending = self.batches.pending.borrow();
+        pending.len() >= Self::LIMIT
+            || pending
+                .values()
+                .any(|b| b.wake.as_ref().is_none_or(|(ev, _)| ev.strong_count() == 0))
+    }
     /// If fence export, observation or watcher registration failed, keep all
     /// resources and require a proven finish on the same context before
     /// issuing more sampled work. Retest the fd even if its loop went away.
     pub(super) fn recover(&mut self, finish: impl FnOnce() -> bool) -> bool {
-        let need_finish = self.batches.pending.borrow().len() >= Self::LIMIT
-            || self
-                .batches
-                .pending
-                .borrow()
-                .values()
-                .any(|b| b.wake.as_ref().is_none_or(|(ev, _)| ev.strong_count() == 0));
-        if !need_finish {
+        if !self.needs_finish() {
             return true;
         }
         let keys: Vec<_> = self.batches.pending.borrow().keys().copied().collect();
         for key in keys {
             Self::wake(&self.batches, key);
         }
-        if self.batches.pending.borrow().is_empty() {
+        // The sweep can resolve the original pressure even if some healthy
+        // watched readers remain. Do not block the shared issuing context
+        // for those unrelated still-asynchronous frames.
+        if !self.needs_finish() {
             return true;
         }
         if !finish() {
@@ -215,6 +218,68 @@ mod tests {
         signal1.write_all(&[1]).unwrap();
         ev.dispatch().unwrap();
         assert_eq!(live.strong_count(), 0);
+    }
+    #[test]
+    fn sweeping_completed_batches_relieves_limit_pressure_without_context_finish() {
+        let ev = EventLoop::new().unwrap();
+        let mut reads = GpuReads::default();
+        let mut pending = Vec::new();
+        for _ in 0..GpuReads::<()>::LIMIT {
+            let image = Rc::new(());
+            let live = Rc::downgrade(&image);
+            let (f, writer) = fence();
+            reads.record(&image);
+            reads.seal(f, Some(ev.clone()));
+            drop(image);
+            pending.push((live, writer));
+        }
+        // An actual saturated pending set requires the existing checked
+        // finish, and a failed finish must retain every imported image.
+        assert!(!reads.recover(|| false));
+        assert!(pending.iter().all(|(live, _)| live.strong_count() == 1));
+
+        let last = pending.len() - 1;
+        for (_, writer) in &mut pending[..last] {
+            writer.write_all(&[1]).unwrap();
+        }
+        // No epoll dispatch yet. Recover must poll the real fences, then
+        // avoid stalling the shared context for the one watched remainder.
+        assert!(reads.recover(|| panic!("unnecessary context finish")));
+        assert!(
+            pending[..last]
+                .iter()
+                .all(|(live, _)| live.strong_count() == 0)
+        );
+        assert_eq!(pending[last].0.strong_count(), 1);
+        pending[last].1.write_all(&[1]).unwrap();
+        ev.dispatch().unwrap();
+        assert_eq!(pending[last].0.strong_count(), 0);
+    }
+
+    #[test]
+    fn proven_unwatched_batch_no_longer_blocks_healthy_watched_batch() {
+        let ev = EventLoop::new().unwrap();
+        let mut reads = GpuReads::default();
+        let a = Rc::new(());
+        let b = Rc::new(());
+        let (af, mut asig) = fence();
+        let (bf, mut bsig) = fence();
+        reads.record(&a);
+        reads.seal(af, None);
+        reads.record(&b);
+        reads.seal(bf, Some(ev.clone()));
+        assert!(
+            !reads.recover(|| false),
+            "unwatched pending proof still needs finish"
+        );
+        assert_eq!(Rc::strong_count(&a), 2);
+        asig.write_all(&[1]).unwrap();
+        assert!(reads.recover(|| panic!("unnecessary context finish")));
+        assert_eq!(Rc::strong_count(&a), 1);
+        assert_eq!(Rc::strong_count(&b), 2);
+        bsig.write_all(&[1]).unwrap();
+        ev.dispatch().unwrap();
+        assert_eq!(Rc::strong_count(&b), 1);
     }
     #[test]
     fn missing_export_or_failed_watcher_demands_positive_context_proof() {
