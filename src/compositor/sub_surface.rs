@@ -2104,6 +2104,23 @@ impl SurfaceHierarchy {
         if self.active_cus.is_subset(anchors) {
             return self.active_cus.clone();
         }
+        // A standalone toplevel cannot be the target of an old capture if
+        // it has never held either child role. With no current descendants
+        // or retained outgoing captures, no other queue can share its wake.
+        if anchors.len() == 1
+            && let Some(&id) = anchors.first()
+        {
+            let Some(s) = self.surfaces.get(&id) else {
+                return BTreeSet::new();
+            };
+            if !s.had_subsurface_role
+                && !s.had_status_role
+                && s.pending_layout.len() == 1
+                && s.held.iter().all(|cu| cu.children.is_empty())
+            {
+                return (!s.held.is_empty()).then_some(id).into_iter().collect();
+            }
+        }
         let live_root = |mut id| {
             while let Some(parent) = self
                 .parent_surface(id)
@@ -2960,6 +2977,38 @@ mod texture_upload_debt_tests {
         assert!(last.buffer().is_released());
         assert!(tree.pending_uploads.snapshot().is_empty());
     }
+    #[test]
+    fn either_detached_status_endpoint_wakes_the_pending_child_successor() {
+        for wake_child in [true, false] {
+            let mut tree = SurfaceHierarchy::default();
+            let parent = tree.create_surface();
+            let child = tree.create_surface();
+            assert!(tree.claim_status_role(child));
+            let role = tree.create_status_subsurface(child, parent, false).unwrap();
+
+            let first = shm(1);
+            let last = shm(2);
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            attach(&mut tree, child, &first);
+            tree.surface_mut(child)
+                .unwrap()
+                .set_acquire_fence(SyncFence::new(reader.into()));
+            tree.commit(child);
+            tree.commit(parent); // captures the blocked child
+            tree.destroy_subsurface(role);
+            attach(&mut tree, child, &last);
+            tree.commit(child);
+            assert!(!tree.surface(child).unwrap().has_contents());
+
+            writer.write_all(&[1]).unwrap();
+            tree.commit(if wake_child { child } else { parent });
+            assert!(Rc::ptr_eq(
+                &tree.surface(child).unwrap().buffer().unwrap(),
+                &last
+            ));
+        }
+    }
+
     #[test]
     fn cancelled_child_tails_project_to_one_surviving_exact_cutoff() {
         let mut tree = SurfaceHierarchy::default();
