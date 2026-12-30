@@ -137,6 +137,27 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for State {
         }
     }
 }
+/// EGL setup can take seconds on software/TCG renderers. A prepared
+/// renderer lets timed capture tests exercise the actual request lifecycle,
+/// without spending their production deadline on unrelated context creation.
+struct PreparedCapturePaint {
+    renderer: EglRenderer,
+    target: Rc<RefCell<EglRenderTarget>>,
+}
+impl PreparedCapturePaint {
+    fn new() -> Self {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        let size = Size::new(12, 8);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        Self {
+            renderer: EglRenderer::new(context),
+            target,
+        }
+    }
+}
+
 struct Fixture {
     main: MainLoop,
     _scene: Scene,
@@ -219,12 +240,11 @@ impl Fixture {
         }
     }
     fn paint(&self, generation: u64) {
-        let context = EglContext::create_surfaceless(8).unwrap();
+        self.paint_prepared(generation, &mut PreparedCapturePaint::new());
+    }
+    fn paint_prepared(&self, generation: u64, paint: &mut PreparedCapturePaint) {
+        let PreparedCapturePaint { renderer, target } = paint;
         let size = Size::new(12, 8);
-        let target = Rc::new(RefCell::new(
-            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
-        ));
-        let mut renderer = EglRenderer::new(context);
         renderer.set_output_context(OutputRenderContext {
             output_id: "capture-test".into(),
             native_target_size: size,
@@ -242,7 +262,7 @@ impl Fixture {
             });
         };
         self.manager.render_pending(
-            &mut renderer,
+            renderer,
             &mut Painters {
                 scene: &mut paint,
                 composited: Some(&|| Composited::Unusable),
@@ -253,7 +273,7 @@ impl Fixture {
         );
         self.manager.drawn(generation, 1_000_000_023);
         self.manager.presented(generation, 1_000_000_023);
-        assert!(renderer.end_frame(&target));
+        assert!(renderer.end_frame(target));
     }
 }
 struct Peer {
@@ -611,6 +631,7 @@ fn screen_grabber_collects_synthetic_slots_and_abandons_partial_images_on_epoch_
     use lawn_compositor::shell::screenshot::screen_grabber::ScreenGrabber;
     let f = Fixture::new(true);
     let grabber = ScreenGrabber::new(f.main.event_loop(), &f.manager);
+    let mut painter = PreparedCapturePaint::new();
     let (tx, rx) = mpsc::channel();
     grabber.grab_outputs(
         &["capture-test".into()],
@@ -619,7 +640,7 @@ fn screen_grabber_collects_synthetic_slots_and_abandons_partial_images_on_epoch_
             tx.send(images).unwrap();
         }),
     );
-    f.paint(20);
+    f.paint_prepared(20, &mut painter);
     let images = f.wait(&rx);
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].pixel(0, 0), 0xffff0000);
@@ -631,7 +652,9 @@ fn screen_grabber_collects_synthetic_slots_and_abandons_partial_images_on_epoch_
             tx.send(images).unwrap();
         }),
     );
-    f.paint(21);
+    // Reuse the renderer proven by the first capture. No cold EGL setup
+    // may consume the request deadline before the intended epoch change.
+    f.paint_prepared(21, &mut painter);
     f.main.event_loop().dispatch().unwrap();
     assert!(rx.try_recv().is_err());
     f.gate.request_lock();
@@ -641,6 +664,26 @@ fn screen_grabber_collects_synthetic_slots_and_abandons_partial_images_on_epoch_
     let images = f.wait(&rx);
     assert_eq!(images.len(), 2);
     assert!(images.iter().all(|image| image.is_null()));
+}
+#[test]
+fn screen_grabber_returns_partial_images_at_deadline_without_epoch_change() {
+    use lawn_compositor::shell::screenshot::screen_grabber::{ScreenGrabber, TIMEOUT};
+    let f = Fixture::new(true);
+    let grabber = ScreenGrabber::new(f.main.event_loop(), &f.manager);
+    let mut painter = PreparedCapturePaint::new();
+    let (tx, rx) = mpsc::channel();
+    let started = Instant::now();
+    grabber.grab_outputs(
+        &["capture-test".into(), "missing-output".into()],
+        false,
+        Box::new(move |images| tx.send((started.elapsed(), images)).unwrap()),
+    );
+    f.paint_prepared(22, &mut painter);
+    let (elapsed, images) = f.wait(&rx);
+    assert!(elapsed >= TIMEOUT);
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].pixel(0, 0), 0xffff0000);
+    assert!(images[1].is_null());
 }
 #[test]
 fn source_buffer_validation_output_constraints_and_retirement() {
