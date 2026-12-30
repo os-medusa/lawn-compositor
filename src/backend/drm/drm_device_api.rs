@@ -202,6 +202,8 @@ pub trait DrmFramebufferDevice {
     }
     fn prime_fd_to_handle(&self, fd: std::os::fd::BorrowedFd<'_>) -> Option<u32>;
     fn close_handle(&self, handle: u32) -> bool;
+    /// One ADDFB2 attempt with exactly the supplied layout. Only the
+    /// importer knows whether changing the modifier flag is permissible.
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32>;
     fn remove_framebuffer(&self, framebuffer_id: u32) -> bool;
     fn test_atomic(&self, _request: AtomicTestRequest<'_>) -> bool {
@@ -418,24 +420,19 @@ impl<D: smithay::reexports::drm::control::Device> DrmFramebufferDevice for Nativ
             return None;
         }
         let (modifiers, flags) = params.modifier_arguments();
-        let add = |modifiers: &[u64; 4], flags| {
-            drm_ffi::mode::add_fb2(
-                self.device.as_fd(),
-                params.width,
-                params.height,
-                params.format,
-                &params.handles,
-                &params.strides,
-                &params.offsets,
-                modifiers,
-                flags,
-            )
-            .ok()
-            .map(|fb| fb.fb_id)
-        };
-        // The same buffer may register without the modifier flag on an
-        // older driver. Preserve the original declared metadata.
-        add(&modifiers, flags).or_else(|| if flags != 0 { add(&[0; 4], 0) } else { None })
+        drm_ffi::mode::add_fb2(
+            self.device.as_fd(),
+            params.width,
+            params.height,
+            params.format,
+            &params.handles,
+            &params.strides,
+            &params.offsets,
+            &modifiers,
+            flags,
+        )
+        .ok()
+        .map(|fb| fb.fb_id)
     }
     fn test_atomic(&self, request: AtomicTestRequest<'_>) -> bool {
         if !self.valid.get() {

@@ -15,6 +15,16 @@ use crate::render::dmabuf::{DmaBufAttributes, DmaBufPlane, MAX_DMABUF_PLANES};
 use lawn_toolkit::base::geometry::Size;
 use smithay::reexports::gbm;
 
+/// Provenance of a surface's successful GBM allocation request.
+/// A modifier-list allocation that admits INVALID can legitimately report
+/// an unknown modifier, but cannot downgrade a known explicit result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GbmAllocationLayout {
+    Implicit,
+    Explicit,
+    ExplicitOrImplicit,
+}
+
 /// A renderer BO carries exactly one framebuffer user-data slot. The native
 /// implementation uses the already-pinned GBM crate; the source cache policy
 /// lives in DrmFramebufferImporter.
@@ -36,7 +46,10 @@ impl RendererBo for gbm::BufferObject<DrmFramebuffer> {
         native::raw_format(self)
     }
     fn native_params(&self) -> Option<FramebufferParams> {
-        let count = (self.plane_count() as usize).min(MAX_DMABUF_PLANES);
+        let count = self.plane_count() as usize;
+        if !(1..=MAX_DMABUF_PLANES).contains(&count) {
+            return None;
+        }
         let mut params = FramebufferParams {
             width: self.width(),
             height: self.height(),

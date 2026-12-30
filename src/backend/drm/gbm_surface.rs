@@ -5,9 +5,12 @@
 //! Original DrmOutput::createSurface. Mesa/GBM allocation and front buffer
 //! release are provided by Smithay's pinned gbm crate, not another buffer pool.
 use super::{
-    composited_buffer::{CompositedBuffer, CompositedTransferState, copy_mapped_gbm},
+    composited_buffer::{
+        CompositedBuffer, CompositedBufferOrigin, CompositedTransferState, copy_mapped_gbm,
+    },
     drm_framebuffer::{DrmFramebuffer, DrmFramebufferImporter},
     drm_output_discovery::NativeOutputConfig,
+    renderer_bo::GbmAllocationLayout,
     submitted_frame::CompositedFrameStorage,
 };
 use lawn_toolkit::base::geometry::Size;
@@ -33,7 +36,7 @@ fn create_with<T>(
     options: GbmSurfaceOptions,
     modifiers: &[u64],
     mut allocate: impl FnMut(Attempt<'_>) -> io::Result<T>,
-) -> io::Result<T> {
+) -> io::Result<(T, GbmAllocationLayout)> {
     let scanout = BufferObjectFlags::SCANOUT | BufferObjectFlags::RENDERING;
     let flags = if options.linear_buffers || options.foreign_renderer {
         scanout | BufferObjectFlags::LINEAR
@@ -42,22 +45,28 @@ fn create_with<T>(
     };
     let first = allocate(Attempt::Implicit(flags));
     if first.is_ok() || options.linear_buffers {
-        return first;
+        return first.map(|surface| (surface, GbmAllocationLayout::Implicit));
     }
     if options.foreign_renderer {
         if let Ok(surface) = allocate(Attempt::Implicit(scanout)) {
-            return Ok(surface);
+            return Ok((surface, GbmAllocationLayout::Implicit));
         }
     }
     if !modifiers.is_empty() {
         if let Ok(surface) = allocate(Attempt::Explicit(modifiers)) {
-            return Ok(surface);
+            let layout = if modifiers.contains(&u64::from(Modifier::Invalid)) {
+                GbmAllocationLayout::ExplicitOrImplicit
+            } else {
+                GbmAllocationLayout::Explicit
+            };
+            return Ok((surface, layout));
         }
     }
     if let Ok(surface) = allocate(Attempt::Implicit(BufferObjectFlags::RENDERING)) {
-        return Ok(surface);
+        return Ok((surface, GbmAllocationLayout::Implicit));
     }
     allocate(Attempt::Implicit(BufferObjectFlags::empty()))
+        .map(|surface| (surface, GbmAllocationLayout::Implicit))
 }
 
 /// Native output GBM surface with the underlying DRM descriptor retained.
@@ -68,6 +77,7 @@ pub struct DrmGbmSurface<D: AsFd + 'static> {
     size: Size,
     format: Fourcc,
     foreign_renderer: bool,
+    allocation_layout: GbmAllocationLayout,
     window_attached: Cell<bool>,
 }
 impl<D: AsFd + 'static> DrmGbmSurface<D> {
@@ -117,21 +127,23 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
         let format = Fourcc::try_from(format).map_err(|_| io::ErrorKind::InvalidInput)?;
         let width = size.width as u32;
         let height = size.height as u32;
-        let surface = create_with(options, modifiers, |attempt| match attempt {
-            Attempt::Implicit(flags) => device.create_surface(width, height, format, flags),
-            Attempt::Explicit(modifiers) => device.create_surface_with_modifiers(
-                width,
-                height,
-                format,
-                modifiers.iter().copied().map(Modifier::from),
-            ),
-        })?;
+        let (surface, allocation_layout) =
+            create_with(options, modifiers, |attempt| match attempt {
+                Attempt::Implicit(flags) => device.create_surface(width, height, format, flags),
+                Attempt::Explicit(modifiers) => device.create_surface_with_modifiers(
+                    width,
+                    height,
+                    format,
+                    modifiers.iter().copied().map(Modifier::from),
+                ),
+            })?;
         Ok(Self {
             surface,
             device: device.clone(),
             size,
             format,
             foreign_renderer: options.foreign_renderer,
+            allocation_layout,
             window_attached: Cell::new(false),
         })
     }
@@ -207,7 +219,11 @@ impl<D: AsFd + 'static> DrmGbmSurface<D> {
             &mut buffer.bo,
             importer,
             primary_plane,
-            self.foreign_renderer,
+            if self.foreign_renderer {
+                CompositedBufferOrigin::Foreign
+            } else {
+                CompositedBufferOrigin::Local(self.allocation_layout)
+            },
             |bo, importer| {
                 copy_after_finish(
                     || {
@@ -293,6 +309,31 @@ mod tests {
         });
         (seen, result.is_ok())
     }
+    #[test]
+    fn successful_surface_request_carries_layout_permission() {
+        use GbmAllocationLayout::{Explicit, ExplicitOrImplicit, Implicit};
+        let invalid = u64::from(Modifier::Invalid);
+        for (modifiers, attempt_number, expected) in [
+            (vec![0], 1, Implicit),
+            (vec![0], 2, Explicit),
+            (vec![0, invalid], 2, ExplicitOrImplicit),
+            (vec![0], 3, Implicit),
+            (vec![0], 4, Implicit),
+        ] {
+            let mut calls = 0;
+            let (_, layout) = create_with(GbmSurfaceOptions::default(), &modifiers, |_| {
+                calls += 1;
+                if calls == attempt_number {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::Unsupported.into())
+                }
+            })
+            .unwrap();
+            assert_eq!(layout, expected);
+        }
+    }
+
     #[test]
     fn original_local_surface_fallback_order_and_modifier_payload() {
         let scanout = (BufferObjectFlags::SCANOUT | BufferObjectFlags::RENDERING).bits();

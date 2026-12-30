@@ -62,6 +62,7 @@ struct FakeDevice {
     handles: RefCell<VecDeque<Option<u32>>>,
     framebuffers: Cell<u32>,
     fail_add: Cell<bool>,
+    fail_explicit_add: Cell<bool>,
     test_results: RefCell<VecDeque<bool>>,
     test_hook: RefCell<Option<Box<dyn FnOnce()>>>,
     real_results: RefCell<VecDeque<bool>>,
@@ -166,7 +167,9 @@ impl DrmFramebufferDevice for FakeDevice {
     }
     fn add_framebuffer(&self, params: &FramebufferParams) -> Option<u32> {
         self.events.borrow_mut().push(Event::Add(params.clone()));
-        if self.fail_add.get() {
+        if self.fail_add.get()
+            || (self.fail_explicit_add.get() && params.modifier_arguments().1 != 0)
+        {
             return None;
         }
         let id = self.framebuffers.get();
@@ -329,6 +332,137 @@ fn import_preserves_format_modifier_and_plane_layout() {
         &[Event::Remove(100), Event::Close(7), Event::Close(8)]
     );
 }
+#[test]
+fn rejected_explicit_client_layout_is_not_retried_implicitly() {
+    for shared in [false, true] {
+        let dev = FakeDevice::new(vec![Some(7)]);
+        dev.shared_gbm.set(shared);
+        dev.fail_explicit_add.set(true); // implicit ADDFB2 would succeed
+        let importer = DrmFramebufferImporter::new(dev.clone());
+        let client = buffer(Fourcc::Xrgb8888 as u32, TILED, 1);
+        assert!(
+            importer
+                .framebuffer_for(client.scanout_buffer().unwrap())
+                .is_none()
+        );
+        let events = dev.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Add(params) => Some(params.modifier),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![TILED],
+        );
+        assert_eq!(
+            events.last(),
+            Some(&if shared {
+                Event::GbmDrop
+            } else {
+                Event::Close(7)
+            })
+        );
+        assert_eq!(importer.import_failures(), 1);
+        assert!(
+            importer
+                .framebuffer_for(client.scanout_buffer().unwrap())
+                .is_none()
+        );
+        assert_eq!(dev.events(), events);
+    }
+}
+
+#[test]
+fn explicitly_linear_client_layout_is_not_an_implicit_request() {
+    let dev = FakeDevice::new(vec![Some(7)]);
+    dev.fail_explicit_add.set(true);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    assert!(
+        importer
+            .from_dma_buf(&attrs(Fourcc::Xrgb8888 as u32, 0, 1))
+            .is_none()
+    );
+    assert_eq!(
+        dev.events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Add(params) => Some(params.modifier_arguments().1),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![drm_ffi::DRM_MODE_FB_MODIFIERS],
+    );
+    assert_eq!(dev.events().last(), Some(&Event::Close(7)));
+}
+
+#[test]
+fn declared_implicit_client_layout_registers_without_modifier_flag() {
+    for shared in [false, true] {
+        let dev = FakeDevice::new(vec![Some(7)]);
+        dev.shared_gbm.set(shared);
+        dev.fail_explicit_add.set(true);
+        let importer = DrmFramebufferImporter::new(dev.clone());
+        let invalid = u64::from(Modifier::Invalid);
+        let fb = importer
+            .from_dma_buf(&attrs(Fourcc::Xrgb8888 as u32, invalid, 1))
+            .unwrap();
+        assert_eq!(fb.info().modifier, invalid);
+        assert_eq!(
+            dev.events()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Add(params) => Some(params.modifier_arguments()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![([0; 4], 0)],
+        );
+        drop(fb);
+        assert!(dev.events().ends_with(&[
+            Event::Remove(100),
+            if shared {
+                Event::GbmDrop
+            } else {
+                Event::Close(7)
+            }
+        ]));
+    }
+}
+
+#[test]
+fn dumb_registration_can_retry_implicitly_and_reports_effective_modifier() {
+    let dev = FakeDevice::new(vec![]);
+    dev.dumb_info.set(Some(DumbBufferInfo {
+        handle: 7,
+        stride: 8,
+        size: 16,
+    }));
+    dev.fail_explicit_add.set(true);
+    let importer = DrmFramebufferImporter::new(dev.clone());
+    let fb = importer
+        .from_pixels(Size::new(2, 2), &[0; 16], 8, Fourcc::Xrgb8888 as u32)
+        .unwrap();
+    assert_eq!(fb.info().modifier, u64::from(Modifier::Invalid));
+    assert_eq!(
+        dev.events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Add(params) => Some(params.modifier_arguments().1),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![drm_ffi::DRM_MODE_FB_MODIFIERS, 0],
+    );
+    assert!(dev.events().contains(&Event::MapDumb));
+    drop(fb);
+    assert!(
+        dev.events()
+            .ends_with(&[Event::Remove(100), Event::DestroyDumb(7)])
+    );
+}
+
 #[test]
 fn repeated_frame_uses_same_import_and_failed_import_is_not_retried() {
     let device = FakeDevice::new(vec![Some(7), None]);
@@ -2618,7 +2752,10 @@ fn actual_native_dumb_create_rejects_non_drm_file() {
     );
 }
 
-use lawn_compositor::backend::drm::{drm_framebuffer::DrmFramebuffer, renderer_bo::RendererBo};
+use lawn_compositor::backend::drm::{
+    drm_framebuffer::DrmFramebuffer,
+    renderer_bo::{GbmAllocationLayout, RendererBo},
+};
 struct FakeRendererBo {
     size: Size,
     format: u32,
@@ -2707,8 +2844,13 @@ fn renderer_native_bo_registers_once_uses_renderer_handles_and_retires_with_bo()
     let importer = DrmFramebufferImporter::new(dev.clone());
     let mut bo = FakeRendererBo::new(Size::new(64, 48), Fourcc::Nv12 as u32, 2);
     bo.modifier = TILED;
-    let first = importer.for_buffer(&mut bo).unwrap();
-    assert_eq!(importer.for_buffer(&mut bo), Some(first));
+    let first = importer
+        .for_buffer(&mut bo, GbmAllocationLayout::Explicit)
+        .unwrap();
+    assert_eq!(
+        importer.for_buffer(&mut bo, GbmAllocationLayout::Explicit),
+        Some(first)
+    );
     assert_eq!(bo.exports.get(), 0);
     assert_eq!(
         dev.events(),
@@ -2732,6 +2874,54 @@ fn renderer_native_bo_registers_once_uses_renderer_handles_and_retires_with_bo()
     );
 }
 #[test]
+fn native_registration_respects_the_successful_gbm_allocation_layout() {
+    use GbmAllocationLayout::{Explicit, ExplicitOrImplicit, Implicit};
+    let invalid = u64::from(Modifier::Invalid);
+    for (allocation, queried, expected, attempts) in [
+        (Implicit, TILED, Some(invalid), vec![TILED, invalid]),
+        (Implicit, 0, Some(invalid), vec![0, invalid]),
+        (Implicit, invalid, Some(invalid), vec![invalid]),
+        (Explicit, TILED, None, vec![TILED]),
+        (Explicit, invalid, None, vec![]),
+        (ExplicitOrImplicit, TILED, None, vec![TILED]),
+        (ExplicitOrImplicit, invalid, Some(invalid), vec![invalid]),
+    ] {
+        let dev = FakeDevice::new(vec![]);
+        dev.fail_explicit_add.set(true);
+        let importer = DrmFramebufferImporter::new(dev.clone());
+        let mut bo = FakeRendererBo::new(SIZE, XRGB, 1);
+        bo.modifier = queried;
+        let result = importer.for_buffer(&mut bo, allocation);
+        assert_eq!(
+            result.map(|fb| fb.modifier),
+            expected,
+            "{allocation:?}, {queried}"
+        );
+        let events = dev.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Add(params) => Some(params.modifier),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            attempts,
+        );
+        if let Some(fb) = result {
+            assert_eq!(importer.for_buffer(&mut bo, allocation), Some(fb));
+            assert_eq!(dev.events(), events);
+            drop(bo);
+            assert_eq!(dev.events().last(), Some(&Event::Remove(fb.id)));
+        } else {
+            assert!(bo.framebuffer().is_none());
+            drop(bo);
+            assert_eq!(dev.events(), events);
+        }
+    }
+}
+
+#[test]
 fn renderer_cross_device_import_reuses_same_target_and_replaces_old_per_bo_slot() {
     let a = FakeDevice::new(vec![Some(7)]);
     let b = FakeDevice::new(vec![Some(8)]);
@@ -2748,6 +2938,32 @@ fn renderer_cross_device_import_reuses_same_target_and_replaces_old_per_bo_slot(
     assert!(!b.events().contains(&Event::Remove(100)));
     drop(bo);
     assert!(b.events().ends_with(&[Event::Remove(100), Event::Close(8)]));
+}
+#[test]
+fn cross_device_explicit_rejection_closes_import_and_keeps_previous_slot() {
+    let a = FakeDevice::new(vec![Some(7)]);
+    let b = FakeDevice::new(vec![Some(8)]);
+    b.fail_explicit_add.set(true);
+    let ia = DrmFramebufferImporter::new(a.clone());
+    let ib = DrmFramebufferImporter::new(b.clone());
+    let mut bo = FakeRendererBo::new(SIZE, XRGB, 1);
+    bo.modifier = TILED;
+    let prior = ia.import_for_buffer(&mut bo).unwrap();
+    assert_eq!(ib.import_for_buffer(&mut bo), None);
+    assert_eq!(bo.framebuffer().unwrap().info(), prior);
+    assert_eq!(bo.framebuffer().unwrap().device_id(), ia.device_id());
+    assert_eq!(
+        b.events()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Add(params) => Some(params.modifier),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![TILED],
+    );
+    assert_eq!(b.events().last(), Some(&Event::Close(8)));
+    assert!(!a.events().contains(&Event::Remove(100)));
 }
 #[test]
 fn renderer_import_then_dumb_copy_replaces_slot_and_refills_without_reallocating() {
@@ -2834,7 +3050,9 @@ fn renderer_bo_owned_framebuffer_is_retired_by_submitted_frame_storage() {
     let dev = FakeDevice::new(vec![]);
     let importer = DrmFramebufferImporter::new(dev.clone());
     let mut bo = FakeRendererBo::new(Size::new(64, 48), XRGB, 1);
-    let fb = importer.for_buffer(&mut bo).unwrap();
+    let fb = importer
+        .for_buffer(&mut bo, GbmAllocationLayout::Explicit)
+        .unwrap();
     let mut frames = OutputFrames::default();
     frames.modeset_committed(
         SubmittedFrame::accepted(
@@ -5789,7 +6007,8 @@ fn native_mode_blob_failure_prevents_draw_and_retry_destroys_previous() {
 }
 
 use lawn_compositor::backend::drm::{
-    composited_buffer::CompositedTransferState, drm_multi_device_planner::CrossGpuTransfer,
+    composited_buffer::{CompositedBufferOrigin, CompositedTransferState},
+    drm_multi_device_planner::CrossGpuTransfer,
 };
 
 #[test]
@@ -5799,9 +6018,13 @@ fn composited_acquire_uses_direct_registration_without_foreign_fallback() {
     let mut transfer = CompositedTransferState::default();
     let mut bo = FakeRendererBo::new(Size::new(64, 48), XRGB, 1);
     let primary = transfer
-        .transfer(&mut bo, &importer, PRIMARY, false, |_, _| {
-            panic!("direct registration must not copy")
-        })
+        .transfer(
+            &mut bo,
+            &importer,
+            PRIMARY,
+            CompositedBufferOrigin::Local(GbmAllocationLayout::Implicit),
+            |_, _| panic!("direct registration must not copy"),
+        )
         .unwrap();
     assert_eq!(primary.plane_id, PRIMARY);
     assert_eq!(primary.framebuffer_id, 100);
@@ -5816,9 +6039,13 @@ fn composited_acquire_uses_direct_registration_without_foreign_fallback() {
     let mut failed = FakeRendererBo::new(SIZE, XRGB, 1);
     assert!(
         transfer
-            .transfer(&mut failed, &importer, PRIMARY, false, |_, _| {
-                panic!("local addFB failure does not try DMA-BUF or CPU")
-            })
+            .transfer(
+                &mut failed,
+                &importer,
+                PRIMARY,
+                CompositedBufferOrigin::Local(GbmAllocationLayout::Implicit),
+                |_, _| { panic!("local addFB failure does not try DMA-BUF or CPU") }
+            )
             .is_none()
     );
     assert!(!transfer.transfer_unavailable());
@@ -5837,20 +6064,30 @@ fn composited_acquire_foreign_import_then_bounded_cpu_copy_and_reuse() {
     let mut transfer = CompositedTransferState::default();
     let mut imported = FakeRendererBo::new(SIZE, XRGB, 1);
     let primary = transfer
-        .transfer(&mut imported, &importer, PRIMARY, true, |_, _| {
-            panic!("successful import must not finish or copy")
-        })
+        .transfer(
+            &mut imported,
+            &importer,
+            PRIMARY,
+            CompositedBufferOrigin::Foreign,
+            |_, _| panic!("successful import must not finish or copy"),
+        )
         .unwrap();
     assert_eq!(primary.framebuffer_id, 100);
     assert_eq!(transfer.last_route(), Some(CrossGpuTransfer::DmaBufImport));
     let mut bo = FakeRendererBo::new(Size::new(4, 4), Fourcc::Argb8888 as u32, 1);
     for pixel in [7, 9] {
         let primary = transfer
-            .transfer(&mut bo, &importer, PRIMARY, true, |bo, importer| {
-                assert_eq!(dev.events().last(), Some(&Event::Prime));
-                // This closure is the native finish + map boundary.
-                importer.copy_for_buffer(bo, &[pixel; 64], 16)
-            })
+            .transfer(
+                &mut bo,
+                &importer,
+                PRIMARY,
+                CompositedBufferOrigin::Foreign,
+                |bo, importer| {
+                    assert_eq!(dev.events().last(), Some(&Event::Prime));
+                    // This closure is the native finish + map boundary.
+                    importer.copy_for_buffer(bo, &[pixel; 64], 16)
+                },
+            )
             .unwrap();
         assert_eq!(primary.framebuffer_id, 101);
         assert_eq!(primary.format, Fourcc::Argb8888 as u32);
@@ -5880,9 +6117,13 @@ fn composited_acquire_rejects_unsupported_or_oversized_cpu_copy_and_resets_failu
         let mut bo = FakeRendererBo::new(size, format, 1);
         assert!(
             transfer
-                .transfer(&mut bo, &importer, PRIMARY, true, |_, _| {
-                    panic!("unsupported format or >4K copy")
-                })
+                .transfer(
+                    &mut bo,
+                    &importer,
+                    PRIMARY,
+                    CompositedBufferOrigin::Foreign,
+                    |_, _| { panic!("unsupported format or >4K copy") }
+                )
                 .is_none()
         );
         assert!(transfer.transfer_unavailable());
@@ -5892,19 +6133,29 @@ fn composited_acquire_rejects_unsupported_or_oversized_cpu_copy_and_resets_failu
     let mut copied = false;
     assert!(
         transfer
-            .transfer(&mut bo, &importer, PRIMARY, true, |_, _| {
-                copied = true;
-                None
-            })
+            .transfer(
+                &mut bo,
+                &importer,
+                PRIMARY,
+                CompositedBufferOrigin::Foreign,
+                |_, _| {
+                    copied = true;
+                    None
+                }
+            )
             .is_none()
     );
     assert!(copied);
     assert!(transfer.transfer_unavailable());
     assert!(
         transfer
-            .transfer(&mut bo, &importer, PRIMARY, true, |_, _| {
-                panic!("recovered import")
-            })
+            .transfer(
+                &mut bo,
+                &importer,
+                PRIMARY,
+                CompositedBufferOrigin::Foreign,
+                |_, _| { panic!("recovered import") }
+            )
             .is_some()
     );
     assert!(!transfer.transfer_unavailable());

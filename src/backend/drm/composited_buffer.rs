@@ -8,7 +8,7 @@
 use super::{
     drm_framebuffer::{DrmFramebuffer, DrmFramebufferImporter, FramebufferInfo},
     drm_multi_device_planner::{CrossGpuCapabilities, CrossGpuTransfer, choose_cross_gpu_transfer},
-    renderer_bo::RendererBo,
+    renderer_bo::{GbmAllocationLayout, RendererBo},
     scanout_controller::PlaneContent,
     submitted_frame::CompositedFrameStorage,
 };
@@ -20,6 +20,12 @@ use smithay::{backend::allocator::Fourcc, reexports::gbm};
 pub struct CompositedBuffer {
     pub primary: PlaneContent,
     pub storage: Box<dyn CompositedFrameStorage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositedBufferOrigin {
+    Local(GbmAllocationLayout),
+    Foreign,
 }
 
 #[derive(Default)]
@@ -45,10 +51,11 @@ impl CompositedTransferState {
         bo: &mut B,
         importer: &DrmFramebufferImporter,
         primary_plane: u32,
-        foreign: bool,
+        origin: CompositedBufferOrigin,
         finish_and_copy: impl FnOnce(&mut B, &DrmFramebufferImporter) -> Option<FramebufferInfo>,
     ) -> Option<PlaneContent> {
         self.begin_acquisition();
+        let foreign = origin == CompositedBufferOrigin::Foreign;
         let size = bo.size();
         let frame_pixels = i64::from(size.width) * i64::from(size.height);
         let mut route = choose_cross_gpu_transfer(&CrossGpuCapabilities {
@@ -58,7 +65,12 @@ impl CompositedTransferState {
             ..Default::default()
         });
         let result = match route {
-            CrossGpuTransfer::Direct => importer.for_buffer(bo),
+            CrossGpuTransfer::Direct => {
+                let CompositedBufferOrigin::Local(allocation) = origin else {
+                    return None;
+                };
+                importer.for_buffer(bo, allocation)
+            }
             CrossGpuTransfer::DmaBufImport => {
                 let imported = importer.import_for_buffer(bo);
                 if imported.is_some() {

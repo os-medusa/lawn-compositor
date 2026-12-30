@@ -14,13 +14,13 @@ use super::drm_device_api::{
 use super::drm_multi_device_planner::MAXIMUM_CPU_COPY_PIXELS;
 use super::dumb_buffer::DumbBufferStorage;
 use super::gbm_import::SharedGbmBuffer;
-use super::renderer_bo::RendererBo;
+use super::renderer_bo::{GbmAllocationLayout, RendererBo};
 use crate::render::{
     dmabuf::{DmaBufAttributes, MAX_DMABUF_PLANES},
     scanout::{ScanoutBuffer, ScanoutDeviceId, ScanoutImport},
 };
 use lawn_toolkit::base::geometry::Size;
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::{Fourcc, Modifier};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -33,7 +33,15 @@ pub struct FramebufferInfo {
     pub id: u32,
     pub size: Size,
     pub format: u32,
+    /// Modifier used for successful KMS registration (INVALID for implicit).
     pub modifier: u64,
+}
+
+#[derive(Clone, Copy)]
+enum RegistrationOrigin {
+    Imported,
+    Native(GbmAllocationLayout),
+    DumbLinear,
 }
 
 struct Importer {
@@ -214,6 +222,44 @@ impl DrmFramebufferImporter {
         self.0.import_failures.get()
     }
 
+    /// The DRM file alone cannot tell whether this buffer was allocated
+    /// implicitly. A client import into shared GBM remains external.
+    /// Only a proven local implicit or dumb allocation may retry.
+    fn register(
+        &self,
+        size: Size,
+        mut params: FramebufferParams,
+        origin: RegistrationOrigin,
+    ) -> Option<FramebufferInfo> {
+        let invalid = u64::from(Modifier::Invalid);
+        if params.modifier == invalid
+            && matches!(
+                origin,
+                RegistrationOrigin::Native(GbmAllocationLayout::Explicit)
+            )
+        {
+            return None;
+        }
+        let mut id = self.0.device.add_framebuffer(&params).filter(|id| *id != 0);
+        if id.is_none()
+            && params.modifier != invalid
+            && matches!(
+                origin,
+                RegistrationOrigin::Native(GbmAllocationLayout::Implicit)
+                    | RegistrationOrigin::DumbLinear
+            )
+        {
+            params.modifier = invalid;
+            id = self.0.device.add_framebuffer(&params).filter(|id| *id != 0);
+        }
+        Some(FramebufferInfo {
+            id: id?,
+            size,
+            format: params.format,
+            modifier: params.modifier,
+        })
+    }
+
     pub fn from_dma_buf(&self, attrs: &DmaBufAttributes) -> Option<DrmFramebuffer> {
         let size = attrs.size();
         if size.is_empty() || !(1..=MAX_DMABUF_PLANES).contains(&attrs.plane_count()) {
@@ -250,19 +296,10 @@ impl DrmFramebufferImporter {
         };
         // Partial PRIME or AddFB2 failure releases the already retained
         // handles automatically, in the same ownership scope.
-        let id = self
-            .0
-            .device
-            .add_framebuffer(&params)
-            .filter(|id| *id != 0)?;
+        let info = self.register(size, params, RegistrationOrigin::Imported)?;
         Some(DrmFramebuffer {
             owner: self.0.clone(),
-            info: FramebufferInfo {
-                id,
-                size,
-                format: params.format,
-                modifier: params.modifier,
-            },
+            info,
             _handles: handles,
             _shared_bo: shared_bo,
             dumb: None,
@@ -289,24 +326,15 @@ impl DrmFramebufferImporter {
             width: size.width as u32,
             height: size.height as u32,
             format,
-            modifier: u64::from(smithay::backend::allocator::Modifier::Linear),
+            modifier: u64::from(Modifier::Linear),
             plane_count: 1,
             handles: [info.handle, 0, 0, 0],
             strides: [info.stride, 0, 0, 0],
             ..Default::default()
         };
-        let id = self
-            .0
-            .device
-            .add_framebuffer(&params)
-            .filter(|id| *id != 0)?;
+        let info = self.register(size, params, RegistrationOrigin::DumbLinear)?;
         let mut fb = DrmFramebuffer {
-            info: FramebufferInfo {
-                id,
-                size,
-                format,
-                modifier: params.modifier,
-            },
+            info,
             _handles: Vec::new(),
             _shared_bo: None,
             dumb: Some(dumb),
@@ -319,23 +347,18 @@ impl DrmFramebufferImporter {
     }
     /// Original forBuffer: native GBM BO already belongs to this DRM file.
     /// Only the framebuffer reference is ours; Mesa owns its GEM handles.
-    pub fn for_buffer(&self, bo: &mut impl RendererBo) -> Option<FramebufferInfo> {
+    pub fn for_buffer(
+        &self,
+        bo: &mut impl RendererBo,
+        allocation: GbmAllocationLayout,
+    ) -> Option<FramebufferInfo> {
         if let Some(existing) = bo.framebuffer() {
             return Some(existing.info());
         }
         let params = bo.native_params()?;
-        let id = self
-            .0
-            .device
-            .add_framebuffer(&params)
-            .filter(|id| *id != 0)?;
+        let info = self.register(bo.size(), params, RegistrationOrigin::Native(allocation))?;
         let fb = DrmFramebuffer {
-            info: FramebufferInfo {
-                id,
-                size: bo.size(),
-                format: params.format,
-                modifier: params.modifier,
-            },
+            info,
             _handles: Vec::new(),
             _shared_bo: None,
             dumb: None,
