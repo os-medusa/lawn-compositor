@@ -969,7 +969,7 @@ fn draw_items(
             apply_glass_material(
                 gl,
                 program,
-                item.glass.as_ref().filter(|g| g.enabled).unwrap_or(glass),
+                item.material_override().unwrap_or(glass),
                 coverage.size(),
                 scale,
             );

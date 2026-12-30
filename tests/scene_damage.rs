@@ -656,6 +656,55 @@ fn glass_change_over_blur_repaints_and_keeps_the_blur() {
 }
 
 #[test]
+fn reflecting_item_repaints_its_top_edge_when_the_far_source_changes() {
+    let _lock = lock();
+    for content in [false, true] {
+        let root = Node::default();
+        let viewport = r(0, 0, 300, 300);
+        let below = add(&root, viewport);
+        let panel = SurfaceNode::create("glass");
+        panel.set_geometry(r(40, 40, 160, 100));
+        let glass = GlassParams {
+            enabled: true,
+            displacement: 0.,
+            ..Default::default()
+        };
+        let item = BackdropItem {
+            rect: RectF::new(0., 0., 160., 80.),
+            glass: Some(GlassParams {
+                rim: 1.,
+                rim_style: lawn_compositor::render::glass::GlassRim::Reflection,
+                ..glass
+            }),
+            ..Default::default()
+        };
+        if content {
+            SurfaceNode::set_content_glass(&panel, &[item], glass);
+        } else {
+            SurfaceNode::set_background_blur(
+                &panel,
+                Blur {
+                    rect: item.rect.to_enclosing_rect(),
+                    items: vec![item],
+                    glass,
+                    ..Default::default()
+                },
+            );
+        }
+        root.add_child(panel).unwrap();
+        let mut tracker = DamageTracker::default();
+        update(&mut tracker, &root, viewport);
+        // At the straight top rim the shader samples the opposite side,
+        // four pixels beyond this 80px-high item: y=40+80+4.
+        damage(&below, r(118, 123, 5, 3));
+        assert!(
+            update(&mut tracker, &root, viewport).contains(Point::new(120, 40)),
+            "content glass: {content}"
+        );
+    }
+}
+
+#[test]
 fn moving_lens_repaints_where_it_was_and_is_and_keeps_background_blur() {
     let _lock = lock();
     let root = Node::default();

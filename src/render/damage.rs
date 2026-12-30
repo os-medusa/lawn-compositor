@@ -166,11 +166,12 @@ pub fn backdrop_reach_with_items(
         return reach;
     }
     for item in items {
-        if let Some(item_glass) = &item.glass {
+        if let Some(material) = item.material_override() {
             let own = GlassParams {
-                displacement: item_glass.displacement,
-                chroma: item_glass.chroma,
-                ..*glass
+                // Items shade the shared blurred capture with their own lens
+                // and rim. Their individual sigma never changes that capture.
+                blur_sigma: glass.blur_sigma,
+                ..*material
             };
             reach.shown = reach.shown.max(backdrop_reach(&own, scale).shown);
         }

@@ -745,7 +745,7 @@ impl Collector<'_> {
                             grown(lens, halo),
                             surface.content_glass_id(),
                             changed || remade || redrawn,
-                            backdrop_reach(&glass.glass, self.scale),
+                            backdrop_reach_with_items(&glass.glass, &glass.items, self.scale),
                         );
                     }
                 }

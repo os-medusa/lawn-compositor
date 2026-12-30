@@ -141,6 +141,12 @@ pub struct BackdropItem {
     pub glass: Option<GlassParams>,
 }
 
+impl BackdropItem {
+    pub(crate) fn material_override(&self) -> Option<&GlassParams> {
+        self.glass.as_ref().filter(|g| g.enabled)
+    }
+}
+
 impl Default for BackdropItem {
     fn default() -> Self {
         Self {
