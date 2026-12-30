@@ -656,6 +656,7 @@ fn source_return_home_moves_actual_texture_to_retained_scene_node() {
     let _frame = drag
         .repaint_requested
         .connect(move |_| count.set(count.get() + 1));
+    drag.advance_frame(1000.); // before this snapshot exists
     drag.cancel(&mut f.tree);
     assert!(drag.is_returning());
     assert!(!drag.active() && !drag.busy());
@@ -704,6 +705,13 @@ fn source_return_home_moves_actual_texture_to_retained_scene_node() {
     );
     assert_eq!(snapshot.with(NodeView::position), Some(pos));
     assert!((alpha(&snapshot) - (0.4 + 0.6 * eased as f32)).abs() < 0.001);
+    // A slower output can report an older sample after the faster head.
+    let requests = frames.get();
+    for sample in [1050., 1125.] {
+        drag.advance_frame(sample);
+        assert_eq!(snapshot.with(NodeView::position), Some(pos));
+        assert_eq!(frames.get(), requests);
+    }
     drag.advance_frame(1250.);
     assert_eq!(snapshot.with(NodeView::position), Some(Point::new(25, 35)));
     assert!((alpha(&snapshot) - 1.).abs() < 0.001);
@@ -747,6 +755,10 @@ fn source_vanish_shrinks_actual_texture_about_centre_and_finishes_at_200ms() {
     );
     assert_eq!(snapshot.with(NodeView::geometry), Some(expected));
     assert!((alpha(&snapshot) - 0.75 * left as f32).abs() < 0.001);
+    for sample in [1050., 1100.] {
+        drag.advance_frame(sample);
+        assert_eq!(snapshot.with(NodeView::geometry), Some(expected));
+    }
     drag.advance_frame(1199.);
     assert!(drag.is_vanishing());
     drag.advance_frame(1200.);

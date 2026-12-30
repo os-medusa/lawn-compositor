@@ -73,20 +73,41 @@ struct OfferEntry {
     _feedback: Subscription,
 }
 
+// Per-icon, not per-head: a new animation needs its first sample even if an
+// earlier animation already consumed that timestamp.
+#[derive(Clone, Default)]
+struct IconClock {
+    samples: Option<(f64, f64)>, // first and latest monotonic milliseconds
+}
+impl IconClock {
+    fn progress(&mut self, now: f64, duration: f64) -> Option<f64> {
+        if !now.is_finite() {
+            return None;
+        }
+        let first = match self.samples {
+            Some((_, last)) if now <= last => return None,
+            Some((first, _)) => first,
+            None => now,
+        };
+        self.samples = Some((first, now));
+        Some(((now - first) / duration).clamp(0., 1.))
+    }
+}
+
 #[derive(Clone)]
 struct ReturnIcon {
     node: NodeRef,
     from: Point,
     to: Point,
     opacity: f32,
-    started: Option<f64>,
+    clock: IconClock,
 }
 #[derive(Clone)]
 struct VanishIcon {
     node: NodeRef,
     from: RectF,
     opacity: f32,
-    started: Option<f64>,
+    clock: IconClock,
 }
 const RETURN_DURATION_MS: f64 = 250.0;
 const VANISH_DURATION_MS: f64 = 200.0;
@@ -940,7 +961,7 @@ impl DragController {
             from,
             to,
             opacity,
-            started: None,
+            clock: IconClock::default(),
         });
         self.repaint_requested.emit(());
     }
@@ -970,7 +991,7 @@ impl DragController {
             node,
             from,
             opacity,
-            started: None,
+            clock: IconClock::default(),
         });
         self.repaint_requested.emit(());
     }
@@ -990,12 +1011,9 @@ impl DragController {
         if self.is_returning() {
             let state = {
                 let mut icon = self.return_icon.borrow_mut();
-                icon.as_mut().map(|icon| {
-                    let started = *icon.started.get_or_insert(frame_time_ms);
-                    (
-                        icon.clone(),
-                        ((frame_time_ms - started) / RETURN_DURATION_MS).clamp(0., 1.),
-                    )
+                icon.as_mut().and_then(|icon| {
+                    let t = icon.clock.progress(frame_time_ms, RETURN_DURATION_MS)?;
+                    Some((icon.clone(), t))
                 })
             };
             if let Some((icon, t)) = state {
@@ -1023,12 +1041,9 @@ impl DragController {
         }
         let state = {
             let mut icon = self.vanish_icon.borrow_mut();
-            icon.as_mut().map(|icon| {
-                let started = *icon.started.get_or_insert(frame_time_ms);
-                (
-                    icon.clone(),
-                    ((frame_time_ms - started) / VANISH_DURATION_MS).clamp(0., 1.),
-                )
+            icon.as_mut().and_then(|icon| {
+                let t = icon.clock.progress(frame_time_ms, VANISH_DURATION_MS)?;
+                Some((icon.clone(), t))
             })
         };
         if let Some((icon, t)) = state {
