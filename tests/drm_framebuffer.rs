@@ -3788,17 +3788,77 @@ fn output_driver_skip_and_compositor_change_only_report_drawn_frames() {
 fn output_driver_no_vblank_switches_only_on_original_capability() {
     for marks in [false, true] {
         let mut f = OutputFixture::new(true, marks);
+        let first = f.feedback();
         f.enable();
         f.now.set(10 * MILLISECOND);
         f.flip(1, 0);
+        let result = first.borrow();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].valid(), marks);
+        assert_eq!(
+            result[0].flags,
+            if marks {
+                PresentationResult::HW_CLOCK
+                    | PresentationResult::HW_COMPLETION
+                    | PresentationResult::VSYNC
+            } else {
+                0
+            }
+        );
+        assert_eq!(f.driver.frames().scanout_frame(), Some(1));
+        assert!(f.driver.events.contains(&OutputFrameEvent::ImagePresented {
+            frame: 1,
+            monotonic_ns: marks.then_some(10_000_000),
+        }));
+        assert_eq!(f.driver.pacing_rate(), 100.);
+        let second = f.feedback();
         f.request();
         f.draw_due();
         f.now
             .set(f.driver.scheduler().frame_time() + 10 * MILLISECOND);
         f.flip(2, 0);
+        assert_eq!(second.borrow().len(), 1);
+        assert_eq!(second.borrow()[0].valid(), marks);
+        assert_eq!(f.driver.frames().scanout_frame(), Some(2));
         assert_eq!(f.driver.pacing_rate(), if marks { 100. } else { 60. });
     }
 }
+
+#[test]
+fn output_driver_vblank_sequence_zero_requires_measured_wrap() {
+    for (previous, future, wraps) in [
+        (u32::MAX - 1, false, true),
+        (u32::MAX - 1, true, false),
+        (37, false, false),
+    ] {
+        let mut f = OutputFixture::new(true, false);
+        let before = f.feedback();
+        f.enable();
+        f.now.set(10 * MILLISECOND);
+        let token = f.driver.token_for_frame(1).unwrap();
+        f.send_with_stamp(token, previous, (10 + i64::from(future)) * MILLISECOND);
+        assert_eq!(before.borrow()[0].valid(), !future);
+        let after = f.feedback();
+        f.request();
+        f.draw_due();
+        f.now
+            .set(f.driver.scheduler().frame_time() + 20 * MILLISECOND);
+        f.flip(2, 0);
+        let result = after.borrow();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].valid(), wraps);
+        if wraps {
+            assert_eq!(result[0].sequence, u64::from(u32::MAX) + 1);
+        }
+        assert_eq!(f.driver.frames().scanout_frame(), Some(2));
+        assert!(f.driver.events.contains(&OutputFrameEvent::ImagePresented {
+            frame: 2,
+            monotonic_ns: wraps.then_some(f.now.get() as u64),
+        }));
+        assert_eq!(f.driver.pacing_rate(), 100.);
+    }
+}
+
 #[test]
 fn output_driver_disable_discards_queued_and_keeps_scanout_if_session_inactive() {
     let mut f = OutputFixture::new(false, true);

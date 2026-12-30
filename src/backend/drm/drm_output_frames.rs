@@ -1008,8 +1008,18 @@ impl DrmOutputFrames {
             self.scheduler.set_period(frame_period(self.pacing_rate()));
             self.sync_adaptive_queue_depth();
         }
+        // The kernel's fake vblank event also supplies monotonic time with
+        // sequence zero. Only a known mark-refresh driver or a wrap from
+        // this route's previously measured counter can qualify that zero.
+        let refresh_sequence = self.flip_times_mark_refresh
+            || event.sequence != 0
+            || previous.is_some_and(|p| {
+                p.proves_refresh
+                    && p.sequence != 0
+                    && event.sequence.wrapping_sub(p.sequence) < 0x8000_0000
+            });
         let last_stamp = previous.and_then(|p| p.timestamp);
-        let stamp = if self.monotonic && !self.unsynced {
+        let stamp = if self.monotonic && !self.unsynced && refresh_sequence {
             PresentationTimestamp::from_drm(
                 event.seconds,
                 event.microseconds,
@@ -1022,8 +1032,7 @@ impl DrmOutputFrames {
         };
         // A bad sample revokes VRR evidence, but must not erase the last
         // valid time and allow a repeated/backwards stamp through next time.
-        let proves_refresh =
-            stamp.is_some() && (self.flip_times_mark_refresh || event.sequence != 0);
+        let proves_refresh = stamp.is_some();
         self.last_flip_clock = Some(FlipClockObservation {
             topology_epoch: gate.topology_epoch,
             clock_epoch: self.vrr_clock_epoch,
