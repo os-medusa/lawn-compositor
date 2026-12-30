@@ -14,6 +14,7 @@ use super::{
     frame_plan::{FrameDemand, FramePlan, PresentRoute},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
     presentation_tracker::{PresentationCommitState, PresentationTimestamp},
+    primary_damage::QualifiedPrimaryDamage,
     scanout_controller::{PlaneContent, ScanoutController},
     scene_output_host::{
         CompositedTarget, FrameReadiness, NativeFrameRenderer, PreparedCompositedTarget,
@@ -280,6 +281,7 @@ pub struct OutputStatistics {
     pub unique_completions: u64,
     pub direct_scanout_frames: u64,
     pub overlay_frames: u64,
+    pub damage_clips_accepted: u64,
     pub plane_test_failures: u64,
     pub scanout_import_failures: u64,
     pub hardware_cursor: bool,
@@ -742,6 +744,7 @@ impl DrmOutputFrames {
             unique_completions: self.completions,
             direct_scanout_frames: c.direct_scanout_frames,
             overlay_frames: c.overlay_frames,
+            damage_clips_accepted: self.controller.damage_clips_accepted(),
             plane_test_failures: self.controller.test_failures(),
             scanout_import_failures: self.controller.import_failures(),
             hardware_cursor: self.cursor.is_some(),
@@ -822,6 +825,10 @@ impl DrmOutputFrames {
             c.adaptive_upshifts,
         );
         line.push_str(&self.scheduler.timing_stats_suffix());
+        line.push_str(&format!(
+            " damage-clips-accepted {}",
+            c.damage_clips_accepted
+        ));
         line
     }
     pub(crate) fn note_demand_probes(&mut self, probes: u64, suppressed: u64, conservative: u64) {
@@ -1706,6 +1713,25 @@ impl DrmOutputFrames {
             self.reconcile_vrr_admission();
             return None;
         }
+        let damage = if !modeset
+            && optional_topology.is_none()
+            && self.route_proof == RouteProof::Configured
+            && !self.recovering_flip
+            && !self.secure_scanout
+            && !self.hdr_active()
+            && !self.clear_inherited_hdr
+            && self.color_transform.is_identity()
+            && self.known_refresh_mode() == Some(RefreshMode::Fixed)
+            && !self.force_frame
+            && !self.retry_full_repaint
+            && transition.is_none()
+        {
+            self.frames.observed_current_planes().and_then(|previous| {
+                QualifiedPrimaryDamage::qualify(previous, planes, self.controller.mode_size())
+            })
+        } else {
+            None
+        };
         let refresh = if modeset && optional_topology.is_some() && self.refresh_drained() {
             transition
         } else {
@@ -1760,6 +1786,7 @@ impl DrmOutputFrames {
                     self.secure_scanout,
                     self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
                     refresh,
+                    damage.as_ref(),
                     self.now.as_ref(),
                     || alive() && (refresh != Some(RefreshMode::Variable) || variable_allowed()),
                 );
@@ -1788,6 +1815,7 @@ impl DrmOutputFrames {
                     None,
                     self.secure_scanout,
                     self.hdr_metadata.or(self.clear_inherited_hdr.then_some(0)),
+                    None,
                     None,
                     self.now.as_ref(),
                     alive,
@@ -2374,7 +2402,7 @@ impl DrmOutputFrames {
         if let Some(observed) = self.frames.pending_draw_observation(frame) {
             self.scheduler.drawn_observed(frame, observed);
         }
-        if self.frames.advance_scanout(frame) {
+        if self.frames.advance_observed_scanout(frame) {
             self.commit_queued();
         }
         self.sync_refresh_clock_authority();

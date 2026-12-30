@@ -3916,6 +3916,7 @@ fn output_statistics_distinguish_accepted_queue_kms_and_unique_events() {
     assert!(line.contains("queued-accepted 1"));
     assert!(line.contains("pending-limit 2 pending-high-water 2"));
     assert!(line.contains("plan-scene-damage "));
+    assert!(line.ends_with(" damage-clips-accepted 0"));
 }
 #[test]
 fn output_driver_refused_queued_commit_retries_without_new_scene_damage() {

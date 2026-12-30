@@ -32,6 +32,7 @@ pub mod output_hdr_capability;
 pub mod page_flip_events;
 pub mod plane_assignment;
 pub mod presentation_tracker;
+pub mod primary_damage;
 pub mod renderer_bo;
 pub mod scanout_controller;
 pub mod scene_output_host;

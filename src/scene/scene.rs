@@ -12,7 +12,10 @@ use crate::render::{
     output_render_context::OutputRenderContext,
     renderer::{BackdropPass, Color, Renderer},
 };
-use lawn_toolkit::base::geometry::{Rect, Size};
+use lawn_toolkit::base::{
+    geometry::{Rect, Size},
+    region::Region,
+};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 /// Cloneable output damage owner, containing no scene nodes. The binding
@@ -20,7 +23,33 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 #[derive(Clone)]
 pub struct SceneDamageHandle(Rc<RefCell<BTreeMap<String, DamageTracker>>>);
 
+pub(crate) struct StagedDisplayDamage {
+    pub token: u64,
+    pub scope: u64,
+    pub presented: u64,
+    pub damage: Region,
+}
+
 impl SceneDamageHandle {
+    pub(crate) fn staged_display_damage(
+        &self,
+        output_id: &str,
+        scope: u64,
+        token: u64,
+    ) -> Option<StagedDisplayDamage> {
+        let trackers = self.0.try_borrow().ok()?;
+        let tracker = trackers.get(output_id)?;
+        if tracker.scope() != scope {
+            return None;
+        }
+        let (presented, damage) = tracker.staged_display_damage(token)?;
+        Some(StagedDisplayDamage {
+            token,
+            scope,
+            presented,
+            damage,
+        })
+    }
     pub fn same_owner(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
@@ -349,6 +378,7 @@ impl Scene {
                     context.scale,
                     context.transform,
                     regional_draw,
+                    sparse,
                 )
             };
             let scope = tracker.scope();

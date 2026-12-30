@@ -236,6 +236,7 @@ pub struct OutputFrames {
     queued: Option<SubmittedFrame>,
     presentations: PresentationTracker,
     last_presented_secure: bool,
+    observed_current: Option<u64>,
     route: Option<RouteKey>,
 }
 impl OutputFrames {
@@ -328,6 +329,14 @@ impl OutputFrames {
                 frame.secure && frame.planes.len() == 1 && !frame.planes[0].is_direct_scanout()
             })
     }
+    pub(super) fn observed_current_planes(&self) -> Option<&[PlaneContent]> {
+        let current = self.scanout.as_ref()?;
+        (self.observed_current == Some(current.frame)
+            && self.pending.is_none()
+            && self.queued.is_none()
+            && !current.secure)
+            .then(|| current.planes())
+    }
     pub fn retained_planes(&self) -> Option<&[PlaneContent]> {
         self.pending
             .as_ref()
@@ -356,6 +365,7 @@ impl OutputFrames {
         else {
             return false;
         };
+        self.observed_current = None;
         self.presentations.discontinuity();
         self.presentations
             .submitted(frame, retained.presentation.clone(), presentation);
@@ -368,6 +378,7 @@ impl OutputFrames {
         true
     }
     pub fn withdraw_secure(&mut self) {
+        self.observed_current = None;
         self.last_presented_secure = false;
         // Source invalidates every storage slot, not merely the current
         // presentation flag. A late flip from the previous secure phase
@@ -380,6 +391,7 @@ impl OutputFrames {
         }
     }
     pub fn abandon_frame(&mut self, frame: u64) {
+        self.observed_current = None;
         self.presentations.abandon_token(frame);
     }
     pub fn pending_drawn_time(&mut self, frame: u64) -> Option<i64> {
@@ -402,12 +414,21 @@ impl OutputFrames {
         {
             return false;
         }
+        self.observed_current = None;
         let pending = self.pending.take().expect("matching frame");
         let old = self.scanout.replace(pending);
         self.last_presented_secure = self.scanout.as_ref().unwrap().secure;
         if let Some(old) = old {
             old.retire(&self.scanout.as_ref().unwrap().release_fence);
         }
+        true
+    }
+    /// A normal matching KMS event, not a timeout or blocking recovery.
+    pub(super) fn advance_observed_scanout(&mut self, frame: u64) -> bool {
+        if !self.advance_scanout(frame) {
+            return false;
+        }
+        self.observed_current = Some(frame);
         true
     }
     pub fn complete_presentation(
@@ -433,12 +454,13 @@ impl OutputFrames {
         if !self.complete_presentation(frame, stamp, sequence, unsynced) {
             return false;
         }
-        self.advance_scanout(frame);
+        self.advance_observed_scanout(frame);
         true
     }
     /// Call after successfully disabling/replacing the route; inactive VT
     /// and failed disable keep scanout/pending references.
     pub fn release_scanout_buffers(&mut self) {
+        self.observed_current = None;
         drop(self.queued.take());
         if let Some(frame) = self.pending.take() {
             frame.retire(&SyncFence::default());
@@ -452,9 +474,11 @@ impl OutputFrames {
     /// orphaned planes. Only confirmed CRTC disable/removal drains the
     /// cross-owner quarantine on that physical route.
     pub(crate) fn confirm_route_dark(&mut self) {
+        self.observed_current = None;
         retire_quarantined(self.route);
     }
     pub fn abandon_presentation(&mut self) {
+        self.observed_current = None;
         self.presentations.abandon();
     }
 }
@@ -474,6 +498,44 @@ mod tests {
         fn drop(&mut self) {
             self.0.set(self.0.get() + 1);
         }
+    }
+
+    #[test]
+    fn damage_base_is_only_the_observed_current_normal_frame() {
+        let mut frames = OutputFrames::for_route(ScanoutDeviceId::new(), 7);
+        let frame = |id| {
+            SubmittedFrame::accepted(
+                id,
+                vec![PlaneContent {
+                    plane_id: 1,
+                    framebuffer_id: id as u32,
+                    ..Default::default()
+                }],
+                PresentationSubmission::default(),
+                None,
+                false,
+            )
+        };
+        frames.modeset_committed(frame(1), fixed_presentation());
+        assert!(frames.observed_current_planes().is_none());
+        frames.committed(frame(2), SyncFence::default(), fixed_presentation());
+        assert!(frames.advance_scanout(2)); // lost-flip recovery, not observed
+        assert!(frames.observed_current_planes().is_none());
+        frames.committed(frame(3), SyncFence::default(), fixed_presentation());
+        assert!(frames.observed_current_planes().is_none());
+        assert!(!frames.advance_observed_scanout(2));
+        assert!(frames.advance_observed_scanout(3));
+        assert_eq!(
+            frames.observed_current_planes().unwrap()[0].framebuffer_id,
+            3
+        );
+        frames.queue(frame(4));
+        assert!(frames.observed_current_planes().is_none());
+        frames.discard_queued();
+        assert!(frames.observed_current_planes().is_some());
+        frames.withdraw_secure();
+        assert!(frames.observed_current_planes().is_none());
+        frames.release_scanout_buffers();
     }
 
     #[test]

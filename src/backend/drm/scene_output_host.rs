@@ -615,6 +615,7 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                     !req.secure_scanout && !auth_ui_required && capture_idle,
                     &self.scene,
                 );
+                let damage_scene_epoch = Node::mutations();
                 binding.render_scene(&self.scene, &mut *renderer);
                 if auth_ui_required && !renderer.state().auth_ui_painted {
                     // A complete credential panel must actually have
@@ -640,6 +641,31 @@ impl<R: NativeFrameRenderer> SceneOutputDrawHost<R> {
                 }
                 let acquired = finished.buffer?;
                 let mut primary = acquired.primary;
+                let damage = primary.primary_damage.take();
+                // Native swap metadata alone describes EGL's changed pixels,
+                // not the previous actually displayed KMS plane. Bind it to
+                // an exact scene-ledger token only for ordinary local primary
+                // composition. The OutputFrames owner checks its base again.
+                if planes.len() <= 1
+                    && !req.modeset
+                    && !req.retry
+                    && !req.secure_scanout
+                    && !req.force_full_repaint
+                    && !auth_ui_required
+                    && capture_idle
+                    && producer_idle
+                    && !color.hdr_active
+                    && !color.experimental_hdr_enabled
+                    && model.color_description == Default::default()
+                    && tint.is_identity()
+                    && Node::mutations() == damage_scene_epoch
+                    && let Some(damage) = damage
+                {
+                    let context = renderer.state().output_context();
+                    if let Some(proof) = binding.staged_display_damage(context) {
+                        primary.primary_damage = damage.certify(proof, context);
+                    }
+                }
                 if let Some(previous) = planes.first() {
                     primary.plane_id = previous.plane_id;
                 }

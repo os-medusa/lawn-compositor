@@ -180,6 +180,7 @@ enum FrameOutcome {
 struct DamageDebt {
     damage: Region,
     outcome: FrameOutcome,
+    local_paint: bool,
 }
 
 /// Output-local display debt is independent of the scene observation history
@@ -205,15 +206,19 @@ impl DisplayDamageLedger {
                 .is_none_or(|entry| entry.outcome == FrameOutcome::Staged)
     }
 
-    fn stage(&mut self, token: u64, damage: Region) -> bool {
+    fn stage(&mut self, token: u64, damage: Region, local_paint: bool) -> bool {
         if !self.can_stage(token) {
             return false;
         }
-        let entry = self.frames.entry(token).or_default();
+        let entry = self.frames.entry(token).or_insert_with(|| DamageDebt {
+            local_paint,
+            ..Default::default()
+        });
         if entry.outcome != FrameOutcome::Staged {
             return false;
         }
         entry.damage += damage;
+        entry.local_paint &= local_paint;
         true
     }
 
@@ -265,15 +270,16 @@ impl DisplayDamageLedger {
             .map(|(&serial, _)| serial)
             .collect();
         let mut debt = Region::default();
+        let mut local_paint = true;
         for serial in old {
             if let Some(entry) = self.frames.remove(&serial) {
                 debt += entry.damage;
+                local_paint &= entry.local_paint;
             }
         }
-        self.frames
-            .get_mut(&newest)
-            .expect("newest retained")
-            .damage += debt;
+        let newest = self.frames.get_mut(&newest).expect("newest retained");
+        newest.damage += debt;
+        newest.local_paint &= local_paint;
         true
     }
 
@@ -422,7 +428,7 @@ impl DamageTracker {
         scale: f64,
         transform: u32,
     ) -> Region {
-        self.stage_output_for_draw(token, root, viewport, scale, transform, None)
+        self.stage_output_for_draw(token, root, viewport, scale, transform, None, false)
             .0
     }
     pub(super) fn stage_output_for_draw(
@@ -433,6 +439,7 @@ impl DamageTracker {
         scale: f64,
         transform: u32,
         regional_draw: Option<&dyn Renderer>,
+        local_paint: bool,
     ) -> (Region, Vec<BodyCoverage>) {
         if !self.display_damage.can_stage(token) {
             // Stale or already accepted token; never damage a new frame's
@@ -442,7 +449,9 @@ impl DamageTracker {
         let old_debt = self.display_damage.debt_through(token);
         let (changed, body_coverage) =
             self.update_for_draw(root, viewport, scale, transform, None, regional_draw);
-        let staged = self.display_damage.stage(token, changed);
+        let staged =
+            self.display_damage
+                .stage(token, changed, local_paint && self.blurs.is_empty());
         debug_assert!(staged);
         // A failed attempt may not have actually updated retained blur
         // textures. Re-read every sampled area touched by unpaid older debt.
@@ -457,6 +466,29 @@ impl DamageTracker {
                 .intersected(&Region::from(viewport.rect())),
             body_coverage,
         )
+    }
+
+    pub(super) fn staged_display_damage(&self, token: u64) -> Option<(u64, Region)> {
+        // Until physical backdrop read-set qualification is complete, don't
+        // add partial scanout hints for an output with cross-pixel effects.
+        if self
+            .display_damage
+            .frames
+            .range(..=token)
+            .any(|(_, entry)| !entry.local_paint)
+        {
+            return None;
+        }
+        self.display_damage
+            .frames
+            .get(&token)
+            .filter(|entry| entry.outcome == FrameOutcome::Staged)?;
+        Some((
+            self.display_damage.presented,
+            self.display_damage
+                .debt_through(token)
+                .intersected(&Region::from(self.viewport)),
+        ))
     }
 
     pub(crate) fn accept_output(&mut self, token: u64) -> bool {

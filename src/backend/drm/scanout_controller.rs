@@ -20,6 +20,7 @@ use super::{
     drm_plane::DrmPlane,
     drm_properties::{DrmHdrProperties, DrmPropertyMap, DrmVrrProperties},
     plane_assignment::{PlaneRequest, assign_planes},
+    primary_damage::{PrimaryDamage, QualifiedPrimaryDamage},
 };
 use crate::{
     compositor::surface::SurfaceBuffer,
@@ -42,7 +43,7 @@ use drm_ffi::{
     DRM_MODE_ROTATE_0, DRM_PLANE_TYPE_CURSOR, DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY,
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 /// A validated candidate can survive compositor callbacks before submission.
 /// Retain the client's storage, not just its Rust object/fds; snapshot feedback
@@ -102,6 +103,7 @@ pub struct PlaneContent {
     pub node: Option<NodeRef>,
     /// Opaque owner, shared by copies of this validated plan.
     pub reservation: Option<Rc<PlaneReservation>>,
+    pub primary_damage: Option<PrimaryDamage>,
 }
 impl PlaneContent {
     pub fn prepared_presentation(&self) -> Option<Rc<PresentationContent>> {
@@ -177,6 +179,8 @@ pub struct ScanoutController {
     color: ColorPipeline,
     color_pending: bool,
     color_rejected: bool,
+    damage_clips_rejected: bool,
+    damage_clips_accepted: u64,
     test_failures: u64,
     import_failures: u64,
 }
@@ -208,6 +212,8 @@ impl ScanoutController {
             color: ColorPipeline::default(),
             color_pending: false,
             color_rejected: false,
+            damage_clips_rejected: false,
+            damage_clips_accepted: 0,
             test_failures: 0,
             import_failures: 0,
         }
@@ -253,6 +259,12 @@ impl ScanoutController {
     }
     pub(super) fn crtc_id(&self) -> u32 {
         self.config.crtc_id
+    }
+    pub(super) fn mode_size(&self) -> Size {
+        self.config.mode_size
+    }
+    pub(super) fn damage_clips_accepted(&self) -> u64 {
+        self.damage_clips_accepted
     }
     pub fn has_primary_plane(&self) -> bool {
         self.primary_plane.is_some()
@@ -304,6 +316,7 @@ impl ScanoutController {
             buffer: Some(candidate.buffer.clone()),
             node: Some(candidate.node.clone()),
             reservation: Some(Rc::new(reservation)),
+            primary_damage: None,
         })
     }
     /// Validate only; if no native assignment succeeds, return the exact
@@ -402,6 +415,7 @@ impl ScanoutController {
         plane: &DrmPlane,
         content: &PlaneContent,
         off: bool,
+        damage_blob: u32,
     ) {
         let props = &plane.properties;
         let fixed16 = |v: i32| (v as u64) << 16;
@@ -419,6 +433,13 @@ impl ScanoutController {
         ] {
             request.add(plane.id, props.id(name), if off { 0 } else { value });
         }
+        // Damage is relative to the preceding plane update, not sticky
+        // framebuffer state. Every alternate/modeset/disable path clears it.
+        request.add(
+            plane.id,
+            props.id("FB_DAMAGE_CLIPS"),
+            u64::from(if off { 0 } else { damage_blob }),
+        );
         if !off {
             request.add(plane.id, props.id("rotation"), u64::from(DRM_MODE_ROTATE_0));
             if content.acquire_fence_fd() >= 0 {
@@ -526,6 +547,7 @@ impl ScanoutController {
             secure,
             hdr_metadata,
             None,
+            None,
         )
         .expect("fixed mode request needs no optional VRR capability")
     }
@@ -545,6 +567,7 @@ impl ScanoutController {
         secure: bool,
         hdr_metadata: Option<u32>,
         refresh: Option<RefreshMode>,
+        damage_blob: Option<(u32, u32)>,
     ) -> Option<AtomicRequest> {
         let refresh = refresh.or(modeset.then_some(RefreshMode::Fixed));
         if refresh == Some(RefreshMode::Variable)
@@ -617,7 +640,10 @@ impl ScanoutController {
         let mut used = Vec::new();
         for c in contents {
             if let Some(plane) = self.plane_by_id(c.plane_id) {
-                self.add_plane_properties(&mut request, plane, c, off);
+                let clip = damage_blob
+                    .filter(|(id, _)| *id == c.plane_id)
+                    .map_or(0, |(_, blob)| blob);
+                self.add_plane_properties(&mut request, plane, c, off, clip);
                 used.push(plane.id);
             }
         }
@@ -639,7 +665,7 @@ impl ScanoutController {
                 continue;
             }
             if let Some(plane) = self.plane_by_id(id) {
-                self.add_plane_properties(&mut request, plane, &PlaneContent::default(), true);
+                self.add_plane_properties(&mut request, plane, &PlaneContent::default(), true, 0);
             }
         }
         Some(request)
@@ -666,6 +692,7 @@ impl ScanoutController {
             secure,
             hdr_metadata,
             None,
+            None,
             &monotonic_now,
             || true,
         )
@@ -675,7 +702,7 @@ impl ScanoutController {
     /// One atomic request and its exact event cookie. An explicit refresh
     /// transition is tested with the very same plane/mode request; validate
     /// the shared policy again after TEST_ONLY and before the real ioctl.
-    pub(crate) fn commit_for_refresh(
+    pub(super) fn commit_for_refresh(
         &mut self,
         planes: &[PlaneContent],
         modeset: bool,
@@ -685,6 +712,7 @@ impl ScanoutController {
         secure: bool,
         hdr_metadata: Option<u32>,
         refresh: Option<RefreshMode>,
+        damage: Option<&QualifiedPrimaryDamage>,
         clock: &dyn Fn() -> Time,
         valid: impl Fn() -> bool,
     ) -> Option<Time> {
@@ -719,7 +747,35 @@ impl ScanoutController {
         let fence_property = self.config.crtc_properties.id("OUT_FENCE_PTR");
         let out_fence = (release_fence.is_some() && fence_property != 0)
             .then_some((self.config.crtc_id, fence_property));
-        let attempt = |controller: &Self| {
+        let damage_blob = damage
+            .filter(|hint| {
+                !modeset
+                    && !secure
+                    && hdr_metadata.is_none()
+                    && refresh.is_none()
+                    && !self.color_pending
+                    && self.color.transform.is_identity()
+                    && !self.damage_clips_rejected
+                    && self.primary_plane == Some(hint.plane)
+                    && self.active_planes == [hint.plane]
+                    && planes.len() == 1
+                    && planes[0].plane_id == hint.plane
+                    && !planes[0].is_direct_scanout()
+                    && self
+                        .plane_by_id(hint.plane)
+                        .is_some_and(|plane| plane.properties.id("FB_DAMAGE_CLIPS") != 0)
+                    && valid()
+            })
+            .and_then(|hint| {
+                self.importer
+                    .create_property_blob(&mut hint.bytes.clone())
+                    .map(|blob| (hint.plane, blob))
+            });
+        let clip = damage_blob
+            .as_ref()
+            .map(|(plane, blob)| (*plane, blob.id()));
+        let hinted_issue = Cell::new(false);
+        let attempt = |controller: &Self, clip: Option<(u32, u32)>| {
             if !valid() {
                 return None;
             }
@@ -731,6 +787,7 @@ impl ScanoutController {
                 secure,
                 hdr_metadata,
                 refresh,
+                clip,
             )?;
             if modeset
                 && (hdr_metadata.is_some() || refresh.is_some())
@@ -743,11 +800,24 @@ impl ScanoutController {
             if !valid() {
                 return None;
             }
+            if clip.is_some() {
+                hinted_issue.set(true);
+            }
             controller.importer.commit_atomic(
                 AtomicCommitRequest::new(&request, flags, token, out_fence).with_clock(clock),
             )
         };
-        let accepted = if let Some(receipt) = attempt(self) {
+        let accepted = if let Some(receipt) = attempt(self, clip) {
+            if clip.is_some() {
+                self.damage_clips_accepted = self.damage_clips_accepted.saturating_add(1);
+            }
+            receipt
+        } else if clip.is_some() && hinted_issue.get() {
+            // A hint is optional. Retry the *same prepared planes, existing
+            // acquire fences and event cookie* once with a full update. Only
+            // an accepted full retry disables hints on this controller.
+            let receipt = attempt(self, None)?;
+            self.damage_clips_rejected = true;
             receipt
         } else {
             if refresh == Some(RefreshMode::Variable)
@@ -762,7 +832,7 @@ impl ScanoutController {
             // that retry succeeds. A failed retry retains the current tint.
             let color = std::mem::take(&mut self.color);
             let pending = std::mem::replace(&mut self.color_pending, true);
-            let Some(receipt) = attempt(self) else {
+            let Some(receipt) = attempt(self, None) else {
                 self.color = color;
                 self.color_pending = pending;
                 return None;
@@ -771,6 +841,7 @@ impl ScanoutController {
             self.color_rejected = true;
             receipt
         };
+        drop(damage_blob);
         self.color_pending = false;
         if let Some(target) = release_fence {
             if accepted.fence.is_valid() {

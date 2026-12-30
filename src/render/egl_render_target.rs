@@ -13,7 +13,9 @@ use super::{
 use crate::backend::drm::{
     composited_buffer::{CompositedBuffer, CompositedTransferState},
     drm_framebuffer::DrmFramebufferImporter,
+    drm_multi_device_planner::CrossGpuTransfer,
     gbm_surface::DrmGbmSurface,
+    primary_damage::PrimaryDamage,
 };
 use khronos_egl as egl;
 use lawn_toolkit::base::{
@@ -45,6 +47,7 @@ struct TargetDamage {
     history: BufferDamageHistory,
     context: OutputRenderContext,
     valid: bool,
+    damage_domain: Rc<()>,
 }
 fn damage_rect(rect: Rect, size: Size) -> [i32; 4] {
     [
@@ -77,6 +80,17 @@ impl TargetDamage {
     fn invalidate(&mut self) {
         self.history.reset();
         self.valid = false;
+        self.damage_domain = Rc::new(());
+    }
+    fn present_damage(&self, framebuffer: u32) -> Option<PrimaryDamage> {
+        (self.valid && self.prepared && self.context.frame != 0).then(|| {
+            PrimaryDamage::from_swap(
+                self.damage_domain.clone(),
+                framebuffer,
+                self.context.clone(),
+                &self.frame_damage,
+            )
+        })
     }
     #[cfg(test)]
     fn prepare(
@@ -339,6 +353,12 @@ impl EglRenderTarget {
     pub fn invalidate(&mut self) {
         self.damage.invalidate();
     }
+    /// A real software-pbuffer swap can exercise the same changed-pixels
+    /// certificate against recording KMS. Not available to production code.
+    #[cfg(test)]
+    pub(crate) fn recording_present_damage(&self, framebuffer: u32) -> Option<PrimaryDamage> {
+        self.damage.present_damage(framebuffer)
+    }
 }
 
 /// Window EGL target backed by the actual GBM surface. The successful swap
@@ -348,6 +368,7 @@ pub struct EglGbmTarget<D: AsFd + 'static> {
     target: EglRenderTarget,
     gbm: Rc<DrmGbmSurface<D>>,
     swap_pending: bool,
+    damage_clips: bool,
 }
 impl<D: AsFd + 'static> EglGbmTarget<D> {
     pub fn create(context: &EglContext, gbm: Rc<DrmGbmSurface<D>>) -> Result<Self, EglError> {
@@ -358,6 +379,8 @@ impl<D: AsFd + 'static> EglGbmTarget<D> {
             target: EglRenderTarget::new(context, surface),
             gbm,
             swap_pending: false,
+            damage_clips: std::env::var_os("LAWN_FB_DAMAGE_CLIPS")
+                .is_some_and(|value| value == "1"),
         })
     }
     pub(super) fn make_current_for_probe(&self, context: &EglContext) -> bool {
@@ -447,7 +470,16 @@ impl<D: AsFd + 'static> SwappedGbmFrame<'_, D> {
                 .acquire_after_swap(importer, primary_plane, state, || self.context.finish())
         };
         self.target.swap_pending = false;
-        result
+        result.map(|mut buffer| {
+            if self.target.damage_clips && state.last_route() == Some(CrossGpuTransfer::Direct) {
+                buffer.primary.primary_damage = self
+                    .target
+                    .target
+                    .damage
+                    .present_damage(buffer.primary.framebuffer_id);
+            }
+            buffer
+        })
     }
 }
 impl<D: AsFd + 'static> Drop for SwappedGbmFrame<'_, D> {
@@ -492,6 +524,44 @@ mod tests {
     }
     fn presented(damage: &mut TargetDamage, state: &mut EglSwapState) {
         assert!(damage.swap(SIZE, state, None::<fn(&[i32]) -> bool>, || true));
+    }
+    #[test]
+    fn exported_native_damage_does_not_include_age_only_repair() {
+        use crate::scene::scene::StagedDisplayDamage;
+        let a = Rect::new(8, 9, 3, 4);
+        let b = Rect::new(20, 21, 5, 6);
+        let mut ctx = context();
+        let mut damage = TargetDamage::default();
+        let mut state = EglSwapState::default();
+        ctx.frame = 19;
+        prepared(&mut damage, a, &ctx, 1);
+        presented(&mut damage, &mut state);
+        ctx.frame = 20;
+        prepared(&mut damage, a, &ctx, 1);
+        presented(&mut damage, &mut state);
+        ctx.frame = 21;
+        assert_eq!(prepared(&mut damage, b, &ctx, 2), a.united(b));
+        presented(&mut damage, &mut state);
+        let proof = |rect| StagedDisplayDamage {
+            token: 21,
+            scope: 2,
+            presented: 20,
+            damage: Region::from(rect),
+        };
+        assert!(
+            damage
+                .present_damage(88)
+                .unwrap()
+                .certify(proof(b), &ctx)
+                .is_some()
+        );
+        assert!(
+            damage
+                .present_damage(88)
+                .unwrap()
+                .certify(proof(a.united(b)), &ctx)
+                .is_none()
+        );
     }
     #[test]
     fn repair_history_does_not_promote_old_buffer_damage_to_new_damage() {

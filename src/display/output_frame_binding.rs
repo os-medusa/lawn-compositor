@@ -16,7 +16,7 @@ use crate::{
         presentation::PresentationSubmission,
         renderer::{Renderer, TextureUploader},
     },
-    scene::scene::{Scene, SceneDamageHandle},
+    scene::scene::{Scene, SceneDamageHandle, StagedDisplayDamage},
     wayland::server_util::now_in_milliseconds,
 };
 use lawn_toolkit::base::signal::{Signal, Subscription};
@@ -552,6 +552,23 @@ impl OutputFrameBinding {
         let handle = self.ensure_scene_owner(scene, &context.output_id);
         scene.render(renderer);
         self.record_scene_stage(handle, &context.output_id, context.frame);
+    }
+
+    pub(crate) fn staged_display_damage(
+        &self,
+        context: &OutputRenderContext,
+    ) -> Option<StagedDisplayDamage> {
+        if !self.owns_frame_token(context.frame) {
+            return None;
+        }
+        let frames = self.scene_frames.try_borrow().ok()?;
+        let staged = frames.get(&context.frame)?;
+        if staged.output_id != context.output_id {
+            return None;
+        }
+        staged
+            .handle
+            .staged_display_damage(&staged.output_id, staged.scope, context.frame)
     }
 
     /// Explicit direct-scanout counterpart to render_scene. Called before the
