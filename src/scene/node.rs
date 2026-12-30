@@ -528,6 +528,37 @@ impl NodeView {
             && !behavior.paints_when_hidden()
             && self.children().is_empty()
     }
+    fn ordinary_geometry(&self, behavior: &dyn NodeBehavior) -> bool {
+        !behavior.paints_subtree()
+            && !behavior.paints_when_hidden()
+            && !self.is_promoted_to_overlay()
+            && !self.is_excluded_from_capture()
+            && behavior
+                .downcast_ref::<WindowAnimation>()
+                .is_none_or(|animation| animation.style() == AnimationStyle::None)
+            && behavior
+                .downcast_ref::<SurfaceNode>()
+                .is_none_or(|surface| !surface.has_content_shape())
+    }
+
+    /// A clip may bound writes to the real output, not reads from a retained
+    /// intermediate or sibling-scene capture. Unknown effects keep full bounds.
+    pub(super) fn ordinary_rect_damage_tree(&self) -> bool {
+        let behavior = self.virtual_behavior();
+        if (!self.is_visible() && !behavior.paints_when_hidden())
+            || self.idle_render_leaf_with(behavior.as_ref())
+        {
+            return true;
+        }
+        self.ordinary_geometry(behavior.as_ref())
+            && behavior.honors_output_subtree_clips()
+            && behavior.sparse_repaint_safe()
+            && self
+                .children()
+                .iter()
+                .all(|child| child.with(Self::ordinary_rect_damage_tree).unwrap_or(false))
+    }
+
     pub(super) fn sparse_repaint_safe(&self, regional: &mut bool) -> bool {
         if !self.is_visible() && !self.paints_when_hidden() {
             return true;
@@ -548,16 +579,7 @@ impl NodeView {
             return false;
         }
         if *regional {
-            *regional = !behavior.paints_subtree()
-                && !behavior.paints_when_hidden()
-                && !self.is_promoted_to_overlay()
-                && !self.is_excluded_from_capture()
-                && behavior
-                    .downcast_ref::<WindowAnimation>()
-                    .is_none_or(|animation| animation.style() == AnimationStyle::None)
-                && behavior
-                    .downcast_ref::<SurfaceNode>()
-                    .is_none_or(|surface| !surface.has_content_shape());
+            *regional = self.ordinary_geometry(behavior.as_ref());
         }
         behavior.sparse_repaint_safe()
             && self.children().iter().all(|child| {
@@ -619,7 +641,7 @@ impl NodeView {
     pub fn render(&self, renderer: &mut dyn Renderer) {
         if let Some(clip) = self.overview_clip() {
             let viewport = renderer.state().output_context().logical_viewport;
-            if !viewport.is_empty() && !clip.intersects(viewport) {
+            if Self::clip_rejects_output(clip, viewport) {
                 return;
             }
             if viewport.is_empty() || !clip.contains_rect(viewport) {
@@ -747,6 +769,19 @@ impl NodeView {
     pub fn is_event_targeting_blocked(&self) -> bool {
         let state = self.inner.borrow();
         state.event_targeting_blocked || state.overview_input_blocked
+    }
+    /// Bound scene-space writes by an actual inherited clip, not the
+    /// parent's body geometry. This intersection is not an opacity proof.
+    pub(super) fn clipped_area(&self, inherited: Rect) -> Rect {
+        self.overview_clip()
+            .map_or(inherited, |clip| inherited.intersected(clip))
+    }
+    fn clip_rejects_output(clip: Rect, viewport: Rect) -> bool {
+        !viewport.is_empty() && !clip.intersects(viewport)
+    }
+    pub(super) fn skips_output_for_clip(&self, viewport: Rect) -> bool {
+        self.overview_clip()
+            .is_some_and(|clip| Self::clip_rejects_output(clip, viewport))
     }
     pub(crate) fn overview_clip(&self) -> Option<Rect> {
         self.inner.borrow().overview_clip

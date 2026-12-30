@@ -3,7 +3,7 @@
 
 //! Original scene root/size, per-output damage and draw traversal.
 use super::{
-    damage_tracker::DamageTracker,
+    damage_tracker::{DamageTracker, DamageViewport},
     node::{Node, NodeView},
     overlay_candidate::remove_occluded_presentation_in_viewport,
 };
@@ -94,12 +94,15 @@ impl Scene {
         self.background = color;
         self.root.notify_changed();
     }
-    pub fn viewport_for(&self, context: &OutputRenderContext) -> Rect {
+    fn damage_viewport(&self, context: &OutputRenderContext) -> DamageViewport {
         if context.logical_viewport.is_empty() {
-            self.root.geometry()
+            DamageViewport::Geometry(self.root.geometry())
         } else {
-            context.logical_viewport
+            DamageViewport::SceneOutput(context.logical_viewport)
         }
+    }
+    pub fn viewport_for(&self, context: &OutputRenderContext) -> Rect {
+        self.damage_viewport(context).rect()
     }
 
     pub fn requires_full_repaint(&self, viewport: Rect) -> bool {
@@ -154,7 +157,7 @@ impl Scene {
             .is_none_or(|tracker| {
                 tracker.output_has_damage(
                     &self.root,
-                    self.viewport_for(context),
+                    self.damage_viewport(context),
                     context.scale,
                     context.transform,
                 )
@@ -174,7 +177,7 @@ impl Scene {
         (tracker.scope() == scope).then(|| {
             tracker.output_has_damage(
                 &self.root,
-                self.viewport_for(context),
+                self.damage_viewport(context),
                 context.scale,
                 context.transform,
             )
@@ -195,7 +198,7 @@ impl Scene {
             .stage_output(
                 context.frame,
                 &self.root,
-                self.viewport_for(context),
+                self.damage_viewport(context),
                 context.scale,
                 context.transform,
             );
@@ -295,7 +298,7 @@ impl Scene {
         let ((damage, body_coverage), samples, scope, kept) = {
             let mut trackers = self.damage_trackers.borrow_mut();
             let tracker = trackers.entry(context.output_id.clone()).or_default();
-            let viewport = self.viewport_for(&context);
+            let viewport = self.damage_viewport(&context);
             let damage = if context.frame == 0 {
                 // Stand-alone renderer/tests have no display submission token.
                 tracker.update_for_draw(

@@ -517,6 +517,9 @@ impl Drop for RestoreSourceColor<'_> {
 }
 
 impl NodeBehavior for SurfaceNode {
+    fn honors_output_subtree_clips(&self) -> bool {
+        true // normal render_subtree traversal; effects need a separate proof
+    }
     fn sparse_repaint_safe(&self) -> bool {
         // Opaque-backdrop substitution can still enter the blur drawing
         // path although its dependency tracker reports no sampled pixels.

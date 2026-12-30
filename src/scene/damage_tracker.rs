@@ -21,7 +21,7 @@ use lawn_toolkit::base::{
     transform::AffineTransform,
 };
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -59,17 +59,39 @@ pub(super) struct BodyCoverage {
     pub bounds: Rect,
     pub uncovered: Region,
 }
+/// Only the normal scene-output traversal has the same viewport as the CPU
+/// clip in Node::render. Capture/snapshot callers supply geometry, not that
+/// proof, even when their Rect happens to equal a live output's viewport.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum DamageViewport {
+    Geometry(Rect),
+    SceneOutput(Rect),
+}
+impl DamageViewport {
+    pub(super) fn rect(self) -> Rect {
+        match self {
+            Self::Geometry(r) | Self::SceneOutput(r) => r,
+        }
+    }
+}
+
 struct Cached {
     mutations: u64,
     root: DamageId,
-    viewport: Rect,
+    viewport: DamageViewport,
     scale: f64,
     transform: u32,
     opaque_backdrop: bool,
     frame: Frame,
 }
 impl Cached {
-    fn matches(&self, root: &NodeView, viewport: Rect, scale: f64, transform: u32) -> bool {
+    fn matches(
+        &self,
+        root: &NodeView,
+        viewport: DamageViewport,
+        scale: f64,
+        transform: u32,
+    ) -> bool {
         self.mutations == Node::mutations()
             && self.root == root.damage_id()
             && self.viewport == viewport
@@ -295,13 +317,20 @@ impl DamageTracker {
         transform: u32,
         backdrop_changed: Option<&BackdropChanged<'_>>,
     ) -> Region {
-        self.update_for_draw(root, viewport, scale, transform, backdrop_changed, None)
-            .0
+        self.update_for_draw(
+            root,
+            DamageViewport::Geometry(viewport),
+            scale,
+            transform,
+            backdrop_changed,
+            None,
+        )
+        .0
     }
     pub(super) fn update_for_draw(
         &mut self,
         root: &NodeView,
-        viewport: Rect,
+        viewport: DamageViewport,
         scale: f64,
         transform: u32,
         backdrop_changed: Option<&BackdropChanged<'_>>,
@@ -321,7 +350,7 @@ impl DamageTracker {
             _ => self.collect(root, viewport, scale, transform, backdrop_changed, regional_draw),
         };
         self.history = frame.history;
-        self.viewport = viewport;
+        self.viewport = viewport.rect();
         self.scale = scale;
         self.transform = transform;
         self.blurs = frame.blurs;
@@ -329,11 +358,11 @@ impl DamageTracker {
     }
     /// Stage a composited frame or direct-scanout image. The returned region
     /// is what the image must cover, not what was observed only in this draw.
-    pub(crate) fn stage_output(
+    pub(super) fn stage_output(
         &mut self,
         token: u64,
         root: &NodeView,
-        viewport: Rect,
+        viewport: DamageViewport,
         scale: f64,
         transform: u32,
     ) -> Region {
@@ -344,7 +373,7 @@ impl DamageTracker {
         &mut self,
         token: u64,
         root: &NodeView,
-        viewport: Rect,
+        viewport: DamageViewport,
         scale: f64,
         transform: u32,
         regional_draw: Option<&dyn Renderer>,
@@ -352,7 +381,7 @@ impl DamageTracker {
         if !self.display_damage.can_stage(token) {
             // Stale or already accepted token; never damage a new frame's
             // credit. Conservative full redraw if a caller violates ordering.
-            return (Region::from(viewport), Vec::new());
+            return (Region::from(viewport.rect()), Vec::new());
         }
         let old_debt = self.display_damage.debt_through(token);
         let (changed, body_coverage) =
@@ -369,7 +398,7 @@ impl DamageTracker {
         (
             self.display_damage
                 .debt_through(token)
-                .intersected(&Region::from(viewport)),
+                .intersected(&Region::from(viewport.rect())),
             body_coverage,
         )
     }
@@ -386,18 +415,28 @@ impl DamageTracker {
         self.display_damage.discard(token)
     }
 
-    pub(crate) fn output_has_damage(
+    pub(super) fn output_has_damage(
         &self,
         root: &NodeView,
-        viewport: Rect,
+        viewport: DamageViewport,
         scale: f64,
         transform: u32,
     ) -> bool {
-        self.display_damage.has_uncovered_debt(viewport)
-            || self.has_damage(root, viewport, scale, transform)
+        self.display_damage.has_uncovered_debt(viewport.rect())
+            || self.has_damage_in(root, viewport, scale, transform)
     }
 
     pub fn has_damage(&self, root: &NodeView, viewport: Rect, scale: f64, transform: u32) -> bool {
+        self.has_damage_in(root, DamageViewport::Geometry(viewport), scale, transform)
+    }
+
+    fn has_damage_in(
+        &self,
+        root: &NodeView,
+        viewport: DamageViewport,
+        scale: f64,
+        transform: u32,
+    ) -> bool {
         let frame = self.collect(root, viewport, scale, transform, None, None);
         let damaged = !frame.damage.is_empty();
         *self.cached.borrow_mut() = Some(Cached {
@@ -440,13 +479,31 @@ impl DamageTracker {
     fn collect(
         &self,
         root: &NodeView,
-        viewport: Rect,
+        viewport: DamageViewport,
         scale: f64,
         transform: u32,
         backdrop_changed: Option<&BackdropChanged<'_>>,
         regional_draw: Option<&dyn Renderer>,
     ) -> Frame {
+        // A renderer-independent proof exists only where Node::render would
+        // not enter a subtree at all. A partial shader clip is NOT a tighter
+        // damage bound. Keep the original path when another pass might sample
+        // the subtree (backdrop, snapshot, fractional/rotated output, etc.).
+        let scene_output = matches!(viewport, DamageViewport::SceneOutput(_));
+        let viewport = viewport.rect();
+        let ordinary = OnceCell::new();
+        let can_skip = || {
+            *ordinary.get_or_init(|| {
+                scene_output
+                    && !self.root_is_viewport
+                    && scale == 1.0
+                    && transform == 0
+                    && !viewport.is_empty()
+                    && root.ordinary_rect_damage_tree()
+            })
+        };
         let mut collector = Collector {
+            can_skip: &can_skip,
             tracker: self,
             root: root.damage_id(),
             viewport,
@@ -479,6 +536,7 @@ fn grown(rect: Rect, by: i32) -> Rect {
 }
 
 struct Collector<'a> {
+    can_skip: &'a dyn Fn() -> bool,
     tracker: &'a DamageTracker,
     root: DamageId,
     viewport: Rect,
@@ -521,6 +579,15 @@ impl Collector<'_> {
 
     fn visit(&mut self, node: &NodeView, ancestor_changed: bool, redrawn: bool, hidden: bool) {
         if !node.is_visible() && !node.paints_when_hidden() {
+            return;
+        }
+        if node.damage_id() != self.root
+            && node.skips_output_for_clip(self.viewport)
+            && (self.can_skip)()
+        {
+            // The whole subtree inherits this CPU rejection. Its old entries
+            // remain in tracker.history until finish() damages them as removed.
+            // Do not remove display debt, backdrop reads or buffer-age repair.
             return;
         }
         let children = node.children();
@@ -881,3 +948,6 @@ fn expanded_content_damage(node: &NodeView, damage: &Region) -> Region {
     }
     result
 }
+
+#[cfg(test)]
+mod rect_clip_tests;

@@ -66,9 +66,7 @@ enum ContentSource {
     Sampled,
 }
 fn flatten(node: &NodeView, output: Rect, items: &mut Vec<SceneItem>, source: ContentSource) {
-    let output = node
-        .overview_clip()
-        .map_or(output, |clip| clip.intersected(output));
+    let output = node.clipped_area(output);
     if output.is_empty() {
         return;
     }
@@ -147,9 +145,7 @@ pub fn remove_occluded_presentation_in_viewport(
 // The original's WindowAnimation subtype is the only subtree that must
 // advance by drawing even when covered by a fullscreen client buffer.
 fn has_animation(node: &NodeView, viewport: Rect) -> bool {
-    let viewport = node
-        .overview_clip()
-        .map_or(viewport, |clip| clip.intersected(viewport));
+    let viewport = node.clipped_area(viewport);
     if viewport.is_empty() {
         return false;
     }

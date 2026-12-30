@@ -174,6 +174,9 @@ impl WallpaperNode {
     }
 }
 impl NodeBehavior for WallpaperNode {
+    fn honors_output_subtree_clips(&self) -> bool {
+        true // normal render_subtree traversal; effects need a separate proof
+    }
     fn sparse_repaint_safe(&self) -> bool {
         true
     }

@@ -46,6 +46,13 @@ pub trait NodeBehavior: Downcast {
     fn sparse_repaint_safe(&self) -> bool {
         false
     }
+    /// The normal output pass reaches descendants only through their own
+    /// NodeView::render entry points, in the same output context. No saved
+    /// image, replay or direct child/sibling body paint may bypass a clip.
+    /// This is independent of sparse_repaint_safe's local-pixel proof.
+    fn honors_output_subtree_clips(&self) -> bool {
+        false
+    }
     /// Opt in only when the actual render entry point immediately returns:
     /// no pixels, subtree sampling, animation advance or frame callback.
     /// This is a current-state paint fact, not a visibility/capture grant.
@@ -97,6 +104,9 @@ impl_downcast!(NodeBehavior);
 
 pub(super) struct PlainNode;
 impl NodeBehavior for PlainNode {
+    fn honors_output_subtree_clips(&self) -> bool {
+        true // default render / render_subtree traversal
+    }
     fn sparse_repaint_safe(&self) -> bool {
         true
     }
@@ -130,6 +140,9 @@ impl ColorNode {
     }
 }
 impl NodeBehavior for ColorNode {
+    fn honors_output_subtree_clips(&self) -> bool {
+        true // default render / render_subtree traversal
+    }
     fn sparse_repaint_safe(&self) -> bool {
         true
     }
@@ -208,6 +221,9 @@ impl TextureNode {
     }
 }
 impl NodeBehavior for TextureNode {
+    fn honors_output_subtree_clips(&self) -> bool {
+        true // default render / render_subtree traversal
+    }
     fn sparse_repaint_safe(&self) -> bool {
         true
     }
