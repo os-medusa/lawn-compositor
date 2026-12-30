@@ -28,7 +28,9 @@ use lawn_toolkit::base::{
     signal::Signal,
 };
 use lawn_toolkit::ui::path::Path;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::rc::{Rc, Weak};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -130,6 +132,37 @@ enum Request {
     Cached,
 }
 
+// Four MiB of *live inline queue entries* per connection on this build.
+// This is not a byte quota on cached callbacks, buffers, role payloads, or
+// spare VecDeque capacity. A completed commit does not consume a slot.
+pub(crate) const DEFAULT_CLIENT_CU_LIMIT: NonZeroUsize =
+    NonZeroUsize::new((4 * 1024 * 1024) / size_of::<HeldCommit>()).unwrap();
+
+#[derive(Default)]
+pub(crate) struct NativeCuBudget {
+    used: Cell<usize>,
+}
+
+impl NativeCuBudget {
+    pub(crate) fn reserve(self: &Rc<Self>, limit: NonZeroUsize) -> Option<NativeCuSlot> {
+        let used = self.used.get();
+        if used >= limit.get() {
+            return None;
+        }
+        self.used.set(used + 1);
+        Some(NativeCuSlot(self.clone()))
+    }
+}
+
+// Non-cloneable: reservation follows the queue entry through collecting,
+// caching, publication, cancellation and teardown (even after disconnect).
+pub(crate) struct NativeCuSlot(Rc<NativeCuBudget>);
+impl Drop for NativeCuSlot {
+    fn drop(&mut self) {
+        self.0.used.set(self.0.used.get() - 1);
+    }
+}
+
 struct HeldCommit {
     sequence: u64,
     kind: CuKind,
@@ -140,6 +173,8 @@ struct HeldCommit {
     children: Vec<CuId>,
     layout: Vec<CapturedPlacement>,
     request: Request,
+    // Drop after request cancellation and its release callbacks.
+    _native_slot: Option<NativeCuSlot>,
 }
 
 impl HeldCommit {
@@ -1921,6 +1956,14 @@ impl SurfaceHierarchy {
     }
 
     pub fn commit(&mut self, id: SurfaceId) {
+        self.commit_with_slot(id, None)
+    }
+
+    pub(crate) fn commit_admitted(&mut self, id: SurfaceId, slot: NativeCuSlot) {
+        self.commit_with_slot(id, Some(slot))
+    }
+
+    fn commit_with_slot(&mut self, id: SurfaceId, slot: Option<NativeCuSlot>) {
         let Some(s) = self.surfaces.get_mut(&id) else {
             return;
         };
@@ -1959,6 +2002,9 @@ impl SurfaceHierarchy {
                 children,
                 layout,
                 request: Request::CollectingRoleState,
+                // The outer request owns the reservation while callbacks run:
+                // they can synchronously destroy this entry during collection.
+                _native_slot: None,
             });
         self.active_cus.insert(id);
         let facts = state.facts(id);
@@ -2019,6 +2065,7 @@ impl SurfaceHierarchy {
             self.record_capture_loss(lost);
             self.repair_lost_captures();
         } else {
+            held[index]._native_slot = slot;
             held[index].request = Request::Commit { state, role_state };
         }
         self.apply_ready_queues(anchors);
@@ -2825,6 +2872,60 @@ impl Drop for SurfaceHierarchy {
     fn drop(&mut self) {
         while let Some(id) = self.surfaces.keys().next().copied() {
             self.destroy_surface(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::compositor::surface_observer::ReceivedCommit;
+
+    struct PendingRole(bool);
+    impl SurfaceObserver for PendingRole {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
+            Some(InstallRoleState::StateOnly(Box::new(|_| {
+                panic!("cancelled role installed")
+            })))
+        }
+        fn on_surface_commit_requested(&self, tree: &mut SurfaceHierarchy, commit: ReceivedCommit) {
+            if self.0 {
+                tree.destroy_surface(commit.surface)
+            }
+        }
+    }
+
+    #[test]
+    fn reservation_survives_reentrant_and_queued_request_cancellation() {
+        for destroy_during_collection in [true, false] {
+            let mut tree = SurfaceHierarchy::default();
+            let parent = tree.create_surface();
+            let child = tree.create_surface();
+            tree.create_subsurface(child, parent).unwrap();
+            let observer: Rc<dyn SurfaceObserver> = Rc::new(PendingRole(destroy_during_collection));
+            tree.add_surface_observer(child, &observer).unwrap();
+            let budget = Rc::new(NativeCuBudget::default());
+            let limit = NonZeroUsize::MIN;
+            let cancelled = Rc::new(Cell::new(false));
+            tree.surface_mut(child).unwrap().request_frame_callback({
+                let (budget, cancelled) = (budget.clone(), cancelled.clone());
+                move |done| {
+                    assert_eq!(done, None);
+                    assert!(
+                        budget.reserve(limit).is_none(),
+                        "released inside cancellation"
+                    );
+                    cancelled.set(true);
+                }
+            });
+            tree.commit_admitted(child, budget.reserve(limit).unwrap());
+            if !destroy_during_collection {
+                assert!(!cancelled.get());
+                tree.destroy_surface(child);
+            }
+            assert!(cancelled.get());
+            assert!(budget.reserve(limit).is_some());
         }
     }
 }

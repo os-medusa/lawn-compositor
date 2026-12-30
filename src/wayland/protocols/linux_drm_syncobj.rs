@@ -8,7 +8,7 @@ use super::ProtocolState;
 use crate::{
     compositor::{
         buffer::{BufferRelease, ReleaseDelivery, TimelineId},
-        sub_surface::SurfaceId,
+        sub_surface::{NativeCuSlot, SurfaceId},
         surface::Surface,
     },
     render::{
@@ -29,7 +29,6 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
     backend::{ClientId, GlobalId},
-    protocol::__interfaces::WL_DISPLAY_INTERFACE,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -168,27 +167,12 @@ fn release_fault_route(state: &ProtocolState, client: ClientId) -> FaultRoute {
                 if server.is_client_destroyed(&client) {
                     return;
                 }
-                let handle = server.handle().backend_handle();
-                if let Ok(display) =
-                    handle.object_for_protocol_id(client.clone(), &WL_DISPLAY_INTERFACE, 1)
-                {
-                    let message = match failure {
-                        ReleaseFailure::NotIssued => {
-                            c"cannot deliver committed DRM syncobj release"
-                        }
-                        ReleaseFailure::Unconfirmed => {
-                            c"cannot confirm committed DRM syncobj release"
-                        }
-                    };
-                    // wayland-server intentionally does not generate a
-                    // wl_display Resource; the pinned core XML defines
-                    // WL_DISPLAY_ERROR_IMPLEMENTATION as 3.
-                    const IMPLEMENTATION_ERROR: u32 = 3;
-                    handle.post_error(display, IMPLEMENTATION_ERROR, message.to_owned());
-                }
-                // The native backend marks a client killed but can otherwise
-                // leave its idle socket open. Wake cleanup even under backpressure.
-                server.disconnect_client(client);
+                let message = match failure {
+                    ReleaseFailure::NotIssued => c"cannot deliver committed DRM syncobj release",
+                    ReleaseFailure::Unconfirmed => c"cannot confirm committed DRM syncobj release",
+                };
+                const WL_DISPLAY_ERROR_IMPLEMENTATION: u32 = 3;
+                server.reject_client(client, WL_DISPLAY_ERROR_IMPLEMENTATION, message);
             });
         });
     })
@@ -249,7 +233,7 @@ impl SyncobjSurface {
 }
 
 impl ProtocolState {
-    pub(super) fn commit_native_surface(&self, id: SurfaceId) {
+    pub(super) fn commit_native_surface(&self, id: SurfaceId, slot: NativeCuSlot) {
         self.mutate_surfaces(|tree| {
             if let Some(binding) = self.syncobj_surfaces.get(&id) {
                 let Some(model) = tree.surface_mut(id) else {
@@ -259,7 +243,7 @@ impl ProtocolState {
                     return;
                 }
             }
-            tree.commit(id);
+            tree.commit_admitted(id, slot);
         });
     }
 }

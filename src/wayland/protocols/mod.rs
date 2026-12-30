@@ -72,6 +72,7 @@ struct BufferBinding {
     buffer: Rc<dyn SurfaceBuffer>,
 }
 pub struct ProtocolState {
+    client_cu_limit: std::num::NonZeroUsize,
     pub(crate) xwayland_grabs: crate::xwayland::xwayland_keyboard_grab::Registry,
     pub(crate) xwayland_shells: Vec<Weak<crate::xwayland::xwayland_shell::XwaylandShell>>,
     native_virtual_keyboards: HashMap<ObjectId, Rc<RefCell<virtual_keyboard::VirtualKeyboard>>>,
@@ -193,8 +194,23 @@ impl ProtocolState {
         surfaces: SurfaceDispatcher,
         packed_rgb10_shm: bool,
     ) -> io::Result<Rc<Server<Self>>> {
+        Self::create_server_with_cu_limit(
+            surfaces,
+            packed_rgb10_shm,
+            crate::compositor::sub_surface::DEFAULT_CLIENT_CU_LIMIT,
+        )
+    }
+
+    /// Limit the number of simultaneous live native commit units per connection,
+    /// across all of its surfaces. This does not change the ordering of admitted work.
+    pub fn create_server_with_cu_limit(
+        surfaces: SurfaceDispatcher,
+        packed_rgb10_shm: bool,
+        client_cu_limit: std::num::NonZeroUsize,
+    ) -> io::Result<Rc<Server<Self>>> {
         let guard_surfaces = surfaces.clone();
         let server = Server::new(Self {
+            client_cu_limit,
             xwayland_grabs: Default::default(),
             xwayland_shells: Vec::new(),
             native_virtual_keyboards: HashMap::new(),

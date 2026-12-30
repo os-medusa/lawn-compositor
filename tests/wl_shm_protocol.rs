@@ -839,6 +839,85 @@ fn original_native_subsurface_sync_desync_position_stacking_and_inert_roles() {
     client.join().unwrap();
 }
 #[test]
+fn live_commit_slots_follow_cached_children_and_isolate_connections() {
+    use lawn_compositor::wayland::protocols::{
+        wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
+    };
+    let main = MainLoop::new().unwrap();
+    let tree = SurfaceDispatcher::new(main.event_loop().clone());
+    let server =
+        ProtocolState::create_server_with_cu_limit(tree, false, 2.try_into().unwrap()).unwrap();
+    create_compositor_global(&server.handle());
+    create_subcompositor_global(&server.handle());
+    let fixture = Fixture {
+        _main: main,
+        server,
+    };
+    let peer = fixture.peer();
+    let survivor = fixture.peer();
+    let (done, result) = mpsc::channel();
+    let clients = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<ClientState>(&conn).unwrap();
+        let handle = q.handle();
+        let comp: wl_compositor::WlCompositor = globals.bind(&handle, 4..=4, ()).unwrap();
+        let sub: wl_subcompositor::WlSubcompositor = globals.bind(&handle, 1..=1, ()).unwrap();
+        let parent = comp.create_surface(&handle, ());
+        let a = comp.create_surface(&handle, ());
+        let b = comp.create_surface(&handle, ());
+        let _a_role = sub.get_subsurface(&a, &parent, &handle, ());
+        let _b_role = sub.get_subsurface(&b, &parent, &handle, ());
+        let mut state = ClientState::default();
+        // Repeatedly compact A, then publish through P. Neither compaction
+        // nor publication may leak a reservation.
+        for _ in 0..3 {
+            a.commit();
+            a.commit();
+            parent.commit();
+        }
+        a.commit();
+        b.commit();
+        q.roundtrip(&mut state).unwrap();
+
+        let other = Connection::from_socket(survivor).unwrap();
+        let (globals, mut other_q) = registry_queue_init::<ClientState>(&other).unwrap();
+        let comp2: wl_compositor::WlCompositor =
+            globals.bind(&other_q.handle(), 4..=4, ()).unwrap();
+        let surface = comp2.create_surface(&other_q.handle(), ());
+        surface.commit();
+        other_q.roundtrip(&mut ClientState::default()).unwrap();
+        // Destroying A returns one slot, also usable by a different surface.
+        a.destroy();
+        let c = comp.create_surface(&handle, ());
+        let _c_role = sub.get_subsurface(&c, &parent, &handle, ());
+        c.commit();
+        q.roundtrip(&mut state).unwrap();
+        // Both remaining slots are cached; they still count.
+        parent.commit();
+        q.roundtrip(&mut state).unwrap_err();
+        let error = conn.protocol_error().unwrap();
+        assert_eq!(
+            (error.object_interface.as_str(), error.object_id, error.code),
+            ("wl_display", 1, 2)
+        );
+        surface.commit();
+        other_q.roundtrip(&mut ClientState::default()).unwrap();
+        done.send(()).unwrap();
+        other
+    });
+    fixture.recv(&result);
+    let _survivor = clients.join().unwrap();
+    fixture.pump();
+    assert_eq!(
+        fixture
+            .server
+            .with_state(|s| s.surface_resources.surfaces().len())
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn original_eight_invalid_relationships_post_specific_native_object_error() {
     use lawn_compositor::wayland::protocols::{
         wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,

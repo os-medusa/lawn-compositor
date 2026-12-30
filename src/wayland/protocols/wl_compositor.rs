@@ -334,8 +334,19 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
                     );
                     return;
                 }
+                let server = state.server().expect("dispatch owns server");
+                let Some(slot) = server.reserve_commit_slot(&client.id(), state.client_cu_limit)
+                else {
+                    const WL_DISPLAY_ERROR_NO_MEMORY: u32 = 2;
+                    server.reject_client(
+                        client.id(),
+                        WL_DISPLAY_ERROR_NO_MEMORY,
+                        c"client live commit queue is full",
+                    );
+                    return;
+                };
                 if state.validate_xdg_commit(id) && state.validate_layer_commit(id) {
-                    state.commit_native_surface(id);
+                    state.commit_native_surface(id, slot);
                 }
             }
             wl_surface::Request::SetBufferTransform { transform } => {

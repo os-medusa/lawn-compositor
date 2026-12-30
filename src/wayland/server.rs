@@ -11,7 +11,11 @@
 //! compositor, Seat or SHM implementation. The aggregate readiness fd carries
 //! both native Display and listening sockets, just like wl_event_loop_get_fd.
 use super::{client_tracker::ClientTracker, serial_tracker::SerialTracker};
-use crate::{clipboard::selection::Recipient, core::client_work::ClientWorkScope};
+use crate::{
+    clipboard::selection::Recipient,
+    compositor::sub_surface::{NativeCuBudget, NativeCuSlot},
+    core::client_work::ClientWorkScope,
+};
 use lawn_toolkit::base::{auto_reset::ScopeGuard, event_loop::EventLoop, geometry::Point};
 use rustix::{event::epoll, time::Timespec};
 use std::{
@@ -48,6 +52,7 @@ impl Drop for LoopHook {
 }
 #[derive(Default)]
 struct ClientSettings {
+    commit_slots: Rc<NativeCuBudget>,
     initially_hidden: bool,
     output_origin: Option<Rc<dyn Fn() -> Point>>,
     scale: Option<f64>,
@@ -270,6 +275,19 @@ impl<S: 'static> Server<S> {
             .borrow_mut()
             .insert(client.id(), ClientWrite { fd, watched: false });
         Ok(client)
+    }
+    // The core display is not a generated server Resource. Post the protocol
+    // error on object 1 before waking teardown, even if the peer is idle.
+    pub(super) fn reject_client(&self, client: ClientId, code: u32, reason: &std::ffi::CStr) {
+        let handle = self.display_handle.backend_handle();
+        if let Ok(display) = handle.object_for_protocol_id(
+            client.clone(),
+            &wayland_server::protocol::__interfaces::WL_DISPLAY_INTERFACE,
+            1,
+        ) {
+            handle.post_error(display, code, reason.to_owned());
+        }
+        self.disconnect_client(client);
     }
     /// Close an intentionally revoked connection, even when its peer is idle.
     /// A Rust wayland-backend kill marks the client dead immediately but
@@ -532,6 +550,17 @@ impl<S: 'static> Server<S> {
                 .entry(client.clone())
                 .or_default());
         }
+    }
+    pub(super) fn reserve_commit_slot(
+        &self,
+        client: &ClientId,
+        limit: std::num::NonZeroUsize,
+    ) -> Option<NativeCuSlot> {
+        let mut slot = None;
+        self.update_client(client, |settings| {
+            slot = settings.commit_slots.reserve(limit)
+        });
+        slot
     }
     pub fn set_client_surfaces_initially_hidden(&self, client: &ClientId, hidden: bool) {
         self.update_client(client, |s| s.initially_hidden = hidden);
