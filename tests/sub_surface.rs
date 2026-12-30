@@ -2160,6 +2160,7 @@ fn historical_capture_connects_ordinary_wake_across_current_roots() {
     let r1 = tree.create_surface();
     let r2 = tree.create_surface();
     let child = tree.create_surface();
+    let unrelated = tree.create_surface();
     let role = tree.create_subsurface(child, r1).unwrap();
     let b = buffer(16, 16);
     let mut fence = pipe_fenced(&mut tree, child, &b);
@@ -2169,7 +2170,9 @@ fn historical_capture_connects_ordinary_wake_across_current_roots() {
     tree.create_subsurface(child, r2).unwrap();
     assert!(!tree.surface(r1).unwrap().has_contents());
     assert!(!tree.surface(child).unwrap().has_contents());
+    let mut other_fence = pipe_fenced(&mut tree, unrelated, &b);
     fence.write_all(&[1]).unwrap();
+    other_fence.write_all(&[1]).unwrap();
     // This is a causally *connected* wake: R1 retains the child CU edge
     // despite its old placement role disappearing and a new current root.
     attach(&mut tree, r2, &b);
@@ -2177,6 +2180,12 @@ fn historical_capture_connects_ordinary_wake_across_current_roots() {
     assert!(equals(&tree, r1, &b));
     assert!(equals(&tree, child, &b));
     assert!(equals(&tree, r2, &b));
+    // This wake accumulated all three historical participants. After their
+    // CUs retire, its anchor count exceeds the one remaining active queue,
+    // but that queue is not one of the named participants.
+    assert!(!tree.surface(unrelated).unwrap().has_contents());
+    tree.apply_ready_commits();
+    assert!(equals(&tree, unrelated, &b));
 }
 
 #[test]

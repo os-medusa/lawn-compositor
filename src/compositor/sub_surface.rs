@@ -2098,6 +2098,12 @@ impl SurfaceHierarchy {
     /// (in either direction). This is only a wake scope, not content authority:
     /// dependency_prefixes still decides which CUs can actually apply.
     fn causal_queues(&self, anchors: &BTreeSet<SurfaceId>) -> BTreeSet<SurfaceId> {
+        // A native sweep, or a repeat of this drain, can already name every
+        // live queue. Historical edges cannot widen that scope. Check the
+        // current index again on reentry: callbacks can enqueue other roots.
+        if self.active_cus.is_subset(anchors) {
+            return self.active_cus.clone();
+        }
         let live_root = |mut id| {
             while let Some(parent) = self
                 .parent_surface(id)
