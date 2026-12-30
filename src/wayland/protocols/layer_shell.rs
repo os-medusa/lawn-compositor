@@ -11,7 +11,7 @@ use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
         sub_surface::{SurfaceHierarchy, SurfaceId},
-        surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+        surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     wayland::{
         privileged_client::{PrivilegeGate, ShellComponent},
@@ -773,11 +773,8 @@ impl SurfaceObserver for LayerSurface {
             self.destroy(t);
         }
     }
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        id: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    fn capture_role_state(&self, commit: ReceivedCommit) -> Option<InstallRoleState> {
+        let id = commit.surface;
         if self.root.get() != Some(id) || self.closed.get() {
             return None;
         }

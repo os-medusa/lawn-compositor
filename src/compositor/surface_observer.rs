@@ -17,18 +17,26 @@ pub struct ObserverId(pub(super) u64);
 pub type InstallRoleState = Box<dyn FnOnce(&mut SurfaceHierarchy, SurfaceId)>;
 pub(super) type RoleState = Vec<(ObserverId, InstallRoleState)>;
 
+/// Immutable request facts. A nested request cannot change the event an
+/// observer is handling. A null attach, like no attach, has no new buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceivedCommit {
+    pub surface: SurfaceId,
+    pub attached_buffer: bool,
+}
+
 pub trait SurfaceObserver {
     fn on_surface_destroying(&self, hierarchy: &mut SurfaceHierarchy, surface: SurfaceId);
     fn on_surface_commit(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-    /// Snapshot role-specific state when the request arrives, not after its
-    /// acquire fence. Install immediately before this registration's commit.
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        _: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    /// Take this role's pending state before *any* observer can reenter
+    /// the hierarchy. No hierarchy capability or synchronously reentrant callout
+    /// belongs in this phase. The closure installs at this owner's commit.
+    fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         None
     }
+    /// External request notification, after all role states are secured.
+    /// May reenter or destroy the surface; cannot return an installation.
+    fn on_surface_commit_requested(&self, _: &mut SurfaceHierarchy, _: ReceivedCommit) {}
     fn on_scale_factor_changed(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
     fn on_surface_menu_changed(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
     fn on_surface_fullscreen_bars_changed(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}

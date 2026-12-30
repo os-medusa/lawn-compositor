@@ -9,7 +9,7 @@ use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
         sub_surface::{SurfaceHierarchy, SurfaceId},
-        surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+        surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     input::{
         pointer_constraint_delegate::{ConstraintKind, PointerConstraintDelegate},
@@ -159,11 +159,7 @@ impl SurfaceObserver for ConstraintWire {
     fn on_surface_destroying(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) {
         self.detach_observer(tree);
     }
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        _: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         let region = self.pending_region.borrow_mut().take();
         let hint = self.pending_hint.take();
         if region.is_none() && hint.is_none() {

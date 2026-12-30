@@ -25,7 +25,7 @@ use lawn_toolkit::base::{
     signal::Signal,
 };
 use lawn_toolkit::ui::path::Path;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -94,6 +94,8 @@ impl CapturedPlacement {
 }
 
 enum Request {
+    // Occupies the receiving CU's place while its role state is collected.
+    CollectingRoleState,
     Commit {
         state: CommitRequest,
         layout: Vec<CapturedPlacement>,
@@ -113,6 +115,7 @@ struct HeldCommit {
 impl HeldCommit {
     fn is_ready(&mut self) -> bool {
         match &mut self.request {
+            Request::CollectingRoleState => false,
             Request::Commit { state, .. } => state.is_ready(),
             Request::CommitBehavior { .. } => true,
         }
@@ -200,6 +203,10 @@ pub struct SurfaceHierarchy {
     next_surface: u64,
     next_role: u64,
     commit_sequence: u64,
+    // Observers are fail-stop on panic; no catch_unwind recovery is promised.
+    // Some while publishing a request and running its observers. Nested
+    // drains enqueue surfaces for the same owner, never a second publisher.
+    deferred_commit_wakes: Option<BTreeSet<SurfaceId>>,
     next_observer: u64,
     surfaces: BTreeMap<SurfaceId, HierarchySurface>,
     pending_uploads: PendingSurfaceUploads,
@@ -1472,7 +1479,7 @@ impl SurfaceHierarchy {
             .flat_map(|held| {
                 let state = match &held.request {
                     Request::Commit { state, .. } => Some(state),
-                    Request::CommitBehavior { .. } => None,
+                    Request::CollectingRoleState | Request::CommitBehavior { .. } => None,
                 };
                 state
                     .into_iter()
@@ -1505,48 +1512,63 @@ impl SurfaceHierarchy {
                 }
             })
             .collect();
-        self.commit_sequence += 1;
-        let sequence = self.commit_sequence;
-        let mut role_state = Vec::new();
-        for observer in self.observer_ids(id) {
+        // Reserve before external code can commit a newer CU. Merely sorting
+        // the queue afterwards is too late if nested dispatch already ran.
+        let sequence = self.enqueue(id, Request::CollectingRoleState);
+        let facts = state.facts(id);
+        let observers = self.observer_ids(id);
+        let mut role_state: RoleState = observers
+            .iter()
+            .filter_map(|&observer| {
+                let owner = self.observer(id, observer)?;
+                Some((observer, owner.capture_role_state(facts)?))
+            })
+            .collect();
+        for observer in observers {
             if !self.surfaces.contains_key(&id) {
-                return;
+                break;
             }
             if let Some(owner) = self.observer(id, observer) {
-                if let Some(install) = owner.on_surface_commit_requested(self, id) {
-                    if self.has_surface_observer(id, observer) {
-                        role_state.push((observer, install));
-                    }
-                }
+                owner.on_surface_commit_requested(self, facts);
             }
         }
-        if state.wait_failed || !self.surfaces.contains_key(&id) {
+        if !self.surfaces.contains_key(&id) {
+            // Its queue vanished during collection. Detached live children
+            // may now own requests which attempted to drain the old root.
+            drop(state);
+            drop(role_state);
+            self.apply_ready_commits();
             return;
         }
         role_state.retain(|(owner, _)| self.has_surface_observer(id, *owner));
-        self.enqueue_with_sequence(
-            id,
-            sequence,
-            Request::Commit {
+        let held = &mut self.surfaces.get_mut(&id).expect("live surface").held;
+        let index = held.partition_point(|entry| entry.sequence < sequence);
+        debug_assert_eq!(held[index].sequence, sequence);
+        debug_assert!(matches!(held[index].request, Request::CollectingRoleState));
+        if state.wait_failed {
+            held.remove(index);
+            // Retire this request's claims before admitting its successor.
+            drop(state);
+            drop(role_state);
+        } else {
+            held[index].request = Request::Commit {
                 state,
                 layout,
                 role_state,
-            },
-        );
-        self.apply_ready_root(self.root_surface(id));
+            };
+        }
+        self.apply_ready_root(id);
     }
 
-    fn enqueue(&mut self, id: SurfaceId, request: Request) {
+    fn enqueue(&mut self, id: SurfaceId, request: Request) -> u64 {
         self.commit_sequence += 1;
-        self.enqueue_with_sequence(id, self.commit_sequence, request);
-    }
-
-    fn enqueue_with_sequence(&mut self, id: SurfaceId, sequence: u64, request: Request) {
-        let held = &mut self.surfaces.get_mut(&id).expect("live surface").held;
-        // Reentry can allocate a newer request while the older one is being
-        // observed. Keep the source request sequence in the held queue.
-        let index = held.partition_point(|entry| entry.sequence < sequence);
-        held.insert(index, HeldCommit { sequence, request });
+        let sequence = self.commit_sequence;
+        self.surfaces
+            .get_mut(&id)
+            .expect("live surface")
+            .held
+            .push_back(HeldCommit { sequence, request });
+        sequence
     }
 
     fn notify_commit(&mut self, id: SurfaceId, mut role_state: RoleState) {
@@ -1580,16 +1602,16 @@ impl SurfaceHierarchy {
         let group = self.synchronized_group(child);
         let mut groups = BTreeMap::new();
         self.collect_group_heads(group, &mut groups);
-        if groups.contains_key(&group) {
-            self.enqueue(
-                child,
-                Request::CommitBehavior {
-                    role: id,
-                    synchronized,
-                },
-            );
-        } else {
-            self.apply_commit_behavior(id, synchronized);
+        let already_waiting = groups.contains_key(&group);
+        self.enqueue(
+            child,
+            Request::CommitBehavior {
+                role: id,
+                synchronized,
+            },
+        );
+        if !already_waiting {
+            self.apply_ready_root(child);
         }
     }
 
@@ -1619,8 +1641,32 @@ impl SurfaceHierarchy {
         }
     }
 
-    fn apply_ready_root(&mut self, root: SurfaceId) {
-        loop {
+    fn apply_ready_root(&mut self, surface: SurfaceId) {
+        if let Some(roots) = &mut self.deferred_commit_wakes {
+            roots.insert(surface);
+            return;
+        }
+        self.deferred_commit_wakes = Some(BTreeSet::new());
+        let mut next = Some(surface);
+        while let Some(surface) = next {
+            // A callback may have reparented or destroyed the requesting
+            // surface since it queued this wake. Resolve its root now.
+            if self.surfaces.contains_key(&surface) {
+                self.drain_ready_root(self.root_surface(surface));
+            }
+            next = self
+                .deferred_commit_wakes
+                .as_mut()
+                .expect("active drain")
+                .pop_first();
+        }
+        self.deferred_commit_wakes = None;
+    }
+
+    fn drain_ready_root(&mut self, anchor: SurfaceId) {
+        while self.surfaces.contains_key(&anchor) {
+            // Even the old root can become a child during an observer hook.
+            let root = self.root_surface(anchor);
             // One ordered queue per synchronized group, not per entire window tree.
             let mut groups = BTreeMap::new();
             self.collect_group_heads(root, &mut groups);
@@ -1637,6 +1683,7 @@ impl SurfaceHierarchy {
             let s = self.surfaces.get_mut(&id).expect("live surface");
             let request = s.held.pop_front().expect("ready").request;
             match request {
+                Request::CollectingRoleState => unreachable!("unpublished request cannot be ready"),
                 Request::CommitBehavior { role, synchronized } => {
                     self.apply_commit_behavior(role, synchronized)
                 }

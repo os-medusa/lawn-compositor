@@ -7,7 +7,7 @@ use super::surface_association::{LIMIT, SurfaceAssociation};
 use crate::{
     compositor::{
         sub_surface::{SurfaceHierarchy, SurfaceId},
-        surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+        surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     wayland::{protocols::ProtocolState, server::Server},
 };
@@ -62,11 +62,7 @@ impl SurfaceObserver for Role {
         }
         self.surface.set(None);
     }
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        _: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         let serial = self.pending.replace(0);
         if serial == 0 {
             return None;

@@ -9,7 +9,7 @@ use lawn_compositor::{
         shm_pool::ShmPool,
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface::SurfaceBuffer,
-        surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+        surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     core::main_loop::MainLoop,
     render::{
@@ -138,11 +138,7 @@ impl Drop for DropToken {
 }
 impl SurfaceObserver for HeldRole {
     fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        _: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         let value = self.value.get();
         self.log.borrow_mut().push(format!("request {value}"));
         let token = DropToken(self.dropped.clone());
@@ -330,12 +326,10 @@ fn synchronized_child_color_applies_only_on_parent_commit_and_state_veto() {
 struct DestroyDuringRequest;
 impl SurfaceObserver for DestroyDuringRequest {
     fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-    fn on_surface_commit_requested(
-        &self,
-        tree: &mut SurfaceHierarchy,
-        id: SurfaceId,
-    ) -> Option<InstallRoleState> {
-        tree.destroy_surface(id);
+    fn on_surface_commit_requested(&self, tree: &mut SurfaceHierarchy, commit: ReceivedCommit) {
+        tree.destroy_surface(commit.surface);
+    }
+    fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         Some(Box::new(|_, _| {
             panic!("destroyed request must not install")
         }))
@@ -359,11 +353,7 @@ struct RemoveDuringInstall {
 }
 impl SurfaceObserver for RemoveDuringInstall {
     fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        _: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         let target = self.id.clone();
         Some(Box::new(move |tree, surface| {
             tree.remove_surface_observer(surface, target.get().unwrap())

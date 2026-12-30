@@ -12,6 +12,7 @@ use super::{
     menu_model::{GtkMenuAddress, MenuModel},
     sub_surface::SurfaceId,
     surface_mapping::{NO_SIZE, SurfaceMapping, Transform, ViewportError, clamp_damage},
+    surface_observer::ReceivedCommit,
     texture_upload::{PendingSurfaceUploads, TextureUploadDebt},
 };
 use crate::render::{
@@ -172,6 +173,13 @@ pub(super) struct CommitRequest {
 }
 
 impl CommitRequest {
+    pub(super) fn facts(&self, surface: SurfaceId) -> ReceivedCommit {
+        ReceivedCommit {
+            surface,
+            attached_buffer: self.buffer.is_some(),
+        }
+    }
+
     pub(super) fn fences(&self) -> impl Iterator<Item = std::os::fd::BorrowedFd<'_>> {
         self.fences.iter().flat_map(SyncFence::watch_fds)
     }
@@ -402,8 +410,6 @@ pub struct Surface {
     needs_commit_surface: bool,
     // Wire-requested size, ahead of synchronized/fence-held application.
     requested_buffer_size: Size,
-    last_commit_attached_buffer: bool,
-    last_commit_buffer_supports_explicit_sync: bool,
     external_input_region: Option<Region>,
     local_hit_test_region: Region,
     in_flight_frame_callbacks: Vec<FrameCallback>,
@@ -455,8 +461,6 @@ impl Default for Surface {
             upload_all: true,
             needs_commit_surface: false,
             requested_buffer_size: NO_SIZE,
-            last_commit_attached_buffer: false,
-            last_commit_buffer_supports_explicit_sync: false,
             external_input_region: None,
             local_hit_test_region: Region::default(),
             in_flight_frame_callbacks: Vec::new(),
@@ -1040,13 +1044,6 @@ impl Surface {
     pub fn held_commit_count(&self) -> usize {
         self.held_commits.len()
     }
-    pub fn last_commit_attached_buffer(&self) -> bool {
-        self.last_commit_attached_buffer
-    }
-    pub fn last_commit_buffer_supports_explicit_sync(&self) -> bool {
-        self.last_commit_buffer_supports_explicit_sync
-    }
-
     /// A root/desynchronized commit. SubSurface will call cache_commit instead
     /// and apply the cached hierarchy once the parent commits.
     pub fn commit(&mut self) {
@@ -1077,9 +1074,6 @@ impl Surface {
         if let Some(buffer) = &buffer {
             buffer.buffer().on_attach(true);
         }
-        self.last_commit_attached_buffer = buffer.is_some();
-        self.last_commit_buffer_supports_explicit_sync =
-            buffer.as_ref().is_some_and(|b| b.supports_explicit_sync());
         let mut request = CommitRequest {
             state,
             buffer,
@@ -1158,11 +1152,6 @@ impl Surface {
         );
         self.cached.basic = incoming.basic.clone();
         self.cached.basic.offset = offset;
-        self.last_commit_attached_buffer = request.buffer.is_some();
-        self.last_commit_buffer_supports_explicit_sync = request
-            .buffer
-            .as_ref()
-            .is_some_and(|b| b.supports_explicit_sync());
         if incoming.buffer.is_some() {
             if let Some(old) = self.cached_buffer.take() {
                 old.buffer().on_detach(true);

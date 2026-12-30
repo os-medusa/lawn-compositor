@@ -22,7 +22,7 @@ use crate::{
     compositor::{
         fence_watch::SurfaceDispatcher,
         sub_surface::{SurfaceHierarchy, SurfaceId, XdgRoleKind},
-        surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+        surface_observer::{InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver},
     },
     scene::window_animation::WindowAnimation,
 };
@@ -95,7 +95,7 @@ pub struct ShellSurface {
     requested_mode: Cell<Option<DecorationMode>>,
     has_dialog_object: Cell<bool>,
     modal: Cell<bool>,
-    committed: Cell<Option<CommittedState>>,
+    committed: Cell<Option<(CommittedState, bool)>>,
     configured_content_bounds: Cell<Rect>,
     bounds_transition_target: Cell<Option<ConfigureState>>,
     bounds_transition_old_content: Cell<Size>,
@@ -1417,11 +1417,8 @@ impl SurfaceObserver for ShellSurface {
         self.reset_configure_state(t);
         self.update_child_popup_positions(t);
     }
-    fn on_surface_commit_requested(
-        &self,
-        _: &mut SurfaceHierarchy,
-        id: SurfaceId,
-    ) -> Option<InstallRoleState> {
+    fn capture_role_state(&self, commit: ReceivedCommit) -> Option<InstallRoleState> {
+        let id = commit.surface;
         if self.root_surface() != Some(id)
             || !self.has_role()
             || self.role() == Role::LayerHost
@@ -1436,7 +1433,7 @@ impl SurfaceObserver for ShellSurface {
                 .upgrade()
                 .filter(|s| !s.retired.get() && s.root_surface() == Some(id) && s.has_role())
             {
-                s.committed.set(Some(state));
+                s.committed.set(Some((state, commit.attached_buffer)));
             }
         }))
     }
@@ -1453,7 +1450,7 @@ impl SurfaceObserver for ShellSurface {
         if !self.has_role() || self.role() == Role::LayerHost || self.retired.get() {
             return;
         }
-        let Some(committed) = self.committed.take() else {
+        let Some((committed, attached_buffer)) = self.committed.take() else {
             return;
         };
         self.scope(t, false, |t| {
@@ -1521,7 +1518,7 @@ impl SurfaceObserver for ShellSurface {
                     (a.size.is_empty() || a.size == w.content_bounds().size())
                         && a.state_type == w.presented_state_type()
                 });
-            let new_content = surface.last_commit_attached_buffer() || !old.is_empty();
+            let new_content = attached_buffer || !old.is_empty();
             if acknowledged && new_content && resized {
                 self.mark_bounds_content_ready(t);
             } else if acknowledged && ack.is_some_and(|a| a.size.is_empty()) {

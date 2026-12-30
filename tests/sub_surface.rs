@@ -875,3 +875,213 @@ fn aggregate_repaint_does_not_schedule_rejected_state() {
     assert_eq!(repaints.get(), 1);
     assert!(equals(&f.t, f.parent, &f.b));
 }
+
+#[test]
+fn parent_commit_does_not_capture_child_commit_from_its_request_observer() {
+    use lawn_compositor::compositor::surface_observer::{ReceivedCommit, SurfaceObserver};
+    struct CommitChild(Cell<Option<SurfaceId>>);
+    impl SurfaceObserver for CommitChild {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit_requested(&self, tree: &mut SurfaceHierarchy, _: ReceivedCommit) {
+            if let Some(child) = self.0.take() {
+                tree.commit(child);
+            }
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    attach(&mut f.t, f.child, &f.b);
+    let observer: Rc<dyn SurfaceObserver> = Rc::new(CommitChild(Cell::new(Some(f.child))));
+    f.t.add_surface_observer(f.parent, &observer).unwrap();
+    f.t.commit(f.parent);
+    assert!(
+        equals(&f.t, f.child, &f.a),
+        "the child committed after its parent request began"
+    );
+    f.t.commit(f.parent);
+    assert!(
+        equals(&f.t, f.child, &f.b),
+        "the next parent commit publishes that child update"
+    );
+}
+
+#[test]
+fn commit_observer_sees_its_own_update_before_a_reentrant_update() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    struct CommitAgain(Cell<bool>);
+    impl SurfaceObserver for CommitAgain {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+            if self.0.replace(false) {
+                tree.surface_mut(id).unwrap().set_buffer_scale(2);
+                tree.commit(id);
+            }
+        }
+    }
+    #[derive(Default)]
+    struct RecordScale(RefCell<Vec<i32>>);
+    impl SurfaceObserver for RecordScale {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+            self.0
+                .borrow_mut()
+                .push(tree.surface(id).unwrap().mapping().buffer_scale);
+        }
+    }
+    let mut f = Fixture::new();
+    let nested: Rc<dyn SurfaceObserver> = Rc::new(CommitAgain(Cell::new(true)));
+    let log = Rc::new(RecordScale::default());
+    let reader: Rc<dyn SurfaceObserver> = log.clone();
+    f.t.add_surface_observer(f.parent, &nested).unwrap();
+    f.t.add_surface_observer(f.parent, &reader).unwrap();
+    f.t.commit(f.parent);
+    assert_eq!(*log.0.borrow(), [1, 2]);
+    assert_eq!(f.t.surface(f.parent).unwrap().mapping().buffer_scale, 2);
+}
+
+#[test]
+fn attachment_facts_belong_to_observed_commit_even_after_same_surface_reentry() {
+    use lawn_compositor::compositor::surface_observer::{
+        InstallRoleState, ReceivedCommit, SurfaceObserver,
+    };
+
+    #[derive(Default)]
+    struct Inspect {
+        nested: Cell<bool>,
+        request: RefCell<Vec<bool>>,
+        published: Rc<RefCell<Vec<bool>>>,
+    }
+    impl SurfaceObserver for Inspect {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn capture_role_state(&self, facts: ReceivedCommit) -> Option<InstallRoleState> {
+            let published = self.published.clone();
+            Some(Box::new(move |_, _| {
+                published.borrow_mut().push(facts.attached_buffer)
+            }))
+        }
+        fn on_surface_commit_requested(&self, t: &mut SurfaceHierarchy, facts: ReceivedCommit) {
+            self.request.borrow_mut().push(facts.attached_buffer);
+            if !self.nested.replace(true) {
+                t.commit(facts.surface); // The newer request has no attach.
+                self.request.borrow_mut().push(facts.attached_buffer);
+            }
+        }
+    }
+    let mut f = Fixture::new();
+    let seen = Rc::new(Inspect::default());
+    let observer: Rc<dyn SurfaceObserver> = seen.clone();
+    f.t.add_surface_observer(f.parent, &observer).unwrap();
+    attach(&mut f.t, f.parent, &f.a);
+    f.t.commit(f.parent);
+    assert_eq!(*seen.request.borrow(), [true, false, true]);
+    assert_eq!(*seen.published.borrow(), [true, false]);
+}
+
+#[test]
+fn role_capture_precedes_reentrant_request_notification() {
+    use lawn_compositor::compositor::surface_observer::{
+        InstallRoleState, ReceivedCommit, SurfaceObserver,
+    };
+    struct Nested(Cell<bool>);
+    impl SurfaceObserver for Nested {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit_requested(&self, t: &mut SurfaceHierarchy, facts: ReceivedCommit) {
+            if !self.0.replace(true) {
+                t.surface_mut(facts.surface).unwrap().set_buffer_scale(2);
+                t.commit(facts.surface);
+            }
+        }
+    }
+    struct OneShot {
+        pending: Cell<Option<u8>>,
+        installed: Rc<Cell<Option<u8>>>,
+        log: RefCell<Vec<(i32, Option<u8>)>>,
+    }
+    impl SurfaceObserver for OneShot {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
+            let value = self.pending.take()?;
+            let installed = self.installed.clone();
+            Some(Box::new(move |_, _| installed.set(Some(value))))
+        }
+        fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+            self.log.borrow_mut().push((
+                t.surface(id).unwrap().mapping().buffer_scale,
+                self.installed.take(),
+            ));
+        }
+    }
+    let mut f = Fixture::new();
+    let nested: Rc<dyn SurfaceObserver> = Rc::new(Nested(Cell::new(false)));
+    let slot = Rc::new(OneShot {
+        pending: Cell::new(Some(7)),
+        installed: Default::default(),
+        log: Default::default(),
+    });
+    let observer: Rc<dyn SurfaceObserver> = slot.clone();
+    f.t.add_surface_observer(f.parent, &nested).unwrap();
+    f.t.add_surface_observer(f.parent, &observer).unwrap();
+    attach(&mut f.t, f.parent, &f.a);
+    f.t.commit(f.parent);
+    assert_eq!(*slot.log.borrow(), [(1, Some(7)), (2, None)]);
+    slot.pending.set(Some(9));
+    f.t.commit(f.parent);
+    assert_eq!(slot.log.borrow().last(), Some(&(2, Some(9))));
+}
+
+#[test]
+fn reparent_during_publication_cannot_hide_an_older_fenced_commit_in_the_new_root() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    struct Reparent {
+        parent: SurfaceId,
+        armed: Cell<bool>,
+        older: Rc<dyn SurfaceBuffer>,
+        newer: Rc<dyn SurfaceBuffer>,
+        fence: RefCell<Option<UnixStream>>,
+    }
+    impl SurfaceObserver for Reparent {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, tree: &mut SurfaceHierarchy, child: SurfaceId) {
+            if !self.armed.replace(false) {
+                return;
+            }
+            tree.create_subsurface(child, self.parent).unwrap();
+            self.fence
+                .replace(Some(fenced(tree, self.parent, &self.older)));
+            attach(tree, child, &self.newer);
+            tree.commit(child);
+        }
+    }
+    let mut tree = SurfaceHierarchy::default();
+    let parent = tree.create_surface();
+    let child = tree.create_surface();
+    let a = buffer(16, 16);
+    let b = buffer(32, 32);
+    let owner = Rc::new(Reparent {
+        parent,
+        armed: Cell::new(true),
+        older: a.clone(),
+        newer: b.clone(),
+        fence: Default::default(),
+    });
+    let observer: Rc<dyn SurfaceObserver> = owner.clone();
+    tree.add_surface_observer(child, &observer).unwrap();
+    attach(&mut tree, child, &a);
+    tree.commit(child);
+    assert!(equals(&tree, child, &a));
+    owner
+        .fence
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .write_all(&[1])
+        .unwrap();
+    tree.apply_ready_commits();
+    assert!(equals(&tree, parent, &a));
+    assert!(
+        equals(&tree, child, &a),
+        "older parent CU must not gain a later child update"
+    );
+    tree.commit(parent);
+    assert!(equals(&tree, child, &b));
+}

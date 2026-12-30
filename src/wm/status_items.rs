@@ -10,7 +10,7 @@ use super::{
 use crate::compositor::{
     fence_watch::SurfaceDispatcher,
     sub_surface::{SubSurfaceId, SurfaceHierarchy, SurfaceId},
-    surface_observer::{InstallRoleState, ObserverId, SurfaceObserver},
+    surface_observer::{ObserverId, ReceivedCommit, SurfaceObserver},
 };
 use lawn_toolkit::base::{
     geometry::{Point, Rect, Size},
@@ -409,21 +409,13 @@ impl SurfaceObserver for StatusItem {
             items.item_changed();
         }
     }
-    fn on_surface_commit_requested(
-        &self,
-        t: &mut SurfaceHierarchy,
-        surface: SurfaceId,
-    ) -> Option<InstallRoleState> {
-        if self.surface() == Some(surface)
-            && !self.is_configured()
-            && t.surface(surface)
-                .is_some_and(|s| s.last_commit_attached_buffer())
+    fn on_surface_commit_requested(&self, _: &mut SurfaceHierarchy, commit: ReceivedCommit) {
+        if self.surface() == Some(commit.surface) && !self.is_configured() && commit.attached_buffer
         {
             if let Some(callback) = &self.client.unconfigured_buffer {
                 callback();
             }
         }
-        None
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
         if self.surface() != Some(surface) {
