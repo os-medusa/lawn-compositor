@@ -20,7 +20,7 @@ use crate::render::{
     drm_syncobj::SyncobjTimeline,
     glass::{BackdropItem, GlassParams},
     presentation::{PresentationContent, PresentationResult, PresentationSubmission},
-    sync_fence::SyncFence,
+    sync_fence::{FenceStatus, SyncFence},
     texture::PixelFormat,
 };
 use crate::scene::surface_node::{Blur, SubsurfaceBlur};
@@ -185,17 +185,20 @@ impl CommitRequest {
     }
 
     pub(super) fn is_ready(&mut self) -> bool {
-        if self
-            .fences
-            .iter()
-            .any(|fence| fence.status() == crate::render::sync_fence::FenceStatus::Failed)
-        {
-            // Dequeue for cancellation, never for application.
-            self.wait_failed = true;
-            return true;
-        }
-        self.fences.retain(|fence| !fence.is_signaled());
-        self.fences.is_empty()
+        self.fences.retain_mut(|fence| {
+            if self.wait_failed {
+                return true;
+            }
+            match fence.retire_signaled() {
+                FenceStatus::Signaled => false,
+                FenceStatus::Pending => true,
+                FenceStatus::Failed => {
+                    self.wait_failed = true;
+                    true
+                }
+            }
+        });
+        self.wait_failed || self.fences.is_empty()
     }
 }
 
@@ -1145,7 +1148,7 @@ impl Surface {
             request.wait_failed |= request
                 .fences
                 .iter()
-                .any(|fence| fence.status() == crate::render::sync_fence::FenceStatus::Failed);
+                .any(|fence| fence.status() == FenceStatus::Failed);
             // An ext-image-copy destination may still be written by a lost
             // GL context. Do not let a reattach bypass its independent
             // capture completion claim, even with a new acquire point.
@@ -1508,5 +1511,33 @@ impl Drop for Surface {
                 buffer.buffer().on_copy_finished();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod commit_wait_tests {
+    use super::*;
+    use std::{io::Write, os::unix::net::UnixStream};
+
+    #[test]
+    fn completed_members_retire_from_the_wait_set_not_the_original_acquire_fence() {
+        let (first, mut first_signal) = UnixStream::pair().unwrap();
+        let (second, second_signal) = UnixStream::pair().unwrap();
+        let acquire = SyncFence::merge(vec![
+            SyncFence::new(first.into()),
+            SyncFence::new(second.into()),
+        ]);
+        let mut request = Surface::default().take_commit_request(true);
+        request.fences.push(acquire.duplicate());
+
+        first_signal.write_all(&[1]).unwrap();
+        assert!(!request.is_ready());
+        assert!(!request.wait_failed);
+        assert_eq!(request.fences().count(), 1);
+        assert_eq!(acquire.watch_fds().count(), 2);
+
+        drop(second_signal);
+        assert!(request.is_ready());
+        assert!(request.wait_failed);
     }
 }

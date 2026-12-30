@@ -124,6 +124,31 @@ impl SyncFence {
         status
     }
 
+    /// Consume positive completion evidence only on a private wait copy.
+    /// The fence retained for native transfer or timestamps is unchanged.
+    pub(crate) fn retire_signaled(&mut self) -> FenceStatus {
+        self.fds.retain(|fd| {
+            if self.uncertain {
+                return true;
+            }
+            match native::wait(fd, 0) {
+                FenceStatus::Signaled => false,
+                FenceStatus::Pending => true,
+                FenceStatus::Failed => {
+                    self.uncertain = true;
+                    true
+                }
+            }
+        });
+        if self.uncertain {
+            FenceStatus::Failed
+        } else if self.fds.is_empty() {
+            FenceStatus::Signaled
+        } else {
+            FenceStatus::Pending
+        }
+    }
+
     pub fn is_signaled(&self) -> bool {
         self.status() == FenceStatus::Signaled
     }
