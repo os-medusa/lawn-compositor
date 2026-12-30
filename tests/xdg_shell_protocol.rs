@@ -6596,6 +6596,23 @@ fn native_foreign_toplevel_revoked_or_blocked_binding_discloses_no_new_metadata(
 
 #[test]
 fn native_activation_revokes_pending_and_unspent_shell_tokens_across_session_sleep() {
+    activation_revocation_across(|s| {
+        s.set_sleeping(true);
+        s.set_sleeping(false);
+    });
+}
+
+#[test]
+fn native_activation_revokes_pending_and_unspent_shell_tokens_across_seat_return() {
+    activation_revocation_across(|s| {
+        s.set_seat_active(false);
+        s.set_seat_active(true);
+    });
+}
+
+fn activation_revocation_across(
+    edge: impl FnOnce(&lawn_compositor::session::session_controller::SessionController),
+) {
     use lawn_compositor::session::{
         session_controller::SessionController, session_state::SessionState,
     };
@@ -6642,8 +6659,7 @@ fn native_activation_revokes_pending_and_unspent_shell_tokens_across_session_sle
     tokens.send(mint()).unwrap();
     assert_eq!(f.recv(&rx), 1);
     let unused = mint();
-    session.set_sleeping(true);
-    session.set_sleeping(false);
+    edge(&session);
     tokens.send(unused).unwrap();
     assert_eq!(f.recv(&rx), 2);
     let target = f
@@ -6659,6 +6675,200 @@ fn native_activation_revokes_pending_and_unspent_shell_tokens_across_session_sle
     assert!(!target.state().is_minimized());
     assert!(target.is_active());
     tokens.send(String::new()).unwrap();
+    client.join().unwrap();
+    f.drain();
+}
+
+#[test]
+fn native_activation_seat_return_requires_fresh_authority_before_revealing_a_window() {
+    use lawn_compositor::compositor::sub_surface::SurfaceHierarchy;
+    use lawn_compositor::session::{
+        session_controller::SessionController, session_state::SessionState,
+    };
+    use lawn_compositor::wm::window_observer::WindowObserver;
+    let f = Fixture::with_scene(true);
+    let session = SessionController::new(None, None, SessionState::Active);
+    f.seat.set_session_gate(Some(session.clone()));
+    f.manager.set_session_gate(Some(session.clone()));
+    f.activation.observe_session(&session);
+    let peer = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, permit) = mpsc::channel::<Option<String>>();
+    let client = thread::spawn(move || {
+        let mut c = Client::new(peer);
+        let _pointer = c.seat.get_pointer(&c.q.handle(), ());
+        let target = c.map(200, 150);
+        target.t.set_title("target".into());
+        let source = c.map(200, 150);
+        source.t.set_title("source".into());
+        c.sync();
+        tx.send(()).unwrap();
+        while let Some(token) = permit.recv().unwrap() {
+            c.sync();
+            let token = if token.is_empty() {
+                let serial = c
+                    .state
+                    .events
+                    .iter()
+                    .find_map(|event| match event {
+                        Event::Press(s) => Some(*s),
+                        _ => None,
+                    })
+                    .unwrap();
+                c.activation_token(Some(&source.surface), Some(serial))
+            } else {
+                token
+            };
+            c.activation.activate(token, &target.surface);
+            c.sync();
+            tx.send(()).unwrap();
+        }
+    });
+    f.recv(&rx);
+    let ws = f.manager.windows();
+    let source = ws.iter().find(|w| w.title() == "source").unwrap();
+    let target = ws.iter().find(|w| w.title() == "target").unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            source.set_bounds(t, Rect::new(100, 100, 200, 150));
+            let point = PointF::new(150., 150.);
+            f.seat.on_pointer_motion(t, 1_000_000, point, None);
+            f.seat
+                .on_pointer_button(t, 2_000_000, point, ev::BTN_LEFT, true);
+            f.seat
+                .on_pointer_button(t, 3_000_000, point, ev::BTN_LEFT, false);
+            target.minimize(t);
+            target.set_hidden(t, true);
+        })
+        .unwrap();
+    let mint = || {
+        f.dispatcher
+            .mutate(|t| f.activation.create_shell_token(t))
+            .unwrap()
+    };
+    let use_token = |token| {
+        go.send(Some(token)).unwrap();
+        f.recv(&rx);
+    };
+    let unchanged = || {
+        assert!(target.is_hidden() && target.state().is_minimized());
+        assert!(source.is_active() && !target.is_active());
+        assert_eq!(f.seat.focused_surface(), source.root_surface());
+    };
+    unchanged();
+    let outstanding = mint();
+    session.set_seat_active(false);
+    let minted_while_off = mint();
+    use_token(outstanding);
+    unchanged();
+    session.set_seat_active(true);
+    use_token(minted_while_off);
+    unchanged();
+    use_token(String::new()); // Unspent pre-revoke pointer serial cannot mint a fresh grant.
+    unchanged();
+
+    // Window observers are synchronous. A seat handoff during the first lawful
+    // unhide must not let later restore/focus effects cross into the new seat.
+    struct SwitchSeat(Rc<SessionController>);
+    impl WindowObserver for SwitchSeat {
+        fn on_window_hidden_changed(&self, _: &mut SurfaceHierarchy, _: &Window) {
+            self.0.set_seat_active(false);
+            self.0.set_seat_active(true);
+        }
+    }
+    let observer: Rc<dyn WindowObserver> = Rc::new(SwitchSeat(session.clone()));
+    let id = target.add_observer(&observer);
+    use_token(mint());
+    assert!(!target.is_hidden());
+    assert!(target.state().is_minimized() && source.is_active());
+    assert_eq!(f.seat.focused_surface(), source.root_surface());
+    target.remove_observer(id);
+    use_token(mint());
+    assert!(target.is_active() && !target.state().is_minimized());
+    assert_eq!(f.seat.focused_surface(), target.root_surface());
+    // The WM also emits a pre-change signal before committing its active
+    // target. This callback must not transfer a launch grant to a new seat.
+    f.dispatcher
+        .mutate(|t| f.manager.activation().activate(t, Some(source)))
+        .unwrap();
+    impl lawn_compositor::wm::activation::ActivationObserver for SwitchSeat {
+        fn on_window_activating(
+            &self,
+            _: &mut SurfaceHierarchy,
+            _: Option<&Window>,
+            _: Option<&Window>,
+        ) {
+            self.0.set_seat_active(false);
+            self.0.set_seat_active(true);
+        }
+        fn on_window_activated(
+            &self,
+            _: &mut SurfaceHierarchy,
+            _: Option<&Window>,
+            _: Option<&Window>,
+        ) {
+        }
+    }
+    let switching: Rc<dyn lawn_compositor::wm::activation::ActivationObserver> =
+        Rc::new(SwitchSeat(session.clone()));
+    let handle = f.manager.activation().add_observer(&switching);
+    use_token(mint());
+    assert!(
+        source.is_active() && !target.is_active(),
+        "pre-change handoff must preserve active window"
+    );
+    assert_eq!(f.seat.focused_surface(), source.root_surface());
+    f.manager.activation().remove_observer(handle);
+
+    // A live epoch is insufficient if the selected window itself changed.
+    struct HideBeforeGain;
+    impl lawn_compositor::wm::activation::ActivationObserver for HideBeforeGain {
+        fn on_window_activating(
+            &self,
+            tree: &mut SurfaceHierarchy,
+            gaining: Option<&Window>,
+            _: Option<&Window>,
+        ) {
+            if let Some(window) = gaining {
+                window.set_hidden(tree, true);
+            }
+        }
+        fn on_window_activated(
+            &self,
+            _: &mut SurfaceHierarchy,
+            _: Option<&Window>,
+            _: Option<&Window>,
+        ) {
+        }
+    }
+    let invalidator: Rc<dyn lawn_compositor::wm::activation::ActivationObserver> =
+        Rc::new(HideBeforeGain);
+    let handle = f.manager.activation().add_observer(&invalidator);
+    use_token(mint());
+    assert!(target.is_hidden() && !target.is_active() && source.is_active());
+    assert_eq!(f.seat.focused_surface(), source.root_surface());
+    f.manager.activation().remove_observer(handle);
+
+    // If loss of the old window has already committed, a handoff in
+    // its observer may clear selection but must not send a new focus.
+    struct SwitchOnLoss(Rc<SessionController>);
+    impl WindowObserver for SwitchOnLoss {
+        fn on_window_activation_changed(&self, _: &mut SurfaceHierarchy, _: &Window, active: bool) {
+            if !active {
+                self.0.set_seat_active(false);
+                self.0.set_seat_active(true);
+            }
+        }
+    }
+    let on_loss: Rc<dyn WindowObserver> = Rc::new(SwitchOnLoss(session.clone()));
+    let on_loss_id = source.add_observer(&on_loss);
+    use_token(mint());
+    assert!(f.manager.activation().active_window().is_none());
+    assert!(!target.is_active() && f.seat.focused_surface().is_none());
+    source.remove_observer(on_loss_id);
+    use_token(mint());
+    assert!(target.is_active());
+    go.send(None).unwrap();
     client.join().unwrap();
     f.drain();
 }

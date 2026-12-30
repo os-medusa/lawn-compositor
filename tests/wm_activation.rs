@@ -478,3 +478,96 @@ fn original_window_specific_layers_for_panel_popups_sheets_and_transients() {
         assert_eq!(layer_for(None), Normal);
     });
 }
+
+#[derive(Clone, Copy)]
+enum Invalidation {
+    Hide,
+    Minimize,
+    NoFocus,
+}
+
+struct InvalidateTarget(Invalidation);
+impl ActivationObserver for InvalidateTarget {
+    fn on_window_activating(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        gaining: Option<&Window>,
+        _: Option<&Window>,
+    ) {
+        if let Some(gaining) = gaining {
+            match self.0 {
+                Invalidation::Hide => gaining.set_hidden(tree, true),
+                Invalidation::Minimize => gaining.minimize(tree),
+                Invalidation::NoFocus => gaining.set_focus_policy(FocusPolicy::NoFocus),
+            }
+        }
+    }
+    fn on_window_activated(
+        &self,
+        _: &mut SurfaceHierarchy,
+        _: Option<&Window>,
+        _: Option<&Window>,
+    ) {
+    }
+}
+
+fn assert_rechecks_selected_target(change: Invalidation) {
+    let f = Fixture::new();
+    let source = f.normal();
+    let target = f.normal();
+    f.edit(|t| source.activate(t));
+    let activation = f.host.activation();
+    let observer: Rc<dyn ActivationObserver> = Rc::new(InvalidateTarget(change));
+    let id = activation.add_observer(&observer);
+    f.edit(|t| {
+        target.activate(t);
+        assert_eq!(f.active(), Some(source.id()));
+        assert!(source.is_active() && !target.is_active());
+    });
+    activation.remove_observer(id);
+    f.edit(|t| {
+        target.set_hidden(t, false);
+        target.restore(t);
+        target.set_focus_policy(FocusPolicy::Normal);
+        target.activate(t);
+        assert_eq!(f.active(), Some(target.id()));
+        assert!(!source.is_active() && target.is_active());
+    });
+}
+
+#[test]
+fn source_activation_rechecks_target_hidden_by_prechange_observer() {
+    assert_rechecks_selected_target(Invalidation::Hide);
+}
+
+#[test]
+fn source_activation_rechecks_target_minimized_by_prechange_observer() {
+    assert_rechecks_selected_target(Invalidation::Minimize);
+}
+
+#[test]
+fn source_activation_rechecks_target_focus_policy_changed_by_prechange_observer() {
+    assert_rechecks_selected_target(Invalidation::NoFocus);
+}
+
+#[test]
+fn source_activation_clears_invalid_fallback_if_old_window_was_removed() {
+    let f = Fixture::new();
+    let source = f.normal();
+    let target = f.normal();
+    f.edit(|t| source.activate(t));
+    let activation = f.host.activation();
+    let observer: Rc<dyn ActivationObserver> = Rc::new(InvalidateTarget(Invalidation::Hide));
+    let id = activation.add_observer(&observer);
+    f.edit(|t| {
+        f.host.destroy_window(t, &source);
+        assert_eq!(f.active(), None);
+        assert!(!source.is_active() && !target.is_active());
+    });
+    activation.remove_observer(id);
+    f.edit(|t| {
+        target.set_hidden(t, false);
+        target.activate(t);
+        assert_eq!(f.active(), Some(target.id()));
+    });
+}

@@ -112,9 +112,7 @@ impl SerialTracker {
     }
     pub fn shutdown(&self) {
         self.active.set(false);
-        for entry in self.activations.borrow_mut().iter_mut() {
-            entry.recipient.clear();
-        }
+        self.revoke_activation_serials();
         for entry in self.interactions.borrow_mut().iter_mut() {
             entry.device.clear();
             entry.surface.clear();
@@ -159,6 +157,13 @@ impl SerialTracker {
             return None;
         }
         Some(client)
+    }
+    /// Unspent input evidence must not mint a new xdg-activation token
+    /// after the seat that delivered the input has lost its authority.
+    pub(crate) fn revoke_activation_serials(&self) {
+        for entry in self.activations.borrow_mut().iter_mut() {
+            entry.recipient.clear();
+        }
     }
     pub fn record_activation_serial<R: Resource>(&self, serial: u32, recipient: &R) {
         self.record_activation_at(serial, recipient, Instant::now());

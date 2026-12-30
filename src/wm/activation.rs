@@ -42,6 +42,9 @@ pub struct Activation {
     observers: RefCell<Vec<Observer>>,
     next_id: Cell<u64>,
     updating: Cell<bool>,
+    // Distinguishes this change from a newer activation initiated by a
+    // post-change observer, even if it selected the same window again.
+    change: Cell<u64>,
 }
 impl Activation {
     pub fn new(host: &Rc<dyn WindowHost>) -> Self {
@@ -51,6 +54,7 @@ impl Activation {
             observers: RefCell::default(),
             next_id: Cell::new(0),
             updating: Cell::new(false),
+            change: Cell::new(0),
         }
     }
     pub fn active_window(&self) -> Option<Rc<Window>> {
@@ -95,6 +99,14 @@ impl Activation {
         None
     }
     pub fn activate(&self, tree: &mut SurfaceHierarchy, window: Option<&Window>) {
+        self.activate_while(tree, window, &|| true);
+    }
+    pub(crate) fn activate_while(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        window: Option<&Window>,
+        admitted: &dyn Fn() -> bool,
+    ) {
         if self.updating.get() {
             return;
         }
@@ -102,17 +114,17 @@ impl Activation {
         if window.is_some() && target.is_none() {
             return;
         }
-        self.set_active_window(tree, target);
+        self.set_active_window(tree, target, admitted);
     }
     pub fn deactivate(&self, tree: &mut SurfaceHierarchy, window: &Window) {
         if self.updating.get() || self.active_window().is_none_or(|w| w.id() != window.id()) {
             return;
         }
-        self.set_active_window(tree, self.next_activatable_window(window));
+        self.set_active_window(tree, self.next_activatable_window(window), &|| true);
     }
     pub fn on_window_removing(&self, tree: &mut SurfaceHierarchy, window: &Window) {
         if self.active_window().is_some_and(|w| w.id() == window.id()) {
-            self.set_active_window(tree, self.next_activatable_window(window));
+            self.set_active_window(tree, self.next_activatable_window(window), &|| true);
         }
     }
     fn next_activatable_window(&self, ignore: &Window) -> Option<Rc<Window>> {
@@ -123,34 +135,84 @@ impl Activation {
             .rev()
             .find(|w| w.id() != ignore.id() && w.is_visible() && self.can_activate(Some(w)))
     }
-    fn set_active_window(&self, tree: &mut SurfaceHierarchy, target: Option<Rc<Window>>) {
+    fn selected_target_is_live(&self, w: &Window) -> bool {
+        self.host.upgrade().is_some_and(|h| h.has_window(w)) && self.can_activate(Some(w))
+    }
+    fn set_active_window(
+        &self,
+        tree: &mut SurfaceHierarchy,
+        target: Option<Rc<Window>>,
+        admission: &dyn Fn() -> bool,
+    ) {
+        // Keep the effective target selected by activatable_for(); checking
+        // it again is not permission to redirect an already admitted request.
+        // Clearing focus (including trusted teardown) never needs a grant.
+        let admitted = || {
+            target
+                .as_deref()
+                .is_none_or(|w| admission() && self.selected_target_is_live(w))
+        };
         let old = self.active_window();
+        if !admitted() {
+            if old.is_some_and(|w| !self.selected_target_is_live(&w)) {
+                self.activate(tree, None);
+            }
+            return;
+        }
         if old.as_ref().map(|w| w.id()) == target.as_ref().map(|w| w.id()) {
             return;
         }
+        let before = self.change.get();
         self.updating.set(true);
         self.notify(tree, |o, t| {
-            o.on_window_activating(t, target.as_deref(), old.as_deref())
+            if self.change.get() == before && admitted() {
+                o.on_window_activating(t, target.as_deref(), old.as_deref());
+            }
         });
+        // Pre-change observers may withdraw authority, remove the chosen
+        // window or alter visibility/modal/focus policy. Keep the previous
+        // valid selection; on_window_removing may have changed it already.
+        if self.change.get() != before || !admitted() {
+            self.updating.set(false);
+            if self.change.get() == before
+                && self
+                    .active_window()
+                    .is_some_and(|w| !self.selected_target_is_live(&w))
+            {
+                self.activate(tree, None);
+            }
+            return;
+        }
+        let change = before.checked_add(1).expect("activation change exhausted");
+        self.change.set(change);
+        let still_current = || self.change.get() == change && admitted();
         let lost = self.active_window();
-        // A synchronous observer may retire a window, so never resurrect it.
-        let target = target.filter(|w| !w.is_retired());
         self.active
             .replace(target.as_ref().map(Rc::downgrade).unwrap_or_default());
         if let Some(lost) = &lost {
             lost.set_active_internal(tree, false);
         }
-        if let Some(active) = self.active_window() {
+        if let Some(active) = self.active_window().filter(|_| still_current()) {
             active.set_active_internal(tree, true);
-            if let Some(host) = self.host.upgrade() {
+            if still_current()
+                && let Some(host) = self.host.upgrade()
+            {
                 host.raise_window(tree, &active);
             }
         }
         self.updating.set(false);
         self.notify(tree, |o, t| {
-            let active = self.active_window();
-            o.on_window_activated(t, active.as_deref(), lost.as_deref());
+            if still_current() {
+                let active = self.active_window();
+                o.on_window_activated(t, active.as_deref(), lost.as_deref());
+            }
         });
+        // A post-commit handoff can interrupt raising or keyboard focus.
+        // Reconcile the partially published gain to no active window; never
+        // cancel a newer change or implicitly reactivate the old window.
+        if self.change.get() == change && !admitted() && self.active_window().is_some() {
+            self.activate(tree, None);
+        }
     }
     pub fn add_observer(&self, observer: &Rc<dyn ActivationObserver>) -> ActivationObserverId {
         let weak = Rc::downgrade(observer);

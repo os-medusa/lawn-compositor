@@ -671,3 +671,43 @@ fn unavailable_lock_and_previous_phase_or_unknown_head_cannot_certify() {
     .unwrap();
     assert_eq!(s.state(), SessionState::Active);
 }
+
+#[test]
+fn ordinary_focus_and_activation_require_an_awake_owned_seat() {
+    struct Auth;
+    impl EventSink for Auth {}
+    let sink: Rc<dyn EventSink> = Rc::new(Auth);
+    for state in [
+        SessionState::Active,
+        SessionState::Locked,
+        SessionState::Login,
+    ] {
+        let session = SessionController::new(None, None, state);
+        session.set_auth_input(Some(&sink));
+        let ordinary = state == SessionState::Active;
+        let check = |live: bool| {
+            assert_eq!(
+                session.allows_focus(None),
+                ordinary && live,
+                "{state:?} focus"
+            );
+            assert_eq!(
+                session.allows_activation(),
+                ordinary && live,
+                "{state:?} activation"
+            );
+            assert_eq!(session.restricts_input(), !ordinary || !live);
+            if !ordinary || !live {
+                assert_eq!(session.secure_input().is_some(), live);
+            }
+        };
+        check(true);
+        session.set_seat_active(false);
+        check(false);
+        session.set_sleeping(true);
+        session.set_seat_active(true);
+        check(false);
+        session.set_sleeping(false);
+        check(true);
+    }
+}

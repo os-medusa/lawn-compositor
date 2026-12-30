@@ -1257,13 +1257,57 @@ impl WindowManager {
         }
     }
     pub fn unhide_application(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {
+        self.unhide_application_while(t, w, &|| true);
+    }
+    fn unhide_application_while(
+        &self,
+        t: &mut SurfaceHierarchy,
+        w: Option<&Window>,
+        admitted: &impl Fn() -> bool,
+    ) {
         let Some(w) = w.filter(|w| !w.skip_taskbar(t)) else {
             return;
         };
         for candidate in self.windows() {
             if candidate.is_hidden() && self.belongs_to_application(t, &candidate, w) {
-                candidate.set_hidden(t, false);
+                if !admitted() {
+                    return;
+                }
+                if !candidate.is_retired() && self.has_window(&candidate) {
+                    candidate.set_hidden(t, false);
+                }
             }
+        }
+    }
+    /// Unlike ordinary focus, a launch activation may also reveal an app
+    /// and restore its target. Window observers can synchronously revoke the
+    /// request during any one of these effects, even if the seat returns.
+    pub(crate) fn activate_launched_window(
+        &self,
+        t: &mut SurfaceHierarchy,
+        w: &Window,
+        grant_is_current: impl Fn() -> bool,
+    ) {
+        let root = w.root_surface();
+        let admitted = || {
+            self.allows_activation()
+                && grant_is_current()
+                && self.has_window(w)
+                && !w.is_retired()
+                && root.is_some()
+                && w.root_surface() == root
+                && !w.is_popup()
+                && !w.is_shell_window()
+        };
+        self.unhide_application_while(t, Some(w), &admitted);
+        if w.is_hidden() && admitted() {
+            w.set_hidden(t, false);
+        }
+        if w.state().is_minimized() && admitted() {
+            w.restore(t);
+        }
+        if admitted() {
+            self.activation().activate_while(t, Some(w), &admitted);
         }
     }
     pub fn hide_other_applications(&self, t: &mut SurfaceHierarchy, w: Option<&Window>) {

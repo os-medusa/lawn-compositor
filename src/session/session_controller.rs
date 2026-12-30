@@ -181,11 +181,16 @@ impl SessionController {
     pub fn seat_active(&self) -> bool {
         self.seat_active.get() && !self.terminal_renderer_withdrawn.get()
     }
+    /// Ordinary input, focus and protocol effects have the same owner.
+    /// Logical session activity alone is not proof of an awake, owned seat.
+    fn ordinary_seat_active(&self) -> bool {
+        self.state() == SessionState::Active && self.seat_active() && !self.is_sleeping()
+    }
     /// Narrow external Dock/Panel protocol admission. A supervised process
     /// may retain its connection for empty/revoked snapshots, but no
     /// application metadata or controls may cross sleep, VT or lock edges.
     pub fn allows_supervised_shell(&self) -> bool {
-        self.state() == SessionState::Active && !self.is_sleeping() && self.seat_active()
+        self.ordinary_seat_active()
     }
     /// VT/seat ownership is independent of system suspend. Withdraw old
     /// presentation and protocol generations on either actual edge.
@@ -511,16 +516,13 @@ impl SessionController {
 }
 impl SessionGate for SessionController {
     fn restricts_input(&self) -> bool {
-        // A terminal native renderer is dark/unknown until actual shutdown.
-        // The already-ready event batch must not deliver ordinary input or
-        // activate/focus clients. Other seat and secure policy is unchanged.
-        self.is_blocked() || self.terminal_renderer_withdrawn.get()
+        !self.ordinary_seat_active()
     }
     fn input_root(&self) -> Option<NodeRef> {
         None
     }
     fn secure_input(&self) -> Option<Rc<dyn EventSink>> {
-        if self.terminal_renderer_withdrawn.get() {
+        if !self.seat_active() || self.is_sleeping() {
             return None;
         }
         self.auth_input.borrow().as_ref().and_then(Weak::upgrade)

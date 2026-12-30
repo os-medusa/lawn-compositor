@@ -8,7 +8,7 @@ use crate::{
         sub_surface::{SurfaceHierarchy, SurfaceId},
         surface_observer::{ObserverId, SurfaceObserver},
     },
-    input::seat::Seat,
+    input::{seat::Seat, session_gate::SessionGate},
     session::{
         session_controller::{SessionController, SessionObserverId},
         session_state::{SessionObserver, SessionState},
@@ -37,6 +37,13 @@ pub const MAX_TOKENS: usize = 128;
 pub const TOKEN_LIFETIME: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy)]
 pub struct GlobalData(u64);
+/// Authority travels with the single-use token, then with a pending map;
+/// deferred/reentrant effects may not borrow the next session's authority.
+#[derive(Clone)]
+struct ActivationGrant {
+    deadline: Instant,
+    session: Option<(Weak<SessionController>, u64)>,
+}
 pub struct XdgActivation {
     this: Weak<Self>,
     dispatcher: SurfaceDispatcher,
@@ -45,8 +52,8 @@ pub struct XdgActivation {
     server: Weak<Server<ProtocolState>>,
     resources: SurfaceResources,
     lifetime: Duration,
-    tokens: RefCell<HashMap<String, Instant>>,
-    pending: RefCell<HashMap<SurfaceId, (Instant, ObserverId)>>,
+    tokens: RefCell<HashMap<String, ActivationGrant>>,
+    pending: RefCell<HashMap<SurfaceId, (ActivationGrant, ObserverId)>>,
     session: RefCell<Option<(Weak<SessionController>, SessionObserverId)>>,
 }
 impl XdgActivation {
@@ -71,6 +78,15 @@ impl XdgActivation {
         })
     }
     pub fn observe_session(&self, session: &Rc<SessionController>) {
+        if self
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|(old, _)| old.ptr_eq(&Rc::downgrade(session)))
+        {
+            return;
+        }
+        self.revoke();
         if let Some((prior, id)) = self.session.take()
             && let Some(prior) = prior.upgrade()
         {
@@ -82,17 +98,46 @@ impl XdgActivation {
             self.session.replace(Some((Rc::downgrade(session), id)));
         }
     }
-    fn allowed(&self) -> bool {
+    fn seat_allows_activation(&self) -> bool {
         self.seat.upgrade().is_some_and(|seat| {
             seat.session_gate()
                 .is_none_or(|gate| gate.allows_activation())
-        }) && self.session.borrow().as_ref().is_none_or(|(session, _)| {
-            session
-                .upgrade()
-                .is_some_and(|s| !s.is_blocked() && !s.is_sleeping())
         })
     }
+    fn new_grant(&self) -> Option<ActivationGrant> {
+        if !self.seat_allows_activation() {
+            return None;
+        }
+        let session = if let Some((owner, _)) = self.session.borrow().as_ref() {
+            let session = owner.upgrade()?;
+            if !session.allows_activation() {
+                return None;
+            }
+            Some((owner.clone(), session.transition_epoch()))
+        } else {
+            None
+        };
+        Some(ActivationGrant {
+            deadline: Instant::now() + self.lifetime,
+            session,
+        })
+    }
+    fn grant_is_current(&self, grant: &ActivationGrant) -> bool {
+        if Instant::now() >= grant.deadline || !self.seat_allows_activation() {
+            return false;
+        }
+        match (&grant.session, self.session.borrow().as_ref()) {
+            (None, None) => true,
+            (Some((issuer, epoch)), Some((owner, _))) if issuer.ptr_eq(owner) => owner
+                .upgrade()
+                .is_some_and(|s| s.allows_activation() && s.transition_epoch() == *epoch),
+            _ => false,
+        }
+    }
     fn revoke(&self) {
+        if let Some(server) = self.server.upgrade() {
+            server.serial_tracker().revoke_activation_serials();
+        }
         self.tokens.borrow_mut().clear();
         let pending = self.pending.take();
         self.dispatcher.mutate_when_idle(move |t| {
@@ -105,12 +150,12 @@ impl XdgActivation {
         let now = Instant::now();
         self.tokens
             .borrow_mut()
-            .retain(|_, deadline| *deadline > now);
+            .retain(|_, grant| grant.deadline > now);
         let expired: Vec<_> = self
             .pending
             .borrow()
             .iter()
-            .filter_map(|(id, (deadline, _))| (*deadline <= now).then_some(*id))
+            .filter_map(|(id, (grant, _))| (grant.deadline <= now).then_some(*id))
             .collect();
         for id in expired {
             self.remove_pending(t, id);
@@ -121,10 +166,10 @@ impl XdgActivation {
             t.remove_surface_observer(id, observer);
         }
     }
-    fn insert_token(&self, token: &str) {
+    fn insert_token(&self, token: &str, grant: ActivationGrant) {
         let mut tokens = self.tokens.borrow_mut();
         if tokens.len() < MAX_TOKENS {
-            tokens.insert(token.to_owned(), Instant::now() + self.lifetime);
+            tokens.insert(token.to_owned(), grant);
         }
     }
     fn create_token(
@@ -138,9 +183,9 @@ impl XdgActivation {
     ) -> String {
         self.prune(t);
         let token = Uuid::generate().to_string();
-        if !self.allowed() {
+        let Some(grant) = self.new_grant() else {
             return token;
-        }
+        };
         let Some(seat) = seat.filter(|s| {
             self.seat
                 .upgrade()
@@ -184,7 +229,7 @@ impl XdgActivation {
             .upgrade()
             .is_some_and(|s| s.serial_tracker().consume_activation_serial(serial, client))
         {
-            self.insert_token(&token);
+            self.insert_token(&token, grant);
         }
         token
     }
@@ -193,12 +238,17 @@ impl XdgActivation {
     pub fn create_shell_token(&self, t: &mut SurfaceHierarchy) -> String {
         self.prune(t);
         let token = Uuid::generate().to_string();
-        if self.allowed() {
-            self.insert_token(&token);
+        if let Some(grant) = self.new_grant() {
+            self.insert_token(&token, grant);
         }
         token
     }
-    fn activate_mapped(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) -> bool {
+    fn activate_mapped(
+        &self,
+        t: &mut SurfaceHierarchy,
+        surface: SurfaceId,
+        grant: &ActivationGrant,
+    ) -> bool {
         let Some(manager) = self.manager.upgrade() else {
             return false;
         };
@@ -206,24 +256,19 @@ impl XdgActivation {
             return false;
         };
         if w.root_surface() == Some(surface) && !w.is_popup() && !w.is_shell_window() {
-            manager.unhide_application(t, Some(&w));
-            w.set_hidden(t, false);
-            if w.state().is_minimized() {
-                w.restore(t);
-            }
-            manager.activation().activate(t, Some(&w));
+            manager.activate_launched_window(t, &w, || self.grant_is_current(grant));
         }
         true
     }
     fn activate(&self, t: &mut SurfaceHierarchy, token: &str, surface: Option<SurfaceId>) {
         self.prune(t);
-        let Some(deadline) = self.tokens.borrow_mut().remove(token) else {
+        let Some(grant) = self.tokens.borrow_mut().remove(token) else {
             return;
         };
-        let Some(surface) = surface.filter(|_| self.allowed()) else {
+        let Some(surface) = surface.filter(|_| self.grant_is_current(&grant)) else {
             return;
         };
-        if self.activate_mapped(t, surface) {
+        if self.activate_mapped(t, surface, &grant) {
             self.remove_pending(t, surface);
             return;
         }
@@ -232,7 +277,7 @@ impl XdgActivation {
         {
             let mut pending = self.pending.borrow_mut();
             if let Some((existing, _)) = pending.get_mut(&surface) {
-                *existing = deadline;
+                *existing = grant;
                 return;
             }
             if pending.len() >= MAX_TOKENS {
@@ -244,9 +289,7 @@ impl XdgActivation {
         };
         let this: Rc<dyn SurfaceObserver> = this;
         if let Some(observer) = t.add_surface_observer(surface, &this) {
-            self.pending
-                .borrow_mut()
-                .insert(surface, (deadline, observer));
+            self.pending.borrow_mut().insert(surface, (grant, observer));
         }
     }
 }
@@ -256,10 +299,10 @@ impl SurfaceObserver for XdgActivation {
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
         self.prune(t);
-        let Some((_, observer)) = self.pending.borrow().get(&id).copied() else {
+        let Some((grant, observer)) = self.pending.borrow().get(&id).cloned() else {
             return;
         };
-        if !self.allowed() || self.activate_mapped(t, id) {
+        if !self.grant_is_current(&grant) || self.activate_mapped(t, id, &grant) {
             self.remove_pending(t, id);
             return;
         }
@@ -274,12 +317,12 @@ impl SurfaceObserver for XdgActivation {
                     return;
                 };
                 this.prune(t);
-                let current = this
-                    .pending
-                    .borrow()
-                    .get(&id)
-                    .is_some_and(|(_, registered)| *registered == observer);
-                if current && (!this.allowed() || this.activate_mapped(t, id)) {
+                let Some((grant, current)) = this.pending.borrow().get(&id).cloned() else {
+                    return;
+                };
+                if current == observer
+                    && (!this.grant_is_current(&grant) || this.activate_mapped(t, id, &grant))
+                {
                     this.remove_pending(t, id);
                 }
             });
@@ -287,6 +330,11 @@ impl SurfaceObserver for XdgActivation {
     }
 }
 impl SessionObserver for XdgActivation {
+    fn on_session_seat_active_changed(&self, active: bool) {
+        if !active {
+            self.revoke();
+        }
+    }
     fn on_session_state_changed(&self, state: SessionState) {
         if state.is_blocked() {
             self.revoke();
