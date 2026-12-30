@@ -3,6 +3,7 @@
 //! presentation operation. GPU and KMS ownership is established only
 //! by executing the selected plan.
 use super::scanout_controller::PlaneContent;
+use crate::render::output_scheduler::WakeHint;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameDemand {
@@ -105,6 +106,23 @@ impl FrameDemand {
 }
 
 impl FramePlan {
+    /// Only affirmative output-local visual-only demand can request an
+    /// experimental earlier wake. Do not infer absence from a missed probe.
+    pub(crate) fn wake_hint(self) -> WakeHint {
+        match self {
+            Self::CallbacksOnly => WakeHint::CallbacksOnly,
+            Self::Present(FrameDemand {
+                scene_damage: true,
+                callbacks: false,
+                required_copy: false,
+                presentation_feedback: false,
+                producer: false,
+                capture: false,
+            }) => WakeHint::VisualOnly,
+            _ => WakeHint::Unknown,
+        }
+    }
+
     pub fn force(self) -> Self {
         match self {
             Self::Present(demand) | Self::CopiesOnly(demand) => Self::Present(demand),
@@ -154,5 +172,50 @@ mod tests {
             assert_eq!(demand.plan(false), FramePlan::Present(demand));
         }
         assert_eq!(FrameDemand::default().plan(false), FramePlan::Idle);
+    }
+
+    #[test]
+    fn visual_wake_proof_excludes_protocol_copy_and_external_producer_debt() {
+        assert_eq!(
+            FramePlan::CallbacksOnly.wake_hint(),
+            WakeHint::CallbacksOnly
+        );
+        let visual = FrameDemand {
+            scene_damage: true,
+            ..Default::default()
+        };
+        assert_eq!(visual.plan(false).wake_hint(), WakeHint::VisualOnly);
+        for debt in [
+            FrameDemand {
+                callbacks: true,
+                ..visual
+            },
+            FrameDemand {
+                required_copy: true,
+                ..visual
+            },
+            FrameDemand {
+                presentation_feedback: true,
+                ..visual
+            },
+            FrameDemand {
+                producer: true,
+                ..visual
+            },
+            FrameDemand {
+                capture: true,
+                ..visual
+            },
+            FrameDemand {
+                producer: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(debt.plan(false).wake_hint(), WakeHint::Unknown);
+        }
+        assert_eq!(
+            FrameDemand::default().plan(true).wake_hint(),
+            WakeHint::Unknown
+        );
     }
 }

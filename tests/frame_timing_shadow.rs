@@ -27,6 +27,9 @@ impl Head {
     }
     fn submit(&mut self, full: bool) -> (u64, Time, Time) {
         self.scheduler.request(Reason::Scene, full);
+        self.submit_armed()
+    }
+    fn submit_armed(&mut self) -> (u64, Time, Time) {
         self.now
             .set(self.now.get().max(self.scheduler.deadline().unwrap()));
         let frame = self.scheduler.begin();
@@ -37,6 +40,16 @@ impl Head {
     }
     fn draw(&mut self, full: bool, route: DrawRoute, took: Duration) {
         let (frame, start, aimed) = self.submit(full);
+        self.finish_draw(frame, start, aimed, route, took);
+    }
+    fn finish_draw(
+        &mut self,
+        frame: u64,
+        start: Time,
+        aimed: Time,
+        route: DrawRoute,
+        took: Duration,
+    ) {
         self.scheduler.drawn_observed(
             frame,
             DrawObservation {
@@ -56,6 +69,175 @@ impl Head {
     fn latest(&self) -> &ShadowCostSample {
         self.scheduler.cost_shadow_samples().last().unwrap()
     }
+}
+
+fn rare_route_head(augment: bool) -> Head {
+    let mut h = Head::new(true);
+    h.scheduler.set_cost_augmentation(augment);
+    for _ in 0..12 {
+        h.draw(false, DrawRoute::Hybrid, 5 * MS);
+    }
+    for _ in 0..K_DRAW_TIME_WINDOW {
+        h.draw(false, DrawRoute::Composited, MS);
+    }
+    assert_eq!(h.scheduler.draw_budget(), PERIOD / 3);
+    h
+}
+
+#[test]
+fn earlier_visual_wake_retains_measured_rare_route_after_global_window_eviction() {
+    let mut control = rare_route_head(false);
+    let mut experiment = rare_route_head(true);
+    assert_eq!(control.now.get(), experiment.now.get());
+    assert_eq!(experiment.scheduler.deadline(), None);
+    let base = experiment.now.get();
+    for h in [&mut control, &mut experiment] {
+        h.scheduler.request_visual_only(Reason::Scene);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        Some(base + PERIOD - PERIOD / 3)
+    );
+    assert_eq!(experiment.scheduler.deadline(), Some(base + 3 * MS));
+    let (frame, start, aimed) = control.submit_armed();
+    let (other, other_start, other_aim) = experiment.submit_armed();
+    assert_eq!(aimed, other_aim);
+    assert_eq!(aimed, base + PERIOD);
+    let before_control = control.scheduler.stats().fixed_measured_misses;
+    let before_experiment = experiment.scheduler.stats().fixed_measured_misses;
+    control.finish_draw(frame, start, aimed, DrawRoute::Hybrid, 5 * MS);
+    experiment.finish_draw(other, other_start, other_aim, DrawRoute::Hybrid, 5 * MS);
+    assert_eq!(
+        control.scheduler.stats().fixed_measured_misses,
+        before_control + 1
+    );
+    assert_eq!(
+        experiment.scheduler.stats().fixed_measured_misses,
+        before_experiment
+    );
+    assert_eq!(experiment.latest().baseline_budget, PERIOD / 3);
+    assert_eq!(experiment.latest().conditional_budget, Some(7 * MS));
+    assert_eq!(experiment.scheduler.stats().earlier_budget_frames, 1);
+    assert_eq!(experiment.scheduler.deadline(), None);
+}
+
+#[test]
+fn earlier_budget_does_not_postpone_coalesced_demand_or_choose_callback_deadline() {
+    let mut control = rare_route_head(false);
+    let mut experiment = rare_route_head(true);
+    for h in [&mut control, &mut experiment] {
+        h.scheduler.request_callbacks_only(Reason::Surface);
+        h.scheduler.request_visual_only(Reason::Scene);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        experiment.scheduler.deadline()
+    );
+    for h in [&mut control, &mut experiment] {
+        h.now.set(h.scheduler.deadline().unwrap());
+        let frame = h.scheduler.begin();
+        assert!(h.scheduler.callbacks_only_ready(frame));
+        h.scheduler.callbacks_only_completed(frame);
+        assert_eq!(h.scheduler.deadline(), None);
+    }
+    assert_eq!(experiment.scheduler.stats().earlier_budget_frames, 0);
+    experiment.scheduler.request_visual_only(Reason::Scene);
+    let earlier = experiment.scheduler.deadline().unwrap();
+    experiment.scheduler.request_callbacks_only(Reason::Surface);
+    experiment.scheduler.request(Reason::Scene, true);
+    for _ in 0..20 {
+        experiment.scheduler.request(Reason::Surface, false);
+        assert_eq!(experiment.scheduler.deadline(), Some(earlier));
+    }
+    experiment.now.set(earlier);
+    let frame = experiment.scheduler.begin();
+    assert_ne!(frame, 0);
+    // A request during the selected draw is not swallowed by its snapshot.
+    experiment.scheduler.request_callbacks_only(Reason::Surface);
+    experiment.scheduler.callbacks_only_completed(frame);
+    assert!(experiment.scheduler.deadline().unwrap() > earlier);
+    experiment.now.set(experiment.scheduler.deadline().unwrap());
+    let callback = experiment.scheduler.begin();
+    assert_ne!(callback, 0);
+    experiment.scheduler.callbacks_only_completed(callback);
+    assert_eq!(experiment.scheduler.deadline(), None);
+    assert_eq!(experiment.scheduler.stats().earlier_budget_frames, 1);
+}
+
+#[test]
+fn earlier_budget_yields_to_legacy_full_repaint_slot_selection_after_delay() {
+    let mut control = rare_route_head(false);
+    let mut experiment = rare_route_head(true);
+    // A delayed full repaint must choose the source's next viable slot,
+    // independent of the preceding early visual-only arm.
+    for h in [&mut control, &mut experiment] {
+        h.scheduler.request_visual_only(Reason::Scene);
+        h.now.set(h.now.get() + PERIOD + 9 * MS);
+        h.scheduler.request(Reason::Scene, true);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        experiment.scheduler.deadline()
+    );
+    assert!(experiment.scheduler.deadline().unwrap() > experiment.now.get());
+    let (_, _, aim) = control.submit_armed();
+    let (_, _, experimental_aim) = experiment.submit_armed();
+    assert_eq!(aim, experimental_aim);
+    assert_eq!(experiment.scheduler.stats().earlier_budget_frames, 0);
+}
+
+#[test]
+fn earlier_budget_never_uses_unknown_or_queued_wake_as_visual_proof() {
+    let mut control = rare_route_head(false);
+    let mut experiment = rare_route_head(true);
+    for h in [&mut control, &mut experiment] {
+        h.scheduler.set_max_pending_frames(2);
+        h.scheduler.request(Reason::Scene, false);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        experiment.scheduler.deadline()
+    );
+    for h in [&mut control, &mut experiment] {
+        // Work admitted with an exact accepted pending image must preserve
+        // the original scheduling/queue authority even with fresh visual debt.
+        h.submit_armed();
+        h.scheduler.request_visual_only(Reason::Scene);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        experiment.scheduler.deadline()
+    );
+    assert_eq!(experiment.scheduler.stats().earlier_budget_frames, 0);
+}
+
+#[test]
+fn earlier_budget_rejects_aged_unknown_and_reconfigured_timing() {
+    use lawn_compositor::render::refresh_mode::RefreshMode;
+    let mut control = rare_route_head(false);
+    let mut experiment = rare_route_head(true);
+    for h in [&mut control, &mut experiment] {
+        h.now.set(h.now.get() + K_FULL_REPAINT_MEMORY + PERIOD);
+        assert_eq!(h.scheduler.deadline(), None);
+        h.draw(false, DrawRoute::Composited, MS); // establish fresh cadence
+        h.scheduler.request_visual_only(Reason::Scene);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        experiment.scheduler.deadline()
+    );
+    for h in [&mut control, &mut experiment] {
+        assert!(h.scheduler.set_refresh_mode(RefreshMode::Variable));
+        h.scheduler.request_visual_only(Reason::Scene);
+        assert_eq!(h.scheduler.deadline(), Some(h.now.get()));
+        assert!(h.scheduler.set_refresh_mode(RefreshMode::Fixed));
+        h.scheduler.request_visual_only(Reason::Scene);
+    }
+    assert_eq!(
+        control.scheduler.deadline(),
+        experiment.scheduler.deadline()
+    );
+    assert_eq!(experiment.scheduler.stats().earlier_budget_frames, 0);
 }
 
 #[test]

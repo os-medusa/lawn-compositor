@@ -9,7 +9,7 @@ use super::refresh_mode::RefreshMode;
 use std::collections::VecDeque;
 #[path = "frame_timing.rs"]
 mod frame_timing;
-use frame_timing::{CostShadow, ShadowPending, ShadowPrediction};
+use frame_timing::{CostMode, CostShadow, ShadowPending, ShadowPrediction};
 pub use frame_timing::{
     DrawObservation, DrawRoute, DrawTimeSource, ShadowCostClass, ShadowCostSample, ShadowCostStats,
 };
@@ -42,6 +42,12 @@ pub enum Reason {
     Surface,
     Decoration,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeHint {
+    Unknown,
+    CallbacksOnly,
+    VisualOnly,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub requests: u64,
@@ -68,11 +74,19 @@ pub struct Stats {
     pub adaptive_healthy_samples: u64,
     pub adaptive_downshifts: u64,
     pub adaptive_upshifts: u64,
+    /// A selected earlier-only budget survived to a matching scheduler
+    /// attempt. It does not assert that the fresh plan rendered or presented.
+    pub earlier_budget_frames: u64,
 }
 #[derive(Default)]
 struct AdaptiveQueue {
     healthy: usize,
     last_sample: Option<Time>,
+}
+#[derive(Clone, Copy)]
+struct EarlierWake {
+    slot: Time,
+    budget: Duration,
 }
 #[derive(Clone, Copy)]
 struct Pending {
@@ -151,6 +165,7 @@ pub struct OutputScheduler {
     adaptive_queue: Option<AdaptiveQueue>,
     cost_shadow: Option<Box<CostShadow>>,
     frame_prediction: Option<ShadowPrediction>,
+    earlier_wake: Option<EarlierWake>,
     failures: u32,
     stats: Stats,
 }
@@ -197,6 +212,7 @@ impl OutputScheduler {
             adaptive_queue: None,
             cost_shadow: None,
             frame_prediction: None,
+            earlier_wake: None,
             failures: 0,
             stats: Stats::default(),
         })
@@ -244,8 +260,29 @@ impl OutputScheduler {
         if enabled == self.cost_shadow.is_some() {
             return;
         }
-        self.cost_shadow = enabled.then(|| Box::new(CostShadow::default()));
+        self.set_cost_mode(enabled.then_some(CostMode::Observe));
+    }
+    /// A separate opt-in to conservative earlier wakeups. Observation alone
+    /// cannot select an actual budget. Disabling preserves inspection.
+    pub fn set_cost_augmentation(&mut self, enabled: bool) {
+        self.set_cost_mode(if enabled {
+            Some(CostMode::EarlierOnly)
+        } else {
+            self.cost_shadow.as_ref().map(|_| CostMode::Observe)
+        });
+    }
+    fn set_cost_mode(&mut self, mode: Option<CostMode>) {
+        if self.cost_shadow.as_ref().map(|shadow| shadow.mode) == mode {
+            return;
+        }
+        self.cost_shadow = mode.map(|mode| {
+            let mut shadow = Box::new(CostShadow::default());
+            shadow.mode = mode;
+            shadow
+        });
         self.frame_prediction = None;
+        // An earlier already armed deadline remains a scheduling promise.
+        // Changing the mode can stop future selections, not delay this wake.
         for pending in &mut self.pending {
             pending.shadow = None;
         }
@@ -267,11 +304,22 @@ impl OutputScheduler {
             s.fixed_measured_late_demand,
             s.fixed_unobservable_presents,
             s.fixed_completion_late_without_stamp,
-            u8::from(self.cost_shadow.is_some())
+            u8::from(self.cost_shadow.is_some()),
         );
         if let Some(shadow) = &self.cost_shadow {
             shadow.format_stats(&mut line);
         }
+        use std::fmt::Write;
+        let _ = write!(
+            line,
+            " earlier-budget-enabled {} earlier-budget-frames {}",
+            u8::from(
+                self.cost_shadow
+                    .as_ref()
+                    .is_some_and(|shadow| shadow.mode == CostMode::EarlierOnly)
+            ),
+            s.earlier_budget_frames
+        );
         line
     }
     pub fn frame_time(&self) -> Time {
@@ -328,6 +376,7 @@ impl OutputScheduler {
         self.draw_times.clear();
         self.full_draw_times.clear();
         self.frame_prediction = None;
+        self.earlier_wake = None;
         if let Some(shadow) = &mut self.cost_shadow {
             shadow.invalidate();
         }
@@ -367,14 +416,18 @@ impl OutputScheduler {
         vblank + (time - vblank).div_euclid(self.period) * self.period
     }
     pub fn request(&mut self, reason: Reason, full_repaint: bool) {
-        self.request_with_hint(reason, full_repaint, false);
+        self.request_with_hint(reason, full_repaint, WakeHint::Unknown);
     }
 
     /// Positive output-local look-ahead; this is only a scheduling hint.
     /// An unknown or visual request can preempt the wait, and the fresh
     /// frame plan is always authoritative.
     pub fn request_callbacks_only(&mut self, reason: Reason) {
-        self.request_with_hint(reason, false, true);
+        self.request_with_hint(reason, false, WakeHint::CallbacksOnly);
+    }
+    /// Positive output-local scene-only demand, not a negative callback test.
+    pub fn request_visual_only(&mut self, reason: Reason) {
+        self.request_with_hint(reason, false, WakeHint::VisualOnly);
     }
 
     fn callback_deadline(&self) -> Option<Time> {
@@ -388,8 +441,25 @@ impl OutputScheduler {
         ((self.now)() < due).then(|| due.saturating_add(K_WAKEUP_SLACK))
     }
 
-    fn request_with_hint(&mut self, reason: Reason, full_repaint: bool, callbacks_only: bool) {
-        if !callbacks_only || full_repaint || matches!(reason, Reason::Startup | Reason::Resume) {
+    fn request_with_hint(&mut self, reason: Reason, full_repaint: bool, hint: WakeHint) {
+        let fresh_visual = hint == WakeHint::VisualOnly
+            && self
+                .cost_shadow
+                .as_ref()
+                .is_some_and(|shadow| shadow.mode == CostMode::EarlierOnly)
+            && self.state == State::Idle
+            && self.requested == self.consumed
+            && !matches!(reason, Reason::Startup | Reason::Resume);
+        let upgraded_earlier_wake =
+            if full_repaint && !self.full_demand && self.state == State::Scheduled {
+                self.earlier_wake
+            } else {
+                None
+            };
+        if hint != WakeHint::CallbacksOnly
+            || full_repaint
+            || matches!(reason, Reason::Startup | Reason::Resume)
+        {
             if self.callback_wait.take().is_some() && self.state == State::Scheduled {
                 self.state = State::Idle;
             }
@@ -425,11 +495,15 @@ impl OutputScheduler {
             }
         }
         self.schedule();
+        if fresh_visual || upgraded_earlier_wake.is_some() {
+            self.maybe_earlier_wake(fresh_visual, upgraded_earlier_wake);
+        }
     }
     fn schedule(&mut self) {
         if self.state != State::Idle || self.requested == self.consumed {
             return;
         }
+        self.earlier_wake = None;
         let now = (self.now)();
         if self.refresh_mode == RefreshMode::Variable {
             // The accepted hardware state owns its actual cadence/range.
@@ -448,6 +522,43 @@ impl OutputScheduler {
             self.deadline = self.draw_point(self.slot_at(now) + self.period);
         }
         self.state = State::Scheduled;
+    }
+    fn maybe_earlier_wake(&mut self, fresh_visual: bool, previous: Option<EarlierWake>) {
+        let now = (self.now)();
+        if self.state != State::Scheduled
+            || self.refresh_mode != RefreshMode::Fixed
+            || self.vblank.is_none()
+            || self.next < self.slot_at(now)
+            || !self.pending.is_empty()
+            || self.failures != 0
+        {
+            return;
+        }
+        let baseline = self.budget();
+        let budget = if let Some(previous) = previous.filter(|wake| wake.slot == self.next) {
+            // Coalescing a full request can enlarge the legacy budget, but
+            // must not postpone an already earlier wake for the same slot.
+            previous.budget
+        } else if fresh_visual && !self.full_demand {
+            let Some(budget) = self
+                .cost_shadow
+                .as_ref()
+                .and_then(|shadow| shadow.earlier_budget(now, self.period, baseline))
+            else {
+                return;
+            };
+            budget
+        } else {
+            return;
+        };
+        let deadline = now.max(self.next + (self.period - budget));
+        if budget > baseline && deadline < self.deadline {
+            self.deadline = deadline;
+            self.earlier_wake = Some(EarlierWake {
+                slot: self.next,
+                budget,
+            });
+        }
     }
     fn settle(&mut self) {
         if !matches!(self.state, State::Idle | State::FlipPending) {
@@ -478,6 +589,7 @@ impl OutputScheduler {
         // the new bound, or discard any already submitted storage.
         if self.state == State::Scheduled && self.pending.len() >= self.max_pending {
             self.state = State::FlipPending;
+            self.earlier_wake = None;
         }
         self.settle();
     }
@@ -579,6 +691,8 @@ impl OutputScheduler {
         self.frame = self.serial;
         self.state = State::Rendering;
         self.frame_refresh_mode = self.refresh_mode;
+        let mut augmented_budget = None;
+        let earlier_wake = self.earlier_wake.take();
         if self.refresh_mode == RefreshMode::Variable {
             // No fabricated nominal slots: tick the scene on the actual
             // draw clock, and let the matching flip govern further work.
@@ -592,12 +706,24 @@ impl OutputScheduler {
             } else {
                 self.deadline + ((now - self.deadline) / self.period) * self.period
             };
-            self.sample_time = self.draw_point(self.frame_time).min(now.max(self.deadline));
-            self.punctual =
-                self.vblank.is_none() || now <= self.draw_point(self.frame_time) + K_WAKEUP_SLACK;
+            if let Some(wake) = earlier_wake
+                .filter(|wake| wake.slot == self.frame_time && wake.budget > self.budget())
+            {
+                let draw_point = self.frame_time + (self.period - wake.budget);
+                self.sample_time = draw_point.min(now.max(self.deadline));
+                self.punctual = now <= draw_point + K_WAKEUP_SLACK;
+                augmented_budget = Some(wake.budget);
+                self.stats.earlier_budget_frames =
+                    self.stats.earlier_budget_frames.saturating_add(1);
+            } else {
+                self.sample_time = self.draw_point(self.frame_time).min(now.max(self.deadline));
+                self.punctual = self.vblank.is_none()
+                    || now <= self.draw_point(self.frame_time) + K_WAKEUP_SLACK;
+            }
             self.next = self.frame_time + self.period;
         }
-        self.frame_budget = self.budget();
+        let baseline_budget = self.budget();
+        self.frame_budget = baseline_budget.max(augmented_budget.unwrap_or(0));
         self.frame_period = self.period;
         self.frame_timing_epoch = self.timing_epoch;
         self.frame_known_vblank = self.refresh_mode == RefreshMode::Fixed && self.vblank.is_some();
@@ -607,7 +733,7 @@ impl OutputScheduler {
             .cost_shadow
             .as_ref()
             .filter(|_| self.frame_known_vblank)
-            .map(|shadow| shadow.predict(self.full_frame, now, self.frame_period));
+            .map(|shadow| shadow.predict(self.full_frame, now, self.frame_period, baseline_budget));
         self.frame
     }
     pub fn submitted(&mut self, frame: u64) -> bool {
@@ -794,7 +920,6 @@ impl OutputScheduler {
                         expected,
                         presented,
                         front.period,
-                        front.budget,
                     )
                 });
             shadow.record(sample);
@@ -847,6 +972,7 @@ impl OutputScheduler {
             self.next = self.next.max(self.slot_at(now));
             if self.state == State::Scheduled {
                 self.deadline = now.max(self.draw_point(self.next));
+                self.earlier_wake = None;
             }
         }
         self.pending.pop_front();

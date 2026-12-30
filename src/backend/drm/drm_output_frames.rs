@@ -23,7 +23,7 @@ use super::{
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::CursorImage,
-    output_scheduler::{Duration, OutputScheduler, Reason, SECOND, Time},
+    output_scheduler::{Duration, OutputScheduler, Reason, SECOND, Time, WakeHint},
     presentation::{PresentationOutput, PresentationSubmission},
     refresh_mode::RefreshMode,
     sync_fence::SyncFence,
@@ -601,10 +601,16 @@ impl DrmOutputFrames {
             std::env::var_os("LAWN_ADAPTIVE_BUFFERING").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
         );
-        output.set_cost_shadow(
-            std::env::var_os("LAWN_FRAME_TIMING_SHADOW").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
-        );
+        if std::env::var_os("LAWN_FRAME_TIMING_AUGMENT").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            output.scheduler.set_cost_augmentation(true);
+        } else {
+            output.set_cost_shadow(
+                std::env::var_os("LAWN_FRAME_TIMING_SHADOW").as_deref()
+                    == Some(std::ffi::OsStr::new("1")),
+            );
+        }
         output
     }
     fn create_mode_blob(&mut self) -> bool {
@@ -1615,13 +1621,13 @@ impl DrmOutputFrames {
         self.renderer_issue.get() && !self.retiring && !self.blanked && !self.recovering_flip
     }
     pub fn schedule_frame(&mut self, reason: Reason, full_repaint: bool) {
-        self.schedule_frame_with_hint(reason, full_repaint, false);
+        self.schedule_frame_with_hint(reason, full_repaint, WakeHint::Unknown);
     }
     pub(crate) fn schedule_frame_with_hint(
         &mut self,
         reason: Reason,
         full_repaint: bool,
-        callbacks_only: bool,
+        hint: WakeHint,
     ) {
         if !self.accepts_frame_requests() {
             return;
@@ -1633,14 +1639,17 @@ impl DrmOutputFrames {
             .full_repaint_query
             .as_ref()
             .is_some_and(|query| query());
-        if callbacks_only
-            && !full_repaint
+        if !full_repaint
             && !scene_full
             && !self.force_frame
             && !self.vrr_force_frame
             && !self.retry_full_repaint
         {
-            self.scheduler.request_callbacks_only(reason);
+            match hint {
+                WakeHint::CallbacksOnly => self.scheduler.request_callbacks_only(reason),
+                WakeHint::VisualOnly => self.scheduler.request_visual_only(reason),
+                WakeHint::Unknown => self.scheduler.request(reason, false),
+            }
         } else {
             self.scheduler.request(reason, full_repaint || scene_full);
         }

@@ -18,7 +18,7 @@ use super::{
 use crate::render::{
     color_transform::ColorTransform,
     cursor_sink::{CursorImage, CursorSink},
-    output_scheduler::{MILLISECOND, Reason, State as SchedulerState, Time},
+    output_scheduler::{MILLISECOND, Reason, State as SchedulerState, Time, WakeHint},
     sync_fence::FenceStatus,
 };
 use lawn_toolkit::base::{
@@ -122,8 +122,8 @@ struct Inner {
     fatal_render: Cell<bool>,
     pending_render_fault: RefCell<Option<String>>,
     render_prepare_hook: Cell<Option<u64>>,
-    // reason, full repaint, positively callback-only look-ahead
-    pending_requests: RefCell<Vec<(Reason, bool, bool)>>,
+    // reason, full repaint, positively classified output-local look-ahead
+    pending_requests: RefCell<Vec<(Reason, bool, WakeHint)>>,
     demand_hints: Cell<DemandHints>,
     demand_check_posted: Cell<bool>,
     pending_probe_counts: Cell<(u64, u64, u64)>,
@@ -194,7 +194,11 @@ impl Inner {
             let mut requests = self.pending_requests.borrow_mut();
             for reason in [Reason::Scene, Reason::Surface, Reason::Decoration] {
                 if hints.contains(reason) {
-                    requests.push((reason, false, plan == Some(FramePlan::CallbacksOnly)));
+                    requests.push((
+                        reason,
+                        false,
+                        plan.map_or(WakeHint::Unknown, FramePlan::wake_hint),
+                    ));
                 }
             }
         }
@@ -644,8 +648,8 @@ impl Inner {
                 self.refresh_retired_route_gpu_work();
             }
             if accepts_requests && !self.fatal_render.get() {
-                for (reason, full, callbacks_only) in requests {
-                    driver.schedule_frame_with_hint(reason, full, callbacks_only);
+                for (reason, full, hint) in requests {
+                    driver.schedule_frame_with_hint(reason, full, hint);
                 }
             }
             if self.must_stop_before_issue() {
@@ -1013,7 +1017,7 @@ impl DrmOutputRuntime {
         self.0
             .pending_requests
             .borrow_mut()
-            .push((reason, full_repaint, false));
+            .push((reason, full_repaint, WakeHint::Unknown));
         self.0.service();
     }
     pub fn set_color_transform(&self, transform: ColorTransform) {

@@ -53,6 +53,7 @@ impl ShadowCostClass {
 #[derive(Clone, Copy)]
 pub(super) struct ShadowPrediction {
     budgets: [Option<Duration>; 2],
+    baseline_budget: Duration,
 }
 #[derive(Clone, Copy)]
 pub(super) struct ShadowPending {
@@ -69,7 +70,6 @@ impl ShadowPending {
         aimed: Time,
         presented: Time,
         period: Duration,
-        baseline_budget: Duration,
     ) -> Option<ShadowCostSample> {
         let draw = self.draw?;
         let class = ShadowCostClass::classify(draw.route, full)?;
@@ -89,7 +89,7 @@ impl ShadowPending {
             aimed,
             presented,
             period,
-            baseline_budget,
+            baseline_budget: self.prediction.baseline_budget,
             conditional_budget: self.prediction.budgets[index],
         })
     }
@@ -121,9 +121,16 @@ pub struct ShadowCostStats {
 
 #[derive(Default)]
 pub(super) struct CostShadow {
+    pub mode: CostMode,
     histories: [VecDeque<(Time, Duration)>; 4],
     pub samples: VecDeque<ShadowCostSample>,
     pub stats: ShadowCostStats,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CostMode {
+    #[default]
+    Observe,
+    EarlierOnly,
 }
 const MIN_SAMPLES: usize = 12;
 const MAX_TRACE: usize = 128;
@@ -149,8 +156,15 @@ impl CostShadow {
                 .clamp(period / 3, period),
         )
     }
-    pub fn predict(&self, full: bool, now: Time, period: Duration) -> ShadowPrediction {
+    pub fn predict(
+        &self,
+        full: bool,
+        now: Time,
+        period: Duration,
+        baseline_budget: Duration,
+    ) -> ShadowPrediction {
         ShadowPrediction {
+            baseline_budget,
             budgets: [
                 self.budget(
                     ShadowCostClass::classify(Some(DrawRoute::Composited), full)
@@ -165,6 +179,24 @@ impl CostShadow {
                 ),
             ],
         }
+    }
+    pub fn earlier_budget(
+        &self,
+        now: Time,
+        period: Duration,
+        baseline: Duration,
+    ) -> Option<Duration> {
+        if self.mode != CostMode::EarlierOnly {
+            return None;
+        }
+        // Route is not known at wake selection. A recent measured class can
+        // increase the budget, but no class can reduce the existing one.
+        self.predict(false, now, period, baseline)
+            .budgets
+            .into_iter()
+            .flatten()
+            .max()
+            .filter(|budget| *budget > baseline)
     }
     pub fn invalidate(&mut self) {
         self.histories.iter_mut().for_each(VecDeque::clear);

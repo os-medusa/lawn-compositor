@@ -36,6 +36,7 @@ TIMING_COUNTERS = ("fixed-measured-presents", "fixed-measured-misses", "fixed-me
                    "fixed-unobservable-presents", "fixed-completion-late-without-stamp")
 SHADOW_COUNTERS = ("shadow-eligible", "shadow-excluded", "shadow-compared",
                    "shadow-baseline-overruns", "shadow-conditional-overruns")
+EARLIER_BUDGET_FIELDS = ("earlier-budget-enabled", "earlier-budget-frames")
 REPLAY_FIELDS = ("frame", "epoch", "class", "source", "began", "done", "aimed", "presented",
                  "period", "baseline_budget", "conditional_budget")
 REPLAY_CLASSES = {"Composited", "CompositedFullDemand", "Hybrid", "HybridFullDemand"}
@@ -133,6 +134,13 @@ def parse_stats(reply):
             else:
                 require(not any(key in tokens for key in SHADOW_COUNTERS+("shadow-replay",)),
                         "unexpected inactive shadow data")
+        if any(key in tokens for key in EARLIER_BUDGET_FIELDS):
+            _, values = output_record(row, EARLIER_BUDGET_FIELDS)
+            record.update(zip(EARLIER_BUDGET_FIELDS,values))
+            require(record.get("shadow-enabled") in (0,1)
+                    and record["earlier-budget-enabled"] in (0,1)
+                    and (not record["earlier-budget-enabled"] or record["shadow-enabled"]),
+                    "invalid earlier-budget mode")
         outputs[name] = record
     return outputs
 
@@ -243,6 +251,11 @@ def work_delta(before, after, conditions, scenario, backend):
                 require(all(key in a and key in b for key in SHADOW_COUNTERS+("shadow-replay",)),
                         f"{name}: incomplete shadow observation")
                 delta.update({key:b[key]-a[key] for key in SHADOW_COUNTERS})
+        if any(key in a or key in b for key in EARLIER_BUDGET_FIELDS):
+            require(all(key in a and key in b for key in EARLIER_BUDGET_FIELDS)
+                    and a["earlier-budget-enabled"] == b["earlier-budget-enabled"] in (0,1),
+                    f"{name}: earlier-budget mode changed")
+            delta["earlier-budget-frames"] = b["earlier-budget-frames"]-a["earlier-budget-frames"]
         require(delta["duration-ms"] > 0 and min(delta.values()) >= 0, f"{name}: output/counter reset")
         if scenario == "composited":
             require(delta["direct-scanout-frames"] == delta["overlay-frames"] == 0,
@@ -255,6 +268,8 @@ def work_delta(before, after, conditions, scenario, backend):
         outputs[name] = {"delta": delta, "before_gauges": {key:a[key] for key in GAUGES},
                          "after_gauges": {key:b[key] for key in GAUGES},
                          "refresh_hz": a["refresh-Hz"], "pacing_hz": [a["pacing-Hz"], b["pacing-Hz"]]}
+        if "earlier-budget-enabled" in a:
+            outputs[name]["earlier_budget_enabled"] = a["earlier-budget-enabled"]
     if scenario != "idle":
         require(any(o["delta"]["unique-completions"] > 0 for o in outputs.values()), "active workload made no actual display completion progress")
     return outputs
@@ -472,6 +487,23 @@ class MetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError): work_delta(old,after,conditions,"composited","gles")
         with self.assertRaises(ValueError): work_delta(old,after,conditions,"fullscreen","vulkan")
         with self.assertRaises(ValueError): parse_stats('as 1 "Output scheduling eDP-1 duration-ms 10"')
+
+    def test_earlier_budget_observation_requires_complete_stable_mode(self):
+        counters=dict.fromkeys(COUNTERS+GAUGES+TIMING_COUNTERS+SHADOW_COUNTERS,0)
+        counters.update({"duration-ms":10,"shadow-enabled":1,"refresh-Hz":60,"pacing-Hz":60})
+        row="Output scheduling eDP-1 "+ " ".join(f"{key} {value}" for key,value in counters.items())
+        def parse(suffix):
+            return parse_stats("as 1 "+shlex.quote(row+" shadow-replay - "+suffix))
+        old=parse("earlier-budget-enabled 1 earlier-budget-frames 3")
+        after={"eDP-1": old["eDP-1"] | {"duration-ms":1000,"unique-completions":1,"earlier-budget-frames":5}}
+        conditions={"outputs":{"eDP-1":{"refresh_hz":60}}}
+        observed=work_delta(old,after,conditions,"composited","gles")["eDP-1"]
+        self.assertEqual(observed["delta"]["earlier-budget-frames"],2)
+        self.assertEqual(observed["earlier_budget_enabled"],1)
+        for bad in ("earlier-budget-enabled 1", "earlier-budget-enabled 2 earlier-budget-frames 3"):
+            with self.assertRaises(ValueError): parse(bad)
+        after["eDP-1"]["earlier-budget-enabled"]=0
+        with self.assertRaises(ValueError): work_delta(old,after,conditions,"composited","gles")
 
     def test_pair_requires_matched_declared_and_observed_conditions(self):
         # Synthetic parser records only, not assertion of a real power test.
