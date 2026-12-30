@@ -152,6 +152,13 @@ impl HeldCommit {
     }
 }
 
+/// Ephemeral observation while the hierarchy is borrowed; owns no CU or FD.
+#[derive(Default)]
+pub(super) struct NativeCommitWork<'a> {
+    pub(super) may_advance: bool,
+    pub(super) fences: Vec<(u64, std::os::fd::BorrowedFd<'a>)>,
+}
+
 /// An exact set of queue prefixes. No layout traversal or dynamic sync flag
 /// can grant content application; only this private admission value can.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1841,25 +1848,23 @@ impl SurfaceHierarchy {
         }
     }
 
-    pub(super) fn has_held_commits(&self) -> bool {
-        !self.active_cus.is_empty()
-    }
-
-    pub(super) fn pending_fences(
-        &self,
-    ) -> impl Iterator<Item = (u64, std::os::fd::BorrowedFd<'_>)> {
-        self.active_cus
-            .iter()
-            .flat_map(|id| self.surfaces[id].held.iter())
-            .flat_map(|held| {
-                let state = match &held.request {
-                    Request::Commit { state, .. } => Some(state),
-                    Request::CollectingRoleState | Request::Cached => None,
-                };
-                state
-                    .into_iter()
-                    .flat_map(move |state| state.fences().map(move |fd| (held.sequence, fd)))
-            })
+    /// Derive both native wake duties from the same live queue traversal.
+    /// A prepared SCU is neither a cancellation/preparation candidate nor a
+    /// DCU head. If every live CU is in this state, only a new receipt or
+    /// topology change can make progress; an event-loop sweep cannot.
+    pub(super) fn native_commit_work(&self) -> NativeCommitWork<'_> {
+        let mut work = NativeCommitWork::default();
+        for id in &self.active_cus {
+            for cu in &self.surfaces[id].held {
+                work.may_advance |=
+                    !matches!((cu.kind, &cu.request), (CuKind::Sync, Request::Cached));
+                if let Request::Commit { state, .. } = &cu.request {
+                    work.fences
+                        .extend(state.fences().map(|fd| (cu.sequence, fd)));
+                }
+            }
+        }
+        work
     }
 
     // Preserve the existing meaning: requests still waiting for local cache

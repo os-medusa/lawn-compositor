@@ -33,9 +33,11 @@ struct Inner {
 }
 
 impl Inner {
-    fn sync_watches(self: &Rc<Self>) -> io::Result<()> {
+    // Return whether a follow-up sweep could do work, even without a new fence event.
+    fn sync_watches(self: &Rc<Self>) -> io::Result<bool> {
         let tree = self.tree.borrow();
-        let fences: Vec<_> = tree.pending_fences().collect();
+        let work = tree.native_commit_work();
+        let fences = work.fences;
         let active: BTreeSet<_> = fences
             .iter()
             .map(|(sequence, fd)| (*sequence, fd.as_raw_fd()))
@@ -79,7 +81,7 @@ impl Inner {
                     })?;
             self.watches.borrow_mut().insert(key, id);
         }
-        Ok(())
+        Ok(work.may_advance)
     }
 
     fn finish_deferred(self: &Rc<Self>) {
@@ -100,11 +102,15 @@ impl Inner {
             }
         }
         drop(tree);
-        if let Err(err) = self.sync_watches() {
-            *self.last_error.borrow_mut() = Some(err);
-        }
-        if self.tree.borrow().has_held_commits() {
-            self.post_advance();
+        match self.sync_watches() {
+            Ok(true) => self.post_advance(),
+            Ok(false) => (),
+            Err(err) => {
+                // Registration could fail only for a live Commit with a
+                // fence. Preserve the deferred path's wake on watch failure.
+                *self.last_error.borrow_mut() = Some(err);
+                self.post_advance();
+            }
         }
     }
     fn post_deferred(self: &Rc<Self>) {
@@ -232,8 +238,7 @@ impl SurfaceDispatcher {
         let result = edit(&mut tree);
         drop(tree);
         self.0.finish_deferred();
-        self.0.sync_watches()?;
-        if self.0.tree.borrow().has_held_commits() {
+        if self.0.sync_watches()? {
             self.0.post_advance();
         }
         Ok(result)

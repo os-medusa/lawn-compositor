@@ -265,3 +265,82 @@ fn errored_pending_fence_does_not_apply_content_or_block_next_commit() {
     assert_eq!(a.buffer().attach_count(), 0);
     assert_eq!(dispatcher.watch_count(), 0);
 }
+
+// Dedicated native event loop, without timers, fence FDs, or other event sources.
+fn native_work_pending(main: &MainLoop) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let fd = main.event_loop().fd();
+    let mut watch = [PollFd::new(&fd, PollFlags::IN)];
+    poll(
+        &mut watch,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    )
+    .unwrap()
+        != 0
+}
+
+#[test]
+fn prepared_synchronized_child_does_not_post_a_sweep_for_unrelated_edits() {
+    let main = MainLoop::new().unwrap();
+    let d = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (p, c, u) = d
+        .mutate(|t| {
+            let p = t.create_surface();
+            let c = t.create_surface();
+            let u = t.create_surface();
+            t.create_subsurface(c, p).unwrap();
+            attach(t, c, &b);
+            t.commit(c);
+            attach(t, p, &b);
+            t.commit(p);
+            assert!(t.is_mapped(c));
+            t.surface_mut(c).unwrap().set_buffer_scale(2);
+            t.commit(c);
+            (p, c, u)
+        })
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert_eq!(d.watch_count(), 0);
+    for scale in [2, 1, 2] {
+        d.mutate(|t| t.surface_mut(u).unwrap().set_buffer_scale(scale))
+            .unwrap();
+        assert!(
+            !native_work_pending(&main),
+            "an unclaimed, already prepared sync update waits for its parent, not the event loop"
+        );
+    }
+    d.read(|t| assert_eq!(t.surface(c).unwrap().mapping().buffer_scale, 1));
+    d.mutate(|t| t.commit(p)).unwrap();
+    d.read(|t| assert_eq!(t.surface(c).unwrap().mapping().buffer_scale, 2));
+}
+
+#[test]
+fn deferred_role_destruction_wakes_a_prepared_child_without_any_fence() {
+    let main = MainLoop::new().unwrap();
+    let d = SurfaceDispatcher::new(main.event_loop().clone());
+    let b = buffer();
+    let (c, role) = d
+        .mutate(|t| {
+            let p = t.create_surface();
+            let c = t.create_surface();
+            let role = t.create_subsurface(c, p).unwrap();
+            attach(t, c, &b);
+            t.commit(c);
+            (c, role)
+        })
+        .unwrap();
+    main.event_loop().dispatch().unwrap();
+    assert_eq!(d.watch_count(), 0);
+    // Use the deferred-edit entry point without an outer borrow: the edit
+    // completes now, so the only posted task can be its advance.
+    d.mutate_when_idle(move |t| t.destroy_subsurface(role));
+    d.read(|t| assert!(!t.surface(c).unwrap().has_contents()));
+    assert!(native_work_pending(&main));
+    main.event_loop().dispatch().unwrap();
+    d.read(|t| assert!(t.surface(c).unwrap().has_contents()));
+    assert!(!native_work_pending(&main));
+}
