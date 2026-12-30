@@ -538,6 +538,40 @@ fn held_layout_keeps_snapshot_but_reconciles_destroyed_and_added_roles() {
 }
 
 #[test]
+fn held_parent_layout_does_not_publish_a_recreated_subsurface_role() {
+    let mut f = Fixture::new();
+    f.map();
+    f.t.set_position(f.sub, Point::new(19, 23));
+    f.t.set_position(f.other, Point::new(3, 5));
+    let mut fence = fenced(&mut f.t, f.parent, &f.b);
+
+    f.t.destroy_subsurface(f.sub);
+    let replacement = f.t.create_subsurface(f.child, f.parent).unwrap();
+    assert_ne!(replacement, f.sub);
+    f.t.set_position(replacement, Point::new(7, 11));
+    f.t.set_position(f.other, Point::new(13, 17));
+    assert_eq!(f.order(), vec![f.parent, f.sibling]);
+    assert_eq!(f.t.position(f.child), Some(Point::default()));
+
+    fence.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    // Own content and the surviving sibling's captured placement still apply.
+    assert!(equals(&f.t, f.parent, &f.b));
+    assert!(equals(&f.t, f.child, &f.a));
+    assert_eq!(f.t.position(f.sibling), Some(Point::new(3, 5)));
+    assert_eq!(
+        (f.order(), f.t.position(f.child)),
+        (vec![f.parent, f.sibling], Some(Point::default()))
+    );
+
+    f.t.commit(f.parent);
+    assert_eq!(f.order(), vec![f.parent, f.sibling, f.child]);
+    assert_eq!(f.t.position(f.child), Some(Point::new(7, 11)));
+    assert_eq!(f.t.position(f.sibling), Some(Point::new(13, 17)));
+    assert!(equals(&f.t, f.child, &f.a));
+}
+
+#[test]
 fn destroying_tree_surface_settles_held_buffers_and_callbacks() {
     let mut f = Fixture::new();
     let fired = Rc::new(RefCell::new(Vec::new()));

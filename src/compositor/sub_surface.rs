@@ -61,10 +61,42 @@ struct SubSurface {
     managed_status: bool,
 }
 
+/// Parent-owned placement as captured by a commit, not surface content. A
+/// child surface may outlive its role; the old role can never name its replacement.
+enum CapturedPlacement {
+    Parent,
+    Child { role: SubSurfaceId, position: Point },
+}
+
+impl CapturedPlacement {
+    fn resolve(
+        self,
+        parent: SurfaceId,
+        roles: &BTreeMap<SubSurfaceId, SubSurface>,
+    ) -> Option<SubSurfaceEntry> {
+        match self {
+            Self::Parent => Some(SubSurfaceEntry {
+                surface: parent,
+                position: Point::default(),
+            }),
+            Self::Child { role, position } => {
+                let role = roles.get(&role)?;
+                if role.parent != Some(parent) {
+                    return None;
+                }
+                Some(SubSurfaceEntry {
+                    surface: role.surface?,
+                    position,
+                })
+            }
+        }
+    }
+}
+
 enum Request {
     Commit {
         state: CommitRequest,
-        layout: Vec<SubSurfaceEntry>,
+        layout: Vec<CapturedPlacement>,
         role_state: RoleState,
     },
     CommitBehavior {
@@ -1459,7 +1491,20 @@ impl SurfaceHierarchy {
         // Snapshot state and sequence before external observers, as in the
         // original request. No mutable map entry is held during callbacks.
         let state = s.surface.take_commit_request(true);
-        let layout = s.pending_layout.clone();
+        let layout = self.surfaces[&id]
+            .pending_layout
+            .iter()
+            .filter_map(|entry| {
+                if entry.surface == id {
+                    Some(CapturedPlacement::Parent)
+                } else {
+                    Some(CapturedPlacement::Child {
+                        role: self.surfaces.get(&entry.surface)?.role?,
+                        position: entry.position,
+                    })
+                }
+            })
+            .collect();
         self.commit_sequence += 1;
         let sequence = self.commit_sequence;
         let mut role_state = Vec::new();
@@ -1597,7 +1642,7 @@ impl SurfaceHierarchy {
                 }
                 Request::Commit {
                     mut state,
-                    mut layout,
+                    layout,
                     role_state,
                 } => {
                     if state.wait_failed {
@@ -1605,10 +1650,10 @@ impl SurfaceHierarchy {
                         // silently applying unproven content or blocking forever.
                         continue;
                     }
-                    // Roles can be added or removed while the snapshot waits.
-                    // Preserve positions from the snapshot, not later requests.
-                    let live = &s.pending_layout;
-                    layout.retain(|entry| live.iter().any(|e| e.surface == entry.surface));
+                    let mut layout: Vec<_> = layout
+                        .into_iter()
+                        .filter_map(|entry| entry.resolve(id, &self.roles))
+                        .collect();
                     // A parent snapshot cannot rewind or remove compositor-owned
                     // slot placements that happened after its commit request.
                     if !s.managed_status_slots.is_empty() {
