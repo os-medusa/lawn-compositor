@@ -1313,7 +1313,7 @@ impl SyncobjDevice for MockSyncDevice {
 }
 #[test]
 fn native_syncobj_probe_and_original_validation_order() {
-    use lawn_compositor::compositor::buffer::BufferRelease;
+    use lawn_compositor::compositor::buffer::{BufferRelease, ReleaseDelivery};
     let fixture = Fixture::new(device(0, fixture_formats(), false));
     assert!(
         create_linux_drm_syncobj_global(
@@ -1362,8 +1362,14 @@ fn native_syncobj_probe_and_original_validation_order() {
         123,
         Rc::new(|_| panic!("unexpected delivery fault")),
     );
-    release.signal(SyncFence::new(file(0).into()));
-    release.signal(SyncFence::default());
+    assert_eq!(
+        release.signal(SyncFence::new(file(0).into())),
+        ReleaseDelivery::Accepted
+    );
+    assert_eq!(
+        release.signal(SyncFence::default()),
+        ReleaseDelivery::Accepted
+    );
     drop(release);
     drop(TimelineRelease::new(
         timeline.clone(),
@@ -1493,7 +1499,7 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
 }
 #[test]
 fn ambiguous_delivery_reconciles_completion_but_never_upgrades_a_pending_dependency() {
-    use lawn_compositor::compositor::buffer::BufferRelease;
+    use lawn_compositor::compositor::buffer::{BufferRelease, ReleaseDelivery};
     let timeline = Rc::new(MockTimeline::new(true, true));
     timeline.fault.set(Some(ReleaseFailure::Unconfirmed));
     timeline.mark(9); // observed target state, not proof of which fence is installed
@@ -1511,12 +1517,104 @@ fn ambiguous_delivery_reconciles_completion_but_never_upgrades_a_pending_depende
 
     let pending = MockTimeline::new(true, true).wait_fd(1);
     let release = TimelineRelease::new(timeline.clone(), 9, route);
-    release.signal(SyncFence::new(pending));
-    release.signal(SyncFence::default());
+    assert_eq!(
+        release.signal(SyncFence::new(pending)),
+        ReleaseDelivery::NotConfirmed
+    );
+    assert_eq!(
+        release.signal(SyncFence::default()),
+        ReleaseDelivery::NotConfirmed
+    );
     drop(release);
     assert_eq!(faults.get(), 1);
     assert_eq!(timeline.queries.get(), 1);
     assert_eq!(*timeline.signals.borrow(), [(8, false), (9, true)]);
+}
+
+#[test]
+fn buffer_release_waits_for_the_explicit_delivery_outcome() {
+    use lawn_compositor::compositor::buffer::Buffer;
+
+    for (fault, target_complete, accepted) in [
+        (None, false, true),
+        (Some(ReleaseFailure::NotIssued), false, false),
+        (Some(ReleaseFailure::Unconfirmed), false, false),
+        (Some(ReleaseFailure::Unconfirmed), true, true),
+    ] {
+        let buffer = Buffer::new(true);
+        let timeline = Rc::new(MockTimeline::new(true, true));
+        timeline.fault.set(fault);
+        if target_complete {
+            timeline.mark(7);
+        }
+        let faults = Rc::new(Cell::new(0));
+        buffer.add_release(Rc::new(TimelineRelease::new(timeline.clone(), 7, {
+            let faults = faults.clone();
+            let buffer = buffer.clone();
+            Rc::new(move |error| {
+                assert_eq!(Some(error), fault);
+                faults.set(faults.get() + 1);
+                buffer.poll_completion();
+                assert!(!buffer.is_released(), "released inside failed delivery");
+            })
+        })));
+        let legacy = Rc::new(Cell::new(0));
+        buffer.set_release_callback({
+            let legacy = legacy.clone();
+            move || legacy.set(legacy.get() + 1)
+        });
+
+        buffer.on_attach(false);
+        buffer.on_detach(false);
+        buffer.poll_completion();
+        assert_eq!(buffer.is_released(), accepted);
+        assert_eq!(legacy.get(), usize::from(accepted));
+        assert_eq!(faults.get(), usize::from(!accepted));
+        assert_eq!(*timeline.signals.borrow(), [(7, false)]);
+        if !accepted {
+            buffer.on_attach(false);
+            buffer.on_detach(false);
+            assert_eq!(legacy.get(), 0, "reattach bypassed the terminal failure");
+        }
+    }
+}
+
+#[test]
+fn failed_fence_install_is_not_retried_as_a_signal_after_gpu_completion() {
+    use lawn_compositor::compositor::buffer::Buffer;
+
+    let buffer = Buffer::new(true);
+    let destination = Rc::new(MockTimeline::new(true, true));
+    destination.fault.set(Some(ReleaseFailure::Unconfirmed));
+    let other = Rc::new(MockTimeline::new(true, true));
+    let faults = Rc::new(Cell::new(0));
+    buffer.add_release(Rc::new(TimelineRelease::new(destination.clone(), 11, {
+        let faults = faults.clone();
+        Rc::new(move |_| faults.set(faults.get() + 1))
+    })));
+    buffer.add_release(Rc::new(TimelineRelease::new(
+        other.clone(),
+        1,
+        Rc::new(|_| panic!("unrelated point failed")),
+    )));
+    let reader = MockTimeline::new(true, true);
+    buffer.set_release_callback(|| panic!("legacy release after failed fence installation"));
+    buffer.on_attach(false);
+    buffer.on_scanout_acquired();
+    buffer.on_detach(false);
+    buffer.on_scanout_released(SyncFence::new(reader.wait_fd(2)));
+    reader.mark(2);
+    buffer.poll_completion();
+    assert!(!buffer.is_released());
+    drop(buffer);
+    assert_eq!(faults.get(), 1);
+    assert_eq!(destination.queries.get(), 0);
+    assert_eq!(*destination.signals.borrow(), [(11, true)]);
+    assert_eq!(
+        *other.signals.borrow(),
+        [(1, true)],
+        "keep the covering fence for other obligations"
+    );
 }
 
 #[test]
@@ -1603,6 +1701,7 @@ fn committed_release_failure_reaches_only_its_client_after_sync_resources_are_go
         go.send(()).unwrap();
         fixture.recv(&rx);
         let error = task.join().unwrap();
+        assert!(!storage.buffer().is_released());
         assert_eq!(error, Some(("wl_display".into(), 1, 3)));
         assert_eq!(*timeline.signals.borrow(), [(2, false)]);
         assert_eq!(timeline.signaled.get(), Some(1));

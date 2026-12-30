@@ -29,10 +29,18 @@ impl TimelineId {
     }
 }
 
+/// Acceptance includes installing a still-pending covering fence. It is not
+/// proof that the GPU has stopped reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseDelivery {
+    Accepted,
+    NotConfirmed,
+}
+
 /// Complete only when the fence proves all reads have finished. An uncertain
 /// completion is not a release permission; native adapters must reject it.
 pub trait BufferRelease {
-    fn signal(&self, fence: SyncFence);
+    fn signal(&self, fence: SyncFence) -> ReleaseDelivery;
 
     fn timeline(&self) -> Option<TimelineId> {
         None
@@ -41,6 +49,14 @@ pub trait BufferRelease {
     fn timeline_point(&self) -> u64 {
         0
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseState {
+    Held,
+    Delivering,
+    Released,
+    Faulted,
 }
 
 struct State {
@@ -57,7 +73,7 @@ struct State {
     capture_write_active: bool,
     usage_epoch: u64,
     contents_in_use: bool,
-    released: bool,
+    release: ReleaseState,
 }
 
 impl Default for State {
@@ -76,7 +92,7 @@ impl Default for State {
             capture_write_active: false,
             usage_epoch: 0,
             contents_in_use: false,
-            released: true,
+            release: ReleaseState::Released,
         }
     }
 }
@@ -191,7 +207,9 @@ impl Buffer {
             state.cached_attach_count += 1;
         }
         state.contents_in_use = true;
-        state.released = false;
+        if state.release == ReleaseState::Released {
+            state.release = ReleaseState::Held;
+        }
     }
 
     pub fn on_detach(&self, cached: bool) {
@@ -263,7 +281,7 @@ impl Buffer {
     /// release dependencies before touching the client's storage.
     pub(crate) fn try_lease_capture_write(&self) -> Option<SampledBufferLease> {
         let mut state = self.inner.state.borrow_mut();
-        if !state.released
+        if state.release != ReleaseState::Released
             || state.contents_in_use
             || state.attach_count != 0
             || state.cached_attach_count != 0
@@ -342,7 +360,7 @@ impl Buffer {
     }
 
     pub fn is_released(&self) -> bool {
-        self.inner.state.borrow().released
+        self.inner.state.borrow().release == ReleaseState::Released
     }
 
     fn add_consumed_fence(&self, fence: SyncFence) {
@@ -416,13 +434,12 @@ impl Buffer {
 
     fn maybe_release(&self) {
         self.disarm_completion_watches();
-        // A complete or exportable single native fence may be forwarded to
-        // explicit release timelines. A legacy wl_buffer release must await
-        // positive completion, and composite dependencies must all finish
-        // before the single-fd protocol can signal.
-        let (releases, proof, complete, epoch, watch, failed) = {
+        // A callback may poll or reattach this buffer. Deliver outside the
+        // borrow, then re-evaluate eligibility for the *current* use.
+        let mut delivered_epoch = None;
+        loop {
             let mut state = self.inner.state.borrow_mut();
-            if state.released
+            if state.release != ReleaseState::Held
                 || state.contents_in_use
                 || state.cached_attach_count != 0
                 || state.scanout_count != 0
@@ -433,84 +450,65 @@ impl Buffer {
             {
                 return;
             }
-
-            match state.consumed_fence.status() {
+            let status = state.consumed_fence.status();
+            let delivered = delivered_epoch == Some(state.usage_epoch);
+            if !delivered && !state.releases.is_empty() {
+                let proof = match status {
+                    FenceStatus::Signaled => Some(SyncFence::default()),
+                    FenceStatus::Failed => Some(SyncFence::uncertain()),
+                    FenceStatus::Pending if state.consumed_fence.is_valid() => {
+                        Some(state.consumed_fence.duplicate())
+                    }
+                    FenceStatus::Pending => None,
+                };
+                if let Some(proof) = proof {
+                    let releases = std::mem::take(&mut state.releases);
+                    delivered_epoch = Some(state.usage_epoch);
+                    state.release = ReleaseState::Delivering;
+                    drop(state);
+                    let mut accepted = true;
+                    // Do not short-circuit: all committed points are owed the
+                    // original proof, including when one target failed.
+                    for release in releases {
+                        if release.signal(proof.duplicate()) == ReleaseDelivery::NotConfirmed {
+                            accepted = false;
+                        }
+                    }
+                    if !accepted {
+                        // The protocol fault is deferred. Neither a nested
+                        // poll nor a reattach can grant reuse in the interim.
+                        self.inner.state.borrow_mut().release = ReleaseState::Faulted;
+                        return;
+                    }
+                    self.inner.state.borrow_mut().release = ReleaseState::Held;
+                    continue;
+                }
+            }
+            match status {
                 FenceStatus::Signaled => {
-                    state.released = true;
+                    state.release = ReleaseState::Released;
                     state.consumed_fence.reset();
                     state.acquire_fence = Rc::new(SyncFence::default());
-                    (
-                        std::mem::take(&mut state.releases),
-                        SyncFence::default(),
-                        true,
-                        state.usage_epoch,
-                        false,
-                        false,
-                    )
+                    let callback = state.release_callback.clone();
+                    drop(state);
+                    if let Some(callback) = callback {
+                        callback();
+                    }
                 }
                 FenceStatus::Pending => {
-                    let exportable = state.consumed_fence.is_valid() && !state.releases.is_empty();
-                    let (releases, proof) = if exportable {
-                        (
-                            std::mem::take(&mut state.releases),
-                            state.consumed_fence.duplicate(),
-                        )
-                    } else {
-                        (Vec::new(), SyncFence::default())
-                    };
-                    // Explicit-only fixture/native objects may finish their
-                    // notification using a transferred fence. Keep dependency
-                    // storage for a later reattach, but no legacy notification.
-                    let watch = state.release_callback.is_some()
-                        || !state.releases.is_empty()
-                        || !exportable;
-                    if !watch {
-                        state.released = true;
+                    if delivered && state.release_callback.is_none() && state.releases.is_empty() {
+                        // Explicit-only transfer. The real pending dependency
+                        // stays with the buffer and still excludes writers.
+                        state.release = ReleaseState::Released;
                         state.acquire_fence = Rc::new(SyncFence::default());
+                    } else {
+                        drop(state);
+                        self.watch_completion();
                     }
-                    (releases, proof, false, state.usage_epoch, watch, false)
                 }
-                // The storage stays quarantined, but its committed release
-                // points must take their terminal fault path even if the
-                // client keeps wl_buffer alive while waiting for them.
-                FenceStatus::Failed => (
-                    std::mem::take(&mut state.releases),
-                    SyncFence::uncertain(),
-                    false,
-                    state.usage_epoch,
-                    false,
-                    true,
-                ),
+                FenceStatus::Failed => self.report_completion_failure(),
             }
-        };
-
-        // Move callbacks out of the borrow before invoking them: signaling
-        // can destroy protocol resources or reattach the same buffer.
-        for release in releases {
-            release.signal(proof.duplicate());
-        }
-        if failed {
-            self.report_completion_failure();
-        }
-        if complete {
-            let callback = {
-                let state = self.inner.state.borrow();
-                (state.released && state.usage_epoch == epoch)
-                    .then(|| state.release_callback.clone())
-                    .flatten()
-            };
-            if let Some(callback) = callback {
-                callback();
-            }
-        } else if watch {
-            // A reentrant attachment changes eligibility. Do not register a
-            // stale completion wait for it; its eventual detach drives release.
-            let current = self.inner.state.borrow();
-            let still_current = current.usage_epoch == epoch && !current.released;
-            drop(current);
-            if still_current {
-                self.watch_completion();
-            }
+            return;
         }
     }
 }

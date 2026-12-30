@@ -1989,7 +1989,7 @@ use lawn_compositor::{
         presentation_tracker::PresentationCommitState,
         submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
     },
-    compositor::buffer::BufferRelease,
+    compositor::buffer::{BufferRelease, ReleaseDelivery},
     render::{
         presentation::{PresentationContent, PresentationResult, PresentationSubmission},
         refresh_mode::RefreshMode,
@@ -2026,8 +2026,9 @@ fn complete(frames: &mut OutputFrames, id: u64) -> bool {
 }
 struct ReleaseRecord(Rc<RefCell<Vec<SyncFence>>>);
 impl BufferRelease for ReleaseRecord {
-    fn signal(&self, fence: SyncFence) {
+    fn signal(&self, fence: SyncFence) -> ReleaseDelivery {
         self.0.borrow_mut().push(fence);
+        ReleaseDelivery::Accepted
     }
 }
 #[test]

@@ -5,7 +5,7 @@
 // Socketpairs stand in for the original pollable pipe fixture, not sync_files.
 
 use lawn_compositor::{
-    compositor::buffer::{Buffer, BufferRelease, TimelineId},
+    compositor::buffer::{Buffer, BufferRelease, ReleaseDelivery, TimelineId},
     render::sync_fence::{FenceStatus, SyncFence},
 };
 use std::{
@@ -46,9 +46,10 @@ struct RecordingRelease {
     point: u64,
 }
 impl BufferRelease for RecordingRelease {
-    fn signal(&self, fence: SyncFence) {
+    fn signal(&self, fence: SyncFence) -> ReleaseDelivery {
         self.signals.set(self.signals.get() + 1);
         self.received.borrow_mut().push(fence);
+        ReleaseDelivery::Accepted
     }
     fn timeline(&self) -> Option<TimelineId> {
         self.timeline
@@ -297,9 +298,10 @@ fn signalling_a_release_can_reenter_buffer_without_losing_new_release() {
         calls: Cell<usize>,
     }
     impl BufferRelease for Reenter {
-        fn signal(&self, _: SyncFence) {
+        fn signal(&self, _: SyncFence) -> ReleaseDelivery {
             self.calls.set(self.calls.get() + 1);
             self.buffer.add_release(self.follow.clone());
+            ReleaseDelivery::Accepted
         }
     }
     let buffer = Buffer::new(true);

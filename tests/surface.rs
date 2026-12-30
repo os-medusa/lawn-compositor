@@ -6,7 +6,7 @@
 
 use lawn_compositor::{
     compositor::{
-        buffer::BufferRelease,
+        buffer::{BufferRelease, ReleaseDelivery},
         shm_pool::ShmPool,
         surface::{Surface, SurfaceBuffer, TextureUpdate, UploadBuffer},
         surface_mapping::{NO_SIZE, Transform},
@@ -420,8 +420,9 @@ fn held_commit_preserves_request_snapshot_and_fifo() {
 
 struct Release(Rc<Cell<u32>>);
 impl BufferRelease for Release {
-    fn signal(&self, _: SyncFence) {
+    fn signal(&self, _: SyncFence) -> ReleaseDelivery {
         self.0.set(self.0.get() + 1);
+        ReleaseDelivery::Accepted
     }
 }
 

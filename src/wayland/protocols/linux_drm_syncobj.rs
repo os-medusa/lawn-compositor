@@ -7,7 +7,7 @@
 use super::ProtocolState;
 use crate::{
     compositor::{
-        buffer::{BufferRelease, TimelineId},
+        buffer::{BufferRelease, ReleaseDelivery, TimelineId},
         sub_surface::SurfaceId,
         surface::Surface,
     },
@@ -63,12 +63,17 @@ pub fn syncobj_commit_error(c: SyncobjCommit) -> Option<surface::Error> {
 }
 type FaultRoute = Rc<dyn Fn(ReleaseFailure)>;
 
+enum DeliveryAttempt {
+    Pending(FaultRoute),
+    Finished(ReleaseDelivery),
+}
+
 pub struct TimelineRelease {
     timeline: Rc<dyn SyncobjTimeline>,
     point: u64,
     // Taken BEFORE crossing the external boundary. On error the original
     // proof cannot be replaced by an empty proof in Drop or on reentry.
-    on_failure: Cell<Option<FaultRoute>>,
+    attempt: Cell<DeliveryAttempt>,
 }
 impl TimelineRelease {
     pub fn new(
@@ -79,27 +84,38 @@ impl TimelineRelease {
         Self {
             timeline,
             point,
-            on_failure: Cell::new(Some(on_failure)),
+            attempt: Cell::new(DeliveryAttempt::Pending(on_failure)),
         }
     }
 }
 impl BufferRelease for TimelineRelease {
-    fn signal(&self, fence: SyncFence) {
-        let Some(on_failure) = self.on_failure.take() else {
-            return;
-        };
-        if let Err(error) = self.timeline.signal(self.point, &fence) {
-            // If the destination operation was attempted, reconcile only
-            // a verifiable final postcondition. An already signalled point
-            // alone cannot establish installation of a *pending* dependency.
-            if error == ReleaseFailure::Unconfirmed
-                && fence.is_signaled()
-                && self.timeline.is_signaled(self.point)
-            {
-                return;
+    fn signal(&self, fence: SyncFence) -> ReleaseDelivery {
+        use ReleaseDelivery::{Accepted, NotConfirmed};
+        let on_failure = match self
+            .attempt
+            .replace(DeliveryAttempt::Finished(NotConfirmed))
+        {
+            DeliveryAttempt::Pending(route) => route,
+            DeliveryAttempt::Finished(result) => {
+                self.attempt.set(DeliveryAttempt::Finished(result));
+                return result;
             }
-            on_failure(error);
-        }
+        };
+        let result = match self.timeline.signal(self.point, &fence) {
+            Ok(()) => Accepted,
+            // A signalled point cannot prove installation of a *pending* fence.
+            Err(ReleaseFailure::Unconfirmed)
+                if fence.is_signaled() && self.timeline.is_signaled(self.point) =>
+            {
+                Accepted
+            }
+            Err(error) => {
+                on_failure(error);
+                NotConfirmed
+            }
+        };
+        self.attempt.set(DeliveryAttempt::Finished(result));
+        result
     }
     fn timeline(&self) -> Option<TimelineId> {
         Some(self.timeline.id())
