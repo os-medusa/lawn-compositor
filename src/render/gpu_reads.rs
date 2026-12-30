@@ -220,6 +220,69 @@ mod tests {
         assert_eq!(live.strong_count(), 0);
     }
     #[test]
+    fn one_moved_descriptor_retires_its_pool_and_empty_pool_takes_no_owner() {
+        let ev = EventLoop::new().unwrap();
+        let mut reads = GpuReads::default();
+        let (unused, mut peer) = fence();
+        assert!(!reads.needs_seal());
+        reads.seal(unused, Some(ev.clone()));
+        assert!(
+            peer.write_all(&[1]).is_err(),
+            "empty pool retained a descriptor"
+        );
+
+        let image = Rc::new(());
+        let (owned, mut peer) = fence();
+        reads.record(&image);
+        assert!(reads.needs_seal());
+        reads.seal(owned, Some(ev.clone()));
+        assert!(!reads.needs_seal());
+        assert_eq!(Rc::strong_count(&image), 2);
+        peer.write_all(&[1]).unwrap();
+        ev.dispatch().unwrap();
+        assert_eq!(Rc::strong_count(&image), 1);
+        assert!(
+            peer.write_all(&[1]).is_err(),
+            "retired fence still owns a descriptor"
+        );
+    }
+
+    #[test]
+    fn one_duplicated_completion_protects_both_pools_until_actual_readiness() {
+        let ev = EventLoop::new().unwrap();
+        let mut sampled = GpuReads::default();
+        let mut captured = GpuReads::default();
+        let a = Rc::new(());
+        let b = Rc::new(());
+        let (f, mut peer) = fence();
+        sampled.record(&a);
+        captured.record(&b);
+        sampled.seal(f.duplicate(), Some(ev.clone()));
+        captured.seal(f, Some(ev.clone()));
+        assert_eq!(Rc::strong_count(&a), 2);
+        assert_eq!(Rc::strong_count(&b), 2);
+        peer.write_all(&[1]).unwrap();
+        ev.dispatch().unwrap();
+        assert_eq!(Rc::strong_count(&a), 1);
+        assert_eq!(Rc::strong_count(&b), 1);
+        assert!(peer.write_all(&[1]).is_err());
+
+        // Unavailable native export is still unproved in each pool.
+        sampled.record(&a);
+        captured.record(&b);
+        let unknown = SyncFence::uncertain();
+        sampled.seal(unknown.duplicate(), Some(ev.clone()));
+        captured.seal(unknown, Some(ev));
+        assert!(!sampled.recover(|| false));
+        assert!(!captured.recover(|| false));
+        assert_eq!(Rc::strong_count(&a), 2);
+        assert_eq!(Rc::strong_count(&b), 2);
+        assert!(sampled.recover(|| true));
+        assert!(captured.recover(|| true));
+        assert_eq!(Rc::strong_count(&a), 1);
+        assert_eq!(Rc::strong_count(&b), 1);
+    }
+    #[test]
     fn sweeping_completed_batches_relieves_limit_pressure_without_context_finish() {
         let ev = EventLoop::new().unwrap();
         let mut reads = GpuReads::default();

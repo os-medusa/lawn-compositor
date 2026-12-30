@@ -359,12 +359,23 @@ impl EglRenderer {
         self.gpu_reads.recover(&mut finish) && self.capture_writes.recover(finish)
     }
     pub(super) fn seal_gpu_reads(&mut self) {
-        if self.gpu_reads.needs_seal() || self.capture_writes.needs_seal() {
+        let active = (
+            self.gpu_reads.needs_seal(),
+            self.capture_writes.needs_seal(),
+        );
+        if active != (false, false) {
             let fence = self.fences.release(self.in_frame());
             let ev = crate::core::main_loop::main_loop()
                 .or_else(lawn_toolkit::base::event_loop::EventLoop::current);
-            self.gpu_reads.seal(fence.duplicate(), ev.clone());
-            self.capture_writes.seal(fence, ev);
+            match active {
+                (true, true) => {
+                    self.gpu_reads.seal(fence.duplicate(), ev.clone());
+                    self.capture_writes.seal(fence, ev);
+                }
+                (true, false) => self.gpu_reads.seal(fence, ev),
+                (false, true) => self.capture_writes.seal(fence, ev),
+                (false, false) => unreachable!("no unsealed GPU access"),
+            }
         }
         if !self.recover_gpu_reads() {
             self.frame_failed = true;
