@@ -131,7 +131,7 @@ impl F {
     }
     fn settings(&self) -> InteractionSettings {
         let p = self.dir.join("compositor.conf");
-        let mut s = InteractionSettings::new(Some(p.clone()));
+        let mut s = InteractionSettings::new(Some(p.clone()), Some(p.clone()));
         s.keyboard = KeyboardSettings::with_system_files(Some(p), &[] as &[PathBuf]);
         s
     }
@@ -451,7 +451,11 @@ fn no_drm_exports_only_original_services_and_process_actions_use_app_runtime_pee
         async_io::block_on(async {
             let srv = ":1.10";
             let k = c
-                .proxy(srv, "/org/cutefish/Keyboard1", "org.cutefish.Keyboard1")
+                .proxy(
+                    srv,
+                    "/ru/medusium/lawn/Keyboard",
+                    "ru.medusium.lawn.Keyboard1",
+                )
                 .introspect()
                 .await;
             let shortcuts = c
@@ -471,7 +475,7 @@ fn no_drm_exports_only_original_services_and_process_actions_use_app_runtime_pee
                 .unwrap();
             (
                 !k.as_ref()
-                    .is_ok_and(|x| x.contains("org.cutefish.Keyboard1")),
+                    .is_ok_and(|x| x.contains("ru.medusium.lawn.Keyboard1")),
                 shortcuts.contains("org.cutefish.Shortcuts1"),
                 corners.contains("org.cutefish.HotCorners1"),
                 screensaver.contains("GetActive"),

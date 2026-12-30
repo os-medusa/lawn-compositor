@@ -38,11 +38,12 @@ use zbus::{
     names::ErrorName,
     object_server::{ResponseDispatchNotifier, SignalEmitter},
 };
-pub const PATH: &str = "/org/cutefish/DisplayConfig1";
-pub const INTERFACE: &str = "org.cutefish.DisplayConfig1";
-const UNAUTHORIZED: &str = "org.cutefish.DisplayConfig1.Error.Unauthorized";
+pub const SERVICE: &str = "ru.medusium.lawn.DisplayConfig";
+pub const PATH: &str = "/ru/medusium/lawn/DisplayConfig";
+pub const INTERFACE: &str = "ru.medusium.lawn.DisplayConfig1";
+const UNAUTHORIZED: &str = "ru.medusium.lawn.DisplayConfig1.Error.Unauthorized";
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
-const STALE: &str = "org.cutefish.DisplayConfig1.Error.StaleConfiguration";
+const STALE: &str = "ru.medusium.lawn.DisplayConfig1.Error.StaleConfiguration";
 #[derive(Debug, Clone)]
 pub struct ServiceError {
     pub name: &'static str,
@@ -608,7 +609,7 @@ impl WireService {
     }
 }
 #[allow(non_snake_case)]
-#[zbus::interface(name = "org.cutefish.DisplayConfig1")]
+#[zbus::interface(name = "ru.medusium.lawn.DisplayConfig1")]
 impl WireService {
     #[zbus(out_args(
         "instanceId",

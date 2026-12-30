@@ -946,6 +946,7 @@ fn native_session_drag_snapshots_follow_the_output_clock() {
         )),
         secure_settings: &dir.join("services.conf"),
         compositor_settings: &dir.join("compositor.conf"),
+        keyboard_settings: &dir.join("compositor.conf"),
         shell_settings: &dir.join("shell.conf"),
         appearance_bus: None,
         dependency_bindir: &dir,

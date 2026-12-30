@@ -18,7 +18,7 @@ fn source_defaults_and_optional_xwayland() {
     assert_eq!(o.headless_outputs, 1);
     assert_eq!(o.ready_fd, -1);
     assert_eq!(o.scale.numerator(), 120);
-    assert_eq!(o.display_config_service, "org.cutefish.DisplayConfig");
+    assert_eq!(o.display_config_service, "ru.medusium.lawn.DisplayConfig");
     assert!(o.clipboard_clients.is_empty());
     assert!(o.log_rules.is_empty());
     assert!(o.xwayland);

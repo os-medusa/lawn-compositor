@@ -1,4 +1,7 @@
-use lawn_compositor::tools::displayctl::{ask_to_keep, needs_terminal, run};
+use lawn_compositor::{
+    ipc::display_config_service::SERVICE,
+    tools::displayctl::{ask_to_keep, needs_terminal, run},
+};
 use lawn_toolkit::base::{
     command_line::{CommandLineOption, CommandLineParser},
     dbus::{Bus, Connection},
@@ -20,7 +23,7 @@ fn main() {
         ["service"],
         "D-Bus service name",
         "name",
-        "org.cutefish.DisplayConfig",
+        SERVICE,
     ));
     parser.add_positional_argument("command","list, test FILE, apply FILE (preview and confirm), set FILE (save immediately), power STATE [DISPLAY...], or hdr [ID [on|off]], hdr [ID] --json, hdr preview ID on|off|keep [WHITE_NITS]","");
     parser.add_positional_argument("arguments", "Command arguments", "[arguments...]");

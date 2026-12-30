@@ -51,6 +51,7 @@ pub struct RuntimeDependencies<'a> {
     pub input_method_settings: Rc<InputMethodSettings>,
     pub secure_settings: &'a Path,
     pub compositor_settings: &'a Path,
+    pub keyboard_settings: &'a Path,
     pub shell_settings: &'a Path,
     pub appearance_bus: Option<Connection>,
     pub dependency_bindir: &'a Path,
@@ -291,7 +292,10 @@ impl SessionRuntime {
                 login: d.options.login,
                 no_drm: d.options.no_drm,
             },
-            settings: InteractionSettings::new(Some(d.compositor_settings.to_owned())),
+            settings: InteractionSettings::new(
+                Some(d.compositor_settings.to_owned()),
+                Some(d.keyboard_settings.to_owned()),
+            ),
             session_bus,
             system_bus: system_bus.clone(),
             hooks: InteractionHooks {

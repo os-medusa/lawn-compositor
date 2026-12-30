@@ -50,7 +50,12 @@ verifier checks the complete regular-file checksum ledger before guest
 extraction. The package verifier also checks the relative links and absence
 of known C++ package path collisions. Original
 DisplayConfig source XML was not present in the pinned compositor source;
-its live Rust D-Bus API is introspectable, not replaced by a guessed XML.
+the live Rust D-Bus API is introspectable, not replaced by a guessed XML.
+Lawn now publishes its native display service as `ru.medusium.lawn.DisplayConfig`,
+interface `ru.medusium.lawn.DisplayConfig1`, object `/ru/medusium/lawn/DisplayConfig`.
+Confirmed display settings live only in
+`${XDG_CONFIG_HOME:-$HOME/.config}/medusium/ru.medusium.lawn.DisplayConfig.json`;
+Lawn does not load, migrate, or update the Cutefish display settings file.
 
 Separate namespaces avoid file conflicts:
 

@@ -68,9 +68,9 @@ pub struct InteractionSettings {
     pub hot_corners: Rc<HotCornerSettings>,
 }
 impl InteractionSettings {
-    pub fn new(path: Option<PathBuf>) -> Self {
+    pub fn new(path: Option<PathBuf>, keyboard_file: Option<PathBuf>) -> Self {
         Self {
-            keyboard: KeyboardSettings::new(path.clone()),
+            keyboard: KeyboardSettings::new(keyboard_file),
             configuration: Rc::new(RefCell::new(AcceleratorConfiguration::new(path.clone()))),
             hot_corners: HotCornerSettings::new(path),
         }

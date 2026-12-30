@@ -1,7 +1,7 @@
 // Ported from tests/keyboard_settings_test.cpp; assertions use private config files and isolated zbus channels.
 use lawn_compositor::{
     accelerators::hot_corner_settings::HotCornerSettings,
-    core::main_loop::MainLoop,
+    core::{main_loop::MainLoop, preferences::set_config_home_for_testing},
     input::{
         keyboard_settings::{KeyboardSettings as K, read_system_keyboard_layout},
         seat::Seat,
@@ -172,6 +172,29 @@ fn defaults_and_clamped_stored_values() {
     stored.set_int("Keyboard/repeatDelay", i32::MAX as i64 + 1);
     stored.sync().unwrap();
     assert_eq!(empty_sys(d.file()).repeat_delay(), 500);
+}
+#[test]
+fn default_lawn_keyboard_ignores_cutefish_configuration() {
+    let dir = Directory::new();
+    set_config_home_for_testing(dir.0.clone());
+    let legacy = dir.0.join("cutefish/compositor.conf");
+    let mut old = Settings::new(legacy.clone());
+    old.set_int("Keyboard/repeatDelay", 999);
+    old.set_bool("Keyboard/repeatEnabled", false);
+    old.sync().unwrap();
+    let original = fs::read(&legacy).unwrap();
+    let keyboard = K::with_system_files(None, &[] as &[PathBuf]);
+    assert_eq!(keyboard.repeat_delay(), 500);
+    assert!(keyboard.repeat_enabled());
+    keyboard.set_repeat_delay(333);
+    let lawn = dir.0.join("medusium/ru.medusium.lawn.Keyboard.conf");
+    assert!(lawn.is_file());
+    assert_eq!(
+        K::with_system_files(None, &[] as &[PathBuf]).repeat_delay(),
+        333
+    );
+    assert_eq!(fs::read(legacy).unwrap(), original);
+    set_config_home_for_testing(PathBuf::new());
 }
 #[test]
 fn repeat_persists_and_notifies_only_on_change() {
@@ -468,12 +491,12 @@ fn seat_applier_changes_actual_xkb_group() {
     assert!(s.cycle_layout());
     assert_eq!(seat.xkb_tracker().layout_name(), "de");
 }
-const KP: &str = "/org/cutefish/Keyboard1";
-const KI: &str = "org.cutefish.Keyboard1";
+const KP: &str = "/ru/medusium/lawn/Keyboard";
+const KI: &str = "ru.medusium.lawn.Keyboard1";
 const HP: &str = "/org/cutefish/HotCorners1";
 const HI: &str = "org.cutefish.HotCorners1";
 #[test]
-fn dbus_properties_methods_and_original_introspection() {
+fn dbus_properties_methods_and_lawn_introspection() {
     let d = Directory::new();
     let s = empty_sys(d.file());
     s.set_layout_applier(Some(Rc::new(|n| n != "broken")));
@@ -499,6 +522,8 @@ fn dbus_properties_methods_and_original_introspection() {
     ] {
         assert!(xml.contains(field), "{field}: {xml}");
     }
+    assert!(xml.contains(KI));
+    assert!(!xml.contains("org.cutefish.Keyboard1"));
     let c = bus.client.clone();
     let ok: bool = bus.run(async move {
         c.proxy(":1.10", KP, KI)

@@ -204,8 +204,8 @@ fn source_state_serializes_actual_native_manager_and_current_mode() {
     assert_eq!(state.5[0].1, "WL-1");
     assert_eq!((state.5[0].3, state.5[0].4, state.5[0].12), (-100, 200, 1));
     let message = Message::signal(
-        "/org/cutefish/DisplayConfig1",
-        "org.cutefish.DisplayConfig1",
+        "/ru/medusium/lawn/DisplayConfig",
+        "ru.medusium.lawn.DisplayConfig1",
         "TestStateWire",
     )
     .unwrap()

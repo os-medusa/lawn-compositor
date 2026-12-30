@@ -6,7 +6,7 @@ use super::{
     seat::Seat,
     types::{DEFAULT_KEY_REPEAT_DELAY_MS, DEFAULT_KEY_REPEAT_INTERVAL_MS, ShortcutConvention},
 };
-use crate::{core::preferences::preferences_file, ipc::local_dispatch::LocalProxy};
+use crate::{core::preferences::lawn_input_preferences_file, ipc::local_dispatch::LocalProxy};
 use lawn_toolkit::base::{
     dbus::Connection, event_loop::EventLoop, settings::Settings, signal::Signal,
 };
@@ -16,8 +16,8 @@ use std::{
     rc::Rc,
 };
 use zbus::object_server::SignalEmitter;
-const SERVICE: &str = "org.cutefish.Keyboard1";
-const PATH: &str = "/org/cutefish/Keyboard1";
+const SERVICE: &str = "ru.medusium.lawn.Keyboard1";
+const PATH: &str = "/ru/medusium/lawn/Keyboard";
 const SWITCH: &str = "Super+Space";
 fn valid_switch(s: &str) -> bool {
     matches!(s, SWITCH | "Alt+Shift" | "Ctrl+Shift")
@@ -173,7 +173,7 @@ impl KeyboardSettings {
         Self::with_system_files(file, &["/etc/default/keyboard", "/etc/vconsole.conf"])
     }
     pub fn with_system_files(file: Option<PathBuf>, files: &[impl AsRef<Path>]) -> Rc<Self> {
-        let s = Settings::new(file.unwrap_or_else(|| preferences_file("compositor")));
+        let s = Settings::new(file.unwrap_or_else(|| lawn_input_preferences_file("Keyboard")));
         let get = |n: &str| s.string_value(&format!("Keyboard/{n}"), "");
         let stored = |n: &str, default: i32, min, max| {
             i32::try_from(s.int_value(&format!("Keyboard/{n}"), i64::from(default)))
@@ -528,7 +528,7 @@ fn effective(active: &str, sys: &[String]) -> String {
 struct Wire {
     owner: LocalProxy<KeyboardSettings>,
 }
-#[zbus::interface(name = "org.cutefish.Keyboard1")]
+#[zbus::interface(name = "ru.medusium.lawn.Keyboard1")]
 impl Wire {
     #[zbus(property(emits_changed_signal = "false"), name = "repeatEnabled")]
     async fn repeat_enabled(&self) -> zbus::fdo::Result<bool> {

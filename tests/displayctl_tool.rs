@@ -67,9 +67,8 @@ fn actual_cli_refuses_nonterminal_apply_before_using_session_bus() {
     }
     let help = Command::new(binary).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(
-        String::from_utf8(help.stdout)
-            .unwrap()
-            .contains("hdr preview")
-    );
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("hdr preview"));
+    assert!(help.contains("ru.medusium.lawn.DisplayConfig"));
+    assert!(!help.contains("org.cutefish.DisplayConfig"));
 }

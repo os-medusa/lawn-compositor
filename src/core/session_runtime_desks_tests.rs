@@ -62,6 +62,7 @@ fn native_session_owns_workspace_restore_and_persistence() {
             )),
             secure_settings: &root.join("services.conf"),
             compositor_settings: &path,
+            keyboard_settings: &path,
             shell_settings: &root.join("shell.conf"),
             appearance_bus: None,
             dependency_bindir: root,
