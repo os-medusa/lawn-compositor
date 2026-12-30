@@ -149,6 +149,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(auth: bool) -> Self {
+        Self::with_capture_policy(auth, || true)
+    }
+    fn with_capture_policy(auth: bool, policy: impl Fn() -> bool + 'static) -> Self {
         let main = MainLoop::new().unwrap();
         let scene = Scene::default();
         let tree =
@@ -178,7 +181,7 @@ impl Fixture {
             main.event_loop(),
             Arc::new(move |_| allow.load(Ordering::SeqCst)),
             Some(Arc::new(|_| true)),
-            Rc::new(move || permission.allows_capture()),
+            Rc::new(move || policy() && permission.allows_capture()),
             Rc::new(move || repaint.set(repaint.get() + 1)),
         )
         .unwrap();
@@ -416,6 +419,149 @@ fn bindable_does_not_authorize_source_or_session() {
     assert!(!f.manager.has_pending("capture-test"));
     worker.join().unwrap();
 }
+#[test]
+fn capture_authority_withdrawn_by_admission_callback_is_not_queued() {
+    // An authority provider is callable code. Both sides may report allowed
+    // after a generation change, but this request belongs to the old call.
+    let on_check = Rc::new(Cell::new(None::<std::rc::Weak<ImageCaptureManager>>));
+    let hook = on_check.clone();
+    let f = Fixture::with_capture_policy(true, move || {
+        if let Some(owner) = hook.take().and_then(|owner| owner.upgrade()) {
+            owner.invalidate_output_generation();
+        }
+        true
+    });
+    on_check.set(Some(Rc::downgrade(&f.manager)));
+    let epoch = f.manager.capture_epoch();
+    let stopped = Rc::new(Cell::new(false));
+    let result = stopped.clone();
+    let _handle = f.manager.capture(
+        Some(ImageCaptureManager::output_source("capture-test")),
+        false,
+        Box::new(move |image, _| {
+            assert!(image.is_null());
+            assert!(!result.replace(true));
+        }),
+    );
+    assert_ne!(f.manager.capture_epoch(), epoch);
+    assert!(f.manager.allowed());
+    assert!(!f.manager.has_pending("capture-test"));
+    assert_eq!(f.repaints.get(), 0);
+    f.main.event_loop().dispatch().unwrap();
+    assert!(stopped.get());
+}
+
+#[test]
+fn capture_protocol_reports_denial_without_waiting_for_a_repaint() {
+    // The denied request is terminal, but the session remains live. Check
+    // the response with no render while blocked, then retry on the same
+    // session with a genuinely new frame after admission has reopened.
+    let f = Fixture::new(true);
+    let socket = f.peer();
+    let (tx, rx) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut p = Peer::new(socket);
+        p.sync();
+        assert_eq!(p.state.done, 1);
+        let (_file, buffer) = p.buffer(wl_shm::Format::Argb8888);
+        let r = p.session.create_frame(&p.q.handle(), ());
+        r.attach_buffer(&buffer);
+        p.sync();
+        tx.send(0).unwrap();
+        wait.recv().unwrap();
+
+        r.capture();
+        p.sync();
+        assert_eq!(p.state.failed, [frame::FailureReason::Unknown]);
+        assert_eq!(p.state.stopped, 0);
+        assert!(p.state.events.is_empty());
+        r.destroy();
+        p.sync();
+        tx.send(1).unwrap();
+        wait.recv().unwrap();
+
+        let fresh = p.session.create_frame(&p.q.handle(), ());
+        fresh.attach_buffer(&buffer);
+        fresh.capture();
+        p.sync();
+        tx.send(2).unwrap();
+        wait.recv().unwrap();
+        p.sync();
+        assert_eq!(p.state.failed, [frame::FailureReason::Unknown]);
+        assert_eq!(p.state.stopped, 0);
+        assert_eq!(
+            p.state.events,
+            ["transform", "damage:0,0,12,8", "time:0,1,23", "ready"]
+        );
+        fresh.destroy();
+        buffer.destroy();
+        p.session.destroy();
+        p.sync();
+        tx.send(3).unwrap();
+    });
+    assert_eq!(f.wait(&rx), 0);
+    assert!(f.gate.request_lock());
+    f.gate.notify_frame_presented();
+    assert!(f.gate.request_unlock());
+    let before = f.repaints.get();
+    go.send(()).unwrap();
+    assert_eq!(f.wait(&rx), 1);
+    assert!(!f.manager.has_pending("capture-test"));
+    assert_eq!(f.repaints.get(), before);
+
+    f.gate.notify_frame_presented();
+    assert_eq!(f.gate.state(), SessionState::Active);
+    assert!(!f.manager.has_pending("capture-test"));
+    go.send(()).unwrap();
+    assert_eq!(f.wait(&rx), 2);
+    assert!(f.manager.has_pending("capture-test"));
+    f.paint(11);
+    assert!(!f.manager.has_pending("capture-test"));
+    go.send(()).unwrap();
+    assert_eq!(f.wait(&rx), 3);
+    worker.join().unwrap();
+}
+
+#[test]
+fn capture_requested_during_unlock_is_rejected_not_replayed_on_active() {
+    // In-process request and compositor-owned test pixels only. No client
+    // buffer or native output is needed to observe admission.
+    let f = Fixture::new(true);
+    let source = ImageCaptureManager::output_source("capture-test");
+    let results = Rc::new(RefCell::new(Vec::new()));
+    let request = || {
+        let results = results.clone();
+        f.manager.capture(
+            Some(source.clone()),
+            false,
+            Box::new(move |image, _| results.borrow_mut().push(!image.is_null())),
+        )
+    };
+
+    assert!(f.gate.request_lock());
+    f.gate.notify_frame_presented();
+    assert!(f.gate.request_unlock());
+    assert_eq!(f.gate.state(), SessionState::Unlocking);
+    let _denied = request();
+    assert!(
+        !f.manager.has_pending("capture-test"),
+        "blocked request was queued"
+    );
+
+    f.gate.notify_frame_presented();
+    assert_eq!(f.gate.state(), SessionState::Active);
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(&*results.borrow(), &[false]);
+    assert!(!f.manager.has_pending("capture-test"));
+
+    let _fresh = request();
+    assert!(f.manager.has_pending("capture-test"));
+    f.paint(11);
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(&*results.borrow(), &[false, true]);
+}
+
 #[test]
 fn internal_posted_image_is_invalidated_by_lock_epoch_and_handle_drop() {
     let f = Fixture::new(true);

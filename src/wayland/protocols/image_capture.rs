@@ -607,15 +607,41 @@ impl ImageCaptureManager {
         };
         let s = Session::new(&this, source, None, cursors);
         let f = Frame::new(s, None, Some(Rc::downgrade(&handle)), Some(done));
-        if !f.session.active() {
-            f.fail(frame::FailureReason::Stopped);
-            return handle;
+        self.admit(f);
+        handle
+    }
+    /// A request made without current authority must not wait in the queue
+    /// for a later activation. This is admission only: the renderers and the
+    /// delivery path still recheck authority before their observable effects.
+    fn admit(&self, f: Rc<Frame>) {
+        let epoch = self.capture_epoch();
+        let authorized = f.session.active() && f.authorized(self) && self.allowed();
+        // Recheck lifetime after the authorization callbacks. A stopped
+        // ext-image-copy-capture session is terminal, unlike rejecting just
+        // this request on a live session when access is denied.
+        let failure = if !f.session.active() {
+            Some(frame::FailureReason::Stopped)
+        } else if !authorized || f.finished.get() || self.capture_epoch() != epoch {
+            Some(frame::FailureReason::Unknown)
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            f.fail_with_repaint(reason, false);
+            return;
         }
+
         self.pending.borrow_mut().push(f.clone());
-        if f.can_paint() && self.allowed() {
+        if (!f.session.delivered.get()
+            || f.session
+                .source
+                .as_ref()
+                .is_some_and(|s| s.kind == CaptureKind::Window)
+                && f.session.last_window.borrow().is_none())
+            && f.can_paint()
+        {
             self.request_repaint();
         }
-        handle
     }
     pub fn observe_session(
         &self,
@@ -1226,7 +1252,7 @@ impl Dispatch<session::ExtImageCopyCaptureSessionV1, ()> for ProtocolState {
 impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for ProtocolState {
     fn request(
         state: &mut Self,
-        client: &Client,
+        _: &Client,
         r: &frame::ExtImageCopyCaptureFrameV1,
         request: frame::Request,
         _: &(),
@@ -1270,22 +1296,7 @@ impl Dispatch<frame::ExtImageCopyCaptureFrameV1, ()> for ProtocolState {
                     f.fail(frame::FailureReason::Stopped);
                     return;
                 };
-                if !f.session.active() || !(m.authorize)(client) {
-                    f.fail(frame::FailureReason::Stopped);
-                    return;
-                }
-                m.pending.borrow_mut().push(f.clone());
-                if (!f.session.delivered.get()
-                    || f.session
-                        .source
-                        .as_ref()
-                        .is_some_and(|s| s.kind == CaptureKind::Window)
-                        && f.session.last_window.borrow().is_none())
-                    && f.can_paint()
-                    && m.allowed()
-                {
-                    m.request_repaint();
-                }
+                m.admit(f);
             }
             _ => {}
         }
