@@ -578,3 +578,38 @@ fn returning_to_the_original_target_does_not_replay_the_old_focus_change() {
         [(Some(b), Some(a)), (Some(a), Some(b))]
     );
 }
+
+#[test]
+fn forwarded_key_does_not_cross_a_reentrant_focus_change() {
+    let mut f = Fixture::new();
+    let app = f.surface();
+    let next = f.surface();
+    let (_both, first) = f.keyboard(Some(vec![app, next]));
+    let (_next, later) = f.keyboard(Some(vec![next]));
+    f.focus(Some(app), false);
+    first.take();
+    later.take();
+
+    let tree = f.tree.clone();
+    let seat = Rc::downgrade(&f.seat);
+    *first.hook.borrow_mut() = Some(Rc::new(move |_, pressed| {
+        if pressed {
+            seat.upgrade()
+                .unwrap()
+                .set_focused_surface(&mut tree.borrow_mut(), Some(next), false);
+        }
+    }));
+    // IME forwarding does not insert a physical key into the enter snapshot.
+    f.seat.dispatch_key_to_clients(1, ev::KEY_A, true);
+    f.seat.dispatch_key_to_clients(2, ev::KEY_A, false);
+    assert_eq!(f.seat.focused_surface(), Some(next));
+    assert_eq!(first.only_keys(), [key(1, ev::KEY_A, true)]);
+    assert!(later.only_keys().is_empty());
+
+    first.take();
+    f.seat.dispatch_key_to_clients(3, ev::KEY_A, true);
+    f.seat.dispatch_key_to_clients(4, ev::KEY_A, false);
+    let expected = [key(3, ev::KEY_A, true), key(4, ev::KEY_A, false)];
+    assert_eq!(first.only_keys(), expected);
+    assert_eq!(later.only_keys(), expected);
+}

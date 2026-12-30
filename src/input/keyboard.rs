@@ -110,12 +110,12 @@ impl Keyboard {
             {
                 return;
             }
+            // A delegate may change focus before returning. The new enter
+            // snapshot, not this old press, must then own the held-key state.
+            self.pressed_keys
+                .borrow_mut()
+                .insert(evdev_code, KeyState { code: evdev_code });
             self.delegate.on_keyboard_key(timestamp, evdev_code, true);
-            if !self.retired.get() {
-                self.pressed_keys
-                    .borrow_mut()
-                    .insert(evdev_code, KeyState { code: evdev_code });
-            }
         } else {
             if self.borrowed_keys.borrow_mut().remove(&evdev_code) {
                 return;

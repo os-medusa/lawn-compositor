@@ -566,8 +566,14 @@ impl Seat {
         if self.was_shutdown() {
             return;
         }
+        let focus_change = self.focus_change.get();
         let snapshot = self.keyboards.borrow().clone();
         for key in snapshot {
+            // A press belongs to the focus that started delivery. Releases
+            // still drain keys already held by a lent keyboard.
+            if pressed && self.focus_change.get() != focus_change {
+                break;
+            }
             let live = self
                 .keyboards
                 .borrow()
