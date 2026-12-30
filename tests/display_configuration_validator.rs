@@ -882,6 +882,49 @@ fn native_source_recovery_retries_failed_hdr_group_in_sdr_without_lowering_mode(
     assert!(!commit.succeeded);
 }
 #[test]
+fn hdr_recovery_discards_stale_probes_before_selecting_or_retrying_sdr() {
+    use lawn_compositor::display::{
+        native_display_delegate::ConfigureMode,
+        native_fallback_configuration::configure_with_fallback,
+    };
+    let hardware = fallback_hardware();
+    let mut request = configuration(&hardware);
+    request.allow_mode_fallback = true;
+    request.displays[1].color = Some(OutputColorSettings {
+        hdr: true,
+        reference_white: 200,
+    });
+    // Before any probe, during the failed HDR probe, or during the
+    // successful SDR retry. None can select a layout for the old topology.
+    for revoke_at in 0..=2 {
+        let current = std::cell::Cell::new(revoke_at != 0);
+        let mut probes = 0;
+        let result = configure_with_fallback(
+            &hardware,
+            7,
+            &request,
+            ConfigureMode::TestOnly,
+            |candidate, _| {
+                probes += 1;
+                if revoke_at == probes {
+                    current.set(false);
+                }
+                if candidate.displays[1].color.unwrap().hdr {
+                    recovery_failure(DisplayErrorCode::TestFailed, vec![id("external")])
+                } else {
+                    recovery_success()
+                }
+            },
+            || current.get(),
+            || panic!("stale HDR request must not allocate alternative routes"),
+        );
+        assert_eq!(probes, revoke_at);
+        assert_eq!(result.error.code, DisplayErrorCode::StaleConfiguration);
+        assert!(!result.succeeded && result.selected.is_none());
+    }
+}
+
+#[test]
 fn native_source_recovery_uses_affected_connector_mode_and_bounded_resource_retry() {
     use lawn_compositor::display::{
         native_display_delegate::ConfigureMode,

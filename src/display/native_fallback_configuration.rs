@@ -81,7 +81,22 @@ pub fn configure_with_fallback(
     {
         let mut request = normalized.clone();
         request.allow_mode_fallback = false;
-        let mut probe = exact(&request, ConfigureMode::TestOnly);
+        // TEST_ONLY can dispatch notifications before returning. A receipt
+        // from a replaced topology can neither select nor downgrade a layout.
+        let mut probe_color = |candidate: &DisplayConfiguration| {
+            let stale = || {
+                failure(
+                    StaleConfiguration,
+                    "Hardware invalidated during HDR recovery",
+                )
+            };
+            if !current() {
+                return stale();
+            }
+            let result = exact(candidate, ConfigureMode::TestOnly);
+            if current() { result } else { stale() }
+        };
+        let mut probe = probe_color(&request);
         if probe.succeeded || !hdr_retryable(probe.error.code) {
             return probe;
         }
@@ -105,7 +120,7 @@ pub fn configure_with_fallback(
             if !changed {
                 continue;
             }
-            probe = exact(&request, ConfigureMode::TestOnly);
+            probe = probe_color(&request);
             if probe.succeeded {
                 probe.selected = Some(request);
                 probe.degraded = true;
