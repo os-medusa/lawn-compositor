@@ -809,22 +809,6 @@ impl ImageCaptureManager {
             self.request_repaint();
         }
     }
-    pub fn drawn(&self, generation: u64, aimed_ns: u64) {
-        let pending = self.pending.borrow().clone();
-        for f in pending {
-            let ready = {
-                let d = f.drawn.borrow();
-                generation != 0
-                    && aimed_ns != 0
-                    && d.generation == generation
-                    && d.pixels.is_none()
-                    && d.write.is_none()
-            };
-            if ready {
-                f.deliver(aimed_ns);
-            }
-        }
-    }
     pub fn presented(&self, generation: u64, monotonic_ns: u64) {
         let pending = self.pending.borrow().clone();
         for f in pending {
@@ -1685,7 +1669,6 @@ mod private_capture_proof_tests {
                 drawn.generation = 42;
                 drawn.write = Some((owner.capture_epoch(), Rc::new(Witness(writes.clone()))));
             }
-            owner.drawn(42, 1_000_000_001);
             owner.presented(41, 1_000_000_001);
             assert!(!f.finished.get());
             match outcome {

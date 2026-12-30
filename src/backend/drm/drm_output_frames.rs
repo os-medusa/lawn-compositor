@@ -166,7 +166,6 @@ pub trait OutputDrawHost {
 pub enum OutputFrameEvent {
     Drawn {
         frame: u64,
-        aimed_ns: u64,
     },
     Discarded {
         frame: u64,
@@ -1654,15 +1653,6 @@ impl DrmOutputFrames {
             }
         }
     }
-    fn aimed_ns(&self) -> u64 {
-        // Variable/unknown refresh cannot promise a predicted presentation
-        // timestamp. Source capture already treats zero as waiting for the
-        // matching actual flip.
-        if self.known_refresh_mode() != Some(RefreshMode::Fixed) {
-            return 0;
-        }
-        self.scheduler.aimed_presentation_time().unwrap_or(0) as u64
-    }
     fn commit(
         &mut self,
         planes: &[PlaneContent],
@@ -1875,10 +1865,7 @@ impl DrmOutputFrames {
         self.route_proof = RouteProof::Configured;
         self.recovering_flip = false;
         self.scheduler.submitted(frame);
-        self.events.push(OutputFrameEvent::Drawn {
-            frame,
-            aimed_ns: self.aimed_ns(),
-        });
+        self.events.push(OutputFrameEvent::Drawn { frame });
         true
     }
     fn report_deadline_pressure(&mut self, pressured: bool) {
@@ -2198,10 +2185,7 @@ impl DrmOutputFrames {
             self.retry_full_repaint = false;
             self.scheduler
                 .submitted_with_compositor_work(frame, compositor_change);
-            self.events.push(OutputFrameEvent::Drawn {
-                frame,
-                aimed_ns: self.aimed_ns(),
-            });
+            self.events.push(OutputFrameEvent::Drawn { frame });
             if compositor_change {
                 self.events.push(OutputFrameEvent::CompositorFrameDrawn);
             }

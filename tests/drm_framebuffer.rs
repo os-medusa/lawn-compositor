@@ -3394,10 +3394,11 @@ fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time(
     assert_eq!(f.host.drawn, 1);
     assert!(results.borrow().is_empty());
     assert_eq!(commits(&f.device)[0].1, ALLOW_MODESET | FLIP_EVENT);
-    assert!(f.driver.events.contains(&OutputFrameEvent::Drawn {
-        frame: 1,
-        aimed_ns: 10_000_000
-    }));
+    assert!(
+        f.driver
+            .events
+            .contains(&OutputFrameEvent::Drawn { frame: 1 })
+    );
     f.now.set(10 * MILLISECOND);
     f.flip(1, 42);
     assert_eq!(results.borrow().len(), 1);
@@ -7015,7 +7016,7 @@ fn source_bound_outputs_route_local_generations_to_distinct_surface_callbacks() 
         let drawn = drawn.clone();
         binding
             .output_drawn
-            .connect(move |(token, _)| drawn.borrow_mut().push(token))
+            .connect(move |token| drawn.borrow_mut().push(token))
     });
     let _present = bindings.each_ref().map(|binding| {
         let presented = presented.clone();

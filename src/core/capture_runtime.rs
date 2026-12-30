@@ -878,12 +878,7 @@ impl CaptureRuntime {
             self.frame_bindings
                 .borrow_mut()
                 .push(Rc::downgrade(&binding));
-            let manager = Rc::downgrade(&self.manager);
-            let rendered = binding.output_drawn.connect(move |(token, aimed)| {
-                if let Some(m) = manager.upgrade() {
-                    m.drawn(token, aimed);
-                }
-            });
+            // A completed copy has pixels, not the output's presentation time.
             let manager = Rc::downgrade(&self.manager);
             let presented = binding.output_presented.connect(move |(token, ns)| {
                 if let Some(m) = manager.upgrade() {
@@ -901,7 +896,7 @@ impl CaptureRuntime {
             });
             self.output_hooks
                 .borrow_mut()
-                .extend([rendered, presented, discarded]);
+                .extend([presented, discarded]);
         }
     }
     pub fn set_output_repaint(&self, repaint: Option<SignalCallback>) {

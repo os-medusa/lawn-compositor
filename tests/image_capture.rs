@@ -243,6 +243,10 @@ impl Fixture {
         self.paint_prepared(generation, &mut PreparedCapturePaint::new());
     }
     fn paint_prepared(&self, generation: u64, paint: &mut PreparedCapturePaint) {
+        self.stage(generation, paint);
+        self.manager.presented(generation, 1_000_000_023);
+    }
+    fn stage(&self, generation: u64, paint: &mut PreparedCapturePaint) {
         let PreparedCapturePaint { renderer, target } = paint;
         let size = Size::new(12, 8);
         renderer.set_output_context(OutputRenderContext {
@@ -271,8 +275,6 @@ impl Fixture {
                 root: None,
             },
         );
-        self.manager.drawn(generation, 1_000_000_023);
-        self.manager.presented(generation, 1_000_000_023);
         assert!(renderer.end_frame(target));
     }
 }
@@ -341,6 +343,11 @@ fn socketpair_output_capture_shm_pixels_and_event_order() {
         tx.send(0).unwrap();
         wait.recv().unwrap();
         p.sync();
+        assert!(p.state.events.is_empty());
+        assert!(p.state.failed.is_empty());
+        tx.send(1).unwrap();
+        wait.recv().unwrap();
+        p.sync();
         assert_eq!(
             p.state.events,
             ["transform", "damage:0,0,12,8", "time:0,1,23", "ready"]
@@ -350,17 +357,41 @@ fn socketpair_output_capture_shm_pixels_and_event_order() {
         file.read_to_end(&mut data).unwrap();
         assert!(data.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
         r.destroy();
+        p.state.events.clear();
+        let retry = p.session.create_frame(&p.q.handle(), ());
+        retry.attach_buffer(&buffer);
+        retry.capture();
+        p.sync();
+        tx.send(2).unwrap();
+        wait.recv().unwrap();
+        p.sync();
+        assert!(
+            p.state.events.is_empty(),
+            "no ready or fabricated time on discard"
+        );
+        assert_eq!(p.state.failed, [frame::FailureReason::Unknown]);
+        retry.destroy();
         buffer.destroy();
         p.session.destroy();
         p.sync();
-        tx.send(1).unwrap();
+        tx.send(3).unwrap();
     });
     assert_eq!(f.wait(&rx), 0);
     assert!(f.manager.needs_composition("capture-test"));
-    f.paint(7);
-    assert!(!f.manager.has_pending("capture-test"));
+    let mut painter = PreparedCapturePaint::new();
+    f.stage(7, &mut painter);
+    f.manager.presented(6, 999_000_000); // Different generation.
     go.send(()).unwrap();
     assert_eq!(f.wait(&rx), 1);
+    f.manager.presented(7, 1_000_000_023);
+    assert!(!f.manager.has_pending("capture-test"));
+    go.send(()).unwrap();
+    assert_eq!(f.wait(&rx), 2);
+    f.stage(8, &mut painter);
+    f.manager.discarded(8);
+    f.manager.presented(8, 2_000_000_023); // No resurrection.
+    go.send(()).unwrap();
+    assert_eq!(f.wait(&rx), 3);
     worker.join().unwrap();
     assert!(f.repaints.get() >= 2);
 }

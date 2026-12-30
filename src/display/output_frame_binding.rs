@@ -135,7 +135,7 @@ pub struct OutputFrameBinding {
     scene_owner: RefCell<Option<BoundSceneDamage>>,
     scene_frames: RefCell<BTreeMap<u64, StagedSceneFrame>>,
     subscriptions: RefCell<Vec<Subscription>>,
-    pub output_drawn: Signal<(u64, u64)>,
+    pub output_drawn: Signal<u64>,
     pub output_presented: Signal<(u64, Option<u64>)>,
     pub output_discarded: Signal<u64>,
     pub securely_presented: Signal<String>,
@@ -581,7 +581,7 @@ impl OutputFrameBinding {
                     self.output_presented.emit((token, monotonic_ns));
                 }
             }
-            OutputFrameEvent::Drawn { frame, aimed_ns } => {
+            OutputFrameEvent::Drawn { frame } => {
                 let token = self.tokens.borrow().get(&frame).copied();
                 if let Some(token) = token {
                     if let Some(staged) = self.scene_frames.borrow().get(&token) {
@@ -590,7 +590,7 @@ impl OutputFrameBinding {
                     let _ = self
                         .compositor
                         .frame_drawn_all(now_in_milliseconds(), token);
-                    self.output_drawn.emit((token, aimed_ns));
+                    self.output_drawn.emit(token);
                 }
             }
             OutputFrameEvent::Presented { frame, .. } => {
