@@ -1709,6 +1709,122 @@ fn native_syncobj_exact_errors_on_manager_and_surface() {
     }
 }
 
+#[test]
+fn native_syncobj_point_ordering_on_same_and_independent_mock_timelines() {
+    // Each mock import creates an independent timeline; this is a wire
+    // ordering test, not evidence about distinct kernel syncobj exports.
+    // For any two truly independent timelines the points are incomparable.
+    for (same_import, acquire, release, conflict) in [
+        (true, 2, 3, false),
+        (true, 3, 3, true),
+        (true, 4, 3, true),
+        (false, 2, 3, false),
+        (false, 3, 3, false),
+        (false, 4, 3, false),
+    ] {
+        let fixture = Fixture::new(device(0, fixture_formats(), false));
+        let mock = MockSyncDevice::new(true, false, true, true);
+        create_linux_drm_syncobj_global(&fixture.server, mock.clone())
+            .unwrap()
+            .unwrap();
+        let peer = fixture.peer();
+        let (tx, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(peer).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let mut state = State::default();
+            let sync: sync_manager::WpLinuxDrmSyncobjManagerV1 =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            let extension = sync.get_surface(&surface, &q.handle(), ());
+            let acquire_fd = file(8);
+            let acquire_timeline = sync.import_timeline(acquire_fd.as_fd(), &q.handle(), ());
+            let release_timeline = if same_import {
+                acquire_timeline.clone()
+            } else {
+                let release_fd = file(8);
+                sync.import_timeline(release_fd.as_fd(), &q.handle(), ())
+            };
+            let params = dmabuf.create_params(&q.handle(), ());
+            let plane = file(128);
+            add(&params, &plane, 0, 0, 16, A);
+            let buffer = params.create_immed(4, 3, RGB, params::Flags::empty(), &q.handle(), ());
+            extension.set_acquire_point(&acquire_timeline, 0, acquire);
+            extension.set_release_point(&release_timeline, 0, release);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+
+            if conflict {
+                q.roundtrip(&mut state).unwrap_err();
+                let error = conn.protocol_error().unwrap();
+                assert_eq!(
+                    (error.code, error.object_interface.as_str(), error.object_id),
+                    (
+                        sync_surface::Error::ConflictingPoints as u32,
+                        "wp_linux_drm_syncobj_surface_v1",
+                        extension.id().protocol_id(),
+                    )
+                );
+                tx.send(()).unwrap();
+                return;
+            }
+
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+            permit.recv().unwrap();
+            surface.attach(None, 0, 0);
+            surface.commit();
+            q.roundtrip(&mut state).unwrap();
+            tx.send(()).unwrap();
+        });
+        fixture.recv(&rx);
+        let timelines = mock.timelines.borrow().clone();
+        assert_eq!(timelines.len(), if same_import { 1 } else { 2 });
+        for timeline in &timelines {
+            assert!(timeline.signals.borrow().is_empty());
+        }
+        if conflict {
+            assert_eq!(fixture.dispatcher.watch_count(), 0);
+            for timeline in &timelines {
+                assert!(timeline.waits.borrow().is_empty());
+                assert!(timeline.exports.borrow().is_empty());
+            }
+        } else {
+            let id = fixture.id();
+            let acquire_timeline = &timelines[0];
+            let release_timeline = timelines.last().unwrap();
+            assert_eq!(*acquire_timeline.waits.borrow(), [u64::from(acquire)]);
+            assert_eq!(fixture.dispatcher.watch_count(), 1);
+            assert!(
+                !fixture
+                    .dispatcher
+                    .read(|tree| tree.surface(id).unwrap().has_contents())
+            );
+            acquire_timeline.mark(u64::from(acquire));
+            fixture._main.event_loop().dispatch().unwrap();
+            assert_eq!(fixture.dispatcher.watch_count(), 0);
+            let storage = fixture
+                .dispatcher
+                .read(|tree| tree.surface(id).unwrap().buffer().unwrap());
+            storage.buffer().on_contents_consumed(SyncFence::default());
+            assert!(release_timeline.signals.borrow().is_empty());
+            go.send(()).unwrap();
+            fixture.recv(&rx);
+            assert_eq!(
+                *release_timeline.signals.borrow(),
+                [(u64::from(release), false)]
+            );
+            if !same_import {
+                assert!(acquire_timeline.signals.borrow().is_empty());
+            }
+        }
+        task.join().unwrap();
+    }
+}
+
 // Actual native feedback driven by the source WindowManager scanout policy.
 #[test]
 fn native_dmabuf_fullscreen_window_policy_updates_feedback_and_removal() {

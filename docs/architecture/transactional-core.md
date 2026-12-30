@@ -60,6 +60,51 @@ fresh real frame. Failed render/commit preserves output damage debt.
   and packaging still require their own validation. Unsupported global
   capabilities remain unavailable.
 
+## Explicit synchronization: identity and ordering boundary
+
+The release obligation belongs to a committed buffer use, not to the lifetime
+of its Wayland timeline proxy. Completion of a use is separate from successful
+delivery of its release point. A failed or unconfirmed release must not be
+reported as safe storage reuse.
+
+The pinned `wayland-protocols = 0.32.8` protocol XML
+(`staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml`, interface version 1)
+requires acquire < release when both points refer to the identical DRM syncobj
+timeline. For genuinely different timelines the numeric values are
+incomparable: equal and reversed point values are valid. A single imported
+timeline has a stable local identity. Distinct imports do **not** establish
+that the underlying kernel timelines differ.
+
+Linux DRM v6.12 allocates a new handle per syncobj import and a new open
+file description per independent export
+([kernel implementation](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/drm_syncobj.c#L639-L708)).
+Neither handle values, descriptor numbers, anonymous inode metadata, nor
+distinct userspace wrapper identities identify a kernel syncobj across
+independent exports. A positive same-open-file-description query
+([F_DUPFD_QUERY](https://github.com/torvalds/linux/blob/v6.12/fs/fcntl.c#L373-L386))
+on live, validated original export descriptors would establish a shared
+export; a negative or unavailable query would not establish distinct
+syncobjs. Lawn does not retain extra import descriptors for this partial
+test. Any future adoption needs workload evidence and bounded descriptor
+ownership as well as tests on the supported native kernel.
+
+The current `conflicting_points` validation is complete for reuse of a
+single import, not for arbitrary aliases. Do not broaden it into rejection
+of legal independent timelines. The protocol advises clients to use
+separate release timelines for independent buffers because signal order is
+not guaranteed and signalling a point may also signal lower points. Current
+fence state and point counts are mutable synchronization state, not identity
+evidence; querying or mutating a client timeline cannot supply a durable
+identity contract. General alias handling needs an authoritative kernel
+identity capability or a refined protocol contract. Until then, record the
+limitation rather than claiming complete alias validation.
+
+The wire ordering regression exercises same and separate **mock** timelines.
+The mock creates a fresh independent timeline per import, so it cannot
+qualify kernel fd alias identity. Native validation must distinguish reusing
+one import, duplicated export descriptors, independent exports of one syncobj,
+and independent syncobjs.
+
 ## Verification
 
 Use existing real Mesa/pixel, isolated Wayland socket and controlled DRM
