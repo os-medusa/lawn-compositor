@@ -601,6 +601,10 @@ impl DrmOutputFrames {
             std::env::var_os("LAWN_ADAPTIVE_BUFFERING").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
         );
+        output.set_cost_shadow(
+            std::env::var_os("LAWN_FRAME_TIMING_SHADOW").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+        );
         output
     }
     fn create_mode_blob(&mut self) -> bool {
@@ -755,7 +759,7 @@ impl DrmOutputFrames {
     pub fn stats_line(&self, name: &str) -> String {
         let c = self.statistics();
         let s = self.scheduler.stats();
-        format!(
+        let mut line = format!(
             "Output scheduling {:?} duration-ms {} process-CPU-ms {} refresh-Hz {} pacing-Hz {} period-ns {} renders {} KMS-commits {} normal-commits {} unique-completions {} missed-slots {} late-demand {} requests {} coalesced {} failures {} stale-completions {} skipped {} direct-scanout-frames {} overlay-frames {} plane-test-failures {} scanout-import-failures {} hardware-cursor {} last-kernel-sequence {} last-kernel-time-ms {} draw-budget-ms {} slowest-draw-ms {} reasons startup/resume/scene/surface/decoration {} {} {} {} {} plan-idle {} plan-callback-only {} plan-copies-only {} plan-present {} plan-force-upgrade {} plan-callback-fallback {} plan-scene-damage {} plan-feedback {} plan-producer {} plan-capture {} queued-accepted {} pending-current {} pending-limit {} pending-high-water {} timed-draws {} demand-probes {} demand-suppressed {} demand-conservative {} adaptive-queue-enabled {} adaptive-healthy-samples {} adaptive-downshifts {} adaptive-upshifts {}",
             name,
             c.duration_ns / 1_000_000,
@@ -810,7 +814,9 @@ impl DrmOutputFrames {
             c.adaptive_healthy_samples,
             c.adaptive_downshifts,
             c.adaptive_upshifts,
-        )
+        );
+        line.push_str(&self.scheduler.timing_stats_suffix());
+        line
     }
     pub(crate) fn note_demand_probes(&mut self, probes: u64, suppressed: u64, conservative: u64) {
         let c = &mut self.counters;
@@ -1445,6 +1451,10 @@ impl DrmOutputFrames {
     fn backend_allows_planes(&self, planes: &[PlaneContent]) -> bool {
         // Client-backed primary or overlays both require backend support.
         self.backend_plane_promotion || !planes.iter().any(PlaneContent::is_direct_scanout)
+    }
+    /// Timing-budget comparison only. No changes to output admission.
+    pub fn set_cost_shadow(&mut self, enabled: bool) {
+        self.scheduler.set_cost_shadow(enabled);
     }
     /// Runtime experiment, bounded by actual native monotonic timing and
     /// the existing two-frame capacity. Secure surfaces retain the source
@@ -2352,8 +2362,8 @@ impl DrmOutputFrames {
         // The raw feedback callback may have synchronously invalidated
         // this route after the original timestamp was checked.
         self.sync_refresh_clock_authority();
-        if let Some(done) = self.frames.pending_drawn_time(frame) {
-            self.scheduler.drawn(frame, done);
+        if let Some(observed) = self.frames.pending_draw_observation(frame) {
+            self.scheduler.drawn_observed(frame, observed);
         }
         if self.frames.advance_scanout(frame) {
             self.commit_queued();

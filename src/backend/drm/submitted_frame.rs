@@ -6,11 +6,15 @@
 //! releaseScanoutBuffers and finishFlip buffer ownership. Native renderer
 //! targets and scheduler callbacks are integrated separately.
 use super::{
+    frame_plan::PresentRoute,
     presentation_tracker::{PresentationCommitState, PresentationTimestamp, PresentationTracker},
     scanout_controller::PlaneContent,
 };
 use crate::render::{
-    gpu_timer::GpuMark, presentation::PresentationSubmission, scanout::ScanoutDeviceId,
+    gpu_timer::GpuMark,
+    output_scheduler::{DrawObservation, DrawRoute, DrawTimeSource},
+    presentation::PresentationSubmission,
+    scanout::ScanoutDeviceId,
     sync_fence::SyncFence,
 };
 use std::cell::RefCell;
@@ -158,16 +162,31 @@ impl SubmittedFrame {
     pub fn set_drawn_mark(&mut self, mark: GpuMark) {
         self.drawn_mark = mark;
     }
-    fn take_drawn_time(&mut self) -> Option<i64> {
+    fn take_draw_observation(&mut self) -> Option<DrawObservation> {
         let mark = std::mem::take(&mut self.drawn_mark);
         let timestamp = self.drawn_at.take();
-        let done = mark
+        let evidence = mark
             .reached()
-            .or(timestamp)
-            .or_else(|| self.drawn_fence.signal_time_ns());
+            .map(|done| (done, DrawTimeSource::GpuMark))
+            .or(timestamp.map(|done| (done, DrawTimeSource::RendererTimestamp)))
+            .or_else(|| {
+                self.drawn_fence
+                    .signal_time_ns()
+                    .map(|done| (done, DrawTimeSource::FenceSignal))
+            });
         drop(mark);
         self.drawn_fence.reset();
-        done
+        let (done, source) = evidence?;
+        let route = PresentRoute::from_prepared_planes(&self.planes).map(|route| match route {
+            PresentRoute::Composited => DrawRoute::Composited,
+            PresentRoute::CompositedWithOverlays { .. } => DrawRoute::Hybrid,
+            PresentRoute::DirectScanout { .. } => DrawRoute::Direct,
+        });
+        Some(DrawObservation {
+            done,
+            source,
+            route,
+        })
     }
     fn release(&mut self, fence: &SyncFence) {
         self.committed = false;
@@ -364,10 +383,14 @@ impl OutputFrames {
         self.presentations.abandon_token(frame);
     }
     pub fn pending_drawn_time(&mut self, frame: u64) -> Option<i64> {
+        self.pending_draw_observation(frame)
+            .map(|sample| sample.done)
+    }
+    pub fn pending_draw_observation(&mut self, frame: u64) -> Option<DrawObservation> {
         self.pending
             .as_mut()
             .filter(|p| p.frame == frame)
-            .and_then(SubmittedFrame::take_drawn_time)
+            .and_then(SubmittedFrame::take_draw_observation)
     }
     /// The actual output can use the same buffer advancement for a confirmed
     /// event or the source's explicit lost-flip timeout path.

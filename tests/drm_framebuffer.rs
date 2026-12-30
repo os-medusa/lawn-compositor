@@ -3611,6 +3611,52 @@ fn adaptive_queue_native_measured_flips_keep_source_feedback_and_secure_bound() 
     assert_eq!(result.borrow().len(), 1);
 }
 #[test]
+fn native_cost_shadow_observes_prepared_route() {
+    use lawn_compositor::render::output_scheduler::{DrawTimeSource, ShadowCostClass};
+    let mut f = OutputFixture::new(true, true);
+    f.driver.set_cost_shadow(true);
+    f.enable();
+    f.now.set(10 * MILLISECOND);
+    f.flip(1, 1);
+    for _ in 0..13 {
+        f.request();
+        let due = f.driver.scheduler().deadline().unwrap();
+        f.host.drawn_at = Some(due + MILLISECOND);
+        f.draw_due();
+        let frame = f.driver.frames().pending_frame().unwrap();
+        f.now
+            .set(f.driver.scheduler().frame_time() + f.driver.scheduler().period());
+        f.flip(frame, frame as u32);
+    }
+    let scheduler = f.driver.scheduler();
+    let sample = scheduler.cost_shadow_samples().last().unwrap();
+    assert_eq!(sample.class, ShadowCostClass::Composited);
+    assert_eq!(sample.source, DrawTimeSource::RendererTimestamp);
+    assert_eq!(sample.conditional_budget, Some(10 * MILLISECOND / 3));
+    assert_eq!(scheduler.cost_shadow_stats().unwrap().eligible, 13);
+    assert_eq!(scheduler.cost_shadow_stats().unwrap().compared, 1);
+    // A timestamp alone on a promoted client primary does not qualify as
+    // a measured compositor draw, even with a real flip.
+    f.host.direct = Some(buffer(XRGB, 0, 1));
+    f.request();
+    f.host.drawn_at = Some(f.driver.scheduler().deadline().unwrap() + MILLISECOND);
+    f.draw_due();
+    let frame = f.driver.frames().pending_frame().unwrap();
+    f.now
+        .set(f.driver.scheduler().frame_time() + f.driver.scheduler().period());
+    f.flip(frame, frame as u32);
+    assert_eq!(f.driver.statistics().direct_scanout_frames, 1);
+    let stats = f.driver.scheduler().cost_shadow_stats().unwrap();
+    assert_eq!(stats.eligible, 13);
+    assert_eq!(stats.excluded, 1);
+    let line = f.driver.stats_line("actual head");
+    assert!(
+        line.contains("shadow-enabled 1 shadow-eligible 13 shadow-excluded 1 shadow-compared 1")
+    );
+    assert!(line.contains(":Composited:RendererTimestamp:"));
+}
+
+#[test]
 fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time() {
     let mut f = OutputFixture::new(true, true);
     let results = f.feedback();

@@ -7,6 +7,12 @@
 //! signed arithmetic for early wakeups and slot division.
 use super::refresh_mode::RefreshMode;
 use std::collections::VecDeque;
+#[path = "frame_timing.rs"]
+mod frame_timing;
+use frame_timing::{CostShadow, ShadowPending, ShadowPrediction};
+pub use frame_timing::{
+    DrawObservation, DrawRoute, DrawTimeSource, ShadowCostClass, ShadowCostSample, ShadowCostStats,
+};
 pub type Time = i64;
 pub type Duration = i64;
 pub const MILLISECOND: Duration = 1_000_000;
@@ -45,6 +51,14 @@ pub struct Stats {
     pub skips: u64,
     pub missed: u64,
     pub late_demand: u64,
+    /// Fixed frames with a known aim and qualified presentation clock.
+    pub fixed_measured_presents: u64,
+    pub fixed_measured_misses: u64,
+    pub fixed_measured_late_demand: u64,
+    pub fixed_unobservable_presents: u64,
+    /// Late completion processing without a qualified presentation stamp;
+    /// not evidence the monitor missed a slot.
+    pub fixed_completion_late_without_stamp: u64,
     pub reasons: [u64; 5],
     /// Actual accepted scheduling depth, including already queued work.
     pub pending_high_water: usize,
@@ -74,8 +88,21 @@ struct Pending {
     known_vblank: bool,
     compositor_work: bool,
     took: Option<Duration>,
+    shadow: Option<ShadowPending>,
 }
 
+#[derive(Clone, Copy)]
+enum LandedTime {
+    Measured(Time),
+    CompletionFallback(Time),
+}
+impl LandedTime {
+    fn time(self) -> Time {
+        match self {
+            Self::Measured(time) | Self::CompletionFallback(time) => time,
+        }
+    }
+}
 pub fn monotonic_now() -> Time {
     let stamp = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     stamp
@@ -118,10 +145,12 @@ pub struct OutputScheduler {
     serial: u64,
     frame: u64,
     pending: VecDeque<Pending>,
-    landed: Option<Time>,
+    landed: Option<LandedTime>,
     fixed_pending_limit: usize,
     max_pending: usize,
     adaptive_queue: Option<AdaptiveQueue>,
+    cost_shadow: Option<Box<CostShadow>>,
+    frame_prediction: Option<ShadowPrediction>,
     failures: u32,
     stats: Stats,
 }
@@ -166,6 +195,8 @@ impl OutputScheduler {
             fixed_pending_limit: 1,
             max_pending: 1,
             adaptive_queue: None,
+            cost_shadow: None,
+            frame_prediction: None,
             failures: 0,
             stats: Stats::default(),
         })
@@ -205,6 +236,43 @@ impl OutputScheduler {
     }
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+    /// Opt-in comparison only; never consumes a demand or changes pacing,
+    /// buffer depth, or PEAK pressure. Do not reuse previously armed samples
+    /// across enable/disable even if their clock epoch is unchanged.
+    pub fn set_cost_shadow(&mut self, enabled: bool) {
+        if enabled == self.cost_shadow.is_some() {
+            return;
+        }
+        self.cost_shadow = enabled.then(|| Box::new(CostShadow::default()));
+        self.frame_prediction = None;
+        for pending in &mut self.pending {
+            pending.shadow = None;
+        }
+    }
+    pub fn cost_shadow_stats(&self) -> Option<&ShadowCostStats> {
+        self.cost_shadow.as_ref().map(|shadow| &shadow.stats)
+    }
+    pub fn cost_shadow_samples(&self) -> impl DoubleEndedIterator<Item = &ShadowCostSample> {
+        self.cost_shadow
+            .iter()
+            .flat_map(|shadow| shadow.samples.iter())
+    }
+    pub fn timing_stats_suffix(&self) -> String {
+        let s = self.stats();
+        let mut line = format!(
+            " fixed-measured-presents {} fixed-measured-misses {} fixed-measured-late-demand {} fixed-unobservable-presents {} fixed-completion-late-without-stamp {} shadow-enabled {}",
+            s.fixed_measured_presents,
+            s.fixed_measured_misses,
+            s.fixed_measured_late_demand,
+            s.fixed_unobservable_presents,
+            s.fixed_completion_late_without_stamp,
+            u8::from(self.cost_shadow.is_some())
+        );
+        if let Some(shadow) = &self.cost_shadow {
+            shadow.format_stats(&mut line);
+        }
+        line
     }
     pub fn frame_time(&self) -> Time {
         self.frame_time
@@ -259,6 +327,10 @@ impl OutputScheduler {
         self.callback_wait = None;
         self.draw_times.clear();
         self.full_draw_times.clear();
+        self.frame_prediction = None;
+        if let Some(shadow) = &mut self.cost_shadow {
+            shadow.invalidate();
+        }
         self.drawn_budget = self.period / 3;
         self.late_budget = self.period / 3;
         self.reset_adaptive_queue();
@@ -531,6 +603,11 @@ impl OutputScheduler {
         self.frame_known_vblank = self.refresh_mode == RefreshMode::Fixed && self.vblank.is_some();
         self.full_frame = self.full_demand;
         self.full_demand = false;
+        self.frame_prediction = self
+            .cost_shadow
+            .as_ref()
+            .filter(|_| self.frame_known_vblank)
+            .map(|shadow| shadow.predict(self.full_frame, now, self.frame_period));
         self.frame
     }
     pub fn submitted(&mut self, frame: u64) -> bool {
@@ -557,6 +634,13 @@ impl OutputScheduler {
             known_vblank: self.frame_known_vblank,
             compositor_work,
             took: None,
+            shadow: self
+                .frame_prediction
+                .take()
+                .map(|prediction| ShadowPending {
+                    prediction,
+                    draw: None,
+                }),
         });
         self.stats.pending_high_water = self.stats.pending_high_water.max(self.pending.len());
         self.frame = 0;
@@ -638,13 +722,14 @@ impl OutputScheduler {
         }
         let now = (self.now)();
         let stamp = self.pacing_stamp(&front, presented, now);
-        let landed = stamp.unwrap_or(now);
+        let landing = stamp.map_or(LandedTime::CompletionFallback(now), LandedTime::Measured);
+        let landed = landing.time();
         if self.refresh_mode == RefreshMode::Variable {
             // Matching actual retirement releases the single in-flight
             // frame. A valid monotonic stamp is the latest observed flip,
             // not a base for extrapolating another fixed slot. Unknown
             // timing may retire storage but cannot create a phase estimate.
-            self.landed = Some(landed);
+            self.landed = Some(landing);
             if let Some(stamp) = stamp {
                 self.vblank = Some(stamp);
             }
@@ -654,12 +739,65 @@ impl OutputScheduler {
             return true;
         }
         let mut expected = front.aimed;
+        let mut known_aim = front.known_vblank;
         if front.queued {
             if let Some(last) = self.landed {
-                expected = expected.max(last + self.period);
+                expected = expected.max(last.time() + self.period);
             }
+            // An adjusted queued target cannot claim a measured miss on
+            // the strength of an earlier completion-time-only observation.
+            known_aim &= matches!(self.landed, Some(LandedTime::Measured(_)));
         }
         let missed = landed >= expected + self.period / 2;
+        if stamp.is_some() && known_aim {
+            self.stats.fixed_measured_presents =
+                self.stats.fixed_measured_presents.saturating_add(1);
+            if missed {
+                if front.punctual {
+                    self.stats.fixed_measured_misses =
+                        self.stats.fixed_measured_misses.saturating_add(1);
+                } else {
+                    self.stats.fixed_measured_late_demand =
+                        self.stats.fixed_measured_late_demand.saturating_add(1);
+                }
+            }
+        } else {
+            self.stats.fixed_unobservable_presents =
+                self.stats.fixed_unobservable_presents.saturating_add(1);
+            if stamp.is_none() && missed {
+                self.stats.fixed_completion_late_without_stamp = self
+                    .stats
+                    .fixed_completion_late_without_stamp
+                    .saturating_add(1);
+            }
+        }
+        // The two budgets made before drawing compete on the exact same
+        // eligible, punctual, nonqueued frame. Do not feed dispatch-time
+        // fallback, direct scanout, or the replaced clock into the estimator.
+        if let Some(shadow) = &mut self.cost_shadow
+            && let Some(snapshot) = front.shadow
+        {
+            let sample = stamp
+                .filter(|_| {
+                    front.known_vblank
+                        && front.punctual
+                        && !front.queued
+                        && front.period == self.period
+                })
+                .and_then(|presented| {
+                    snapshot.sample(
+                        front.frame,
+                        front.timing_epoch,
+                        front.full_repaint,
+                        front.began,
+                        expected,
+                        presented,
+                        front.period,
+                        front.budget,
+                    )
+                });
+            shadow.record(sample);
+        }
         // Only actual front-of-queue completions with a real draw and a
         // timely monotonic presentation can justify a smaller queue.
         // Direct scanout, unknown clocks, queue overlap, late demand, delayed
@@ -686,7 +824,7 @@ impl OutputScheduler {
         } else {
             None
         };
-        self.landed = Some(landed);
+        self.landed = Some(landing);
         if missed {
             if front.punctual {
                 self.stats.missed += 1;
@@ -716,6 +854,12 @@ impl OutputScheduler {
         true
     }
     pub fn drawn(&mut self, frame: u64, done: Time) {
+        self.record_draw(frame, done, None);
+    }
+    pub fn drawn_observed(&mut self, frame: u64, evidence: DrawObservation) {
+        self.record_draw(frame, evidence.done, Some(evidence));
+    }
+    fn record_draw(&mut self, frame: u64, done: Time, evidence: Option<DrawObservation>) {
         let epoch = self.timing_epoch;
         let Some(pending) = self
             .pending
@@ -733,6 +877,9 @@ impl OutputScheduler {
         // and timing epoch; duplicate/retired route evidence is ignored.
         self.stats.timed_draws = self.stats.timed_draws.saturating_add(1);
         pending.took = Some(took);
+        if let Some(shadow) = &mut pending.shadow {
+            shadow.draw = evidence;
+        }
         self.draw_times.push_back(took);
         if self.draw_times.len() > K_DRAW_TIME_WINDOW {
             self.draw_times.pop_front();
