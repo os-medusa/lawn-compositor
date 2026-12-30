@@ -26,13 +26,25 @@ pub fn new_timeline_id() -> TimelineId {
     }
 }
 
+/// Failure to deliver a previously committed release. Neither case permits
+/// storage reuse. Only Unconfirmed issued an ioctl against the release point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseFailure {
+    NotIssued,
+    Unconfirmed,
+}
+
 /// One imported timeline, shared by protocol resources, pending commits and
 /// release points. The eventfd waits for signal even before materialization.
 pub trait SyncobjTimeline {
     fn id(&self) -> TimelineId;
     fn signal_event_fd(&self, point: u64) -> Option<OwnedFd>;
     fn export_fence(&self, point: u64) -> SyncFence;
-    fn signal(&self, point: u64, fence: &SyncFence) -> bool;
+    /// Success means a completed use was signalled or its covering fence was
+    /// installed, NOT that an installed fence has completed.
+    fn signal(&self, point: u64, fence: &SyncFence) -> Result<(), ReleaseFailure>;
+    /// Nonblocking positive completion proof; mere fence availability does not count.
+    fn is_signaled(&self, point: u64) -> bool;
 }
 pub trait SyncobjDevice {
     fn supports_timeline_wait_signal(&self) -> bool;
@@ -81,7 +93,7 @@ impl SyncobjDevice for DrmSyncobjDevice {
         let Some(_wait) = timeline.signal_event_fd(1) else {
             return false;
         };
-        timeline.signal(1, &SyncFence::default())
+        timeline.signal(1, &SyncFence::default()).is_ok()
     }
     fn import_timeline(&self, fd: OwnedFd) -> Option<Rc<dyn SyncobjTimeline>> {
         self.import(fd).map(|t| t as Rc<dyn SyncobjTimeline>)
@@ -157,30 +169,48 @@ impl SyncobjTimeline for DrmSyncobj {
         };
         export().unwrap_or_else(SyncFence::uncertain)
     }
-    fn signal(&self, point: u64, fence: &SyncFence) -> bool {
+    fn signal(&self, point: u64, fence: &SyncFence) -> Result<(), ReleaseFailure> {
         let Some(fd) = fence.fd() else {
             if !fence.is_signaled() {
-                return false;
+                return Err(ReleaseFailure::NotIssued);
             }
             return drm_ffi::syncobj::timeline_signal(
                 self.native.fd.as_fd(),
                 &[self.native.handle],
                 &[point],
             )
-            .is_ok();
+            .map(|_| ())
+            .map_err(|_| ReleaseFailure::Unconfirmed);
         };
-        let Some(binary) = Handle::create(self.native.fd.clone()) else {
-            return false;
-        };
-        native::import_sync_file(binary.fd.as_fd(), binary.handle, fd)
-            && drm_ffi::syncobj::transfer(
-                binary.fd.as_fd(),
-                binary.handle,
-                self.native.handle,
-                0,
-                point,
-            )
-            .is_ok()
+        // Private staging errors cannot affect the destination. Once a target
+        // ioctl was issued its error alone is not a proof of non-delivery.
+        let binary = Handle::create(self.native.fd.clone()).ok_or(ReleaseFailure::NotIssued)?;
+        if !native::import_sync_file(binary.fd.as_fd(), binary.handle, fd) {
+            return Err(ReleaseFailure::NotIssued);
+        }
+        drm_ffi::syncobj::transfer(
+            binary.fd.as_fd(),
+            binary.handle,
+            self.native.handle,
+            0,
+            point,
+        )
+        .map(|_| ())
+        .map_err(|_| ReleaseFailure::Unconfirmed)
+    }
+    fn is_signaled(&self, point: u64) -> bool {
+        // Same absolute zero timeout as is_materialized(), but *without*
+        // WAIT_AVAILABLE. A pending fence is not a signalled release.
+        drm_ffi::syncobj::timeline_wait(
+            self.native.fd.as_fd(),
+            &[self.native.handle],
+            &[point],
+            0,
+            false,
+            false,
+            false,
+        )
+        .is_ok()
     }
 }
 #[allow(unsafe_code)]

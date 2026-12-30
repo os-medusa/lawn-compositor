@@ -1173,7 +1173,9 @@ fn native_dmabuf_global_destruction_inerts_live_feedback_and_candidate() {
 use lawn_compositor::{
     compositor::buffer::TimelineId,
     render::{
-        drm_syncobj::{DrmSyncobjDevice, SyncobjDevice, SyncobjTimeline, new_timeline_id},
+        drm_syncobj::{
+            DrmSyncobjDevice, ReleaseFailure, SyncobjDevice, SyncobjTimeline, new_timeline_id,
+        },
         sync_fence::SyncFence,
     },
     wayland::protocols::linux_drm_syncobj::{
@@ -1201,6 +1203,8 @@ struct MockTimeline {
     exports: RefCell<Vec<u64>>,
     events: RefCell<std::collections::BTreeMap<u64, OwnedFd>>,
     signals: RefCell<Vec<(u64, bool)>>,
+    fault: Cell<Option<ReleaseFailure>>,
+    queries: Cell<usize>,
 }
 impl MockTimeline {
     fn new(eventfd_available: bool, export_available: bool) -> Self {
@@ -1213,6 +1217,8 @@ impl MockTimeline {
             exports: RefCell::default(),
             events: RefCell::default(),
             signals: RefCell::default(),
+            fault: Cell::default(),
+            queries: Cell::default(),
         }
     }
     fn wait_fd(&self, point: u64) -> OwnedFd {
@@ -1258,10 +1264,17 @@ impl SyncobjTimeline for MockTimeline {
             SyncFence::default()
         }
     }
-    fn signal(&self, point: u64, fence: &SyncFence) -> bool {
+    fn signal(&self, point: u64, fence: &SyncFence) -> Result<(), ReleaseFailure> {
         self.signals.borrow_mut().push((point, fence.is_valid()));
+        if let Some(failure) = self.fault.get() {
+            return Err(failure);
+        }
         self.mark(point);
-        true
+        Ok(())
+    }
+    fn is_signaled(&self, point: u64) -> bool {
+        self.queries.set(self.queries.get() + 1);
+        self.signaled.get().is_some_and(|p| p >= point)
     }
 }
 struct MockSyncDevice {
@@ -1341,11 +1354,19 @@ fn native_syncobj_probe_and_original_validation_order() {
         assert_eq!(syncobj_commit_error(c).map(|e| e as u32), expected);
     }
     let timeline = Rc::new(MockTimeline::new(true, true));
-    let release = TimelineRelease::new(timeline.clone(), 123);
+    let release = TimelineRelease::new(
+        timeline.clone(),
+        123,
+        Rc::new(|_| panic!("unexpected delivery fault")),
+    );
     release.signal(SyncFence::new(file(0).into()));
     release.signal(SyncFence::default());
     drop(release);
-    drop(TimelineRelease::new(timeline.clone(), 456));
+    drop(TimelineRelease::new(
+        timeline.clone(),
+        456,
+        Rc::new(|_| panic!("unexpected delivery fault")),
+    ));
     assert_eq!(*timeline.signals.borrow(), [(123, true), (456, false)]);
 }
 #[test]
@@ -1465,6 +1486,118 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
         go.send(()).unwrap();
         fixture.recv(&rx);
         task.join().unwrap();
+    }
+}
+#[test]
+fn ambiguous_delivery_reconciles_completion_but_never_upgrades_a_pending_dependency() {
+    use lawn_compositor::compositor::buffer::BufferRelease;
+    let timeline = Rc::new(MockTimeline::new(true, true));
+    timeline.fault.set(Some(ReleaseFailure::Unconfirmed));
+    timeline.mark(9); // observed target state, not proof of which fence is installed
+    let faults = Rc::new(Cell::new(0));
+    let route: Rc<dyn Fn(ReleaseFailure)> = {
+        let faults = faults.clone();
+        Rc::new(move |failure| {
+            assert_eq!(failure, ReleaseFailure::Unconfirmed);
+            faults.set(faults.get() + 1);
+        })
+    };
+    drop(TimelineRelease::new(timeline.clone(), 8, route.clone()));
+    assert_eq!(faults.get(), 0);
+    assert_eq!(timeline.queries.get(), 1);
+
+    let pending = MockTimeline::new(true, true).wait_fd(1);
+    let release = TimelineRelease::new(timeline.clone(), 9, route);
+    release.signal(SyncFence::new(pending));
+    release.signal(SyncFence::default());
+    drop(release);
+    assert_eq!(faults.get(), 1);
+    assert_eq!(timeline.queries.get(), 1);
+    assert_eq!(*timeline.signals.borrow(), [(8, false), (9, true)]);
+}
+
+#[test]
+fn committed_release_failure_reaches_only_its_client_after_sync_resources_are_gone() {
+    for fault in [ReleaseFailure::NotIssued, ReleaseFailure::Unconfirmed] {
+        let fixture = Fixture::new(device(0, fixture_formats(), false));
+        let mock = MockSyncDevice::new(true, false, true, true);
+        create_linux_drm_syncobj_global(&fixture.server, mock.clone())
+            .unwrap()
+            .unwrap();
+        let origin = fixture.peer();
+        let neighbor = fixture.peer();
+        let (stage, rx) = mpsc::channel();
+        let (go, permit) = mpsc::channel();
+        let task = thread::spawn(move || {
+            let conn = Connection::from_socket(origin).unwrap();
+            let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+            let other = Connection::from_socket(neighbor).unwrap();
+            let (_, mut other_q) = registry_queue_init::<State>(&other).unwrap();
+            let mut state = State::default();
+            let sync: sync_manager::WpLinuxDrmSyncobjManagerV1 =
+                globals.bind(&q.handle(), 1..=1, ()).unwrap();
+            let dmabuf: dmabuf::ZwpLinuxDmabufV1 = globals.bind(&q.handle(), 3..=3, ()).unwrap();
+            let comp: wl_compositor::WlCompositor = globals.bind(&q.handle(), 4..=4, ()).unwrap();
+            let surface = comp.create_surface(&q.handle(), ());
+            let extension = sync.get_surface(&surface, &q.handle(), ());
+            let f = file(128);
+            let timeline = sync.import_timeline(f.as_fd(), &q.handle(), ());
+            let params = dmabuf.create_params(&q.handle(), ());
+            add(&params, &f, 0, 0, 16, A);
+            let buf = params.create_immed(4, 3, RGB, params::Flags::empty(), &q.handle(), ());
+            extension.set_acquire_point(&timeline, 0, 1);
+            extension.set_release_point(&timeline, 0, 2);
+            surface.attach(Some(&buf), 0, 0);
+            surface.commit();
+            extension.destroy();
+            timeline.destroy();
+            sync.destroy();
+            q.roundtrip(&mut state).unwrap();
+            stage.send(()).unwrap();
+            permit.recv().unwrap();
+            surface.attach(None, 0, 0);
+            surface.commit();
+            let _ = q.roundtrip(&mut state);
+            stage.send(()).unwrap();
+            permit.recv().unwrap();
+            // Read the terminal event without issuing another sync request:
+            // flushing a new request on an already closed socket may report
+            // EPIPE before the client reads the queued wl_display.error.
+            if let Some(read) = conn.prepare_read() {
+                let _ = read.read();
+            }
+            let error = conn
+                .protocol_error()
+                .map(|e| (e.object_interface, e.object_id, e.code));
+            other_q.roundtrip(&mut state).unwrap();
+            stage.send(()).unwrap();
+            error
+        });
+        fixture.recv(&rx);
+        let timeline = mock.timelines.borrow()[0].clone();
+        timeline.mark(1);
+        fixture._main.event_loop().dispatch().unwrap();
+        let storage = fixture
+            .dispatcher
+            .read(|tree| tree.surface(fixture.id()).unwrap().buffer().unwrap());
+        storage.buffer().on_contents_consumed(SyncFence::default());
+        assert!(timeline.signals.borrow().is_empty());
+        timeline.fault.set(Some(fault));
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        // The transport must run outside the original tree mutation/retirement.
+        fixture._main.event_loop().post(|_| {});
+        fixture._main.event_loop().dispatch().unwrap();
+        go.send(()).unwrap();
+        fixture.recv(&rx);
+        let error = task.join().unwrap();
+        assert_eq!(error, Some(("wl_display".into(), 1, 3)));
+        assert_eq!(*timeline.signals.borrow(), [(2, false)]);
+        assert_eq!(timeline.signaled.get(), Some(1));
+        assert_eq!(
+            timeline.queries.get(),
+            usize::from(fault == ReleaseFailure::Unconfirmed)
+        );
     }
 }
 #[test]

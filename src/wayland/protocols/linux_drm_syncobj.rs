@@ -12,7 +12,7 @@ use crate::{
         surface::Surface,
     },
     render::{
-        drm_syncobj::{SyncobjDevice, SyncobjTimeline},
+        drm_syncobj::{ReleaseFailure, SyncobjDevice, SyncobjTimeline},
         sync_fence::SyncFence,
     },
     wayland::server::Server,
@@ -29,6 +29,7 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak as WlWeak,
     backend::{ClientId, GlobalId},
+    protocol::__interfaces::WL_DISPLAY_INTERFACE,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -60,24 +61,44 @@ pub fn syncobj_commit_error(c: SyncobjCommit) -> Option<surface::Error> {
     }
     None
 }
+type FaultRoute = Rc<dyn Fn(ReleaseFailure)>;
+
 pub struct TimelineRelease {
     timeline: Rc<dyn SyncobjTimeline>,
     point: u64,
-    signalled: Cell<bool>,
+    // Taken BEFORE crossing the external boundary. On error the original
+    // proof cannot be replaced by an empty proof in Drop or on reentry.
+    on_failure: Cell<Option<FaultRoute>>,
 }
 impl TimelineRelease {
-    pub fn new(timeline: Rc<dyn SyncobjTimeline>, point: u64) -> Self {
+    pub fn new(
+        timeline: Rc<dyn SyncobjTimeline>,
+        point: u64,
+        on_failure: Rc<dyn Fn(ReleaseFailure)>,
+    ) -> Self {
         Self {
             timeline,
             point,
-            signalled: Cell::new(false),
+            on_failure: Cell::new(Some(on_failure)),
         }
     }
 }
 impl BufferRelease for TimelineRelease {
     fn signal(&self, fence: SyncFence) {
-        if !self.signalled.replace(true) && !self.timeline.signal(self.point, &fence) {
-            eprintln!("Failed to signal a DRM syncobj release point");
+        let Some(on_failure) = self.on_failure.take() else {
+            return;
+        };
+        if let Err(error) = self.timeline.signal(self.point, &fence) {
+            // If the destination operation was attempted, reconcile only
+            // a verifiable final postcondition. An already signalled point
+            // alone cannot establish installation of a *pending* dependency.
+            if error == ReleaseFailure::Unconfirmed
+                && fence.is_signaled()
+                && self.timeline.is_signaled(self.point)
+            {
+                return;
+            }
+            on_failure(error);
         }
     }
     fn timeline(&self) -> Option<TimelineId> {
@@ -103,9 +124,64 @@ struct PendingPoints {
     release: Option<Point>,
 }
 
+/// A committed obligation outlives the extension and imported timeline objects.
+/// Keep only the original server/client identity; disconnection is a terminal
+/// session outcome, not successful delivery to external timeline waiters.
+fn release_fault_route(state: &ProtocolState, client: ClientId) -> FaultRoute {
+    let owner_loop = state.surfaces.owner_loop();
+    let server = state.server.clone();
+    let posted = Cell::new(false);
+    Rc::new(move |failure| {
+        if posted.replace(true) {
+            return;
+        }
+        let Some(event_loop) = owner_loop.upgrade() else {
+            return;
+        };
+        let server = server.clone();
+        let client = client.clone();
+        event_loop.post(move |_| {
+            let Some(owner) = server.upgrade() else {
+                return;
+            };
+            // A nested event-loop turn may still be inside Wayland dispatch.
+            owner.after_dispatch(move || {
+                let Some(server) = server.upgrade() else {
+                    return;
+                };
+                if server.is_client_destroyed(&client) {
+                    return;
+                }
+                let handle = server.handle().backend_handle();
+                if let Ok(display) =
+                    handle.object_for_protocol_id(client.clone(), &WL_DISPLAY_INTERFACE, 1)
+                {
+                    let message = match failure {
+                        ReleaseFailure::NotIssued => {
+                            c"cannot deliver committed DRM syncobj release"
+                        }
+                        ReleaseFailure::Unconfirmed => {
+                            c"cannot confirm committed DRM syncobj release"
+                        }
+                    };
+                    // wayland-server intentionally does not generate a
+                    // wl_display Resource; the pinned core XML defines
+                    // WL_DISPLAY_ERROR_IMPLEMENTATION as 3.
+                    const IMPLEMENTATION_ERROR: u32 = 3;
+                    handle.post_error(display, IMPLEMENTATION_ERROR, message.to_owned());
+                }
+                // The native backend marks a client killed but can otherwise
+                // leave its idle socket open. Wake cleanup even under backpressure.
+                server.disconnect_client(client);
+            });
+        });
+    })
+}
+
 pub(super) struct SyncobjSurface {
     resource: WlWeak<surface::WpLinuxDrmSyncobjSurfaceV1>,
     pending: RefCell<PendingPoints>,
+    release_fault: FaultRoute,
 }
 
 impl SyncobjSurface {
@@ -146,7 +222,11 @@ impl SyncobjSurface {
         }
         if let (Some((at, ap)), Some((rt, rp))) = (acquire, release) {
             model.set_acquire_point(at, ap);
-            model.set_buffer_release(Some(Rc::new(TimelineRelease::new(rt, rp))));
+            model.set_buffer_release(Some(Rc::new(TimelineRelease::new(
+                rt,
+                rp,
+                self.release_fault.clone(),
+            ))));
         }
         true
     }
@@ -237,6 +317,7 @@ impl Dispatch<manager::WpLinuxDrmSyncobjManagerV1, SyncobjDeviceId> for Protocol
                     SyncobjSurface {
                         resource: native.downgrade(),
                         pending: RefCell::default(),
+                        release_fault: release_fault_route(state, client.id()),
                     },
                 );
             }

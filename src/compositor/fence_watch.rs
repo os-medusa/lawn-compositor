@@ -191,6 +191,9 @@ impl SurfaceDispatcher {
             frame_started: Signal::default(),
         }))
     }
+    pub(crate) fn owner_loop(&self) -> std::rc::Weak<EventLoop> {
+        Rc::downgrade(&self.0.event_loop)
+    }
     pub fn same_instance(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
