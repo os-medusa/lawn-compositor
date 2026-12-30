@@ -1729,3 +1729,66 @@ fn scoped_frost_results_share_transients_without_sharing_pixels() {
     );
     assert_eq!(draw(&mut f, 2, 8, BLUE, false).bits(), blue.bits());
 }
+
+#[test]
+fn hidden_frost_is_invalidated_by_base_update_before_reveal() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = Size::new(256, 128);
+    let bounds = Rect::from(size);
+    let glass = GlassParams {
+        blur_sigma: 1.,
+        displacement: 0.,
+        aura_spread: 24.,
+        aura_sigma: 24.,
+        items_read_aura: true,
+        ..bare_glass()
+    };
+    let item = BackdropItem {
+        rect: RectF::new(60., 40., 60., 48.),
+        radius: 12.,
+        ..Default::default()
+    };
+    let draw = |f: &mut Frame, color: Color, changed: Rect, hide: bool| {
+        assert!(f.renderer.begin_frame(f.target.clone()));
+        {
+            let kept = [lawn_compositor::render::renderer::KeptBackdrop {
+                owner: 7,
+                changed,
+                stale: false,
+            }];
+            let mut pass = BackdropPass::new(&mut f.renderer, 1, &kept);
+            let r = pass.renderer();
+            r.clear(BLACK);
+            r.fill_rect(Rect::new(128, 0, 128, 128), color);
+            let material = GlassParams {
+                aura_sigma: if hide { 0. } else { glass.aura_sigma },
+                ..glass
+            };
+            r.draw_background_blur_items(bounds, std::slice::from_ref(&item), bounds, &material, 7);
+        }
+        let pixels = f.pixels();
+        assert!(f.renderer.end_frame(&f.target));
+        pixels
+    };
+    let run = |hide| {
+        let mut f = Frame::new(size, 8);
+        assert!(f.renderer.end_frame(&f.target));
+        let first = draw(&mut f, WHITE, Rect::default(), false);
+        // The backdrop changes while the aura has no frost dependency to
+        // draw. Coverage is clipped to the whole output in both states.
+        draw(&mut f, BLACK, Rect::new(128, 0, 128, 128), hide);
+        let revealed = draw(&mut f, BLACK, Rect::default(), false);
+        let warm = draw(&mut f, BLACK, Rect::default(), false);
+        assert_eq!(revealed.bits(), warm.bits());
+        (first, revealed)
+    };
+    // The always-visible control builds its new frost from the same filtered
+    // base that is available to the reveal. No fresh capture is needed.
+    let (before, expected) = run(false);
+    assert_ne!(before.bits(), expected.bits());
+    let (_, actual) = run(true);
+    assert!(
+        actual.bits() == expected.bits(),
+        "revealed frost differs from always-visible control"
+    );
+}

@@ -53,15 +53,40 @@ struct Users {
     users: Vec<User>,
     anonymous: bool,
 }
-#[derive(Default)]
-struct FrostResult {
+#[derive(Clone, Copy, PartialEq)]
+struct FrostKey {
     size: Size,
     sigma: f32,
-    result: Option<Box<dyn Texture>>,
+}
+
+#[derive(Default)]
+struct FrostResult {
+    valid: Option<FrostKey>,
+    texture: Option<Box<dyn Texture>>,
 }
 impl FrostResult {
     fn bytes(&self) -> u64 {
-        owned_backdrop_bytes(self.result.as_deref())
+        owned_backdrop_bytes(self.texture.as_deref())
+    }
+    fn invalidate(&mut self) {
+        self.valid = None;
+    }
+}
+
+#[derive(Default)]
+struct BackdropResult {
+    base: Option<Box<dyn Texture>>,
+    frost: FrostResult,
+}
+impl BackdropResult {
+    // Frost derives from the content of this base's capture. Start a new
+    // content generation before mutating it, even when frost is not drawn.
+    fn base_for_write(&mut self) -> &mut Option<Box<dyn Texture>> {
+        self.frost.invalidate();
+        &mut self.base
+    }
+    fn bytes(&self) -> u64 {
+        owned_backdrop_bytes(self.base.as_deref()) + self.frost.bytes()
     }
 }
 
@@ -118,16 +143,12 @@ struct Scratch {
     used: u64,
     capture: BackdropCapture,
     temp: Option<Box<dyn Texture>>,
-    result: Option<Box<dyn Texture>>,
-    frost: FrostResult,
+    result: BackdropResult,
     users: Users,
 }
 impl Scratch {
     fn bytes(&self) -> u64 {
-        self.capture.bytes()
-            + owned_backdrop_bytes(self.temp.as_deref())
-            + owned_backdrop_bytes(self.result.as_deref())
-            + self.frost.bytes()
+        self.capture.bytes() + owned_backdrop_bytes(self.temp.as_deref()) + self.result.bytes()
     }
 
     fn new(coverage: Size, size: Size) -> Self {
@@ -137,8 +158,7 @@ impl Scratch {
             used: 0,
             capture: BackdropCapture::default(),
             temp: None,
-            result: None,
-            frost: FrostResult::default(),
+            result: BackdropResult::default(),
             users: Users::default(),
         }
     }
@@ -161,8 +181,7 @@ struct Kept {
     drawn: bool,
     mask_id: u64,
     used: u64,
-    result: Option<Box<dyn Texture>>,
-    frost: FrostResult,
+    result: BackdropResult,
 }
 impl Kept {
     fn new(user: User) -> Self {
@@ -176,8 +195,7 @@ impl Kept {
             drawn: false,
             mask_id: 0,
             used: 0,
-            result: None,
-            frost: FrostResult::default(),
+            result: BackdropResult::default(),
         }
     }
 }
@@ -334,11 +352,7 @@ impl BackdropFilter {
                 .iter()
                 .map(|mask| owned_backdrop_bytes(Some(mask.texture.as_ref())))
                 .sum(),
-            kept_bytes: self
-                .kept
-                .iter()
-                .map(|entry| owned_backdrop_bytes(entry.result.as_deref()) + entry.frost.bytes())
-                .sum(),
+            kept_bytes: self.kept.iter().map(|entry| entry.result.bytes()).sum(),
             opaque_bytes: owned_backdrop_bytes(self.opaque.as_deref()),
             ..self.memory
         }
@@ -466,16 +480,16 @@ impl BackdropFilter {
         self.may_hold_unshown = false;
     }
     pub(super) fn keeps(&self, scope: u64, owner: u64) -> bool {
-        self.kept
-            .iter()
-            .any(|e| e.user == User { scope, owner } && e.result.is_some() && e.changed.is_empty())
+        self.kept.iter().any(|e| {
+            e.user == User { scope, owner } && e.result.base.is_some() && e.changed.is_empty()
+        })
     }
     pub(super) fn kept_change(&self, scope: u64, owner: u64) -> Option<Rect> {
         self.kept
             .iter()
             .find(|e| {
                 e.user == User { scope, owner }
-                    && e.result.is_some()
+                    && e.result.base.is_some()
                     && !e.drawn
                     && !e.coverage.is_empty()
             })
@@ -495,7 +509,7 @@ impl BackdropFilter {
             let backdrop = find(e.user.owner).expect("kept owner");
             if backdrop.stale {
                 e.coverage = Rect::default();
-                e.frost.size = Size::default();
+                e.result.frost.invalidate();
             }
             e.changed = backdrop.changed;
             e.drawn = false;
@@ -709,6 +723,21 @@ fn filter(
         );
     })
 }
+/// Full capture is only populated after an unbounded capture pass. A
+/// regional base update does not produce a complete raw source; recompute
+/// from the already-filtered base in that case, as on a warm cache miss.
+enum FrostInput<'a> {
+    FullCapture(&'a GlTexture),
+    FilteredBase(&'a GlTexture),
+}
+impl FrostInput<'_> {
+    fn texture(&self) -> &GlTexture {
+        match self {
+            Self::FullCapture(texture) | Self::FilteredBase(texture) => texture,
+        }
+    }
+}
+
 /// Source aura frost: prefilter while reducing horizontally and vertically,
 /// then the residual separable Gaussian at the smaller size.
 fn blur_frost(
@@ -717,27 +746,30 @@ fn blur_frost(
     frost: &mut FrostResult,
     pool: &mut VecDeque<FrostScratch>,
     frame: u64,
-    captured: &dyn Texture,
+    input: FrostInput<'_>,
     allocated: Size,
     texels: Rect,
     used: [f32; 2],
     reduced: Size,
     texel_sigma: f32,
-    fresh: bool,
 ) -> Option<GlTexture> {
     let factor = 2.max((texel_sigma / 6.).ceil() as i32);
     let size = Size::new(
         1.max((reduced.width + factor - 1) / factor),
         1.max((reduced.height + factor - 1) / factor),
     );
-    if !fresh && frost.result.is_some() && frost.size == size && frost.sigma == texel_sigma {
+    let key = FrostKey {
+        size,
+        sigma: texel_sigma,
+    };
+    if frost.valid == Some(key) {
         return frost
-            .result
+            .texture
             .as_deref()?
             .downcast_ref::<GlTexture>()
             .cloned();
     }
-    frost.size = Size::default();
+    frost.invalidate();
     let prefilter = factor as f32 / 2.;
     let rest = (texel_sigma * texel_sigma - prefilter * prefilter)
         .max(0.)
@@ -790,7 +822,7 @@ fn blur_frost(
     };
     if !pass(
         renderer,
-        captured,
+        input.texture(),
         allocated,
         texels,
         used,
@@ -824,7 +856,7 @@ fn blur_frost(
         size,
         Rect::from(size),
         [1., 1.],
-        &mut frost.result,
+        &mut frost.texture,
         size,
         rest,
         false,
@@ -834,10 +866,9 @@ fn blur_frost(
     if renderer.frame_failed() || context.observed_loss() {
         return None;
     }
-    frost.size = size;
-    frost.sigma = texel_sigma;
+    frost.valid = Some(key);
     frost
-        .result
+        .texture
         .as_deref()?
         .downcast_ref::<GlTexture>()
         .cloned()
@@ -1269,7 +1300,10 @@ impl BackdropFilter {
         let kept_idx = self.kept_index(user, opaque.is_some(), original);
         let reused = kept_idx.is_some_and(|i| {
             let k = &self.kept[i];
-            k.result.is_some() && k.coverage == coverage && k.reduced == reduced && k.sigma == sigma
+            k.result.base.is_some()
+                && k.coverage == coverage
+                && k.reduced == reduced
+                && k.sigma == sigma
         });
         let max_sigma = sigma
             * (reduced.width as f32 / coverage.width() as f32)
@@ -1385,9 +1419,9 @@ impl BackdropFilter {
             };
             let result = if let Some(k) = kept.as_deref_mut() {
                 k.coverage = Rect::default();
-                &mut k.result
+                k.result.base_for_write()
             } else {
-                &mut s.result
+                s.result.base_for_write()
             };
             let rows = if redoing {
                 redo.adjusted(0, -kernel_reach, 0, kernel_reach)
@@ -1441,9 +1475,9 @@ impl BackdropFilter {
         let result = if opaque.is_some() {
             self.opaque.as_deref()
         } else if let Some(k) = kept.as_deref() {
-            k.result.as_deref()
+            k.result.base.as_deref()
         } else {
-            scratch.as_deref().and_then(|s| s.result.as_deref())
+            scratch.as_deref().and_then(|s| s.result.base.as_deref())
         };
         // Retain the same GL name while cache bookkeeping changes other fields.
         let Some(result) = result.and_then(|t| t.downcast_ref::<GlTexture>()).cloned() else {
@@ -1458,7 +1492,7 @@ impl BackdropFilter {
             && opaque.is_none();
         if frost_shown && glass.aura_opacity <= 0.001 {
             if let Some(k) = kept.as_deref_mut() {
-                k.frost.size = Size::default();
+                k.result.frost.invalidate();
             }
         } else if frost_shown {
             let texel_sigma =
@@ -1473,12 +1507,17 @@ impl BackdropFilter {
                 None
             };
             let frost = if let Some(k) = kept.as_deref_mut() {
-                &mut k.frost
+                &mut k.result.frost
             } else {
                 &mut scratch
                     .as_deref_mut()
                     .expect("anonymous frost scratch")
+                    .result
                     .frost
+            };
+            let input = match &captured {
+                Some(texture) => FrostInput::FullCapture(texture),
+                None => FrostInput::FilteredBase(&result),
             };
             frosted = blur_frost(
                 r,
@@ -1486,15 +1525,14 @@ impl BackdropFilter {
                 frost,
                 &mut self.frost_scratch,
                 self.frame,
-                captured.as_ref().unwrap_or(&result),
+                input,
                 allocated,
                 texels,
                 used,
                 reduced,
                 texel_sigma,
-                !reused || redoing,
             );
-            frost_size = frost.size;
+            frost_size = frost.valid.map_or(Size::default(), |key| key.size);
             // The shared working images can be released while idle even when
             // the final cached results remain visible.
             self.may_hold_unshown |= self
@@ -1662,7 +1700,7 @@ impl BackdropFilter {
         result.metadata().label.set(Some("glass"));
         if let Some(s) = scratch {
             s.capture.label_textures();
-            for t in [s.temp.as_deref(), s.result.as_deref()]
+            for t in [s.temp.as_deref(), s.result.base.as_deref()]
                 .into_iter()
                 .flatten()
             {
