@@ -5,7 +5,7 @@
 // Upstream: chromium/src/ash/display/display_prefs.h/.cc
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 use super::{display_types::*, recommended_scale::recommended_scale};
-use crate::{compositor::output_scale::OutputScale, core::preferences::preferences_directory};
+use crate::{compositor::output_scale::OutputScale, core::preferences::lawn_preferences_directory};
 use lawn_toolkit::base::{file, geometry::Size, json::Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -184,7 +184,7 @@ impl DisplayPreferences {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path: if path.as_os_str().is_empty() {
-                preferences_directory().join("display.json")
+                lawn_preferences_directory().join("ru.medusium.lawn.DisplayConfig.json")
             } else {
                 path
             },

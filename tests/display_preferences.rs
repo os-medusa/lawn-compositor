@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 use lawn_compositor::{
     compositor::output_scale::OutputScale,
+    core::preferences::set_config_home_for_testing,
     display::{display_preferences::DisplayPreferences, display_types::*},
 };
 use lawn_toolkit::base::{geometry::Size, uuid::Uuid};
@@ -129,6 +130,46 @@ fn source_restores_what_it_saved() {
     assert_eq!(restored.primary, DisplayId::new("output-a"));
     assert_eq!(restored.base.applied_revision, 4);
     assert_eq!(f.prefs().persistent_keys(), vec!["edid-a"]);
+}
+// Scope the same default path used by startup and the native controller
+// without consulting or modifying the real user's config directory.
+#[test]
+fn default_lawn_preferences_ignore_cutefish_and_restore_after_restart() {
+    let f = Fixture::new();
+    set_config_home_for_testing(f.directory.clone());
+    struct ResetConfigHome;
+    impl Drop for ResetConfigHome {
+        fn drop(&mut self) {
+            set_config_home_for_testing(PathBuf::new());
+        }
+    }
+    let _reset = ResetConfigHome;
+    let legacy = f.directory.join("cutefish/display.json");
+    let lawn = f
+        .directory
+        .join("medusium/ru.medusium.lawn.DisplayConfig.json");
+    let devices = hardware();
+    let mut request = configuration(&devices);
+    request.displays[0].scale = OutputScale::from_numerator(180).unwrap();
+    assert!(DisplayPreferences::new(legacy.clone()).save(&devices, &request, None));
+    let legacy_bytes = fs::read(&legacy).unwrap();
+
+    let defaults = DisplayPreferences::new(PathBuf::new());
+    assert!(defaults.persistent_keys().is_empty());
+    assert!(defaults.restore(&devices, 2, None).is_none());
+    assert!(!lawn.exists());
+
+    request.displays[0].scale = OutputScale::from_numerator(150).unwrap();
+    assert!(defaults.save(&devices, &request, None));
+    drop(defaults);
+    assert!(lawn.is_file());
+    let restarted = DisplayPreferences::new(PathBuf::new());
+    assert_eq!(restarted.persistent_keys(), vec!["edid-a"]);
+    let restored = restarted.restore(&devices, 4, None).unwrap();
+    assert_eq!(restored.displays[0].scale.numerator(), 150);
+    assert_eq!(restored.primary, DisplayId::new("output-a"));
+    assert_eq!(restored.base.applied_revision, 4);
+    assert_eq!(fs::read(legacy).unwrap(), legacy_bytes);
 }
 #[test]
 fn source_fractional_numbers_fall_back() {

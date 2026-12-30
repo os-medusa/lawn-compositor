@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 use crate::{
     compositor::output_scale::OutputScale, display::vrr_output_selection::VrrOutputSelection,
+    ipc::display_config_service::SERVICE,
 };
 use lawn_toolkit::base::{
     command_line::{CommandLineOption, CommandLineParser},
@@ -175,7 +176,7 @@ impl CompositorOptions {
             "display-config-service",
             "Session D-Bus name for native display configuration.",
             "name",
-            "org.cutefish.DisplayConfig",
+            SERVICE,
         );
         if xwayland_supported {
             add(

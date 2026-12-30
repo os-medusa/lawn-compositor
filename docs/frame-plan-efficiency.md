@@ -111,7 +111,7 @@ packaged session launcher: `lawn-session --vrr-output='<persistent-display-key>'
 The launcher forwards only the same validated exact physical selection to
 the compositor, including through either D-Bus re-exec path. The installed
 default session entry omits the option and stays fixed-refresh by default. The key is the exact physical monitor identity already stored under
-`monitors` in `${XDG_CONFIG_HOME:-$HOME/.config}/cutefish/display.json`,
+`monitors` in `${XDG_CONFIG_HOME:-$HOME/.config}/medusium/ru.medusium.lawn.DisplayConfig.json`,
 such as an `edid:` SHA-256 key, an `edid:…@port` disambiguated key, or a
 `port:` key. Copy the complete saved key and quote it in the launch command;
 a session's `output-…` UUID or a connector name such as `DP-1` is not a

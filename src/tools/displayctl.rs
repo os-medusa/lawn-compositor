@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Original displayctl.cpp command, wire tuple and operation/preview semantics.
 use super::displayctl_hdr::{color_details, hdr_command, preview_color};
-use crate::ipc::display_dbus_types as wire;
+use crate::ipc::{
+    display_config_service::{INTERFACE as IFACE, PATH},
+    display_dbus_types as wire,
+};
 use futures_lite::{StreamExt, future::race};
 use lawn_toolkit::base::{
     dbus::{Connection, MatchRule, MessageStream, Reply},
@@ -14,8 +17,6 @@ use std::{
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-const PATH: &str = "/org/cutefish/DisplayConfig1";
-const IFACE: &str = "org.cutefish.DisplayConfig1";
 fn obj<const N: usize>(m: [(&str, Value); N]) -> Value {
     Value::object(m.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }

@@ -17,10 +17,11 @@ fn config_home() -> PathBuf {
 pub fn preferences_directory() -> PathBuf {
     config_home().join("cutefish")
 }
+pub fn lawn_preferences_directory() -> PathBuf {
+    config_home().join("medusium")
+}
 pub fn lawn_input_preferences_file(device: &str) -> PathBuf {
-    config_home()
-        .join("medusium")
-        .join(format!("ru.medusium.lawn.{device}.conf"))
+    lawn_preferences_directory().join(format!("ru.medusium.lawn.{device}.conf"))
 }
 pub fn preferences_file(process: &str) -> PathBuf {
     preferences_directory().join(format!("{process}.conf"))

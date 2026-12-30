@@ -91,11 +91,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let (fixture, server) = Self::unregistered();
-        assert!(fixture.service.register_service_inner(
-            server,
-            "org.cutefish.DisplayConfig1.Test",
-            ":1.11"
-        ));
+        assert!(
+            fixture
+                .service
+                .register_service_inner(server, SERVICE, ":1.11")
+        );
         fixture
     }
     fn unregistered() -> (Self, Connection) {
@@ -324,10 +324,7 @@ fn failed_registration_withdraws_export_and_allows_retry() {
         Err(zbus::Error::InterfaceNotFound)
     ));
     // A valid later request must reuse the exact same path and connection.
-    assert!(
-        f.service
-            .register_service_inner(server, "org.cutefish.DisplayConfig1.Test", ":1.11")
-    );
+    assert!(f.service.register_service_inner(server, SERVICE, ":1.11"));
     let xml = f.run({
         let client = f.client.clone();
         async move {
@@ -341,6 +338,40 @@ fn failed_registration_withdraws_export_and_allows_retry() {
     assert!(xml.contains(INTERFACE));
 }
 
+#[test]
+fn lawn_interface_is_published_without_cutefish_alias() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.service.service_name.borrow().as_str(),
+        "ru.medusium.lawn.DisplayConfig"
+    );
+    let client = f.client.clone();
+    let xml = f.run(async move {
+        client
+            .proxy(
+                ":1.10",
+                "/ru/medusium/lawn/DisplayConfig",
+                "ru.medusium.lawn.DisplayConfig1",
+            )
+            .introspect()
+            .await
+            .unwrap()
+    });
+    assert!(xml.contains("ru.medusium.lawn.DisplayConfig1"));
+    assert!(!xml.contains("org.cutefish.DisplayConfig1"));
+    let client = f.client.clone();
+    let legacy = f.run(async move {
+        client
+            .proxy(
+                ":1.10",
+                "/org/cutefish/DisplayConfig1",
+                "org.cutefish.DisplayConfig1",
+            )
+            .call::<_, wire::State>("GetState", &())
+            .await
+    });
+    assert!(legacy.is_err());
+}
 #[test]
 fn source_night_light_inactive_clamped_and_authorized() {
     let f = Fixture::new();

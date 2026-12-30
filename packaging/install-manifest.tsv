@@ -12,7 +12,7 @@ usr/share/lawn-compositor/shell/**	Pinned C++ data/shell	staged-data	Exact 186 s
 usr/share/lawn-compositor/locale/*/LC_MESSAGES/cutefish-compositor.mo	Pinned C++ po/*.po	staged-data	All 23 catalogs compiled; same gettext domain with isolated locale prefix
 usr/share/lawn-compositor/applications/cutefish-screenshot.desktop	Pinned C++ data/cutefish-screenshot.desktop	staged-data	Translated original desktop ID with actual screenshot D-Bus command; private XDG_DATA_DIRS
 usr/share/lawn-compositor/applications/cutefish-overview.desktop	Pinned C++ data/cutefish-overview.desktop	staged-data	Translated original desktop ID with actual shortcuts D-Bus command; private XDG_DATA_DIRS
-usr/share/dbus-1/interfaces/org.cutefish.DisplayConfig.xml	Pinned original CMake referenced undefined DISPLAY_CONFIG_XML; no source XML found	runtime-introspection	Native service exposes wire ABI; no fabricated standalone source XML or global conflicting file
+usr/share/dbus-1/interfaces/ru.medusium.lawn.DisplayConfig1.xml	Native Rust D-Bus interface	runtime-introspection	Native service exposes wire ABI; no separately installed XML
 usr/share/licenses/lawn-compositor/LICENSE*	Repository LICENSE*	staged-data	GPL-3.0-only and all nine retained third-party notices including Cutefish BSD and GPUI Fast Linux; corresponding source obligations before distribution
 usr/share/licenses/lawn-compositor/*.xml (vendored protocols)	Repository protocols/*.xml	staged-data	All exact vendored source notices including wlr-layer-shell and wlr-data-control
 usr/share/licenses/lawn-compositor/xwayland-shell-v1.xml	Locked crate wayland-protocols 0.32.8/staging	xwayland-source	Exact protocol XML/license used by Rust scanner
