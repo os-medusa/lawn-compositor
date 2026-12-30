@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 use super::{RuntimeDependencies, SessionRuntime};
 use crate::{
     core::{compositor_options::CompositorOptions, main_loop::MainLoop},

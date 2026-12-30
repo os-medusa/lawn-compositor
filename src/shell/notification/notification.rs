@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source: shell/notification/notification.{h,cpp}
 use crate::shell::common::text_match::to_lower;
 use lawn_toolkit::base::json::Value;

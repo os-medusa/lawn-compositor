@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod clock_format;
 
 pub mod application_menu;

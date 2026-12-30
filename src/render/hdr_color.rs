@@ -1,6 +1,3 @@
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original hdr_color.h absolute BT.2020 linear working light. One unit is
 //! 100 cd/m², not SDR signal white. Keep CPU reference color equations
 //! identical to the original native GLSL.

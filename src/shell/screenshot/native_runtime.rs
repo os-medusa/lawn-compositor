@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Native owner for the source full-screen screenshot action. No device or
 //! renderer is opened here; ScreenGrabber uses the current CaptureRuntime.
 //! Region/toolbar/recording require their own real presenter and are unavailable.

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use super::{
     device_buttons::{ButtonChange, DeviceButtons, logical_key_transition},
     libinput_context::LibinputContext,

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Copyright 2026 Reion Wong <reionwong@gmail.com>
-# SPDX-License-Identifier: BSD-3-Clause
 # Strict package qualification: fail if Cargo was not built using build-env.sh.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

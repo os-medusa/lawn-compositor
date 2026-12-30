@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Clipboard/PRIMARY for the compositor's embedded GPUI Platform. The Seat
 //! controllers remain the selection owners. Only the current selection is
 //! cached (not clipboard history); foreign data crosses the actual selection

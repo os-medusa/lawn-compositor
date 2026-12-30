@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! SceneNode drawing-order and material tests from tests/scene_test.cpp.
 //! A recording Renderer implements the original fake renderer approach;
 //! these are dispatch/geometry checks, not GPU pixel tests.

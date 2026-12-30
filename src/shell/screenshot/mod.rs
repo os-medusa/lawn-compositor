@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod capture_clipboard;
 pub mod capture_settings;
 pub mod screen_capture;

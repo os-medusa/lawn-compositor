@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::{
     forwarded_keys::ForwardedKeys,
     input_method_relay::protocol::zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,

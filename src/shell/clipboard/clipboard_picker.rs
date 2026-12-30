@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! ClipboardPicker native shell window owns the source view state and Toolkit host.
 //! No synthetic content buffer or replacement renderer is attached.
 use super::clipboard_history::ClipboardHistory;

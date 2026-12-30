@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original scene/node.h and node.cpp: parent-owned trees, child stacking,
 //! accumulated geometry, visibility, change notification and damage history.
 //! Original virtual node behavior is connected through NodeBehavior.

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use super::{
     caption_button::{CaptionButton, CaptionButtonType},
     decoration_node::DecorationNode,

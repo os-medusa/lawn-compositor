@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Actual WM, scene frame and InputManager entry points of tests/overview_test.cpp.
 use lawn_compositor::{
     compositor::{

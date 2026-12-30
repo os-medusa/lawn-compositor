@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Adapted lifetime assertions from the pinned tests/buffer_test.cpp,
 // itself adapted from Chromium exo. Actual Surface/SHM uploads are pending.
 

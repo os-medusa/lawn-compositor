@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original render/output_scheduler.{h,cpp}. Integer nanoseconds are the
 //! exact Linux steady_clock duration and CLOCK_MONOTONIC epoch, including
 //! signed arithmetic for early wakeups and slot division.

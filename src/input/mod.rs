@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod cursor_shape;
 pub(crate) mod dbus_export;
 pub mod drag;

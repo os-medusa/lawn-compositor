@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original scene_test.cpp tree/ordering tests and the Node-specific
 //! visibility, colour tag and damage history contracts. No renderer fixture.
 use lawn_compositor::scene::node::{Node, NodeRef, NodeView};

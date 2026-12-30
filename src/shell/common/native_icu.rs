@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Shared loader for the native ICU C APIs used by the original shell.
 //! Linux ICU exports version-suffixed symbols; keep their library alive.
 use libloading::Library;

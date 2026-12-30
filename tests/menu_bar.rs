@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Original MenuBarTest appearance and exact D-Bus signatures. Private peer
 // and isolated settings only; no user or system bus.
 use lawn_compositor::shell::{

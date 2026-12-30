@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Copyright 2026 Reion Wong <reionwong@gmail.com>
-# SPDX-License-Identifier: BSD-3-Clause
 # Replace the locked private Git source with an authenticated exact checkout.
 # No credential is passed to Cargo or used by a dependency build script.
 set -euo pipefail

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! EventLoop watch/timer owner from GreetdBackend::connectSocket/send/readResponses.
 //! The greeter owns this object. Its factory must supply the private daemon
 //! connection; merely creating or starting it never connects to a service.

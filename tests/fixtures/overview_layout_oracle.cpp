@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 // Reproduce overview_layout_cpp.tsv from the original source:
 // compositor e6f5c43e3d4bf772a574af28801e6d5046f64766,
 // Cutefish Toolkit ffbc7e715deead0f1a66db5b2bd6ab83b00586b5, GNU g++ 14.2.

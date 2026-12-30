@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // All power requests are directed into synthetic private D-Bus peers.
 // Never invoke the user's Session or ScreenSaver service.
 use lawn_compositor::shell::menubar::power_actions::{Action, PowerActions};

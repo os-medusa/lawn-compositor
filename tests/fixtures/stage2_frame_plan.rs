@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! A shared, deterministic FramePlan workload with actual software GPU targets.
 //! KMS/flip cookies come from the existing recording DRM fixture, not devices.
 use super::{NativeRuntimeFixture, Reason, SIZE, commits, composed, no_color_config};

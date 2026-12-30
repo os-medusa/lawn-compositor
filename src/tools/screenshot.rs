@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! src/tools/screenshot.cpp. This is only the source CLI client: the shell
 //! takes the picture; the compositor lets no CLI client read the screen.
 //! `--list` binds ordinary wl_output only. Capture has no native protocol,

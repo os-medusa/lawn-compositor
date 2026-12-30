@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! KDE-compatible vector cursor frames. Rasterize at the selected nominal
 //! pixel size; the SVG canvas itself need not equal the nominal cursor size.
 use super::theme::{Frame, LoadedCursor, read_cursor_file_limit};

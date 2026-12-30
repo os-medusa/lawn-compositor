@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //
 // Source WindowManager signal callbacks. The live hierarchy is passed
 // explicitly so receivers may synchronously make the original changes

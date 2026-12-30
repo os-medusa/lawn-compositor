@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Port of tests/shell/clipboard_history_test.cpp. Every file and copy is synthetic.
 use lawn_compositor::{
     shell::clipboard::clipboard_store::*, shell::common::file_thread::wait_for_file_thread,

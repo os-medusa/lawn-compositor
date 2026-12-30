@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Optional, client-owned layer presentation declaration.
 use super::ProtocolState;
 use wayland_server::{

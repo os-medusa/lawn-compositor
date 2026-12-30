@@ -1,6 +1,3 @@
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original GL HDR color helpers and per-output FP16 working framebuffer.
 //! Source shaders perform layer decoding, premultiplied blending, and final
 //! encoded resolve; no substitute color pipeline.

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! The source CompositorShell::initHeadless / initial applyScale slice.
 //! The complete shell owner and remaining startup steps are not yet ported.
 use crate::{

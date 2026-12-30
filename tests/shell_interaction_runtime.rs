@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source CompositorShell keyboard, accelerators, terminal policy and session
 // teardown. Real synthetic WM/Input/Seat; no real process/display/session bus.
 use lawn_compositor::{

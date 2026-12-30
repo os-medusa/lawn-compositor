@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Compositor-owned authentication scene and input lifetime. The Wayland
 //! clients cannot create these nodes, supply verdicts, or read the editor.
 use super::{

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Native branch of DisplayRuntime::discover/initialize, using existing
 //! drm-rs mode and connector discovery rather than a second KMS probe.
 use super::{

@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original DrmOutput::acquireComposited transfer path. The source tries
 //! direct registration on its own GPU, import then bounded CPU copy on a
 //! foreign GPU; it does not invent a separate GPU copy renderer.

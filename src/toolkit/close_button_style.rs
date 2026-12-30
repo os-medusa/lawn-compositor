@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Source toolkit/close_button_style.h
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CloseButtonColor {

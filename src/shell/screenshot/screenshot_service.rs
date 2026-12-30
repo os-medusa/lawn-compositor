@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 #![allow(non_snake_case)] // preserve source D-Bus member/argument names
 use crate::ipc::local_dispatch::{LocalEndpoint, LocalProxy};
 use lawn_toolkit::base::{

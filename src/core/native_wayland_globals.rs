@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source CompositorShell::initDrm capability-based native globals. The
 //! renderer advertises only formats it really imports; unported protocol
 //! globals are not advertised.

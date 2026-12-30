@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Copyright 2026 Reion Wong <reionwong@gmail.com>
-# SPDX-License-Identifier: BSD-3-Clause
 """Verify the internal **default GLES** stage before disposable guest extraction."""
 import hashlib
 import io

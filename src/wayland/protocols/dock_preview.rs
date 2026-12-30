@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Per-minimized-task snapshots, never a screen-capture source.
 use super::*;
 use crate::compositor::sub_surface::SurfaceId;

@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original frame metrics, look palette, appearance settings and texture
 //! ownership. TextRenderer and Look pack integration follow their source
 //! modules, not a second text or style system.

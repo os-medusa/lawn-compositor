@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! PermissionConsent source boundary only. Returns a one-shot decision to the
 //! caller; does not create a Control, inject input, expose desktop data, or
 //! register any computer-control interface.

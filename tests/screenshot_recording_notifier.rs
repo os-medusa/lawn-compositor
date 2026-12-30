@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source ScreenRecording and CaptureNotifier; all subprocesses are inert
 // temp fixtures, all D-Bus peers synthetic and all images generated here.
 use lawn_compositor::shell::screenshot::{

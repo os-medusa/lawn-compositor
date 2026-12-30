@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source scenarios: tests/wm_test.cpp and tests/window_visual_test.cpp.
 // WindowManager policy is not implemented in this fixture: the host only
 // supplies an output, window ownership, and observes the listed callbacks.

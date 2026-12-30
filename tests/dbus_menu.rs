@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source menubar_test.cpp DBusMenuTest; in-process authenticated zbus peers.
 use lawn_compositor::{
     compositor::menu_model::{MenuModel, MenuToggle},

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source: tests/{screen_saver_service,sleep_lock}_test.cpp. A private
 // authenticated Channel pair stands in for both logind and the session bus.
 use lawn_compositor::{

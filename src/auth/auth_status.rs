@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Status-icon placement from auth_status.cpp. Inputs are the visible
 //! StatusIcon::preferredWidth values, not glyph widths. No input target.
 pub const HEIGHT: f64 = 32.0;

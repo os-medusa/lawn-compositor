@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmBackend::createOutputs and initRenderer. Prepare every output
 //! target before modesetting or publishing any native display configuration.
 use super::{

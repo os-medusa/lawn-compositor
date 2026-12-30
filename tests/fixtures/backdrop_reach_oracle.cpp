@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 // Reproduce backdrop_reach_cpp.tsv using the original pinned C++ headers.
 // g++ -std=c++23 -I <Medusa-compositor>/src -I <Cutefish-Toolkit>/src backdrop_reach_oracle.cpp -o oracle
 // ./oracle  (the TSV fixture adds two descriptive comment lines)

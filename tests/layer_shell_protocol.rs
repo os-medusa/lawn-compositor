@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Actual two-way Wayland socketpair tests for the layer-shell adapter.
 use lawn_compositor::{
     compositor::{fence_watch::SurfaceDispatcher, output::Output},

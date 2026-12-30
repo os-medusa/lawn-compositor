@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 use crate::scene::motion::{ACCEL_20_DECEL_100, Tween};
 
 const START_SCALE: f64 = 0.75;

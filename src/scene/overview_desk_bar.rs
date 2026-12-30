@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // OverviewDeskBarNode and its shared chrome cache from Cutefish overview_node.cpp.
 use super::*;
 use crate::render::glass::BackdropItem;

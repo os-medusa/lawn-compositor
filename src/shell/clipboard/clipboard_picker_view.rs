@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/clipboard/clipboard_picker_view.{h,cpp}. Native Toolkit edit
 // and label/button/list geometry state, exact source pointer/selection/layout
 // behavior. The actual embedded Toolkit content host renders these controls.

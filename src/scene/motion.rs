@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use std::{
     f64::consts::PI,
     sync::atomic::{AtomicU64, Ordering},

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source executable-based local client authorization.
 use super::client_tracker::TrackedClientData;
 use std::{

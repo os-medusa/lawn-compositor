@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Cutefish overview_node_test.cpp and overview_pixel_test.cpp.
 use lawn_compositor::{
     render::{

@@ -1,5 +1,3 @@
-// Use of this source code is governed by the BSD-style LICENSE file.
-
 //! Original CPU and native GLES HDR pipeline reference tests.
 #![allow(unsafe_code)]
 use glow::HasContext;

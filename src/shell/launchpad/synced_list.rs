@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Port of shell/common/synced_list.h. Survivors keep row identity; each
 //! signal follows the corresponding mutation (no RefCell borrow on emit).
 use crate::shell::common::list_model::ListModelSignals;

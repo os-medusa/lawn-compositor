@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/secrets/network_dialogs.cpp; reuse pinned Toolkit TextField.
 use super::{
     network_secret_agent::{Field, Kind, Prompt},

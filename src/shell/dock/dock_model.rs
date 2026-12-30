@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source DockModel with the optional RunningApplications catalogue.
 use super::{dock_settings::BASE_ICON_SIZE, pinned_applications};
 use crate::compositor::{menu_model::MenuModel, sub_surface::SurfaceHierarchy};

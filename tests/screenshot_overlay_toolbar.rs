@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Pure source model/geometry. No live GUI, input device, screen, microphone or
 // notification service is accessed.
 use lawn_compositor::shell::{

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Original displayctl.cpp command, wire tuple and operation/preview semantics.
 use super::displayctl_hdr::{color_details, hdr_command, preview_color};
 use crate::ipc::display_dbus_types as wire;

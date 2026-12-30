@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Keeps imported images alive across asynchronous GL commands. A KMS flip,
 //! a failed swap, cancellation or a timestamp is not a GL completion proof.
 use super::sync_fence::{FenceStatus, SyncFence};

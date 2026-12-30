@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source: notification_server.{h,cpp}. Pending jobs resolve FIFO on the
 // foreground compositor loop; no Rc-owned shell objects cross D-Bus threads.
 #![allow(non_snake_case)]

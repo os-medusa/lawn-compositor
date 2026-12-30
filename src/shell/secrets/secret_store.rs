@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/secrets/secret_store.cpp. Only an explicit, caller-provided
 // session connection is used; no automatic discovery or keyring fallback.
 use futures_lite::{StreamExt, future};

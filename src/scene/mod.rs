@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod animation_types;
 pub mod damage_tracker;
 pub mod desk_switch_node;

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use lawn_compositor::input::{
     evdev_codes as ev,
     key_translator::{KeyTranslator, PressedShortcut, is_terminal, pressed_shortcut},

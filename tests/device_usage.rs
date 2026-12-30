@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use lawn_compositor::{
     compositor::{fence_watch::SurfaceDispatcher, sub_surface::SurfaceHierarchy},
     input::seat::Seat,

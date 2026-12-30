@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source WallpaperCache: one decode per path and device size, weak requests,
 // native shared wallpaper pictures, MRU and expiry of unshown pictures.
 use super::{bar_backdrop::strip, wallpaper_cache_files::cached_or_decode};

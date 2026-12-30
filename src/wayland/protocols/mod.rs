@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Native protocol adapter state. Wayland resources carry only stable
 //! identities; the actual non-Send compositor buffers and scene live on
 //! the same compositor thread as the existing SurfaceDispatcher.

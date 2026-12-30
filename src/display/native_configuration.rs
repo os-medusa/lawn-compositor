@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmOutput::configure native orchestration. All targets and blob
 //! owners are prepared before the grouped atomic test; ownership changes
 //! only for acknowledged routes, before observations are dispatched.

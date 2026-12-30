@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by the BSD license in LICENSE.
 // Port of XwaylandServer::{spawn,reap,stopProcess,deferFailure} on Linux.
 // No socket discovery or host session startup occurs by constructing this owner.

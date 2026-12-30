@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // BSD-3-Clause; the original surface_test.cpp notices are preserved.
 // Copyright 2015 The Chromium Authors
 // Use of this source code is governed by a BSD-style license that can be

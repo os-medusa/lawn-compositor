@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Real libxcb and x11rb, communicating only with an isolated socketpair fixture.
 use lawn_compositor::xwayland::xwm_replies::{Drain, NativeConnection, ReplyPump};
 use std::{

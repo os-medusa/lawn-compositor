@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Work decision for one output. Callback timing is not a rendering or
 //! presentation operation. GPU and KMS ownership is established only
 //! by executing the selected plan.

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source Banner::updateGlass and window role in notification_popups.cpp.
 // The actual Toolkit card host supplies its measured close rectangle and frame;
 // this only configures the existing native shell surface, not a substitute UI.

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Optional external Lawn shell clients. Only an explicitly supervised,
 //! verified installed component receives its own narrow private socket.
 //! Ordinary clients never acquire authority by name, executable path or PID.

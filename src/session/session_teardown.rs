@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source session teardown, sharing the existing Seat, WindowManager and
 // hierarchy. Weak owners avoid a cycle with the controller installed as gate.
 use super::session_controller::SessionDelegate;

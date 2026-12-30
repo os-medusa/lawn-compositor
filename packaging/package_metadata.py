@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
 """Read-only package metadata gates shared by stage and internal VM archive."""
 import hashlib
 from pathlib import Path, PurePosixPath

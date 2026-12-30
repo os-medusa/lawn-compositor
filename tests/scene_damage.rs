@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original tests/damage_test.cpp scene coverage/blur history. Tests use
 //! parent-owned scene nodes and the same original GLSL reach parameters.
 use lawn_compositor::{

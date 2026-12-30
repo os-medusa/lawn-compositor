@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! DisplayRuntime::bindFrames token and completion routing. The production
 //! renderer still supplies the source prepare/render phases.
 use crate::{

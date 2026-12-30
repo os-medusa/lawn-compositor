@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source main.cpp startup/teardown for native and virtual active sessions.
 // glibc-specific source header, private to the actual compositor binary.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

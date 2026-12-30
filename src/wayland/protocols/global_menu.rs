@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Privilege-scoped consumer of the existing application menu and WM data.
 //! The Panel draws the UI. Application menu models remain the only action owners.
 use super::ProtocolState;

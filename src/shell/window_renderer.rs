@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Faithful scheduling port of src/shell/window_renderer.{h,cpp}.
 //!
 //! A shell window's identity replaces the original borrowed ShellWindow

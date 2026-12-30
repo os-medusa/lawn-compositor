@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source WM activation, modality, stacking and MRU scenarios. The host
 // owns windows and invokes the real source controllers; desktop focus,
 // native pointer delivery and manager scene stacking remain separate.

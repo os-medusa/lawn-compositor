@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Model for AuthScreen's widget enablement, reader hint, user picker and
 //! minute clock. A rendering owner still has to draw and route input.
 pub mod grid;

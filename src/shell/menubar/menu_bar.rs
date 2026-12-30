@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 #![allow(non_snake_case)] // D-Bus source argument casing
 use super::{
     app_menu_registrar::AppMenuRegistrar,

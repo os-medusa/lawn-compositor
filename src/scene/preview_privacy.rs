@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Provenance tag for window-only pixels kept by the single-threaded scene.
 //! Never make a previously private/stale texture exportable after a transition.
 use std::cell::Cell;

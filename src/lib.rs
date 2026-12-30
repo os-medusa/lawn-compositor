@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Lawn compositor: a source-faithful Rust port of Cutefish Compositor.
 //! The ported no-DRM owner is available; the full native desktop session is incomplete.
 pub mod accelerators;

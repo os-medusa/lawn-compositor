@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 use super::output_scale::OutputScale;
 use crate::render::{color_description::ColorDescription, presentation::PresentationOutput};
 use lawn_toolkit::base::geometry::{Point, Rect, Size};

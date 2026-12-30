@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source accelerator_test.cpp physical layout-chord cases; no desktop actions invoked.
 use lawn_compositor::{
     accelerators::layout_chord::{LayoutChordFilter, LayoutSwitch},

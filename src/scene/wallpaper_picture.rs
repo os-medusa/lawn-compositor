@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! A decoded wallpaper shared by all native scene nodes that show it.
 //! The original decode goes after the first successful native texture upload.
 use crate::render::{

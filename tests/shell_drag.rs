@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use lawn_compositor::{
     compositor::{
         fence_watch::SurfaceDispatcher, shell_buffer::ShellBitmapBuffer, sub_surface::SurfaceId,

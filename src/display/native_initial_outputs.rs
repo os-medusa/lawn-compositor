@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source CompositorShell initial native output models/applyScale and
 //! DisplayRuntime initialize/bindFrames/updateCursorTargets.
 use super::{

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! GPUI's real production executor on the compositor's existing Toolkit
 //! event loop. The embedded host owns the application/window lifetime; this
 //! adapter does not start another UI loop or connect to a display server.

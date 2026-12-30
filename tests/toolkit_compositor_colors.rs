@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use lawn_compositor::{
     shell::notification::notification_controls::close_button_glass,
     toolkit::{

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by the LICENSE file.
 // Ported scenarios from desk_switch_node_test.cpp and desk_switch_pixel_test.cpp.
 use lawn_compositor::{
     render::{

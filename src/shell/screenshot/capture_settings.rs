@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use crate::shell::common::file_thread::{run_on_file_thread, write_settings};
 use lawn_toolkit::base::{
     event_loop::EventLoop,

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source ShellInput::PointerDelegate. One real Seat pointer for native
 //! embedded windows; hit testing, grabs, relative motion and constraints
 //! remain owned by the existing Seat/InputManager.

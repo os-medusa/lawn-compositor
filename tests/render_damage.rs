@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Geometry-only regressions from tests/damage_test.cpp and
 //! tests/color_management_protocol_test.cpp. No scene or GPU is mocked.
 use lawn_compositor::render::{

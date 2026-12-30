@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Original session transition and output presentation barrier. This state
 // owner is not an authenticator: only the authorized session UI may request
 // an unlock, and the compositor must feed actual settled presentation events.

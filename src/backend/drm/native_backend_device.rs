@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmBackend::open/closeDevice, with the actual libseat file loan
 //! retained by the native DRM/GBM owners instead of a borrowed integer fd.
 use super::{

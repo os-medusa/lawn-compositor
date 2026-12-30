@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Port of src/xwayland/xwayland_shell.{h,cpp}, restricted to the server's
 // adopted Xwayland connection. Surface role state follows actual commit fences.
 use super::surface_association::{LIMIT, SurfaceAssociation};

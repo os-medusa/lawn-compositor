@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Source compositor/menu_model.h, shared by Wayland and shell menus.
 use lawn_toolkit::{base::signal::Signal, ui::bitmap::Bitmap};
 use std::rc::Rc;

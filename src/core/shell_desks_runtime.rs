@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source CompositorShell creates overview/desk overlays under the same
 //! surface container before clients, with the common decoration theme.
 use crate::{

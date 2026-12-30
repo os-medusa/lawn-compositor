@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Bounded child polling only while the owned PAM helper is outstanding.
 use super::{PamBackend, PamHelper};
 use crate::auth::{

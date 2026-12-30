@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod client_work;
 pub mod headless_shell;
 pub mod main_loop;

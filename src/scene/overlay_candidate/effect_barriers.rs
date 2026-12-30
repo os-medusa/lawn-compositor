@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Output-local plane exclusions in paint order. A sampled input must remain
 //! on the primary. A visible foreground write must stay above its input even
 //! when it samples nothing. Neither barrier proves opacity for presentation.

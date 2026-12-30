@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source configure, applyGlass, applyModuleGlass, applyKnobGlass against the
 // real compositor surface; the retained Toolkit host supplies its frame.
 use super::osd::{Osd, RADIUS};

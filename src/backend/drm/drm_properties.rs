@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original per-object property IDs and raw driver-provided values.
 //! Use the Smithay DRM stack's safe low-level API for exact flag/range
 //! semantics: drm-rs's typed ValueType conflates some property flags.

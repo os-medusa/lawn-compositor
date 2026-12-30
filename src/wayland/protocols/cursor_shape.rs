@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::ProtocolState;
 use crate::input::cursor_shape::CursorShape;
 use wayland_protocols::wp::cursor_shape::v1::server::{

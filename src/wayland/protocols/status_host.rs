@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Trusted external Panel consumer. Producer protocol and surface ownership
 //! remain untouched. No app-id, namespace or caller-provided surface IDs.
 use super::{ProtocolState, layer_shell::LayerSurface};

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! WindowManager::sendPaste from src/wm/window_manager.cpp.
 use super::WindowManager;
 use crate::{

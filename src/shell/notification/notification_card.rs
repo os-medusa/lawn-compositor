@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source styledTextSpans in notification_card.cpp, feeding existing Toolkit
 // Label spans. This is deliberately the original tag subset, not HTML.
 use lawn_toolkit::{

@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by the BSD license in LICENSE.
 //! XwaylandServer::openSockets/closeListenWatches/closeSockets/arm.
 //! Only the desktop owner calls open. Tests inject anonymous fd pairs and a

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod display_sockets;
 pub mod dnd_bridge;
 pub mod fd_watch;

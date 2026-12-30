@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod activation;
 pub mod anchored_placement;
 pub mod desks;

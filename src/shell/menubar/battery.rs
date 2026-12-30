@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Battery presentation consumes the original framework BatteryStatus contract.
 use crate::{
     ipc::local_dispatch::LocalEndpoint,

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Faithful Rust port of the user-owned Medusa Core shared selector
 //! cutefish-services/appearance/include/medusa/wallpaper/heic_asset.h
 //! (215bb9d1428812b260df332c0f0659846a905a07, blob 76b78dc811167118f0f576134c07a74db43c3a77).

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Native context/restricted-device portion of source libinput_backend.cpp.
 //! Event policy and device-specific settings are separate source integration.
 use super::touchpad_contacts::TouchpadContacts;

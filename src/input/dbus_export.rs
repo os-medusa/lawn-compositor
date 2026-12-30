@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use crate::{
     core::logging::{LogLevel, cf_input},
     ipc::local_dispatch::{LocalEndpoint, LocalProxy},

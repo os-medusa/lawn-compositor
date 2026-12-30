@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! The virtual-output branch of DisplayRuntime::discover and initialize.
 //! Native DRM discovery and reconfiguration remain separate source slices.
 use super::{

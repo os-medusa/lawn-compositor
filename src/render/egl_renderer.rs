@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original native EGL renderer frame state and SDR scene drawing. Programs
 //! and pixel ownership use the separately ported native glow/EGL modules.
 #![allow(unsafe_code)]

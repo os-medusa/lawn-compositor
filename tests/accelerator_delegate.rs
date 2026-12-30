@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // accelerator_delegate.cpp: verify the actual outbound messages on a closed in-process channel.
 use futures_lite::StreamExt;
 use lawn_compositor::accelerators::{actions::Action::*, delegate::DelegateCall};

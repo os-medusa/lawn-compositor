@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmBackend::reprobe preparation of existing native devices. Never
 //! retire an old route until discovery and allocation of its replacement
 //! targets have succeeded. Device addition/removal and publication are owned

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Shared source backdrop judgment for embedded and external panel hosts.
 //! Does not expose wallpaper pixels or grant any foreign-surface control.
 use super::menu_bar::{BackgroundPreferences, BackgroundTone};

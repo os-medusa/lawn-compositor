@@ -1,6 +1,5 @@
 // Copyright 2022 - 2025 Zed Industries, Inc.
 // Copyright 2026 Longbridge.
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 //
 // Native Linux keysym mapping adapted from gpui-fast-linux 0.1.24,

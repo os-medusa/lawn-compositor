@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! The source manual/shell_session_launcher sendFd framing, using only
 //! anonymous socketpairs and a controlled owned-FD sink. No Wayland trusted
 //! client adoption, external launcher, connection path or actual desktop.

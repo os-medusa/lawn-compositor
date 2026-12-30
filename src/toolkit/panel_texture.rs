@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source toolkit_host.cpp PanelTexture. The actual embedded toolkit host
 //! supplies frames and context/batch operations; this owner retains textures,
 //! updates only provided device-pixel damage and preserves CPU/GPU fallback.

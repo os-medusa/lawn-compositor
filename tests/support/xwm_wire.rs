@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 // Shared private socketpair X11 handshake. Does not bind a named socket.
 use std::{
     io::{Read, Write},

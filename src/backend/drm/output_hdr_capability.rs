@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmOutput constructor, hdrFormats and supportsHdr. Capability
 //! probing does not select an HDR target or send signaling to the connector.
 use super::{drm_output_discovery::NativeOutputConfig, drm_properties::DrmHdrProperties};

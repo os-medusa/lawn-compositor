@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by the BSD license in LICENSE.
 //! XwaylandServer::start/arm/stopIdle/fail/stop. Own the session files and
 //! listening endpoints across epochs, never restart from an XWM callback.

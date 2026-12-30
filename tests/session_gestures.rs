@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 use lawn_compositor::{
     core::{
         compositor_options::CompositorOptions, headless_shell::HeadlessShell, main_loop::MainLoop,

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original src/render/damage.h: backdrop sampling and output damage geometry.
 //! Geometry and canonical regions are supplied by the real Lawn Toolkit.
 use super::glass::{BackdropItem, GlassParams, GlassRim};

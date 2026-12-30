@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Actual non-rendering session owners shared by the compositor. The
 //! optional external shell uses narrowly supervised private connections;
 //! renderer/UI services are not claimed without their real presenter.

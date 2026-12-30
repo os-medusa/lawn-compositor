@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Adapter for Toolkit's asynchronous zbus callbacks to the existing local
 //! compositor EventLoop. Rc-owned scene/service state never crosses threads.
 use lawn_toolkit::base::event_loop::{EventLoop, LoopHandle};

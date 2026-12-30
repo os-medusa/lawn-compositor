@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Keyboard layout list and shortcut persistence adapted from dmitry (niotsai, #114)
 // and Wodsfort (#148). Use of this source code is governed by a BSD-style license in LICENSE.
 // Cutefish input/keyboard_settings.{h,cpp}.

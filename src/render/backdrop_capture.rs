@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original BackdropFilter::blitReduced/captureBackdrop, GPU only. The
 //! captured textures are the inputs to the source separable blur pass.
 #![allow(unsafe_code)]

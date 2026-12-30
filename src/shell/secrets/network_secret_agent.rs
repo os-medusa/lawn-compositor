@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/secrets/network_secret_agent.{h,cpp}. Toolkit's zbus
 // object/slot and LocalEndpoint keep pending calls off the compositor loop.
 #![allow(non_snake_case)] // Original D-Bus argument names are part of introspection.

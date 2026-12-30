@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Nonvisual image data plane from clipboard_picker_view.cpp: source
 //! decodePicture, thumbnail, modelChanged pruning, updatePreview. Reuses Bitmap
 //! and ThreadPool, not new codecs, drawing code or a different preview cache.

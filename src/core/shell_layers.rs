@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source CompositorShell scene sibling order. Native and no-DRM initialization
 //! share these same parent-owned layers; inactive transitions are real nodes.
 use crate::scene::{

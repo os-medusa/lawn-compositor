@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source WindowManager event sink; actual mutable hierarchy is passed through
 // the input boundary instead of retaining a raw compositor pointer.
 use super::WindowManager;

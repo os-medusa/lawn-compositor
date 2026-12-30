@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Copyright 2026 Reion Wong <reionwong@gmail.com>
-# SPDX-License-Identifier: BSD-3-Clause
 """Verify original asset, catalogue and PAM provenance before staging."""
 from hashlib import sha1
 import os

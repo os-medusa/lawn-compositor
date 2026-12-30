@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original src/compositor/output_scale.h; use the shared Toolkit geometry.
 
 use lawn_toolkit::base::geometry::{PointF, Rect, RectF, Size};

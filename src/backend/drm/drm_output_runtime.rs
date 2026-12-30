@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original DrmOutput::armWakeup and timer/event ownership on the existing
 //! native Toolkit loop. Non-postponable wakeup deadlines, one-shot timeout,
 //! and externally visible frame signals after releasing the runtime borrow.

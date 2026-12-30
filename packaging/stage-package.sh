@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Copyright 2026 Reion Wong <reionwong@gmail.com>
-# SPDX-License-Identifier: BSD-3-Clause
 # Stage a real package tree, never install into the running host.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

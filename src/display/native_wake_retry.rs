@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime::wakeDisplays and input-triggered backoff.
 use super::{
     callback_native_display_delegate::PowerHandler, display_types::DisplayId,

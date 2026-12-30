@@ -3,7 +3,6 @@
 // Use of this source code is governed by the BSD license in LICENSE.sommelier.
 // Upstream: chromiumos/platform2/vm_tools/sommelier/{sommelier,sommelier-window}.cc
 // Revision: aa8a57908bdcff297e229679dc3240b1b108f57e
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 // Port of Xwm::reply and the budgeted event/reply/queued-event phases of Xwm::drain in src/xwayland/xwm.cpp.

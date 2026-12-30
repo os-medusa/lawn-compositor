@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source ApplicationMenu with optional session-bus import.
 // Native Cutefish main menus are owned by their existing Surface/MenuModel.
 use super::{app_menu_registrar::AppMenuRegistrar, dbus_menu::DBusMenu, gtk_menu::GtkMenu};

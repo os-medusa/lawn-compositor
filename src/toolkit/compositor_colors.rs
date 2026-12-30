@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use lawn_toolkit::ui::{
     color_id::ColorId, color_mixer::ColorMixer, color_provider::ColorProvider, geometry::Color,
     theme::Theme,

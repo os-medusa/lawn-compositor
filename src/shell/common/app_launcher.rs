@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source ApplicationLauncher: runtime proxy with 5-second reply deadline,
 // local direct fallback, activation token carried on each actual attempt.
 use crate::ipc::local_dispatch::LocalEndpoint;

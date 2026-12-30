@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Layer-shell's logical geometry and configure state, independent of Wayland
 //! resources and rendering. Protocol state is snapshotted at commit request.
 use super::types::ScreenEdge;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original scene root/size, per-output damage and draw traversal.
 use super::{
     damage_tracker::{BackdropProjection, DamageTracker, DamageViewport},

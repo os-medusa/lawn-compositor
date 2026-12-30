@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //
 // Scheduling assertions from tests/shell_test.cpp. Fixture windows exercise
 // the real WindowRenderer port, not a production compositor or GPUI host.

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source tests/text_test.cpp (same native font/ICU/HarfBuzz pipeline).
 use lawn_compositor::{decoration::text::TextRenderer, render::renderer::Color};
 use lawn_toolkit::base::geometry::Size;

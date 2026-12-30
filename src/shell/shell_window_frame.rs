@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Rendering portion of original src/shell/shell_window.cpp: PanelBuffer,
 //! ShellWindow::produceFrame and ShellWindow::commit. The ShellWindow roles,
 //! popups, geometry, input and actual surface/texture objects are ported

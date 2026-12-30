@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use lawn_compositor::display::edid::parse_edid;
 fn hex(text: &str) -> Vec<u8> {
     text.as_bytes()

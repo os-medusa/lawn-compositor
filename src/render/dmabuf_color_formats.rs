@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! The original RGB encoding and direct scanout policy. Use the DRM fourcc
 //! enumeration supplied by Smithay; the four newer integer RGBA layouts not
 //! present in drm-fourcc 2.2.0 retain their exact Linux DRM UAPI values.

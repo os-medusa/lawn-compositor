@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use lawn_compositor::shell::{
     common::file_thread::{wait_for_file_thread, write_settings},
     dock::pinned_applications::{defaults, load, save},

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original renderer.h state and the draw interface required by the base
 //! scene nodes. GPU allocation, offscreen effects and frame methods follow
 //! with the original EGL/GLES implementation.

@@ -1,5 +1,4 @@
 // Copyright 2019 The Chromium Authors
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE.chromium file.
 // Upstream: chromium/src/ui/wm/core/shadow_controller_delegate.h

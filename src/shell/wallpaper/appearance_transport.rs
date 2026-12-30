@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/wallpaper/wallpaper.cpp followAppearance/reloadAppearance.
 // Wire contract from Cutefish Framework clients/appearance/appearance.cpp
 // at 9c61873bfd63350b4d37955f367f7a102866e289 (BSD-3-Clause).

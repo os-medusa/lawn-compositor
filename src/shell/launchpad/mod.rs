@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod launchpad;
 pub mod launchpad_category;
 pub mod launchpad_cell;

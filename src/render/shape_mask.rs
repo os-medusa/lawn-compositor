@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Source shape mask and physical-pixel outline using Lawn Toolkit's existing
 //! Path, BitmapPainter and RustCrypto hash APIs, not another raster engine.
 use super::renderer::Color;

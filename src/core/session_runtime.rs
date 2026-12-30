@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Runtime ownership shared by the virtual and native backends.
 //! No backend creates a second scene, seat, window manager or Wayland server.
 use super::{

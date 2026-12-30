@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source AppMenusModel rows, native desktop selection and key-equivalent
 // behavior. Actual popup views and bus-imported menus are separate.
 use super::{

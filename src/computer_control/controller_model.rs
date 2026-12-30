@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // The pause follows remoting/host/remote_input_filter.cc at Chromium revision
 // 8abbac30b9cf2fe976422c58c000c94685648b65.
 //! Controller lifetime/admission/settle model from computer_control/controller.cpp.

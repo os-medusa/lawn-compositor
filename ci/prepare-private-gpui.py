@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
 """Create a disposable, checksum-verified hosted GPUI qualification source.
 
 No normal repository file, global Cargo configuration or registry cache is

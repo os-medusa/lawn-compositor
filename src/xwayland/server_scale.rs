@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by the BSD license in LICENSE.
 // XwaylandServer::{applyScale,applyCursorScale}. No process-wide client scale.
 use super::xwm_resources::x11_cursor_size;

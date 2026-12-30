@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Private launcher lifecycle endpoint. No Wayland objects or privileges are
 //! transferred here: only the listening socket survives a worker generation.
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};

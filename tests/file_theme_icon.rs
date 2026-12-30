@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Synthetic app icons only. Uses pinned Toolkit's actual image decoding,
 // fitted artwork selection, resvg and premultiplied Bitmap raster.
 use lawn_compositor::shell::common::file_theme_icon::{FileIconCache, FileThemeIcon};

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source Unity LauncherEntry state and optional explicit session-bus adapter.
 use crate::ipc::local_dispatch::LocalEndpoint;
 use futures_lite::StreamExt;

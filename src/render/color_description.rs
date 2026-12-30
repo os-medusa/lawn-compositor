@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original src/render/color_description.h (metadata, not colour conversion).
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

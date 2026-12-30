@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! ProtocolGlobals::registerCoreGlobals, using the one native ProtocolState.
 //! Privileged registration, input-method services and device-dependent globals
 //! are separate source steps.

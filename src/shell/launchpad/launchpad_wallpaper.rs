@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Existing WallpaperCache backend and exact provider-side shrink/blur.
 //! Does not sample real desktop content or create the panel itself.
 use crate::shell::wallpaper::{

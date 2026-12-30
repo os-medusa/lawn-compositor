@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Native socketpair regression of the original cutefish-window-hints-v1.
 use lawn_compositor::{
     compositor::{

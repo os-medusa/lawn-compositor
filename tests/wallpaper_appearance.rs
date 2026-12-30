@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source Wallpaper::followAppearance/reloadAppearance/updateOutputs. No
 // user settings, real session bus, or wallpaper changes are performed.
 use lawn_compositor::{

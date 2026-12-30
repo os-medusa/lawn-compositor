@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Port of tests/shell/notification_service_test.cpp. All bytes, entries and
 // DBus traffic are synthetic; default paths are never opened by these tests.
 use lawn_compositor::shell::{

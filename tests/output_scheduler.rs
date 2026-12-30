@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! All original SchedulerTest timing cases, using an injected deterministic
 //! Linux steady-clock nanosecond timeline. Scene/WM integration cases follow.
 use lawn_compositor::render::output_scheduler::*;

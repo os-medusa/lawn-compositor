@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Copyright 2026 Reion Wong <reionwong@gmail.com>
-# SPDX-License-Identifier: BSD-3-Clause
 # Source before Cargo release build. All paths are compile-time, fixed for the
 # packaged /usr installation; do not take security identities from runtime env.
 export CUTEFISH_SHELL_DATA_DIR=/usr/share/lawn-compositor/shell

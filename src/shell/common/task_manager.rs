@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::{
     applications::{Applications, DesktopEntryPtr},
     process_info::{ProcessCommand, parent_process, process_command},

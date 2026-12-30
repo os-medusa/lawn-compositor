@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Scope registrations to verified bus owners, exactly as the source watcher.
 use crate::ipc::local_dispatch::{LocalEndpoint, LocalProxy};
 use lawn_toolkit::base::{

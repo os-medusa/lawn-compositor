@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
 """Optional, unprivileged laptop RC observation. No configuration or workload changes."""
 import argparse
 import hashlib

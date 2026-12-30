@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source dispatch/cycle tests. OS-facing actions are only recorded by a controlled delegate.
 use lawn_compositor::{
     accelerators::{

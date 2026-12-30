@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source: Cutefish src/auth/auth_helper.cpp, e6f5c43. Password-only helper:
 // fixed real UID and installed PAM service, no user/service command arguments.
 use std::io::{self, Read};

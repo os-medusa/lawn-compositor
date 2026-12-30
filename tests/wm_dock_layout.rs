@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source tests/dock_layout_test.cpp; actual WM-owned controller, local scene,
 //! synthetic outputs and temporary preferences only.
 use lawn_compositor::{

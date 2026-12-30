@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Adapted from chromium/src/components/exo/surface_unittest.cc
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 

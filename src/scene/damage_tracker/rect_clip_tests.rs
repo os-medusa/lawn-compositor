@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 use super::{DamageTracker, DamageViewport};
 use crate::scene::{
     node::{Node, NodeView},

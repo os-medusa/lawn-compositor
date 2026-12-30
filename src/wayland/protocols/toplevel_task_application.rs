@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Supervised Dock view of app-owned native menu surfaces. No D-Bus address
 //! or desktop-entry name is accepted as an authority for any action.
 use super::*;

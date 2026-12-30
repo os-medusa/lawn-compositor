@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Opt-in native GPUI content for the existing compositor-owned picker.
 //! The source ClipboardPicker owns visibility, seat, history, and paste;
 //! this retained view only binds real Toolkit controls to that state.

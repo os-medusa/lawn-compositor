@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! The content-producer interface in original src/compositor/compositor.h.
 //! The compositor calls the producer before updating surface textures.
 

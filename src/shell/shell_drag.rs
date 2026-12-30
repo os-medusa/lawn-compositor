@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source ShellDrag, binding real Seat/DragController and native data pipes
 //! to the embedded toolkit's drag/drop callbacks. The actual widget host
 //! must supply the view callbacks; no independent GPUI renderer is used.

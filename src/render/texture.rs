@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Pixel formats from the pinned render/texture.h. Texture implementations
 //! will be connected to the original GLES renderer in a separate slice.
 

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Source SystemTrayTest icon preference, pixel bounds and menu/activation wire.
 use lawn_compositor::{
     compositor::menu_model::MenuModel,

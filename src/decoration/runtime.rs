@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source CompositorShell constructor, onThemeChanged and destruction.
 // Keep the real owners alive outside core until its native/session startup
 // integrates the remaining shell components.

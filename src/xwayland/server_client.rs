@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by the BSD license in LICENSE.
 // Source: XwaylandServer::launch (Wayland half), destroy listener, applyScale,
 // applyCursorScale and teardown. The caller owns XWM and process separately.

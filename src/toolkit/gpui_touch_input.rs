@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Native Fast 0.1.24 raw TouchEvent adapter. The existing ShellTouch/Seat
 //! owns hit testing and contact authority. This is only a per-platform-window
 //! slot-to-TouchId/sample mapping, not a second touch or gesture owner.

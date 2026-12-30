@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original DrmOutput scheduling and KMS frame submission/retirement
 //! orchestration. Drawing itself is supplied by the original renderer host;
 //! this module owns no alternate scene or renderer.

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Own the existing native Wallpaper in the real session scene. One instance
 //! follows the authoritative applied display configuration, appearance and
 //! session epoch; no embedded UI/backend or external process is fabricated.

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source native CompositorShell scene-change, seat and secure-presentation
 //! observers around the actual bound DRM output runtimes.
 use crate::{

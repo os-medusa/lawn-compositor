@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source OsdLevels. The actual platform audio/brightness owner supplies the
 // asynchronous reports and setters; this does not duplicate its services.
 use lawn_toolkit::base::signal::Signal;

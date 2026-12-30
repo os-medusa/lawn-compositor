@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod control_center;
 pub mod control_center_layout;
 pub mod control_center_services;

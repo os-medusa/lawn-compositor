@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime::setPower. Off/suspend changes only the affected
 //! active routes, retains layout and uses source global-idle wake policy.
 use super::{

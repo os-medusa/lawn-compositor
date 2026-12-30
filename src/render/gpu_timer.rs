@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original GLES disjoint-timer timestamp queries. A mark returns the
 //! query name to its pool on Drop, even if the GPU has not reached it;
 //! resolution never blocks on an unavailable query.

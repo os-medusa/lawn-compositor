@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 #![allow(unsafe_code)]
 use glow::HasContext;
 use lawn_compositor::{

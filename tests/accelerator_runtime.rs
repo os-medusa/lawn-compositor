@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // CompositorShell keyboard/accelerator owner wiring with controlled callbacks.
 use lawn_compositor::{
     accelerators::{

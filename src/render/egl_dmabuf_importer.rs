@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original native EGL DMA-BUF capability discovery and EGLImage import.
 //! Preserve raw FourCC/modifier data from the driver. Smithay owns plane
 //! descriptors; EGL receives only borrowed fds and duplicates its imports.

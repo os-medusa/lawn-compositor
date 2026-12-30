@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Read-only appearance for the exact supervised Panel connection. Complete
 //! replacement snapshots make output teardown and lock transitions atomic.
 use super::ProtocolState;

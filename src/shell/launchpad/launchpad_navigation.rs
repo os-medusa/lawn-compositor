@@ -1,5 +1,3 @@
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Original sidebar glyphs and dropdown presentation; registers exact source SVG
 //! masks with the existing Toolkit icon registry.
 use lawn_toolkit::{base::geometry::RectF, ui::icon::Icon};

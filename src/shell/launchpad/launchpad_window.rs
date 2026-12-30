@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Geometry of source LaunchpadWindow. ShellWindow/native UI owner not altered.
 use crate::shell::dock::dock_settings::Direction;
 use lawn_toolkit::base::geometry::{Rect, Size};

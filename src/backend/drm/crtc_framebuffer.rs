@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmDevice::exportCrtcFramebuffer. GETFB2 owns its returned GEM
 //! handles, including when the device also has a Mesa GBM pool.
 use crate::render::dmabuf::{DmaBufAttributes, DmaBufPlane, MAX_DMABUF_PLANES};

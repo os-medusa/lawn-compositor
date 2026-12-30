@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Adapted from tests/shm_pool_test.cpp and tests/shm_test_util.h.
 // Original itself adapted from Chromium exo, revision
 // 7acd40ddefff49c9d36144999aafdbb674dbd07a.

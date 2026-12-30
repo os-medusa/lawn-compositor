@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DmaBufScanoutPolicy: the actual WM fullscreen state is the
 //! feedback candidate hint. This policy does not promise direct scanout.
 use super::dmabuf_feedback_manager::DmaBufFeedbackManager;

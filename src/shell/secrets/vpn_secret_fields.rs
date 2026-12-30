@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/secrets/vpn_secret_fields.cpp.
 use lawn_toolkit::base::i18n::tr;
 use std::collections::BTreeMap;

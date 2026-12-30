@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Original menubar clock pattern uses ICU's native skeleton generator, not
 // the locale's ordinary long/short date pattern.
 use crate::shell::common::native_icu;

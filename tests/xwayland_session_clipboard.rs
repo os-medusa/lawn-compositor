@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Cross-subsystem regression for the Cutefish XWayland session-unlock fix:
 // real Seat, SessionController, teardown, XFixes bridges, libxcb and epoll;
 // only the X server and presentation of the lock screen are fixtures.

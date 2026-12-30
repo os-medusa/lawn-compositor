@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::text_input::{TextInputEdit, TextInputState};
 use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
     ChangeCause, ZwpTextInputV3,

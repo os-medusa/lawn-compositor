@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Pure geometry and pointer state of the original BarContext / BarItem.
 // UI owner uses Toolkit painter/font/icon, supplying the actual output scale.
 use lawn_toolkit::ui::geometry::{Color, PointF, RectF, SizeF};

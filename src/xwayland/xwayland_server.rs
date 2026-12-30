@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Port of private server files, displayfd readiness, restart policy in xwayland_server.cpp.
 // These pieces do not launch or publish an X server by themselves.
 use super::{runtime_directory::RuntimeDirectory, surface_association::LIMIT};

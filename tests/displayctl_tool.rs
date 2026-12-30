@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 // Cutefish source tests/displayctl_tool_test.cpp and displayctl_pty.py.
 #![allow(unsafe_code)]
 use lawn_compositor::tools::displayctl::{PreviewDecision, ask_to_keep, decision, now_ms};

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime owner for the existing display delegate, configure
 //! controller, native publication, HDR and Night Light/session callbacks.
 use super::{

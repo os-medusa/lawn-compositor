@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Original secure shield visual owner. It does not authenticate or authorize a
 // session; presentation acknowledgement is SessionController's responsibility.
 use crate::{

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Native com.canonical.dbusmenu over Toolkit's zbus adapter.
 use crate::{
     compositor::menu_model::{MenuItem, MenuModel, MenuSignals, MenuToggle},

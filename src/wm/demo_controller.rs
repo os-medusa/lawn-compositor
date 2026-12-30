@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Development-only WM demo sink. Construct/install only for explicit
 // --wm-demo or --wm-demo-script, before the accelerator sink chain.
 use super::{types::ResizeEdge, window::Window, window_manager::WindowManager};

@@ -4503,8 +4503,6 @@ fn native_input_manager_modal_consumed_press_never_reaches_client_release() {
 }
 
 // Idle protocol regressions ported from tests/idle_notify_protocol_test.cpp.
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use lawn_compositor::wayland::{
     idle_inhibition::IdleInhibition, protocols::idle_notify::create_idle_globals,
 };
@@ -4918,8 +4916,6 @@ fn native_idle_inhibition_follows_actual_window_visibility_and_disconnect() {
 }
 
 // Foreign toplevel list regressions from tests/foreign_toplevel_list_test.cpp.
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1 as toplevel_handle,
     ext_foreign_toplevel_list_v1 as toplevel_list,
@@ -5546,7 +5542,6 @@ fn native_foreign_toplevel_list_initial_existing_window_and_handles_outlive_list
 }
 
 use std::cell::RefCell;
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Source main_menu_protocol_test.cpp, real native Wayland and surface MenuModel.
 use lawn_compositor::{
     compositor::menu_model::{MenuModel, MenuRole, MenuToggle},

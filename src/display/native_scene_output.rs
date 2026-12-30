@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmOutput target construction and DisplayRuntime::bindFrames.
 //! Device and renderer ownership are supplied by the backend: this does not
 //! open another native device or replace the shared scene/renderer.

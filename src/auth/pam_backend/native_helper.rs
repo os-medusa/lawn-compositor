@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Fixed trusted subprocess boundary from pam_backend.cpp. This is *not*
 //! another implementation of PAM: the existing installed C helper still
 //! owns the conversation, PAM_DISALLOW_NULL_AUTHTOK and pam_acct_mgmt.

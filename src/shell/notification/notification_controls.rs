@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source notification_controls: common glass ink and nonvisual ClearButton
 // interaction state. Uses the host's Tween frame clock and Label measurement.
 use super::notification_motion::{Tween, out_cubic};

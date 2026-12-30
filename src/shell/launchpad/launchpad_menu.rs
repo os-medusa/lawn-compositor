@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source LaunchpadView::openMenu actions and ordering. Native Toolkit popup
 //! is a host responsibility: this is its typed menu content and callbacks.
 use super::{launchpad::Launchpad, launchpad_category::FAVORITES, launchpad_model::LaunchpadModel};

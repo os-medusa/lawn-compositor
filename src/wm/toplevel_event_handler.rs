@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //
 // Modelled on chromium/src/ash/wm/toplevel_window_event_handler.* and the
 // drag-lifecycle half of ash/wm/workspace/workspace_window_resizer.*

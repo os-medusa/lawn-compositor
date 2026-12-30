@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Original syncobj timeline operations via the existing drm-ffi dependency.
 //! The DRM file description is retained, without acquiring another DRM master.
 use super::sync_fence::SyncFence;

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use super::dbus_menu::Properties;
 use crate::ipc::local_dispatch::LocalEndpoint;
 use futures_lite::StreamExt;

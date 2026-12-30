@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original EGL target damage history, partial update, damage swap fallback,
 //! and single-use GBM swap/lock ownership. Native EGL calls use khronos-egl.
 #![allow(unsafe_code)]

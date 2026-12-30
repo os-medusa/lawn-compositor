@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original BackdropFilter scratch/kept caches and GPU blur/glass draw.
 #![allow(unsafe_code)]
 use super::{

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Nonblocking GPUI application/mount ownership for existing source ShellWindows.
 //! An embedding Platform must forward open_window here. It supplies the real
 //! PlatformWindow and renderer (never a second native client/window). Toolkit

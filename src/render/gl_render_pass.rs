@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Source render-pass geometry, framebuffer/state guards, native nested
 //! SDR capture and delayed readback. GPU-backed textures and GLES dispatch
 //! reuse the actual native texture/context owners.

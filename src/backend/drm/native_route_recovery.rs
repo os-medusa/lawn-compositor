@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmBackend::tryNextConfigurationResources route alternatives.
 //! The caller has already tried linear buffers and no native head is lit.
 use super::native_reprobe::previous_output;

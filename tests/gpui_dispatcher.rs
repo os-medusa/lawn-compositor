@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 #![cfg(feature = "gpui-content")]
 use gpui::{ForegroundExecutor, Priority};
 use lawn_compositor::toolkit::gpui_dispatcher::LawnGpuiDispatcher;

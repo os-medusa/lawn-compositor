@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Select the backend explicitly and own its lifetime ahead of the shared
 //! active-session scene, seat, WM and Wayland server. Native failure never
 //! silently becomes a successful virtual desktop.

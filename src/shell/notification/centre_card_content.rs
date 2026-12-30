@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! The text children of the source NotificationCentre row's NotificationCard.
 //! Called by its existing embedded content owner, not a window or a presenter.
 //! Layout and link geometry come from actual GPUI-backed Toolkit Labels.

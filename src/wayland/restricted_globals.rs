@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source ProtocolGlobals restricted registration slice. Image capture and
 //! computer-control protocols are intentionally not advertised by this owner.
 use super::{

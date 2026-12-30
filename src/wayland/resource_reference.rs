@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Generation-tagged native resource identity and weak backend reference
 //! replace the original wl_resource destroy listener.
 use wayland_server::{

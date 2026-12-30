@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Cutefish compositor accelerators. Native key names and conversion use the seat's libxkbcommon.
 pub mod accelerator;
 pub mod actions;

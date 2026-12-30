@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Cutefish overview_node.cpp: active window overview node, transition,
 // captured and live backdrop, presented windows and title/ring chrome.
 use super::{

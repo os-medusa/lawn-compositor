@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Port of src/xwayland/xwayland_keyboard_grab.{h,cpp}. This is shortcut
 // inhibition for the focused X surface, not unconditional keyboard routing.
 use crate::{

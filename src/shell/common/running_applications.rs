@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source application runtime catalogue, per org.cutefish.Application.*.
 //! Only the explicitly supplied host connection and trusted TaskManager
 //! resolve public app metadata; no ambient session bus or arbitrary launch.

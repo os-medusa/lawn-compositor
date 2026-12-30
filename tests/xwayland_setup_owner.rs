@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in the LICENSE file.
 #[path = "support/xwm_wire.rs"]
 mod xwm_wire;
 use lawn_compositor::{

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 use lawn_compositor::core::{
     client_work::ClientWorkScope,
     main_loop::{MainLoop, main_loop},

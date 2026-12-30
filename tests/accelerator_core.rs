@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Ported and extended from tests/accelerator_test.cpp.
 use lawn_compositor::accelerators::{accelerator::*, actions::*, history::*, manager::*, table::*};
 use std::{cell::Cell, rc::Rc};

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Executable allowlists and input-method launch policy from initWayland.
 use super::compositor_options::CompositorOptions;
 use crate::wayland::security_delegate::ExecutableSecurityDelegate;

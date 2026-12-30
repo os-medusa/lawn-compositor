@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod amdgpu_boost;
 pub mod composited_buffer;
 pub mod crtc_framebuffer;

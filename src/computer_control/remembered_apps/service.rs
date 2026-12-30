@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Settings-only interface from remembered_apps.cpp. No grant or input method
 //! is exposed, only listing and revocation of already remembered entries.
 use super::RememberedApps;

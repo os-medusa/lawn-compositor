@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use lawn_toolkit::base::geometry::{Point, PointF, Size};
 
 /// The source's premultiplied ARGB32 plane image (BGRA bytes in memory).

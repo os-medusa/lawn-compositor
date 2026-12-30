@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source: src/shell/common/mime_icons.cpp. This is its deliberately small
 //! subset of globs2, not a full MIME detector (that gives different icons).
 use lawn_toolkit::base::{paths, strings};

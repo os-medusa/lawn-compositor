@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source: shell/clipboard_picker_test and accelerator_dispatch_test's paste cases.
 // A synthetic in-memory panel frame lets the real shell role map; these tests
 // exercise window/seat/state behavior and intentionally make no visual claim.

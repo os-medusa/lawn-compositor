@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source malloc_policy.h, only the GNU/Linux compositor binary entry point.
 //! Before starting app threads, prevent glibc from increasing its mmap
 //! threshold to the largest freed block and from proliferating arenas.

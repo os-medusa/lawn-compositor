@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original desktop connector, mode, CRTC and device order policy, using
 //! the actual drm-rs native Mode and connector interface names.
 use drm_ffi::{

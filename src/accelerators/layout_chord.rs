@@ -1,4 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Copyright 2012 The Chromium Authors
 // See LICENSE and LICENSE.chromium. Based on Cutefish accelerator_filter.cpp:
 // the physical layout shortcut is observed before Command remaps the key.

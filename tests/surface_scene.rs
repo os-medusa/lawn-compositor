@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Scene binding regressions based on compositor/surface/sub_surface tests.
 use lawn_compositor::{
     compositor::{

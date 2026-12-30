@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // hot_corner_controller.{h,cpp}; the owner subscriptions follow compositor_shell.cpp.
 use super::{
     accelerator::{ALT, CONTROL, META, SHIFT},

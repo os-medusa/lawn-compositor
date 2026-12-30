@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use lawn_compositor::compositor::{
     output::{Output, OutputTransform, OutputView, preferred_scale_for},
     output_scale::OutputScale,

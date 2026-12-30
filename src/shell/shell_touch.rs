@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source ShellInput::TouchDelegate. One real Seat Touch; contacts remain
 //! bound to their original local surface, never replayed as synthetic mouse
 //! events. The actual embedded platform consumes the typed contact callbacks.

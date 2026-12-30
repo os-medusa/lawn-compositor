@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmOutput::configure preflight and grouped native atomic batches.
 //! Target preparation/ownership adoption are separate, so these phases never
 //! publish an attempted mode or release a buffer on a failed TEST_ONLY.

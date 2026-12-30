@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::{launchpad_category::launchpad_categories, synced_list::SyncedList};
 use crate::shell::common::{
     app_launcher::ApplicationLauncher,

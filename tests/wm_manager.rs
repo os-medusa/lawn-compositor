@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Original tests/wm_test.cpp scenarios with actual WindowManager, Seat,
 // SurfaceHierarchy and native scene. Multi-output/desk/input integration
 // is intentionally not exercised by these single-output tests.

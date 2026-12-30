@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Narrow, session-owned Dock task extensions to the existing foreign handles.
 use super::*;
 use crate::wm::desks::DesksObserver;

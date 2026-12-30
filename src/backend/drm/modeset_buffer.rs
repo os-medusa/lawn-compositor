@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Original DrmOutput::fillModesetBuffer: independent target rendering before
 //! a native configuration transaction, including secure blackout and carry.
 use super::{

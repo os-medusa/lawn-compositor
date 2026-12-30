@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Per-output auth UI placement from auth_ui.cpp; does not replace or
 //! authorize transitions in the secure session owner.
 use super::auth_status::{AuthStatus, HEIGHT};

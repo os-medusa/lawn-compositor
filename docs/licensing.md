@@ -12,8 +12,14 @@ The original Cutefish BSD-3-Clause text is preserved verbatim in
 to the original BSD text in `LICENSE` refer to that preserved notice.
 Other original notices, including Chromium, Sommelier, MIT and Apache-2.0
 notices, remain in their respective LICENSE files and source headers.
-Permissively licensed source files retain their original copyright and SPDX
-notices. These grants remain available under their original terms.
+Repeated historical Reion Wong notices and standalone BSD boilerplate were
+consolidated into [SOURCE-NOTICES.txt](../SOURCE-NOTICES.txt), which
+preserves the exact removed text and original file/line associations. These
+historical notices do not imply authorship of the Rust port or later Lawn
+changes. Independent copyright notices, vendored patches and protocol
+license texts remain in place. The original grants remain available under
+their original terms; the inventory accompanies the corresponding source, while the staged
+package retains the unchanged full license texts.
 
 The Apple APSL-2.0 derived custom pointer acceleration implementation and its
 reference fixtures have been removed from the current source. Mouse speed

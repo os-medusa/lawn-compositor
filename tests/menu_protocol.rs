@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Native socketpair tests adapted from source gtk_shell_protocol_test.cpp
 // plus the original application-menu source and menu fallback semantics.
 use lawn_compositor::{

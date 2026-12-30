@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original DRM event-cookie behavior at the real native epoll boundary.
 //! Datagram fixtures stand in for complete kernel event records; no KMS
 //! device or hardware timing is claimed.

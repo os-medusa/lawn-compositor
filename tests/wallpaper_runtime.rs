@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Actual native scene ownership; no GPUI window, desktop daemon or ambient
 //! settings service is created by these tests.
 use lawn_compositor::{

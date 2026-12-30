@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use lawn_compositor::shell::common::text_match::{contains_ignoring_case, to_lower};
 #[test]
 fn source_icu_simple_casefold_matches_qt_cases() {

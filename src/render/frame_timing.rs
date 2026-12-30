@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 use super::{Duration, K_DRAW_TIME_WINDOW, K_FULL_REPAINT_MEMORY, K_LATCH_MARGIN, Time};
 use std::{collections::VecDeque, fmt::Write};
 

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/secrets/secret_dialog.cpp. The native shell surface is
 // real, while the content host supplies the original Toolkit measurements.
 use crate::{

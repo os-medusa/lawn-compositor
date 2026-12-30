@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Standard zwlr_layer_shell_v1 adapter. Keep resources on this Wayland
 //! connection; the existing WindowManager and SurfaceHierarchy own mapping.
 use super::{

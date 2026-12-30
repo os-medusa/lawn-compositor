@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Port of wm/overview/overview_controller.cpp. Store scene nodes weakly and
 // use stable Window/Desk identities across synchronous observer re-entry.
 use super::overview_layout::spread_layout;

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use lawn_compositor::{
     core::preferences::{preferences_directory, preferences_file, set_config_home_for_testing},
     input::input_method_settings::{

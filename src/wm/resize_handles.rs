@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::types::{ResizeEdge, center_pixel};
 use crate::render::rounded_shape::{RoundedShape, corner_extent};
 use lawn_toolkit::base::geometry::{Point, PointF, Rect};

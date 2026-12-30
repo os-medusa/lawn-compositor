@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 // Ported from tests/keyboard_settings_test.cpp; assertions use private config files and isolated zbus channels.
 use lawn_compositor::{
     accelerators::hot_corner_settings::HotCornerSettings,

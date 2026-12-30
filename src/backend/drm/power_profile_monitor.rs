@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Read-only adapter to the same PowerProfiles D-Bus contract as Lawn
 //! Framework. No policy-setting calls, polling, or new compositor thread
 //! blocking on D-Bus. Missing owner/field, degraded performance and

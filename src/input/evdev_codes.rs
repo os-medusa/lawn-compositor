@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Stable Linux input-event-codes.h UAPI subset used by the source input model.
 pub const KEY_A: u32 = 30;
 pub const KEY_B: u32 = 48;

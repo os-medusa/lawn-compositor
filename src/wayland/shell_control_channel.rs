@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! ShellControlChannel's FD-only session transport. The host must explicitly
 //! enable the source option and give us an already-connected, authenticated
 //! session socket. No named listener or trusted Wayland adoption is performed

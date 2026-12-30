@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original drm_backend.cpp pageFlipHandler/retainFlipEvent/handleEvents.
 //! drm-rs 0.14.1 PageFlipEvent (and Smithay's notifier) omit user_data.
 //! The original output identifies a completion by its exact submitted

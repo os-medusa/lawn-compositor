@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Canonical registrar, where the foreign window id is scoped to its bus owner.
 #![allow(non_snake_case)]
 use crate::ipc::local_dispatch::{LocalEndpoint, LocalProxy};

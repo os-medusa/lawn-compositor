@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source WM-side DockPreferences; watches the existing shared shell.conf.
 //! The owner supplies the path explicitly (tests never read host settings).
 use super::{dock_layout_manager::DockAutoHideBehavior, window_manager::WindowManager};

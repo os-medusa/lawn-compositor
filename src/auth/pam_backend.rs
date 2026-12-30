@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Password side of pam_backend.cpp. A host must provide the trusted, fixed
 //! helper process, with secret input only via its private inherited stdin.
 //! No built-in verifier or fingerprint flow. The optional native_helper adapter uses the existing installed helper.

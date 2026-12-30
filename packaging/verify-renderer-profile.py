@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: BSD-3-Clause
 """Check actual compiled renderer admission without starting a live session."""
 import argparse
 import os

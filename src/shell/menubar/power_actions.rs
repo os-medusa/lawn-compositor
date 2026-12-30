@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 use crate::ipc::local_dispatch::LocalEndpoint;
 use lawn_toolkit::base::{
     dbus::{Connection, Proxy, Slot},

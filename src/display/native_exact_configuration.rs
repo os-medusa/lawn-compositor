@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime::configureExact: translate validated logical
 //! requests to actual DRM modes and color/power policy before configuring.
 use super::{

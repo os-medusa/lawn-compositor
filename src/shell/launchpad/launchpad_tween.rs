@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Original LaunchpadTween/Spring numerical drivers. Frame times supplied
 //! by the native host; never makes a hidden fake window or animation clock.
 pub fn linear(t: f64) -> f64 {

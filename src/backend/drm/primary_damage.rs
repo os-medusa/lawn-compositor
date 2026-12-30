@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Optional FB_DAMAGE_CLIPS hint for an exactly staged native EGL primary.
 //! The complete framebuffer must still be rendered and valid for scanout.
 use super::scanout_controller::PlaneContent;

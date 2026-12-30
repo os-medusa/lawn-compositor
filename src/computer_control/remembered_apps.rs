@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source remembered_apps.cpp: executable identity is a specific file, not
 //! just a path or arbitrary interpreter. No default process filesystem or
 //! settings file; only the host may supply these.

@@ -1,5 +1,3 @@
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source color_management.cpp: v1 only, with the renderer's actual metadata.
 //! This global is opt-in after the host's managed-color probe, never part of
 //! unconditional core registration. No ICC, relative-linear or YUV features.

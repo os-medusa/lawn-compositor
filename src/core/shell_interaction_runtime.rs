@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source CompositorShell constructor, initKeyboard, initAccelerators and
 // SessionTeardown owner registration. No substitute for the unported
 // SwitcherView/AuthUi hosts: the shell supplies their existing interfaces.

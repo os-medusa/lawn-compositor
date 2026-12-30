@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Material and capture contracts from src/render/glass.h.
 use lawn_toolkit::base::geometry::RectF;
 

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Source: src/shell/clipboard/clipboard_store.{h,cpp}.
 use crate::shell::common::file_thread::{file_thread, run_on_file_thread, wait_for_file_thread};
 use lawn_toolkit::base::{

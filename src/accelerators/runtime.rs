@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Input-facing CompositorShell subscriptions from setupKeyboard/setupAccelerators.
 // The caller supplies the real session, shell delegates, switcher and prior sink.
 use super::{

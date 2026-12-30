@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original Node virtual render behavior, ColorNode and non-owning TextureNode.
 //! Use downcast-rs (already a Smithay dependency) for safe role-specific access.
 use super::node::{Content, Node, NodeView};

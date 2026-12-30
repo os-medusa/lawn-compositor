@@ -1,5 +1,3 @@
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Port of tests/color_management_protocol_test.cpp using real native
 //! wayland-client/server dispatch over a local socketpair. No physical display.
 use lawn_compositor::{

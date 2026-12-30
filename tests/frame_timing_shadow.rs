@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 use lawn_compositor::render::output_scheduler::*;
 use std::{cell::Cell, rc::Rc};
 

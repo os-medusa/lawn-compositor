@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! QueryOutputs source branch coverage, using real drm-rs native mode types
 //! and recording resource snapshots. Native hardware is not exposed.
 use drm_ffi::{DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY, drm_mode_modeinfo};

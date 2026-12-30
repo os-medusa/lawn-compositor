@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Original shader text embedded at compile time; no GLSL is rewritten.
 pub const BLUR_FRAGMENT_SHADER: &str = include_str!("shaders/blur_fragment_shader.glsl");
 pub const BLUR_MASK_FRAGMENT_SHADER: &str = include_str!("shaders/blur_mask_fragment_shader.glsl");

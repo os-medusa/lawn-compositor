@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 use lawn_toolkit::base::geometry::{Point, Rect, Size};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowType {

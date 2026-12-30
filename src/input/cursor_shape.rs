@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 /// Original semantic cursor shapes, in Wayland cursor-shape protocol order.
 /// Hidden is compositor-internal and is never a protocol shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

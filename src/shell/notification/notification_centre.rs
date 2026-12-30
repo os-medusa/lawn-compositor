@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // NotificationCentre's window-independent row/header state and source target
 // layout. The retained Toolkit card host provides each implicit card height.
 use super::{

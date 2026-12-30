@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::panel_style::{glide, snap_to_device};
 use lawn_toolkit::base::geometry::RectF;
 pub const WIDTH: f64 = 320.;

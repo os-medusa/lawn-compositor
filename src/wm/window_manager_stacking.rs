@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source WindowManager stacking operations. Managed nodes fill the same
 // existing slots; closing/auxiliary scene nodes must retain their positions.
 use super::{

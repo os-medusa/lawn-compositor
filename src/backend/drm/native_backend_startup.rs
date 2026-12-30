@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DrmBackend startup and initial automatic refreshDevices. Keep
 //! one renderer, each device's actual scanout/import and page-flip owner,
 //! and the source primary-first list of initialized output targets.

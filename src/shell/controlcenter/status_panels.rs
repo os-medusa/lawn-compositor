@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::control_center_services::*;
 use lawn_toolkit::base::{event_loop::EventLoop, i18n::tr, signal::Signal, timer::Timer};
 use std::{

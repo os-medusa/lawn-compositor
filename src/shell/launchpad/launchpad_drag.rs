@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Model-side original LaunchpadView drag/flick code. Native compositor drag
 //! offer, pointer/touch origin and actual drag icon remain host responsibilities.
 use super::{

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Native switcher content host. Toolkit's standalone EmbeddedWindow metadata
 //! does not expose a live GPUI embedded platform on this pinned revision.
 // Keep the existing SwitcherView metrics, assets and window-cycle owner, and

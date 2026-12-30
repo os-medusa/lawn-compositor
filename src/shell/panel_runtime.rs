@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source WindowRenderer owns a single scheduled pass for all output textures.
 //! A registered window supplies its real toolkit backend; no alternate widget
 //! renderer or Wayland transfer is introduced here.

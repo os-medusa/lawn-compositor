@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Backend-independent capture ownership. The existing protocol manager owns
 //! session authorization, topology epochs, source selection and delivery. A
 //! renderer owns actual private readback/destination writes and their proof;

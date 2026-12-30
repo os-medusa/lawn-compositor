@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::control_center_services::*;
 use crate::{ipc::local_dispatch::LocalEndpoint, shell::common::file_thread::run_on_file_thread};
 use lawn_toolkit::base::dbus_types::VariantMap;

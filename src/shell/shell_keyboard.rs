@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source shell_input.cpp KeyboardDelegate. One real Seat keyboard for the
 //! compositor-owned shell, using the *delivered* client XKB state. The host
 //! registers its existing native ShellWindowSurface, never another client.

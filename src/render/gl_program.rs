@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original shader compile/link, fixed vertex attributes and location caches.
 //! Native GLES dispatch by glow; shader texts are the original GLSL.
 #![allow(unsafe_code)]

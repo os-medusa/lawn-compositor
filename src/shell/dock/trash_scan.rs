@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Original TrashMonitor::look, with byte-preserving Linux mount paths.
 use rustix::{
     fs::{Access, AtFlags, CWD, accessat},

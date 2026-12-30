@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime::publish, updateLitViews and updateOutputColorModes.
 //! Wayland output globals follow the applied native result, retaining each
 //! native global through an unpublished/empty recovery baseline.

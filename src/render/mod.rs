@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod backdrop_capture;
 pub mod backdrop_filter;
 pub(crate) mod capture_renderer;

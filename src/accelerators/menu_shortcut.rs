@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Cutefish menu_shortcut.{h,cpp}.
 use super::{accelerator::*, actions::Action};
 use crate::input::{

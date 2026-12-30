@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
-
 //! Original SurfaceNode scene/color/glass contracts with recording renderer.
 use lawn_compositor::{
     render::{

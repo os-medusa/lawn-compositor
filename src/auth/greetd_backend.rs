@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Greetd IPC, with a socket factory supplied by the trusted host. No global
 //! socket discovery or physical-session owner. Call dispatch on FD readiness
 //! and at next_deadline(), on the controller's thread.

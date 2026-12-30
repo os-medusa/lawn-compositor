@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use crate::input::cursor_shape::CursorShape;
 use lawn_toolkit::{
     base::{byte_stream::ByteReader, geometry::Point, paths, settings::Settings},

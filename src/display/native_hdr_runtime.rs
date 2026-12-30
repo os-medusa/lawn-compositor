@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime HDR state, secure scanout and Night Light policy.
 //! The pinned source suspends PQ once on the first non-neutral SDR tint;
 //! it never sends an SDR CTM or gamma ramp to a live HDR signal.

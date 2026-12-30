@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
-
 use lawn_toolkit::base::geometry::{Point, Rect};
 
 /// Conservative, parent-relative metadata, independent of sampled/committed

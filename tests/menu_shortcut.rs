@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Source tests/menu_shortcut_test.cpp (source Command table used for conflicting actions).
 use lawn_compositor::{
     accelerators::{accelerator::*, actions::Action, menu_shortcut::*, table::COMMAND},

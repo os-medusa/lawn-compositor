@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Display-manager entry point for the native Lawn desktop. Never falls back
 //! to headless or acquires privilege. A ready-fd handshake precedes publishing
 //! the Wayland activation environment to the session's own D-Bus.

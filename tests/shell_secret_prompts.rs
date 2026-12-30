@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source tests/shell/secret_prompts_test.cpp. Only fixtures, no real
 // credentials, active network, Bluetooth device or user session bus.
 use lawn_compositor::{

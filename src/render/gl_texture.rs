@@ -1,7 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
 //! Original GL texture and upload behavior: typed ownership, per-context
 //! retirement, raw RGBA/BGRA/padded rows, damaged regions, and usage accounting.
 #![allow(unsafe_code)]

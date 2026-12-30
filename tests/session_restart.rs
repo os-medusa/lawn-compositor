@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Real launcher/CLI lifecycle test. A small worker fixture implements only
 //! the readiness/FD contract; it never acquires DRM, input or auth authority.
 //! Native lock-screen and real Qt/DRM qualification are separate tests.

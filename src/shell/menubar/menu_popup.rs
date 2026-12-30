@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source MenuPopup: rebind existing open menus by row position rather than
 // recreating their view when foreign exporters renumber an entire tree.
 use crate::compositor::menu_model::{MenuItem, MenuModel, MenuToggle, plain_menu_label};

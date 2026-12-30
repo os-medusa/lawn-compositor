@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod buffer;
 pub mod capture_source;
 pub mod content_producer;

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Explicit virtual backend on top of the common session runtime.
 use super::{
     compositor_shell::{HeadlessDependencies, HeadlessInitialization, init_headless},

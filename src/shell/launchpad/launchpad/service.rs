@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 //! Exact org.cutefish.Launchpad contract, on a host-supplied connection only.
 use super::Launchpad;
 use crate::ipc::local_dispatch::{LocalEndpoint, LocalProxy};

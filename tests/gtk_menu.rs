@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license in LICENSE.
 // Original GtkMenuTest scenarios over exact typed GTK D-Bus interface/signatures.
 use lawn_compositor::{
     compositor::menu_model::{GtkMenuAddress, MenuItem, MenuModel, MenuRole, MenuToggle},

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 use lawn_compositor::backend::drm::gpu_boost_policy::GpuBoostPolicy as Policy;
 use std::time::{Duration, Instant};
 fn ms(n: u64) -> Duration {

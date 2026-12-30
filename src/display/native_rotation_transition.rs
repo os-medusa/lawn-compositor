@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! DisplayRuntime::captureOutgoingFrames. Reuse the existing internal native
 //! capture owner and source ScreenTransitionNode, before output model/layout
 //! publication. An unproved capture never prevents applying the new layout.

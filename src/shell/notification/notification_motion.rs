@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source notification_motion.{h,cpp}. Toolkit's existing per-window
 // FrameClients drives the same easing, including the source restart policy.
 use lawn_toolkit::{

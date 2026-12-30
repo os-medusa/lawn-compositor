@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source switcher_view.cpp. The WindowCycleController remains the actual
 // switch policy. This is its scene/view adapter, not a second switcher.
 use super::application_info::{ApplicationInfo, ApplicationInfoCache, FALLBACK_ICON};

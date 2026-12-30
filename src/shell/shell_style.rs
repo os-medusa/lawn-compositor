@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 use super::shell_data::glass_fixed;
 use crate::{
     core::look::{ComponentStyle, GlassMaterial, RimStyle, ShellStyle},

@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source DisplayRuntime::configure automatic recovery wrapper. Explicit
 //! user previews and all commits use the exact request and never downgrade.
 use super::{

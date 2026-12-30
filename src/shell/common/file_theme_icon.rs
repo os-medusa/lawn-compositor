@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
 // Source shell/common/file_theme_icon.cpp. The original absolute icon
 // readiness is shared by name/theme/size/device pixels. Use the pinned
 // Toolkit rasteriser and worker pool, not a second renderer.

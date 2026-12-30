@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 pub mod desk;
 pub mod desk_animation;
 pub mod desk_preferences;

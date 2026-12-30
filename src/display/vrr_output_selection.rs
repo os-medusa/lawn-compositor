@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Exact startup VRR selection by source persistent physical identity.
 //! DisplayId identifies a current session, not the next compositor launch.
 use super::display_types::{DisplayConnectionType, DisplayId, HardwareSnapshot};
