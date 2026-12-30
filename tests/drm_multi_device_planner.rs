@@ -212,7 +212,7 @@ fn rollback_failure_still_attempts_all_prior_devices_reverse_order() {
     assert!(r.message.contains("incomplete"));
 }
 #[test]
-fn invalidation_during_last_commit_cannot_report_success() {
+fn invalidation_during_last_commit_neither_reverses_the_applied_commit_nor_reports_success() {
     let generation = Cell::new(2);
     let rollback = Cell::new(0);
     let mut devices = [transaction(
@@ -230,9 +230,42 @@ fn invalidation_during_last_commit_cannot_report_success() {
     let r = DrmMultiDeviceCommitCoordinator::run(&mut devices, 2, Some(&mut || generation.get()));
     assert!(!r.succeeded);
     assert!(!r.rolled_back);
-    assert_eq!(rollback.get(), 1);
+    assert_eq!(rollback.get(), 0);
     assert_eq!(r.failed_device, "card0");
 }
+#[test]
+fn losing_authority_between_compensations_leaves_earlier_device_applied() {
+    let generation = Cell::new(4);
+    let restored = RefCell::new(Vec::new());
+    let mut devices = [
+        transaction(
+            "card0",
+            || true,
+            || true,
+            || {
+                restored.borrow_mut().push("card0");
+                true
+            },
+        ),
+        transaction(
+            "card1",
+            || true,
+            || true,
+            || {
+                restored.borrow_mut().push("card1");
+                generation.set(5);
+                true
+            },
+        ),
+        transaction("card2", || true, || false, || false),
+    ];
+    let result =
+        DrmMultiDeviceCommitCoordinator::run(&mut devices, 4, Some(&mut || generation.get()));
+    assert_eq!(&*restored.borrow(), &["card1"]);
+    assert!(!result.rolled_back && !result.succeeded);
+    assert_eq!(result.failed_device, "card2");
+}
+
 #[test]
 fn no_devices_missing_callbacks_and_success() {
     let empty = DrmMultiDeviceCommitCoordinator::run(&mut [], 2, Some(&mut || 2));

@@ -164,7 +164,8 @@ impl GroupedConfigurationResult {
 
 /// Source grouped TEST_ONLY and all-device blocking commit. The existing
 /// coordinator tests all devices first, then commits, compensating previous
-/// successes in reverse on failure or topology/session invalidation.
+/// successes in reverse on rejection only while the issuing topology and
+/// session remain current; invalidation requires a fresh reconciliation.
 pub fn execute_configuration(
     requests: Vec<PreparedOutputRequest>,
     test_only: bool,
@@ -288,7 +289,7 @@ pub fn execute_configuration(
         return collect(Success, String::new(), None);
     }
     let mut status = outcome.get();
-    if status == Success {
+    if status == Success || !valid() {
         status = Invalidated;
     }
     if batches.iter().any(|batch| {

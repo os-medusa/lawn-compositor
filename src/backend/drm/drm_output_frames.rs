@@ -1112,6 +1112,7 @@ impl DrmOutputFrames {
         mut item: PreparedDriverConfiguration,
         successful_group: bool,
         parked: bool,
+        may_issue: &dyn Fn() -> bool,
     ) {
         debug_assert!(self.configuring);
         self.timeout_deadline = None;
@@ -1151,9 +1152,11 @@ impl DrmOutputFrames {
         // contain the fixed CRTC property on writable routes. The caller
         // reaches adoption only for an acknowledged real commit.
         self.acknowledge_fixed_refresh();
+        // The receipt already decides storage ownership. A legacy cursor
+        // ioctl, color preparation or scheduling a fresh frame is new work.
         if !self.enabled {
-            self.confirm_cursor_route_dark();
-        } else if self.blanked || self.hdr_active() {
+            self.confirm_cursor_route_dark(may_issue());
+        } else if (self.blanked || self.hdr_active()) && may_issue() {
             self.hide_cursor();
         }
         if !self.enabled {
@@ -1168,7 +1171,7 @@ impl DrmOutputFrames {
         let (w, h) = item.reservation.mode.size();
         self.controller
             .configuration_applied(Some(Size::new(i32::from(w), i32::from(h))));
-        if was_hdr && !self.hdr_active() {
+        if was_hdr && !self.hdr_active() && may_issue() {
             self.controller.set_color_transform(self.color_transform);
         }
         let buffer = item
@@ -1187,7 +1190,7 @@ impl DrmOutputFrames {
             )));
         self.refresh_hz = super::drm_selection::refresh_rate(item.reservation.mode);
         self.scheduler.set_period(frame_period(self.pacing_rate()));
-        if successful_group && !self.blanked {
+        if successful_group && !self.blanked && may_issue() {
             self.scheduler.resume();
             self.force_frame = true;
             self.schedule_frame(Reason::Scene, false);
@@ -1302,13 +1305,15 @@ impl DrmOutputFrames {
             }
         }
     }
-    fn confirm_cursor_route_dark(&mut self) {
+    fn confirm_cursor_route_dark(&mut self, may_issue_hide: bool) {
         if let Some(cursor) = &self.cursor {
             let mut cursor = cursor.borrow_mut();
             // Preserve the source's legacy hide attempt on a confirmed
             // disable. If the ioctl rejects an already-dark route, its
             // successful KMS retirement still establishes invisibility.
-            cursor.hide();
+            if may_issue_hide {
+                cursor.hide();
+            }
             cursor.confirm_route_dark();
         }
         self.sync_cursor_fallback();
@@ -2358,7 +2363,7 @@ impl DrmOutputFrames {
         self.retire_previous_tokens(None);
         self.frames.release_scanout_buffers();
         self.frames.confirm_route_dark();
-        self.confirm_cursor_route_dark();
+        self.confirm_cursor_route_dark(true);
         self.finish_recovery(RouteProof::ConfirmedDark);
         self.events.push(OutputFrameEvent::SecureDarkChanged);
         true
@@ -2545,7 +2550,7 @@ impl DrmOutputFrames {
         self.frames.release_scanout_buffers();
         if dark_proven {
             self.frames.confirm_route_dark();
-            self.confirm_cursor_route_dark();
+            self.confirm_cursor_route_dark(true);
         }
         self.frames.withdraw_secure();
         self.destroy_mode_blob();
@@ -2585,7 +2590,7 @@ impl DrmOutputFrames {
                 self.retire_previous_tokens(None);
                 self.frames.release_scanout_buffers();
                 self.frames.confirm_route_dark();
-                self.confirm_cursor_route_dark();
+                self.confirm_cursor_route_dark(true);
                 self.hdr_metadata = None;
                 self.owned_hdr_blob = None;
                 self.route_proof = RouteProof::ConfirmedDark;

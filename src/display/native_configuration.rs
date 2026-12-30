@@ -227,21 +227,25 @@ impl NativeBackendSession {
                 "native renderer owner withdrawn",
             );
         }
+        // Capture the issuing owners before capture cancellation, which
+        // can synchronously deliver application or session notifications.
+        let valid = self.runtime.configuration_authority();
+        if !valid() {
+            return failed(
+                DrmCommitStatus::Invalidated,
+                "native configuration authority unavailable",
+            );
+        }
         if !options.test_only && !changes.is_empty() {
             // Withdraw pending/posted pixel requests before real KMS target
             // changes, not only when the resulting layout is published.
             self.runtime.invalidate_capture_outputs();
         }
-        let epoch = self.runtime.topology_epoch();
         let result = configure_output_targets(
             &self.runtime.outputs,
             changes,
             options,
-            || {
-                !self.runtime.is_stopped()
-                    && self.backend.session.is_active()
-                    && self.runtime.topology_epoch() == epoch
-            },
+            valid,
             |head, change, route, park, options| {
                 self.prepare_native_change(head, change, route, park, options)
             },
@@ -269,6 +273,9 @@ pub fn configure_output_targets(
     ) -> Result<PreparedNativeMode, DrmCommitStatus>,
 ) -> GroupedConfigurationResult {
     use DrmCommitStatus::*;
+    if !valid() {
+        return failed(Invalidated, "native topology or session changed");
+    }
     let available_heads = outputs.heads();
     let mut heads = Vec::with_capacity(changes.len());
     let mut routes = Vec::with_capacity(changes.len());
@@ -351,7 +358,7 @@ pub fn configure_output_targets(
         }
         locked.push(lock);
     }
-    let result = execute_configuration(requests, options.test_only, valid);
+    let mut result = execute_configuration(requests, options.test_only, &valid);
     if !options.test_only {
         // Compensation uses its own acknowledged fixed atomic property
         // even when the overall transaction failed and old buffers remain
@@ -385,6 +392,7 @@ pub fn configure_output_targets(
                 item.target.take(),
                 result.succeeded(),
                 parked,
+                &valid,
             );
             if change.enabled && !parked {
                 let mut config = head.config.borrow_mut();
@@ -402,5 +410,15 @@ pub fn configure_output_targets(
         head.output.runtime.publish_configuration_events();
     }
     drop(guards);
+    // Native receipts remain true even if event delivery crossed an epoch.
+    // They are not permission to publish the old logical configuration.
+    if result.succeeded() && !valid() {
+        result.status = if options.test_only {
+            Invalidated
+        } else {
+            RollbackFailed
+        };
+        result.detail = "native configuration authority changed during adoption".into();
+    }
     result
 }

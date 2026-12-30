@@ -6590,10 +6590,19 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     // Monitor-only suspend has no lock/service dependency. It withdraws
     // admission without inventing a property change or needless fixed draw.
     let fixed_commits = commits(&f.device).len();
+    let before_sleep = owner.configuration_authority();
+    assert!(before_sleep());
     session.set_sleeping(true);
+    assert!(!before_sleep());
+    // A request issued in this *current* sleeping phase can park a head.
+    assert!(owner.configuration_authority()());
     assert_eq!(gate(), (false, true));
     assert_eq!(accepted(), Some(RefreshMode::Fixed));
     session.set_sleeping(false);
+    assert!(
+        !before_sleep(),
+        "awake -> sleep -> awake is not the same authority"
+    );
     assert_eq!(gate(), (true, true));
     assert_eq!(commits(&f.device).len(), fixed_commits);
     assert!(session.request_lock());
@@ -6602,7 +6611,14 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     assert!(!f.runtime.last_presented_secure());
     // Monitor invalidation precedes coalesced reprobe: the actual old-route
     // secure page flip must not inherit the new session/topology epoch.
+    let before_rebind = owner.configuration_authority();
+    assert!(before_rebind());
     owner.invalidate_outputs();
+    assert!(!before_rebind());
+    assert!(
+        !owner.configuration_authority()(),
+        "invalidated but not rebound"
+    );
     assert_eq!(gate(), (false, false));
     assert_eq!(accepted(), None);
     readiness_flip_current(&f, 2);
@@ -6616,6 +6632,11 @@ fn native_secure_presentation_rejects_unbound_topology_and_revoked_deferred_dark
     // The new binding of the same retained native head withdraws the old
     // frame proof and requests a fresh secure frame; locking still completes.
     owner.rebind_head_subscriptions();
+    assert!(!before_rebind());
+    assert!(
+        owner.configuration_authority()(),
+        "fresh bound secure phase"
+    );
     assert_eq!(gate(), (false, true));
     assert_eq!(accepted(), None);
     assert!(!f.runtime.last_presented_secure());
@@ -9905,6 +9926,61 @@ fn source_grouped_configuration_ordinary_rollback_and_invalidation_never_publish
     assert_eq!(stale.status, DrmCommitStatus::Invalidated);
     assert_eq!(commits(&first.device).len(), first_count);
     assert_eq!(commits(&second.device).len(), second_count);
+
+    // The first blocking commit succeeded just as its issuing session lost
+    // authority. Preserve its positive receipt, but do not issue another
+    // modeset against the previous framebuffer or touch the second device.
+    let partial = execute_configuration(requests(), false, || {
+        commits(&first.device).len() == first_count
+    });
+    assert_eq!(commits(&first.device).len(), first_count + 1);
+    assert_eq!(commits(&second.device).len(), second_count);
+    assert_eq!(partial.status, DrmCommitStatus::RollbackFailed);
+    assert!(partial.batches[0].committed && !partial.batches[0].restored);
+    assert!(!partial.batches[1].committed && !partial.batches[1].restored);
+}
+
+#[test]
+fn source_grouped_configuration_adopts_confirmed_dark_without_stale_cursor_ioctl() {
+    use lawn_compositor::{backend::drm::drm_cursor::DrmCursor, render::cursor_sink::CursorImage};
+    for revoked in [true, false] {
+        let mut f = OutputFixture::new(true, true);
+        let cursor = Rc::new(RecordingNativeCursor::default());
+        f.driver
+            .install_cursor(DrmCursor::create(cursor.clone(), CRTC));
+        f.enable();
+        assert!(f.driver.set_cursor_image(CursorImage {
+            pixels: &[255; 16],
+            size: Size::new(2, 2),
+            stride: 8,
+            hotspot: Default::default(),
+        }));
+        assert_eq!(cursor.sets.borrow().len(), 1);
+        assert!(f.driver.begin_configuration());
+        let reservation = f
+            .driver
+            .reserve_configuration(native_test_mode(), false, false, 203, None)
+            .unwrap();
+        let candidate = f.driver.complete_configuration(reservation, None).unwrap();
+        let previous = commits(&f.device).len();
+        let valid = || !revoked || commits(&f.device).len() == previous;
+        let result = execute_configuration(
+            vec![
+                f.driver
+                    .prepared_configuration_requests("card0".into(), &candidate, false),
+            ],
+            false,
+            valid,
+        );
+        assert!(result.batches[0].committed && !result.batches[0].restored);
+        assert_eq!(result.succeeded(), !revoked);
+        f.driver
+            .adopt_configuration(candidate, result.succeeded(), false, &valid);
+        assert!(!f.driver.enabled());
+        assert_eq!(cursor.sets.borrow().len(), if revoked { 1 } else { 2 });
+        assert_eq!(commits(&f.device).len(), previous + 1);
+        f.driver.finish_configuration();
+    }
 }
 
 #[test]
@@ -10047,7 +10123,13 @@ fn source_grouped_configuration_adopts_all_output_owners_before_frame_discard_no
     for index in 0..2 {
         fixtures[index]
             .runtime
-            .adopt_configuration(&mut prepared[index], &mut targets[index], true, false)
+            .adopt_configuration(
+                &mut prepared[index],
+                &mut targets[index],
+                true,
+                false,
+                &|| true,
+            )
             .unwrap();
         assert!(prepared[index].is_none() && targets[index].is_none());
         assert_eq!(notifications.get(), 0);

@@ -1145,6 +1145,7 @@ impl DrmOutputRuntime {
         target: &mut Option<Box<dyn CompositedTarget>>,
         successful_group: bool,
         parked: bool,
+        may_issue: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         let mut driver = self
             .0
@@ -1180,6 +1181,7 @@ impl DrmOutputRuntime {
             prepared.take().expect("configuration prevalidated"),
             successful_group,
             parked,
+            may_issue,
         );
         if replace {
             host.replace_composited_target(target.take().expect("target prevalidated"));
@@ -1372,11 +1374,12 @@ impl LockedConfiguration<'_> {
         target: Option<PreparedCompositedTarget>,
         successful: bool,
         parked: bool,
+        may_issue: &dyn Fn() -> bool,
     ) {
         let replace = prepared.enabled() && !parked;
         debug_assert!(self.can_adopt(replace, target.as_ref()));
         self.driver
-            .adopt_configuration(prepared, successful, parked);
+            .adopt_configuration(prepared, successful, parked, may_issue);
         if replace {
             self.host
                 .replace_prepared_target(target.expect("native target prevalidated"));

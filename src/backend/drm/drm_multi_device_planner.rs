@@ -52,45 +52,52 @@ impl DrmMultiDeviceCommitCoordinator {
                 ..Default::default()
             };
         }
-        let mut committed = Vec::new();
-        fn recover(
-            devices: &mut [DrmDeviceTransaction<'_>],
-            committed: &[usize],
-            failed: usize,
-        ) -> DrmMultiDeviceResult {
-            let mut restored = !committed.is_empty();
-            for &i in committed.iter().rev() {
-                // Attempt every compensation even if an earlier one fails.
-                let success = devices[i]
+        let invalidated = |device: &DrmDeviceTransaction<'_>| DrmMultiDeviceResult {
+            failed_device: device.device_key.clone(),
+            message: "DRM configuration authority changed; stale compensation not permitted".into(),
+            ..Default::default()
+        };
+        for i in 0..devices.len() {
+            if current_generation() != expected_generation {
+                return invalidated(&devices[i]);
+            }
+            let applied = devices[i].commit.as_mut().is_some_and(|commit| commit());
+            // Neither a positive native receipt nor a rejection grants
+            // permission for another modeset after a reentrant transition.
+            if current_generation() != expected_generation {
+                return invalidated(&devices[i]);
+            }
+            if applied {
+                continue;
+            }
+            let mut restored = i != 0;
+            for previous in devices[..i].iter_mut().rev() {
+                if current_generation() != expected_generation {
+                    return invalidated(&devices[i]);
+                }
+                // Rejection on one device does not prevent compensation on
+                // another *while* the issuing generation remains current.
+                restored &= previous
                     .rollback
                     .as_mut()
                     .is_some_and(|rollback| rollback());
-                restored = restored && success;
             }
-            let message = if committed.is_empty() {
+            if current_generation() != expected_generation {
+                return invalidated(&devices[i]);
+            }
+            let message = if i == 0 {
                 "A device commit was rejected before any changes"
             } else if restored {
                 "A device commit failed and prior devices were restored"
             } else {
                 "A device commit failed and rollback was incomplete"
             };
-            DrmMultiDeviceResult {
+            return DrmMultiDeviceResult {
                 succeeded: false,
                 rolled_back: restored,
-                failed_device: devices[failed].device_key.clone(),
+                failed_device: devices[i].device_key.clone(),
                 message: message.into(),
-            }
-        }
-        for i in 0..devices.len() {
-            if current_generation() != expected_generation
-                || !devices[i].commit.as_mut().is_some_and(|commit| commit())
-            {
-                return recover(devices, &committed, i);
-            }
-            committed.push(i);
-            if current_generation() != expected_generation {
-                return recover(devices, &committed, i);
-            }
+            };
         }
         DrmMultiDeviceResult {
             succeeded: true,

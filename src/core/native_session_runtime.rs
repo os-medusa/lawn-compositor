@@ -442,6 +442,22 @@ impl NativeSessionRuntime {
     pub fn topology_epoch(&self) -> u64 {
         self.topology_epoch.get()
     }
+    /// A configuration may run in a secured or sleeping phase (e.g. to
+    /// park a head), but may never carry authority *across* such a phase,
+    /// VT turnover or a head rebind. An invalidated set of heads must await
+    /// its completed bind before a fresh request can take a new snapshot.
+    pub fn configuration_authority(&self) -> impl Fn() -> bool + '_ {
+        let topology = self.topology_epoch();
+        let phase = self.context.session.transition_epoch();
+        move || {
+            !self.is_stopped()
+                && self.secure_bound_topology.get() == Some(topology)
+                && self.topology_epoch() == topology
+                && self.context.session.transition_epoch() == phase
+                && self.context.session.seat_active()
+                && self.context.seat.is_active()
+        }
+    }
     pub(crate) fn invalidate_capture_outputs(&self) {
         // Release the owner slot borrow before retiring pending capture frames.
         let capture = self.capture_owner.borrow().as_ref().and_then(Weak::upgrade);
