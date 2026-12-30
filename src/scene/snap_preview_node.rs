@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use super::{
-    motion::{cubic_bezier, duration_scale},
     node::{Content, Node, NodeView},
     node_behavior::NodeBehavior,
 };
@@ -13,10 +12,11 @@ use crate::render::{
 };
 use lawn_toolkit::base::geometry::{PointF, Rect, RectF};
 use std::{cell::Cell, rc::Rc};
-const START_SCALE: f64 = 0.75;
+mod animation;
+use animation::Entrance;
 pub struct SnapPreviewNode {
     now: Box<dyn Fn() -> f64>,
-    started: Cell<f64>,
+    entrance: Cell<Entrance>,
     fill: Cell<Color>,
     outline: Cell<Color>,
     highlight: Cell<Color>,
@@ -24,14 +24,14 @@ pub struct SnapPreviewNode {
 impl SnapPreviewNode {
     pub const INSET: i32 = 8;
     pub const RADIUS: f64 = 12.;
-    pub const SIZE_DURATION_MS: f64 = 150.;
-    pub const OPACITY_DURATION_MS: f64 = 50.;
+    pub const SIZE_DURATION_MS: f64 = animation::SIZE_DURATION_MS;
+    pub const OPACITY_DURATION_MS: f64 = animation::OPACITY_DURATION_MS;
     pub fn create(clock: Option<Box<dyn Fn() -> f64>>) -> Node {
         Node::with_behavior(
             "snap-preview",
             Rc::new(Self {
                 now: clock.unwrap_or_else(|| Box::new(|| monotonic_now() as f64 / 1e6)),
-                started: Cell::new(-1.),
+                entrance: Cell::new(Entrance::Pending),
                 fill: Cell::new(Color {
                     r: 0.2,
                     g: 0.52,
@@ -60,7 +60,7 @@ impl SnapPreviewNode {
             if target == node.geometry() {
                 return;
             }
-            preview.started.set(-1.);
+            preview.entrance.set(Entrance::Pending);
             node.set_geometry(target);
             node.notify_changed();
         }
@@ -73,10 +73,7 @@ impl SnapPreviewNode {
             node.notify_changed();
         }
     }
-    pub fn entrance_bounds(target: RectF, elapsed_ms: f64) -> RectF {
-        let duration = Self::SIZE_DURATION_MS * duration_scale();
-        let t = cubic_bezier(0.2, 0., 0., 1., elapsed_ms / duration);
-        let scale = START_SCALE + (1. - START_SCALE) * t;
+    fn scaled_bounds(target: RectF, scale: f64) -> RectF {
         let width = target.width() * scale;
         let height = target.height() * scale;
         RectF::new(
@@ -86,8 +83,11 @@ impl SnapPreviewNode {
             height,
         )
     }
+    pub fn entrance_bounds(target: RectF, elapsed_ms: f64) -> RectF {
+        Self::scaled_bounds(target, Entrance::started(0.).sample(elapsed_ms).scale)
+    }
     pub fn entrance_opacity(elapsed_ms: f64) -> f32 {
-        (elapsed_ms / (Self::OPACITY_DURATION_MS * duration_scale())).clamp(0., 1.) as f32
+        Entrance::started(0.).sample(elapsed_ms).opacity
     }
 }
 impl NodeBehavior for SnapPreviewNode {
@@ -112,17 +112,14 @@ impl NodeBehavior for SnapPreviewNode {
         } else {
             (self.now)()
         };
-        // Source capture records the screen without beginning the entrance.
-        if self.started.get() < 0. && !renderer.state().capturing {
-            self.started.set(now);
+        let capturing = renderer.state().capturing;
+        let mut entrance = self.entrance.get();
+        if !capturing && entrance.begin_frame(now) {
+            self.entrance.set(entrance);
         }
-        let elapsed = if self.started.get() < 0. {
-            0.
-        } else {
-            now - self.started.get()
-        };
-        let bounds = Self::entrance_bounds(RectF::from(absolute), elapsed);
-        let opacity = Self::entrance_opacity(elapsed);
+        let properties = entrance.sample(now);
+        let bounds = Self::scaled_bounds(RectF::from(absolute), properties.scale);
+        let opacity = properties.opacity;
         let faded = |color: Color| Color {
             a: color.a * opacity,
             ..color
@@ -145,7 +142,7 @@ impl NodeBehavior for SnapPreviewNode {
             };
             renderer.draw_rounded_outline(inner, faded(self.highlight.get()), 1.);
         }
-        if elapsed < Self::SIZE_DURATION_MS * duration_scale() {
+        if !capturing && properties.needs_redraw {
             node.notify_changed();
         }
     }

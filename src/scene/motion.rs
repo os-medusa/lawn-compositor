@@ -61,6 +61,12 @@ pub const QUICK_START: TimingCurve = TimingCurve {
     x2: 0.4,
     y2: 1.,
 };
+const LINEAR: TimingCurve = TimingCurve {
+    x1: 1. / 3.,
+    y1: 1. / 3.,
+    x2: 2. / 3.,
+    y2: 2. / 3.,
+};
 #[derive(Clone, Copy, Debug)]
 pub struct Tween {
     start: f64,
@@ -109,6 +115,9 @@ impl Tween {
         tween.curve.y1 = tween.curve.x1 * slope;
         tween
     }
+    pub(crate) fn linear(time: f64, from: f64, target: f64, duration_ms: f64) -> Self {
+        Self::new(time, from, target, duration_ms, 0., LINEAR)
+    }
     pub fn value(&self, time: f64) -> f64 {
         if self.is_finished(time) {
             return self.target;
@@ -117,7 +126,12 @@ impl Tween {
             return self.from;
         }
         let c = self.curve;
-        let y = cubic_bezier(c.x1, c.y1, c.x2, c.y2, (time - self.start) / self.duration);
+        let progress = (time - self.start) / self.duration;
+        let y = if c == LINEAR {
+            progress
+        } else {
+            cubic_bezier(c.x1, c.y1, c.x2, c.y2, progress)
+        };
         self.from + (self.target - self.from) * y
     }
     pub fn velocity(&self, time: f64) -> f64 {
@@ -268,4 +282,20 @@ pub fn settling_spring(
     });
     spring.reset(time, from, target, velocity);
     spring
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_track_matches_original_clamped_opacity_for_out_of_order_samples() {
+        let track = Tween::linear(100., 0., 1., 50.);
+        for elapsed in (-10..=70).rev() {
+            let time = 100. + elapsed as f64;
+            let expected = (elapsed as f64 / 50.).clamp(0., 1.);
+            assert_eq!(track.value(time), expected);
+            assert_eq!(track.is_finished(time), elapsed >= 50);
+        }
+    }
 }

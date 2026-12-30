@@ -251,11 +251,13 @@ fn native_snap_preview_capture_does_not_start_entrance() {
     };
     renderer.state_mut().frame_time = 100.;
     renderer.clear(black);
+    let pending_revision = preview.with(|n| n.revision()).unwrap();
     let captured = renderer.capture_frame(|r| {
         r.clear(black);
         root.render(r);
     });
     assert_eq!(captured.pixel(100, 100), 0xff000000);
+    assert_eq!(preview.with(|n| n.revision()), Some(pending_revision));
     renderer.state_mut().frame_time = 200.;
     renderer.clear(black);
     root.render(&mut renderer);
@@ -267,4 +269,66 @@ fn native_snap_preview_capture_does_not_start_entrance() {
     assert!(rgba[0] >= 12 && rgba[0] <= 14);
     assert_eq!(sample(&renderer, 10, 10), [0, 0, 0, 255]);
     assert!(renderer.state().rounded_clips().is_empty());
+
+    // First evaluate the terminal slot on the fast output, then ask for
+    // an earlier slot on the slow output. A terminal sample is not a
+    // lifecycle event that permits discarding the old property interval.
+    let set_output = |renderer: &mut EglRenderer, id: &str| {
+        renderer.set_output_context(OutputRenderContext {
+            output_id: id.to_owned(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+    };
+    set_output(&mut renderer, "fast");
+    renderer.state_mut().frame_time = 350.;
+    renderer.clear(black);
+    root.render(&mut renderer);
+    let terminal = sample(&renderer, 100, 100);
+    assert_eq!(terminal, rgba);
+    let terminal_revision = preview.with(|n| n.revision()).unwrap();
+    set_output(&mut renderer, "slow");
+    renderer.state_mut().frame_time = 225.;
+    let captured = renderer.capture_frame(|r| {
+        r.clear(black);
+        root.render(r);
+    });
+    assert_eq!(preview.with(|n| n.revision()), Some(terminal_revision));
+    renderer.clear(black);
+    root.render(&mut renderer);
+    let mid = sample(&renderer, 100, 100);
+    assert!((i32::from(mid[2]) * 2 - i32::from(terminal[2])).abs() <= 2);
+    // Capturing the old slot did not mutate the track or cause damage.
+    let argb =
+        0xff000000 | (u32::from(mid[0]) << 16) | (u32::from(mid[1]) << 8) | u32::from(mid[2]);
+    assert_eq!(captured.pixel(100, 100), argb);
+
+    // Showing the same target must not restart a completed entrance.
+    preview.with(|n| SnapPreviewNode::show(n, Rect::new(20, 20, 160, 160)));
+    set_output(&mut renderer, "fast");
+    renderer.state_mut().frame_time = 400.;
+    renderer.clear(black);
+    root.render(&mut renderer);
+    assert_eq!(sample(&renderer, 100, 100), terminal);
+
+    // A new target has a distinct entrance: offscreen capture cannot start
+    // it, and the first eligible on-output sample is again transparent.
+    preview.with(|n| SnapPreviewNode::show(n, Rect::new(30, 30, 140, 140)));
+    let retarget_revision = preview.with(|n| n.revision()).unwrap();
+    renderer.state_mut().frame_time = 410.;
+    let captured = renderer.capture_frame(|r| {
+        r.clear(black);
+        root.render(r);
+    });
+    assert_eq!(captured.pixel(100, 100), 0xff000000);
+    assert_eq!(preview.with(|n| n.revision()), Some(retarget_revision));
+    renderer.state_mut().frame_time = 450.;
+    renderer.clear(black);
+    root.render(&mut renderer);
+    assert_eq!(sample(&renderer, 100, 100), [0, 0, 0, 255]);
+    renderer.state_mut().frame_time = 500.;
+    renderer.clear(black);
+    root.render(&mut renderer);
+    assert_eq!(sample(&renderer, 100, 100), terminal);
 }
