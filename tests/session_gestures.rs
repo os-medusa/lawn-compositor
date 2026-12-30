@@ -26,6 +26,7 @@ fn installed_session_gesture_routes_only_three_finger_swipes_to_actual_overview(
         )),
         secure_settings: &dir.join("services.conf"),
         compositor_settings: &dir.join("compositor.conf"),
+        keyboard_settings: &dir.join("compositor.conf"),
         shell_settings: &dir.join("shell.conf"),
         appearance_bus: None,
         dependency_bindir: &dir,

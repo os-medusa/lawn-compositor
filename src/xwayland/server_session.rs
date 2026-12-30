@@ -564,6 +564,7 @@ mod tests {
             )),
             secure_settings: &root.0.join("services.conf"),
             compositor_settings: &root.0.join("compositor.conf"),
+            keyboard_settings: &root.0.join("compositor.conf"),
             shell_settings: &root.0.join("shell.conf"),
             appearance_bus: None,
             dependency_bindir: &root.0,

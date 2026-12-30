@@ -17,7 +17,7 @@ fn config_home() -> PathBuf {
 pub fn preferences_directory() -> PathBuf {
     config_home().join("cutefish")
 }
-pub(crate) fn lawn_input_preferences_file(device: &str) -> PathBuf {
+pub fn lawn_input_preferences_file(device: &str) -> PathBuf {
     config_home()
         .join("medusium")
         .join(format!("ru.medusium.lawn.{device}.conf"))

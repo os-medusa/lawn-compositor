@@ -6377,6 +6377,7 @@ fn source_headless_shell_owner_configures_shm_and_delivers_frame_callback() {
         )),
         secure_settings: &dir.join("services.conf"),
         compositor_settings: &dir.join("compositor.conf"),
+        keyboard_settings: &dir.join("compositor.conf"),
         shell_settings: &dir.join("shell.conf"),
         appearance_bus: None,
         dependency_bindir: &dir,
