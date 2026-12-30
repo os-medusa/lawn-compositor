@@ -16,6 +16,7 @@ use lawn_compositor::{
     scene::{
         node::Node,
         node_behavior::ColorNode,
+        window_animation::WindowAnimation,
         window_visual_node::{
             WindowVisualMode, WindowVisualNode, WindowVisualState, client_body_snap,
             paint_shape_outline,
@@ -265,6 +266,77 @@ fn dim_fade_retargets_from_latest_output_sample_without_changing_older_output_pi
     draw("fast", 2010., 0.4);
     draw("fast", 2210., 0.);
 }
+#[test]
+fn capture_dim_is_read_only_when_window_uses_retained_snapshot() {
+    let size = Size::new(100, 100);
+    let mut f = Frame::new(size);
+    let window = WindowAnimation::create(None);
+    window.set_geometry(Rect::from(size));
+    let visual = WindowVisualNode::create();
+    let mut visual_state = WindowVisualState {
+        shape: RoundedShape {
+            bounds: RectF::from(Rect::from(size)),
+            ..Default::default()
+        },
+        dim_opacity: 0.4,
+        ..Default::default()
+    };
+    WindowVisualNode::set_state(&visual, visual_state.clone());
+    let body = ColorNode::create(WHITE, "snapshot body");
+    body.set_geometry(Rect::from(size));
+    visual.add_child(body).unwrap();
+    let visual = window.add_child(visual).unwrap();
+    WindowAnimation::finish(&window);
+
+    // A plain colored body deliberately doesn't qualify for the window's
+    // opaque-surface shortcut; this exercises the actual retained GL image.
+    let draw = |f: &mut Frame, time: f64, dim: f32| {
+        f.renderer.state_mut().frame_time = time;
+        f.renderer.clear(RED);
+        window.render(&mut f.renderer);
+        let expected = (255. * (1. - dim)).round() as i32;
+        assert!(
+            f.rgba(50, 50)[..3]
+                .iter()
+                .all(|&v| (i32::from(v) - expected).abs() <= 1),
+            "display {time} ms, expected {expected}"
+        );
+    };
+    let capture = |f: &mut Frame, time: f64, dim: f32| {
+        f.renderer.state_mut().frame_time = time;
+        let revision = visual.with(|n| n.revision()).unwrap();
+        let image = f.renderer.capture_frame(|r| window.render(r));
+        let pixel = image.pixel(50, 50);
+        let expected = (255. * (1. - dim)).round() as i32;
+        assert!(
+            [0, 8, 16]
+                .into_iter()
+                .all(|shift| (((pixel >> shift) & 255) as i32 - expected).abs() <= 1),
+            "capture {time} ms: {pixel:08x}, expected {expected}"
+        );
+        assert_eq!(visual.with(|n| n.revision()).unwrap(), revision);
+    };
+
+    draw(&mut f, 1000., 0.);
+    draw(&mut f, 1150., 0.3);
+    capture(&mut f, 1300., 0.4);
+    capture(&mut f, 1100., 0.2);
+    capture(&mut f, -1., 0.4);
+    draw(&mut f, 1160., 0.32);
+
+    // Retarget from the latest normal draw, never the capture's future value.
+    visual_state.dim_opacity = 0.;
+    visual.with(|n| WindowVisualNode::set_state(n, visual_state));
+    capture(&mut f, 1700., 0.32); // pending fade: capture does not start it
+    capture(&mut f, -1., 0.);
+    draw(&mut f, 1170., 0.32);
+    draw(&mut f, 1270., 0.16);
+    draw(&mut f, 1370., 0.);
+    assert_eq!(visual.with(|n| n.paints_subtree()), Some(false));
+    capture(&mut f, 1400., 0.);
+    draw(&mut f, 1410., 0.);
+}
+
 #[test]
 fn source_outline_blends_once_with_client_color_at_five_scales() {
     let mut f = Frame::new(Size::new(900, 650));

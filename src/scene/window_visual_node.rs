@@ -212,6 +212,28 @@ impl WindowVisualNode {
     pub fn state(&self) -> WindowVisualState {
         self.state.borrow().clone()
     }
+    pub(super) fn dim_is_animating(&self) -> bool {
+        self.dim_fading.get()
+    }
+
+    /// Evaluating an opacity does not establish the fade's start, replace
+    /// the latest normal output sample, or consume its terminal state.
+    fn sample_dim(&self, time: f64, target: f32) -> (f32, bool) {
+        if !self.dim_fading.get() {
+            return (self.dim_presented.get(), true);
+        }
+        if time < 0. {
+            return (target, true);
+        }
+        let from = self.dim_from.get();
+        let start = self.dim_started.get();
+        if start < 0. {
+            return (from, false);
+        }
+        let progress = ((time - start) / DIM_DURATION_MS).clamp(0., 1.);
+        (from + (target - from) * progress as f32, progress >= 1.)
+    }
+
     fn presented_dim(
         &self,
         node: &NodeView,
@@ -219,6 +241,9 @@ impl WindowVisualNode {
         state: &WindowVisualState,
     ) -> f32 {
         let time = renderer.state().frame_time;
+        if renderer.state().capturing {
+            return self.sample_dim(time, state.dim_opacity).0;
+        }
         if !self.dim_fading.get() {
             if time > self.dim_presented_at.get() {
                 self.dim_presented_at.set(time);
@@ -239,15 +264,14 @@ impl WindowVisualNode {
             }
             self.dim_started.set(time);
         }
-        let progress = ((time - self.dim_started.get()) / DIM_DURATION_MS).clamp(0., 1.);
-        let dim = self.dim_from.get() + (state.dim_opacity - self.dim_from.get()) * progress as f32;
+        let (dim, terminal) = self.sample_dim(time, state.dim_opacity);
         // Each output paints its own sample, but retargeting must use the
         // newest progress even if an older slot is drawn afterwards.
         if time >= self.dim_presented_at.get() {
             self.dim_presented_at.set(time);
             self.dim_presented.set(dim);
         }
-        if progress >= 1. {
+        if terminal {
             self.dim_fading.set(false);
         } else {
             node.notify_changed();

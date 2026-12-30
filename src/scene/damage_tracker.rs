@@ -7,6 +7,7 @@ use super::{
     node::{DamageId, Node, NodeView},
     node_behavior::ColorNode,
     surface_node::{SurfaceNode, SurfaceTexture},
+    window_visual_node::WindowVisualNode,
 };
 use crate::render::{
     damage::{
@@ -37,6 +38,7 @@ struct Entry {
     revision: u64,
     content_revision: u64,
     content_glass_revision: u64,
+    live_dim_snapshot: bool,
 }
 struct Blur {
     sampled: Rect,
@@ -562,6 +564,7 @@ impl DamageTracker {
             can_skip: &can_skip,
             tracker: self,
             root: root.damage_id(),
+            track_snapshot_dim: !scene_output,
             viewport,
             scene_output,
             projection,
@@ -597,6 +600,7 @@ struct Collector<'a> {
     can_skip: &'a dyn Fn() -> bool,
     tracker: &'a DamageTracker,
     root: DamageId,
+    track_snapshot_dim: bool,
     viewport: Rect,
     scene_output: bool,
     projection: Option<BackdropProjection>,
@@ -709,11 +713,24 @@ impl Collector<'_> {
             content_glass_revision: surface
                 .as_ref()
                 .map_or(0, |surface| surface.content_glass_revision()),
+            live_dim_snapshot: self.track_snapshot_dim
+                && node
+                    .behavior::<WindowVisualNode>()
+                    .is_some_and(|visual| visual.dim_is_animating()),
         };
         let previous = self.tracker.history.get(&node.damage_id()).copied();
+        // A retained intermediate has no authoritative output sample. Until
+        // a normal draw settles the dim, never reuse it after a read-only
+        // capture at a different clock slot. Also repair any intermediate
+        // whose last draw preceded that terminal slot.
         let changed = ancestor_changed
-            || previous
-                .is_none_or(|old| old.bounds != current.bounds || old.revision != current.revision);
+            || current.live_dim_snapshot
+            || previous.is_none_or(|old| {
+                old.bounds != current.bounds
+                    || old.revision != current.revision
+                    || (self.track_snapshot_dim
+                        && old.live_dim_snapshot != current.live_dim_snapshot)
+            });
         let mut damage = Region::default();
         if changed {
             damage += Region::from(current.bounds);
