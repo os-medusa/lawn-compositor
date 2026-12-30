@@ -494,3 +494,87 @@ fn source_observer_removal_during_focus_skips_later_registration() {
     f.focus(Some(a), false);
     assert_eq!(later.0.get(), 0);
 }
+
+struct RedirectOnce {
+    replacement: SurfaceId,
+    armed: Cell<bool>,
+    return_to_gained: bool,
+}
+impl SeatObserver for RedirectOnce {
+    fn on_surface_focused(
+        &self,
+        seat: &Seat,
+        tree: &mut SurfaceHierarchy,
+        gained: Option<SurfaceId>,
+        _: Option<SurfaceId>,
+    ) {
+        if self.armed.replace(false) {
+            seat.set_focused_surface(tree, Some(self.replacement), false);
+            if self.return_to_gained {
+                seat.set_focused_surface(tree, gained, false);
+            }
+        }
+    }
+}
+#[test]
+fn nested_focus_change_is_final_for_later_keyboards() {
+    for destroy_focused_surface in [false, true] {
+        let mut f = Fixture::new();
+        let former = f.surface();
+        let replacement = f.surface();
+        if destroy_focused_surface {
+            f.focus(Some(former), false);
+        }
+        let redirect: Rc<dyn SeatObserver> = Rc::new(RedirectOnce {
+            armed: Cell::new(true),
+            return_to_gained: false,
+            replacement,
+        });
+        f.seat.add_observer(&redirect);
+        let (_former_keyboard, old) = f.keyboard(Some(vec![former]));
+        let (replacement_keyboard, new) = f.keyboard(Some(vec![replacement]));
+        if destroy_focused_surface {
+            f.tree.borrow_mut().destroy_surface(former);
+        } else {
+            f.focus(Some(former), false);
+        }
+        assert_eq!(f.seat.focused_surface(), Some(replacement));
+        assert_eq!(replacement_keyboard.focused_surface(), Some(replacement));
+        f.seat.on_key(1, ev::KEY_A, true);
+        assert!(old.only_keys().is_empty());
+        assert_eq!(new.only_keys(), [key(1, ev::KEY_A, true)]);
+    }
+}
+
+#[test]
+fn returning_to_the_original_target_does_not_replay_the_old_focus_change() {
+    struct Changes(RefCell<Vec<(Option<SurfaceId>, Option<SurfaceId>)>>);
+    impl SeatObserver for Changes {
+        fn on_surface_focused(
+            &self,
+            _: &Seat,
+            _: &mut SurfaceHierarchy,
+            gained: Option<SurfaceId>,
+            lost: Option<SurfaceId>,
+        ) {
+            self.0.borrow_mut().push((gained, lost));
+        }
+    }
+    let mut f = Fixture::new();
+    let a = f.surface();
+    let b = f.surface();
+    let redirect: Rc<dyn SeatObserver> = Rc::new(RedirectOnce {
+        replacement: b,
+        armed: Cell::new(true),
+        return_to_gained: true,
+    });
+    f.seat.add_observer(&redirect);
+    let changes = Rc::new(Changes(RefCell::default()));
+    let observer: Rc<dyn SeatObserver> = changes.clone();
+    f.seat.add_observer(&observer);
+    f.focus(Some(a), false);
+    assert_eq!(
+        *changes.0.borrow(),
+        [(Some(b), Some(a)), (Some(a), Some(b))]
+    );
+}

@@ -93,6 +93,7 @@ pub struct Seat {
     cursor_hidden_by_touch: Cell<bool>,
     session_gate: RefCell<Option<Rc<dyn SessionGate>>>,
     focused_surface: Cell<Option<SurfaceId>>,
+    focus_change: Cell<u64>,
     focus_borrowed: Cell<bool>,
     surface_observers: RefCell<BTreeMap<SurfaceId, ObserverId>>,
     pointer_grab_surface: Cell<Option<SurfaceId>>,
@@ -153,6 +154,7 @@ impl Seat {
                 cursor_hidden_by_touch: Cell::new(false),
                 session_gate: RefCell::default(),
                 focused_surface: Cell::new(None),
+                focus_change: Cell::new(0),
                 focus_borrowed: Cell::new(false),
                 surface_observers: RefCell::default(),
                 pointer_grab_surface: Cell::new(None),
@@ -436,7 +438,19 @@ impl Seat {
             self.observe_surface(tree, surface);
         }
         self.maybe_remove_surface_observer(tree, lost);
-        self.notify_observers(|o| o.on_surface_focused(self, tree, surface, lost));
+        // An observer can synchronously redirect focus, even back to the
+        // same surface. Only the latest transition may notify later observers.
+        let change = self
+            .focus_change
+            .get()
+            .checked_add(1)
+            .expect("focus change exhausted");
+        self.focus_change.set(change);
+        self.notify_observers(|o| {
+            if self.focus_change.get() == change && !self.was_shutdown() {
+                o.on_surface_focused(self, tree, surface, lost);
+            }
+        });
         self.shortcuts_inhibition.update(tree, self);
         self.pointer_constraints.update(tree, self);
     }
@@ -1265,11 +1279,7 @@ impl SurfaceObserver for Seat {
         if self.focused_surface.get() != Some(surface) {
             return;
         }
-        self.focused_surface.set(None);
-        self.focus_borrowed.set(false);
-        self.notify_observers(|o| o.on_surface_focused(self, tree, None, Some(surface)));
-        self.shortcuts_inhibition.update(tree, self);
-        self.pointer_constraints.update(tree, self);
+        self.set_focused_surface(tree, None, false);
     }
 }
 impl PointerConstraintSeat for Seat {
