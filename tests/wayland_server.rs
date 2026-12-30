@@ -462,6 +462,52 @@ fn original_listener_accepts_actual_named_socket_on_loop_and_direct_dispatch() {
 }
 
 #[test]
+#[ignore = "requires filesystem UNIX socket bind, unavailable in restricted cloud"]
+fn supervised_listener_survives_worker_shutdown_and_accepts_next_generation() {
+    use std::os::{
+        fd::AsFd,
+        unix::{fs::MetadataExt, net::UnixListener},
+    };
+    use wayland_server::ListeningSocket;
+    let dir = TempDir::new();
+    let path = dir.0.join("lawn-restart");
+    let owner = ListeningSocket::bind_absolute(path.clone()).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    for _ in 0..2 {
+        // The client may connect before the next generation starts.
+        let (peer, ready, close) = empty_registry(UnixStream::connect(&path).unwrap());
+        let server = Server::new(()).unwrap();
+        let inherited = UnixListener::from(owner.as_fd().try_clone_to_owned().unwrap());
+        server
+            .add_inherited_socket("lawn-restart", inherited)
+            .unwrap();
+        let result = Cell::new(None);
+        until(
+            || {
+                if let Ok(n) = ready.try_recv() {
+                    result.set(Some(n));
+                }
+                result.get().is_some()
+            },
+            || {
+                server.dispatch(Duration::ZERO).unwrap();
+                server.flush().unwrap();
+            },
+        );
+        assert_eq!(result.get(), Some(0));
+        assert_eq!(server.tracked_client_count(), 1);
+        server.shutdown().unwrap();
+        close.send(()).unwrap();
+        peer.join().unwrap();
+        drop(server);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert!(path.with_extension("lock").exists());
+    }
+    drop(owner);
+    assert!(!path.exists());
+    assert!(!path.with_extension("lock").exists());
+}
+#[test]
 fn source_output_buffer_preserves_burst_and_write_readiness_after_slow_client() {
     let server = Server::new(ProtocolState::default()).unwrap();
     server

@@ -13,6 +13,7 @@ use lawn_compositor::{
         preferences::preferences_file,
         runtime::RuntimeBuilder,
         session_runtime::RuntimeDependencies,
+        session_supervision::{self, SESSION_SOCKET},
     },
     display::display_preferences::DisplayPreferences,
     input::input_method_settings::InputMethodSettings,
@@ -22,7 +23,10 @@ use lawn_toolkit::base::{i18n, locale::Locale, uuid::Uuid};
 use std::{
     fs::File,
     io::{self, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
@@ -101,12 +105,49 @@ fn notify_ready(ready: Option<File>) -> io::Result<()> {
     }
     Ok(())
 }
+#[allow(unsafe_code)]
+fn adopt_wayland_listener(options: &CompositorOptions) -> io::Result<Option<UnixListener>> {
+    if options.wayland_fd < 3 {
+        return Ok(None);
+    }
+    // Ownership is transferred exactly once by the launcher; the parser
+    // already validated the open fd, exclusivity from ready, and CLOEXEC.
+    let listener = unsafe { UnixListener::from_raw_fd(options.wayland_fd) };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .ok_or(io::ErrorKind::NotFound)?;
+    session_supervision::validate_runtime_dir(&runtime, rustix::process::getuid().as_raw())?;
+    if options.socket_name != SESSION_SOCKET {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    session_supervision::validate_listener(&listener, &runtime.join(SESSION_SOCKET))?;
+    Ok(Some(listener))
+}
+fn replace() -> io::Result<i32> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .ok_or(io::ErrorKind::NotFound)?;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| {
+        display != SESSION_SOCKET && Path::new(&display) != runtime.join(SESSION_SOCKET)
+    }) {
+        return Err(io::Error::other(
+            "--replace must target the supervised Lawn session",
+        ));
+    }
+    session_supervision::request_replace(&runtime)?;
+    println!("Lawn compositor restart requested");
+    Ok(0)
+}
 fn run() -> io::Result<i32> {
     initialize_process();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--replace") && args.len() == 2 {
+        return replace();
+    }
     let options = CompositorOptions::parse(&args, true)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid compositor options"))?;
     let ready = adopt_ready_fd(options.ready_fd);
+    let listener = adopt_wayland_listener(&options)?;
     // Unsupported renderer requests fail before bus/session/device ownership
     // or the Wayland listener, and the inherited ready fd is simply closed.
     options.validate_renderer()?;
@@ -149,6 +190,9 @@ fn run() -> io::Result<i32> {
         })
         .build()?,
     );
+    if let Some(listener) = listener {
+        shell.wayland.set_inherited_listener(listener)?;
+    }
     shell.listen_and_start()?;
     let mut watch = None;
     if let Some(fd) = signal {

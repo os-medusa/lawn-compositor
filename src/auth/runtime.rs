@@ -315,7 +315,8 @@ impl AuthRuntime {
         login_started: Option<Rc<dyn Fn()>>,
     ) -> io::Result<Rc<Self>> {
         if (mode == Mode::Login && session.state() != SessionState::Login)
-            || (mode == Mode::Lock && session.state() != SessionState::Active)
+            || (mode == Mode::Lock
+                && !matches!(session.state(), SessionState::Active | SessionState::Locked))
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -936,6 +937,10 @@ impl SessionObserver for AuthRuntime {
             SessionState::Locked if self.mode == Mode::Lock => {
                 if let Some(c) = self.controller() {
                     c.start();
+                } else {
+                    // Recovery starts blocked before a lock owner exists.
+                    // Create a fresh conversation; no prior proof survives.
+                    self.begin_cycle();
                 }
                 self.dirty();
             }
@@ -1445,16 +1450,19 @@ mod tests {
     }
     impl Fixture {
         pub(super) fn new(mode: Mode) -> Self {
-            let main = MainLoop::new().unwrap();
-            let scene = Scene::default();
-            let root = scene.root().add_child(Node::new("secure")).unwrap();
-            let secure =
-                SecureContainer::with_settings(root, main.event_loop(), "/dev/null".into());
             let initial = if mode == Mode::Login {
                 SessionState::Login
             } else {
                 SessionState::Active
             };
+            Self::with_initial(mode, initial)
+        }
+        fn with_initial(mode: Mode, initial: SessionState) -> Self {
+            let main = MainLoop::new().unwrap();
+            let scene = Scene::default();
+            let root = scene.root().add_child(Node::new("secure")).unwrap();
+            let secure =
+                SecureContainer::with_settings(root, main.event_loop(), "/dev/null".into());
             let session = SessionController::new(Some(secure), None, initial);
             session.set_lock_available(false);
             session.set_outputs(vec![SecureOutput {
@@ -1509,6 +1517,19 @@ mod tests {
         fn acknowledge_shield(&self) {
             self.session.notify_frame_presented();
         }
+    }
+    #[test]
+    fn recovered_lock_creates_fresh_auth_cycle_without_visible_proof() {
+        let f = Fixture::with_initial(Mode::Lock, SessionState::Locked);
+        assert_eq!(f.session.state(), SessionState::Locked);
+        assert!(f.session.is_blocked());
+        assert!(!f.session.auth_ui_presented());
+        assert!(f.session.lock_available());
+        assert_eq!(f.backends.borrow().len(), 1);
+        f.enter();
+        assert_eq!(f.backends.borrow()[0].attempted.get(), 0);
+        assert!(!f.session.request_unlock());
+        assert_eq!(f.session.state(), SessionState::Locked);
     }
     #[test]
     fn secure_owner_only_accepts_current_backend_after_shield_and_never_raw_unlock() {

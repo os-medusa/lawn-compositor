@@ -191,6 +191,8 @@ impl SessionRuntime {
             Some(teardown.clone()),
             if d.options.login {
                 SessionState::Login
+            } else if d.options.recovery {
+                SessionState::Locked
             } else {
                 SessionState::Active
             },
@@ -426,10 +428,10 @@ impl SessionRuntime {
         input_available: bool,
         boost: Option<&Rc<crate::backend::drm::amdgpu_boost::AmdgpuBoost>>,
     ) -> io::Result<()> {
-        if self.options.login && !input_available {
+        if (self.options.login || self.options.recovery) && !input_available {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "Native login requires a working input backend",
+                "Secure startup requires a working input backend",
             ));
         }
         let auth = if !input_available {
@@ -454,6 +456,7 @@ impl SessionRuntime {
                 &self.seat,
             ) {
                 Ok(auth) => Some(auth),
+                Err(error) if self.options.recovery => return Err(error),
                 Err(error) => {
                     super::logging::cf_wayland().log(super::logging::LogLevel::Warning, |l| {
                         l.append(&format!("Trusted lock owner unavailable: {error}"));

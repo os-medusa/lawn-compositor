@@ -25,7 +25,7 @@ use std::{
     net::Shutdown,
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::net::UnixStream,
+        unix::net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -37,6 +37,24 @@ use wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
 };
 
+/// Only the named listener owns filesystem cleanup. A session generation
+/// owns merely a duplicate of the supervisor's open listening descriptor.
+enum ServerListener {
+    Named(ListeningSocket),
+    Inherited(UnixListener),
+}
+impl ServerListener {
+    fn accept(&self) -> io::Result<Option<UnixStream>> {
+        match self {
+            Self::Named(socket) => socket.accept(),
+            Self::Inherited(socket) => match socket.accept() {
+                Ok((stream, _)) => Ok(Some(stream)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
 struct LoopHook {
     event_loop: Weak<EventLoop>,
     watch: u64,
@@ -87,7 +105,7 @@ pub struct Server<S: 'static> {
     state: RefCell<S>,
     display_handle: DisplayHandle,
     epoll: std::os::fd::OwnedFd,
-    sockets: RefCell<Vec<ListeningSocket>>,
+    sockets: RefCell<Vec<ServerListener>>,
     socket_name: RefCell<String>,
     hook: RefCell<Option<LoopHook>>,
     settings: RefCell<HashMap<ClientId, ClientSettings>>,
@@ -205,8 +223,32 @@ impl<S: 'static> Server<S> {
             epoll::EventData::new_u64(1),
             epoll::EventFlags::IN,
         )?;
-        self.sockets.borrow_mut().push(socket);
+        self.sockets
+            .borrow_mut()
+            .push(ServerListener::Named(socket));
         *self.socket_name.borrow_mut() = name;
+        Ok(())
+    }
+    /// Adopt an already-bound, nonblocking listener without unlinking its
+    /// address. Both paths feed the same display and client tracker.
+    pub fn add_inherited_socket(&self, name: &str, socket: UnixListener) -> io::Result<()> {
+        if self.closed.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if name.is_empty() || self.hook.borrow().is_some() || !self.sockets.borrow().is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        socket.set_nonblocking(true)?;
+        epoll::add(
+            &self.epoll,
+            &socket,
+            epoll::EventData::new_u64(1),
+            epoll::EventFlags::IN,
+        )?;
+        self.sockets
+            .borrow_mut()
+            .push(ServerListener::Inherited(socket));
+        *self.socket_name.borrow_mut() = name.to_owned();
         Ok(())
     }
     pub fn start(self: &Rc<Self>) -> io::Result<()> {

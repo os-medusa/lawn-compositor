@@ -32,6 +32,9 @@ pub struct CompositorOptions {
     pub shell_control_socket: String,
     pub login: bool,
     pub ready_fd: i32,
+    /// Session-owned listening descriptor; never used by direct startup.
+    pub wayland_fd: i32,
+    pub recovery: bool,
     pub clipboard_clients: Vec<String>,
     pub capture_clients: Vec<String>,
     pub computer_control_clients: Vec<String>,
@@ -58,6 +61,19 @@ impl CompositorOptions {
             parser.add_option(CommandLineOption::new([name], description, value, default))
         };
         add("socket", "Wayland socket name to listen on.", "name", "");
+        add(
+            "replace",
+            "Restart the running supervised session compositor.",
+            "",
+            "",
+        );
+        add(
+            "wayland-fd",
+            "Inherited session Wayland listening descriptor.",
+            "fd",
+            "",
+        );
+        add("recovery", "Start a replacement generation locked.", "", "");
         add(
             "drm-device",
             "DRM device to drive, e.g. /dev/dri/card0.",
@@ -230,6 +246,25 @@ impl CompositorOptions {
             };
             ready_fd = fd;
         }
+        if parser.is_set("replace") {
+            return invalid("--replace must be used alone");
+        }
+        let mut wayland_fd = -1;
+        if parser.is_set("wayland-fd") {
+            let Some(fd) = to_number::<i32>(parser.value("wayland-fd"), 10)
+                .filter(|fd| *fd >= 3 && *fd != ready_fd && set_ready_fd_cloexec(*fd))
+            else {
+                return invalid("Invalid inherited Wayland listener");
+            };
+            if parser.value("socket").is_empty() || parser.is_set("login") || ready_fd < 3 {
+                return invalid("--wayland-fd requires a named supervised desktop and ready fd");
+            }
+            wayland_fd = fd;
+        }
+        let recovery = parser.is_set("recovery");
+        if recovery && (wayland_fd < 3 || parser.is_set("no-drm")) {
+            return invalid("--recovery requires a supervised native desktop");
+        }
         let no_drm = parser.is_set("no-drm");
         let renderer = match parser.value("renderer") {
             "gles" => RendererBackend::Gles,
@@ -272,6 +307,8 @@ impl CompositorOptions {
             shell_control_socket: value("shell-control-socket"),
             login: is_set("login"),
             ready_fd,
+            wayland_fd,
+            recovery,
             clipboard_clients: values("clipboard-client"),
             capture_clients: values("capture-client"),
             computer_control_clients: values("computer-control-client"),

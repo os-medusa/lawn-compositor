@@ -21,7 +21,7 @@ use crate::{
     wm::window_manager::WindowManager,
 };
 use lawn_toolkit::base::{event_loop::EventLoop, geometry::Rect};
-use std::{io, path::Path, rc::Rc, sync::Arc};
+use std::{cell::RefCell, io, os::unix::net::UnixListener, path::Path, rc::Rc, sync::Arc};
 
 pub struct WaylandDependencies<'a> {
     pub options: &'a CompositorOptions,
@@ -45,6 +45,7 @@ pub struct WaylandInitialization {
     pub security: Arc<ExecutableSecurityDelegate>,
     event_loop: Rc<EventLoop>,
     socket_name: String,
+    inherited_listener: RefCell<Option<UnixListener>>,
 }
 impl WaylandInitialization {
     /// Construct the original already-ported global groups on one server.
@@ -98,12 +99,27 @@ impl WaylandInitialization {
             security,
             event_loop: d.event_loop.clone(),
             socket_name: d.options.socket_name.clone(),
+            inherited_listener: RefCell::new(None),
         })
+    }
+    /// The actual listener is installed only after the normal startup gates.
+    pub fn set_inherited_listener(&self, listener: UnixListener) -> io::Result<()> {
+        let mut pending = self.inherited_listener.borrow_mut();
+        if pending.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        *pending = Some(listener);
+        Ok(())
     }
     /// Original Server::addSocket and start. The caller is responsible for
     /// any still-unported global groups and readiness publication.
     pub fn listen_and_start(&self) -> io::Result<()> {
-        self.server.add_socket(&self.socket_name)?;
+        if let Some(listener) = self.inherited_listener.borrow_mut().take() {
+            self.server
+                .add_inherited_socket(&self.socket_name, listener)?;
+        } else {
+            self.server.add_socket(&self.socket_name)?;
+        }
         self.server.start_on(&self.event_loop)
     }
     pub fn shutdown(&self) -> io::Result<()> {

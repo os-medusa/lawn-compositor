@@ -124,7 +124,22 @@ impl ServerProcess {
         // operations, reads its inherited descriptor numbers, and returns to
         // std's execve trampoline. No fd is altered in the parent.
         unsafe {
+            let parent = libc::getpid();
             cmd.pre_exec(move || {
+                // This X server belongs to this compositor generation, not
+                // to the persistent session. A fatal worker exit must not
+                // leave it holding its private sockets and authority.
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                    || libc::getppid() != parent
+                {
+                    libc::_exit(127);
+                }
                 if libc::syscall(
                     libc::SYS_close_range,
                     3u32,

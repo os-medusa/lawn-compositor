@@ -32,3 +32,5 @@ pub mod wallpaper_runtime;
 
 mod external_shell;
 pub mod session_services_runtime;
+
+pub mod session_supervision;

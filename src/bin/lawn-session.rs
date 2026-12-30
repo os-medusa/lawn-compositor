@@ -4,9 +4,14 @@
 //! to headless or acquires privilege. A ready-fd handshake precedes publishing
 //! the Wayland activation environment to the session's own D-Bus.
 use lawn_compositor::{
-    display::vrr_output_selection::VrrOutputSelection, xwayland::runtime_directory::PREFIX,
+    core::session_supervision::{
+        REPLACE_SOCKET, ReplaceListener, SESSION_SOCKET, validate_runtime_dir,
+    },
+    display::vrr_output_selection::VrrOutputSelection,
+    xwayland::runtime_directory::PREFIX,
 };
 use lawn_toolkit::base::json::Value;
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
@@ -19,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
-const SOCKET: &str = "lawn-0";
+const SOCKET: &str = SESSION_SOCKET;
+const RESTART_LIMIT: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const RESTART_DELAY: Duration = Duration::from_millis(500);
 const XWAYLAND_READY_FILE: &str = "lawn-xwayland.json";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -248,6 +256,7 @@ fn session_environment(
         ("DESKTOP_SESSION", "lawn".into()),
         ("XDG_CURRENT_DESKTOP", DESKTOP.into()),
         ("WAYLAND_DISPLAY", SOCKET.into()),
+        ("QT_WAYLAND_RECONNECT", "1".into()),
         ("PATH", path),
         ("XDG_DATA_DIRS", data),
     ])
@@ -267,16 +276,8 @@ fn configure_child(child: &mut Command, variables: &[(&'static str, OsString)]) 
     }
 }
 fn runtime_dir(path: &Path, uid: u32) -> io::Result<()> {
-    if !path.is_absolute() {
-        return Err(io::Error::other("XDG_RUNTIME_DIR must be absolute"));
-    }
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
-        return Err(io::Error::other(
-            "XDG_RUNTIME_DIR must be a private 0700 directory owned by this user",
-        ));
-    }
-    for name in [SOCKET, "lawn-0.lock", XWAYLAND_READY_FILE] {
+    validate_runtime_dir(path, uid)?;
+    for name in [SOCKET, "lawn-0.lock", XWAYLAND_READY_FILE, REPLACE_SOCKET] {
         match fs::symlink_metadata(path.join(name)) {
             Ok(_) => {
                 return Err(io::Error::other(
@@ -368,6 +369,7 @@ fn activation_command(
     }
     command.args([
         "WAYLAND_DISPLAY",
+        "QT_WAYLAND_RECONNECT",
         "XDG_CURRENT_DESKTOP",
         "XDG_SESSION_TYPE",
         "XDG_SESSION_DESKTOP",
@@ -401,6 +403,38 @@ mod supervisor {
     use super::*;
     use std::mem::MaybeUninit;
 
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum GenerationExit {
+        Logout(ExitStatus),
+        Replace,
+        Crash(ExitStatus),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum StopIntent {
+        Running,
+        Replace(Instant),
+        Logout(Instant),
+    }
+    impl StopIntent {
+        fn deadline(self) -> Option<Instant> {
+            match self {
+                Self::Running => None,
+                Self::Replace(deadline) | Self::Logout(deadline) => Some(deadline),
+            }
+        }
+        pub(super) fn logout(self, now: Instant) -> Self {
+            Self::Logout(self.deadline().unwrap_or(now + Duration::from_secs(10)))
+        }
+        pub(super) fn outcome(self, status: ExitStatus) -> GenerationExit {
+            match self {
+                Self::Replace(_) => GenerationExit::Replace,
+                Self::Logout(_) => GenerationExit::Logout(status),
+                Self::Running if status.success() => GenerationExit::Logout(status),
+                Self::Running => GenerationExit::Crash(status),
+            }
+        }
+    }
     pub(super) struct Signals {
         fd: OwnedFd,
         old: libc::sigset_t,
@@ -436,7 +470,8 @@ mod supervisor {
                 })
             }
         }
-        pub(super) fn watch_child(&self, command: &mut Command, ready: Option<i32>) {
+        pub(super) fn watch_child(&self, command: &mut Command, descriptors: &[i32]) {
+            let inherited = descriptors.to_vec();
             let parent = unsafe { libc::getpid() };
             let old = self.old;
             // SAFETY: pre_exec only uses async-signal-safe Linux syscalls
@@ -455,16 +490,37 @@ mod supervisor {
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    if let Some(fd) = ready
-                        && libc::fcntl(fd, libc::F_SETFD, 0) == -1
+                    // Match the other native process owners: inherited DM
+                    // descriptors cannot leak into a worker or bus helper.
+                    if libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
                     {
                         return Err(io::Error::last_os_error());
+                    }
+                    for &fd in &inherited {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
                     }
                     Ok(())
                 });
             }
         }
         fn wait_poll(&self, ready: Option<i32>) -> io::Result<(bool, Option<i32>)> {
+            self.wait_event(ready, None, 100)
+        }
+        // During the steady state, the pidfd replaces periodic child
+        // polling. Startup and activation retain their existing deadlines.
+        pub(super) fn wait_event(
+            &self,
+            ready: Option<i32>,
+            child: Option<i32>,
+            timeout_ms: i32,
+        ) -> io::Result<(bool, Option<i32>)> {
             let mut fds = [
                 libc::pollfd {
                     fd: self.fd.as_raw_fd(),
@@ -476,9 +532,16 @@ mod supervisor {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: child.unwrap_or(-1),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            // SAFETY: fds has exactly two valid writable records for poll.
-            let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            // SAFETY: fds contains three writable poll records. Negative
+            // optional descriptors are ignored by poll.
+            let result =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
             if result < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -515,7 +578,12 @@ mod supervisor {
                 libc::kill(child.id() as i32, signal);
             }
         }
-        pub(super) fn ready(&self, child: &mut Child, pipe: OwnedFd) -> io::Result<()> {
+        pub(super) fn ready(
+            &self,
+            child: &mut Child,
+            pipe: OwnedFd,
+            control: &ReplaceListener,
+        ) -> io::Result<()> {
             let deadline = Instant::now() + READY_TIMEOUT;
             let mut pipe = fs::File::from(pipe);
             loop {
@@ -531,13 +599,13 @@ mod supervisor {
                     ));
                 }
                 let (pipe_ready, signal) = self.wait_poll(Some(pipe.as_raw_fd()))?;
-                if let Some(signal) = signal {
-                    Self::send(child, signal);
+                if signal.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "session cancelled before readiness",
                     ));
                 }
+                control.accept(false)?;
                 if pipe_ready {
                     let mut byte = [0; 2];
                     if pipe.read(&mut byte)? != 1 || byte[0] != b'R' {
@@ -554,6 +622,7 @@ mod supervisor {
             variables: &[(&'static str, OsString)],
             runtime: &Path,
             compositor: &mut Child,
+            control: &ReplaceListener,
         ) -> io::Result<()> {
             let x11 = match xwayland_endpoint(runtime, uid()) {
                 Ok(endpoint) => endpoint,
@@ -565,10 +634,19 @@ mod supervisor {
                 }
             };
             let mut command = activation_command(variables, runtime, x11.as_ref());
-            self.watch_child(&mut command, None);
+            self.watch_child(&mut command, &[]);
             let mut update = command.spawn()?;
             let deadline = Instant::now() + ACTIVATION_TIMEOUT;
             let result = loop {
+                match compositor.try_wait() {
+                    Ok(Some(status)) => {
+                        break Err(io::Error::other(format!(
+                            "compositor exited during activation: {status}"
+                        )));
+                    }
+                    Err(error) => break Err(error),
+                    Ok(None) => {}
+                }
                 let wait = match update.try_wait() {
                     Ok(wait) => wait,
                     Err(error) => break Err(error),
@@ -591,12 +669,14 @@ mod supervisor {
                     Ok(event) => event,
                     Err(error) => break Err(error),
                 };
-                if let (_, Some(signal)) = event {
-                    Self::send(compositor, signal);
+                if let (_, Some(_)) = event {
                     break Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "session cancelled during activation",
                     ));
+                }
+                if let Err(error) = control.accept(false) {
+                    break Err(error);
                 }
             };
             if !matches!(update.try_wait(), Ok(Some(_))) {
@@ -605,21 +685,93 @@ mod supervisor {
             }
             result
         }
-        pub(super) fn run_child(&self, child: &mut Child) -> io::Result<ExitStatus> {
-            let mut stopping = None;
+        pub(super) fn run_child(
+            &self,
+            child: &mut Child,
+            endpoints: &mut SessionEndpoints,
+        ) -> io::Result<GenerationExit> {
+            use rustix::process::{Pid, PidfdFlags, pidfd_open};
+            // Owned unreaped child: a pidfd cannot refer to a recycled PID.
+            let pidfd = pidfd_open(Pid::from_child(child), PidfdFlags::empty())?;
+            let mut intent = StopIntent::Running;
             loop {
+                let timeout_ms = intent.deadline().map_or(-1, |deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    // Round up to avoid polling repeatedly just before a deadline.
+                    remaining
+                        .as_millis()
+                        .saturating_add(1)
+                        .min(i32::MAX as u128) as i32
+                });
+                let (request, signal) = self.wait_event(
+                    endpoints.replace.as_ref().map(ReplaceListener::raw_fd),
+                    Some(pidfd.as_raw_fd()),
+                    timeout_ms,
+                )?;
+                // A logout wins over a pending explicit replacement, even
+                // if the old generation has already started shutting down.
+                if let Some(signal) = signal {
+                    intent = intent.logout(Instant::now());
+                    endpoints.withdraw();
+                    if child.try_wait()?.is_none() {
+                        Self::send(child, signal);
+                    }
+                }
                 if let Some(status) = child.try_wait()? {
-                    return Ok(status);
+                    return Ok(intent.outcome(status));
                 }
-                if stopping.is_some_and(|deadline| Instant::now() >= deadline) {
+                if intent
+                    .deadline()
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
                     let _ = child.kill();
-                    return child.wait();
+                    return child.wait().map(|status| intent.outcome(status));
                 }
-                if let (_, Some(signal)) = self.wait_poll(None)? {
-                    Self::send(child, signal);
-                    stopping.get_or_insert(Instant::now() + Duration::from_secs(10));
+                if request
+                    && let Some(control) = &endpoints.replace
+                    && control.accept(intent == StopIntent::Running)?
+                {
+                    Self::send(child, libc::SIGTERM);
+                    intent = StopIntent::Replace(Instant::now() + Duration::from_secs(10));
                 }
             }
+        }
+
+        /// Wait on the same signal source during backoff. No restart may
+        /// happen after the display manager has ended the session.
+        pub(super) fn backoff(&self, control: &ReplaceListener) -> io::Result<bool> {
+            let until = Instant::now() + RESTART_DELAY;
+            loop {
+                let (request, signal) = self.wait_poll(Some(control.raw_fd()))?;
+                if signal.is_some() {
+                    return Ok(false);
+                }
+                if request {
+                    control.accept(false)?;
+                }
+                if Instant::now() >= until {
+                    return Ok(true);
+                }
+            }
+        }
+
+        pub(super) fn terminate(child: &mut Child) -> io::Result<()> {
+            if child.try_wait()?.is_none() {
+                Self::send(child, libc::SIGTERM);
+                let until = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if child.try_wait()?.is_some() {
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        let _ = child.kill();
+                        child.wait()?;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Ok(())
         }
     }
     impl Drop for Signals {
@@ -644,6 +796,65 @@ mod supervisor {
     }
     pub(super) fn uid() -> u32 {
         unsafe { libc::getuid() }
+    }
+}
+
+/// Supervisor owns the listening socket (and its lock file) for the full
+/// display-manager session. Its worker owns only the inherited descriptor.
+struct SessionEndpoints {
+    wayland: wayland_server::ListeningSocket,
+    replace: Option<ReplaceListener>,
+    runtime: PathBuf,
+}
+impl SessionEndpoints {
+    fn bind(runtime: &Path) -> io::Result<Self> {
+        let wayland = wayland_server::ListeningSocket::bind_absolute(runtime.join(SOCKET))
+            .map_err(io::Error::other)?;
+        let replace = Some(ReplaceListener::bind(runtime)?);
+        Ok(Self {
+            wayland,
+            replace,
+            runtime: runtime.to_owned(),
+        })
+    }
+    /// Stop admitting new connections on real logout. Keep the lock until
+    /// the last worker is reaped; a second launcher cannot race teardown.
+    fn withdraw(&mut self) {
+        self.replace.take();
+        let _ = fs::remove_file(self.runtime.join(SOCKET));
+    }
+    fn clear_xwayland_publication(&self) -> io::Result<()> {
+        match fs::remove_file(self.runtime.join(XWAYLAND_READY_FILE)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RestartBudget(VecDeque<Instant>);
+impl RestartBudget {
+    fn record_crash(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|old| now.duration_since(*old) >= RESTART_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= RESTART_LIMIT {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
+fn configure_generation(command: &mut Command, fd: i32, recovery: bool) {
+    command.arg("--wayland-fd").arg(fd.to_string());
+    if recovery {
+        command.arg("--recovery");
     }
 }
 
@@ -688,32 +899,85 @@ fn launch(options: SessionOptions) -> io::Result<ExitCode> {
         std::env::var_os("XDG_DATA_DIRS").as_deref(),
     )?;
     let signals = supervisor::Signals::new()?;
-    let (read, write) = supervisor::ready_pipe()?;
-    let mut command = compositor_command(bin, &runtime, write.as_raw_fd(), &options);
-    configure_child(&mut command, &variables);
-    signals.watch_child(&mut command, Some(write.as_raw_fd()));
-    let mut child = command.spawn()?;
-    drop(write);
-    let result = signals
-        .ready(&mut child, read)
-        .and_then(|_| signals.publish(&variables, &runtime, &mut child))
-        .and_then(|_| signals.run_child(&mut child).map(child_exit_status));
-    if result.is_err() && child.try_wait()?.is_none() {
-        supervisor::Signals::send(&child, libc::SIGTERM);
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            if child.try_wait()?.is_some() {
-                break;
+    let mut endpoints = SessionEndpoints::bind(&runtime)?;
+    let mut recovery = false;
+    let mut budget = RestartBudget::default();
+    loop {
+        let (read, write) = supervisor::ready_pipe()?;
+        let mut command = compositor_command(bin, &runtime, write.as_raw_fd(), &options);
+        let listener_fd = endpoints.wayland.as_raw_fd();
+        configure_generation(&mut command, listener_fd, recovery);
+        configure_child(&mut command, &variables);
+        signals.watch_child(&mut command, &[write.as_raw_fd(), listener_fd]);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) if recovery => {
+                eprintln!("lawn-session: replacement exec failed: {error}");
+                if !budget.record_crash(Instant::now()) {
+                    return Err(error);
+                }
+                if !signals.backoff(endpoints.replace.as_ref().expect("live session control"))? {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                continue;
             }
-            if Instant::now() >= until {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
+            Err(error) => return Err(error),
+        };
+        drop(write);
+        let control = endpoints.replace.as_ref().expect("live session control");
+        let startup = signals
+            .ready(&mut child, read, control)
+            .and_then(|_| signals.publish(&variables, &runtime, &mut child, control));
+
+        let outcome = match startup {
+            Ok(()) => {
+                eprintln!("lawn-session: compositor ready (pid={})", child.id());
+                signals.run_child(&mut child, &mut endpoints)
             }
-            std::thread::sleep(Duration::from_millis(50));
+            Err(error) => {
+                // An initial failure belongs to the display manager.
+                // A recovery failure may retry within the same crash budget.
+                if !recovery || error.kind() == io::ErrorKind::Interrupted {
+                    endpoints.withdraw();
+                    supervisor::Signals::terminate(&mut child)?;
+                    endpoints.clear_xwayland_publication()?;
+                    return Err(error);
+                }
+                eprintln!("lawn-session: replacement startup failed: {error}");
+                supervisor::Signals::terminate(&mut child)?;
+                Ok(supervisor::GenerationExit::Crash(child.wait()?))
+            }
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                endpoints.withdraw();
+                supervisor::Signals::terminate(&mut child)?;
+                endpoints.clear_xwayland_publication()?;
+                return Err(error);
+            }
+        };
+        // The worker is reaped: never allow two generations to own DRM,
+        // authentication, or their private shell endpoints concurrently.
+        endpoints.clear_xwayland_publication()?;
+        match outcome {
+            supervisor::GenerationExit::Logout(status) => return Ok(child_exit_status(status)),
+            supervisor::GenerationExit::Replace => {
+                eprintln!("lawn-session: replacing compositor");
+            }
+            supervisor::GenerationExit::Crash(status) => {
+                if !budget.record_crash(Instant::now()) {
+                    eprintln!("lawn-session: compositor restart budget exhausted ({status})");
+                    return Ok(ExitCode::FAILURE);
+                }
+                eprintln!("lawn-session: compositor failed ({status}); recovering locked");
+            }
+        }
+        recovery = true;
+        if !signals.backoff(endpoints.replace.as_ref().expect("live session control"))? {
+            return Ok(ExitCode::SUCCESS);
         }
     }
-    result
 }
 fn main() -> ExitCode {
     match parse_launcher_args(std::env::args_os().skip(1)) {
@@ -745,6 +1009,112 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_passes_only_selected_startup_fds_to_exec() {
+        let signals = supervisor::Signals::new().unwrap();
+        let (first_read, first_write) = supervisor::ready_pipe().unwrap();
+        let (second_read, second_write) = supervisor::ready_pipe().unwrap();
+        let (_unused_read, unused_write) = supervisor::ready_pipe().unwrap();
+        let mut command = Command::new("/usr/bin/python3");
+        command.args([
+            "-c",
+            "import os,sys; a,b,c=map(int,sys.argv[1:]); os.write(a,b'R'); os.write(b,b'L'); assert not os.path.exists('/proc/self/fd/'+str(c))",
+            &first_write.as_raw_fd().to_string(),
+            &second_write.as_raw_fd().to_string(),
+            &unused_write.as_raw_fd().to_string(),
+        ]);
+        signals.watch_child(
+            &mut command,
+            &[first_write.as_raw_fd(), second_write.as_raw_fd()],
+        );
+        let mut child = command.spawn().unwrap();
+        drop(first_write);
+        drop(second_write);
+        assert!(child.wait().unwrap().success());
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        fs::File::from(first_read).read_to_end(&mut first).unwrap();
+        fs::File::from(second_read)
+            .read_to_end(&mut second)
+            .unwrap();
+        assert_eq!(first, b"R");
+        assert_eq!(second, b"L");
+    }
+
+    #[test]
+    fn supervisor_wakes_on_owned_child_pidfd() {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let signals = supervisor::Signals::new().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        let fd = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap();
+        let (_, signal) = signals
+            .wait_event(None, Some(fd.as_raw_fd()), 2_000)
+            .unwrap();
+        assert!(signal.is_none());
+        assert_eq!(
+            child.try_wait().unwrap().and_then(|status| status.code()),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn restart_budget_bounds_crash_loops_but_recovers_after_stable_time() {
+        let mut budget = RestartBudget::default();
+        let now = Instant::now();
+        for i in 0..RESTART_LIMIT {
+            assert!(budget.record_crash(now + Duration::from_secs(i as u64)));
+        }
+        assert!(!budget.record_crash(now + Duration::from_secs(10)));
+        assert!(budget.record_crash(now + RESTART_WINDOW + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn exit_intent_distinguishes_crash_replace_and_logout() {
+        use supervisor::{GenerationExit, StopIntent};
+        let ok = ExitStatus::from_raw(0);
+        let crash = ExitStatus::from_raw(libc::SIGSEGV);
+        let now = Instant::now();
+        assert_eq!(StopIntent::Running.outcome(ok), GenerationExit::Logout(ok));
+        assert_eq!(
+            StopIntent::Running.outcome(crash),
+            GenerationExit::Crash(crash)
+        );
+        let replacing = StopIntent::Replace(now + Duration::from_secs(10));
+        assert_eq!(replacing.outcome(ok), GenerationExit::Replace);
+        assert_eq!(replacing.outcome(crash), GenerationExit::Replace);
+        assert_eq!(
+            replacing.logout(now).outcome(crash),
+            GenerationExit::Logout(crash)
+        );
+    }
+
+    #[test]
+    fn replacement_generation_arguments_always_request_locked_recovery() {
+        let mut command = compositor_command(
+            Path::new("/usr/bin"),
+            Path::new("/run/user/1000"),
+            19,
+            &SessionOptions::default(),
+        );
+        configure_generation(&mut command, 21, true);
+        let args = values(&command);
+        assert_eq!(
+            &args[args.len() - 3..],
+            ["--wayland-fd", "21", "--recovery"].map(OsString::from)
+        );
+        let mut initial = compositor_command(
+            Path::new("/usr/bin"),
+            Path::new("/run/user/1000"),
+            19,
+            &SessionOptions::default(),
+        );
+        configure_generation(&mut initial, 21, false);
+        assert!(!values(&initial).contains(&OsString::from("--recovery")));
+    }
 
     fn parse(args: &[&str]) -> io::Result<LauncherAction> {
         parse_launcher_args(args.iter().map(OsString::from))

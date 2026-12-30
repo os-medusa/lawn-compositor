@@ -110,6 +110,13 @@ The locked dependency metadata requires at least Rust 1.89. The verified
 build uses Rust 1.101.0; the exact minimum supported compiler has not been
 measured and is not advertised.
 
+## Session restart
+
+For a desktop started via `lawn-session`, request compositor replacement
+with `lawn-compositor --replace`. The supervisor retains the Wayland
+listener and replacement starts locked; client recovery depends on client
+support. See [session restart architecture and qualification](docs/architecture/session-restart.md).
+
 ## Validation status
 
 The [locked Linux validation](https://github.com/os-medusa/lawn-compositor/actions/runs/52135417930)
