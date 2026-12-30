@@ -21,6 +21,15 @@ pub trait SessionGate {
     fn allows_focus(&self, surface: Option<SurfaceId>) -> bool;
     /// Windows never live in the secure container.
     fn allows_activation(&self) -> bool;
+    /// Scope of a new surface touch contact during synchronous fan-out.
+    /// Static gates have no generation source; Seat still checks the same
+    /// gate, route and target. Dynamic gates must override this using their
+    /// authority epoch, including a revoke followed by immediate return.
+    /// A restricted gate admitting a secure surface root is distinct from
+    /// ordinary application focus permission.
+    fn touch_down_epoch(&self) -> Option<u64> {
+        (!self.restricts_input() || self.input_root().is_some()).then_some(0)
+    }
     /// Authorization for a delayed clipboard paste. The real session
     /// overrides this with its transition epoch and full awake/seat policy.
     fn clipboard_paste_epoch(&self) -> Option<u64> {

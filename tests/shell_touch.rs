@@ -8,7 +8,10 @@ use lawn_compositor::{
         surface::SurfaceBuffer,
     },
     core::main_loop::MainLoop,
-    input::{seat::Seat, touch::Touch, touch_delegate::TouchDelegate, types::Timestamp},
+    input::{
+        seat::Seat, seat_observer::SeatObserver, touch::Touch, touch_delegate::TouchDelegate,
+        types::Timestamp,
+    },
     scene::scene::Scene,
     session::{session_controller::SessionController, session_state::SessionState},
     shell::{
@@ -71,6 +74,7 @@ enum Event {
 struct Host {
     id: SurfaceId,
     native: Weak<RefCell<ShellWindowSurface>>,
+    native_available: Cell<bool>,
     embedded: Rc<RefCell<EmbeddedWindow>>,
     events: RefCell<Vec<Event>>,
     down_hook: RefCell<Option<Box<dyn FnOnce()>>>,
@@ -84,6 +88,7 @@ impl Host {
         Rc::new(Self {
             id: native.borrow().surface(),
             native: Rc::downgrade(native),
+            native_available: Cell::new(true),
             embedded: native.borrow().embedded_window().clone(),
             events: RefCell::default(),
             down_hook: RefCell::default(),
@@ -112,7 +117,10 @@ impl ShellTouchWindow for Host {
         &self.embedded
     }
     fn native_window(&self) -> Option<Rc<RefCell<ShellWindowSurface>>> {
-        self.native.upgrade()
+        self.native_available
+            .get()
+            .then(|| self.native.upgrade())
+            .flatten()
     }
     fn touch_down(&self, timestamp: Timestamp, id: i32, location: PointF) {
         self.events
@@ -302,16 +310,37 @@ fn wire_peer(peer: UnixStream, commands: Receiver<bool>, out: mpsc::Sender<Vec<E
 // deferred retirement checks *all* actual delegates, even late ones using
 // the same surface. No protocol or production owner is fabricated.
 struct SiblingTouch {
-    surface: SurfaceId,
+    surface: Cell<Option<SurfaceId>>,
     events: RefCell<Vec<Event>>,
+    accept_hook: RefCell<Option<Box<dyn FnOnce()>>>,
+    down_hook: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+impl SiblingTouch {
+    fn new(surface: Option<SurfaceId>) -> Rc<Self> {
+        Rc::new(Self {
+            surface: Cell::new(surface),
+            events: RefCell::default(),
+            accept_hook: RefCell::default(),
+            down_hook: RefCell::default(),
+        })
+    }
 }
 impl TouchDelegate for SiblingTouch {
     fn on_touch_destroying(&self, _: &Touch) {}
     fn can_accept_touch_events_for_surface(&self, id: SurfaceId) -> bool {
-        id == self.surface
+        if self.surface.get() != Some(id) {
+            return false;
+        }
+        if let Some(hook) = self.accept_hook.take() {
+            hook();
+        }
+        true
     }
     fn on_touch_down(&self, _: SurfaceId, t: Timestamp, id: i32, l: PointF) {
         self.events.borrow_mut().push(Event::Down(t, id, l));
+        if let Some(hook) = self.down_hook.take() {
+            hook();
+        }
     }
     fn on_touch_motion(&self, t: Timestamp, id: i32, l: PointF) {
         self.events.borrow_mut().push(Event::Move(t, id, l));
@@ -418,6 +447,7 @@ fn native_shell_touch_preserves_contact_ownership_and_retires_only_own_grants() 
             let forged: Rc<dyn ShellTouchWindow> = Rc::new(Host {
                 id: a.id,
                 native: Rc::downgrade(&native_a),
+                native_available: Cell::new(true),
                 embedded: b.embedded.clone(),
                 events: RefCell::default(),
                 down_hook: RefCell::default(),
@@ -623,14 +653,29 @@ fn native_shell_touch_preserves_contact_ownership_and_retires_only_own_grants() 
     assert!(!grant(a.id, 6));
     assert!(a.take().is_empty());
 
-    // Our denied native target was first in the Seat dispatch list; a later
-    // actual Touch may still claim that same slot. Deferred cleanup must
-    // see the final tracks() state and preserve its exact authority.
-    let sibling = Rc::new(SiblingTouch {
-        surface: a.id,
-        events: RefCell::default(),
-    });
+    let sibling = SiblingTouch::new(Some(a.id));
     let sibling_touch = Touch::new_for_seat(&seat, sibling.clone());
+    // Sleep withdraws global ordinary input; neither registered host nor
+    // a later recipient gets a *new* contact on the sleeping seat.
+    down(11, 7, 130., 140.);
+    assert!(sibling.events.take().is_empty() && a.take().is_empty());
+    assert!(!grant(a.id, 7));
+    up(11, 7);
+    assert!(sibling.events.take().is_empty());
+
+    // Local host identity can disappear while the global seat is awake.
+    // Keep the registration to exercise deferred retirement, not unregister.
+    // A later real Touch accepting the same slot must retain that exact grant.
+    session.set_sleeping(false);
+    a.native_available.set(false);
+    sibling.surface.set(None);
+    down(11, 7, 130., 140.);
+    assert!(!grant(a.id, 7));
+    assert!(a.take().is_empty() && sibling.events.take().is_empty());
+    reject_drag();
+    up(11, 7);
+
+    sibling.surface.set(Some(a.id));
     down(11, 7, 130., 140.);
     assert_eq!(sibling.events.take(), [Down(ns(11), 7, p(30., 40.))]);
     assert!(grant(a.id, 7));
@@ -638,20 +683,63 @@ fn native_shell_touch_preserves_contact_ownership_and_retires_only_own_grants() 
     up(12, 7);
     assert_eq!(sibling.events.take(), [Up(ns(12), 7)]);
 
-    // Revocation may occur inside the source host's real Down callback,
-    // before Seat invokes the later owner. Cancel our new contact but let
-    // the later legitimate delegate claim exactly that same slot.
-    session.set_sleeping(false);
+    // Reconcile a locally lost native identity *inside* the first owner's
+    // Down. Invoke the existing observer boundary directly: neither the
+    // session epoch nor Seat's actual touch capability changes in this
+    // fixture. The already admitted shell contact must be cancelled; the
+    // deferred retire_touch_points_for cleanup must not erase a later
+    // legitimate owner's claim on that exact source slot.
+    for later_owner in [false, true] {
+        a.native_available.set(true);
+        sibling.surface.set(later_owner.then_some(a.id));
+        let epoch = session.transition_epoch();
+        let host = Rc::downgrade(&a);
+        let shell_owner = owner.clone();
+        let same_seat = seat.clone();
+        a.down_hook.replace(Some(Box::new(move || {
+            host.upgrade().unwrap().native_available.set(false);
+            shell_owner.on_capabilities_changed(&same_seat);
+        })));
+        down(12, 8, 135., 140.);
+        assert_eq!(session.transition_epoch(), epoch);
+        assert!(seat.has_touch() && session.allows_supervised_shell());
+        assert_eq!(a.take(), [Down(ns(12), 8, p(35., 40.)), Cancel]);
+        if later_owner {
+            assert_eq!(sibling.events.take(), [Down(ns(12), 8, p(35., 40.))]);
+        } else {
+            assert!(sibling.events.take().is_empty());
+        }
+        assert_eq!(grant(a.id, 8), later_owner);
+        up(12, 8);
+        assert!(a.take().is_empty());
+        if later_owner {
+            assert_eq!(sibling.events.take(), [Up(ns(12), 8)]);
+        } else {
+            assert!(sibling.events.take().is_empty());
+        }
+        assert!(!grant(a.id, 8));
+    }
+
+    a.native_available.set(true);
+    // The first owner has actually received Down, but a later recipient
+    // cannot create a new contact after the global authority is withdrawn.
     let sleep = session.clone();
     a.down_hook
         .replace(Some(Box::new(move || sleep.set_sleeping(true))));
     down(12, 8, 135., 140.);
     assert_eq!(a.take(), [Down(ns(12), 8, p(35., 40.)), Cancel]);
+    assert!(sibling.events.take().is_empty());
+    assert!(!grant(a.id, 8));
+    up(12, 8);
+    assert!(sibling.events.take().is_empty() && a.take().is_empty());
+    session.set_sleeping(false);
+    down(12, 8, 135., 140.);
+    assert_eq!(a.take(), [Down(ns(12), 8, p(35., 40.))]);
     assert_eq!(sibling.events.take(), [Down(ns(12), 8, p(35., 40.))]);
     assert!(grant(a.id, 8));
     up(12, 8);
+    assert_eq!(a.take(), [Up(ns(12), 8)]);
     assert_eq!(sibling.events.take(), [Up(ns(12), 8)]);
-    assert!(a.take().is_empty());
     dispatcher
         .mutate(|tree| sibling_touch.shutdown(tree))
         .unwrap();
@@ -758,6 +846,154 @@ fn native_shell_touch_preserves_contact_ownership_and_retires_only_own_grants() 
     dispatcher.mutate(|tree| owner.shutdown(tree)).unwrap();
     assert!(a.take().is_empty());
 
+    tx.send(false).unwrap();
+    assert!(recv(&server, &rx).is_empty());
+    worker.join().unwrap();
+}
+
+#[test]
+fn native_touch_down_stops_later_wire_grant_when_sleep_begins() {
+    assert_touch_down_rechecks_seat_epoch(false, false);
+}
+
+#[test]
+fn native_touch_down_stops_later_wire_grant_when_sleep_begins_and_ends() {
+    assert_touch_down_rechecks_seat_epoch(true, false);
+}
+
+#[test]
+fn native_touch_down_rechecks_epoch_after_recipient_accept_callback() {
+    assert_touch_down_rechecks_seat_epoch(true, true);
+}
+
+fn assert_touch_down_rechecks_seat_epoch(wake_in_callback: bool, revoke_during_accept: bool) {
+    use Event::*;
+    use lawn_compositor::wayland::serial_tracker::EventType;
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    scene.set_size(Size::new(800, 600));
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let seat = Seat::new();
+    seat.set_has_touch(true);
+    let session = SessionController::new(None, None, SessionState::Active);
+    seat.set_session_gate(Some(session.clone()));
+    let first = SiblingTouch::new(None);
+    let _first_touch = Touch::new_for_seat(&seat, first.clone());
+
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    create_compositor_global(&server.handle());
+    create_shm_global(&server.handle());
+    create_seat_global(&server, seat.clone()).unwrap();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let client = server.insert_client(stream).unwrap();
+    let (tx, commands) = mpsc::channel();
+    let (out, rx) = mpsc::channel();
+    let worker = thread::spawn(move || wire_peer(peer, commands, out));
+    assert!(recv(&server, &rx).is_empty());
+    let resources = server.with_state(|s| s.surface_resources.clone()).unwrap();
+    let external = resources
+        .surfaces()
+        .into_iter()
+        .find(|id| {
+            resources
+                .resource_for_surface(*id)
+                .unwrap()
+                .client()
+                .unwrap()
+                .id()
+                == client.id()
+        })
+        .unwrap();
+    dispatcher
+        .mutate(|tree| {
+            tree.reparent_surface_node(external, Some(&scene.root().reference()));
+            tree.set_surface_position(external, Point::new(100, 100));
+            assert!(tree.is_mapped(external));
+        })
+        .unwrap();
+    let wire = || {
+        tx.send(true).unwrap();
+        recv(&server, &rx)
+    };
+    let down = |time, id| {
+        dispatcher
+            .mutate(|tree| seat.on_touch_down(tree, ns(time), id, p(110., 120.)))
+            .unwrap()
+    };
+    let up = |time, id| {
+        dispatcher
+            .mutate(|tree| seat.on_touch_up(tree, ns(time), id))
+            .unwrap()
+    };
+    let grant = |id| {
+        dispatcher.read(|tree| {
+            seat.touch_point_on(tree, Some(external), Some(id))
+                .is_some()
+        })
+    };
+
+    let time = 1;
+    first.surface.set(Some(external));
+    let state = session.clone();
+    let hook = Box::new(move || {
+        state.set_sleeping(true);
+        if wake_in_callback {
+            state.set_sleeping(false);
+        }
+    });
+    if revoke_during_accept {
+        first.accept_hook.replace(Some(hook));
+    } else {
+        first.down_hook.replace(Some(hook));
+    }
+    let serials = server.serial_tracker();
+    let before = serials.next_serial(EventType::OtherEvent);
+    down(time, 1);
+    let after = serials.next_serial(EventType::OtherEvent);
+    assert_eq!(
+        (after.wrapping_sub(before), wire()),
+        (1, Vec::new()),
+        "late wire recipient must not mint input serial or receive Down"
+    );
+    if revoke_during_accept {
+        assert!(first.events.take().is_empty());
+        assert!(
+            !grant(1),
+            "unclaimed hit must not authorize another operation"
+        );
+    } else {
+        assert_eq!(first.events.take(), [Down(ns(time), 1, p(10., 20.))]);
+        assert!(
+            grant(1),
+            "already admitted first owner retains its exact contact until cleanup"
+        );
+    }
+    up(time + 1, 1);
+    if revoke_during_accept {
+        assert!(first.events.take().is_empty());
+    } else {
+        assert_eq!(first.events.take(), [Up(ns(time + 1), 1)]);
+    }
+    assert!(wire().is_empty() && !grant(1));
+
+    // Independent fresh awake event; first delegate is now ineligible,
+    // and the actual wire resource obtains one serial and one contact.
+    session.set_sleeping(false);
+    first.surface.set(None);
+    let before = serials.next_serial(EventType::OtherEvent);
+    down(time + 2, 2);
+    let after = serials.next_serial(EventType::OtherEvent);
+    assert_eq!(after, before.wrapping_add(2));
+    assert_eq!(
+        serials.event_type(before.wrapping_add(1)),
+        Some(EventType::TouchDown)
+    );
+    assert_eq!(wire(), [Down(ns(time + 2), 2, p(10., 20.))]);
+    assert!(grant(2));
+    up(time + 3, 2);
+    assert_eq!(wire(), [Up(ns(time + 3), 2)]);
+    assert!(!grant(2));
     tx.send(false).unwrap();
     assert!(recv(&server, &rx).is_empty());
     worker.join().unwrap();

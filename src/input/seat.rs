@@ -671,21 +671,72 @@ impl Seat {
             return;
         }
         let gate = self.session_gate();
+        let epoch = match &gate {
+            Some(gate) => {
+                let Some(epoch) = gate.touch_down_epoch() else {
+                    return;
+                };
+                Some(epoch)
+            }
+            None => None,
+        };
         let root = super::hit_test::input_root_for(Some(tree), gate.as_deref());
-        let target = find_target_surface_in(tree, root.as_ref(), root_location).map(|t| t.surface);
-        if let Some(surface) = target {
-            let order = self.touch_order.get().wrapping_add(1);
-            self.touch_order.set(order);
-            self.touch_points.borrow_mut().insert(
-                id,
-                DeliveredTouch {
-                    surface,
-                    location: root_location,
-                    order,
-                },
-            );
+        let Some(surface) =
+            find_target_surface_in(tree, root.as_ref(), root_location).map(|target| target.surface)
+        else {
+            return;
+        };
+        // Down is a grant for each *new* recipient. A synchronous earlier
+        // delegate may revoke the seat (and even return it) or change the
+        // targeted scene. Preserve already admitted contacts, not permission
+        // to deliver this old Down to delegates that have not seen it.
+        let admitted = |tree: &SurfaceHierarchy| {
+            if self.was_shutdown() {
+                return false;
+            }
+            let current = self.session_gate();
+            let same_gate = match (&gate, &current) {
+                (None, None) => true,
+                (Some(issuer), Some(current)) => {
+                    Rc::ptr_eq(issuer, current) && current.touch_down_epoch() == epoch
+                }
+                _ => false,
+            };
+            same_gate
+                && root == super::hit_test::input_root_for(Some(tree), current.as_deref())
+                && find_target_surface_in(tree, root.as_ref(), root_location)
+                    .is_some_and(|target| target.surface == surface)
+        };
+        if !admitted(tree) {
+            return;
         }
-        self.for_touches(|touch| touch.on_touch_down(tree, target, timestamp, id, root_location));
+        let order = self.touch_order.get().wrapping_add(1);
+        self.touch_order.set(order);
+        self.touch_points.borrow_mut().insert(
+            id,
+            DeliveredTouch {
+                surface,
+                location: root_location,
+                order,
+            },
+        );
+        self.for_touches(|touch| {
+            touch.on_touch_down_while(tree, Some(surface), timestamp, id, root_location, &admitted);
+        });
+        if !admitted(tree)
+            && !self
+                .touches
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|touch| touch.tracks(id))
+        {
+            // No delegate claimed the revoked hit. Remove only this attempt,
+            // not an earlier accepted contact or a replacement on the slot.
+            self.touch_points.borrow_mut().retain(|&contact, point| {
+                contact != id || point.order != order || point.surface != surface
+            });
+        }
     }
     pub fn on_touch_motion(
         &self,

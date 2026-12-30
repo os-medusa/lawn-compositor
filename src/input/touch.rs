@@ -69,7 +69,18 @@ impl Touch {
         id: i32,
         root_location: PointF,
     ) {
-        if self.retired.get() || self.tracks(id) {
+        self.on_touch_down_while(tree, target, timestamp, id, root_location, &|_| true);
+    }
+    pub(super) fn on_touch_down_while(
+        self: &Rc<Self>,
+        tree: &mut SurfaceHierarchy,
+        target: Option<SurfaceId>,
+        timestamp: Timestamp,
+        id: i32,
+        root_location: PointF,
+        admitted: &impl Fn(&SurfaceHierarchy) -> bool,
+    ) {
+        if self.retired.get() || self.tracks(id) || !admitted(tree) {
             return;
         }
         let Some(target) = target.filter(|&s| {
@@ -77,6 +88,15 @@ impl Touch {
         }) else {
             return;
         };
+        // can_accept is an actual delegate callback, not authority proof.
+        // It may have retired this recipient or revoked the session.
+        if self.retired.get()
+            || self.tracks(id)
+            || tree.surface(target).is_none()
+            || !admitted(tree)
+        {
+            return;
+        }
         {
             let mut counts = self.surface_counts.borrow_mut();
             if let Some(entry) = counts.get_mut(&target) {

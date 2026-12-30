@@ -533,6 +533,11 @@ impl SessionGate for SessionController {
     fn allows_activation(&self) -> bool {
         !self.restricts_input()
     }
+    fn touch_down_epoch(&self) -> Option<u64> {
+        // Secure authentication is routed to EventSink, not to a surface.
+        // Use the existing session generation for ordinary surface Down.
+        self.ordinary_seat_active().then(|| self.transition_epoch())
+    }
     fn clipboard_paste_epoch(&self) -> Option<u64> {
         self.allows_supervised_shell()
             .then(|| self.transition_epoch())
