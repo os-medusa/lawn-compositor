@@ -3165,12 +3165,164 @@ mod texture_upload_debt_tests {
             tree.apply_ready_commits();
             assert!(failed.buffer().is_released());
             assert!(!g1.buffer().is_released());
-            assert_eq!(tree.surfaces[&c].held.len(), 1);
             assert_eq!(tree.surfaces[&c].held[0].children, vec![expected]);
-            assert_eq!(tree.surfaces[&g].held.len(), 1);
+            assert_eq!(tree.surfaces[&g].held[0].sequence, original);
+            assert_eq!(
+                queue_footprint(&tree),
+                QueueFootprint {
+                    slots: 2,
+                    cached: 2,
+                    child_edges: 1,
+                    placements: 3,
+                    ..Default::default()
+                }
+            );
         }
         tree.commit(root);
         assert!(Rc::ptr_eq(&tree.surface(g).unwrap().buffer().unwrap(), &g1));
         assert!(tree.active_cus.is_empty());
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct QueueFootprint {
+        slots: usize,
+        collecting: usize,
+        cached: usize,
+        child_edges: usize,
+        placements: usize,
+        watch_fds: usize,
+    }
+
+    // Logical entries, not allocation bytes. Destroying owners retain their
+    // queues; poll interests exclude acquire fds held by cached/stack state.
+    fn queue_footprint(tree: &SurfaceHierarchy) -> QueueFootprint {
+        let mut used = QueueFootprint::default();
+        for cu in tree
+            .surfaces
+            .values()
+            .chain(tree.destroying.values())
+            .flat_map(|s| &s.held)
+        {
+            used.slots += 1;
+            used.child_edges += cu.children.len();
+            used.placements += cu.layout.len();
+            match &cu.request {
+                Request::CollectingRoleState => used.collecting += 1,
+                Request::Cached => used.cached += 1,
+                Request::Commit { state, .. } => used.watch_fds += state.fences().count(),
+            }
+        }
+        used
+    }
+
+    #[test]
+    fn cached_children_and_their_blocked_parent_retain_distinct_queue_resources() {
+        for width in [1, 8, 32] {
+            let mut tree = SurfaceHierarchy::default();
+            let root = tree.create_surface();
+            let kids: Vec<_> = (0..width)
+                .map(|_| {
+                    let child = tree.create_surface();
+                    tree.create_subsurface(child, root).unwrap();
+                    for _ in 0..3 {
+                        tree.surface_mut(child)
+                            .unwrap()
+                            .request_frame_callback(|_| {});
+                        tree.commit(child);
+                    }
+                    // Prepared slots aren't waits. The surface cache owns the callbacks.
+                    assert_eq!(tree.held_commit_count(child), 0);
+                    child
+                })
+                .collect();
+            let buf = shm(1);
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            attach(&mut tree, root, &buf);
+            tree.surface_mut(root)
+                .unwrap()
+                .set_acquire_fence(SyncFence::new(reader.into()));
+            tree.commit(root);
+            assert_eq!(
+                queue_footprint(&tree),
+                QueueFootprint {
+                    slots: width + 1,
+                    cached: width,
+                    child_edges: width,
+                    placements: width * 2 + 1,
+                    watch_fds: 1,
+                    collecting: 0,
+                }
+            );
+            writer.write_all(&[1]).unwrap();
+            tree.apply_ready_commits();
+            assert_eq!(queue_footprint(&tree), QueueFootprint::default());
+            for child in kids {
+                assert_eq!(
+                    tree.surface(child)
+                        .unwrap()
+                        .committed_frame_callback_count(),
+                    3
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn destroying_a_collecting_owner_releases_the_queue_before_the_stack_request() {
+        use crate::compositor::surface_observer::ReceivedCommit;
+        struct Destroy {
+            held: Rc<dyn SurfaceBuffer>,
+            collecting: Rc<dyn SurfaceBuffer>,
+        }
+        impl SurfaceObserver for Destroy {
+            fn on_surface_commit_requested(
+                &self,
+                tree: &mut SurfaceHierarchy,
+                facts: ReceivedCommit,
+            ) {
+                assert!(facts.attached_buffer);
+                tree.destroy_surface(facts.surface);
+                assert!(self.held.buffer().is_released());
+                assert!(!self.collecting.buffer().is_released());
+            }
+            fn on_surface_destroying(&self, tree: &mut SurfaceHierarchy, id: SurfaceId) {
+                assert!(tree.surface(id).is_none());
+                assert_eq!(
+                    queue_footprint(tree),
+                    QueueFootprint {
+                        slots: 2,
+                        collecting: 1,
+                        placements: 2,
+                        watch_fds: 1,
+                        ..Default::default()
+                    }
+                );
+                assert!(!self.held.buffer().is_released());
+                assert!(!self.collecting.buffer().is_released());
+            }
+        }
+        let mut tree = SurfaceHierarchy::default();
+        let id = tree.create_surface();
+        let held = shm(1);
+        let collecting = shm(2);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        attach(&mut tree, id, &held);
+        tree.surface_mut(id)
+            .unwrap()
+            .set_acquire_fence(SyncFence::new(reader.into()));
+        tree.commit(id);
+        let observer: Rc<dyn SurfaceObserver> = Rc::new(Destroy {
+            held,
+            collecting: collecting.clone(),
+        });
+        tree.add_surface_observer(id, &observer).unwrap();
+        attach(&mut tree, id, &collecting);
+        tree.commit(id);
+        assert!(collecting.buffer().is_released());
+        assert_eq!(queue_footprint(&tree), QueueFootprint::default());
+        assert_eq!(
+            writer.write(&[1]).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
     }
 }
