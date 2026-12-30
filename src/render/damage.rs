@@ -41,18 +41,13 @@ pub fn backdrop_support(glass: &GlassParams) -> f32 {
 /// fractional capture sizing and source-edge clamping.
 pub(crate) struct BackdropFootprint {
     pub bounds: Rect,
-    pub reads: Rect,
+    visible: Rect,
+    exact: RectF,
+    output: Rect,
 }
 
 impl BackdropFootprint {
-    pub fn new(
-        exact_lens: RectF,
-        shape: Option<RectF>,
-        clip: Rect,
-        output: Rect,
-        scale: f64,
-        glass: &GlassParams,
-    ) -> Option<Self> {
+    pub fn new(exact_lens: RectF, shape: Option<RectF>, clip: Rect, output: Rect) -> Option<Self> {
         let lens = exact_lens.to_enclosing_rect();
         let bounds = shape.map_or(lens, |s| lens.united(s.to_enclosing_rect()));
         let visible = bounds.intersected(clip).intersected(output);
@@ -64,6 +59,23 @@ impl BackdropFootprint {
         } else {
             exact_lens
         };
+        Some(Self {
+            bounds,
+            visible,
+            exact,
+            output,
+        })
+    }
+
+    /// Only a sampling effect needs a halo. Its clipped writes never become
+    /// an opacity proof or a clip on the source image.
+    pub fn reads(&self, scale: f64, glass: &GlassParams) -> Option<Rect> {
+        let Self {
+            visible,
+            exact,
+            output,
+            ..
+        } = *self;
         let halo = (f64::from(backdrop_support(glass)) * scale).ceil() as i32;
         // Wider arithmetic keeps the final intersection inside the output even
         // for a lens much larger than the viewport.
@@ -94,7 +106,7 @@ impl BackdropFootprint {
             output.bottom(),
         );
         let reads = Rect::from_edges(x, y, r, b);
-        (!reads.is_empty()).then_some(Self { bounds, reads })
+        (!reads.is_empty()).then_some(reads)
     }
 }
 

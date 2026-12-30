@@ -740,6 +740,353 @@ fn unprepared_shm_occludes_and_null_attach_unblocks_without_upload() {
     assert_eq!(propose(&scene).primary.unwrap().node, primary);
 }
 
+fn constant_white_backdrop() -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    set_opaque_backdrop(Some(Color {
+        r: 1.,
+        g: 1.,
+        b: 1.,
+        a: 1.,
+    }));
+    Reset
+}
+
+#[test]
+fn unbuffered_effect_writes_block_scanout_without_a_backdrop_read() {
+    use lawn_compositor::compositor::sub_surface::SurfaceHierarchy;
+    let _lock = lock();
+    let _reset = constant_white_backdrop();
+
+    let scene = scene();
+    let full = add_surface(scene.root(), Rect::from(OUTPUT), true);
+    let panel = SurfaceNode::create("effect without a body");
+    panel.set_geometry(r(100, 50, 320, 160));
+    let panel = scene.root().add_child(panel).unwrap();
+    assert_eq!(propose(&scene).primary.unwrap().node, full);
+    let set_opacity = |opacity| {
+        panel.with(|n| {
+            let s = n.behavior::<SurfaceNode>().unwrap();
+            SurfaceNode::set_subsurface_blur(
+                n,
+                SubsurfaceBlur {
+                    rect: r(60, 20, 64, 40),
+                    radius: 4,
+                    glass: GlassParams {
+                        opacity,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            assert!(!s.reads_subsurface_blur() && s.texture().is_none());
+        });
+    };
+    set_opacity(0.);
+    assert_eq!(propose(&scene).primary.unwrap().node, full);
+    set_opacity(1.);
+    assert!(
+        propose(&scene).is_empty(),
+        "fullscreen plane would hide the glass"
+    );
+    set_opacity(f32::NAN);
+    assert!(
+        propose(&scene).is_empty(),
+        "unknown opacity is not a proof of absence"
+    );
+    set_opacity(1.);
+    panel.with(|n| n.set_visible(false));
+    assert_eq!(propose(&scene).primary.unwrap().node, full);
+    // Unattached protocol surfaces are unmapped, not visible effect-only nodes.
+    let mut hierarchy = SurfaceHierarchy::with_surface_container(scene.root());
+    let id = hierarchy.create_surface();
+    hierarchy
+        .surface_mut(id)
+        .unwrap()
+        .set_subsurface_blur(r(0, 0, 64, 40), 4);
+    hierarchy.commit(id);
+    assert!(!hierarchy.is_mapped(id));
+    assert_eq!(propose(&scene).primary.unwrap().node, full);
+}
+
+#[test]
+fn unbuffered_constant_glass_blocks_only_lower_planes_in_its_written_area() {
+    let _lock = lock();
+    let _reset = constant_white_backdrop();
+    let scene = scene();
+    let viewport = r(-200, 50, 240, 160);
+    let pixels = Size::new(300, 200);
+    let panel = SurfaceNode::create("unbuffered effect with children on either side");
+    panel.set_geometry(viewport);
+    // In panel-local units, the two sibling planes fall on opposite sides
+    // of the write's left edge. The third plane paints AFTER the effect.
+    let safe = add_surface(&panel, r(0, 8, 60, 32), true);
+    let behind = add_surface(&panel, r(72, 8, 48, 32), true);
+    let above = add_surface(&panel, r(140, 8, 48, 32), true);
+    for n in [&safe, &behind, &above] {
+        let logical = n.with(|n| n.geometry().size()).unwrap();
+        change_buffer(
+            n,
+            Size::new(logical.width * 5 / 4, logical.height * 5 / 4),
+            false,
+        );
+    }
+    panel.set_children_below_parent(2);
+    let panel = scene.root().add_child(panel).unwrap();
+    let set_opacity = |opacity| {
+        panel.with(|n| {
+            SurfaceNode::set_subsurface_blur(
+                n,
+                SubsurfaceBlur {
+                    rect: r(64, 0, 144, 60),
+                    glass: GlassParams {
+                        opacity,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        });
+    };
+    let promoted = || {
+        let plan = propose_overlays_in_viewport(scene.root(), viewport, pixels, 3, 1.25);
+        assert!(plan.primary.is_none());
+        plan.overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    set_opacity(0.);
+    assert_eq!(promoted(), [safe.clone(), behind, above.clone()]);
+    set_opacity(0.5);
+    assert_eq!(promoted(), [safe, above]);
+}
+
+#[test]
+fn unbuffered_glass_fractional_origin_covers_the_touching_device_pixel() {
+    let _lock = lock();
+    let _reset = constant_white_backdrop();
+    let scene = scene();
+    let viewport = r(-202, -202, 240, 160);
+    let pixels = Size::new(300, 200);
+    let panel = SurfaceNode::create("fractional pixel boundary");
+    panel.set_geometry(viewport);
+    SurfaceNode::set_subsurface_blur(
+        &panel,
+        SubsurfaceBlur {
+            rect: r(64, 64, 64, 64),
+            ..Default::default()
+        },
+    );
+    let left = add_surface(&panel, r(0, 72, 64, 32), true);
+    let top = add_surface(&panel, r(72, 0, 32, 64), true);
+    let right = add_surface(&panel, r(128, 72, 32, 32), true);
+    let bottom = add_surface(&panel, r(72, 128, 32, 24), true);
+    change_buffer(&left, Size::new(80, 40), false);
+    change_buffer(&top, Size::new(40, 80), false);
+    change_buffer(&right, Size::new(40, 40), false);
+    change_buffer(&bottom, Size::new(40, 30), false);
+    panel.set_children_below_parent(4);
+    scene.root().add_child(panel).unwrap();
+    let promoted = || {
+        let plan = propose_overlays_in_viewport(scene.root(), viewport, pixels, 4, 1.25);
+        assert!(plan.primary.is_none());
+        plan.overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    // The renderer floors/ceils the lens in global pixels, THEN translates
+    // by the exact output origin (-252.5,-252.5). Its quad begins at
+    // local (79.5,79.5) and ends at (160.5,160.5). The EGL witness
+    // demonstrates blended pixels on the left and bottom. Do not rely on
+    // implementation-specific raster ties to exclude the other edges.
+    assert!(promoted().is_empty());
+    left.with(|n| n.set_geometry(r(0, 72, 63, 32)));
+    change_buffer(&left, Size::new(79, 40), false);
+    top.with(|n| n.set_geometry(r(72, 0, 32, 63)));
+    change_buffer(&top, Size::new(40, 79), false);
+    right.with(|n| n.set_geometry(r(129, 72, 32, 32)));
+    bottom.with(|n| n.set_geometry(r(72, 129, 32, 24)));
+    assert_eq!(promoted(), [left, top, right, bottom]);
+}
+
+#[test]
+fn buffered_effect_write_fringe_obeys_its_actual_paint_phase() {
+    let _lock = lock();
+    let _reset = constant_white_backdrop();
+    let scene = scene();
+    let viewport = r(-202, -202, 240, 160);
+    let pixels = Size::new(300, 200);
+    let panel = SurfaceNode::create("buffered fractional effect");
+    panel.set_geometry(r(-138, -138, 64, 64));
+    let video = add_surface(&panel, r(0, 64, 64, 24), true);
+    change_buffer(&video, Size::new(80, 30), false);
+    panel.set_children_below_parent(1);
+    let panel = scene.root().add_child(panel).unwrap();
+    let promoted = || {
+        propose_overlays_in_viewport(scene.root(), viewport, pixels, 1, 1.25)
+            .overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    let set_effect = |subsurface, opacity| {
+        panel.with(|n| {
+            let glass = GlassParams {
+                opacity,
+                ..Default::default()
+            };
+            SurfaceNode::set_subsurface_blur(
+                n,
+                if subsurface {
+                    SubsurfaceBlur {
+                        rect: r(0, 0, 64, 64),
+                        glass,
+                        ..Default::default()
+                    }
+                } else {
+                    SubsurfaceBlur::default()
+                },
+            );
+            SurfaceNode::set_background_blur(
+                n,
+                if !subsurface {
+                    Blur {
+                        rect: r(0, 0, 64, 64),
+                        glass,
+                        ..Default::default()
+                    }
+                } else {
+                    Blur::default()
+                },
+            );
+        });
+    };
+    // Background has no sample or committed body to paint yet. Once there
+    // is one, a below-parent child still paints AFTER the background.
+    set_effect(false, 1.);
+    assert_eq!(promoted(), [video.clone()]);
+    change_buffer(&panel, Size::new(80, 80), false);
+    assert_eq!(promoted(), [video.clone()]);
+    // The subsurface effect follows the below-parent child, so the fringe
+    // at y160 can no longer be replaced by that child's hardware plane.
+    set_effect(true, 1.);
+    assert!(promoted().is_empty());
+    set_effect(true, 0.);
+    assert_eq!(promoted(), [video.clone()]);
+    set_effect(true, 1.);
+    panel.with(|n| n.set_children_below_parent(0));
+    assert_eq!(promoted(), [video.clone()]);
+    panel.with(|n| n.set_children_below_parent(1));
+    video.with(|n| n.set_geometry(r(0, 65, 64, 24)));
+    assert_eq!(promoted(), [video]);
+}
+
+#[test]
+fn buffered_background_glass_writes_beyond_body_above_an_earlier_sibling() {
+    let _lock = lock();
+    let _reset = constant_white_backdrop();
+    let scene = scene();
+    let viewport = r(-202, -202, 240, 160);
+    let pixels = Size::new(300, 200);
+    let video = add_surface(scene.root(), r(-138, -74, 64, 24), true);
+    change_buffer(&video, Size::new(80, 30), false);
+    let panel = SurfaceNode::create("background fractional effect");
+    panel.set_geometry(r(-138, -138, 64, 64));
+    let panel = scene.root().add_child(panel).unwrap();
+    let promoted = || {
+        propose_overlays_in_viewport(scene.root(), viewport, pixels, 1, 1.25)
+            .overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    let set_opacity = |opacity| {
+        panel.with(|n| {
+            SurfaceNode::set_background_blur(
+                n,
+                Blur {
+                    rect: r(0, 0, 64, 64),
+                    glass: GlassParams {
+                        opacity,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        });
+    };
+    set_opacity(1.);
+    assert_eq!(promoted(), [video.clone()]); // no body sample, no background draw
+    change_buffer(&panel, Size::new(80, 80), false);
+    assert!(promoted().is_empty());
+    set_opacity(0.);
+    assert_eq!(promoted(), [video.clone()]);
+    set_opacity(1.);
+    video.with(|n| n.set_geometry(r(-138, -73, 64, 24)));
+    assert_eq!(promoted(), [video]);
+}
+
+#[test]
+fn buffered_item_glass_may_write_outside_its_capture_rect_but_not_its_item_clip() {
+    let _lock = lock();
+    let _reset = constant_white_backdrop();
+    let scene = scene();
+    let viewport = r(-202, -202, 240, 160);
+    let pixels = Size::new(300, 200);
+    let video = add_surface(scene.root(), r(-138, -74, 64, 24), true);
+    change_buffer(&video, Size::new(80, 30), false);
+    let panel = add_surface(scene.root(), r(-138, -138, 64, 64), false);
+    change_buffer(&panel, Size::new(80, 80), false);
+    let promoted = || {
+        propose_overlays_in_viewport(scene.root(), viewport, pixels, 1, 1.25)
+            .overlays
+            .into_iter()
+            .map(|p| p.node)
+            .collect::<Vec<_>>()
+    };
+    let set_items = |clip| {
+        panel.with(|n| {
+            SurfaceNode::set_background_blur(
+                n,
+                Blur {
+                    rect: r(8, 8, 16, 16),
+                    items: vec![BackdropItem {
+                        rect: RectF::new(0., 0., 64., 64.5),
+                        clip,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+        });
+    };
+    set_items(RectF::new(8., 8., 16., 16.));
+    assert_eq!(promoted(), [video.clone()]); // actual item is clipped well inside the body
+    set_items(RectF::default());
+    assert!(promoted().is_empty());
+    // Opaque substitution skips CONTENT glass rather than drawing a
+    // constant backdrop there. Do not invent a write for that phase.
+    panel.with(|n| {
+        SurfaceNode::set_background_blur(n, Blur::default());
+        SurfaceNode::set_content_glass(
+            n,
+            &[BackdropItem {
+                rect: RectF::new(0., 0., 64., 64.5),
+                ..Default::default()
+            }],
+            GlassParams::default(),
+        );
+    });
+    assert_eq!(promoted(), [video]);
+}
+
 #[test]
 fn fullscreen_planes_cannot_bypass_their_own_shell_compositing_effects() {
     let _lock = lock();

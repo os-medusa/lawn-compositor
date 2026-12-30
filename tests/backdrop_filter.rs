@@ -1346,3 +1346,277 @@ fn touching_shader_masks_still_sample_the_backdrop_at_half_pixel_origin() {
         );
     }
 }
+
+#[test]
+fn unbuffered_subsurface_glass_writes_pixels_in_opaque_backdrop_mode() {
+    use lawn_compositor::scene::surface_node::SubsurfaceBlur;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    let _reset = Reset;
+    set_opaque_backdrop(Some(WHITE));
+    let size = Size::new(128, 96);
+    let mut frame = Frame::new(size, 8);
+    let scene = Scene::default();
+    scene.set_size(size);
+    let panel = SurfaceNode::create("no attachment");
+    panel.set_geometry(Rect::new(24, 20, 80, 64));
+    let panel = scene.root().add_child(panel).unwrap();
+    for enabled in [false, true] {
+        let set_opacity = |opacity| {
+            panel.with(|n| {
+                SurfaceNode::set_subsurface_blur(
+                    n,
+                    SubsurfaceBlur {
+                        rect: Rect::new(20, 12, 24, 24),
+                        glass: GlassParams {
+                            enabled,
+                            opacity,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+            });
+        };
+        frame.renderer.clear(RED);
+        let before = frame.pixels();
+        set_opacity(0.);
+        scene.root().render(&mut frame.renderer);
+        assert_eq!(frame.pixels().bits(), before.bits());
+        set_opacity(1.);
+        scene.root().render(&mut frame.renderer);
+        let image = frame.pixels();
+        assert_ne!(image.pixel(54, 41), 0xffff_0000); // inside glass
+        assert_eq!(image.pixel(30, 41), 0xffff_0000); // inside node, outside glass
+    }
+}
+
+#[test]
+fn unbuffered_glass_fractional_origin_writes_the_touching_device_pixel() {
+    use lawn_compositor::scene::surface_node::SubsurfaceBlur;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    let _reset = Reset;
+    set_opaque_backdrop(Some(WHITE));
+    let size = Size::new(300, 200);
+    let viewport = Rect::new(-202, -202, 240, 160);
+    let mut frame = Frame::new(size, 8);
+    frame.renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_target_size: size,
+        scale: 1.25,
+        ..Default::default()
+    });
+    let scene = Scene::default();
+    let panel = SurfaceNode::create("fractional pixel boundary");
+    panel.set_geometry(viewport);
+    SurfaceNode::set_subsurface_blur(
+        &panel,
+        SubsurfaceBlur {
+            rect: Rect::new(64, 64, 64, 64),
+            ..Default::default()
+        },
+    );
+    scene.root().add_child(panel).unwrap();
+    frame.renderer.clear(RED);
+    scene.root().render(&mut frame.renderer);
+    let image = frame.pixels();
+    // The GL raster tie at half-integer edges currently includes the left
+    // and bottom pixels on Mesa. MayWrite encloses all four edges, rather
+    // than making a portable optimization depend on this raster convention.
+    assert_eq!(image.pixel(78, 100), 0xffff_0000);
+    assert_ne!(image.pixel(79, 100), 0xffff_0000);
+    assert_eq!(image.pixel(80, 100), 0xffff_ffff);
+    assert_eq!(image.pixel(100, 159), 0xffff_ffff);
+    assert_ne!(image.pixel(100, 160), 0xffff_0000);
+    assert_eq!(image.pixel(100, 161), 0xffff_0000);
+    assert_eq!(image.pixel(161, 100), 0xffff_0000);
+    assert_eq!(image.pixel(100, 78), 0xffff_0000);
+}
+
+#[test]
+fn buffered_surface_effects_write_the_fractional_fringe_beyond_the_body() {
+    use lawn_compositor::scene::surface_node::SubsurfaceBlur;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    let _reset = Reset;
+    set_opaque_backdrop(Some(WHITE));
+    let size = Size::new(300, 200);
+    let viewport = Rect::new(-202, -202, 240, 160);
+    let mut frame = Frame::new(size, 8);
+    frame.renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_target_size: size,
+        scale: 1.25,
+        ..Default::default()
+    });
+    let scene = Scene::default();
+    let panel = SurfaceNode::create("buffered fractional effect");
+    panel.set_geometry(Rect::new(-138, -138, 64, 64));
+    let panel = scene.root().add_child(panel).unwrap();
+    let effect_rect = Rect::new(0, 0, 64, 64);
+    panel.with(|n| {
+        SurfaceNode::set_background_blur(
+            n,
+            Blur {
+                rect: effect_rect,
+                ..Default::default()
+            },
+        )
+    });
+    frame.renderer.clear(RED);
+    let before = frame.pixels();
+    scene.root().render(&mut frame.renderer);
+    assert_eq!(before.bits(), frame.pixels().bits()); // no texture/sample
+    let rgba = [255_u8, 0, 0, 255].repeat(80 * 80);
+    let texture = frame
+        .renderer
+        .uploader()
+        .create(Size::new(80, 80), &rgba, 80 * 4, PixelFormat::Rgba8888)
+        .unwrap();
+    panel.with(|n| {
+        SurfaceNode::set_texture(
+            n,
+            Some(SurfaceTexture::Texture(Rc::from(
+                texture as Box<dyn Texture>,
+            ))),
+        )
+    });
+    for subsurface in [false, true] {
+        panel.with(|n| {
+            SurfaceNode::set_background_blur(
+                n,
+                if !subsurface {
+                    Blur {
+                        rect: effect_rect,
+                        ..Default::default()
+                    }
+                } else {
+                    Blur::default()
+                },
+            );
+            SurfaceNode::set_subsurface_blur(
+                n,
+                if subsurface {
+                    SubsurfaceBlur {
+                        rect: effect_rect,
+                        ..Default::default()
+                    }
+                } else {
+                    SubsurfaceBlur::default()
+                },
+            );
+        });
+        frame.renderer.clear(RED);
+        scene.root().render(&mut frame.renderer);
+        let image = frame.pixels();
+        assert_eq!(image.pixel(100, 159), 0xffff_0000); // actual texture
+        assert_ne!(
+            image.pixel(100, 160),
+            0xffff_0000,
+            "subsurface={subsurface}"
+        );
+        assert_eq!(image.pixel(100, 161), 0xffff_0000);
+    }
+    use lawn_compositor::render::glass::BackdropItem;
+    use lawn_toolkit::base::geometry::RectF;
+    panel.with(|n| SurfaceNode::set_subsurface_blur(n, SubsurfaceBlur::default()));
+    for clipped in [true, false] {
+        panel.with(|n| {
+            SurfaceNode::set_background_blur(
+                n,
+                Blur {
+                    rect: Rect::new(8, 8, 16, 16),
+                    items: vec![BackdropItem {
+                        rect: RectF::new(0., 0., 64., 64.5),
+                        clip: if clipped {
+                            RectF::new(8., 8., 16., 16.)
+                        } else {
+                            RectF::default()
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+        });
+        frame.renderer.clear(RED);
+        scene.root().render(&mut frame.renderer);
+        let image = frame.pixels();
+        assert_eq!(image.pixel(100, 159), 0xffff_0000);
+        assert_eq!(image.pixel(100, 160) == 0xffff_0000, clipped);
+        assert_eq!(image.pixel(100, 161), 0xffff_0000);
+    }
+}
+
+#[test]
+fn touching_shader_masks_still_write_constant_backdrop_pixels() {
+    use lawn_compositor::{
+        render::rounded_shape::RoundedShape, scene::surface_node::SubsurfaceBlur,
+    };
+    use lawn_toolkit::base::geometry::RectF;
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_opaque_backdrop(None);
+        }
+    }
+    let _reset = Reset;
+    set_opaque_backdrop(Some(WHITE));
+    let size = Size::new(320, 120);
+    let viewport = Rect::new(-202, 0, 256, 96);
+    let body = Rect::new(-142, 10, 60, 40);
+    let lens = Rect::new(-136, 10, 40, 40);
+    let touching = Rect::new(-142, 10, 6, 40);
+    let mut frame = Frame::new(size, 8);
+    frame.renderer.cancel_frame();
+    frame.renderer.set_output_context(OutputRenderContext {
+        logical_viewport: viewport,
+        native_target_size: size,
+        scale: 1.25,
+        ..Default::default()
+    });
+    assert!(frame.renderer.begin_frame(frame.target.clone()));
+    let scene = Scene::default();
+    let panel = SurfaceNode::create("constant effect");
+    panel.set_geometry(body);
+    SurfaceNode::set_subsurface_blur(
+        &panel,
+        SubsurfaceBlur {
+            rect: lens.translated(-body.x(), -body.y()),
+            ..Default::default()
+        },
+    );
+    scene.root().add_child(panel).unwrap();
+    for (mask, touches) in [(touching, true), (Rect::new(-142, 10, 2, 40), false)] {
+        frame.renderer.clear(RED);
+        for r in [mask, lens] {
+            frame.renderer.push_rounded_clip(RoundedShape {
+                bounds: RectF::from(r),
+                ..Default::default()
+            });
+        }
+        scene.root().render(&mut frame.renderer);
+        frame.renderer.pop_rounded_clip();
+        frame.renderer.pop_rounded_clip();
+        let image = frame.pixels();
+        assert_eq!(image.pixel(82, 40) != 0xffff_0000, touches);
+        assert_eq!(image.pixel(60, 40), 0xffff_0000);
+    }
+}

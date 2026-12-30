@@ -1136,13 +1136,13 @@ impl BackdropFilter {
             (glass.enabled && shaped).then(|| shape_bounds(shape).scaled(scale)),
             clip,
             source_rect(&sources[0]),
-            scale,
-            glass,
         ) else {
             return;
         };
         let bounds = area.bounds;
-        let coverage = area.reads;
+        let Some(coverage) = area.reads(scale, glass) else {
+            return;
+        };
         let sigma = ((if glass.enabled {
             glass.blur_sigma.max(0.05)
         } else {

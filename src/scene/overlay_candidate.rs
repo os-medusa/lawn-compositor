@@ -10,8 +10,8 @@
 
 //! Original scene overlay strategy. The native display controller may still
 //! reject a proposed plane; composition is always a valid fallback.
-mod backdrop_reads;
-use backdrop_reads::ReadPlan;
+mod effect_barriers;
+use effect_barriers::{EffectPlan, SurfacePaintOrder};
 
 use super::{
     node::{Content, NodeRef, NodeView},
@@ -63,7 +63,7 @@ struct SceneItem {
     presentation: Option<Rc<PresentationContent>>,
 }
 enum ContentSource<'a> {
-    Committed(&'a mut ReadPlan),
+    Committed(&'a mut EffectPlan),
     Sampled,
 }
 fn flatten(
@@ -107,6 +107,7 @@ fn flatten(
         }
         return;
     }
+    let backdrop_before = items.len();
     let children = node.children();
     let split = node.children_below_parent().min(children.len());
     for child in children.iter().take(split) {
@@ -117,6 +118,7 @@ fn flatten(
         (ContentSource::Committed(_), Some(surface)) => surface.committed_content(),
         _ => node.content(),
     };
+    let subsurface_before = items.len();
     if content != Content::None && !bounds.is_empty() {
         items.push(SceneItem {
             bounds,
@@ -129,6 +131,7 @@ fn flatten(
             presentation: surface.as_ref().and_then(|s| s.presentation_content()),
         });
     }
+    let content_glass_before = items.len();
     for child in children.iter().skip(split) {
         child.with(|node| flatten(node, output, items, source));
     }
@@ -136,7 +139,19 @@ fn flatten(
         if let Some(surface) = surface {
             // Conservatively include all descendants in this surface's scope;
             // paint_over_children_below and content glass may read them.
-            plan.surface(items.len(), node, &surface);
+            // A committed buffer may be uploaded after planning. A
+            // texture-only shell node may already have a sample to draw.
+            let may_paint_body = content != Content::None || surface.texture().is_some();
+            plan.surface(
+                items.len(),
+                SurfacePaintOrder {
+                    backdrop: may_paint_body.then_some(backdrop_before),
+                    subsurface: subsurface_before,
+                    content_glass: may_paint_body.then_some(content_glass_before),
+                },
+                node,
+                &surface,
+            );
         } else if !node.proven_local_backdrop_behavior() {
             plan.unknown(items.len());
         }
@@ -325,7 +340,7 @@ pub fn propose_overlays_in_viewport(
     let local =
         |rect: Rect| rect.translated(output.x().saturating_neg(), output.y().saturating_neg());
     let mut items = Vec::new();
-    let mut reads = ReadPlan::new(output, output_pixels, scale);
+    let mut reads = EffectPlan::new(output, output_pixels, scale);
     flatten(
         root,
         output,
@@ -424,7 +439,7 @@ mod backdrop_read_tests {
         let group = root.add_child(group).unwrap();
         for (scale, pixels) in [(1., Size::new(256, 96)), (1.25, Size::new(320, 120))] {
             let collect = || {
-                let mut reads = ReadPlan::new(viewport, pixels, scale);
+                let mut reads = EffectPlan::new(viewport, pixels, scale);
                 let mut items = Vec::new();
                 flatten(
                     &root,
@@ -492,7 +507,7 @@ mod backdrop_read_tests {
         outer.set_overview_presentation(Some(clip), false);
         let outer = root.add_child(outer).unwrap();
         let collect = || {
-            let mut reads = ReadPlan::new(viewport, pixels, 1.25);
+            let mut reads = EffectPlan::new(viewport, pixels, 1.25);
             let mut items = Vec::new();
             flatten(
                 &root,
@@ -527,5 +542,73 @@ mod backdrop_read_tests {
         // The CPU rejects a clip wholly off-output instead.
         outer.with(|n| n.set_overview_presentation(Some(Rect::new(-242, 10, 2, 40)), false));
         assert!(!collect().blocks(0, red));
+    }
+
+    #[test]
+    fn touching_shader_masks_do_not_erase_constant_effect_writes() {
+        use crate::{render::renderer::set_opaque_backdrop, scene::surface_node::SubsurfaceBlur};
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_opaque_backdrop(None);
+            }
+        }
+        let _restore = Restore;
+        set_opaque_backdrop(Some(Color {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: 1.,
+        }));
+        let viewport = Rect::new(-202, 0, 256, 96);
+        let pixels = Size::new(320, 120);
+        let body = Rect::new(-142, 10, 60, 40);
+        let lens = Rect::new(-136, 10, 40, 40);
+        let clip = Rect::new(-142, 10, 6, 40);
+        let root = Node::default();
+        let lower = ColorNode::create(Color::default(), "lower plane proxy");
+        lower.set_geometry(Rect::new(-137, 24, 4, 24));
+        root.add_child(lower).unwrap();
+        let outer = Node::default();
+        let inner = Node::default();
+        let glass = SurfaceNode::create("constant glass");
+        glass.set_geometry(body);
+        SurfaceNode::set_subsurface_blur(
+            &glass,
+            SubsurfaceBlur {
+                rect: lens.translated(-body.x(), -body.y()),
+                ..Default::default()
+            },
+        );
+        let glass = inner.add_child(glass).unwrap();
+        inner.set_overview_presentation(Some(lens), false);
+        outer.add_child(inner).unwrap();
+        outer.set_overview_presentation(Some(clip), false);
+        let outer = root.add_child(outer).unwrap();
+        let collect = || {
+            let mut effects = EffectPlan::new(viewport, pixels, 1.25);
+            let mut items = Vec::new();
+            flatten(
+                &root,
+                viewport,
+                &mut items,
+                &mut ContentSource::Committed(&mut effects),
+            );
+            assert!(items[0].opaque);
+            effects
+        };
+        assert!(!clip.intersects(lens));
+        // EGL oracle: despite logically disjoint ancestor masks, the
+        // overlapping antialias coverage changes pixel (82,40).
+        let touching = Rect::new(82, 40, 1, 1);
+        let effects = collect();
+        assert!(effects.blocks(0, touching));
+        assert!(!effects.blocks(0, Rect::new(60, 40, 1, 1))); // no blur read halo
+        assert!(!effects.blocks(1, touching)); // effect painted before later plane
+        glass.with(|n| n.set_visible(false));
+        assert!(!collect().blocks(0, touching));
+        glass.with(|n| n.set_visible(true));
+        outer.with(|n| n.set_overview_presentation(Some(Rect::new(-242, 0, 8, 8)), false));
+        assert!(!collect().blocks(0, touching)); // proven CPU rejection
     }
 }
