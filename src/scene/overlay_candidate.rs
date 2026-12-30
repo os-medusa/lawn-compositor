@@ -72,6 +72,22 @@ fn flatten(
     items: &mut Vec<SceneItem>,
     source: &mut ContentSource<'_>,
 ) {
+    flatten_impl::<true>(node, output, items, source);
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLATTEN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn flatten_impl<const PROJECT: bool>(
+    node: &NodeView,
+    output: Rect,
+    items: &mut Vec<SceneItem>,
+    source: &mut ContentSource<'_>,
+) {
+    #[cfg(test)]
+    FLATTEN_VISITS.set(FLATTEN_VISITS.get() + 1);
     let output = node.clipped_area(output);
     // The logical intersection is a WRITE bound, not the CPU traversal's
     // read eligibility. Nested shader clips may touch, and GLES may capture
@@ -84,6 +100,11 @@ fn flatten(
         return;
     }
     if !node.is_visible() && !node.paints_when_hidden() {
+        return;
+    }
+    if PROJECT
+        && node.projection_excludes_output(output, matches!(source, ContentSource::Committed(_)))
+    {
         return;
     }
     let paint_bounds = node.absolute_paint_bounds();
@@ -111,7 +132,7 @@ fn flatten(
     let children = node.children();
     let split = node.children_below_parent().min(children.len());
     for child in children.iter().take(split) {
-        child.with(|node| flatten(node, output, items, source));
+        child.with(|node| flatten_impl::<PROJECT>(node, output, items, source));
     }
     let surface = node.behavior::<SurfaceNode>();
     let content = match (&*source, &surface) {
@@ -133,7 +154,7 @@ fn flatten(
     }
     let content_glass_before = items.len();
     for child in children.iter().skip(split) {
-        child.with(|node| flatten(node, output, items, source));
+        child.with(|node| flatten_impl::<PROJECT>(node, output, items, source));
     }
     if let ContentSource::Committed(plan) = source {
         if let Some(surface) = surface {
@@ -198,14 +219,15 @@ fn has_animation(node: &NodeView, viewport: Rect) -> bool {
     if !node.is_visible() && !node.paints_when_hidden() {
         return false;
     }
-    (node.is_window_animation()
-        && node.paints_subtree()
-        && node.absolute_paint_bounds().intersects(viewport))
-        || node.children().iter().any(|child| {
-            child
-                .with(|node| has_animation(node, viewport))
-                .unwrap_or(false)
-        })
+    !node.rectangular_group()
+        && ((node.is_window_animation()
+            && node.paints_subtree()
+            && node.absolute_paint_bounds().intersects(viewport))
+            || node.children().iter().any(|child| {
+                child
+                    .with(|node| has_animation(node, viewport))
+                    .unwrap_or(false)
+            }))
 }
 
 fn is_unscaled(surface: &SurfaceNode, pixels: Size) -> bool {
@@ -610,5 +632,224 @@ mod backdrop_read_tests {
         glass.with(|n| n.set_visible(true));
         outer.with(|n| n.set_overview_presentation(Some(Rect::new(-242, 0, 8, 8)), false));
         assert!(!collect().blocks(0, touching)); // proven CPU rejection
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::{
+        render::{glass::GlassParams, renderer::Color},
+        scene::{
+            node::Node,
+            node_behavior::{ColorNode, NodeBehavior},
+            surface_node::{Blur, SurfaceNode},
+        },
+    };
+    use lawn_toolkit::base::geometry::Point;
+    use std::cell::Cell;
+
+    type ItemEvidence = (
+        Rect,
+        bool,
+        Option<NodeRef>,
+        Option<*const PresentationContent>,
+    );
+
+    fn collect<const PROJECT: bool>(
+        root: &NodeView,
+        viewport: Rect,
+        committed: bool,
+    ) -> (Vec<ItemEvidence>, Vec<bool>, usize) {
+        FLATTEN_VISITS.set(0);
+        let mut items = Vec::new();
+        let mut effect_plan = EffectPlan::new(viewport, viewport.size(), 1.);
+        let mut source = if committed {
+            ContentSource::Committed(&mut effect_plan)
+        } else {
+            ContentSource::Sampled
+        };
+        flatten_impl::<PROJECT>(root, viewport, &mut items, &mut source);
+        let visited = FLATTEN_VISITS.get();
+        let blocks = (0..items.len())
+            .flat_map(|i| {
+                [
+                    Rect::new(0, 0, 100, 100),
+                    Rect::new(20, 20, 1, 1),
+                    Rect::new(90, 40, 5, 5),
+                ]
+                .map(|rect| effect_plan.blocks(i, rect))
+            })
+            .collect();
+        let evidence = items
+            .into_iter()
+            .map(|item| {
+                (
+                    item.bounds,
+                    item.opaque,
+                    item.surface,
+                    item.presentation.as_ref().map(Rc::as_ptr),
+                )
+            })
+            .collect();
+        (evidence, blocks, visited)
+    }
+
+    fn color(parent: &NodeView, geometry: Rect) -> NodeRef {
+        let child = ColorNode::create(
+            Color {
+                r: 1.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+            "ordinary",
+        );
+        child.set_geometry(geometry);
+        parent.add_child(child).unwrap()
+    }
+
+    fn equal_plan(root: &NodeView, viewport: Rect, committed: bool) -> (usize, usize) {
+        let (items, effects, visits) = collect::<true>(root, viewport, committed);
+        let (expected, expected_effects, baseline) = collect::<false>(root, viewport, committed);
+        assert_eq!(items, expected);
+        assert_eq!(effects, expected_effects);
+        (visits, baseline)
+    }
+
+    #[test]
+    fn warm_off_output_projection_avoids_visiting_ordinary_descendants() {
+        let root = Node::default();
+        let viewport = Rect::new(0, 0, 100, 100);
+        color(&root, viewport);
+        let group = Node::default();
+        group.set_position(Point::new(300, 20));
+        let mut last = None;
+        for i in 0..256 {
+            last = Some(color(&group, Rect::new(i, 0, 2, 2)));
+        }
+        root.add_child(group).unwrap();
+        let last = last.unwrap();
+        // The same root and viewport are queried again; count real flatten
+        // visits independently of the cost of constructing the projection.
+        for committed in [false, true] {
+            equal_plan(&root, viewport, committed);
+            let misses = NodeView::projection_misses();
+            assert_eq!(equal_plan(&root, viewport, committed), (3, 259));
+            last.with(|n| n.notify_damage(&Region::from(Rect::new(0, 0, 1, 1))))
+                .unwrap();
+            assert_eq!(equal_plan(&root, viewport, committed), (3, 259));
+            assert_eq!(NodeView::projection_misses(), misses);
+        }
+    }
+
+    #[test]
+    fn projection_keeps_protruding_children_order_and_old_new_placements() {
+        let root = Node::default();
+        let left = Rect::new(-100, 0, 100, 100);
+        let right = Rect::new(0, 0, 100, 100);
+        color(&root, left);
+        color(&root, right);
+        let group = Node::default();
+        group.set_geometry(Rect::new(300, 0, 10, 10));
+        let inner = color(&group, Rect::new(-325, 1, 20, 20));
+        let extra = color(&group, Rect::new(-305, 10, 10, 10));
+        let group = root.add_child(group).unwrap();
+        // Generated operation histories: each move/visibility/reorder and
+        // repeated query is checked against the uncached traversal.
+        let mut seed = 529u32;
+        for _ in 0..128 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = (seed % 600) as i32 - 300;
+            group.with(|n| n.set_position(Point::new(x, 0))).unwrap();
+            inner.with(|n| n.set_visible(seed & 1 == 0)).unwrap();
+            inner
+                .with(|n| n.notify_damage(&Region::from(Rect::new(1, 1, 1, 1))))
+                .unwrap();
+            if seed & 2 != 0 {
+                group.with(|n| n.raise(&inner)).unwrap();
+            } else {
+                group.with(|n| n.lower(&inner)).unwrap();
+            }
+            for viewport in [left, right] {
+                for committed in [true, false] {
+                    equal_plan(&root, viewport, committed);
+                }
+            }
+        }
+        // Removed child retained elsewhere; reattachment changes ancestry,
+        // not the cached subtree's local geometry.
+        let detached = group.with(|n| n.remove_child(&extra)).flatten().unwrap();
+        root.add_child(detached).unwrap();
+        for viewport in [left, right] {
+            for committed in [true, false] {
+                equal_plan(&root, viewport, committed);
+            }
+        }
+    }
+
+    #[test]
+    fn client_effects_and_unknown_dynamic_bounds_keep_committed_walk() {
+        let root = Node::default();
+        let viewport = Rect::new(0, 0, 100, 100);
+        color(&root, viewport);
+        let group = Node::default();
+        group.set_position(Point::new(300, 0));
+        let surface = SurfaceNode::create("surface outside output");
+        surface.set_geometry(Rect::new(0, 0, 40, 40));
+        let surface = group.add_child(surface).unwrap();
+        let group = root.add_child(group).unwrap();
+        // Plane planning cannot assume surfaces contain no backdrop reads.
+        assert_eq!(equal_plan(&root, viewport, true), (4, 4));
+        assert_eq!(equal_plan(&root, viewport, false), (3, 4));
+        surface
+            .with(|node| {
+                SurfaceNode::set_background_blur(
+                    node,
+                    Blur {
+                        rect: Rect::new(0, 0, 40, 40),
+                        glass: GlassParams {
+                            plain_sigma: 8.,
+                            ignores_opaque_backdrop: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        // Live effect barriers still come from the current SurfaceNode.
+        assert_eq!(equal_plan(&root, viewport, true), (4, 4));
+        group
+            .with(|node| node.set_position(Point::new(50, 0)))
+            .unwrap();
+        assert_eq!(equal_plan(&root, viewport, true), (4, 4));
+        assert!(collect::<true>(&root, viewport, true).1[0]);
+
+        struct Dynamic(Cell<bool>);
+        impl NodeBehavior for Dynamic {
+            fn content(&self) -> Content {
+                Content::Opaque
+            }
+            fn absolute_paint_bounds(&self, node: &NodeView) -> Rect {
+                if self.0.get() {
+                    Rect::new(0, 0, 30, 30)
+                } else {
+                    node.absolute_geometry()
+                }
+            }
+        }
+        let dynamic = Rc::new(Dynamic(Cell::new(false)));
+        let far = Node::default();
+        far.set_position(Point::new(1000, 0));
+        let body = Node::with_behavior("dynamic", dynamic.clone());
+        body.set_geometry(Rect::new(0, 0, 10, 10));
+        far.add_child(body).unwrap();
+        root.add_child(far).unwrap();
+        for visible in [false, true] {
+            dynamic.0.set(visible); // No notify_changed, generic behavior.
+            equal_plan(&root, viewport, true);
+            equal_plan(&root, viewport, false);
+        }
     }
 }

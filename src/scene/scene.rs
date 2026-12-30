@@ -108,6 +108,7 @@ impl Scene {
     pub fn requires_full_repaint(&self, viewport: Rect) -> bool {
         fn visit(node: &NodeView, viewport: Rect) -> bool {
             (node.is_visible() || node.paints_when_hidden())
+                && !node.rectangular_group()
                 && ((node.requires_full_repaint() && node.absolute_geometry().intersects(viewport))
                     || node
                         .children()

@@ -4,12 +4,15 @@
 //! Original scene/node.h and node.cpp: parent-owned trees, child stacking,
 //! accumulated geometry, visibility, change notification and damage history.
 //! Original virtual node behavior is connected through NodeBehavior.
+mod composition_projection;
 use super::{
-    node_behavior::{NodeBehavior, PlainNode},
+    node_behavior::{ColorNode, NodeBehavior, PlainNode, TextureNode},
     surface_node::SurfaceNode,
+    wallpaper_node::WallpaperNode,
     window_animation::{AnimationStyle, WindowAnimation},
 };
 use crate::render::renderer::Renderer;
+use composition_projection::RectangularProjection;
 use lawn_toolkit::base::{
     geometry::{Point, PointF, Rect},
     region::Region,
@@ -25,6 +28,11 @@ use std::{
 
 static NEXT_DAMAGE_ID: AtomicU64 = AtomicU64::new(0);
 static MUTATIONS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static PROJECTION_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DamageId(u64);
@@ -82,6 +90,14 @@ impl NodeRef {
 
 type Changed = Rc<dyn Fn()>;
 
+#[derive(Clone, Copy, Default)]
+enum ProjectionCache {
+    #[default]
+    Dirty,
+    Unknown,
+    Rectangular(RectangularProjection),
+}
+
 struct State {
     id: DamageId,
     color_tag_count: usize,
@@ -103,6 +119,7 @@ struct State {
     overview_input_blocked: bool,
     excluded_from_capture: bool,
     children_below_parent: usize,
+    projection: ProjectionCache,
     behavior: Rc<dyn NodeBehavior>,
 }
 
@@ -159,6 +176,7 @@ impl Node {
                     overview_input_blocked: false,
                     excluded_from_capture: false,
                     children_below_parent: 0,
+                    projection: ProjectionCache::Dirty,
                     behavior,
                 })),
             },
@@ -221,6 +239,7 @@ impl NodeView {
             state.children.push(child);
             state.child_order.push(reference.clone());
         }
+        self.invalidate_projection();
         reference.with(NodeView::notify_changed);
         Ok(reference)
     }
@@ -235,6 +254,7 @@ impl NodeView {
             state.child_order.retain(|node| node != child);
             state.children.remove(index)
         };
+        self.invalidate_projection();
         // As in the original, removal notifies the old ancestry before the
         // parent pointer and colour counts are detached.
         result.notify_changed();
@@ -332,6 +352,91 @@ impl NodeView {
         self.notify_changed();
     }
 
+    fn invalidate_projection(&self) {
+        for ancestor in self.ancestors() {
+            let old = ancestor.with(|node| std::mem::take(&mut node.inner.borrow_mut().projection));
+            // A valid ancestor projection requires every member to have
+            // been projected. A dirty child cannot leave a valid proof above.
+            if matches!(old, Some(ProjectionCache::Dirty) | None) {
+                break;
+            }
+        }
+    }
+
+    fn composition_projection(&self) -> Option<RectangularProjection> {
+        let (geometry, paints, has_surface, children) = {
+            let state = self.inner.borrow();
+            match state.projection {
+                ProjectionCache::Rectangular(projection) => return Some(projection),
+                ProjectionCache::Unknown => return None,
+                ProjectionCache::Dirty => {}
+            }
+            #[cfg(test)]
+            PROJECTION_MISSES.set(PROJECTION_MISSES.get() + 1);
+            let behavior = &*state.behavior;
+            let plain = behavior.downcast_ref::<PlainNode>().is_some();
+            let surface = behavior.downcast_ref::<SurfaceNode>().is_some();
+            // These types have fixed rectangular bounds and never replace
+            // their subtree. Generic behavior and animation state are live.
+            let paints = surface
+                || behavior.downcast_ref::<ColorNode>().is_some()
+                || behavior.downcast_ref::<TextureNode>().is_some()
+                || behavior.downcast_ref::<WallpaperNode>().is_some();
+            if !plain && !paints {
+                drop(state);
+                self.inner.borrow_mut().projection = ProjectionCache::Unknown;
+                return None;
+            }
+            (state.geometry, paints, surface, state.child_order.clone())
+        };
+        let projection = (|| {
+            let mut projected = RectangularProjection::new(geometry, paints, has_surface)?;
+            for child in children {
+                let child = child.with(Self::composition_projection)??;
+                projected.include(child, geometry.top_left())?;
+            }
+            Some(projected)
+        })();
+        self.inner.borrow_mut().projection =
+            projection.map_or(ProjectionCache::Unknown, ProjectionCache::Rectangular);
+        projection
+    }
+
+    #[cfg(test)]
+    pub(super) fn projection_misses() -> usize {
+        PROJECTION_MISSES.get()
+    }
+
+    /// A rectangular group cannot require an animation/full-repaint walk.
+    /// Leaves are cheaper to query directly. This is metadata only: it
+    /// carries no buffer readiness, opacity or effect-state assertion.
+    pub(super) fn rectangular_group(&self) -> bool {
+        let branch = !self.inner.borrow().child_order.is_empty();
+        branch && self.composition_projection().is_some()
+    }
+
+    pub(super) fn projection_excludes_output(&self, viewport: Rect, committed: bool) -> bool {
+        let branch = !self.inner.borrow().child_order.is_empty();
+        if !branch {
+            return false;
+        }
+        let Some(projection) = self.composition_projection() else {
+            return false;
+        };
+        // Even a surface outside the output may issue live nonlocal reads.
+        // The sampled traversal only counts its body. Committed planning
+        // still needs every live surface's effect barrier.
+        if committed && projection.has_surface {
+            return false;
+        }
+        projection.excludes_output(
+            viewport,
+            self.ancestors()
+                .skip(1)
+                .filter_map(|node| node.with(NodeView::position)),
+        )
+    }
+
     pub fn geometry(&self) -> Rect {
         self.inner.borrow().geometry
     }
@@ -342,6 +447,7 @@ impl NodeView {
         }
         state.geometry = geometry;
         drop(state);
+        self.invalidate_projection();
         self.notify_changed();
     }
     pub fn position(&self) -> Point {
