@@ -1,7 +1,7 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
 use super::dbus_export::{DBusExport, local, persist, warn};
-use crate::{core::preferences::preferences_file, ipc::local_dispatch::LocalProxy};
+use crate::{core::preferences::lawn_input_preferences_file, ipc::local_dispatch::LocalProxy};
 use lawn_toolkit::base::{
     dbus::Connection, event_loop::EventLoop, settings::Settings, signal::Signal,
 };
@@ -11,8 +11,8 @@ use std::{
     rc::Rc,
 };
 use zbus::object_server::SignalEmitter;
-const SERVICE: &str = "org.cutefish.Touchpad1";
-const PATH: &str = "/org/cutefish/Touchpad1";
+const SERVICE: &str = "ru.medusium.lawn.Touchpad1";
+const PATH: &str = "/ru/medusium/lawn/Touchpad";
 pub struct TouchpadSettings {
     settings: RefCell<Settings>,
     export: RefCell<Option<DBusExport<TouchpadWire, Self>>>,
@@ -45,7 +45,8 @@ impl TouchpadSettings {
     pub const MINIMUM_SCROLL_SPEED: f64 = 0.1;
     pub const MAXIMUM_SCROLL_SPEED: f64 = 2.0;
     pub fn new(file: Option<PathBuf>) -> Rc<Self> {
-        let settings = Settings::new(file.unwrap_or_else(|| preferences_file("compositor")));
+        let settings =
+            Settings::new(file.unwrap_or_else(|| lawn_input_preferences_file("Touchpad")));
         let available = false;
         let enabled = settings.bool_value("Touchpad/enabled", true);
         let disable_with_mouse = settings.bool_value("Touchpad/disableWithMouse", false);
@@ -267,7 +268,7 @@ impl TouchpadSettings {
 struct TouchpadWire {
     owner: LocalProxy<TouchpadSettings>,
 }
-#[zbus::interface(name = "org.cutefish.Touchpad1")]
+#[zbus::interface(name = "ru.medusium.lawn.Touchpad1")]
 impl TouchpadWire {
     #[zbus(property(emits_changed_signal = "false"), name = "available")]
     async fn available(&self) -> zbus::fdo::Result<bool> {

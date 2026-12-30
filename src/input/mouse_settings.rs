@@ -1,7 +1,7 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
 use super::dbus_export::{DBusExport, local, persist, warn};
-use crate::{core::preferences::preferences_file, ipc::local_dispatch::LocalProxy};
+use crate::{core::preferences::lawn_input_preferences_file, ipc::local_dispatch::LocalProxy};
 use lawn_toolkit::base::{
     dbus::Connection, event_loop::EventLoop, settings::Settings, signal::Signal,
 };
@@ -11,8 +11,8 @@ use std::{
     rc::Rc,
 };
 use zbus::object_server::SignalEmitter;
-const SERVICE: &str = "org.cutefish.Mouse1";
-const PATH: &str = "/org/cutefish/Mouse1";
+const SERVICE: &str = "ru.medusium.lawn.Mouse1";
+const PATH: &str = "/ru/medusium/lawn/Mouse";
 pub struct MouseSettings {
     settings: RefCell<Settings>,
     export: RefCell<Option<DBusExport<MouseWire, Self>>>,
@@ -30,11 +30,11 @@ pub struct MouseSettings {
 }
 impl MouseSettings {
     pub fn new(file: Option<PathBuf>) -> Rc<Self> {
-        let settings = Settings::new(file.unwrap_or_else(|| preferences_file("compositor")));
+        let settings = Settings::new(file.unwrap_or_else(|| lawn_input_preferences_file("Mouse")));
         let available = false;
         let left_handed = settings.bool_value("Mouse/leftHanded", false);
         let natural_scroll = settings.bool_value("Mouse/naturalScroll", true);
-        let acceleration = !settings.bool_value("Mouse/accelerationProfile", false);
+        let acceleration = settings.bool_value("Mouse/acceleration", true);
         let pointer_acceleration = {
             let value = settings.double_value("Mouse/pointerAcceleration", 0.0);
             if value.is_finite() {
@@ -130,7 +130,7 @@ impl MouseSettings {
         if self.acceleration.replace(value) == value {
             return;
         }
-        self.save(|settings| settings.set_bool("Mouse/accelerationProfile", !value));
+        self.save(|settings| settings.set_bool("Mouse/acceleration", value));
         self.notify(&self.acceleration_changed, "accelerationChanged");
     }
     pub fn pointer_acceleration(&self) -> f64 {
@@ -154,7 +154,7 @@ impl MouseSettings {
 struct MouseWire {
     owner: LocalProxy<MouseSettings>,
 }
-#[zbus::interface(name = "org.cutefish.Mouse1")]
+#[zbus::interface(name = "ru.medusium.lawn.Mouse1")]
 impl MouseWire {
     #[zbus(property(emits_changed_signal = "false"), name = "available")]
     async fn available(&self) -> zbus::fdo::Result<bool> {

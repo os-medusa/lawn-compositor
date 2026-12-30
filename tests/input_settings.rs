@@ -1,7 +1,7 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
 use lawn_compositor::{
-    core::main_loop::MainLoop,
+    core::{main_loop::MainLoop, preferences::set_config_home_for_testing},
     input::{
         mouse_settings::MouseSettings, touchpad_settings::TouchpadSettings,
         touchscreen_settings::TouchscreenSettings,
@@ -82,8 +82,8 @@ fn source_mouse_defaults_persistence_keys_and_notifications() {
         Some(b"true".as_slice())
     );
     assert_eq!(
-        stored.raw_value("Mouse/accelerationProfile"),
-        Some(b"true".as_slice())
+        stored.raw_value("Mouse/acceleration"),
+        Some(b"false".as_slice())
     );
     assert_eq!(
         stored.raw_value("Mouse/pointerAcceleration"),
@@ -180,6 +180,45 @@ fn source_touchpad_nonfinite_settings_and_speed_clamp() {
     s.set_scroll_speed(-1.);
     assert_eq!(s.pointer_acceleration(), -1.);
     assert_eq!(s.scroll_speed(), 0.1);
+}
+#[test]
+fn lawn_pointer_defaults_ignore_legacy_and_persist_independently() {
+    let dir = Directory::new();
+    set_config_home_for_testing(dir.0.clone());
+    let legacy = dir.0.join("cutefish/compositor.conf");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let mut old = Settings::new(legacy.clone());
+    old.set_bool("Mouse/leftHanded", true);
+    old.set_bool("Mouse/accelerationProfile", true);
+    old.set_bool("Touchpad/tapToClick", true);
+    old.sync().unwrap();
+    let original = fs::read(&legacy).unwrap();
+
+    let mouse = MouseSettings::new(None);
+    let pad = TouchpadSettings::new(None);
+    assert!(!mouse.left_handed());
+    assert!(mouse.acceleration());
+    assert!(!pad.tap_to_click());
+    let mouse_file = dir.0.join("medusium/ru.medusium.lawn.Mouse.conf");
+    let pad_file = dir.0.join("medusium/ru.medusium.lawn.Touchpad.conf");
+    assert!(!mouse_file.exists());
+    assert!(!pad_file.exists());
+
+    mouse.set_pointer_acceleration(0.4);
+    pad.set_tap_to_click(true);
+    mouse.set_natural_scroll(false);
+    pad.set_scroll_speed(1.5);
+
+    let mouse = MouseSettings::new(None);
+    let pad = TouchpadSettings::new(None);
+    assert_eq!(mouse.pointer_acceleration(), 0.4);
+    assert!(!mouse.natural_scroll());
+    assert!(pad.tap_to_click());
+    assert_eq!(pad.scroll_speed(), 1.5);
+    assert!(mouse_file.is_file());
+    assert!(pad_file.is_file());
+    assert_eq!(fs::read(legacy).unwrap(), original);
+    set_config_home_for_testing(PathBuf::new());
 }
 const ELAN: &str = "ELAN2514:00 04F3:2AF1";
 const WACOM: &str = "Wacom HID 5256 Finger";
@@ -324,10 +363,10 @@ impl Bus {
         self.run(async move { client.proxy(":1.10", path, iface).call(name, &body).await })
     }
 }
-const MOUSE: &str = "org.cutefish.Mouse1";
-const MOUSE_PATH: &str = "/org/cutefish/Mouse1";
-const PAD: &str = "org.cutefish.Touchpad1";
-const PAD_PATH: &str = "/org/cutefish/Touchpad1";
+const MOUSE: &str = "ru.medusium.lawn.Mouse1";
+const MOUSE_PATH: &str = "/ru/medusium/lawn/Mouse";
+const PAD: &str = "ru.medusium.lawn.Touchpad1";
+const PAD_PATH: &str = "/ru/medusium/lawn/Touchpad";
 const SCREEN: &str = "org.cutefish.Touchscreen1";
 const SCREEN_PATH: &str = "/org/cutefish/Touchscreen1";
 #[test]
@@ -337,6 +376,19 @@ fn source_mouse_native_properties_methods_signals_and_restart() {
     for iteration in 0..2 {
         let s = MouseSettings::new(Some(dir.file()));
         assert!(s.register_with_bus(bus.main.event_loop(), bus.server.clone()));
+        assert!(
+            bus.call(
+                "/org/cutefish/Mouse1",
+                "org.cutefish.Mouse1",
+                "setLeftHanded",
+                (true,)
+            )
+            .is_err()
+        );
+        assert!(
+            bus.call(MOUSE_PATH, "org.cutefish.Mouse1", "setLeftHanded", (true,))
+                .is_err()
+        );
         assert_eq!(
             bool::try_from(bus.prop(MOUSE_PATH, MOUSE, "leftHanded")).unwrap(),
             iteration != 0
@@ -400,6 +452,19 @@ fn source_touchpad_native_properties_methods_and_restart() {
     for iteration in 0..2 {
         let s = TouchpadSettings::new(Some(dir.file()));
         assert!(s.register_with_bus(bus.main.event_loop(), bus.server.clone()));
+        assert!(
+            bus.call(
+                "/org/cutefish/Touchpad1",
+                "org.cutefish.Touchpad1",
+                "setEnabled",
+                (false,)
+            )
+            .is_err()
+        );
+        assert!(
+            bus.call(PAD_PATH, "org.cutefish.Touchpad1", "setEnabled", (false,))
+                .is_err()
+        );
         assert_eq!(
             bool::try_from(bus.prop(PAD_PATH, PAD, "enabled")).unwrap(),
             iteration == 0

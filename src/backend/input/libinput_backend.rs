@@ -130,8 +130,8 @@ impl LibinputBackend {
     ) -> Option<Rc<Self>> {
         Self::create_with_settings(session, input, dispatcher, ev, None, true)
     }
-    /// The runtime constructor uses the source compositor.conf and native
-    /// session bus. Tests can supply an isolated file and suppress exports.
+    /// The runtime constructor uses per-device default preferences and the
+    /// native session bus. Tests can supply an isolated file and suppress exports.
     fn create_with_settings(
         session: Rc<dyn Session>,
         input: Rc<InputManager>,
