@@ -335,7 +335,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
                     return;
                 }
                 if state.validate_xdg_commit(id) && state.validate_layer_commit(id) {
-                    let _ = state.mutate_surfaces(|tree| tree.commit(id));
+                    state.commit_native_surface(id);
                 }
             }
             wl_surface::Request::SetBufferTransform { transform } => {
@@ -377,6 +377,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for ProtocolState {
     ) {
         state.foreign_surface_destroying(resource);
         if let Some(id) = data.0 {
+            state.syncobj_surfaces.remove(&id);
             let resources = state.surface_resources.clone();
             state.surfaces.mutate_when_idle(move |tree| {
                 tree.destroy_surface(id);

@@ -1379,8 +1379,8 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
             extension.set_acquire_point(&timeline, 1, 2);
             extension.set_release_point(&replaced, 1, 8);
             extension.set_release_point(&timeline, 1, 9);
+            extension.set_release_point(&timeline, 1, 9);
             timeline.destroy();
-            replaced.destroy();
             sync.destroy();
             surface.attach(Some(&buffer), 0, 0);
             surface.commit();
@@ -1388,6 +1388,11 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
             q.roundtrip(&mut state).unwrap();
             tx.send(()).unwrap();
             permit.recv().unwrap();
+            // Destroying this extension discards new pending metadata, not
+            // the release obligation owned by the previous committed buffer.
+            extension.set_release_point(&replaced, 1, 33);
+            extension.destroy();
+            replaced.destroy();
             q.roundtrip(&mut state).unwrap();
             tx.send(()).unwrap();
             permit.recv().unwrap();
@@ -1396,7 +1401,6 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
             q.roundtrip(&mut state).unwrap();
             tx.send(()).unwrap();
             permit.recv().unwrap();
-            extension.destroy();
             p.destroy();
             buffer.destroy();
             surface.destroy();
@@ -1408,10 +1412,8 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
         let id = fixture.id();
         let timeline = mock.timelines.borrow()[0].clone();
         let hi = 1u64 << 32;
-        assert_eq!(
-            *mock.timelines.borrow()[1].signals.borrow(),
-            [(hi + 8, false)]
-        );
+        // Replacing a pending point is not a signal, even on a different timeline.
+        assert!(mock.timelines.borrow()[1].signals.borrow().is_empty());
         if eventfd || export {
             assert!(timeline.signals.borrow().is_empty());
         } else {
@@ -1453,6 +1455,10 @@ fn native_syncobj_points_wait_eventfd_fallback_and_release_after_detach() {
         }
         go.send(()).unwrap();
         fixture.recv(&rx);
+        assert!(mock.timelines.borrow()[1].signals.borrow().is_empty());
+        if eventfd || export {
+            assert!(timeline.signals.borrow().is_empty());
+        }
         go.send(()).unwrap();
         fixture.recv(&rx);
         assert_eq!(*timeline.signals.borrow(), [(hi + 9, false)]);

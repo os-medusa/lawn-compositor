@@ -140,7 +140,8 @@ pub struct ProtocolState {
         linux_drm_syncobj::SyncobjDeviceId,
         Rc<dyn crate::render::drm_syncobj::SyncobjDevice>,
     >,
-    syncobj_surfaces: HashMap<ObjectId, Rc<linux_drm_syncobj::SyncobjSurface>>,
+    syncobj_surfaces:
+        HashMap<crate::compositor::sub_surface::SurfaceId, linux_drm_syncobj::SyncobjSurface>,
     syncobj_timelines: HashMap<ObjectId, Rc<dyn crate::render::drm_syncobj::SyncobjTimeline>>,
     next_dmabuf_manager: u64,
     dmabuf_managers:

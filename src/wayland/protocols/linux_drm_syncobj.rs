@@ -8,8 +8,8 @@ use super::ProtocolState;
 use crate::{
     compositor::{
         buffer::{BufferRelease, TimelineId},
-        sub_surface::{SurfaceHierarchy, SurfaceId},
-        surface_observer::{ObserverId, SurfaceObserver},
+        sub_surface::SurfaceId,
+        surface::Surface,
     },
     render::{
         drm_syncobj::{SyncobjDevice, SyncobjTimeline},
@@ -93,79 +93,78 @@ impl Drop for TimelineRelease {
     }
 }
 
+// Protocol requests replace pending metadata, not release obligations. Only a
+// validated commit with a newly attached buffer may arm a TimelineRelease.
+type Point = (Rc<dyn SyncobjTimeline>, u64);
+
+#[derive(Default)]
+struct PendingPoints {
+    acquire: Option<Point>,
+    release: Option<Point>,
+}
+
 pub(super) struct SyncobjSurface {
     resource: WlWeak<surface::WpLinuxDrmSyncobjSurfaceV1>,
-    surface: Cell<Option<SurfaceId>>,
-    observer: Cell<Option<ObserverId>>,
-    acquire: RefCell<Option<(TimelineId, u64)>>,
-    release: RefCell<Option<(TimelineId, u64)>>,
+    pending: RefCell<PendingPoints>,
 }
+
 impl SyncobjSurface {
-    fn new(resource: &surface::WpLinuxDrmSyncobjSurfaceV1, id: SurfaceId) -> Rc<Self> {
-        Rc::new(Self {
-            resource: resource.downgrade(),
-            surface: Cell::new(Some(id)),
-            observer: Cell::new(None),
-            acquire: RefCell::default(),
-            release: RefCell::default(),
-        })
-    }
-    fn attach(self: &Rc<Self>, tree: &mut SurfaceHierarchy) -> bool {
-        let Some(id) = self.surface.get() else {
-            return false;
-        };
-        let observer: Rc<dyn SurfaceObserver> = self.clone();
-        let Some(observer) = tree.add_surface_observer(id, &observer) else {
-            return false;
-        };
-        self.observer.set(Some(observer));
-        true
-    }
-    fn detach(&self, tree: &mut SurfaceHierarchy) {
-        if let (Some(id), Some(observer)) = (self.surface.take(), self.observer.take()) {
-            tree.remove_surface_observer(id, observer);
-        }
-    }
-}
-impl SurfaceObserver for SyncobjSurface {
-    fn on_surface_destroying(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) {
-        self.detach(tree);
-    }
-    fn on_surface_commit_requested(
-        &self,
-        tree: &mut SurfaceHierarchy,
-        id: SurfaceId,
-    ) -> Option<crate::compositor::surface_observer::InstallRoleState> {
-        let Some(model) = tree.surface(id) else {
-            return None;
-        };
-        let acquire = self.acquire.borrow_mut().take();
-        let release = self.release.borrow_mut().take();
-        let buffer = model.last_commit_attached_buffer();
+    fn prepare_commit(&self, model: &mut Surface) -> bool {
+        let PendingPoints { acquire, release } = self.pending.take();
+        let supported = model.pending_attachment_explicit_sync();
         let commit = SyncobjCommit {
-            buffer,
-            explicit_sync_buffer: buffer && model.last_commit_buffer_supports_explicit_sync(),
+            buffer: supported.is_some(),
+            explicit_sync_buffer: supported == Some(true),
             acquire: acquire.is_some(),
             release: release.is_some(),
             conflicting: acquire
-                .zip(release)
-                .is_some_and(|((at, ap), (rt, rp))| at == rt && ap >= rp),
+                .as_ref()
+                .zip(release.as_ref())
+                .is_some_and(|((at, ap), (rt, rp))| at.id() == rt.id() && ap >= rp),
         };
-        if let (Some(error), Ok(resource)) = (syncobj_commit_error(commit), self.resource.upgrade())
-        {
-            let message = match error {
-                surface::Error::NoBuffer => "a timeline point was set without a buffer",
-                surface::Error::UnsupportedBuffer => "the buffer cannot be synchronized explicitly",
-                surface::Error::NoAcquirePoint => "a buffer was committed without an acquire point",
-                surface::Error::NoReleasePoint => "a buffer was committed without a release point",
-                surface::Error::ConflictingPoints => {
-                    "the release point does not follow the acquire point on the same timeline"
-                }
-                _ => "invalid syncobj commit",
-            };
-            resource.post_error(error, message);
+        if let Some(error) = syncobj_commit_error(commit) {
+            if let Ok(resource) = self.resource.upgrade() {
+                let message = match error {
+                    surface::Error::NoBuffer => "a timeline point was set without a buffer",
+                    surface::Error::UnsupportedBuffer => {
+                        "the buffer cannot be synchronized explicitly"
+                    }
+                    surface::Error::NoAcquirePoint => {
+                        "a buffer was committed without an acquire point"
+                    }
+                    surface::Error::NoReleasePoint => {
+                        "a buffer was committed without a release point"
+                    }
+                    surface::Error::ConflictingPoints => {
+                        "the release point does not follow the acquire point on the same timeline"
+                    }
+                    _ => "invalid syncobj commit",
+                };
+                resource.post_error(error, message);
+            }
+            return false;
         }
-        None
+        if let (Some((at, ap)), Some((rt, rp))) = (acquire, release) {
+            model.set_acquire_point(at, ap);
+            model.set_buffer_release(Some(Rc::new(TimelineRelease::new(rt, rp))));
+        }
+        true
+    }
+}
+
+impl ProtocolState {
+    pub(super) fn commit_native_surface(&self, id: SurfaceId) {
+        self.mutate_surfaces(|tree| {
+            if let Some(binding) = self.syncobj_surfaces.get(&id) {
+                let Some(model) = tree.surface_mut(id) else {
+                    return;
+                };
+                if !binding.prepare_commit(model) {
+                    return;
+                }
+            }
+            tree.commit(id);
+        });
     }
 }
 /// Same probe as the source: create alone is insufficient. Both the
@@ -216,29 +215,30 @@ impl Dispatch<manager::WpLinuxDrmSyncobjManagerV1, SyncobjDeviceId> for Protocol
     ) {
         match request {
             manager::Request::GetSurface { id, surface } => {
-                let native = init.init(id, ());
-                let Some(surface_id) = state
+                let surface_id = state
                     .surface_resources
                     .surface_from_resource(&surface)
-                    .filter(|_| surface.client().is_some_and(|c| c.id() == client.id()))
-                else {
+                    .filter(|_| surface.client().is_some_and(|c| c.id() == client.id()));
+                let Some(surface_id) = surface_id else {
+                    init.init(id, None::<SurfaceId>);
                     return;
                 };
-                if state
-                    .syncobj_surfaces
-                    .values()
-                    .any(|s| s.surface.get() == Some(surface_id))
-                {
+                if state.syncobj_surfaces.contains_key(&surface_id) {
+                    init.init(id, None::<SurfaceId>);
                     r.post_error(
                         manager::Error::SurfaceExists,
                         "the surface already has a synchronization object",
                     );
                     return;
                 }
-                let binding = SyncobjSurface::new(&native, surface_id);
-                if state.mutate_surfaces(|tree| binding.attach(tree)) == Some(true) {
-                    state.syncobj_surfaces.insert(native.id(), binding);
-                }
+                let native = init.init(id, Some(surface_id));
+                state.syncobj_surfaces.insert(
+                    surface_id,
+                    SyncobjSurface {
+                        resource: native.downgrade(),
+                        pending: RefCell::default(),
+                    },
+                );
             }
             manager::Request::ImportTimeline {
                 id: timeline_id,
@@ -262,13 +262,13 @@ impl Dispatch<manager::WpLinuxDrmSyncobjManagerV1, SyncobjDeviceId> for Protocol
         }
     }
 }
-impl Dispatch<surface::WpLinuxDrmSyncobjSurfaceV1, ()> for ProtocolState {
+impl Dispatch<surface::WpLinuxDrmSyncobjSurfaceV1, Option<SurfaceId>> for ProtocolState {
     fn request(
         state: &mut Self,
         client: &Client,
         r: &surface::WpLinuxDrmSyncobjSurfaceV1,
         request: surface::Request,
-        _: &(),
+        id: &Option<SurfaceId>,
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
@@ -285,10 +285,7 @@ impl Dispatch<surface::WpLinuxDrmSyncobjSurfaceV1, ()> for ProtocolState {
             } => (timeline, point_hi, point_lo, false),
             _ => return,
         };
-        let Some(binding) = state.syncobj_surfaces.get(&r.id()).cloned() else {
-            return;
-        };
-        let Some(surface) = binding.surface.get() else {
+        let Some(binding) = id.and_then(|id| state.syncobj_surfaces.get_mut(&id)) else {
             r.post_error(
                 surface::Error::NoSurface,
                 "the associated wl_surface was destroyed",
@@ -304,24 +301,28 @@ impl Dispatch<surface::WpLinuxDrmSyncobjSurfaceV1, ()> for ProtocolState {
             return;
         };
         let point = (u64::from(hi) << 32) | u64::from(lo);
-        state.mutate_surfaces(|tree| {
-            if let Some(model) = tree.surface_mut(surface) {
-                let entry = Some((timeline.id(), point));
-                if acquire {
-                    binding.acquire.replace(entry);
-                    model.set_acquire_point(timeline, point);
-                } else {
-                    binding.release.replace(entry);
-                    model.set_buffer_release(Some(Rc::new(TimelineRelease::new(timeline, point))));
-                }
-            }
-        });
+        let pending = binding.pending.get_mut();
+        if acquire {
+            pending.acquire = Some((timeline, point));
+        } else {
+            pending.release = Some((timeline, point));
+        }
     }
-    fn destroyed(state: &mut Self, _: ClientId, r: &surface::WpLinuxDrmSyncobjSurfaceV1, _: &()) {
-        if let Some(binding) = state.syncobj_surfaces.remove(&r.id()) {
-            state
-                .surfaces
-                .mutate_when_idle(move |tree| binding.detach(tree));
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        r: &surface::WpLinuxDrmSyncobjSurfaceV1,
+        id: &Option<SurfaceId>,
+    ) {
+        if let Some(id) = id {
+            // A dead resource cannot remove a different live binding.
+            if state
+                .syncobj_surfaces
+                .get(id)
+                .is_some_and(|b| b.resource.id() == r.id())
+            {
+                state.syncobj_surfaces.remove(id);
+            }
         }
     }
 }

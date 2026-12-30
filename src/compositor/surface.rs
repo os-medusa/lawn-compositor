@@ -705,6 +705,15 @@ impl Surface {
             .map(|attachment| attachment.buffer().is_some())
     }
 
+    /// A non-null attachment for this commit, and whether that buffer supports syncobj.
+    pub(crate) fn pending_attachment_explicit_sync(&self) -> Option<bool> {
+        self.pending
+            .buffer
+            .as_ref()
+            .and_then(BufferAttachment::buffer)
+            .map(|buffer| buffer.supports_explicit_sync())
+    }
+
     pub fn has_pending_attached_buffer(&self) -> bool {
         self.pending
             .buffer
