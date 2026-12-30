@@ -418,20 +418,34 @@ impl SurfaceObserver for StatusItem {
         }
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if let Some(size) = t.surface(surface).map(|s| s.content_size()) {
+            self.observe_committed_size(t, surface, size, true);
+        }
+    }
+    fn on_surface_cached_commit(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if let Some(size) = t.surface(surface).map(|s| s.cached_content_size()) {
+            self.observe_committed_size(t, surface, size, true);
+        }
+    }
+    fn on_surface_cached_applied(&self, t: &mut SurfaceHierarchy, surface: SurfaceId) {
+        if let Some(size) = t.surface(surface).map(|s| s.content_size()) {
+            // Cache preparation already raised the parent's update request.
+            // Refresh actual geometry, but do not emit the same request again.
+            self.observe_committed_size(t, surface, size, false);
+        }
+    }
+}
+impl StatusItem {
+    fn observe_committed_size(
+        &self,
+        t: &mut SurfaceHierarchy,
+        surface: SurfaceId,
+        size: Size,
+        notify_content: bool,
+    ) {
         if self.surface() != Some(surface) {
             return;
         }
-        let Some(s) = t.surface(surface) else {
-            return;
-        };
-        // Embedded items wait for their parent's commit. External host slots
-        // are desynchronized: by this notification their attachment has
-        // already moved from cached to current, even on a same-size repaint.
-        let size = if t.is_synchronized(surface) {
-            s.cached_content_size()
-        } else {
-            s.content_size()
-        };
         let width = if size.is_empty() { 0 } else { size.width };
         let height = if size.is_empty() { 0 } else { size.height };
         let width_changed = self.width.replace(width) != width;
@@ -451,7 +465,7 @@ impl SurfaceObserver for StatusItem {
             }
             self.send_placed();
         }
-        if self.is_placed() {
+        if notify_content && self.is_placed() {
             if let Some(items) = self.registry() {
                 items.content_committed();
             }

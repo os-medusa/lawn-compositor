@@ -753,20 +753,25 @@ fn original_native_subsurface_sync_desync_position_stacking_and_inert_roles() {
         sa.place_below(&p);
         p.commit();
         step(5);
+        // wl_surface.commit in Wayland 1.25 captures only direct child
+        // CUs. A's empty commit now captures B's pending SCU; it remains
+        // unapplied until P commits the resulting graph.
+        a.commit();
+        step(6);
         sa.place_above(&p);
         p.commit();
-        step(6);
-        p.destroy();
         step(7);
+        p.destroy();
+        step(8);
         sa.set_position(1, 2);
         sa.set_desync();
-        step(8);
+        step(9);
         a.destroy();
         sa.set_sync();
         sa.destroy();
         b.destroy();
         sb.destroy();
-        step(9);
+        step(10);
     });
     let (dispatcher, resources) = fixture
         .server
@@ -775,7 +780,7 @@ fn original_native_subsurface_sync_desync_position_stacking_and_inert_roles() {
     assert_eq!(fixture.recv(&rx), 0);
     let ids = resources.surfaces();
     let (p, a, b) = (ids[0], ids[1], ids[2]);
-    for step in 0..=9 {
+    for step in 0..=10 {
         if step != 0 {
             assert_eq!(fixture.recv(&rx), step);
         }
@@ -795,8 +800,8 @@ fn original_native_subsurface_sync_desync_position_stacking_and_inert_roles() {
                 2 => assert_eq!(scale(a), 1),
                 3 => assert_eq!(scale(a), 2),
                 4 => assert_eq!(scale(b), 3),
-                5 => {
-                    assert_eq!(scale(b), 4);
+                5 | 6 => {
+                    assert_eq!(scale(b), 3);
                     assert_eq!(
                         tree.sub_surface_stack(p)
                             .unwrap()
@@ -806,20 +811,23 @@ fn original_native_subsurface_sync_desync_position_stacking_and_inert_roles() {
                         [a, p]
                     );
                 }
-                6 => assert_eq!(
-                    tree.sub_surface_stack(p)
-                        .unwrap()
-                        .iter()
-                        .map(|e| e.surface)
-                        .collect::<Vec<_>>(),
-                    [p, a]
-                ),
                 7 => {
+                    assert_eq!(scale(b), 4);
+                    assert_eq!(
+                        tree.sub_surface_stack(p)
+                            .unwrap()
+                            .iter()
+                            .map(|e| e.surface)
+                            .collect::<Vec<_>>(),
+                        [p, a]
+                    );
+                }
+                8 => {
                     assert!(tree.surface(p).is_none());
                     assert_eq!(tree.parent_surface(a), None);
                 }
-                8 => assert!(tree.surface(a).is_some()),
-                9 => {
+                9 => assert!(tree.surface(a).is_some()),
+                10 => {
                     assert!(tree.surface(a).is_none() && tree.surface(b).is_none());
                     assert!(resources.surfaces().is_empty());
                 }
@@ -1024,7 +1032,7 @@ fn original_viewport_bad_values_duplicate_no_surface_and_application_errors() {
     use wayland_protocols::wp::viewporter::server::{
         wp_viewport as viewport_error, wp_viewporter as manager_error,
     };
-    for case in 0..15 {
+    for case in 0..16 {
         let fixture = Fixture::new(false);
         create_compositor_global(&fixture.server.handle());
         create_subcompositor_global(&fixture.server.handle());
@@ -1067,20 +1075,31 @@ fn original_viewport_bad_values_duplicate_no_surface_and_application_errors() {
                     q.roundtrip(&mut state).unwrap(); // only invalid at application
                     surface.commit();
                 }
-                11 | 14 => {
+                11 | 14 | 15 => {
                     let f = file(16 * 8 * 4);
                     let pool = shm.create_pool(f.as_fd(), 16 * 8 * 4, &q.handle(), ());
                     let buffer =
                         pool.create_buffer(0, 16, 8, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
                     surface.attach(Some(&buffer), 0, 0);
                     let parent = comp.create_surface(&q.handle(), ());
-                    let _role = (case == 14)
+                    let _role = (case == 14 || case == 15)
                         .then(|| sub.get_subsurface(&surface, &parent, &q.handle(), ()));
                     viewport.set_source(10., 0., 7., 8.);
                     q.roundtrip(&mut state).unwrap();
                     surface.commit();
-                    if case == 14 {
+                    if case == 14 || case == 15 {
                         q.roundtrip(&mut state).unwrap();
+                        if case == 15 {
+                            // 1.25 wl_surface.commit admits the whole CU
+                            // graph, not just the latest cached snapshot.
+                            // viewporter 1.45 checks each CU's non-NULL
+                            // buffer-relative source on application; a later
+                            // valid SCU cannot erase the invalid predecessor.
+                            viewport.set_source(1., 1., 10., 5.);
+                            viewport.set_destination(30, 20);
+                            surface.commit();
+                            q.roundtrip(&mut state).unwrap();
+                        }
                         parent.commit();
                     }
                 }
@@ -1109,7 +1128,7 @@ fn original_viewport_bad_values_duplicate_no_surface_and_application_errors() {
         let expected = match case {
             0 => manager_error::Error::ViewportExists as u32,
             10 => viewport_error::Error::BadSize as u32,
-            11 | 14 => viewport_error::Error::OutOfBuffer as u32,
+            11 | 14 | 15 => viewport_error::Error::OutOfBuffer as u32,
             12 | 13 => viewport_error::Error::NoSurface as u32,
             _ => viewport_error::Error::BadValue as u32,
         };
@@ -1129,7 +1148,7 @@ fn original_viewport_bad_values_duplicate_no_surface_and_application_errors() {
     }
 }
 #[test]
-fn original_viewport_cached_commits_replace_invalid_old_snapshot_and_recreation() {
+fn viewport_valid_cached_commits_and_recreation() {
     use lawn_compositor::wayland::protocols::{
         wl_compositor::create_compositor_global, wl_subcompositor::create_subcompositor_global,
         wp_viewporter::create_viewporter_global,
@@ -1156,10 +1175,10 @@ fn original_viewport_cached_commits_replace_invalid_old_snapshot_and_recreation(
         let pool = shm.create_pool(f.as_fd(), 16 * 8 * 4, &q.handle(), ());
         let buffer = pool.create_buffer(0, 16, 8, 64, wl_shm::Format::Xrgb8888, &q.handle(), ());
         surface.attach(Some(&buffer), 0, 0);
-        viewport.set_source(0., 0., 20., 8.);
+        viewport.set_source(0., 0., 16., 8.);
         surface.commit();
         let mut state = ClientState::default();
-        q.roundtrip(&mut state).unwrap(); // invalid cached state not applied
+        q.roundtrip(&mut state).unwrap(); // first valid SCU is not yet applied
         viewport.set_source(1., 1., 10., 5.);
         viewport.set_destination(30, 20);
         surface.commit();

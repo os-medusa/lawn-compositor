@@ -74,7 +74,12 @@ impl SurfaceObserver for RecordingObserver {
     fn on_surface_commit(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {
         self.commits.set(self.commits.get() + 1);
     }
-    fn on_surface_state_applying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) -> bool {
+    fn on_surface_state_applying(
+        &self,
+        _: &mut SurfaceHierarchy,
+        _: SurfaceId,
+        _: lawn_compositor::compositor::surface_mapping::ViewportError,
+    ) -> bool {
         self.applying.set(self.applying.get() + 1);
         true
     }
@@ -144,11 +149,11 @@ impl SurfaceObserver for HeldRole {
         let token = DropToken(self.dropped.clone());
         let installed = self.installed.clone();
         let log = self.log.clone();
-        Some(Box::new(move |_, _| {
+        Some(InstallRoleState::StateOnly(Box::new(move |_| {
             let _token = token;
             installed.set(value);
             log.borrow_mut().push(format!("install {value}"));
-        }))
+        })))
     }
     fn on_surface_commit(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {
         self.log
@@ -276,7 +281,12 @@ struct Veto {
 }
 impl SurfaceObserver for Veto {
     fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-    fn on_surface_state_applying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) -> bool {
+    fn on_surface_state_applying(
+        &self,
+        _: &mut SurfaceHierarchy,
+        _: SurfaceId,
+        _: lawn_compositor::compositor::surface_mapping::ViewportError,
+    ) -> bool {
         self.allowed.get()
     }
     fn on_surface_color_description_changed(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {
@@ -330,9 +340,9 @@ impl SurfaceObserver for DestroyDuringRequest {
         tree.destroy_surface(commit.surface);
     }
     fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
-        Some(Box::new(|_, _| {
+        Some(InstallRoleState::StateOnly(Box::new(|_| {
             panic!("destroyed request must not install")
-        }))
+        })))
     }
 }
 #[test]
@@ -355,9 +365,9 @@ impl SurfaceObserver for RemoveDuringInstall {
     fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
     fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
         let target = self.id.clone();
-        Some(Box::new(move |tree, surface| {
-            tree.remove_surface_observer(surface, target.get().unwrap())
-        }))
+        Some(InstallRoleState::AfterPublish(Box::new(
+            move |tree, surface| tree.remove_surface_observer(surface, target.get().unwrap()),
+        )))
     }
     fn on_surface_commit(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {
         panic!("installation removed this registration");

@@ -82,14 +82,16 @@ impl SurfaceObserver for ViewportBinding {
             self.surface.set(None);
         }
     }
-    fn on_surface_state_applying(&self, tree: &mut SurfaceHierarchy, surface: SurfaceId) -> bool {
+    fn on_surface_state_applying(
+        &self,
+        _: &mut SurfaceHierarchy,
+        _: SurfaceId,
+        viewport: ViewportError,
+    ) -> bool {
         let Ok(resource) = self.resource.upgrade() else {
             return true;
         };
-        let Some(actual) = tree.surface(surface) else {
-            return false;
-        };
-        match actual.cached_viewport_error() {
+        match viewport {
             ViewportError::None => true,
             ViewportError::BadSize => {
                 resource.post_error(

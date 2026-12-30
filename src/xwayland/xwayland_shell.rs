@@ -77,12 +77,13 @@ impl SurfaceObserver for Role {
             return None;
         }
         let association = self.association.clone();
-        // Hierarchy installs only while the surface and its observer still exist.
-        Some(Box::new(move |tree, s| {
+        // Association can invoke external WM callbacks. Run it only after
+        // the CU graph is published and while the registration still lives.
+        Some(InstallRoleState::AfterPublish(Box::new(move |tree, s| {
             association
                 .borrow_mut()
                 .add_surface_in_tree(tree, serial, s);
-        }))
+        })))
     }
 }
 pub struct XwaylandShell {

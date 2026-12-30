@@ -1007,7 +1007,12 @@ impl Surface {
         self.mapping().content_size(self.buffer_size())
     }
     pub fn cached_content_size(&self) -> Size {
-        self.cached.basic.mapping.content_size(self.cached.size())
+        self.cached.basic.mapping.content_size(
+            self.cached
+                .buffer
+                .as_ref()
+                .map_or(self.buffer_size(), |b| b.size),
+        )
     }
     pub fn cached_viewport_error(&self) -> ViewportError {
         self.cached.basic.mapping.viewport_error(
@@ -1015,6 +1020,43 @@ impl Surface {
             self.buffer_size(),
         )
     }
+
+    /// Read-only protocol validation of every surviving CU in the selected
+    /// prefix. Its buffer attachment is applied to the projection before
+    /// checking that CU's coordinates. A later valid crop may not erase an
+    /// invalid predecessor during cache compaction.
+    pub(super) fn projected_viewport_error<'a>(
+        &self,
+        requests: impl Iterator<Item = &'a CommitRequest>,
+    ) -> ViewportError {
+        let mut size = if self.needs_commit_surface {
+            let error = self.cached_viewport_error();
+            if error != ViewportError::None {
+                return error;
+            }
+            self.cached
+                .buffer
+                .as_ref()
+                .map_or(self.buffer_size(), |b| b.size)
+        } else {
+            self.buffer_size()
+        };
+        for request in requests {
+            if let Some(attachment) = &request.state.buffer {
+                size = attachment.size;
+            }
+            let error = request
+                .state
+                .basic
+                .mapping
+                .viewport_error(Some(size), self.buffer_size());
+            if error != ViewportError::None {
+                return error;
+            }
+        }
+        ViewportError::None
+    }
+
     pub fn has_contents(&self) -> bool {
         !self.buffer_size().is_empty()
     }
@@ -1044,8 +1086,8 @@ impl Surface {
     pub fn held_commit_count(&self) -> usize {
         self.held_commits.len()
     }
-    /// A root/desynchronized commit. SubSurface will call cache_commit instead
-    /// and apply the cached hierarchy once the parent commits.
+    /// Standalone surface utility. Production hierarchy callers reserve an
+    /// exact CU and stage it only through SurfaceHierarchy.
     pub fn commit(&mut self) {
         self.commit_request(false);
     }
@@ -1186,10 +1228,6 @@ impl Surface {
 
     pub(super) fn cached_attachment_pending(&self) -> bool {
         self.cached.buffer.is_some()
-    }
-
-    pub(super) fn needs_commit_surface(&self) -> bool {
-        self.needs_commit_surface
     }
 
     /// Apply the ready state of this surface when hierarchy synchronization permits it.

@@ -1428,14 +1428,16 @@ impl SurfaceObserver for ShellSurface {
         }
         let state = self.queue.borrow_mut().snapshot_commit();
         let weak = self.this.clone();
-        Some(Box::new(move |_, id| {
+        // Private per-CU mailbox, consumed by the effectful on_commit
+        // continuation (not an active scene/WM state mutation).
+        Some(InstallRoleState::AfterPublish(Box::new(move |_, id| {
             if let Some(s) = weak
                 .upgrade()
                 .filter(|s| !s.retired.get() && s.root_surface() == Some(id) && s.has_role())
             {
                 s.committed.set(Some((state, commit.attached_buffer)));
             }
-        }))
+        })))
     }
     fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
         if self.root_surface() != Some(id) {

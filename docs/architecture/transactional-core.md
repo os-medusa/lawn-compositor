@@ -15,7 +15,7 @@ session lock services must not be advertised before their authenticated owner
 is available.
 
 Surface commits have permanent roles, explicit configuration phases and
-synchronized dependencies. Retained scene damage is distinct from the pending
+synchronized dependencies; see [content update admission](content-update-admission.md) for exact CU cutoffs and cancellation semantics. Retained scene damage is distinct from the pending
 storage upload region. FramePlanner chooses work on an output before renderer
 target acquisition. Frame callback pacing does not imply composition or
 presentation feedback.

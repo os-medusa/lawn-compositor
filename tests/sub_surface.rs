@@ -210,6 +210,11 @@ fn inherited_synchronization_and_sync_to_desync() {
     f.t.commit(grandchild);
     assert!(equals(&f.t, grandchild, &f.b));
     f.t.commit(f.parent);
+    // Wayland 1.25 CU closure has no edge across the empty C queue.
+    assert!(equals(&f.t, grandchild, &f.b));
+    f.t.commit(f.child);
+    assert!(equals(&f.t, grandchild, &f.b));
+    f.t.commit(f.parent);
     assert!(equals(&f.t, grandchild, &f.a));
 }
 
@@ -471,13 +476,16 @@ fn synchronized_child_commit_waits_for_parent_held_commit() {
 }
 
 #[test]
-fn set_desync_applies_the_cache_in_order() {
+fn set_desync_applies_cache_not_captured_by_previous_parent() {
     let mut f = Fixture::new();
     let mut fence = fenced(&mut f.t, f.parent, &f.a);
     attach(&mut f.t, f.child, &f.b);
     f.t.commit(f.child);
     f.t.set_commit_behavior(f.sub, false);
-    assert!(!f.t.surface(f.child).unwrap().has_contents());
+    // The older parent request preceded this child CU, so it owns no edge.
+    assert!(equals(&f.t, f.child, &f.b));
+    assert!(!f.t.is_synchronized(f.child));
+    assert!(!f.t.surface(f.parent).unwrap().has_contents());
     fence.write_all(&[1]).unwrap();
     f.t.apply_ready_commits();
     assert!(equals(&f.t, f.child, &f.b));
@@ -490,13 +498,16 @@ fn waiting_synchronized_commit_stays_cached_before_set_desync() {
     let mut child_fence = fenced(&mut f.t, f.child, &f.b);
     let mut parent_fence = fenced(&mut f.t, f.parent, &f.a);
     f.t.set_commit_behavior(f.sub, false);
+    // Effective receipt mode changes immediately; the earlier captured SCU
+    // is still ordered behind the parent DCU.
+    assert!(!f.t.is_synchronized(f.child));
     attach(&mut f.t, f.child, &f.a);
     f.t.commit(f.child);
     child_fence.write_all(&[1]).unwrap();
     f.t.apply_ready_commits();
-    assert_eq!(f.t.held_commit_count(f.child), 2);
+    assert_eq!(f.t.held_commit_count(f.child), 1);
     assert!(!f.t.surface(f.child).unwrap().has_contents());
-    assert!(f.t.is_synchronized(f.child));
+    assert!(!f.t.is_synchronized(f.child));
     parent_fence.write_all(&[1]).unwrap();
     f.t.apply_ready_commits();
     assert!(equals(&f.t, f.parent, &f.a));
@@ -808,13 +819,18 @@ fn aggregate_repaint_keeps_latched_children_callback_only_and_visibility_edges()
 }
 
 #[test]
-fn aggregate_repaint_preserves_applied_parent_when_child_observer_destroys_it() {
+fn veto_that_destroys_parent_does_not_publish_partial_batch() {
     use lawn_compositor::compositor::surface_observer::SurfaceObserver;
 
     struct RemoveParent(SurfaceId);
     impl SurfaceObserver for RemoveParent {
         fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-        fn on_surface_state_applying(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) -> bool {
+        fn on_surface_state_applying(
+            &self,
+            tree: &mut SurfaceHierarchy,
+            _: SurfaceId,
+            _: lawn_compositor::compositor::surface_mapping::ViewportError,
+        ) -> bool {
             tree.destroy_surface(self.0);
             false
         }
@@ -840,8 +856,8 @@ fn aggregate_repaint_preserves_applied_parent_when_child_observer_destroys_it() 
     assert!(f.t.surface(f.parent).is_none());
     assert_eq!(
         repaints.get(),
-        2,
-        "one independent destruction wake and the already applied parent transaction"
+        1,
+        "destruction alone: the rejected CU graph cannot partially apply"
     );
 }
 
@@ -852,7 +868,12 @@ fn aggregate_repaint_does_not_schedule_rejected_state() {
     struct Veto;
     impl SurfaceObserver for Veto {
         fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
-        fn on_surface_state_applying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) -> bool {
+        fn on_surface_state_applying(
+            &self,
+            _: &mut SurfaceHierarchy,
+            _: SurfaceId,
+            _: lawn_compositor::compositor::surface_mapping::ViewportError,
+        ) -> bool {
             false
         }
     }
@@ -871,7 +892,9 @@ fn aggregate_repaint_does_not_schedule_rejected_state() {
     assert_eq!(repaints.get(), 0);
     assert!(equals(&f.t, f.parent, &f.a));
     f.t.remove_surface_observer(f.parent, observer_id);
-    f.t.commit(f.parent);
+    // Reconsider the retained DCU rather than requiring a later CU to
+    // overwrite its rejected state.
+    f.t.apply_ready_commits();
     assert_eq!(repaints.get(), 1);
     assert!(equals(&f.t, f.parent, &f.b));
 }
@@ -955,9 +978,9 @@ fn attachment_facts_belong_to_observed_commit_even_after_same_surface_reentry() 
         fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
         fn capture_role_state(&self, facts: ReceivedCommit) -> Option<InstallRoleState> {
             let published = self.published.clone();
-            Some(Box::new(move |_, _| {
+            Some(InstallRoleState::StateOnly(Box::new(move |_| {
                 published.borrow_mut().push(facts.attached_buffer)
-            }))
+            })))
         }
         fn on_surface_commit_requested(&self, t: &mut SurfaceHierarchy, facts: ReceivedCommit) {
             self.request.borrow_mut().push(facts.attached_buffer);
@@ -1002,7 +1025,9 @@ fn role_capture_precedes_reentrant_request_notification() {
         fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
             let value = self.pending.take()?;
             let installed = self.installed.clone();
-            Some(Box::new(move |_, _| installed.set(Some(value))))
+            Some(InstallRoleState::StateOnly(Box::new(move |_| {
+                installed.set(Some(value))
+            })))
         }
         fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
             self.log.borrow_mut().push((
@@ -1084,4 +1109,1084 @@ fn reparent_during_publication_cannot_hide_an_older_fenced_commit_in_the_new_roo
     );
     tree.commit(parent);
     assert!(equals(&tree, child, &b));
+}
+
+// Wayland 1.25.0 protocol/wayland.xml, wl_surface.commit (1539–1571):
+// a CU captures only the uncaptured tail SCU of each direct child, and
+// predecessor edges select the exact queue prefix, not the latest content.
+#[test]
+fn independent_child_is_a_content_update_boundary() {
+    let mut f = Fixture::new();
+    f.map();
+    let g = f.t.create_surface();
+    f.t.create_subsurface(g, f.child).unwrap();
+    f.t.set_commit_behavior(f.sub, false);
+    f.t.commit(f.child); // publish the existing G relationship
+    attach(&mut f.t, g, &f.b);
+    f.t.commit(g);
+    assert!(!f.t.surface(g).unwrap().has_contents());
+    f.t.commit(f.parent);
+    assert!(
+        !f.t.surface(g).unwrap().has_contents(),
+        "R cannot capture across independent C"
+    );
+    f.t.commit(f.child);
+    assert!(equals(&f.t, g, &f.b));
+}
+
+#[test]
+fn ancestor_cannot_capture_across_empty_intermediate_queue() {
+    let mut f = Fixture::new();
+    let g = f.t.create_surface();
+    f.t.create_subsurface(g, f.child).unwrap();
+    attach(&mut f.t, g, &f.a);
+    f.t.commit(g);
+    f.map();
+    assert!(equals(&f.t, g, &f.a));
+    attach(&mut f.t, g, &f.b);
+    f.t.commit(g);
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, g, &f.a), "R has no C update to depend on");
+    f.t.commit(f.child);
+    assert!(equals(&f.t, g, &f.a));
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, g, &f.b));
+}
+
+#[test]
+fn captured_child_update_is_not_replaced_by_future_update() {
+    let mut f = Fixture::new();
+    let g = f.t.create_surface();
+    f.t.create_subsurface(g, f.child).unwrap();
+    attach(&mut f.t, g, &f.a);
+    f.t.commit(g);
+    f.t.commit(f.child); // captures G1
+    attach(&mut f.t, g, &f.b);
+    f.t.commit(g); // G2 cannot replace the snapshot captured by C1
+    assert!(!f.a.buffer().is_released());
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, g, &f.a));
+    f.t.commit(f.child);
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, g, &f.b));
+}
+
+// A pipe provides an actual pollable fence without needing the host's
+// permission to create Unix sockets (it is not a physical DRM sync_file).
+fn pipe_fenced(
+    t: &mut SurfaceHierarchy,
+    id: SurfaceId,
+    b: &Rc<dyn SurfaceBuffer>,
+) -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    attach(t, id, b);
+    t.surface_mut(id)
+        .unwrap()
+        .set_acquire_fence(SyncFence::new(reader.into()));
+    t.commit(id);
+    writer
+}
+
+#[test]
+fn blocked_grandchild_captured_by_child_blocks_entire_parent_batch() {
+    let mut f = Fixture::new();
+    let g = f.t.create_surface();
+    f.t.create_subsurface(g, f.child).unwrap();
+    f.map();
+    let mut fence = pipe_fenced(&mut f.t, g, &f.b);
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    attach(&mut f.t, f.parent, &f.b);
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, f.parent, &f.a));
+    assert!(equals(&f.t, f.child, &f.a));
+    assert!(!f.t.surface(g).unwrap().has_contents());
+    fence.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.parent, &f.b));
+    assert!(equals(&f.t, f.child, &f.b));
+    assert!(equals(&f.t, g, &f.b));
+}
+
+#[test]
+fn unrelated_fenced_scu_not_captured_through_empty_middle() {
+    let mut f = Fixture::new();
+    let g = f.t.create_surface();
+    f.t.create_subsurface(g, f.child).unwrap();
+    f.map();
+    let mut fence = pipe_fenced(&mut f.t, g, &f.b);
+    attach(&mut f.t, f.parent, &f.b);
+    f.t.commit(f.parent); // not connected to G1
+    assert!(equals(&f.t, f.parent, &f.b), "unrelated SCU cannot block R");
+    assert!(!f.t.surface(g).unwrap().has_contents());
+    f.t.commit(f.child); // captures G1
+    attach(&mut f.t, f.parent, &f.a);
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, f.parent, &f.b), "captured SCU must block R2");
+    fence.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.parent, &f.a));
+    assert!(equals(&f.t, g, &f.b));
+}
+
+#[test]
+fn mode_change_does_not_wait_for_uncapturing_older_parent() {
+    let mut f = Fixture::new();
+    let mut fence = pipe_fenced(&mut f.t, f.parent, &f.a);
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    f.t.set_commit_behavior(f.sub, false);
+    assert!(!f.t.is_synchronized(f.child));
+    assert!(equals(&f.t, f.child, &f.b));
+    assert!(!f.t.surface(f.parent).unwrap().has_contents());
+    fence.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.parent, &f.a));
+}
+
+#[test]
+fn role_recreation_cannot_retarget_old_capture_to_new_child_update() {
+    let mut f = Fixture::new();
+    f.map();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    let mut fence = pipe_fenced(&mut f.t, f.parent, &f.b);
+    f.t.destroy_subsurface(f.sub);
+    let new = f.t.create_subsurface(f.child, f.parent).unwrap();
+    f.t.set_position(new, Point::new(18, 20));
+    attach(&mut f.t, f.child, &f.a);
+    f.t.commit(f.child);
+    fence.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.child, &f.b));
+    assert_eq!(f.t.position(f.child), Some(Point::default()));
+    assert!(!f.order().contains(&f.child));
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, f.child, &f.a));
+    assert_eq!(f.t.position(f.child), Some(Point::new(18, 20)));
+    assert!(f.order().contains(&f.child));
+}
+
+#[test]
+fn rejected_child_cannot_expose_a_partial_parent_batch() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    struct Gate(Cell<bool>);
+    impl SurfaceObserver for Gate {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_state_applying(
+            &self,
+            _: &mut SurfaceHierarchy,
+            _: SurfaceId,
+            _: lawn_compositor::compositor::surface_mapping::ViewportError,
+        ) -> bool {
+            self.0.get()
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let gate = Rc::new(Gate(Cell::new(false)));
+    let observer: Rc<dyn SurfaceObserver> = gate.clone();
+    f.t.add_surface_observer(f.child, &observer).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    attach(&mut f.t, f.parent, &f.b);
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, f.parent, &f.a));
+    assert!(equals(&f.t, f.child, &f.a));
+    gate.0.set(true);
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.parent, &f.b));
+    assert!(equals(&f.t, f.child, &f.b));
+}
+
+#[test]
+fn unclaimed_predecessors_compact_without_losing_callback_or_offset() {
+    let mut f = Fixture::new();
+    let completed = Rc::new(Cell::new(0));
+    for b in [&f.a, &f.b] {
+        let count = completed.clone();
+        f.t.surface_mut(f.child)
+            .unwrap()
+            .attach(Some(b), Point::new(1, 2));
+        f.t.surface_mut(f.child)
+            .unwrap()
+            .request_frame_callback(move |_| count.set(count.get() + 1));
+        f.t.commit(f.child);
+    }
+    assert!(f.a.buffer().is_released());
+    assert!(!f.b.buffer().is_released());
+    assert_eq!(completed.get(), 0);
+    assert_eq!(
+        f.t.surface(f.child)
+            .unwrap()
+            .committed_frame_callback_count(),
+        0
+    );
+    f.t.commit(f.parent);
+    assert!(equals(&f.t, f.child, &f.b));
+    assert_eq!(f.t.surface(f.child).unwrap().offset(), Point::new(2, 4));
+    assert_eq!(
+        f.t.surface(f.child)
+            .unwrap()
+            .committed_frame_callback_count(),
+        2
+    );
+    f.t.destroy_surface(f.child);
+    assert_eq!(completed.get(), 2);
+}
+
+#[test]
+fn destroyed_capturing_parent_unblocks_older_scu_then_own_dcu() {
+    let mut f = Fixture::new();
+    attach(&mut f.t, f.child, &f.a);
+    f.t.commit(f.child);
+    let _fence = std::io::pipe().unwrap();
+    attach(&mut f.t, f.parent, &f.a);
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .set_acquire_fence(SyncFence::new(_fence.0.into()));
+    f.t.commit(f.parent);
+    f.t.set_commit_behavior(f.sub, false);
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    assert!(!f.t.surface(f.child).unwrap().has_contents());
+    f.t.destroy_surface(f.parent);
+    f.t.apply_ready_commits();
+    assert!(
+        equals(&f.t, f.child, &f.b),
+        "the DCU following an orphaned SCU must not deadlock"
+    );
+}
+
+#[test]
+fn publication_observer_sees_entire_captured_batch() {
+    use lawn_compositor::{
+        compositor::surface_observer::SurfaceObserver,
+        render::color_description::{ColorDescription, ColorPrimaries, ColorTransfer},
+    };
+    struct Witness {
+        child: SurfaceId,
+        expected: Rc<dyn SurfaceBuffer>,
+        observed: Cell<bool>,
+    }
+    impl SurfaceObserver for Witness {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_color_description_changed(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) {
+            assert!(
+                equals(tree, self.child, &self.expected),
+                "color observer must not see the parent without captured child pixels"
+            );
+            self.observed.set(true);
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let owner = Rc::new(Witness {
+        child: f.child,
+        expected: f.b.clone(),
+        observed: Cell::new(false),
+    });
+    let observer: Rc<dyn SurfaceObserver> = owner.clone();
+    f.t.add_surface_observer(f.parent, &observer).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .set_color_description(ColorDescription {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::Pq,
+            ..ColorDescription::default()
+        });
+    f.t.commit(f.parent);
+    assert!(owner.observed.get());
+}
+
+#[test]
+fn synchronized_role_payload_is_not_installed_before_graph_application() {
+    use lawn_compositor::compositor::surface_observer::{
+        InstallRoleState, ReceivedCommit, SurfaceObserver,
+    };
+    struct Role(Rc<Cell<usize>>);
+    impl SurfaceObserver for Role {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
+            let installed = self.0.clone();
+            Some(InstallRoleState::StateOnly(Box::new(move |_| {
+                installed.set(installed.get() + 1)
+            })))
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let applied = Rc::new(Cell::new(0));
+    let observer: Rc<dyn SurfaceObserver> = Rc::new(Role(applied.clone()));
+    f.t.add_surface_observer(f.child, &observer).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    assert_eq!(
+        applied.get(),
+        0,
+        "pending double-buffered role state must not publish from a cached SCU"
+    );
+    f.t.commit(f.parent);
+    assert_eq!(applied.get(), 1);
+    f.t.commit(f.parent);
+    assert_eq!(applied.get(), 1);
+    assert!(equals(&f.t, f.child, &f.b));
+}
+
+#[test]
+fn invalid_predecessor_viewport_cannot_be_erased_by_compaction() {
+    use lawn_compositor::compositor::{
+        surface_mapping::ViewportError, surface_observer::SurfaceObserver,
+    };
+    use lawn_toolkit::base::geometry::RectF;
+    struct Validator(Rc<Cell<ViewportError>>);
+    impl SurfaceObserver for Validator {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_state_applying(
+            &self,
+            _: &mut SurfaceHierarchy,
+            _: SurfaceId,
+            viewport: ViewportError,
+        ) -> bool {
+            self.0.set(viewport);
+            viewport == ViewportError::None
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let observed = Rc::new(Cell::new(ViewportError::None));
+    let validator: Rc<dyn SurfaceObserver> = Rc::new(Validator(observed.clone()));
+    let registration = f.t.add_surface_observer(f.child, &validator).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.surface_mut(f.child)
+        .unwrap()
+        .set_crop(Some(RectF::new(0., 0., 33., 33.)));
+    f.t.commit(f.child);
+    f.t.surface_mut(f.child).unwrap().set_crop(None);
+    f.t.commit(f.child);
+    attach(&mut f.t, f.parent, &f.b);
+    f.t.commit(f.parent);
+    assert_eq!(observed.get(), ViewportError::OutOfBuffer);
+    assert!(equals(&f.t, f.parent, &f.a));
+    assert!(equals(&f.t, f.child, &f.a));
+    // The fake validator can withdraw its obligation; the precise held
+    // prefix then remains available for normal positive application.
+    f.t.remove_surface_observer(f.child, registration);
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.parent, &f.b));
+    assert!(equals(&f.t, f.child, &f.b));
+}
+
+#[test]
+fn reachable_scu_stays_captured_by_dcu_waiting_behind_older_scu() {
+    let mut f = Fixture::new();
+    let g = f.t.create_surface();
+    let gr = f.t.create_subsurface(g, f.child).unwrap();
+    f.map();
+    f.t.commit(f.child); // older SCU is captured by the next R DCU
+    let mut fence = pipe_fenced(&mut f.t, f.parent, &f.a);
+    f.t.set_commit_behavior(f.sub, false);
+    attach(&mut f.t, g, &f.b);
+    f.t.commit(g);
+    f.t.commit(f.child); // DCU captures G, but is ordered after the older SCU
+    f.t.set_commit_behavior(gr, false);
+    assert!(!f.t.is_synchronized(g));
+    assert!(!f.t.surface(g).unwrap().has_contents());
+    // Removing an unrelated surface must not cause the valid external
+    // capture to vanish merely because its DCU is not yet a queue head.
+    let extra = f.t.create_surface();
+    f.t.destroy_surface(extra);
+    assert!(!f.t.surface(g).unwrap().has_contents());
+    fence.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, g, &f.b));
+}
+
+#[test]
+fn capture_payloads_all_installed_before_first_publication_observer() {
+    use lawn_compositor::{
+        compositor::surface_observer::{InstallRoleState, ReceivedCommit, SurfaceObserver},
+        render::color_description::{ColorDescription, ColorPrimaries, ColorTransfer},
+    };
+    use std::collections::VecDeque;
+    struct Role {
+        pending: RefCell<VecDeque<u32>>,
+        installed: Rc<RefCell<Vec<u32>>>,
+    }
+    impl SurfaceObserver for Role {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
+            let value = self.pending.borrow_mut().pop_front()?;
+            let installed = self.installed.clone();
+            Some(InstallRoleState::StateOnly(Box::new(move |_| {
+                installed.borrow_mut().push(value)
+            })))
+        }
+    }
+    struct Witness {
+        installed: Rc<RefCell<Vec<u32>>>,
+        observed: Cell<bool>,
+        child: SurfaceId,
+        buffer: Rc<dyn SurfaceBuffer>,
+    }
+    impl SurfaceObserver for Witness {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_color_description_changed(&self, t: &mut SurfaceHierarchy, _: SurfaceId) {
+            assert_eq!(&*self.installed.borrow(), &[1, 2, 3]);
+            assert!(equals(t, self.child, &self.buffer));
+            self.observed.set(true);
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let installed = Rc::new(RefCell::new(Vec::new()));
+    let role_child: Rc<dyn SurfaceObserver> = Rc::new(Role {
+        pending: RefCell::new(VecDeque::from([1, 2])),
+        installed: installed.clone(),
+    });
+    let role_parent: Rc<dyn SurfaceObserver> = Rc::new(Role {
+        pending: RefCell::new(VecDeque::from([3])),
+        installed: installed.clone(),
+    });
+    let witness = Rc::new(Witness {
+        installed: installed.clone(),
+        observed: Cell::new(false),
+        child: f.child,
+        buffer: f.b.clone(),
+    });
+    let erased: Rc<dyn SurfaceObserver> = witness.clone();
+    f.t.add_surface_observer(f.parent, &erased).unwrap();
+    f.t.add_surface_observer(f.parent, &role_parent).unwrap();
+    f.t.add_surface_observer(f.child, &role_child).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    f.t.commit(f.child);
+    attach(&mut f.t, f.parent, &f.b);
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .set_color_description(ColorDescription {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::Pq,
+            ..ColorDescription::default()
+        });
+    f.t.commit(f.parent);
+    assert!(witness.observed.get());
+    f.t.commit(f.parent);
+    assert_eq!(&*installed.borrow(), &[1, 2, 3]);
+}
+
+#[test]
+fn destroying_capture_owner_does_not_release_another_live_dcu_edge() {
+    let mut f = Fixture::new();
+    let g = f.t.create_surface();
+    let gr = f.t.create_subsurface(g, f.child).unwrap();
+    f.map();
+    let mut c1 = pipe_fenced(&mut f.t, f.child, &f.b);
+    f.t.commit(f.parent); // R1 captures blocked C1
+    f.t.set_commit_behavior(f.sub, false); // C1 remains captured; future C2 DCU
+    attach(&mut f.t, g, &f.b);
+    f.t.commit(g);
+    f.t.commit(f.child); // C2 captures G1, waits for C1 through predecessor
+    f.t.set_commit_behavior(gr, false); // G1 must remain captured by C2
+    assert!(!f.t.surface(g).unwrap().has_contents());
+    f.t.destroy_surface(f.parent); // only the R1 -> C1 edge is lost
+    f.t.apply_ready_commits();
+    assert!(
+        !f.t.surface(g).unwrap().has_contents(),
+        "G1 still belongs to live C2 even while C1 waits"
+    );
+    assert!(equals(&f.t, f.child, &f.a));
+    c1.write_all(&[1]).unwrap();
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.child, &f.b));
+    assert!(equals(&f.t, g, &f.b));
+}
+
+#[test]
+fn synchronized_cache_notifies_active_content_only_after_parent_application() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    struct Observer {
+        actual: RefCell<Vec<Size>>,
+        preview: RefCell<Vec<Size>>,
+    }
+    impl SurfaceObserver for Observer {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+            self.actual
+                .borrow_mut()
+                .push(t.surface(id).unwrap().buffer_size());
+        }
+        fn on_surface_cached_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+            self.preview
+                .borrow_mut()
+                .push(t.surface(id).unwrap().cached_content_size());
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let owner = Rc::new(Observer {
+        actual: Default::default(),
+        preview: Default::default(),
+    });
+    let observer: Rc<dyn SurfaceObserver> = owner.clone();
+    f.t.add_surface_observer(f.child, &observer).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    assert!(
+        owner.actual.borrow().is_empty(),
+        "cache notification is not an applied notification"
+    );
+    assert_eq!(&*owner.preview.borrow(), &[Size::new(32, 32)]);
+    f.t.commit(f.parent);
+    assert_eq!(&*owner.actual.borrow(), &[Size::new(32, 32)]);
+    f.t.commit(f.parent);
+    assert_eq!(&*owner.actual.borrow(), &[Size::new(32, 32)]);
+}
+
+#[test]
+fn removed_post_publish_registration_drops_its_exact_continuation() {
+    use lawn_compositor::{
+        compositor::surface_observer::{
+            InstallRoleState, ObserverId, ReceivedCommit, SurfaceObserver,
+        },
+        render::color_description::{ColorDescription, ColorPrimaries, ColorTransfer},
+    };
+    struct Cancellation(Rc<Cell<usize>>);
+    impl Drop for Cancellation {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+    struct Effect {
+        ran: Rc<Cell<usize>>,
+        dropped: Rc<Cell<usize>>,
+    }
+    impl SurfaceObserver for Effect {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn capture_role_state(&self, _: ReceivedCommit) -> Option<InstallRoleState> {
+            let ran = self.ran.clone();
+            let token = Cancellation(self.dropped.clone());
+            Some(InstallRoleState::AfterPublish(Box::new(move |_, _| {
+                let _token = token;
+                ran.set(ran.get() + 1);
+            })))
+        }
+    }
+    struct Retire(SurfaceId, ObserverId);
+    impl SurfaceObserver for Retire {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_color_description_changed(&self, t: &mut SurfaceHierarchy, _: SurfaceId) {
+            t.remove_surface_observer(self.0, self.1);
+        }
+    }
+    let mut f = Fixture::new();
+    f.map();
+    let ran = Rc::new(Cell::new(0));
+    let dropped = Rc::new(Cell::new(0));
+    let retired: Rc<dyn SurfaceObserver> = Rc::new(Effect {
+        ran: ran.clone(),
+        dropped: dropped.clone(),
+    });
+    let surviving: Rc<dyn SurfaceObserver> = Rc::new(Effect {
+        ran: ran.clone(),
+        dropped: dropped.clone(),
+    });
+    let retirement = f.t.add_surface_observer(f.child, &retired).unwrap();
+    f.t.add_surface_observer(f.child, &surviving).unwrap();
+    let remove: Rc<dyn SurfaceObserver> = Rc::new(Retire(f.child, retirement));
+    f.t.add_surface_observer(f.parent, &remove).unwrap();
+    attach(&mut f.t, f.child, &f.b);
+    f.t.commit(f.child);
+    assert_eq!(ran.get(), 0);
+    f.t.surface_mut(f.parent)
+        .unwrap()
+        .set_color_description(ColorDescription {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::Pq,
+            ..ColorDescription::default()
+        });
+    f.t.commit(f.parent);
+    assert_eq!(
+        ran.get(),
+        1,
+        "the live registration's continuation runs once"
+    );
+    assert_eq!(
+        dropped.get(),
+        2,
+        "retired continuation is cancelled, not leaked"
+    );
+    assert!(!f.t.has_surface_observer(f.child, retirement));
+}
+
+// Historical roles can make queue eligibility cyclic even though every
+// captured CU edge points backwards in receipt order. R owns the old A1/B1
+// captures; reparent each surface below the other in sequence, preserving
+// the already-captured content CUs (not the vanished placement roles).
+fn historical_reparent_cycle(reverse_surface_ids: bool, defer_loss: bool) {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    struct Record(Rc<RefCell<Vec<(SurfaceId, Size)>>>);
+    impl SurfaceObserver for Record {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+            self.0
+                .borrow_mut()
+                .push((id, t.surface(id).unwrap().buffer_size()));
+        }
+    }
+    let mut tree = SurfaceHierarchy::default();
+    let r = tree.create_surface();
+    let first = tree.create_surface();
+    let second = tree.create_surface();
+    let (a, b) = if reverse_surface_ids {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let ar = tree.create_subsurface(a, r).unwrap();
+    let br = tree.create_subsurface(b, r).unwrap();
+    let g = tree.create_surface();
+    let a1_pixels = buffer(16, 16);
+    let b1_pixels = buffer(17, 17);
+    let b2_pixels = buffer(32, 32);
+    let a2_pixels = buffer(33, 33);
+    let a3_pixels = buffer(48, 48);
+    let b3_pixels = buffer(49, 49);
+    let g_pixels = buffer(8, 8);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let observer: Rc<dyn SurfaceObserver> = Rc::new(Record(log.clone()));
+    for id in [a, b, g] {
+        tree.add_surface_observer(id, &observer).unwrap();
+    }
+    let mut a1 = pipe_fenced(&mut tree, a, &a1_pixels);
+    attach(&mut tree, b, &b1_pixels);
+    tree.commit(b);
+    let _r1 = pipe_fenced(&mut tree, r, &a1_pixels); // R1 -> A1, B1
+    tree.destroy_subsurface(ar);
+    tree.destroy_subsurface(br);
+    let b_under_a = tree.create_subsurface(b, a).unwrap();
+    let g_under_a = tree.create_subsurface(g, a).unwrap();
+    attach(&mut tree, b, &b2_pixels);
+    tree.commit(b);
+    attach(&mut tree, g, &g_pixels);
+    tree.commit(g);
+    attach(&mut tree, a, &a2_pixels);
+    tree.commit(a); // A2 -> B2, G1
+    tree.set_commit_behavior(g_under_a, false); // G1 still belongs to A2
+    tree.destroy_subsurface(b_under_a);
+    let a_under_b = tree.create_subsurface(a, b).unwrap();
+    attach(&mut tree, a, &a3_pixels);
+    tree.commit(a);
+    attach(&mut tree, b, &b3_pixels);
+    tree.commit(b); // B3 -> A3
+    tree.destroy_subsurface(a_under_b);
+    // In the deferred case the loss was incurred while effectively synced.
+    // Its provenance must survive until these new roles lose sync, even
+    // though neither fresh X parent CU nor fresh content was submitted.
+    let deferred = if defer_loss {
+        let x = tree.create_surface();
+        Some((
+            tree.create_subsurface(a, x).unwrap(),
+            tree.create_subsurface(b, x).unwrap(),
+        ))
+    } else {
+        None
+    };
+    tree.destroy_surface(r); // remove R1: historical wait-cycle remains
+    tree.apply_ready_commits();
+    // A1 is still fenced. G1 must stay with A2's live edge regardless of
+    // whether recovery can expose B's old orphaned prefix independently.
+    assert!(!tree.surface(a).unwrap().has_contents());
+    assert!(!tree.surface(g).unwrap().has_contents());
+    if let Some((ar, br)) = deferred {
+        assert!(tree.is_synchronized(a));
+        assert!(tree.is_synchronized(b));
+        tree.destroy_subsurface(ar);
+        tree.set_commit_behavior(br, false);
+        assert!(!tree.is_synchronized(a));
+        assert!(!tree.is_synchronized(b));
+        tree.apply_ready_commits();
+        assert!(!tree.surface(g).unwrap().has_contents());
+    }
+    a1.write_all(&[1]).unwrap();
+    tree.apply_ready_commits();
+    // Positive controls: no stuck queue, no dropped latest content, and the
+    // A2->G1 edge is discharged together (the callback sees actual pixels).
+    assert!(equals(&tree, a, &a3_pixels));
+    assert!(equals(&tree, b, &b3_pixels));
+    assert!(equals(&tree, g, &g_pixels));
+    assert_eq!(tree.held_commit_count(a), 0);
+    assert_eq!(tree.held_commit_count(b), 0);
+    assert_eq!(tree.held_commit_count(g), 0);
+    assert!(log.borrow().contains(&(g, Size::new(8, 8))));
+}
+
+#[test]
+fn historical_reparent_cycle_progresses_after_original_capture_owner_is_destroyed() {
+    historical_reparent_cycle(false, false);
+}
+
+#[test]
+fn historical_reparent_cycle_progress_does_not_depend_on_surface_id_order() {
+    historical_reparent_cycle(true, false);
+}
+
+#[test]
+fn historical_capture_loss_is_retained_until_actual_mode_loss() {
+    historical_reparent_cycle(true, true);
+}
+
+enum LaterCapture {
+    Preserve,
+    CancelBeforeEarlier,
+    CancelAfterEarlier,
+}
+fn simultaneous_capture_cancellation(later_action: LaterCapture) {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    use std::collections::VecDeque;
+    struct AppliedSizes(RefCell<Vec<Size>>);
+    impl SurfaceObserver for AppliedSizes {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, t: &mut SurfaceHierarchy, id: SurfaceId) {
+            self.0
+                .borrow_mut()
+                .push(t.surface(id).unwrap().buffer_size());
+        }
+    }
+    let mut tree = SurfaceHierarchy::default();
+    let a = tree.create_surface();
+    let parents = [
+        tree.create_surface(),
+        tree.create_surface(),
+        tree.create_surface(),
+        tree.create_surface(),
+    ];
+    let pixels = [
+        buffer(16, 16),
+        buffer(32, 32),
+        buffer(48, 48),
+        buffer(64, 64),
+    ];
+    let parent_pixels = buffer(8, 8);
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    let owner = Rc::new(AppliedSizes(Default::default()));
+    let erased: Rc<dyn SurfaceObserver> = owner.clone();
+    tree.add_surface_observer(a, &erased).unwrap();
+    let mut fences = VecDeque::new();
+    for (index, (&p, buf)) in parents.iter().zip(&pixels).enumerate() {
+        let role = tree.create_subsurface(a, p).unwrap();
+        attach(&mut tree, a, buf);
+        let log = frames.clone();
+        tree.surface_mut(a)
+            .unwrap()
+            .request_frame_callback(move |_| log.borrow_mut().push(index));
+        tree.commit(a);
+        fences.push_back(pipe_fenced(&mut tree, p, &parent_pixels));
+        tree.destroy_subsurface(role);
+    }
+    let mut earlier = fences.pop_front().unwrap();
+    let mut later = fences.pop_back();
+    drop(fences); // two actual capture-owner cancellations in one pass
+    if matches!(later_action, LaterCapture::CancelBeforeEarlier) {
+        drop(later.take());
+    }
+    tree.apply_ready_commits();
+    assert!(
+        !tree.surface(a).unwrap().has_contents(),
+        "earlier live claim still protects A1"
+    );
+    assert!(owner.0.borrow().is_empty());
+    earlier.write_all(&[1]).unwrap();
+    tree.apply_ready_commits();
+    if matches!(later_action, LaterCapture::CancelBeforeEarlier) {
+        assert!(equals(&tree, a, &pixels[3]));
+        assert_eq!(
+            &*owner.0.borrow(),
+            &[
+                Size::new(16, 16),
+                Size::new(32, 32),
+                Size::new(48, 48),
+                Size::new(64, 64)
+            ]
+        );
+    } else {
+        // The later actual DCU owner is structurally viable even while its
+        // fence is closed. No marked predecessor may overtake its graph.
+        assert!(equals(&tree, a, &pixels[0]));
+        assert_eq!(&*owner.0.borrow(), &[Size::new(16, 16)]);
+        assert_eq!(tree.surface(a).unwrap().committed_frame_callback_count(), 1);
+        assert!(!tree.surface(parents[3]).unwrap().has_contents());
+        assert!(!pixels[1].buffer().is_released());
+        assert!(!pixels[2].buffer().is_released());
+        if matches!(later_action, LaterCapture::Preserve) {
+            later.as_mut().unwrap().write_all(&[1]).unwrap();
+        } else {
+            drop(later.take());
+        }
+        tree.apply_ready_commits();
+        assert!(equals(&tree, a, &pixels[3]));
+        if matches!(later_action, LaterCapture::CancelAfterEarlier) {
+            assert_eq!(
+                &*owner.0.borrow(),
+                &[
+                    Size::new(16, 16),
+                    Size::new(32, 32),
+                    Size::new(48, 48),
+                    Size::new(64, 64)
+                ]
+            );
+        } else {
+            let observed = owner.0.borrow();
+            assert_eq!(observed.last(), Some(&Size::new(64, 64)));
+            assert!(
+                observed[1..].iter().all(|size| *size == Size::new(64, 64)),
+                "P3 graph publishes all surviving CUs together"
+            );
+        }
+    }
+    assert_eq!(tree.surface(a).unwrap().committed_frame_callback_count(), 4);
+    tree.destroy_surface(a);
+    assert_eq!(&*frames.borrow(), &[0, 1, 2, 3]);
+}
+#[test]
+fn simultaneous_capture_cancellation_preserves_earlier_and_later_live_cutoffs() {
+    simultaneous_capture_cancellation(LaterCapture::Preserve);
+}
+#[test]
+fn lost_capture_debt_survives_later_cover_cancelled_before_earlier_claim() {
+    simultaneous_capture_cancellation(LaterCapture::CancelBeforeEarlier);
+}
+#[test]
+fn lost_capture_debt_survives_later_cover_cancelled_after_earlier_claim() {
+    simultaneous_capture_cancellation(LaterCapture::CancelAfterEarlier);
+}
+
+#[test]
+fn exact_recapture_of_deferred_loss_keeps_live_owner_and_reissues_debt_on_cancellation() {
+    let mut f = Fixture::new();
+    attach(&mut f.t, f.child, &f.a);
+    f.t.commit(f.child);
+    let _old = pipe_fenced(&mut f.t, f.parent, &f.a);
+    f.t.destroy_subsurface(f.sub);
+    let x = f.t.create_surface();
+    let role = f.t.create_subsurface(f.child, x).unwrap();
+    f.t.destroy_surface(f.parent); // lose old exact capture while child is sync
+    let new_owner = pipe_fenced(&mut f.t, x, &f.b); // exact tail recaptured
+    f.t.set_commit_behavior(role, false);
+    f.t.apply_ready_commits();
+    assert!(!f.t.surface(f.child).unwrap().has_contents());
+    assert!(!f.a.buffer().is_released());
+    drop(new_owner); // reacquire lineage on actual loss of the new owner
+    f.t.apply_ready_commits();
+    assert!(equals(&f.t, f.child, &f.a));
+}
+
+fn surviving_unrooted_scu_capture(later_parent_commit: bool) {
+    let mut tree = SurfaceHierarchy::default();
+    let r = tree.create_surface();
+    let x = tree.create_surface();
+    let g = tree.create_surface();
+    let p = tree.create_surface();
+    let xr = tree.create_subsurface(x, r).unwrap();
+    let gr = tree.create_subsurface(g, x).unwrap();
+    let old = buffer(16, 16);
+    let new = buffer(32, 32);
+    attach(&mut tree, g, &old);
+    tree.commit(g);
+    attach(&mut tree, x, &old);
+    tree.commit(x);
+    let _r1 = pipe_fenced(&mut tree, r, &old);
+    tree.destroy_subsurface(gr);
+    attach(&mut tree, g, &new);
+    tree.commit(g); // independent DCU behind still captured G1
+    tree.destroy_subsurface(xr);
+    let x_under_p = tree.create_subsurface(x, p).unwrap();
+    tree.destroy_surface(r);
+    tree.apply_ready_commits();
+    // X1 is a surviving exact SCU capture owner, even without its old root.
+    // Do not detach X1->G1 to force progress: P owes its own lawful commit
+    // (or a later X mode loss), and G2 may not overtake G1.
+    assert!(!tree.surface(g).unwrap().has_contents());
+    assert!(!tree.surface(x).unwrap().has_contents());
+    let unrelated = tree.create_surface();
+    tree.destroy_surface(unrelated);
+    tree.apply_ready_commits();
+    assert!(!tree.surface(g).unwrap().has_contents());
+    if later_parent_commit {
+        tree.commit(p);
+    } else {
+        tree.set_commit_behavior(x_under_p, false);
+    }
+    assert!(equals(&tree, x, &old));
+    assert!(equals(&tree, g, &new));
+}
+#[test]
+fn surviving_unrooted_scu_capture_waits_for_lawful_parent_commit() {
+    surviving_unrooted_scu_capture(true);
+}
+#[test]
+fn surviving_unrooted_scu_capture_can_progress_after_owner_mode_loss() {
+    surviving_unrooted_scu_capture(false);
+}
+
+#[test]
+fn compacted_owner_retains_distinct_child_claims_and_loss_segments() {
+    let mut tree = SurfaceHierarchy::default();
+    let r = tree.create_surface();
+    let c = tree.create_surface();
+    let g = tree.create_surface();
+    let z = tree.create_surface();
+    let p = tree.create_surface();
+    let w = tree.create_surface();
+    tree.create_subsurface(c, r).unwrap();
+    let g_under_c = tree.create_subsurface(g, c).unwrap();
+    let g1 = buffer(16, 16);
+    let g2 = buffer(32, 32);
+    let other = buffer(8, 8);
+    attach(&mut tree, g, &g1);
+    tree.commit(g);
+    tree.commit(c); // C1 owns exact cutoff G1
+    attach(&mut tree, g, &g2);
+    tree.commit(g);
+    tree.commit(c); // C2 owns exact cutoff G2; C1+C2 may compact
+    assert!(
+        !g1.buffer().is_released(),
+        "compaction must not erase G1's original capture interval"
+    );
+    assert!(!g2.buffer().is_released());
+    assert!(!tree.surface(g).unwrap().has_contents());
+    let _r1 = pipe_fenced(&mut tree, r, &other);
+
+    // P0 is an older SCU held by Z1; receipt-time desync makes P1 a DCU
+    // that still cannot overtake P0. Its exact capture will name only G2.
+    let p_under_z = tree.create_subsurface(p, z).unwrap();
+    attach(&mut tree, p, &other);
+    tree.commit(p);
+    let _z1 = pipe_fenced(&mut tree, z, &other);
+    tree.set_commit_behavior(p_under_z, false);
+    tree.destroy_subsurface(g_under_c);
+    let g_under_p = tree.create_subsurface(g, p).unwrap();
+    tree.destroy_surface(c); // owner of two distinct cutoffs disappears
+    tree.commit(p); // exact new capture of G2, not the older loss interval G1
+    tree.destroy_subsurface(p_under_z);
+    let p_under_w = tree.create_subsurface(p, w).unwrap();
+    tree.destroy_surface(z); // P0 actual loss while P remains synced under W
+    tree.apply_ready_commits();
+    assert!(!tree.surface(g).unwrap().has_contents());
+    tree.destroy_subsurface(g_under_p); // no parent mode remains for G
+    tree.apply_ready_commits();
+    // Only G1 is an unsupported independently-mode loss segment. G2 belongs
+    // to still-live P1; receipt of G2's exact recapture must not erase G1.
+    assert!(equals(&tree, g, &g1));
+    assert!(!g2.buffer().is_released());
+    assert!(!tree.surface(p).unwrap().has_contents());
+    tree.set_commit_behavior(p_under_w, false); // redeem lost P0 and then P1
+    tree.apply_ready_commits();
+    assert!(equals(&tree, g, &g2));
+    assert!(tree.surface(p).unwrap().has_contents());
+}
+
+#[test]
+fn unrelated_fence_signalled_by_observer_requires_explicit_wake() {
+    use lawn_compositor::compositor::surface_observer::SurfaceObserver;
+    struct Signal {
+        writer: RefCell<std::io::PipeWriter>,
+        waiting: SurfaceId,
+    }
+    impl SurfaceObserver for Signal {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit(&self, t: &mut SurfaceHierarchy, _: SurfaceId) {
+            self.writer.borrow_mut().write_all(&[1]).unwrap();
+            assert!(!t.surface(self.waiting).unwrap().has_contents());
+        }
+    }
+    let mut tree = SurfaceHierarchy::default();
+    let waiting = tree.create_surface();
+    let publishing = tree.create_surface();
+    let b = buffer(16, 16);
+    let writer = pipe_fenced(&mut tree, waiting, &b);
+    let observed: Rc<dyn SurfaceObserver> = Rc::new(Signal {
+        writer: RefCell::new(writer),
+        waiting,
+    });
+    tree.add_surface_observer(publishing, &observed).unwrap();
+    attach(&mut tree, publishing, &b);
+    tree.commit(publishing);
+    assert!(
+        !tree.surface(waiting).unwrap().has_contents(),
+        "ordinary commit must not consume an unrelated native wake"
+    );
+    tree.apply_ready_commits();
+    assert!(equals(&tree, waiting, &b));
+}
+
+#[test]
+fn historical_capture_connects_ordinary_wake_across_current_roots() {
+    let mut tree = SurfaceHierarchy::default();
+    let r1 = tree.create_surface();
+    let r2 = tree.create_surface();
+    let child = tree.create_surface();
+    let role = tree.create_subsurface(child, r1).unwrap();
+    let b = buffer(16, 16);
+    let mut fence = pipe_fenced(&mut tree, child, &b);
+    attach(&mut tree, r1, &b);
+    tree.commit(r1); // R1 exact captured child CU, blocked
+    tree.destroy_subsurface(role);
+    tree.create_subsurface(child, r2).unwrap();
+    assert!(!tree.surface(r1).unwrap().has_contents());
+    assert!(!tree.surface(child).unwrap().has_contents());
+    fence.write_all(&[1]).unwrap();
+    // This is a causally *connected* wake: R1 retains the child CU edge
+    // despite its old placement role disappearing and a new current root.
+    attach(&mut tree, r2, &b);
+    tree.commit(r2);
+    assert!(equals(&tree, r1, &b));
+    assert!(equals(&tree, child, &b));
+    assert!(equals(&tree, r2, &b));
+}
+
+#[test]
+fn request_destruction_releases_captured_child_without_unrelated_wake() {
+    use lawn_compositor::compositor::surface_observer::{ReceivedCommit, SurfaceObserver};
+    struct Destroy {
+        writer: RefCell<std::io::PipeWriter>,
+        waiting: SurfaceId,
+    }
+    impl SurfaceObserver for Destroy {
+        fn on_surface_destroying(&self, _: &mut SurfaceHierarchy, _: SurfaceId) {}
+        fn on_surface_commit_requested(&self, t: &mut SurfaceHierarchy, facts: ReceivedCommit) {
+            self.writer.borrow_mut().write_all(&[1]).unwrap();
+            t.destroy_surface(facts.surface);
+            assert!(!t.surface(self.waiting).unwrap().has_contents());
+        }
+    }
+    let mut tree = SurfaceHierarchy::default();
+    let waiting = tree.create_surface();
+    let publishing = tree.create_surface();
+    let child = tree.create_surface();
+    tree.create_subsurface(child, publishing).unwrap();
+    let b = buffer(16, 16);
+    let writer = pipe_fenced(&mut tree, waiting, &b);
+    attach(&mut tree, child, &b);
+    tree.commit(child);
+    assert!(!tree.surface(child).unwrap().has_contents());
+    let observed: Rc<dyn SurfaceObserver> = Rc::new(Destroy {
+        writer: RefCell::new(writer),
+        waiting,
+    });
+    tree.add_surface_observer(publishing, &observed).unwrap();
+    tree.commit(publishing);
+    assert!(tree.surface(publishing).is_none());
+    assert!(
+        equals(&tree, child, &b),
+        "canceled holder releases the captured CU"
+    );
+    assert!(
+        !tree.surface(waiting).unwrap().has_contents(),
+        "request cancellation must not consume an unrelated native wake"
+    );
+    tree.apply_ready_commits();
+    assert!(equals(&tree, waiting, &b));
 }

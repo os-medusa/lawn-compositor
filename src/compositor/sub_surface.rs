@@ -12,7 +12,10 @@ use super::menu_model::{GtkMenuAddress, MenuModel};
 use super::output::{OutputView, preferred_scale_for};
 use super::output_scale::OutputScale;
 use super::surface::{CommitRequest, MenuAddress, Surface, WindowLevel};
-use super::surface_observer::{ObserverEntry, ObserverId, RoleState, SurfaceObserver};
+use super::surface_mapping::ViewportError;
+use super::surface_observer::{
+    InstallRoleState, ObserverEntry, ObserverId, RoleState, SurfaceObserver,
+};
 use super::texture_upload::{PendingSurfaceUploads, TextureApplyOutcome, TextureUploadWork};
 use super::visibility::{ViewportCoverage, VisibilityUse};
 use crate::scene::{
@@ -93,22 +96,49 @@ impl CapturedPlacement {
     }
 }
 
+// Wayland 1.25.0, wl_surface.commit: each CU has its receipt-time mode,
+// an implicit predecessor (the previous queue entry), and captured direct
+// child SCU edges. The cutoff remains meaningful if a failed CU is removed:
+// its older surviving predecessors may still be reached, never newer CUs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct CuId {
+    sequence: u64,
+    surface: SurfaceId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CuKind {
+    Sync,
+    Desync,
+}
+
+#[derive(Clone, Copy)]
+enum CommitNotification {
+    Cached,
+    AppliedCached,
+    Applied,
+}
+
 enum Request {
-    // Occupies the receiving CU's place while its role state is collected.
     CollectingRoleState,
     Commit {
         state: CommitRequest,
-        layout: Vec<CapturedPlacement>,
         role_state: RoleState,
     },
-    CommitBehavior {
-        role: SubSurfaceId,
-        synchronized: bool,
-    },
+    // The one ready, unapplied front prefix owned by Surface.cached. It can
+    // absorb an adjacent SCU only when no captured edge names this cutoff.
+    Cached,
 }
 
 struct HeldCommit {
     sequence: u64,
+    kind: CuKind,
+    // Original end of this live SCU's lost capture interval. Its owner
+    // was actually removed; the identity is not a retained CU or tombstone.
+    // Distinct intervals cannot be merged or neutralised by a newer capture.
+    lost_capture: Option<u64>,
+    children: Vec<CuId>,
+    layout: Vec<CapturedPlacement>,
     request: Request,
 }
 
@@ -116,11 +146,16 @@ impl HeldCommit {
     fn is_ready(&mut self) -> bool {
         match &mut self.request {
             Request::CollectingRoleState => false,
-            Request::Commit { state, .. } => state.is_ready(),
-            Request::CommitBehavior { .. } => true,
+            Request::Commit { state, .. } => state.is_ready() && !state.wait_failed,
+            Request::Cached => true,
         }
     }
 }
+
+/// An exact set of queue prefixes. No layout traversal or dynamic sync flag
+/// can grant content application; only this private admission value can.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReadyBatch(BTreeMap<SurfaceId, u64>);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Placement {
@@ -143,7 +178,6 @@ struct HierarchySurface {
     has_other_role: bool,
     managed_status_slots: BTreeMap<SurfaceId, Point>,
     pending_layout: Vec<SubSurfaceEntry>,
-    cached_layout: Vec<SubSurfaceEntry>,
     layout: Vec<SubSurfaceEntry>,
     position: Point,
     moved_ahead_of_content: bool,
@@ -177,7 +211,6 @@ impl HierarchySurface {
             has_other_role: false,
             managed_status_slots: BTreeMap::new(),
             pending_layout: layout.clone(),
-            cached_layout: layout.clone(),
             layout,
             position: Point::default(),
             moved_ahead_of_content: false,
@@ -197,12 +230,14 @@ impl HierarchySurface {
 pub type OutputViewsObserver = dyn Fn(&SurfaceHierarchy);
 
 /// Owns the compositor's surfaces and protocol-role identities. Only commits
-/// through this owner participate in synchronized-group held request ordering.
+/// through this owner can acquire dependencies and publish queued content.
 #[derive(Default)]
 pub struct SurfaceHierarchy {
     next_surface: u64,
     next_role: u64,
     commit_sequence: u64,
+    // An index of live nonempty queues, not a second content/dependency owner.
+    active_cus: BTreeSet<SurfaceId>,
     // Observers are fail-stop on panic; no catch_unwind recovery is promised.
     // Some while publishing a request and running its observers. Nested
     // drains enqueue surfaces for the same owner, never a second publisher.
@@ -1058,10 +1093,7 @@ impl SurfaceHierarchy {
         }
         if managed {
             let state = self.surfaces.get_mut(&child)?;
-            if state.pending_layout.len() != 1
-                || state.layout.len() != 1
-                || state.cached_layout.len() != 1
-            {
+            if state.pending_layout.len() != 1 || state.layout.len() != 1 {
                 return None;
             }
             state.status_leaf_required = true;
@@ -1133,7 +1165,6 @@ impl SurfaceHierarchy {
         if let Some(p) = self.surfaces.get_mut(&parent) {
             p.managed_status_slots.remove(&child);
             p.pending_layout.retain(|e| e.surface != child);
-            p.cached_layout.retain(|e| e.surface != child);
             p.layout.retain(|e| e.surface != child);
         }
         self.detach_scene_node(child);
@@ -1143,6 +1174,7 @@ impl SurfaceHierarchy {
     }
 
     pub fn destroy_subsurface(&mut self, id: SubSurfaceId) {
+        let formerly_synced = self.synced_active_queues();
         let Some(role) = self.roles.remove(&id) else {
             return;
         };
@@ -1153,6 +1185,7 @@ impl SurfaceHierarchy {
             if let Some(s) = self.surfaces.get_mut(&child) {
                 s.role = None;
             }
+            self.convert_mode_loss(formerly_synced);
             self.update_mapping(child);
         }
         // The original posts a wake for both now-independent trees. The
@@ -1160,9 +1193,20 @@ impl SurfaceHierarchy {
     }
 
     pub fn destroy_surface(&mut self, id: SurfaceId) {
+        let formerly_synced = self.synced_active_queues();
         let Some(mut state) = self.surfaces.remove(&id) else {
             return;
         };
+        self.active_cus.remove(&id);
+        // The parent is already absent from the live graph. Convert orphaned
+        // SCUs before a destroying observer can enqueue a new DCU.
+        let lost = state
+            .held
+            .iter()
+            .flat_map(|cu| cu.children.iter().copied())
+            .collect();
+        self.record_capture_loss(lost);
+        self.convert_mode_loss(formerly_synced);
         state.surface.retire_texture_upload();
         // Out of the compositor's live list before any callback. Membership
         // stays available until destruction observers have run.
@@ -1269,7 +1313,7 @@ impl SurfaceHierarchy {
             return true;
         }
         let attach = !p.layout.iter().any(|e| e.surface == child);
-        for layout in [&mut p.pending_layout, &mut p.cached_layout, &mut p.layout] {
+        for layout in [&mut p.pending_layout, &mut p.layout] {
             if let Some(existing) = layout.iter_mut().find(|e| e.surface == child) {
                 *existing = entry;
             } else {
@@ -1338,7 +1382,9 @@ impl SurfaceHierarchy {
         else {
             return false;
         };
-        role.synchronized || role.parent.is_some_and(|p| self.is_synchronized(p))
+        role.parent.is_some_and(|p| {
+            self.surfaces.contains_key(&p) && (role.synchronized || self.is_synchronized(p))
+        })
     }
 
     pub fn is_mapped(&self, id: SurfaceId) -> bool {
@@ -1430,56 +1476,385 @@ impl SurfaceHierarchy {
         root
     }
 
-    fn synchronized_group(&self, mut id: SurfaceId) -> SurfaceId {
-        while self.is_synchronized(id) {
-            let Some(parent) = self.parent_surface(id) else {
-                break;
+    /// Prefix closure of immutable dependency cutoffs. Sequence strictly
+    /// decreases along every edge. Use an iterative worklist: nested surface
+    /// trees and many preceding CUs do not consume the call stack here.
+    fn dependency_prefixes(&self, roots: impl IntoIterator<Item = CuId>) -> ReadyBatch {
+        let mut todo: Vec<_> = roots.into_iter().collect();
+        let mut batch = ReadyBatch::default();
+        while let Some(target) = todo.pop() {
+            let Some(s) = self.surfaces.get(&target.surface) else {
+                continue;
             };
-            id = parent;
-        }
-        id
-    }
-
-    /// Traverse only this surface tree; unrelated windows do not contribute
-    /// to each other's readiness scans.
-    fn collect_group_heads(
-        &self,
-        id: SurfaceId,
-        groups: &mut BTreeMap<SurfaceId, (u64, SurfaceId)>,
-    ) {
-        let Some(surface) = self.surfaces.get(&id) else {
-            return;
-        };
-        if let Some(head) = surface.held.front() {
-            let group = self.synchronized_group(id);
-            let old = groups.entry(group).or_insert((head.sequence, id));
-            if head.sequence < old.0 {
-                *old = (head.sequence, id);
+            let previous = batch.0.get(&target.surface).copied().unwrap_or(0);
+            if previous >= target.sequence {
+                continue;
+            }
+            let mut last = previous;
+            for cu in s
+                .held
+                .iter()
+                .skip_while(|cu| cu.sequence <= previous)
+                .take_while(|cu| cu.sequence <= target.sequence)
+            {
+                last = cu.sequence;
+                todo.extend(cu.children.iter().copied());
+            }
+            if last > previous {
+                batch.0.insert(target.surface, last);
             }
         }
-        for child in surface
+        batch
+    }
+
+    // A cutoff, including one whose cancelled tail has surviving older
+    // predecessors, protects this boundary. An edge to the *next* CU already
+    // includes the predecessor and does not prohibit unclaimed coalescing.
+    fn protected_cutoff(&self, id: CuId, next: Option<u64>) -> bool {
+        self.active_cus.iter().any(|owner| {
+            self.surfaces[owner].held.iter().any(|cu| {
+                cu.children.iter().any(|edge| {
+                    edge.surface == id.surface
+                        && edge.sequence >= id.sequence
+                        && next.is_none_or(|next| edge.sequence < next)
+                })
+            })
+        })
+    }
+
+    fn capture_children(&mut self, id: SurfaceId) -> Vec<CuId> {
+        let children: Vec<_> = self.surfaces[&id]
             .pending_layout
             .iter()
             .filter(|entry| entry.surface != id)
+            .filter_map(|entry| {
+                let tail = self.surfaces.get(&entry.surface)?.held.back()?;
+                let target = CuId {
+                    sequence: tail.sequence,
+                    surface: entry.surface,
+                };
+                (tail.kind == CuKind::Sync && !self.protected_cutoff(target, None))
+                    .then_some(target)
+            })
+            .collect();
+        for target in &children {
+            // The captured tail's own marker identifies its exact live
+            // segment, even if its original endpoint was cancelled. A
+            // younger tail does not clear an older predecessor's debt.
+            let held = &mut self
+                .surfaces
+                .get_mut(&target.surface)
+                .expect("live child")
+                .held;
+            if let Some(segment) = held.back().and_then(|cu| cu.lost_capture) {
+                for cu in held {
+                    if cu.lost_capture == Some(segment) {
+                        cu.lost_capture = None;
+                    }
+                }
+            }
+        }
+        children
+    }
+
+    fn prune_consumed_edges(&mut self) {
+        // Project to the last *live* member of each captured prefix. Many
+        // cancelled tails can otherwise leave many nominal cutoffs to the
+        // same predecessor even though their distinct intervals are empty.
+        // Preserve distinct live endpoints, including older exact claims.
+        let mut projected = BTreeMap::new();
+        for edge in self
+            .active_cus
+            .iter()
+            .flat_map(|id| self.surfaces[id].held.iter())
+            .flat_map(|cu| cu.children.iter())
         {
-            self.collect_group_heads(child.surface, groups);
+            projected.entry(*edge).or_insert_with(|| {
+                let queue = &self.surfaces.get(&edge.surface)?.held;
+                let index = queue
+                    .partition_point(|cu| cu.sequence <= edge.sequence)
+                    .checked_sub(1)?;
+                Some(CuId {
+                    sequence: queue[index].sequence,
+                    surface: edge.surface,
+                })
+            });
+        }
+        for id in &self.active_cus {
+            for cu in &mut self.surfaces.get_mut(id).expect("indexed queue").held {
+                cu.children.retain_mut(|edge| {
+                    if let Some(Some(live)) = projected.get(edge) {
+                        *edge = *live;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                cu.children.sort_unstable();
+                cu.children.dedup();
+            }
+        }
+    }
+
+    fn dcu_ids(&self) -> impl Iterator<Item = CuId> + '_ {
+        self.active_cus.iter().flat_map(|&id| {
+            self.surfaces[&id]
+                .held
+                .iter()
+                .filter(|cu| cu.kind == CuKind::Desync)
+                .map(move |cu| CuId {
+                    sequence: cu.sequence,
+                    surface: id,
+                })
+        })
+    }
+
+    fn synced_active_queues(&self) -> BTreeSet<SurfaceId> {
+        self.active_cus
+            .iter()
+            .copied()
+            .filter(|id| self.is_synchronized(*id))
+            .collect()
+    }
+
+    /// Erase only incoming cutoffs whose last *surviving* CU was converted.
+    /// A cutoff to a later SCU in the same queue still reaches the earlier
+    /// predecessor and must not be removed just because it was promoted.
+    fn remove_edges_to_converted(&mut self, converted: &BTreeSet<CuId>) {
+        if converted.is_empty() {
+            return;
+        }
+        let edges: BTreeSet<_> = self
+            .active_cus
+            .iter()
+            .flat_map(|id| self.surfaces[id].held.iter())
+            .flat_map(|cu| cu.children.iter().copied())
+            .filter(|edge| {
+                self.surfaces
+                    .get(&edge.surface)
+                    .and_then(|s| s.held.iter().rev().find(|cu| cu.sequence <= edge.sequence))
+                    .is_some_and(|cu| {
+                        converted.contains(&CuId {
+                            sequence: cu.sequence,
+                            surface: edge.surface,
+                        })
+                    })
+            })
+            .collect();
+        for id in &self.active_cus {
+            for cu in &mut self.surfaces.get_mut(id).expect("indexed queue").held {
+                cu.children.retain(|edge| !edges.contains(edge));
+            }
+        }
+    }
+
+    /// Wayland 1.25 mode changes: only queues that actually cease effective
+    /// synchronization convert SCUs not reachable from *any* live DCU.
+    /// Cancellation of an owning CU is a different lifecycle event below;
+    /// do not strip surviving captures on unrelated destruction or mode changes.
+    fn convert_mode_loss(&mut self, formerly_synced: BTreeSet<SurfaceId>) {
+        self.prune_consumed_edges();
+        let reached = self.dependency_prefixes(self.dcu_ids());
+        let independent: Vec<_> = formerly_synced
+            .into_iter()
+            .filter(|id| self.active_cus.contains(id) && !self.is_synchronized(*id))
+            .collect();
+        let mut converted = BTreeSet::new();
+        for id in independent {
+            let cutoff = reached.0.get(&id).copied().unwrap_or(0);
+            for cu in &mut self.surfaces.get_mut(&id).expect("indexed queue").held {
+                if cu.kind == CuKind::Sync && cu.sequence > cutoff {
+                    cu.kind = CuKind::Desync;
+                    cu.lost_capture = None;
+                    converted.insert(CuId {
+                        sequence: cu.sequence,
+                        surface: id,
+                    });
+                }
+            }
+        }
+        self.remove_edges_to_converted(&converted);
+        self.repair_lost_captures();
+    }
+
+    /// Cancellation extension (not specified by wl_surface.commit): the
+    /// actual vanished owning CU releases its exact captured interval. A
+    /// surviving lower cutoff protects the older prefix. Keep separate loss
+    /// segments on the affected *live* SCUs; later cutoff reachability is
+    /// not proof that the precise old interval was recaptured.
+    fn record_capture_loss(&mut self, lost: Vec<CuId>) {
+        self.prune_consumed_edges();
+        for target in lost {
+            let Some(queue) = self.surfaces.get(&target.surface).map(|s| &s.held) else {
+                continue;
+            };
+            let endpoint = |sequence| {
+                queue
+                    .iter()
+                    .rev()
+                    .find(|cu| cu.sequence <= sequence)
+                    .map(|cu| cu.sequence)
+            };
+            let Some(end) = endpoint(target.sequence) else {
+                continue;
+            };
+            // An edge whose nominal tail was cancelled may project to this
+            // very endpoint. It still protects the interval even if its
+            // original cutoff number was greater than the removed owner's.
+            let lower = self
+                .active_cus
+                .iter()
+                .flat_map(|id| self.surfaces[id].held.iter())
+                .flat_map(|cu| cu.children.iter())
+                .filter(|edge| edge.surface == target.surface)
+                .filter_map(|edge| endpoint(edge.sequence))
+                .filter(|cutoff| *cutoff <= end)
+                .max()
+                .unwrap_or(0);
+            if let Some(s) = self.surfaces.get_mut(&target.surface) {
+                for cu in s
+                    .held
+                    .iter_mut()
+                    .skip_while(|cu| cu.sequence <= lower)
+                    .take_while(|cu| cu.sequence <= end)
+                {
+                    if cu.kind == CuKind::Sync {
+                        // Original capture boundaries partition overlapping
+                        // losses, including multiple cancellations in one wake.
+                        cu.lost_capture = Some(
+                            cu.lost_capture
+                                .map_or(target.sequence, |old| old.min(target.sequence)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A read-only virtual drain of ordinary DCU heads, with every fence
+    /// hypothetically satisfied. This is only a structural support proof:
+    /// the actual publisher still checks all constraints before applying.
+    fn structurally_supported(&self) -> ReadyBatch {
+        let mut supported = ReadyBatch::default();
+        loop {
+            let candidates = self.active_cus.iter().filter_map(|&id| {
+                let cutoff = supported.0.get(&id).copied().unwrap_or(0);
+                let head = self.surfaces[&id]
+                    .held
+                    .iter()
+                    .find(|cu| cu.sequence > cutoff)?;
+                (head.kind == CuKind::Desync).then_some(CuId {
+                    sequence: head.sequence,
+                    surface: id,
+                })
+            });
+            let next = self.dependency_prefixes(candidates);
+            let mut advanced = false;
+            for (id, cutoff) in next.0 {
+                let known = supported.0.entry(id).or_insert(0);
+                if cutoff > *known {
+                    *known = cutoff;
+                    advanced = true;
+                }
+            }
+            if !advanced {
+                return supported;
+            }
+        }
+    }
+
+    fn loss_segment_is_captured(&self, id: SurfaceId, segment: u64) -> bool {
+        let held = &self.surfaces[&id].held;
+        let end = held
+            .iter()
+            .rposition(|cu| cu.lost_capture == Some(segment))
+            .expect("live loss segment");
+        // An existing nominal cutoff can project onto this segment's now
+        // shorter live endpoint after its old target was cancelled. It is
+        // a genuine surviving capture, not authority to redeem a debt.
+        self.protected_cutoff(
+            CuId {
+                sequence: held[end].sequence,
+                surface: id,
+            },
+            held.get(end + 1).map(|cu| cu.sequence),
+        )
+    }
+
+    /// Only an unsupported, effectively independent SCU with actual loss
+    /// provenance may redeem its detached claim. Recompute after each
+    /// promotion: making one queue eligible can restore structural support
+    /// for another. Receipt order breaks ties between proven lost claims,
+    /// never selects an arbitrary still-owned live interval.
+    /// A surviving unrooted SCU captures its child until a lawful parent CU,
+    /// mode transition, or actual capture loss: no unconditional liveness
+    /// is claimed for a client that withholds those requests.
+    fn repair_lost_captures(&mut self) {
+        loop {
+            let eligible = self.active_cus.iter().any(|id| {
+                !self.is_synchronized(*id)
+                    && self.surfaces[id]
+                        .held
+                        .iter()
+                        .any(|cu| cu.kind == CuKind::Sync && cu.lost_capture.is_some())
+            });
+            if !eligible {
+                return;
+            }
+            let supported = self.structurally_supported();
+            let Some(target) = self
+                .active_cus
+                .iter()
+                .filter(|id| !self.is_synchronized(**id))
+                .filter_map(|&id| {
+                    let cutoff = supported.0.get(&id).copied().unwrap_or(0);
+                    self.surfaces[&id]
+                        .held
+                        .iter()
+                        .find(|cu| {
+                            cu.sequence > cutoff
+                                && cu.kind == CuKind::Sync
+                                && cu.lost_capture.is_some_and(|segment| {
+                                    !self.loss_segment_is_captured(id, segment)
+                                })
+                        })
+                        .map(|cu| CuId {
+                            sequence: cu.sequence,
+                            surface: id,
+                        })
+                })
+                .min()
+            else {
+                return;
+            };
+            let cu = self
+                .surfaces
+                .get_mut(&target.surface)
+                .expect("live loss queue")
+                .held
+                .iter_mut()
+                .find(|cu| cu.sequence == target.sequence)
+                .expect("live marked CU");
+            cu.kind = CuKind::Desync;
+            cu.lost_capture = None;
+            self.remove_edges_to_converted(&BTreeSet::from([target]));
         }
     }
 
     pub(super) fn has_held_commits(&self) -> bool {
-        self.surfaces.values().any(|s| !s.held.is_empty())
+        !self.active_cus.is_empty()
     }
 
     pub(super) fn pending_fences(
         &self,
     ) -> impl Iterator<Item = (u64, std::os::fd::BorrowedFd<'_>)> {
-        self.surfaces
-            .values()
-            .flat_map(|surface| surface.held.iter())
+        self.active_cus
+            .iter()
+            .flat_map(|id| self.surfaces[id].held.iter())
             .flat_map(|held| {
                 let state = match &held.request {
                     Request::Commit { state, .. } => Some(state),
-                    Request::CollectingRoleState | Request::CommitBehavior { .. } => None,
+                    Request::CollectingRoleState | Request::Cached => None,
                 };
                 state
                     .into_iter()
@@ -1487,16 +1862,21 @@ impl SurfaceHierarchy {
             })
     }
 
+    // Preserve the existing meaning: requests still waiting for local cache
+    // preparation or desync application, not already prepared SCU snapshots.
     pub fn held_commit_count(&self, id: SurfaceId) -> usize {
-        self.surfaces.get(&id).map_or(0, |s| s.held.len())
+        self.surfaces.get(&id).map_or(0, |s| {
+            s.held
+                .iter()
+                .filter(|cu| !matches!(cu.request, Request::Cached))
+                .count()
+        })
     }
 
     pub fn commit(&mut self, id: SurfaceId) {
         let Some(s) = self.surfaces.get_mut(&id) else {
             return;
         };
-        // Snapshot state and sequence before external observers, as in the
-        // original request. No mutable map entry is held during callbacks.
         let state = s.surface.take_commit_request(true);
         let layout = self.surfaces[&id]
             .pending_layout
@@ -1512,11 +1892,38 @@ impl SurfaceHierarchy {
                 }
             })
             .collect();
-        // Reserve before external code can commit a newer CU. Merely sorting
-        // the queue afterwards is too late if nested dispatch already ran.
-        let sequence = self.enqueue(id, Request::CollectingRoleState);
+        let kind = if self.is_synchronized(id) {
+            CuKind::Sync
+        } else {
+            CuKind::Desync
+        };
+        let children = self.capture_children(id);
+        // Reserve the actual edge set and queue slot before role notification.
+        self.commit_sequence += 1;
+        let sequence = self.commit_sequence;
+        self.surfaces
+            .get_mut(&id)
+            .expect("live surface")
+            .held
+            .push_back(HeldCommit {
+                sequence,
+                kind,
+                lost_capture: None,
+                children,
+                layout,
+                request: Request::CollectingRoleState,
+            });
+        self.active_cus.insert(id);
         let facts = state.facts(id);
         let observers = self.observer_ids(id);
+        // A mutable request observer can destroy this owner and retire its
+        // edges. Save the causal wake's live queue identities beforehand;
+        // the ordinary cancellation does not authorize a native global sweep.
+        let mut cancellation_anchors = BTreeSet::from([id]);
+        if !observers.is_empty() {
+            let affected = self.causal_queues(&cancellation_anchors);
+            cancellation_anchors.extend(affected);
+        }
         let mut role_state: RoleState = observers
             .iter()
             .filter_map(|&observer| {
@@ -1533,45 +1940,49 @@ impl SurfaceHierarchy {
             }
         }
         if !self.surfaces.contains_key(&id) {
-            // Its queue vanished during collection. Detached live children
-            // may now own requests which attempted to drain the old root.
             drop(state);
             drop(role_state);
-            self.apply_ready_commits();
+            self.apply_ready_queues(cancellation_anchors);
             return;
         }
         role_state.retain(|(owner, _)| self.has_surface_observer(id, *owner));
+        let mut anchors = BTreeSet::from([id]);
+        if state.wait_failed {
+            // Include the reserved CU's historical endpoints before removing
+            // its edges. A request observer may already have moved a child
+            // to another root; releasing that claim is still a causal wake.
+            let affected = self.causal_queues(&anchors);
+            anchors.extend(affected);
+            anchors.extend(cancellation_anchors);
+        }
         let held = &mut self.surfaces.get_mut(&id).expect("live surface").held;
         let index = held.partition_point(|entry| entry.sequence < sequence);
         debug_assert_eq!(held[index].sequence, sequence);
         debug_assert!(matches!(held[index].request, Request::CollectingRoleState));
+        // Even an immediately failed request occupies its slot until this
+        // point. Cancellation retires exact claims and dependent cutoffs.
         if state.wait_failed {
-            held.remove(index);
-            // Retire this request's claims before admitting its successor.
+            let cancelled = held.remove(index).expect("reserved CU");
+            let lost = cancelled.children;
             drop(state);
             drop(role_state);
+            if held.is_empty() {
+                self.active_cus.remove(&id);
+            }
+            self.record_capture_loss(lost);
+            self.repair_lost_captures();
         } else {
-            held[index].request = Request::Commit {
-                state,
-                layout,
-                role_state,
-            };
+            held[index].request = Request::Commit { state, role_state };
         }
-        self.apply_ready_root(id);
+        self.apply_ready_queues(anchors);
     }
 
-    fn enqueue(&mut self, id: SurfaceId, request: Request) -> u64 {
-        self.commit_sequence += 1;
-        let sequence = self.commit_sequence;
-        self.surfaces
-            .get_mut(&id)
-            .expect("live surface")
-            .held
-            .push_back(HeldCommit { sequence, request });
-        sequence
-    }
-
-    fn notify_commit(&mut self, id: SurfaceId, mut role_state: RoleState) {
+    fn notify_commit(
+        &mut self,
+        id: SurfaceId,
+        mut role_state: RoleState,
+        phase: CommitNotification,
+    ) {
         for observer in self.observer_ids(id) {
             if !self.surfaces.contains_key(&id) {
                 return;
@@ -1580,220 +1991,429 @@ impl SurfaceHierarchy {
                 continue;
             }
             if let Some(index) = role_state.iter().position(|(owner, _)| *owner == observer) {
-                let (_, install) = role_state.remove(index);
-                install(self, id);
+                let (_, payload) = role_state.remove(index);
+                let InstallRoleState::AfterPublish(continuation) = payload else {
+                    unreachable!("local role state must be installed before notification");
+                };
+                continuation(self, id);
             }
             if !self.surfaces.contains_key(&id) {
                 return;
             }
             if let Some(owner) = self.observer(id, observer) {
-                owner.on_surface_commit(self, id);
+                match phase {
+                    CommitNotification::Cached => owner.on_surface_cached_commit(self, id),
+                    CommitNotification::AppliedCached => owner.on_surface_cached_applied(self, id),
+                    CommitNotification::Applied => owner.on_surface_commit(self, id),
+                }
             }
         }
     }
 
     pub fn set_commit_behavior(&mut self, id: SubSurfaceId, synchronized: bool) {
-        let Some(child) = self.role_surface(id) else {
-            if let Some(r) = self.roles.get_mut(&id) {
-                r.synchronized = synchronized;
-            }
+        if self
+            .roles
+            .get(&id)
+            .is_none_or(|role| role.synchronized == synchronized)
+        {
             return;
+        }
+        let formerly_synced = if synchronized {
+            BTreeSet::new()
+        } else {
+            self.synced_active_queues()
         };
-        let group = self.synchronized_group(child);
-        let mut groups = BTreeMap::new();
-        self.collect_group_heads(group, &mut groups);
-        let already_waiting = groups.contains_key(&group);
-        self.enqueue(
-            child,
-            Request::CommitBehavior {
-                role: id,
-                synchronized,
-            },
-        );
-        if !already_waiting {
+        let role = self.roles.get_mut(&id).expect("live role");
+        role.synchronized = synchronized;
+        let child = role.surface;
+        if !synchronized {
+            self.convert_mode_loss(formerly_synced);
+        }
+        if let Some(child) = child {
             self.apply_ready_root(child);
         }
     }
 
-    fn apply_commit_behavior(&mut self, id: SubSurfaceId, synchronized: bool) {
-        let Some(r) = self.roles.get_mut(&id) else {
-            return;
-        };
-        r.synchronized = synchronized;
-        if let Some(child) = r.surface {
-            if !self.is_synchronized(child) {
-                self.commit_desynchronized(child);
-            }
-        }
-    }
-
     pub fn apply_ready_commits(&mut self) {
-        // No tree stalls an unrelated surface. Detached children now have
-        // their own roots, even if their old parent still holds a fence.
-        let roots: Vec<_> = self
-            .surfaces
-            .keys()
-            .copied()
-            .filter(|id| self.parent_surface(*id).is_none())
-            .collect();
-        for root in roots {
-            self.apply_ready_root(root);
-        }
+        // An explicit native/event-loop wake may sweep every pending queue.
+        let anchors = self.active_cus.clone();
+        self.apply_ready_queues(anchors);
     }
 
     fn apply_ready_root(&mut self, surface: SurfaceId) {
-        if let Some(roots) = &mut self.deferred_commit_wakes {
-            roots.insert(surface);
+        self.apply_ready_queues(BTreeSet::from([surface]));
+    }
+
+    fn apply_ready_queues(&mut self, mut anchors: BTreeSet<SurfaceId>) {
+        if anchors.is_empty() {
+            return;
+        }
+        if let Some(wakes) = &mut self.deferred_commit_wakes {
+            wakes.append(&mut anchors);
             return;
         }
         self.deferred_commit_wakes = Some(BTreeSet::new());
-        let mut next = Some(surface);
-        while let Some(surface) = next {
-            // A callback may have reparented or destroyed the requesting
-            // surface since it queued this wake. Resolve its root now.
-            if self.surfaces.contains_key(&surface) {
-                self.drain_ready_root(self.root_surface(surface));
-            }
-            next = self
-                .deferred_commit_wakes
-                .as_mut()
-                .expect("active drain")
-                .pop_first();
+        while !anchors.is_empty() {
+            self.drain_content_updates(anchors);
+            anchors = std::mem::take(self.deferred_commit_wakes.as_mut().expect("active drain"));
         }
         self.deferred_commit_wakes = None;
     }
 
-    fn drain_ready_root(&mut self, anchor: SurfaceId) {
-        while self.surfaces.contains_key(&anchor) {
-            // Even the old root can become a child during an observer hook.
-            let root = self.root_surface(anchor);
-            // One ordered queue per synchronized group, not per entire window tree.
-            let mut groups = BTreeMap::new();
-            self.collect_group_heads(root, &mut groups);
-            let mut candidates: Vec<_> = groups.into_values().collect();
-            candidates.sort_unstable();
-            let Some(id) = candidates.into_iter().map(|(_, id)| id).find(|id| {
-                self.surfaces
-                    .get_mut(id)
-                    .and_then(|s| s.held.front_mut())
-                    .is_some_and(HeldCommit::is_ready)
-            }) else {
-                break;
-            };
-            let s = self.surfaces.get_mut(&id).expect("live surface");
-            let request = s.held.pop_front().expect("ready").request;
-            match request {
-                Request::CollectingRoleState => unreachable!("unpublished request cannot be ready"),
-                Request::CommitBehavior { role, synchronized } => {
-                    self.apply_commit_behavior(role, synchronized)
+    /// An ordinary receipt must not consume unrelated native fence events
+    /// before the dispatcher delivers their wake. Admit current live trees
+    /// connected to the requested roots by historical exact capture edges
+    /// (in either direction). This is only a wake scope, not content authority:
+    /// dependency_prefixes still decides which CUs can actually apply.
+    fn causal_queues(&self, anchors: &BTreeSet<SurfaceId>) -> BTreeSet<SurfaceId> {
+        let live_root = |mut id| {
+            while let Some(parent) = self
+                .parent_surface(id)
+                .filter(|p| self.surfaces.contains_key(p))
+            {
+                id = parent;
+            }
+            id
+        };
+        let roots: BTreeMap<_, _> = self
+            .active_cus
+            .iter()
+            .copied()
+            .map(|id| (id, live_root(id)))
+            .collect();
+        let mut adjacent: BTreeMap<SurfaceId, BTreeSet<SurfaceId>> = BTreeMap::new();
+        for (&owner, &owner_root) in &roots {
+            for edge in self.surfaces[&owner]
+                .held
+                .iter()
+                .flat_map(|cu| cu.children.iter())
+            {
+                if let Some(&target_root) = roots.get(&edge.surface) {
+                    if target_root != owner_root {
+                        adjacent.entry(owner_root).or_default().insert(target_root);
+                        adjacent.entry(target_root).or_default().insert(owner_root);
+                    }
                 }
-                Request::Commit {
-                    mut state,
-                    layout,
-                    role_state,
-                } => {
+            }
+        }
+        let mut selected = BTreeSet::new();
+        let mut todo: Vec<_> = anchors
+            .iter()
+            .copied()
+            .filter(|id| self.surfaces.contains_key(id))
+            .map(live_root)
+            .collect();
+        while let Some(root) = todo.pop() {
+            if selected.insert(root) {
+                if let Some(neighbors) = adjacent.get(&root) {
+                    todo.extend(neighbors.iter().copied());
+                }
+            }
+        }
+        roots
+            .into_iter()
+            .filter_map(|(id, root)| selected.contains(&root).then_some(id))
+            .collect()
+    }
+
+    fn cancel_failed_updates(&mut self, scope: &BTreeSet<SurfaceId>) {
+        let active: Vec<_> = scope.iter().copied().collect();
+        let mut cancelled = false;
+        let mut lost = Vec::new();
+        for id in active {
+            let held = &mut self.surfaces.get_mut(&id).expect("indexed queue").held;
+            held.retain_mut(|cu| {
+                if let Request::Commit { state, .. } = &mut cu.request {
+                    state.is_ready(); // also sheds signalled watch FDs
                     if state.wait_failed {
-                        // A failed dependency cancels this commit rather than
-                        // silently applying unproven content or blocking forever.
-                        continue;
+                        cancelled = true;
+                        lost.extend(cu.children.iter().copied());
+                        return false;
                     }
-                    let mut layout: Vec<_> = layout
-                        .into_iter()
-                        .filter_map(|entry| entry.resolve(id, &self.roles))
-                        .collect();
-                    // A parent snapshot cannot rewind or remove compositor-owned
-                    // slot placements that happened after its commit request.
-                    if !s.managed_status_slots.is_empty() {
-                        layout.retain(|e| !s.managed_status_slots.contains_key(&e.surface));
-                        layout.extend(
-                            s.managed_status_slots
-                                .iter()
-                                .map(|(&surface, &position)| SubSurfaceEntry { surface, position }),
-                        );
-                    }
-                    // Newly created roles are not retroactive additions to a held commit.
-                    s.cached_layout = layout;
-                    s.surface.apply_commit(&mut state);
-                    if !self.is_synchronized(id) {
-                        self.commit_desynchronized(id);
-                    }
-                    self.notify_commit(id, role_state);
                 }
+                true
+            });
+            if held.is_empty() {
+                self.active_cus.remove(&id);
+            }
+        }
+        if cancelled {
+            self.record_capture_loss(lost);
+            self.repair_lost_captures();
+        }
+    }
+
+    fn batch_ready(&mut self, batch: &ReadyBatch) -> bool {
+        batch.0.iter().all(|(id, cutoff)| {
+            self.surfaces.get_mut(id).is_some_and(|s| {
+                s.held
+                    .iter_mut()
+                    .take_while(|cu| cu.sequence <= *cutoff)
+                    .all(HeldCommit::is_ready)
+            })
+        })
+    }
+
+    /// Ready unclaimed adjacent SCUs may compact into the one existing cache.
+    /// Once captured, its cutoff is frozen until an admitted graph consumes it.
+    fn prepare_one_sync_cache(&mut self, scope: &BTreeSet<SurfaceId>) -> bool {
+        let candidates: Vec<_> =
+            scope
+                .iter()
+                .filter_map(|&id| {
+                    let held = &self.surfaces.get(&id)?.held;
+                    let index = usize::from(matches!(held.front()?.request, Request::Cached));
+                    let cu = held.get(index)?;
+                    if index == 1 {
+                        let previous = CuId {
+                            sequence: held[0].sequence,
+                            surface: id,
+                        };
+                        if held[0].kind != CuKind::Sync
+                            || held[0].lost_capture != cu.lost_capture
+                            || self.protected_cutoff(previous, Some(cu.sequence))
+                        {
+                            return None;
+                        }
+                    }
+                    // Double-buffered role payloads are installation duties,
+                    // not cache notifications. Keep them intact until the
+                    // graph actually applies; do not compact them away.
+                    (cu.kind == CuKind::Sync && matches!(&cu.request, Request::Commit { role_state, .. } if role_state.is_empty())
+                        && self.prefix_viewport_error(id, cu.sequence) == ViewportError::None)
+                        .then_some((
+                            CuId {
+                                sequence: cu.sequence,
+                                surface: id,
+                            },
+                            index,
+                        ))
+                })
+                .collect();
+        for (target, index) in candidates {
+            let closure = self.dependency_prefixes([target]);
+            if !self.batch_ready(&closure) {
+                continue;
+            }
+            let s = self
+                .surfaces
+                .get_mut(&target.surface)
+                .expect("indexed queue");
+            let Request::Commit {
+                mut state,
+                role_state,
+            } = std::mem::replace(&mut s.held[index].request, Request::Cached)
+            else {
+                unreachable!()
+            };
+            s.surface.apply_commit(&mut state);
+            if index == 1 {
+                let previous = s.held.pop_front().expect("prepared unclaimed prefix");
+                // The newer prefix inherits every dependency of the replaced
+                // predecessor. Old placement is superseded, not reapplied.
+                s.held[0].children.extend(previous.children);
+                // A greater cutoff reaches older content, but the older
+                // *exact capture* still owns its release/recapture interval.
+                // Keep both live cuts, removing only identical edges; the
+                // normal prefix pruning removes consumed/empty cuts.
+                s.held[0].children.sort_unstable();
+                s.held[0].children.dedup();
+            }
+            self.notify_commit(target.surface, role_state, CommitNotification::Cached);
+            return true;
+        }
+        false
+    }
+
+    fn drain_content_updates(&mut self, mut anchors: BTreeSet<SurfaceId>) {
+        let mut rejected = BTreeSet::new();
+        loop {
+            let scope = self.causal_queues(&anchors);
+            // Remember queues encountered by this causal wake. Consuming an
+            // edge (or destroying/reparenting its role) may disconnect a
+            // successor which this very wake enabled. Resolve live roots
+            // again after every callback instead of holding stale topology.
+            anchors.extend(scope.iter().copied());
+            self.cancel_failed_updates(&scope);
+            if self.prepare_one_sync_cache(&scope) {
+                continue;
+            }
+            let mut candidates: Vec<_> = scope
+                .iter()
+                .filter_map(|&id| {
+                    let head = self.surfaces.get(&id)?.held.front()?;
+                    (head.kind == CuKind::Desync).then_some(CuId {
+                        sequence: head.sequence,
+                        surface: id,
+                    })
+                })
+                .collect();
+            candidates.sort_unstable();
+            let mut advanced = false;
+            for candidate in candidates {
+                if rejected.contains(&candidate) {
+                    continue;
+                }
+                let batch = self.dependency_prefixes([candidate]);
+                if batch.0.get(&candidate.surface) != Some(&candidate.sequence)
+                    || !self.batch_ready(&batch)
+                {
+                    continue;
+                }
+                let valid = self.validate_batch(&batch);
+                if self.dependency_prefixes([candidate]) != batch {
+                    // A mutable validation observer may destroy a surface or
+                    // change mode. Do not publish a stale admitted batch.
+                    rejected.insert(candidate);
+                    advanced = true; // reconsider newly independent heads
+                    break;
+                }
+                if !valid {
+                    rejected.insert(candidate);
+                    continue;
+                }
+                self.apply_batch(batch);
+                rejected.clear();
+                advanced = true;
+                break;
+            }
+            if !advanced {
+                break;
             }
         }
     }
 
-    fn commit_desynchronized(&mut self, id: SurfaceId) {
-        let mut repaint = false;
-        self.commit_surface_hierarchy(id, false, &mut repaint);
-        let mut ancestor = self.parent_surface(id);
-        while let Some(parent) = ancestor {
-            self.update_hit_region(parent);
-            ancestor = self.parent_surface(parent);
-        }
-        // A ready desynchronized transaction (including its synchronized
-        // descendants) has one repaint obligation, not one per traversed
-        // surface. Independent observer actions still schedule separately.
-        if repaint {
-            self.schedule_repaint(false);
-        }
+    fn prefix_viewport_error(&self, id: SurfaceId, cutoff: u64) -> ViewportError {
+        let s = &self.surfaces[&id];
+        s.surface.projected_viewport_error(
+            s.held
+                .iter()
+                .take_while(|cu| cu.sequence <= cutoff)
+                .filter_map(|cu| match &cu.request {
+                    Request::Commit { state, .. } => Some(state),
+                    _ => None,
+                }),
+        )
     }
-    fn commit_surface_hierarchy(
-        &mut self,
-        id: SurfaceId,
-        mut synchronized: bool,
-        repaint: &mut bool,
-    ) {
-        let Some(surface) = self.surfaces.get(&id) else {
-            return;
-        };
-        // Removing the last visible buffer damages the previous display
-        // even though the resulting surface is no longer visible. Keep
-        // that before-state until the mapping transaction has completed.
-        let was_visible = self.effectively_visible(id);
-        let mut applied = false;
-        if surface.surface.needs_commit_surface() && (synchronized || !self.is_synchronized(id)) {
+
+    fn validate_batch(&mut self, batch: &ReadyBatch) -> bool {
+        for (&id, &cutoff) in &batch.0 {
+            if !self.surfaces.contains_key(&id) {
+                return false;
+            }
+            let viewport = self.prefix_viewport_error(id, cutoff);
             for observer in self.observer_ids(id) {
                 if !self.surfaces.contains_key(&id) {
-                    return;
+                    return false;
                 }
                 if let Some(owner) = self.observer(id, observer) {
-                    if !owner.on_surface_state_applying(self, id) {
-                        return;
+                    if !owner.on_surface_state_applying(self, id, viewport) {
+                        return false;
                     }
                 }
             }
-            if !self.surfaces.contains_key(&id) {
-                return;
-            }
-            synchronized = true;
-            let (old, new, colors_changed) = {
-                let s = self.surfaces.get_mut(&id).expect("live surface");
-                let attaching = s.surface.cached_attachment_pending();
-                if attaching {
-                    s.moved_ahead_of_content = false;
-                }
-                let previous_color = s.surface.color_description();
-                s.surface.apply_cached_state();
-                if attaching {
-                    if let Some(node) = &s.node {
-                        node.with(|node| {
-                            if let Some(surface_node) = node.behavior::<SurfaceNode>() {
-                                surface_node.commit_buffer(s.surface.buffer());
-                            }
-                        });
+        }
+        true
+    }
+
+    fn apply_batch(&mut self, batch: ReadyBatch) {
+        let mut repaint = batch.0.keys().any(|&id| self.effectively_visible(id));
+        let mut notifications = Vec::new();
+        let mut layout_changes = Vec::new();
+        let mut attached = BTreeSet::new();
+        let mut changed_colors = Vec::new();
+        // Admit each exact prefix, before any observer sees the publication.
+        for (&id, &cutoff) in &batch.0 {
+            let s = self.surfaces.get_mut(&id).expect("validated live surface");
+            let mut layout = Vec::new();
+            while s.held.front().is_some_and(|cu| cu.sequence <= cutoff) {
+                let cu = s.held.pop_front().expect("admitted prefix");
+                layout = cu.layout;
+                match cu.request {
+                    Request::Commit {
+                        mut state,
+                        role_state,
+                    } => {
+                        s.surface.apply_commit(&mut state);
+                        notifications.push((
+                            cu.sequence,
+                            id,
+                            role_state,
+                            CommitNotification::Applied,
+                        ));
+                    }
+                    Request::Cached => notifications.push((
+                        cu.sequence,
+                        id,
+                        RoleState::default(),
+                        CommitNotification::AppliedCached,
+                    )),
+                    Request::CollectingRoleState => {
+                        unreachable!("uncollected CU cannot be admitted")
                     }
                 }
-                let colors_changed = previous_color != s.surface.color_description();
-                let old = std::mem::replace(&mut s.layout, s.cached_layout.clone());
-                (old, s.layout.clone(), colors_changed)
-            };
-            // The state was actually applied. Preserve its old visible
-            // obligation before later observers may remove this subtree.
-            // The inherited synchronization flag only authorizes latching;
-            // it cannot create repaint demand for an unchanged descendant.
-            applied = true;
-            *repaint |= was_visible;
+            }
+            if s.held.is_empty() {
+                self.active_cus.remove(&id);
+            }
+            let attaching = s.surface.cached_attachment_pending();
+            if attaching {
+                s.moved_ahead_of_content = false;
+                attached.insert(id);
+            }
+            let previous_color = s.surface.color_description();
+            s.surface.apply_cached_state();
+            if previous_color != s.surface.color_description() {
+                changed_colors.push(id);
+            }
+            let mut layout: Vec<_> = layout
+                .into_iter()
+                .filter_map(|entry| entry.resolve(id, &self.roles))
+                .collect();
+            if !s.managed_status_slots.is_empty() {
+                layout.retain(|e| !s.managed_status_slots.contains_key(&e.surface));
+                layout.extend(
+                    s.managed_status_slots
+                        .iter()
+                        .map(|(&surface, &position)| SubSurfaceEntry { surface, position }),
+                );
+            }
+            let old = std::mem::replace(&mut s.layout, layout.clone());
+            layout_changes.push((id, old, layout));
+        }
+        // All local content state belongs to the admitted graph. Install
+        // every surviving pure local role payload in CU order before any
+        // observer is allowed to inspect publication. Keep effectful
+        // continuations paired with their own notification, including two
+        // distinct captures by the same owner.
+        notifications.sort_unstable_by_key(|(sequence, _, _, _)| *sequence);
+        for (_, id, role_state, _) in &mut notifications {
+            for (observer, payload) in std::mem::take(role_state) {
+                match payload {
+                    InstallRoleState::StateOnly(install) => {
+                        if self.has_surface_observer(*id, observer) {
+                            install(*id);
+                        }
+                    }
+                    effect @ InstallRoleState::AfterPublish(_) => {
+                        role_state.push((observer, effect))
+                    }
+                }
+            }
+        }
+        for &id in &attached {
+            let s = &self.surfaces[&id];
+            if let Some(node) = &s.node {
+                node.with(|node| {
+                    if let Some(surface_node) = node.behavior::<SurfaceNode>() {
+                        surface_node.commit_buffer(s.surface.buffer());
+                    }
+                });
+            }
+        }
+        // Buffers are now applied. Separately publish parent-owned coordinates
+        // only for still-live role incarnations in the captured layout.
+        for (id, old, new) in layout_changes {
             for entry in &new {
                 if entry.surface == id {
                     continue;
@@ -1801,7 +2421,8 @@ impl SurfaceHierarchy {
                 if !old.iter().any(|previous| previous.surface == entry.surface) {
                     self.attach_scene_subsurface(entry.surface, id);
                 }
-                let ahead = !self.is_synchronized(entry.surface)
+                let ahead = !attached.contains(&entry.surface)
+                    && !self.is_synchronized(entry.surface)
                     && old
                         .iter()
                         .find(|e| e.surface == entry.surface)
@@ -1815,38 +2436,32 @@ impl SurfaceHierarchy {
             }
             self.update_subsurface_stacking(id);
             self.sync_applied_scene(id);
-            if colors_changed {
-                for observer in self.observer_ids(id) {
-                    if !self.surfaces.contains_key(&id) {
-                        return;
-                    }
-                    if let Some(owner) = self.observer(id, observer) {
-                        owner.on_surface_color_description_changed(self, id);
-                    }
+        }
+        let roots: BTreeSet<_> = batch.0.keys().map(|&id| self.root_surface(id)).collect();
+        for root in roots {
+            self.update_hit_regions(root);
+            self.update_mapping(root);
+        }
+        repaint |= batch.0.keys().any(|&id| self.effectively_visible(id));
+        self.prune_consumed_edges();
+        // Nothing after here can publish another CU until the owner finishes
+        // all external callbacks for this graph.
+        if repaint {
+            self.schedule_repaint(false);
+        }
+        for id in changed_colors {
+            for observer in self.observer_ids(id) {
+                if !self.surfaces.contains_key(&id) {
+                    break;
+                }
+                if let Some(owner) = self.observer(id, observer) {
+                    owner.on_surface_color_description_changed(self, id);
                 }
             }
         }
-        let Some(surface) = self.surfaces.get(&id) else {
-            return;
-        };
-        let children: Vec<_> = surface
-            .layout
-            .iter()
-            .filter(|e| e.surface != id)
-            .map(|e| e.surface)
-            .collect();
-        for child in children {
-            self.commit_surface_hierarchy(child, synchronized, repaint);
-            if !self.surfaces.contains_key(&id) {
-                return;
-            }
+        for (_, id, role_state, phase) in notifications {
+            self.notify_commit(id, role_state, phase);
         }
-        self.update_hit_region(id);
-        self.update_mapping(id);
-        // Newly visible state may require frame pacing. Hidden-to-hidden
-        // stays idle, and removal of a formerly visible attachment was
-        // already included before callbacks could change its lifetime.
-        *repaint |= applied && self.effectively_visible(id);
     }
 
     pub fn sub_surface_stack(&self, id: SurfaceId) -> Option<&[SubSurfaceEntry]> {
@@ -2306,5 +2921,43 @@ mod texture_upload_debt_tests {
         assert!(observer.seen.get());
         assert!(last.buffer().is_released());
         assert!(tree.pending_uploads.snapshot().is_empty());
+    }
+    #[test]
+    fn cancelled_child_tails_project_to_one_surviving_exact_cutoff() {
+        let mut tree = SurfaceHierarchy::default();
+        let root = tree.create_surface();
+        let c = tree.create_surface();
+        let g = tree.create_surface();
+        tree.create_subsurface(c, root).unwrap();
+        tree.create_subsurface(g, c).unwrap();
+        let g1 = shm(1);
+        attach(&mut tree, g, &g1);
+        tree.commit(g);
+        tree.commit(c);
+        let original = tree.surfaces[&g].held.front().unwrap().sequence;
+        let expected = CuId {
+            sequence: original,
+            surface: g,
+        };
+        for i in 2..66 {
+            let failed = shm(i);
+            let (reader, writer) = std::io::pipe().unwrap();
+            attach(&mut tree, g, &failed);
+            tree.surface_mut(g)
+                .unwrap()
+                .set_acquire_fence(SyncFence::new(reader.into()));
+            tree.commit(g);
+            tree.commit(c); // captured but not ready G_i
+            drop(writer); // failure cancels G_i but G1 predecessor survives
+            tree.apply_ready_commits();
+            assert!(failed.buffer().is_released());
+            assert!(!g1.buffer().is_released());
+            assert_eq!(tree.surfaces[&c].held.len(), 1);
+            assert_eq!(tree.surfaces[&c].held[0].children, vec![expected]);
+            assert_eq!(tree.surfaces[&g].held.len(), 1);
+        }
+        tree.commit(root);
+        assert!(Rc::ptr_eq(&tree.surface(g).unwrap().buffer().unwrap(), &g1));
+        assert!(tree.active_cus.is_empty());
     }
 }

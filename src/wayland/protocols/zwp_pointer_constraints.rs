@@ -166,7 +166,7 @@ impl SurfaceObserver for ConstraintWire {
             return None;
         }
         let weak = self.this.clone();
-        Some(Box::new(move |_, id| {
+        Some(InstallRoleState::StateOnly(Box::new(move |id| {
             if let Some(this) = weak.upgrade().filter(|d| d.surface.get() == Some(id)) {
                 if let Some(region) = region {
                     *this.region.borrow_mut() = region;
@@ -175,7 +175,7 @@ impl SurfaceObserver for ConstraintWire {
                     this.hint.set(Some(hint));
                 }
             }
-        }))
+        })))
     }
     fn on_surface_commit(&self, tree: &mut SurfaceHierarchy, _: SurfaceId) {
         if let Some(seat) = self.seat.upgrade() {
