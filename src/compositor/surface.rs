@@ -1086,6 +1086,9 @@ impl Surface {
     pub fn in_flight_frame_callback_count(&self) -> usize {
         self.in_flight_frame_callbacks.len()
     }
+    pub(super) fn submitted_callback_generation(&self) -> Option<u64> {
+        (!self.in_flight_frame_callbacks.is_empty()).then_some(self.frame_generation)
+    }
     pub fn held_commit_count(&self) -> usize {
         self.held_commits.len()
     }

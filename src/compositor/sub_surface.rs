@@ -360,7 +360,10 @@ impl SurfaceHierarchy {
     }
 
     pub fn create_surface(&mut self) -> SurfaceId {
-        self.next_surface += 1;
+        self.next_surface = self
+            .next_surface
+            .checked_add(1)
+            .expect("surface identity exhausted");
         let id = SurfaceId(self.next_surface);
         self.surfaces
             .insert(id, HierarchySurface::new(id, &self.pending_uploads));
@@ -2656,6 +2659,39 @@ impl SurfaceHierarchy {
     }
     pub fn surface_ids(&self) -> Vec<SurfaceId> {
         self.surfaces.keys().copied().collect()
+    }
+    pub(super) fn live_surface_bounds(&self) -> Option<(SurfaceId, SurfaceId)> {
+        Some((
+            *self.surfaces.first_key_value()?.0,
+            *self.surfaces.last_key_value()?.0,
+        ))
+    }
+
+    pub(super) fn callback_owner_after(
+        &self,
+        after: SurfaceId,
+        through: SurfaceId,
+        generation: u64,
+    ) -> Option<SurfaceId> {
+        use std::ops::Bound::{Excluded, Included};
+        self.surfaces
+            .range((Excluded(after), Included(through)))
+            .find_map(|(&id, state)| {
+                (state.surface.submitted_callback_generation() == Some(generation)).then_some(id)
+            })
+    }
+
+    pub(super) fn restore_discarded_callbacks(&mut self, generations: &[u64]) -> bool {
+        let mut restored = false;
+        for state in self.surfaces.values_mut() {
+            if let Some(generation) = state.surface.submitted_callback_generation()
+                && generations.contains(&generation)
+            {
+                state.surface.frame_discarded(generation);
+                restored = true;
+            }
+        }
+        restored
     }
     /// Original Surface::updatePlacement / Compositor::takeMovedSurfaces.
     /// Compare absolute geometry and shown state, including ancestor moves.
