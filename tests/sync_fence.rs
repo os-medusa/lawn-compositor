@@ -426,29 +426,32 @@ fn single_explicit_dependency_can_transfer_but_legacy_release_waits() {
 }
 
 #[test]
-fn dropped_sample_lease_does_not_release_legacy_or_timeline() {
+fn failed_completion_settles_explicit_obligations_without_releasing_storage() {
     let _guard = LOCK.lock().unwrap();
-    let release = Rc::new(RecordingRelease::default());
+    let buffer = Buffer::new(true);
     let legacy = Rc::new(Cell::new(0));
-    {
-        let buffer = Buffer::new(true);
-        buffer.set_release_callback({
-            let legacy = legacy.clone();
-            move || legacy.set(legacy.get() + 1)
-        });
-        buffer.on_attach(false);
+    buffer.set_release_callback({
+        let legacy = legacy.clone();
+        move || legacy.set(legacy.get() + 1)
+    });
+    let releases = [RecordingRelease::default(), RecordingRelease::default()].map(Rc::new);
+    buffer.on_attach(false);
+    for release in &releases {
         buffer.add_release(release.clone());
-        let sampled = buffer.lease_sampled();
-        buffer.on_detach(false);
-        drop(sampled);
-        buffer.poll_completion();
-        assert_eq!(release.signals.get(), 0);
-        assert_eq!(legacy.get(), 0);
-        assert!(!buffer.is_released());
     }
-    // Destruction conveys unknown completion to suppress a timeline
-    // adapter's implicit drop-to-signal path; it is never a successful release.
-    assert_eq!(release.signals.get(), 1);
-    assert_eq!(release.received.borrow()[0].status(), FenceStatus::Failed);
+    let reader = buffer.lease_sampled();
+    buffer.on_detach(false);
+    assert!(releases.iter().all(|r| r.signals.get() == 0));
+    drop(reader); // The GPU reader was lost without a completion fence.
+    for release in &releases {
+        let proofs = release.received.borrow();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].status(), FenceStatus::Failed);
+        assert!(proofs[0].fd().is_none());
+    }
+    buffer.poll_completion();
+    assert!(!buffer.is_released());
     assert_eq!(legacy.get(), 0);
+    drop(buffer);
+    assert!(releases.iter().all(|r| r.signals.get() == 1));
 }

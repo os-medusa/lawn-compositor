@@ -470,8 +470,11 @@ impl Buffer {
                     }
                     (releases, proof, false, state.usage_epoch, watch, false)
                 }
+                // The storage stays quarantined, but its committed release
+                // points must take their terminal fault path even if the
+                // client keeps wl_buffer alive while waiting for them.
                 FenceStatus::Failed => (
-                    Vec::new(),
+                    std::mem::take(&mut state.releases),
                     SyncFence::uncertain(),
                     false,
                     state.usage_epoch,

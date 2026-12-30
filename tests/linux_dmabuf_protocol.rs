@@ -1266,6 +1266,9 @@ impl SyncobjTimeline for MockTimeline {
     }
     fn signal(&self, point: u64, fence: &SyncFence) -> Result<(), ReleaseFailure> {
         self.signals.borrow_mut().push((point, fence.is_valid()));
+        if !fence.is_valid() && !fence.is_signaled() {
+            return Err(ReleaseFailure::NotIssued);
+        }
         if let Some(failure) = self.fault.get() {
             return Err(failure);
         }
@@ -1518,7 +1521,13 @@ fn ambiguous_delivery_reconciles_completion_but_never_upgrades_a_pending_depende
 
 #[test]
 fn committed_release_failure_reaches_only_its_client_after_sync_resources_are_gone() {
-    for fault in [ReleaseFailure::NotIssued, ReleaseFailure::Unconfirmed] {
+    // With no injected ioctl error, losing a reader must still fault the
+    // original client while it owns the wl_buffer, not only at destruction.
+    for fault in [
+        Some(ReleaseFailure::NotIssued),
+        Some(ReleaseFailure::Unconfirmed),
+        None,
+    ] {
         let fixture = Fixture::new(device(0, fixture_formats(), false));
         let mock = MockSyncDevice::new(true, false, true, true);
         create_linux_drm_syncobj_global(&fixture.server, mock.clone())
@@ -1582,7 +1591,10 @@ fn committed_release_failure_reaches_only_its_client_after_sync_resources_are_go
             .read(|tree| tree.surface(fixture.id()).unwrap().buffer().unwrap());
         storage.buffer().on_contents_consumed(SyncFence::default());
         assert!(timeline.signals.borrow().is_empty());
-        timeline.fault.set(Some(fault));
+        if fault.is_none() {
+            drop(storage.buffer().lease_sampled());
+        }
+        timeline.fault.set(fault);
         go.send(()).unwrap();
         fixture.recv(&rx);
         // The transport must run outside the original tree mutation/retirement.
@@ -1596,7 +1608,7 @@ fn committed_release_failure_reaches_only_its_client_after_sync_resources_are_go
         assert_eq!(timeline.signaled.get(), Some(1));
         assert_eq!(
             timeline.queries.get(),
-            usize::from(fault == ReleaseFailure::Unconfirmed)
+            usize::from(fault == Some(ReleaseFailure::Unconfirmed))
         );
     }
 }
