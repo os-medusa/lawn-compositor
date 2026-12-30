@@ -21,7 +21,11 @@ use crate::render::{
     output_scheduler::{MILLISECOND, Reason, State as SchedulerState, Time},
     sync_fence::FenceStatus,
 };
-use lawn_toolkit::base::{event_loop::EventLoop, geometry::PointF, signal::Signal};
+use lawn_toolkit::base::{
+    event_loop::EventLoop,
+    geometry::PointF,
+    signal::{Signal, Subscription},
+};
 use std::{
     cell::{Cell, RefCell, RefMut},
     collections::{BTreeSet, VecDeque},
@@ -102,6 +106,8 @@ struct Inner {
     timeout: Cell<Option<(u64, Time)>>,
     wakeup_due: Cell<bool>,
     timeout_due: Cell<bool>,
+    reader_loss_due: Cell<bool>,
+    _reader_loss: Subscription,
     disable_requested: Cell<bool>,
     compositor_change_pending: Cell<bool>,
     configuration_release_pending: Cell<bool>,
@@ -581,6 +587,16 @@ impl Inner {
             if self.must_stop_before_issue() {
                 continue;
             }
+            // All exact events already received have had their ordinary
+            // validation and completion path. Never count reader loss as a
+            // timeout, presentation, retirement or renderer fault.
+            if !driver.reader_loss_deferred()
+                && self.reader_loss_due.replace(false)
+                && driver.quarantine_lost_reader_queue()
+            {
+                // Discard callbacks can synchronously change source authority.
+                continue;
+            }
             let colors = std::mem::take(&mut *self.color_changes.borrow_mut());
             for color in colors {
                 driver.set_color_transform(color);
@@ -699,6 +715,7 @@ impl Inner {
             if !self.disable_requested.get()
                 && !self.render_ready.get()
                 && self.pending_render_fault.borrow().is_none()
+                && (!self.reader_loss_due.get() || driver.reader_loss_deferred())
                 && !self.timeout_due.get()
                 && !self.wakeup_due.get()
                 && !self.compositor_change_pending.get()
@@ -801,41 +818,56 @@ impl DrmOutputRuntime {
         let native_readiness = host.requires_native_readiness();
         let renderer_issue = driver.renderer_issue_gate();
         let vrr_admission = driver.vrr_admission_gate();
-        let inner = Rc::new(Inner {
-            driver: RefCell::new(driver),
-            host: RefCell::new(Box::new(host)),
-            event_loop,
-            wakeup: Cell::new(None),
-            timeout: Cell::new(None),
-            wakeup_due: Cell::new(false),
-            timeout_due: Cell::new(false),
-            disable_requested: Cell::new(false),
-            compositor_change_pending: Cell::new(false),
-            configuration_release_pending: Cell::new(false),
-            native_readiness,
-            renderer_issue,
-            vrr_admission,
-            vrr_changed: Cell::new(false),
-            vrr_reconcile_posted: Cell::new(false),
-            terminal_disable_attempted: Cell::new(false),
-            render_waits: RefCell::default(),
-            render_ready: Cell::new(false),
-            fatal_render: Cell::new(false),
-            pending_render_fault: RefCell::default(),
-            render_prepare_hook: Cell::new(None),
-            pending_requests: RefCell::default(),
-            demand_hints: Cell::default(),
-            demand_check_posted: Cell::new(false),
-            pending_probe_counts: Cell::default(),
-            warm_up_pending: Cell::new(false),
-            secure_changes: RefCell::default(),
-            color_changes: RefCell::default(),
-            cursor_changes: RefCell::default(),
-            events: Signal::default(),
-            fatal_renderer_withdrawn: Signal::default(),
-            event_queue: RefCell::default(),
-            emitting: Cell::new(false),
-            last_error: RefCell::default(),
+        let mut reconcile_after_binding = false;
+        let inner = Rc::new_cyclic(|weak: &Weak<Inner>| {
+            let (reader_loss, already_lost) = driver.observe_reader_loss({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.reader_loss_due.set(true);
+                        inner.service();
+                    }
+                }
+            });
+            reconcile_after_binding = already_lost;
+            Inner {
+                driver: RefCell::new(driver),
+                host: RefCell::new(Box::new(host)),
+                event_loop,
+                wakeup: Cell::new(None),
+                timeout: Cell::new(None),
+                wakeup_due: Cell::new(false),
+                timeout_due: Cell::new(false),
+                reader_loss_due: Cell::new(false),
+                _reader_loss: reader_loss,
+                disable_requested: Cell::new(false),
+                compositor_change_pending: Cell::new(false),
+                configuration_release_pending: Cell::new(false),
+                native_readiness,
+                renderer_issue,
+                vrr_admission,
+                vrr_changed: Cell::new(false),
+                vrr_reconcile_posted: Cell::new(false),
+                terminal_disable_attempted: Cell::new(false),
+                render_waits: RefCell::default(),
+                render_ready: Cell::new(false),
+                fatal_render: Cell::new(false),
+                pending_render_fault: RefCell::default(),
+                render_prepare_hook: Cell::new(None),
+                pending_requests: RefCell::default(),
+                demand_hints: Cell::default(),
+                demand_check_posted: Cell::new(false),
+                pending_probe_counts: Cell::default(),
+                warm_up_pending: Cell::new(false),
+                secure_changes: RefCell::default(),
+                color_changes: RefCell::default(),
+                cursor_changes: RefCell::default(),
+                events: Signal::default(),
+                fatal_renderer_withdrawn: Signal::default(),
+                event_queue: RefCell::default(),
+                emitting: Cell::new(false),
+                last_error: RefCell::default(),
+            }
         });
         let weak = Rc::downgrade(&inner);
         inner
@@ -854,6 +886,18 @@ impl DrmOutputRuntime {
                 }
             });
             inner.render_prepare_hook.set(Some(id));
+        }
+        if reconcile_after_binding {
+            // Let the binding install its frame observers before a missed
+            // terminal edge can publish a discarded frame. The weak target
+            // is this incarnation, not some later replacement at its path.
+            let weak = Rc::downgrade(&inner);
+            inner.event_loop.post(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.reader_loss_due.set(true);
+                    inner.service();
+                }
+            });
         }
         Self(inner)
     }

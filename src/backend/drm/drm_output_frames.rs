@@ -626,6 +626,51 @@ impl DrmOutputFrames {
     pub fn set_event_ready(&mut self, ready: Option<Rc<dyn Fn()>>) {
         self.event_ready = ready;
     }
+    fn has_pending_flip_cookie(&self) -> bool {
+        // A blocking modeset can already have installed scanout while a
+        // cookie is outstanding solely for its timestamp. That is not an
+        // unconfirmed queued replacement of the established scanout.
+        self.frames
+            .pending_frame()
+            .is_some_and(|frame| self.tokens.contains_key(&frame))
+    }
+    pub(super) fn observe_reader_loss(
+        &self,
+        notify: impl Fn(()) + 'static,
+    ) -> (lawn_toolkit::base::signal::Subscription, bool) {
+        let subscription = self.source.reader_lost().connect(notify);
+        (
+            subscription,
+            self.has_pending_flip_cookie() && self.source.loss_observable(),
+        )
+    }
+    /// A guard settles the old binding before reader-loss cleanup may run.
+    /// Guard release already wakes the runtime, so no retry timer is needed.
+    pub(super) fn reader_loss_deferred(&self) -> bool {
+        self.configuring
+    }
+    /// Losing the reader cannot retire accepted flips. It does make the
+    /// speculative queue useless. Keep the existing timeout and all KMS
+    /// leases for their normal, separately authorised resolution.
+    pub(super) fn quarantine_lost_reader_queue(&mut self) -> bool {
+        if self.has_pending_flip_cookie()
+            && !self.recovering_flip
+            && !self.source.accepts_event_commits()
+            && !self.source.is_removed()
+            && !self.retiring
+            && !self.configuring
+            && self.renderer_issue.get()
+            && (self.session_active)()
+            && self.enabled
+            && !self.blanked
+            && !self.secure_scanout
+            && !self.vrr_admission.get().secure
+        {
+            self.quarantine_flip();
+            return true;
+        }
+        false
+    }
     pub(crate) fn renderer_issue_gate(&self) -> Rc<Cell<bool>> {
         self.renderer_issue.clone()
     }

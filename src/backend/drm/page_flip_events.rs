@@ -8,7 +8,7 @@
 //! token, even after suspend/resume. Keep one reader on this file instead
 //! of guessing by CRTC or competing with a Smithay notifier.
 use crate::core::logging::{LogLevel, cf_drm};
-use lawn_toolkit::base::event_loop::EventLoop;
+use lawn_toolkit::base::{event_loop::EventLoop, signal::Signal};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -119,6 +119,8 @@ struct Inner {
     event_loop: Rc<EventLoop>,
     watch: Cell<Option<u64>>,
     removed: Cell<bool>,
+    dispatching_batch: Cell<bool>,
+    reader_lost: Signal<()>,
     completions: RefCell<BTreeMap<u64, Completion>>,
     last_error: RefCell<Option<io::Error>>,
 }
@@ -132,10 +134,21 @@ impl Inner {
         }
     }
     fn ready(&self) {
+        if self.watch.get().is_none() {
+            return;
+        }
         match read_page_flips(self.fd.as_fd()) {
             Ok(events) => {
+                // A completion may reenter epoll and encounter EOF while this
+                // batch still owns valid, undelivered records. Revoke issue
+                // at the error, but notify only after the outer batch drains.
+                let nested = self.dispatching_batch.replace(true);
                 for event in events {
                     self.dispatch(event)
+                }
+                self.dispatching_batch.set(nested);
+                if !nested && self.watch.get().is_none() && !self.removed.get() {
+                    self.reader_lost.emit(());
                 }
             }
             Err(error) => self.read_failed(error),
@@ -156,6 +169,9 @@ impl Inner {
                 log.append(&format!("DRM page-flip reader stopped: {error}"));
             });
             *self.last_error.borrow_mut() = Some(error);
+            if !self.dispatching_batch.get() {
+                self.reader_lost.emit(());
+            }
         }
     }
 }
@@ -179,6 +195,8 @@ impl DrmPageFlipSource {
             event_loop,
             watch: Cell::new(None),
             removed: Cell::new(false),
+            dispatching_batch: Cell::new(false),
+            reader_lost: Signal::default(),
             completions: RefCell::default(),
             last_error: RefCell::default(),
         });
@@ -193,6 +211,14 @@ impl DrmPageFlipSource {
                 })?;
         inner.watch.set(Some(watch));
         Ok(Self(inner))
+    }
+    /// A newly bound output may already own accepted tokens on this file.
+    /// Sampling a terminal state must not race ahead of an outer valid batch.
+    pub(super) fn loss_observable(&self) -> bool {
+        !self.accepts_event_commits() && !self.is_removed() && !self.0.dispatching_batch.get()
+    }
+    pub(super) fn reader_lost(&self) -> &Signal<()> {
+        &self.0.reader_lost
     }
     /// Tokens never reuse an earlier output address or CRTC. A late record
     /// cannot dispatch to another output after its original owner is gone.
@@ -273,16 +299,84 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     #[test]
+    fn a_reentrant_terminal_read_reports_once_after_all_previously_decoded_records() {
+        let main = crate::core::main_loop::MainLoop::new().unwrap();
+        let ev = main.event_loop().clone();
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let source = Rc::new(DrmPageFlipSource::new(ev.clone(), Rc::new(reader)).unwrap());
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = source.reader_lost().connect({
+            let observed = observed.clone();
+            move |_| observed.borrow_mut().push("lost")
+        });
+        let writer = Rc::new(writer);
+        let first = source
+            .submit(
+                {
+                    let source = Rc::downgrade(&source);
+                    let ev = ev.clone();
+                    let writer = writer.clone();
+                    let observed = observed.clone();
+                    move |_| {
+                        observed.borrow_mut().push("first");
+                        writer.send(&[1, 2, 3]).unwrap();
+                        ev.dispatch().unwrap();
+                        assert!(!source.upgrade().unwrap().accepts_event_commits());
+                        assert!(!source.upgrade().unwrap().loss_observable());
+                        assert_eq!(&*observed.borrow(), &["first"]);
+                    }
+                },
+                |_| true,
+            )
+            .unwrap();
+        let second = source
+            .submit(
+                {
+                    let observed = observed.clone();
+                    move |_| observed.borrow_mut().push("second")
+                },
+                |_| true,
+            )
+            .unwrap();
+        let undelivered = source
+            .submit(|_| panic!("manufactured completion"), |_| true)
+            .unwrap();
+        let mut batch = Vec::new();
+        for token in [first, second] {
+            batch.extend(drm_ffi::DRM_EVENT_FLIP_COMPLETE.to_ne_bytes());
+            batch.extend(32_u32.to_ne_bytes());
+            batch.extend(token.to_ne_bytes());
+            batch.extend([0; 16]);
+        }
+        writer.send(&batch).unwrap();
+        ev.dispatch().unwrap();
+        assert_eq!(&*observed.borrow(), &["first", "second", "lost"]);
+        assert!(source.loss_observable());
+        assert_eq!(source.pending(), 1);
+        assert!(!source.is_removed());
+        source.0.read_failed(io::ErrorKind::UnexpectedEof.into());
+        assert!(source.retire(undelivered));
+        source.stop_removed_device();
+        assert!(!source.loss_observable());
+        assert_eq!(&*observed.borrow(), &["first", "second", "lost"]);
+    }
+
+    #[test]
     fn interrupted_and_would_block_reads_keep_admission_open() {
         let main = crate::core::main_loop::MainLoop::new().unwrap();
         let (reader, _writer) = UnixDatagram::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         let source = DrmPageFlipSource::new(main.event_loop().clone(), Rc::new(reader)).unwrap();
+        let _sub = source
+            .reader_lost()
+            .connect(|_| panic!("transient or explicit removal reported as reader loss"));
         source
             .0
             .read_failed(io::Error::from(io::ErrorKind::Interrupted));
         source.0.ready(); // Real read on the empty socket returns WouldBlock.
         assert!(source.take_error().is_none());
         assert!(source.submit(|_| {}, |_| true).is_some());
+        source.stop_removed_device();
     }
 }

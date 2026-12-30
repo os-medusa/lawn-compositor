@@ -8009,6 +8009,306 @@ fn source_output_software_tint_removal_repaints_four_successful_swaps_including_
     }
 }
 
+type ReaderTestFile = (Rc<DrmPageFlipSource>, UnixDatagram);
+fn reader_test_file(ev: &Rc<lawn_toolkit::base::event_loop::EventLoop>) -> ReaderTestFile {
+    let (reader, writer) = UnixDatagram::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    (
+        Rc::new(DrmPageFlipSource::new(ev.clone(), Rc::new(reader)).unwrap()),
+        writer,
+    )
+}
+
+fn prepare_reader_test_head(
+    ev: &Rc<lawn_toolkit::base::event_loop::EventLoop>,
+    (source, writer): &ReaderTestFile,
+    crtc: u32,
+    queue: bool,
+) -> (DrmOutputFrames, DrawHost, Rc<FakeDevice>) {
+    let device = FakeDevice::new(vec![Some(7), Some(8), Some(9)]);
+    let mut config = commit_config();
+    config.crtc_id = crtc;
+    let clock = Rc::new(Cell::new(0));
+    let mut driver = DrmOutputFrames::new(
+        ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config),
+        source.clone(),
+        77,
+        100.,
+        {
+            let clock = clock.clone();
+            move || clock.get()
+        },
+        true,
+        true,
+        || true,
+    );
+    let mut host = DrawHost::default();
+    assert!(driver.enable(&mut host));
+    let cookie = driver.token_for_frame(1).unwrap();
+    let mut good = NativeRuntimeFixture::flip_record_at(cookie, 1, 0);
+    good[28..32].copy_from_slice(&crtc.to_ne_bytes());
+    writer.send(&good).unwrap();
+    ev.dispatch().unwrap();
+    driver.dispatch_events();
+    assert_eq!(driver.frames().scanout_frame(), Some(1));
+    if queue {
+        for _ in 0..2 {
+            driver.schedule_frame(Reason::Scene, false);
+            clock.set(driver.scheduler().deadline().unwrap());
+            driver.wakeup(&mut host);
+        }
+        assert_eq!(driver.frames().queued_frame(), Some(3));
+    }
+    driver.take_events();
+    (driver, host, device)
+}
+
+#[test]
+fn runtime_bound_after_reader_loss_reconciles_committed_queue_but_not_idle_or_removed() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    for (queue, removed) in [(true, false), (false, false), (true, true)] {
+        let main = MainLoop::new().unwrap();
+        let ev = main.event_loop();
+        let file = reader_test_file(ev);
+        let (driver, host, device) = prepare_reader_test_head(ev, &file, CRTC, queue);
+        let cookie = driver.token_for_frame(2);
+        let deadline = driver.flip_timeout_deadline();
+        let proof = driver.route_proof();
+        let operations = commits(&device).len();
+        if removed {
+            file.0.stop_removed_device();
+        } else {
+            file.1.send(&[1, 2, 3]).unwrap();
+            ev.dispatch().unwrap();
+            assert!(file.0.take_error().is_some()); // not the durable state
+        }
+        let runtime = DrmOutputRuntime::new(driver, host, ev.clone());
+        // Binding setup services the runtime before it installs its event
+        // subscriber. A pending snapshot must not be consumed by that update.
+        use lawn_compositor::{
+            compositor::{fence_watch::SurfaceDispatcher, output::Output},
+            display::output_frame_binding::{FrameTokens, OutputFrameBinding},
+        };
+        let binding = OutputFrameBinding::new(
+            SurfaceDispatcher::new(ev.clone()),
+            &runtime,
+            Output {
+                name: "late-binding".into(),
+                pixel_size: SIZE,
+                ..Default::default()
+            },
+            Rc::new(FrameTokens::default()),
+            false,
+        )
+        .unwrap();
+        let binding_token = queue.then(|| binding.submit_prepared_frame(3).unwrap());
+        let discarded = Rc::new(RefCell::new(Vec::new()));
+        let _binding_sub = binding.output_discarded.connect({
+            let discarded = discarded.clone();
+            move |token| discarded.borrow_mut().push(token)
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _sub = runtime.events().connect({
+            let seen = seen.clone();
+            move |e| seen.borrow_mut().push(e)
+        });
+        ev.dispatch().unwrap();
+        ev.dispatch().unwrap();
+        runtime
+            .inspect(|d| {
+                assert_eq!(d.token_for_frame(2), cookie);
+                assert_eq!(d.flip_timeout_deadline(), deadline);
+                assert_eq!(d.frames().scanout_frame(), Some(1));
+                assert_eq!(d.frames().pending_frame(), queue.then_some(2));
+                if queue && !removed {
+                    assert_eq!(d.frames().queued_frame(), None);
+                    assert_eq!(d.route_proof(), RouteProof::Unknown);
+                    assert_eq!(
+                        seen.borrow()
+                            .iter()
+                            .filter(|e| **e == OutputFrameEvent::Discarded { frame: 3 })
+                            .count(),
+                        1
+                    );
+                } else {
+                    assert_eq!(d.frames().queued_frame(), queue.then_some(3));
+                    assert_eq!(d.route_proof(), proof);
+                    assert!(seen.borrow().is_empty());
+                }
+            })
+            .unwrap();
+        if queue && !removed {
+            assert_eq!(&*discarded.borrow(), &[binding_token.unwrap()]);
+        } else {
+            assert!(discarded.borrow().is_empty());
+        }
+        assert_eq!(commits(&device).len(), operations);
+    }
+}
+
+#[test]
+fn reader_loss_alone_preserves_a_confirmed_blocking_modeset_with_only_timestamp_outstanding() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let mut f = OutputFixture::new(true, true);
+    f.enable();
+    f.driver.take_events();
+    let cookie = f.driver.token_for_frame(1).unwrap();
+    let deadline = f.driver.flip_timeout_deadline().unwrap();
+    let count = commits(&f.device).len();
+    let runtime = DrmOutputRuntime::new(f.driver, f.host, f.main.event_loop().clone());
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _sub = runtime.events().connect({
+        let seen = seen.clone();
+        move |e| seen.borrow_mut().push(e)
+    });
+    f.writer.send(&[1, 2, 3]).unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    runtime
+        .inspect(|d| {
+            assert_eq!(d.route_proof(), RouteProof::Configured);
+            assert_eq!(d.frames().scanout_frame(), Some(1));
+            assert_eq!(d.frames().pending_frame(), None);
+            assert_eq!(d.token_for_frame(1), Some(cookie));
+            assert_eq!(d.flip_timeout_deadline(), Some(deadline));
+        })
+        .unwrap();
+    assert_eq!(commits(&f.device).len(), count);
+    assert!(!seen.borrow().iter().any(|e| matches!(
+        e,
+        OutputFrameEvent::Discarded { frame: 1 }
+            | OutputFrameEvent::ImagePresented { .. }
+            | OutputFrameEvent::Presented { .. }
+    )));
+}
+
+#[test]
+fn reader_loss_during_configuration_waits_for_guard_without_spinning_or_touching_kms() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    for subsequently_removed in [false, true] {
+        let main = MainLoop::new().unwrap();
+        let ev = main.event_loop();
+        let file = reader_test_file(ev);
+        let (driver, host, device) = prepare_reader_test_head(ev, &file, CRTC, true);
+        let cookie = driver.token_for_frame(2).unwrap();
+        let deadline = driver.flip_timeout_deadline().unwrap();
+        let before = commits(&device).len();
+        let runtime = DrmOutputRuntime::new(driver, host, ev.clone());
+        let guard = runtime.configuration_guard().unwrap();
+        file.1.send(&[1, 2, 3]).unwrap();
+        ev.dispatch().unwrap();
+        runtime.update(|_| ()).unwrap();
+        runtime
+            .inspect(|d| {
+                assert_eq!(d.frames().queued_frame(), Some(3));
+                assert_ne!(d.route_proof(), RouteProof::Unknown);
+            })
+            .unwrap();
+        if subsequently_removed {
+            file.0.stop_removed_device();
+        }
+        drop(guard);
+        runtime
+            .inspect(|d| {
+                assert_eq!(d.frames().scanout_frame(), Some(1));
+                assert_eq!(d.frames().pending_frame(), Some(2));
+                assert_eq!(d.token_for_frame(2), Some(cookie));
+                assert_eq!(d.flip_timeout_deadline(), Some(deadline));
+                assert_eq!(d.frames().queued_frame(), subsequently_removed.then_some(3));
+                assert_eq!(
+                    d.route_proof() == RouteProof::Unknown,
+                    !subsequently_removed
+                );
+            })
+            .unwrap();
+        assert_eq!(commits(&device).len(), before);
+    }
+}
+
+#[test]
+fn runtime_terminal_reader_quarantines_only_unobservable_queues_on_its_file() {
+    use lawn_compositor::backend::drm::drm_output_frames::RouteProof;
+    let main = MainLoop::new().unwrap();
+    let ev = main.event_loop();
+    let failed = reader_test_file(ev);
+    let healthy = reader_test_file(ev);
+    let head = |file: &ReaderTestFile, crtc, queue: bool| {
+        let (driver, host, device) = prepare_reader_test_head(ev, file, crtc, queue);
+        let runtime = DrmOutputRuntime::new(driver, host, ev.clone());
+        if queue {
+            runtime.schedule_frame(Reason::Scene, false);
+        }
+        (runtime, device)
+    };
+    let first = head(&failed, CRTC, true);
+    let second = head(&failed, CRTC + 1, true);
+    let idle = head(&failed, CRTC + 2, false);
+    // A different file using the same numeric CRTC is not this incarnation.
+    let peer = head(&healthy, CRTC, true);
+    let retired = head(&failed, CRTC + 3, true);
+    retired.1.real_results.borrow_mut().push_back(false);
+    assert!(!retired.0.retire_for_reprobe(true, false).unwrap());
+    let guarded = head(&failed, CRTC + 4, true);
+    guarded.0.set_secure_scanout(true);
+    let views = [&first, &second, &idle, &peer, &retired, &guarded];
+    let still_owned = failed.0.pending();
+    let view = |head: &(DrmOutputRuntime, Rc<FakeDevice>)| {
+        head.0
+            .inspect(|d| {
+                (
+                    d.route_proof(),
+                    d.frames().scanout_frame(),
+                    d.frames().pending_frame(),
+                    d.frames().queued_frame(),
+                    d.token_for_frame(2),
+                    d.flip_timeout_deadline(),
+                    commits(&head.1).len(),
+                )
+            })
+            .unwrap()
+    };
+    let before = views.map(view);
+    let events: Vec<_> = views
+        .iter()
+        .map(|head| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sub = head.0.events().connect({
+                let seen = seen.clone();
+                move |event| seen.borrow_mut().push(event)
+            });
+            (seen, sub)
+        })
+        .collect();
+    failed.1.send(&[1, 2, 3]).unwrap();
+    ev.dispatch().unwrap();
+    for (i, head) in views.iter().enumerate() {
+        let mut expected = before[i];
+        if i < 2 {
+            assert!(expected.4.is_some() && expected.5.is_some());
+            expected.0 = RouteProof::Unknown;
+            expected.3 = None;
+            assert_eq!(head.0.timeout_armed(), expected.5);
+            let seen = events[i].0.borrow();
+            assert_eq!(
+                seen.iter()
+                    .filter(|e| **e == OutputFrameEvent::Discarded { frame: 3 })
+                    .count(),
+                1
+            );
+            assert!(!seen.iter().any(|e| matches!(
+                e,
+                OutputFrameEvent::Presented { .. } | OutputFrameEvent::ImagePresented { .. }
+            )));
+        } else {
+            assert!(events[i].0.borrow().is_empty());
+        }
+        assert_eq!(view(head), expected);
+    }
+    assert!(still_owned >= 3);
+    assert_eq!(failed.0.pending(), still_owned);
+    assert!(!failed.0.is_removed());
+    assert_eq!(healthy.0.pending(), 1);
+}
+
 #[test]
 fn reader_loss_blocks_visual_retries_not_eventless_frame_callbacks() {
     let mut f = OutputFixture::new(true, true);
