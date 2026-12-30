@@ -8,7 +8,9 @@
 use lawn_compositor::{
     backend::drm::{
         page_flip_events::{DrmPageFlipSource, PageFlipEvent, parse_page_flips},
-        presentation_tracker::{PresentationCommitState, PresentationTracker},
+        presentation_tracker::{
+            PresentationCommitState, PresentationTimestamp, PresentationTracker,
+        },
     },
     core::main_loop::MainLoop,
     render::{
@@ -108,14 +110,11 @@ fn pending(
     let tracker_weak = Rc::downgrade(tracker);
     let token = accepted(source, move |e| {
         if let Some(tracker) = tracker_weak.upgrade() {
-            tracker.borrow_mut().complete(
-                e.token,
-                e.seconds,
-                e.microseconds,
-                e.sequence,
-                true,
-                false,
-            );
+            let now = i64::from(e.seconds) * 1_000_000_000 + i64::from(e.microseconds) * 1000;
+            let stamp = PresentationTimestamp::from_drm(e.seconds, e.microseconds, now, now, None);
+            tracker
+                .borrow_mut()
+                .complete(e.token, stamp, e.sequence, false);
         }
     });
     let content = Rc::new(PresentationContent::default());

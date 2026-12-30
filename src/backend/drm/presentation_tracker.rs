@@ -13,6 +13,35 @@ use crate::render::{
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
+/// A measured CLOCK_MONOTONIC page-flip time, never a submit or dispatch time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PresentationTimestamp(i64);
+
+impl PresentationTimestamp {
+    pub fn from_drm(
+        seconds: u32,
+        microseconds: u32,
+        issued_at: i64,
+        observed_at: i64,
+        previous: Option<Self>,
+    ) -> Option<Self> {
+        let ns = i64::from(seconds) * 1_000_000_000 + i64::from(microseconds) * 1_000;
+        // DRM truncates the hardware time to microseconds.
+        let earliest = issued_at.saturating_sub(issued_at.rem_euclid(1_000));
+        (microseconds < 1_000_000
+            && issued_at <= observed_at
+            && ns > 0
+            && ns >= earliest
+            && ns <= observed_at
+            && previous.is_none_or(|last| ns > last.0))
+        .then_some(Self(ns))
+    }
+
+    pub fn nanos(self) -> i64 {
+        self.0
+    }
+}
+
 // Kept only by the tracker and submissions that still need this epoch.
 // Some is an observed clock, possibly reanchored from a retired predecessor.
 type Epoch = Rc<RefCell<Option<PresentationSequence>>>;
@@ -151,33 +180,35 @@ impl PresentationTracker {
     pub fn complete(
         &mut self,
         token: u64,
-        seconds: u32,
-        microseconds: u32,
+        stamp: Option<PresentationTimestamp>,
         sequence: u32,
-        monotonic: bool,
         unsynced: bool,
     ) -> bool {
         let Some(mut entry) = self.pending.remove(&token) else {
             return false;
         };
         let index = self.epoch_index(&entry.sequence);
-        let sequence = self.extend(index, sequence).unwrap_or(sequence.into());
-        self.retire(index);
-        let result = PresentationResult {
-            presented: monotonic && microseconds < 1_000_000,
-            seconds: seconds.into(),
-            nanoseconds: if microseconds < 1_000_000 {
-                microseconds * 1000
-            } else {
-                0
-            },
-            sequence,
-            refresh: entry.state.refresh(unsynced),
-            flags: PresentationResult::VSYNC
-                | PresentationResult::HW_CLOCK
-                | PresentationResult::HW_COMPLETION,
-            output: entry.state.output,
+        let result = if let Some(stamp) = stamp {
+            let ns = stamp.nanos() as u64;
+            PresentationResult {
+                presented: true,
+                seconds: ns / 1_000_000_000,
+                nanoseconds: (ns % 1_000_000_000) as u32,
+                sequence: self.extend(index, sequence).unwrap_or(sequence.into()),
+                refresh: entry.state.refresh(unsynced),
+                flags: PresentationResult::HW_CLOCK
+                    | PresentationResult::HW_COMPLETION
+                    | if unsynced {
+                        0
+                    } else {
+                        PresentationResult::VSYNC
+                    },
+                output: entry.state.output,
+            }
+        } else {
+            PresentationResult::default()
         };
+        self.retire(index);
         entry.submission.complete(result);
         true
     }
@@ -206,6 +237,48 @@ impl Drop for PresentationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_clock_is_causal_to_the_native_commit_at_microsecond_precision() {
+        let stamp =
+            |us, issued, now, last| PresentationTimestamp::from_drm(0, us, issued, now, last);
+        let first = stamp(1, 1_999, 2_000, None).unwrap();
+        assert_eq!(first.nanos(), 1_000);
+        assert!(stamp(0, 0, 2_000, None).is_none());
+        assert!(stamp(1, 2_000, 3_000, None).is_none());
+        assert!(stamp(3, 1_000, 2_999, None).is_none());
+        assert!(stamp(1, 1_999, 1_001, None).is_none());
+        assert!(stamp(1_000_000, 0, i64::MAX, None).is_none());
+        assert!(stamp(1, 1_000, 3_000, Some(first)).is_none());
+        assert!(stamp(2, 1_000, 2_000, Some(first)).is_some());
+    }
+
+    #[test]
+    fn unmeasured_receipt_settles_feedback_once_without_hardware_credit() {
+        use crate::render::presentation::PresentationContent;
+        let content = Rc::new(PresentationContent::default());
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        content.add({
+            let observed = observed.clone();
+            move |r| {
+                observed
+                    .borrow_mut()
+                    .push((r.presented, r.flags, r.output.is_some()))
+            }
+        });
+        let mut tracker = PresentationTracker::default();
+        let mut submission = PresentationSubmission::default();
+        submission.add(Some(&content), true);
+        tracker.submitted(
+            7,
+            submission,
+            PresentationCommitState::new(RefreshMode::Fixed, 60., Some(Rc::default())),
+        );
+        assert!(tracker.complete(7, None, 12, false));
+        let later = PresentationTimestamp::from_drm(0, 2, 1000, 2000, None);
+        assert!(!tracker.complete(7, later, 12, false));
+        assert_eq!(&*observed.borrow(), &[(false, 0, false)]);
+    }
 
     #[test]
     fn epoch_storage_tracks_live_submissions_not_reset_history() {

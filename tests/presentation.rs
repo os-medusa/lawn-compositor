@@ -6,7 +6,9 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
 use lawn_compositor::{
-    backend::drm::presentation_tracker::{PresentationCommitState, PresentationTracker},
+    backend::drm::presentation_tracker::{
+        PresentationCommitState, PresentationTimestamp, PresentationTracker,
+    },
     compositor::{
         shm_pool::ShmPool,
         surface::{Surface, SurfaceBuffer, TextureUpdate},
@@ -60,8 +62,13 @@ fn fixed_presentation(output: &Rc<PresentationOutput>) -> PresentationCommitStat
     PresentationCommitState::new(RefreshMode::Fixed, 75., Some(output.clone()))
 }
 
+fn presentation_stamp(seconds: u32, microseconds: u32) -> Option<PresentationTimestamp> {
+    let observed = i64::from(seconds) * 1_000_000_000 + i64::from(microseconds) * 1_000;
+    PresentationTimestamp::from_drm(seconds, microseconds, observed, observed, None)
+}
+
 fn complete(tracker: &mut PresentationTracker, token: u64, seq: u32) {
-    assert!(tracker.complete(token, 123, 456789, seq, true, false));
+    assert!(tracker.complete(token, presentation_stamp(123, 456789), seq, false));
 }
 
 #[test]
@@ -223,7 +230,7 @@ fn surface_destruction_cancels_late_and_duplicate_completion() {
     assert_eq!(results.borrow().len(), 1);
     assert!(!results.borrow()[0].presented);
     complete(&mut tracker, 1, 42);
-    assert!(!tracker.complete(1, 124, 1, 43, true, false));
+    assert!(!tracker.complete(1, presentation_stamp(124, 1), 43, false));
     assert_eq!(results.borrow().len(), 1);
 }
 
@@ -256,7 +263,7 @@ fn clock_validity_and_explicit_teardown() {
     request(&mut surface, &results);
     surface.commit();
     tracker.submitted(1, draw(&surface), fixed_presentation(&output));
-    assert!(tracker.complete(1, 123, 1, 42, false, false));
+    assert!(tracker.complete(1, None, 42, false));
     assert!(!results.borrow()[0].valid());
     request(&mut surface, &results);
     surface.commit();
@@ -264,7 +271,7 @@ fn clock_validity_and_explicit_teardown() {
     tracker.abandon();
     assert_eq!(results.borrow().len(), 2);
     assert!(!results.borrow()[1].valid());
-    assert!(!tracker.complete(2, 123, 1, 43, true, false));
+    assert!(!tracker.complete(2, presentation_stamp(123, 1), 43, false));
 }
 
 #[test]

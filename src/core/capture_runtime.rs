@@ -887,7 +887,10 @@ impl CaptureRuntime {
             let manager = Rc::downgrade(&self.manager);
             let presented = binding.output_presented.connect(move |(token, ns)| {
                 if let Some(m) = manager.upgrade() {
-                    m.presented(token, ns);
+                    match ns {
+                        Some(ns) => m.presented(token, ns),
+                        None => m.discarded(token),
+                    }
                 }
             });
             let manager = Rc::downgrade(&self.manager);

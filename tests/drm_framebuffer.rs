@@ -17,6 +17,7 @@ use lawn_compositor::{
         drm_framebuffer::DrmFramebufferImporter,
         dumb_buffer::{DumbBufferInfo, DumbBufferStorage},
         gbm_import::{SharedGbmBuffer, SharedGbmDevice},
+        presentation_tracker::PresentationTimestamp,
     },
     compositor::{dmabuf_buffer::DmaBufBuffer, surface::SurfaceBuffer},
     render::{
@@ -1985,7 +1986,6 @@ fn actual_controller_submission_and_native_event_source_share_one_exact_token() 
 
 use lawn_compositor::{
     backend::drm::{
-        page_flip_events::PageFlipEvent,
         presentation_tracker::PresentationCommitState,
         submitted_frame::{CompositedFrameStorage, OutputFrames, SubmittedFrame},
     },
@@ -2020,17 +2020,9 @@ fn submitted(id: u64, buffer: &Rc<dyn SurfaceBuffer>) -> SubmittedFrame {
         false,
     )
 }
-fn flip_event(id: u64) -> PageFlipEvent {
-    PageFlipEvent {
-        token: id,
-        seconds: 123,
-        microseconds: 1000,
-        sequence: id as u32,
-        crtc_id: CRTC,
-    }
-}
 fn complete(frames: &mut OutputFrames, id: u64) -> bool {
-    frames.finish_flip(id, flip_event(id), true, false)
+    let stamp = PresentationTimestamp::from_drm(123, 1000, 123_000_000_000, 123_001_000_000, None);
+    frames.finish_flip(id, stamp, id as u32, false)
 }
 struct ReleaseRecord(Rc<RefCell<Vec<SyncFence>>>);
 impl BufferRelease for ReleaseRecord {
@@ -2238,7 +2230,16 @@ fn native_epoll_matching_token_releases_previous_frame_and_presents_only_committ
             {
                 let frames = frames.clone();
                 move |event| {
-                    frames.borrow_mut().finish_flip(2, event, true, false);
+                    let stamp = PresentationTimestamp::from_drm(
+                        event.seconds,
+                        event.microseconds,
+                        0,
+                        124_000_000_000,
+                        None,
+                    );
+                    frames
+                        .borrow_mut()
+                        .finish_flip(2, stamp, event.sequence, false);
                 }
             },
             |token| {
@@ -3286,8 +3287,8 @@ fn adaptive_queue_native_measured_flips_keep_source_feedback_and_secure_bound() 
     assert!(f.driver.scheduler().deadline().is_none());
     let aimed = f.driver.scheduler().frame_time() + period;
     f.now.set(aimed);
-    // Same cookie, regressive off-phase clock. The raw client feedback
-    // contract is unchanged; this stamp is not an accepted pacing anchor.
+    // A regressive timestamp cannot reach client feedback or capture. The
+    // matching cookie still advances scanout and releases the scheduler.
     let backwards = anchor - 2 * MILLISECOND;
     f.send_with_stamp(token, frame as u32, backwards);
     let invalid = f.driver.statistics();
@@ -3301,11 +3302,13 @@ fn adaptive_queue_native_measured_flips_keep_source_feedback_and_secure_bound() 
     );
     assert_eq!(invalid.timed_draws, before.timed_draws + 1);
     assert_eq!(result.borrow().len(), 1);
-    assert_eq!(result.borrow()[0].seconds, (backwards / NS_SECOND) as u64);
-    assert_eq!(
-        result.borrow()[0].nanoseconds,
-        (backwards % NS_SECOND) as u32
-    );
+    assert!(!result.borrow()[0].valid());
+    assert_eq!(result.borrow()[0].flags, 0);
+    assert_eq!(f.driver.frames().scanout_frame(), Some(frame));
+    assert!(f.driver.events.contains(&OutputFrameEvent::ImagePresented {
+        frame,
+        monotonic_ns: None,
+    }));
     assert_eq!(
         f.driver.scheduler().deadline(),
         Some(aimed + period - f.driver.scheduler().draw_budget())
@@ -3398,7 +3401,7 @@ fn output_driver_initial_blocking_modeset_has_measured_completion_not_draw_time(
     assert_eq!(results.borrow()[0].nanoseconds, 10_000_000);
     assert!(f.driver.events.contains(&OutputFrameEvent::ImagePresented {
         frame: 1,
-        monotonic_ns: 10_000_000
+        monotonic_ns: Some(10_000_000)
     }));
     assert_eq!(f.driver.scheduler().deadline(), None);
 }
@@ -4099,7 +4102,8 @@ fn native_vrr_opt_in_drains_old_cookies_and_keeps_fixed_sibling_on_rejection() {
 
     // Reassign the established topology with a still-outstanding accepted
     // variable cookie. Session/secure withdrawal must close issue now,
-    // but the old token keeps its accepted variable presentation identity.
+    // but the old token can still retire its storage without lending a
+    // timestamp to the new topology.
     variable.runtime.set_vrr_topology_allowed(false);
     assert_eq!(mode(&variable), None);
     assert_eq!(commits(&variable.device).len(), 3);
@@ -4110,7 +4114,7 @@ fn native_vrr_opt_in_drains_old_cookies_and_keeps_fixed_sibling_on_rejection() {
     assert_eq!(commits(&variable.device).len(), 3);
     variable.raw_flip(active.2, 3);
     assert_eq!(variable_feedback.borrow().len(), 1);
-    assert_eq!(variable_feedback.borrow()[0].refresh, 0);
+    assert!(!variable_feedback.borrow()[0].valid());
     variable.drive_to_commit(4);
     let secure = commits(&variable.device)[3].clone();
     assert_eq!(prop(&secure.0, CRTC, VRR), Some(0));
@@ -4414,7 +4418,7 @@ fn native_pacing_requires_current_refresh_authority_at_exact_flip_retirement() {
     );
     assert!(events.borrow().contains(&OutputFrameEvent::ImagePresented {
         frame,
-        monotonic_ns: stamp as u64,
+        monotonic_ns: None,
     }));
     assert!(
         !events
@@ -8935,6 +8939,7 @@ fn native_vrr_property_fixed_default_requires_actual_atomic_acknowledgement() {
     // framebuffer that must not exist.
     let modeset_cookie = commits(&f.device)[1].2;
     assert_ne!(modeset_cookie, 0);
+    f.now.set(3 * MILLISECOND);
     f.send(modeset_cookie, 1);
     let fixed_feedback = f.feedback();
     f.request();
@@ -8982,8 +8987,10 @@ fn native_vrr_property_fixed_default_requires_actual_atomic_acknowledgement() {
         None
     );
     assert_eq!(malformed.driver.accepted_refresh_mode(), None);
+    malformed.now.set(3 * MILLISECOND);
     malformed.send(commits(&malformed.device)[0].2, 1);
     assert_eq!(unknown_feedback.borrow().len(), 1);
+    assert!(unknown_feedback.borrow()[0].valid());
     assert_eq!(unknown_feedback.borrow()[0].refresh, 0);
 
     let mut legacy = OutputFixture::new(true, true);

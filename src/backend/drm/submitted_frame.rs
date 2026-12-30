@@ -6,8 +6,7 @@
 //! releaseScanoutBuffers and finishFlip buffer ownership. Native renderer
 //! targets and scheduler callbacks are integrated separately.
 use super::{
-    page_flip_events::PageFlipEvent,
-    presentation_tracker::{PresentationCommitState, PresentationTracker},
+    presentation_tracker::{PresentationCommitState, PresentationTimestamp, PresentationTracker},
     scanout_controller::PlaneContent,
 };
 use crate::render::{
@@ -391,18 +390,12 @@ impl OutputFrames {
     pub fn complete_presentation(
         &mut self,
         frame: u64,
-        event: PageFlipEvent,
-        monotonic: bool,
+        stamp: Option<PresentationTimestamp>,
+        sequence: u32,
         unsynced: bool,
     ) -> bool {
-        self.presentations.complete(
-            frame,
-            event.seconds,
-            event.microseconds,
-            event.sequence,
-            monotonic,
-            unsynced,
-        )
+        self.presentations
+            .complete(frame, stamp, sequence, unsynced)
     }
     /// Called by the original per-flip callback (event token maps to frame).
     /// Other valid old tokens may finish presentation without releasing a
@@ -410,11 +403,11 @@ impl OutputFrames {
     pub fn finish_flip(
         &mut self,
         frame: u64,
-        event: PageFlipEvent,
-        monotonic: bool,
+        stamp: Option<PresentationTimestamp>,
+        sequence: u32,
         unsynced: bool,
     ) -> bool {
-        if !self.complete_presentation(frame, event, monotonic, unsynced) {
+        if !self.complete_presentation(frame, stamp, sequence, unsynced) {
             return false;
         }
         self.advance_scanout(frame);

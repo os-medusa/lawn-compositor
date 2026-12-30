@@ -13,7 +13,7 @@ use super::{
     drm_properties::make_hdr10_metadata,
     frame_plan::{FrameDemand, FramePlan, PresentRoute},
     page_flip_events::{DrmPageFlipSource, PageFlipEvent},
-    presentation_tracker::PresentationCommitState,
+    presentation_tracker::{PresentationCommitState, PresentationTimestamp},
     scanout_controller::{PlaneContent, ScanoutController},
     scene_output_host::{
         CompositedTarget, FrameReadiness, NativeFrameRenderer, PreparedCompositedTarget,
@@ -173,11 +173,10 @@ pub enum OutputFrameEvent {
     },
     ImagePresented {
         frame: u64,
-        monotonic_ns: u64,
+        monotonic_ns: Option<u64>,
     },
     Presented {
         frame: u64,
-        time_ms: u32,
     },
     CompositorFrameDrawn,
     /// True only on a matching measured missed deadline; false withdraws
@@ -340,10 +339,12 @@ struct FlipToken {
 /// Actual monotonic evidence on this exact native route, not a fixed-period
 /// prediction. The scheduler's own timing journal still owns pacing.
 #[derive(Clone, Copy)]
-struct VrrClockProof {
+struct FlipClockObservation {
     topology_epoch: u64,
     clock_epoch: u64,
-    timestamp: Time,
+    timestamp: Option<PresentationTimestamp>,
+    sequence: u32,
+    proves_refresh: bool,
 }
 
 /// Shared synchronous issue admission. A deferred runtime callback cannot
@@ -459,7 +460,7 @@ pub struct DrmOutputFrames {
     accepted_refresh_epoch: u64,
     refresh_clock_known: bool,
     vrr_clock_epoch: u64,
-    vrr_clock_proof: Option<VrrClockProof>,
+    last_flip_clock: Option<FlipClockObservation>,
     vrr_admission: Rc<Cell<VrrAdmission>>,
     vrr_rejected: Option<(u64, u64)>,
     vrr_drain: bool,
@@ -546,7 +547,7 @@ impl DrmOutputFrames {
             accepted_refresh_epoch: 0,
             refresh_clock_known: false,
             vrr_clock_epoch: 0,
-            vrr_clock_proof: None,
+            last_flip_clock: None,
             vrr_admission: Rc::new(Cell::new(VrrAdmission::default())),
             vrr_rejected: None,
             vrr_drain: false,
@@ -872,8 +873,9 @@ impl DrmOutputFrames {
             && self.supports_vrr_route()
             && self.monotonic
             && !self.unsynced
-            && self.vrr_clock_proof.is_some_and(|proof| {
-                proof.topology_epoch == self.vrr_admission.get().topology_epoch
+            && self.last_flip_clock.is_some_and(|proof| {
+                proof.proves_refresh
+                    && proof.topology_epoch == self.vrr_admission.get().topology_epoch
                     && proof.clock_epoch == self.vrr_clock_epoch
             })
             && !self.hdr_active()
@@ -974,45 +976,69 @@ impl DrmOutputFrames {
             .vrr_clock_epoch
             .checked_add(1)
             .expect("VRR native clock epoch");
-        self.vrr_clock_proof = None;
+        self.last_flip_clock = None;
     }
-    fn observe_vrr_clock(&mut self, token: &FlipToken, event: PageFlipEvent, stamp: Option<Time>) {
-        let gate = self.vrr_admission.get();
-        if token.topology_epoch != gate.topology_epoch || token.clock_epoch != self.vrr_clock_epoch
-        {
-            // A matching old token still retires its own feedback/storage,
-            // but cannot authorize a newly configured native route.
-            return;
+    fn owns_flip_clock(&self, token: &FlipToken) -> bool {
+        token.topology_epoch == self.vrr_admission.get().topology_epoch
+            && token.clock_epoch == self.vrr_clock_epoch
+            && self.renderer_issue.get()
+            && (self.session_active)()
+            && !self.retiring
+            && !self.recovering_flip
+            && self.route_proof == RouteProof::Configured
+    }
+
+    fn observe_flip_clock(
+        &mut self,
+        token: &FlipToken,
+        event: PageFlipEvent,
+    ) -> Option<PresentationTimestamp> {
+        if !self.owns_flip_clock(token) {
+            return None;
         }
-        // Kernel seconds/useconds are truncated to the preceding usec.
-        // Require real matching positive monotonic time; non-NVIDIA
-        // counters prove refresh with positive sequence, while known
-        // mark-refresh drivers also permit a zero sequence.
-        let earliest = token
-            .issued_at
-            .saturating_sub(token.issued_at.rem_euclid(1_000));
-        let previous = self.vrr_clock_proof.filter(|proof| {
-            proof.topology_epoch == gate.topology_epoch && proof.clock_epoch == self.vrr_clock_epoch
+        let gate = self.vrr_admission.get();
+        let previous = self.last_flip_clock.filter(|p| {
+            p.topology_epoch == gate.topology_epoch && p.clock_epoch == self.vrr_clock_epoch
         });
-        let valid = stamp.filter(|stamp| {
-            !self.unsynced
-                && (self.flip_times_mark_refresh || event.sequence != 0)
-                && *stamp > 0
-                && *stamp >= earliest
-                && *stamp <= (self.now)()
-                && previous.is_none_or(|proof| *stamp > proof.timestamp)
-        });
-        self.vrr_clock_proof = valid.map(|timestamp| VrrClockProof {
+        if !self.unsynced
+            && event.sequence == 0
+            && previous.is_some_and(|p| p.sequence == 0)
+            && !self.flip_times_mark_refresh
+        {
+            self.unsynced = true;
+            self.scheduler.set_period(frame_period(self.pacing_rate()));
+            self.sync_adaptive_queue_depth();
+        }
+        let last_stamp = previous.and_then(|p| p.timestamp);
+        let stamp = if self.monotonic && !self.unsynced {
+            PresentationTimestamp::from_drm(
+                event.seconds,
+                event.microseconds,
+                token.issued_at,
+                (self.now)(),
+                last_stamp,
+            )
+        } else {
+            None
+        };
+        // A bad sample revokes VRR evidence, but must not erase the last
+        // valid time and allow a repeated/backwards stamp through next time.
+        let proves_refresh =
+            stamp.is_some() && (self.flip_times_mark_refresh || event.sequence != 0);
+        self.last_flip_clock = Some(FlipClockObservation {
             topology_epoch: gate.topology_epoch,
             clock_epoch: self.vrr_clock_epoch,
-            timestamp,
+            timestamp: stamp.or(last_stamp),
+            sequence: event.sequence,
+            proves_refresh,
         });
-        if valid.is_none() && self.accepted_refresh_mode == Some(RefreshMode::Variable) {
+        if !proves_refresh && self.accepted_refresh_mode == Some(RefreshMode::Variable) {
             // A variable-capable control without current presentation
             // clock proof is not a usable route. Fall back once; a real
             // new route or explicit request is required to try again.
             self.vrr_rejected = Some(gate.route_request());
         }
+        stamp
     }
     fn acknowledge_refresh(&mut self, mode: Option<RefreshMode>, epoch: u64) {
         // The shared topology latch may have withdrawn the old
@@ -2274,23 +2300,12 @@ impl DrmOutputFrames {
             .tokens
             .remove(&frame)
             .expect("matching native flip owner");
-        if !self.unsynced
-            && event.sequence == 0
-            && self.last_sequence == 0
-            && self.completions > 0
-            && !self.flip_times_mark_refresh
-        {
-            self.unsynced = true;
-            self.scheduler.set_period(frame_period(self.pacing_rate()));
-            self.sync_adaptive_queue_depth();
-        }
-        let presented = (self.monotonic && event.microseconds < 1_000_000)
-            .then_some(i64::from(event.seconds) * SECOND + i64::from(event.microseconds) * 1000);
-        self.observe_vrr_clock(&token, event, presented);
+        let presented = self.observe_flip_clock(&token, event);
         self.frames
-            .complete_presentation(frame, event, self.monotonic, self.unsynced);
+            .complete_presentation(frame, presented, event.sequence, self.unsynced);
         self.completions = self.completions.saturating_add(1);
         self.last_sequence = event.sequence;
+        // Raw kernel counters are diagnostic only; never feed them to clients.
         let time_ms = event
             .seconds
             .wrapping_mul(1000)
@@ -2312,7 +2327,7 @@ impl DrmOutputFrames {
             }
             return;
         }
-        self.finish_flip(frame, time_ms, presented, &token);
+        self.finish_flip(frame, presented, &token);
     }
     fn settle_cursor_flip(&self) {
         if let Some(cursor) = &self.cursor {
@@ -2328,8 +2343,7 @@ impl DrmOutputFrames {
     fn finish_flip(
         &mut self,
         frame: u64,
-        time_ms: u32,
-        presented: Option<Time>,
+        presented: Option<PresentationTimestamp>,
         token: &FlipToken,
     ) {
         self.timeout_deadline = (!self.tokens.is_empty()).then(|| (self.now)() + self.flip_timeout);
@@ -2338,7 +2352,7 @@ impl DrmOutputFrames {
             self.settle_cursor_flip();
         }
         // The raw feedback callback may have synchronously invalidated
-        // this route after observe_vrr_clock checked the original token.
+        // this route after the original timestamp was checked.
         self.sync_refresh_clock_authority();
         if let Some(done) = self.frames.pending_drawn_time(frame) {
             self.scheduler.drawn(frame, done);
@@ -2347,12 +2361,10 @@ impl DrmOutputFrames {
             self.commit_queued();
         }
         self.sync_refresh_clock_authority();
-        let paced_stamp = presented.filter(|_| {
-            !self.unsynced
-                && self.accepted_refresh_mode().is_some()
-                && token.topology_epoch == self.vrr_admission.get().topology_epoch
-                && token.clock_epoch == self.vrr_clock_epoch
-        });
+        let presented = presented.filter(|_| self.owns_flip_clock(token));
+        let paced_stamp = presented
+            .filter(|_| self.accepted_refresh_mode().is_some())
+            .map(PresentationTimestamp::nanos);
         let pressured = self
             .scheduler
             .compositor_deadline_pressure(frame, paced_stamp);
@@ -2361,10 +2373,9 @@ impl DrmOutputFrames {
             self.outstanding.retain(|f| *f != frame);
             self.events.push(OutputFrameEvent::ImagePresented {
                 frame,
-                monotonic_ns: presented.unwrap_or(0) as u64,
+                monotonic_ns: presented.map(|stamp| stamp.nanos() as u64),
             });
-            self.events
-                .push(OutputFrameEvent::Presented { frame, time_ms });
+            self.events.push(OutputFrameEvent::Presented { frame });
         }
         self.reconcile_vrr_admission();
     }

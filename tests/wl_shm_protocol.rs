@@ -2281,7 +2281,9 @@ fn original_xdg_output_withdrawn_binding_and_released_core_stay_inert() {
 }
 
 use lawn_compositor::{
-    backend::drm::presentation_tracker::{PresentationCommitState, PresentationTracker},
+    backend::drm::presentation_tracker::{
+        PresentationCommitState, PresentationTimestamp, PresentationTracker,
+    },
     render::refresh_mode::RefreshMode,
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
@@ -2391,6 +2393,11 @@ fn current_feedback(
         })
         .unwrap()
 }
+fn presentation_stamp(seconds: u32, microseconds: u32) -> Option<PresentationTimestamp> {
+    let observed = i64::from(seconds) * 1_000_000_000 + i64::from(microseconds) * 1_000;
+    PresentationTimestamp::from_drm(seconds, microseconds, observed, observed, None)
+}
+
 #[test]
 fn original_presentation_exact_wire_high_words_multiple_bindings_and_manager_destroy() {
     use lawn_compositor::render::presentation::PresentationResult;
@@ -2516,7 +2523,7 @@ fn original_presentation_separate_commits_superseded_and_late_destroy() {
     assert_eq!(fixture.recv(&rx), (1, Vec::new()));
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (2, vec![FeedbackEvent::Discarded(2)]));
-    assert!(tracker.complete(1, 123, 456789, 42, true, false));
+    assert!(tracker.complete(1, presentation_stamp(123, 456789), 42, false));
     let content = current_feedback(&fixture);
     let mut submission = PresentationSubmission::default();
     submission.add(Some(&content), false);
@@ -2539,7 +2546,7 @@ fn original_presentation_separate_commits_superseded_and_late_destroy() {
     );
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (4, vec![FeedbackEvent::Discarded(3)]));
-    assert!(tracker.complete(2, 123, 456789, 43, true, false));
+    assert!(tracker.complete(2, presentation_stamp(123, 456789), 43, false));
     go.send(()).unwrap();
     assert_eq!(fixture.recv(&rx), (5, Vec::new()));
     go.send(()).unwrap();
@@ -2667,23 +2674,23 @@ fn presentation_v1_refresh_and_output_belong_to_accepted_frame_token() {
     }
     // New variable flip arrives before the older fixed one. Actual event
     // timestamps and flags survive independently of the next fixed mode.
-    assert!(tracker.complete(2, 124, 1000, 43, true, true));
-    assert!(tracker.complete(1, 123, 2000, 42, true, false));
-    assert!(tracker.complete(4, 126, 4000, 45, true, true));
-    assert!(tracker.complete(3, 125, 3000, 44, true, true));
-    assert!(!tracker.complete(2, 127, 5000, 46, true, false));
+    assert!(tracker.complete(2, presentation_stamp(124, 1000), 43, true));
+    assert!(tracker.complete(1, presentation_stamp(123, 2000), 42, false));
+    assert!(tracker.complete(4, presentation_stamp(126, 4000), 45, true));
+    assert!(tracker.complete(3, presentation_stamp(125, 3000), 44, true));
+    assert!(!tracker.complete(2, presentation_stamp(127, 5000), 46, false));
     go.send(()).unwrap();
     assert_eq!(
         fixture.recv(&rx),
         [
             FeedbackEvent::SyncOutput(2, variable_id),
-            FeedbackEvent::Presented(2, [0, 124, 1000000, 0, 0, 43, 15]),
+            FeedbackEvent::Presented(2, [0, 124, 1000000, 0, 0, 43, 14]),
             FeedbackEvent::SyncOutput(1, fixed_id),
             FeedbackEvent::Presented(1, [0, 123, 2000000, 13333333, 0, 42, 7]),
             FeedbackEvent::SyncOutput(4, fixed_id),
-            FeedbackEvent::Presented(4, [0, 126, 4000000, 0, 0, 45, 7]),
+            FeedbackEvent::Presented(4, [0, 126, 4000000, 0, 0, 45, 6]),
             FeedbackEvent::SyncOutput(3, variable_id),
-            FeedbackEvent::Presented(3, [0, 125, 3000000, 16666667, 0, 44, 7]),
+            FeedbackEvent::Presented(3, [0, 125, 3000000, 16666667, 0, 44, 6]),
         ]
     );
     client.join().unwrap();
@@ -2806,7 +2813,7 @@ fn original_presentation_proxy_drop_and_client_disconnect_before_late_completion
     }
     assert!(weak.upgrade().is_err());
     assert!(!content.is_pending());
-    assert!(tracker.complete(1, 123, 456789, 42, true, false));
+    assert!(tracker.complete(1, presentation_stamp(123, 456789), 42, false));
 }
 
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch};

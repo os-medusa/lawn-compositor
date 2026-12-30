@@ -136,7 +136,7 @@ pub struct OutputFrameBinding {
     scene_frames: RefCell<BTreeMap<u64, StagedSceneFrame>>,
     subscriptions: RefCell<Vec<Subscription>>,
     pub output_drawn: Signal<(u64, u64)>,
-    pub output_presented: Signal<(u64, u64)>,
+    pub output_presented: Signal<(u64, Option<u64>)>,
     pub output_discarded: Signal<u64>,
     pub securely_presented: Signal<String>,
 }
