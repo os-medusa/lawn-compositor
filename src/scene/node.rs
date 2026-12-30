@@ -219,6 +219,13 @@ impl NodeView {
     pub fn children(&self) -> Vec<NodeRef> {
         self.inner.borrow().child_order.clone()
     }
+    pub(crate) fn last_child_id(&self) -> Option<DamageId> {
+        self.inner
+            .borrow()
+            .child_order
+            .last()
+            .map(NodeRef::damage_id)
+    }
     fn ancestors(&self) -> Ancestors {
         Ancestors {
             next: Some(self.reference()),

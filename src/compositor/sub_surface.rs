@@ -33,6 +33,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::rc::{Rc, Weak};
 
+#[cfg(test)]
+thread_local! {
+    static FRAME_GEOMETRY_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn intersects_frame_view(node: &NodeView, viewport: Rect) -> bool {
+    node.parent().is_some() && node.is_effectively_visible() && {
+        #[cfg(test)]
+        FRAME_GEOMETRY_READS.set(FRAME_GEOMETRY_READS.get() + 1);
+        node.absolute_geometry().intersects(viewport)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SurfaceId(u64);
 
@@ -2730,27 +2743,25 @@ impl SurfaceHierarchy {
             let Some(node) = state.node.as_ref() else {
                 continue;
             };
-            if !self.is_mapped(id) {
+            if !state.surface.has_contents() {
                 continue;
             }
-            let Some((eligible, pending_feedback)) = node.with(|node| {
-                (
-                    node.parent().is_some()
-                        && node.is_effectively_visible()
-                        && node.absolute_geometry().intersects(viewport),
-                    node.behavior::<SurfaceNode>()
-                        .and_then(|node| node.presentation_content())
-                        .is_some_and(|content| content.is_pending()),
-                )
+            let pending_callbacks = state.surface.committed_frame_callback_count() != 0;
+            let Some(Some(pending_feedback)) = node.with(|node| {
+                let pending_feedback = node
+                    .behavior::<SurfaceNode>()
+                    .and_then(|node| node.presentation_content())
+                    .is_some_and(|content| content.is_pending());
+                // Only an actual current obligation can demand a view.
+                // Avoid mapping/ancestor geometry for all clean surfaces.
+                ((pending_callbacks || pending_feedback)
+                    && self.is_mapped(id)
+                    && intersects_frame_view(node, viewport))
+                .then_some(pending_feedback)
             }) else {
                 continue;
             };
-            let pending_callbacks = state.surface.committed_frame_callback_count() != 0;
-            if eligible
-                && (pending_callbacks || pending_feedback)
-                && (!coverage.covered(node)
-                    || self.visible_extra(node, VisibilityUse::FrameCallbacks))
-            {
+            if !coverage.covered(node) || self.visible_extra(node, VisibilityUse::FrameCallbacks) {
                 callbacks |= pending_callbacks;
                 feedback |= pending_feedback;
                 if callbacks && feedback {
@@ -2835,14 +2846,10 @@ impl SurfaceHierarchy {
             .iter()
             .filter_map(|(&id, state)| {
                 let node = state.node.as_ref()?;
-                (self.is_mapped(id)
-                    && state.surface.committed_frame_callback_count() != 0
+                (state.surface.committed_frame_callback_count() != 0
+                    && self.is_mapped(id)
                     && node
-                        .with(|node| {
-                            node.parent().is_some()
-                                && node.is_effectively_visible()
-                                && node.absolute_geometry().intersects(viewport)
-                        })
+                        .with(|node| intersects_frame_view(node, viewport))
                         .unwrap_or(false)
                     && (!coverage.covered(node)
                         || self.visible_extra(node, VisibilityUse::FrameCallbacks)))
@@ -2953,7 +2960,7 @@ mod texture_upload_debt_tests {
     use lawn_toolkit::base::geometry::Size;
     use std::{cell::Cell, io::Write, os::unix::net::UnixStream};
 
-    fn shm(byte: u8) -> Rc<dyn SurfaceBuffer> {
+    pub(super) fn shm(byte: u8) -> Rc<dyn SurfaceBuffer> {
         let fd = rustix::fs::memfd_create("surface-upload-debt", rustix::fs::MemfdFlags::CLOEXEC)
             .unwrap();
         let mut file = std::fs::File::from(fd);
@@ -3474,5 +3481,127 @@ mod texture_upload_debt_tests {
                 assert_eq!(tree.surfaces[&id].held.capacity(), retained);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_demand_tests {
+    use super::texture_upload_debt_tests::shm;
+    use super::*;
+    use crate::scene::scene::Scene;
+
+    fn previous_demands(tree: &SurfaceHierarchy, viewport: Rect) -> (bool, bool) {
+        let mut coverage = ViewportCoverage::new(viewport);
+        let mut callbacks = false;
+        let mut feedback = false;
+        for (&id, state) in &tree.surfaces {
+            let Some(node) = state.node.as_ref() else {
+                continue;
+            };
+            if !tree.is_mapped(id) {
+                continue;
+            }
+            let Some((eligible, pending_feedback)) = node.with(|node| {
+                (
+                    intersects_frame_view(node, viewport),
+                    node.behavior::<SurfaceNode>()
+                        .and_then(|node| node.presentation_content())
+                        .is_some_and(|content| content.is_pending()),
+                )
+            }) else {
+                continue;
+            };
+            let pending_callbacks = state.surface.committed_frame_callback_count() != 0;
+            if eligible
+                && (pending_callbacks || pending_feedback)
+                && (!coverage.covered(node)
+                    || tree.visible_extra(node, VisibilityUse::FrameCallbacks))
+            {
+                callbacks |= pending_callbacks;
+                feedback |= pending_feedback;
+                if callbacks && feedback {
+                    break;
+                }
+            }
+        }
+        (callbacks, feedback)
+    }
+
+    fn check(tree: &SurfaceHierarchy, viewport: Rect, expected: (bool, bool), reads: usize) {
+        FRAME_GEOMETRY_READS.set(0);
+        assert_eq!(tree.frame_demands(viewport), expected);
+        assert_eq!(FRAME_GEOMETRY_READS.get(), reads);
+        FRAME_GEOMETRY_READS.set(0);
+        assert_eq!(previous_demands(tree, viewport), expected);
+        assert_eq!(FRAME_GEOMETRY_READS.get(), 128);
+    }
+
+    #[test]
+    fn output_demand_visits_geometry_only_for_current_obligations() {
+        let scene = Scene::default();
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let buffer = shm(12);
+        let left = Rect::new(0, 0, 100, 100);
+        let right = Rect::new(100, 0, 100, 100);
+        scene.set_size(left.united(right).size());
+        let mut ids = Vec::new();
+        for i in 0..128 {
+            let id = tree.create_surface();
+            tree.set_surface_position(id, Point::new(i % 2 * 100 + 10, 10));
+            tree.surface_mut(id)
+                .unwrap()
+                .attach(Some(&buffer), Point::default());
+            tree.commit(id);
+            assert!(tree.effectively_visible(id));
+            ids.push(id);
+        }
+        check(&tree, left, (false, false), 0);
+        check(&tree, right, (false, false), 0);
+
+        let callback_done = Rc::new(Cell::new(None));
+        let done = callback_done.clone();
+        tree.surface_mut(ids[126])
+            .unwrap()
+            .request_frame_callback(move |t| done.set(t));
+        tree.commit(ids[126]);
+        tree.surface_mut(ids[127])
+            .unwrap()
+            .request_presentation_callback(|_| {});
+        tree.commit(ids[127]);
+        check(&tree, left, (true, false), 2);
+        check(&tree, right, (false, true), 2);
+
+        tree.complete_frame_callbacks_for_output(left, 42);
+        assert_eq!(callback_done.get(), Some(42));
+        check(&tree, left, (false, false), 1);
+        check(&tree, right, (false, true), 1);
+        tree.set_surface_position(ids[127], Point::new(30, 10));
+        check(&tree, left, (false, true), 1);
+        check(&tree, right, (false, false), 1);
+
+        // An extra-visibility owner (e.g. an animation) can still authorize
+        // the only pending presentation behind an output-covering node.
+        struct Cover;
+        impl crate::scene::node_behavior::NodeBehavior for Cover {
+            fn occludes_viewport(&self, _: &NodeView, _: Rect) -> bool {
+                true
+            }
+        }
+        scene
+            .root()
+            .add_child(Node::with_behavior("cover", Rc::new(Cover)))
+            .unwrap();
+        check(&tree, left, (false, false), 1);
+        let extra_calls = Rc::new(Cell::new(0));
+        let calls = extra_calls.clone();
+        tree.set_extra_visibility(Some(Rc::new(move |_, purpose| {
+            assert_eq!(purpose, VisibilityUse::FrameCallbacks);
+            calls.set(calls.get() + 1);
+            true
+        })));
+        check(&tree, left, (false, true), 1);
+        assert_eq!(extra_calls.get(), 2); // old and new query, same predicate
+        check(&tree, right, (false, false), 1);
+        assert_eq!(extra_calls.get(), 2);
     }
 }
