@@ -281,6 +281,22 @@ impl ScanoutController {
     fn plane_by_id(&self, id: u32) -> Option<&DrmPlane> {
         self.config.planes.iter().find(|plane| plane.id == id)
     }
+    fn resolve_primary(&mut self, candidate: &OverlayCandidate) -> Option<PlaneContent> {
+        // Unlike native BOs, imported client framebuffers keep their declared
+        // layout. Rule out impossible assignments before touching client storage.
+        let attrs = candidate.buffer.scanout_attributes()?;
+        let request = PlaneRequest {
+            format: attrs.format(),
+            modifier: attrs.modifier(),
+            is_primary: true,
+        };
+        self.config
+            .planes
+            .iter()
+            .any(|plane| request.fits_plane(plane, self.config.crtc_index))
+            .then_some(())?;
+        self.resolve(candidate)
+    }
     fn resolve(&mut self, candidate: &OverlayCandidate) -> Option<PlaneContent> {
         if !candidate.opaque {
             return None;
@@ -337,7 +353,7 @@ impl ScanoutController {
         }
         let mut contents = Vec::new();
         if let Some(primary) = &plan.primary {
-            let Some(content) = self.resolve(primary) else {
+            let Some(content) = self.resolve_primary(primary) else {
                 return fallback;
             };
             contents.push(content);

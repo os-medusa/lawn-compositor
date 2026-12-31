@@ -874,20 +874,55 @@ fn controller_rejects_failed_single_fd_at_validation_and_before_real_commit() {
 }
 
 #[test]
-fn controller_unsupported_format_never_imports_and_unsupported_modifier_never_tests() {
-    let device = FakeDevice::new(vec![Some(7)]);
-    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), config(2));
-    for format in [Fourcc::Nv12 as u32, Fourcc::Xrgb2101010 as u32] {
-        let plan = primary_candidate(format, 0);
-        let p = ctl.validate(&plan, &composed(55), 0);
-        assert_eq!(p[0].framebuffer_id, 55);
-        assert!(!p[0].is_direct_scanout());
+fn controller_impossible_primary_skips_all_imports() {
+    for shared in [false, true] {
+        let device = FakeDevice::new(vec![Some(7), Some(8)]);
+        device.shared_gbm.set(shared);
+        let mut cfg = config(1);
+        // Matching an overlay or a primary on the other CRTC is not enough.
+        cfg.planes[1].formats.insert(XRGB, vec![TILED]);
+        let mut other = cfg.planes[0].clone();
+        other.id = SECOND;
+        other.possible_crtcs = 2;
+        other.formats.insert(XRGB, vec![TILED]);
+        cfg.planes.push(other);
+        let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
+        for (format, modifier) in [
+            (Fourcc::Nv12 as u32, 0),
+            (Fourcc::Xrgb2101010 as u32, 0),
+            (XRGB, TILED),
+        ] {
+            let mut plan = primary_candidate(format, modifier);
+            plan.overlays.push(overlay_candidate(1));
+            let result = ctl.validate(&plan, &composed(55), 0);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].framebuffer_id, 55);
+            assert!(!result[0].is_direct_scanout());
+            assert!(device.events().is_empty());
+        }
     }
-    assert!(device.events().is_empty());
-    let p = ctl.validate(&primary_candidate(XRGB, TILED), &composed(55), 0);
-    assert_eq!(p[0].framebuffer_id, 55);
-    assert!(tests(&device).is_empty());
-    assert!(device.events().iter().any(|e| matches!(e, Event::Add(_))));
+}
+#[test]
+fn controller_primary_preflight_preserves_other_local_plane_and_implicit_test() {
+    let device = FakeDevice::new(vec![Some(7), Some(8)]);
+    let mut cfg = config(0);
+    let mut second = cfg.planes[0].clone();
+    second.id = SECOND;
+    second.formats.insert(XRGB, vec![TILED]);
+    cfg.planes.push(second);
+    let mut ctl = ScanoutController::new(DrmFramebufferImporter::new(device.clone()), cfg);
+    let result = ctl.validate(&primary_candidate(XRGB, TILED), &composed(55), 0);
+    assert_eq!(result[0].plane_id, SECOND);
+    assert!(result[0].is_direct_scanout());
+
+    device.test_results.borrow_mut().push_back(false);
+    let result = ctl.validate(
+        &primary_candidate(XRGB, u64::from(Modifier::Invalid)),
+        &composed(55),
+        0,
+    );
+    assert_eq!(result[0].framebuffer_id, 55);
+    assert_eq!(tests(&device).len(), 2);
 }
 #[test]
 fn controller_failed_import_is_cached_and_other_controller_does_not_count_it_again() {

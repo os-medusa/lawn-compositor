@@ -24,12 +24,13 @@ pub struct PlaneAssignment {
     pub plane_id: u32,
 }
 
-fn compatible(plane: &DrmPlane, request: &PlaneRequest, crtc: i32, used: &[u32]) -> bool {
-    plane.plane_type != DRM_PLANE_TYPE_CURSOR
-        && plane.can_use_for_crtc(crtc)
-        && !used.contains(&plane.id)
-        && request.is_primary == (plane.plane_type == DRM_PLANE_TYPE_PRIMARY)
-        && plane.supports_format(request.format, request.modifier)
+impl PlaneRequest {
+    pub(super) fn fits_plane(&self, plane: &DrmPlane, crtc: i32) -> bool {
+        plane.plane_type != DRM_PLANE_TYPE_CURSOR
+            && plane.can_use_for_crtc(crtc)
+            && self.is_primary == (plane.plane_type == DRM_PLANE_TYPE_PRIMARY)
+            && plane.supports_format(self.format, self.modifier)
+    }
 }
 
 /// Planes must be supplied in ascending ID order (as enumerate_planes does).
@@ -49,7 +50,7 @@ pub fn assign_planes(
     {
         let Some(plane) = planes
             .iter()
-            .find(|plane| compatible(plane, request, crtc, &used))
+            .find(|plane| !used.contains(&plane.id) && request.fits_plane(plane, crtc))
         else {
             return Vec::new();
         };
@@ -65,7 +66,9 @@ pub fn assign_planes(
         .enumerate()
         .filter(|(_, req)| !req.is_primary)
     {
-        let Some(plane) = planes.find(|plane| compatible(plane, request, crtc, &used)) else {
+        let Some(plane) =
+            planes.find(|plane| !used.contains(&plane.id) && request.fits_plane(plane, crtc))
+        else {
             return Vec::new();
         };
         assignments.push(PlaneAssignment {
