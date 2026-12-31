@@ -303,12 +303,37 @@ pub struct MappedRect {
     pub mapping: AffineTransform,
 }
 
+/// Output-local physical pixel cells for an ordinary, opaque, axis-aligned
+/// primitive. A pixel in `interior` is covered independently of edge ownership;
+/// pixels outside `possible` cannot be touched. These describe the whole output
+/// image, not the current buffer's damage repair.
+#[derive(Clone, Copy, PartialEq)]
+pub struct OrdinaryRaster {
+    pub possible: Rect,
+    pub interior: Rect,
+}
+
+pub trait OrdinaryOutputQuads {
+    fn fill_coverage(&self, target: Rect) -> Option<OrdinaryRaster>;
+    fn mapped_opaque_coverage(
+        &self,
+        target: Rect,
+        texture: &dyn Texture,
+        mapping: &AffineTransform,
+    ) -> Option<OrdinaryRaster>;
+}
+
 /// Base draw contract from the original Renderer. Concrete renderer must
 /// implement these draw calls; there is no production no-op renderer.
 pub trait Renderer {
     fn state(&self) -> &RenderState;
     fn state_mut(&mut self) -> &mut RenderState;
     fn viewport_size(&self) -> Size;
+    /// Opt in only for a normal output pass whose actual issued primitives
+    /// support the bilateral, single-sample coverage contract.
+    fn ordinary_output_quads(&self) -> Option<&dyn OrdinaryOutputQuads> {
+        None
+    }
     /// The live output pass can prove its root backdrop source in global
     /// device pixels. Captures and other unproved targets return None.
     fn output_backdrop_source(&self) -> Option<Rect> {

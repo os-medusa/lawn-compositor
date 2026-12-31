@@ -7,6 +7,7 @@ pub mod genie;
 pub mod motion;
 pub mod node;
 pub mod node_behavior;
+mod ordinary_presentation;
 pub mod overlay_candidate;
 pub mod overview_node;
 pub mod scene;

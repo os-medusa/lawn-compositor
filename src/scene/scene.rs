@@ -300,10 +300,16 @@ impl Scene {
         }
     }
 
-    fn finish_tree(&self, renderer: &mut dyn Renderer) {
+    fn finish_tree(
+        &self,
+        renderer: &mut dyn Renderer,
+        evidence: Option<super::ordinary_presentation::Evidence>,
+    ) {
         let viewport = self.viewport_for(renderer.state().output_context());
-        if let Some(submission) = &mut renderer.state_mut().presentation_submission {
-            remove_occluded_presentation_in_viewport(&self.root, viewport, submission);
+        if !evidence.is_some_and(|e| e.finish(&self.root, renderer, viewport)) {
+            if let Some(submission) = &mut renderer.state_mut().presentation_submission {
+                remove_occluded_presentation_in_viewport(&self.root, viewport, submission);
+            }
         }
         if !renderer.state().capturing {
             self.root.collect_retired();
@@ -315,7 +321,7 @@ impl Scene {
     pub fn render(&self, renderer: &mut dyn Renderer) {
         if renderer.state().capturing {
             self.paint_tree(renderer);
-            self.finish_tree(renderer);
+            self.finish_tree(renderer, None);
             return;
         }
         let context = renderer.state().output_context().clone();
@@ -409,12 +415,17 @@ impl Scene {
                     .collect(),
             );
         }
+        let evidence = super::ordinary_presentation::Evidence::before(
+            &self.root,
+            pass.renderer(),
+            self.viewport_for(&context),
+        );
         self.paint_tree(pass.renderer());
         // No incomplete image may escape if a source callback unexpectedly
         // mutates the scene after a lower paint has already been skipped.
         if pass.used_body_culling() && Node::mutations() != mutations {
             pass.renderer().fail_frame();
         }
-        self.finish_tree(pass.renderer());
+        self.finish_tree(pass.renderer(), evidence);
     }
 }
