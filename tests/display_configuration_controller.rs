@@ -160,6 +160,7 @@ impl NativeDisplayDelegate for FakeDelegate {
         &self,
         request: &DisplayConfiguration,
         mode: ConfigureMode,
+        _: ConfigureOperation,
         callback: ConfigureCallback,
     ) {
         self.calls.borrow_mut().push((request.clone(), mode));
@@ -566,4 +567,69 @@ fn source_deliberate_global_display_power_reaches_delegate_unchanged() {
         completed.borrow().as_ref().unwrap().1.error.code,
         DisplayErrorCode::Busy
     );
+}
+
+#[test]
+fn lifecycle_preview_revert_captures_a_new_operation_and_stale_revert_stays_failed() {
+    use lawn_compositor::{
+        display::callback_native_display_delegate::CallbackNativeDisplayDelegate,
+        session::{session_controller::SessionController, session_state::SessionState},
+    };
+    for stale_after_revert in [false, true] {
+        let f = Fixture::new();
+        let session = SessionController::new(None, None, SessionState::Active);
+        let calls = Rc::new(RefCell::new(vec![]));
+        let native = CallbackNativeDisplayDelegate::new(
+            f.main.event_loop(),
+            f.snapshot.clone(),
+            Some(&session),
+            Some(Rc::new({
+                let calls = calls.clone();
+                move |_, mode, _| {
+                    calls.borrow_mut().push(mode);
+                    ConfigurationResult {
+                        succeeded: true,
+                        ..Default::default()
+                    }
+                }
+            })),
+            None,
+        );
+        let c = DisplayConfigurationController::new(
+            f.main.event_loop(),
+            f.manager.clone(),
+            native,
+            DisplayPreferences::new(f.path()),
+        );
+        let result = Rc::new(RefCell::new(None));
+        let _sub = c.operation_finished.connect({
+            let result = result.clone();
+            move |(_, r)| {
+                result.replace(Some(r));
+            }
+        });
+        c.apply(&request(&f.snapshot), "owner", 5_000);
+        f.wait(|| !c.busy());
+        assert!(result.take().unwrap().succeeded);
+        let preview = c.preview_token();
+        assert!(!preview.is_empty() && !f.path().exists());
+        assert_eq!(f.manager.applied().unwrap().revision, 8);
+        session.set_sleeping(true);
+        c.revert(&preview, "owner");
+        if stale_after_revert {
+            session.set_sleeping(false);
+        }
+        f.wait(|| !c.busy());
+        let receipt = result.take().unwrap();
+        if stale_after_revert {
+            assert_eq!(receipt.error.code, DisplayErrorCode::RevertFailed);
+            assert_eq!(calls.borrow().len(), 2);
+            assert_eq!(f.manager.applied().unwrap().revision, 8);
+        } else {
+            assert!(receipt.succeeded);
+            assert_eq!(calls.borrow().len(), 4);
+            assert_eq!(f.manager.applied().unwrap().revision, 9);
+        }
+        assert!(c.preview_token().is_empty() && !f.path().exists());
+    }
 }

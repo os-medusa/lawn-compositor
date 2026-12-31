@@ -456,6 +456,9 @@ impl NativeSessionRuntime {
                 && self.context.seat.is_active()
         }
     }
+    pub(crate) fn owns_configuration_session(&self, session: &Rc<SessionController>) -> bool {
+        Rc::ptr_eq(&self.context.session, session)
+    }
     pub(crate) fn invalidate_capture_outputs(&self) {
         // Release the owner slot borrow before retiring pending capture frames.
         let capture = self.capture_owner.borrow().as_ref().and_then(Weak::upgrade);

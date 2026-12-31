@@ -8,7 +8,7 @@ use super::{
         DisplayErrorCode, DisplayId, DisplayMode, HardwareSnapshot, OutputColorSettings,
     },
     native_configuration::{NativeConfigurationOptions, NativeModeChange},
-    native_display_delegate::{ConfigureMode, PowerState},
+    native_display_delegate::{ConfigureMode, ConfigureOperation, PowerState},
     native_hdr_runtime::HdrNote,
     native_initial_outputs::{NativeBoundHead, NativeInitialOutputs},
 };
@@ -288,12 +288,36 @@ impl NativeColorPowerPolicy {
             .get(id)
             .is_some_and(|state| *state != PowerState::On)
     }
-    pub fn configure_exact(
+    /// Even the logical-only path collects live facts in COMMIT. Servicing
+    /// these reads can cross a lifecycle boundary before native authority is
+    /// acquired. Reject here, not after a modeset has received its receipt.
+    pub(crate) fn prepare_exact_plan(
+        &self,
+        hardware: &HardwareSnapshot,
+        applied: Option<&AppliedConfiguration>,
+        configuration: &DisplayConfiguration,
+        heads: &[Rc<NativeBoundHead>],
+        mode: ConfigureMode,
+        operation: &ConfigureOperation,
+    ) -> Result<(Vec<NativeOutputState>, NativeExactPlan), DisplayError> {
+        let ready = initial_native_output_states(heads, mode).and_then(|states| {
+            let plan =
+                plan_exact_native_configuration(hardware, applied, configuration, &states, self)?;
+            Ok((states, plan))
+        });
+        if operation.is_current() {
+            ready
+        } else {
+            Err(ConfigureOperation::stale().error)
+        }
+    }
+    pub(crate) fn configure_exact(
         &mut self,
         backend: &NativeBackendSession,
         manager: &DisplayManager,
         configuration: &DisplayConfiguration,
         mode: ConfigureMode,
+        operation: &ConfigureOperation,
     ) -> ConfigurationResult {
         use DisplayErrorCode::*;
         let Some(hardware) = manager.hardware() else {
@@ -304,18 +328,15 @@ impl NativeColorPowerPolicy {
             ));
         };
         let applied = manager.applied();
-        let states = match initial_native_output_states(&backend.runtime.outputs.heads(), mode) {
-            Ok(states) => states,
-            Err(error) => return failure(error),
-        };
-        let plan = match plan_exact_native_configuration(
+        let (states, plan) = match self.prepare_exact_plan(
             &hardware,
             applied.as_ref(),
             configuration,
-            &states,
-            self,
+            &backend.runtime.outputs.heads(),
+            mode,
+            operation,
         ) {
-            Ok(plan) => plan,
+            Ok(ready) => ready,
             Err(error) => return failure(error),
         };
         if !plan.changes.is_empty() {
@@ -366,6 +387,9 @@ impl NativeColorPowerPolicy {
             }
             self.suspended_color.extend(plan.deferred_hdr);
             for change in &plan.changes {
+                if !operation.is_current() {
+                    break;
+                }
                 if !change.hdr {
                     if let Some(head) = backend.runtime.outputs.heads().into_iter().find(|head| {
                         head.output.binding.model().display_id == change.display.value()

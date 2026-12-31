@@ -110,6 +110,12 @@ impl NativeDisplayController {
         let manager = publisher_context.manager.clone();
         let input = publisher_context.input.clone();
         let compositor = publisher_context.compositor.clone();
+        if !backend.runtime.owns_configuration_session(&session) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Native display lifecycle owner differs from the backend",
+            ));
+        }
         if !Rc::ptr_eq(&publisher_context.outputs, &backend.runtime.outputs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -144,7 +150,7 @@ impl NativeDisplayController {
             let backend = Rc::downgrade(&backend);
             let policy = Rc::downgrade(&policy);
             let manager = manager.clone();
-            move |request, mode| {
+            move |request, mode, operation| {
                 let (Some(backend), Some(policy)) = (backend.upgrade(), policy.upgrade()) else {
                     return busy();
                 };
@@ -167,6 +173,13 @@ impl NativeDisplayController {
                 let alternatives = RefCell::new(policy.route_alternatives.clone());
                 let experimental_hdr_enabled = policy.experimental_hdr_enabled;
                 let color_transform = policy.color_transform;
+                let current = || {
+                    operation.is_current()
+                        && manager
+                            .hardware()
+                            .is_some_and(|h| h.topology_generation == hardware.topology_generation)
+                        && backend.runtime.topology_epoch() == epoch
+                };
                 let result = configure_with_fallback(
                     &hardware,
                     revision,
@@ -174,20 +187,18 @@ impl NativeDisplayController {
                     mode,
                     |candidate, phase| {
                         policy.linear_buffers = linear.get();
-                        policy.configure_exact(&backend, &manager, candidate, phase)
+                        policy.configure_exact(&backend, &manager, candidate, phase, operation)
                     },
-                    || {
-                        manager
-                            .hardware()
-                            .is_some_and(|h| h.topology_generation == hardware.topology_generation)
-                            && backend.runtime.topology_epoch() == epoch
-                    },
+                    current,
                     || {
                         // The source first retries with a linear GBM allocation
                         // without changing connector routes. Never replace live targets.
                         let Ok(states) = native_output_states(&backend.runtime.outputs) else {
                             return false;
                         };
+                        if !current() {
+                            return false;
+                        }
                         if can_try_linear_recovery(linear.get(), &states) {
                             linear.set(true);
                             return true;
@@ -202,6 +213,7 @@ impl NativeDisplayController {
                             &mut alternatives.borrow_mut(),
                             experimental_hdr_enabled,
                             color_transform,
+                            current,
                         );
                         if changed {
                             linear.set(false);
@@ -276,8 +288,13 @@ impl NativeDisplayController {
         });
         let display_input: Rc<dyn DisplayInput> = manager.clone();
         input.set_display_manager(Some(&display_input));
-        let delegate =
-            CallbackNativeDisplayDelegate::new(&event_loop, snapshot, Some(configure), Some(power));
+        let delegate = CallbackNativeDisplayDelegate::new(
+            &event_loop,
+            snapshot,
+            Some(&session),
+            Some(configure),
+            Some(power),
+        );
         let controller = DisplayConfigurationController::new(
             &event_loop,
             manager.clone(),

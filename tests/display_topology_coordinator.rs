@@ -109,7 +109,8 @@ impl Fixture {
         let native = CallbackNativeDisplayDelegate::new(
             main.event_loop(),
             hardware.clone(),
-            Some(Rc::new(move |request, mode| {
+            None,
+            Some(Rc::new(move |request, mode, _| {
                 calls
                     .borrow_mut()
                     .push((request.base.topology_generation, mode));

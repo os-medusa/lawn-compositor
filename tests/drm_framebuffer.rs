@@ -12479,3 +12479,76 @@ fn scene_host_fullscreen_direct_scanout_does_not_acquire_egl_target() {
 
 #[path = "fixtures/stage2_frame_plan.rs"]
 mod stage2_frame_plan;
+
+#[test]
+fn lifecycle_bound_operation_survives_real_rebind_and_repeated_test() {
+    use lawn_compositor::display::{
+        callback_native_display_delegate::CallbackNativeDisplayDelegate,
+        display_types::{ConfigurationResult, DisplayConfiguration, HardwareSnapshot},
+        native_display_delegate::{ConfigureMode, NativeDisplayDelegate},
+    };
+    let f = bound_secure_head_fixture(false);
+    let session = &f.session;
+    session.set_sleeping(false);
+    let first_authority = f.owner.configuration_authority();
+    assert!(first_authority());
+    let original_epoch = session.transition_epoch();
+    let calls = Rc::new(RefCell::new(vec![]));
+    let native = CallbackNativeDisplayDelegate::new(
+        f.native.main.event_loop(),
+        HardwareSnapshot::default(),
+        Some(session),
+        Some(Rc::new({
+            let calls = calls.clone();
+            let owner = f.owner.clone();
+            move |_, mode, _| {
+                assert!(owner.configuration_authority()());
+                if calls.borrow().is_empty() {
+                    owner.rebind_head_subscriptions();
+                }
+                calls.borrow_mut().push(mode);
+                ConfigurationResult {
+                    succeeded: true,
+                    ..Default::default()
+                }
+            }
+        })),
+        None,
+    );
+    let op = native.begin_configuration();
+    for mode in [
+        ConfigureMode::TestOnly,
+        ConfigureMode::TestOnly,
+        ConfigureMode::Commit,
+    ] {
+        let done = Rc::new(Cell::new(false));
+        native.configure(
+            &DisplayConfiguration::default(),
+            mode,
+            op.clone(),
+            Box::new({
+                let done = done.clone();
+                move |receipt| {
+                    assert!(receipt.succeeded);
+                    done.set(true);
+                }
+            }),
+        );
+        for _ in 0..8 {
+            if done.get() {
+                break;
+            }
+            f.native.main.event_loop().dispatch().unwrap();
+        }
+        assert!(done.get());
+    }
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[
+            ConfigureMode::TestOnly,
+            ConfigureMode::TestOnly,
+            ConfigureMode::Commit
+        ]
+    );
+    assert!(original_epoch < session.transition_epoch() && !first_authority());
+}

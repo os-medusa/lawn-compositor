@@ -96,9 +96,11 @@ impl DisplayConfigurator {
         let weak = self.this.clone();
         let hardware = hardware.clone();
         let normalized = validated.normalized.clone();
+        let operation = self.delegate.begin_configuration();
         self.delegate.configure(
             &validated.normalized,
             ConfigureMode::TestOnly,
+            operation.clone(),
             Box::new(move |tested| {
                 let Some(this) = weak.upgrade() else {
                     return;
@@ -138,6 +140,7 @@ impl DisplayConfigurator {
                 this.delegate.configure(
                     &selected,
                     ConfigureMode::Commit,
+                    operation,
                     Box::new(move |mut result| {
                         let Some(this) = weak.upgrade() else {
                             return;

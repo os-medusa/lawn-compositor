@@ -35,7 +35,13 @@ impl NativeDisplayDelegate for FakeDelegate {
     fn query_hardware(&self, callback: QueryCallback) {
         callback(None, DisplayError::default());
     }
-    fn configure(&self, _: &DisplayConfiguration, _: ConfigureMode, callback: ConfigureCallback) {
+    fn configure(
+        &self,
+        _: &DisplayConfiguration,
+        _: ConfigureMode,
+        _: ConfigureOperation,
+        callback: ConfigureCallback,
+    ) {
         callback(ConfigurationResult {
             succeeded: true,
             ..Default::default()

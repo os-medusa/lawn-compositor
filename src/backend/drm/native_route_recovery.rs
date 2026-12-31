@@ -25,11 +25,16 @@ impl NativeBackendSession {
         alternatives: &mut BTreeMap<String, i32>,
         experimental_hdr_enabled: bool,
         color: ColorTransform,
+        operation_current: impl Fn() -> bool,
     ) -> bool {
+        if !operation_current() {
+            return false;
+        }
         let Ok(states) = native_output_states(&self.runtime.outputs) else {
             return false;
         };
-        if states.is_empty()
+        if !operation_current()
+            || states.is_empty()
             || states.iter().any(|output| output.enabled)
             || self.runtime.is_stopped()
             || !self.backend.session.is_active()
@@ -38,7 +43,8 @@ impl NativeBackendSession {
         }
         let epoch = self.runtime.topology_epoch();
         let current = || {
-            !self.runtime.is_stopped()
+            operation_current()
+                && !self.runtime.is_stopped()
                 && self.backend.session.is_active()
                 && self.runtime.topology_epoch() == epoch
         };
@@ -67,11 +73,19 @@ impl NativeBackendSession {
             }
             let Ok(previous) = group
                 .iter()
-                .map(|head| previous_output(head))
+                .map(|head| {
+                    if !current() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    previous_output(head)
+                })
                 .collect::<std::io::Result<Vec<_>>>()
             else {
                 return false;
             };
+            if !current() {
+                return false;
+            }
             let Ok(discovery) =
                 device.query_outputs(&previous, group[0].device.format, alternative, index == 0)
             else {
@@ -116,12 +130,18 @@ impl NativeBackendSession {
                 self.invalidate_route_recovery();
                 return false;
             }
+            if !current() {
+                return false;
+            }
             let Ok(replacements) =
                 self.bind_alternative_heads(heads, &models, experimental_hdr_enabled, color)
             else {
                 self.invalidate_route_recovery();
                 return false;
             };
+            if !current() {
+                return false;
+            }
             let Ok(resources) = device.fd().resource_handles() else {
                 return false;
             };

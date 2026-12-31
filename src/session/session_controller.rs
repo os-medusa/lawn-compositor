@@ -44,6 +44,8 @@ pub struct SessionController {
     next_observer: Cell<u64>,
     presented: RefCell<BTreeSet<String>>,
     transition_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // Subset of transition_epoch: route/proof refreshes are not lifecycle edges.
+    last_lifecycle_transition: Cell<u64>,
     lock_available: Cell<bool>,
     auth_ui_presented: Cell<bool>,
     state: Cell<SessionState>,
@@ -67,6 +69,7 @@ impl SessionController {
             next_observer: Cell::new(1),
             presented: RefCell::default(),
             transition_epoch: Default::default(),
+            last_lifecycle_transition: Cell::new(0),
             lock_available: Cell::new(true),
             auth_ui_presented: Cell::new(false),
             state: Cell::new(initial),
@@ -136,6 +139,9 @@ impl SessionController {
     /// geometry or display IDs. Withdraw all earlier physical proof.
     pub fn withdraw_route_presentations(&self) {
         self.advance_transition_epoch();
+        self.clear_route_presentations();
+    }
+    fn clear_route_presentations(&self) {
         self.presented.borrow_mut().clear();
         self.clear_auth_ui_proof(matches!(
             self.state(),
@@ -156,6 +162,13 @@ impl SessionController {
                 .upgrade()
                 .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == epoch)
         }
+    }
+    pub(crate) fn last_lifecycle_transition(&self) -> u64 {
+        self.last_lifecycle_transition.get()
+    }
+    fn advance_lifecycle_transition(&self) {
+        self.advance_transition_epoch();
+        self.last_lifecycle_transition.set(self.transition_epoch());
     }
     fn advance_transition_epoch(&self) {
         // The session thread remains the sole writer.
@@ -194,7 +207,8 @@ impl SessionController {
     pub fn set_seat_active(&self, active: bool) {
         let active = active && !self.terminal_renderer_withdrawn.get();
         if self.seat_active.replace(active) != active {
-            self.withdraw_route_presentations();
+            self.advance_lifecycle_transition();
+            self.clear_route_presentations();
             for observer in self.observers() {
                 observer.on_session_seat_active_changed(active);
             }
@@ -216,7 +230,7 @@ impl SessionController {
         if previous == state {
             return;
         }
-        self.advance_transition_epoch();
+        self.advance_lifecycle_transition();
         self.presented.borrow_mut().clear();
         self.set_auth_ui_presented(false);
         let blocked = state.is_blocked();
@@ -248,7 +262,7 @@ impl SessionController {
         if self.sleeping.replace(sleeping) != sleeping {
             // Even an unlocked session can cross suspend without changing
             // SessionState. Always invalidate deferred operations' epoch.
-            self.advance_transition_epoch();
+            self.advance_lifecycle_transition();
             self.clear_auth_ui_proof(matches!(
                 self.state(),
                 SessionState::Login | SessionState::Locked
@@ -538,5 +552,73 @@ impl SessionGate for SessionController {
     fn clipboard_paste_epoch(&self) -> Option<u64> {
         self.allows_supervised_shell()
             .then(|| self.transition_epoch())
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_revision_tests {
+    use super::*;
+    #[test]
+    fn actual_edges_stamp_before_synchronous_callbacks_but_not_presentation_only_changes() {
+        use crate::{core::main_loop::MainLoop, scene::scene::Scene};
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let root = scene
+            .root()
+            .add_child(crate::scene::node::Node::new("lifecycle-test"))
+            .unwrap();
+        let secure = SecureContainer::with_settings(root, main.event_loop(), "/dev/null".into());
+        let s = SessionController::new(Some(secure), None, SessionState::Login);
+        struct Watch(Rc<SessionController>, Rc<Cell<bool>>);
+        impl Watch {
+            fn check(&self) {
+                if self.1.get() {
+                    assert_eq!(
+                        self.0.last_lifecycle_transition(),
+                        self.0.transition_epoch()
+                    );
+                }
+            }
+        }
+        impl SessionObserver for Watch {
+            fn on_session_state_changed(&self, _: SessionState) {
+                self.check();
+            }
+            fn on_session_sleeping_changed(&self, _: bool) {
+                self.check();
+            }
+            fn on_session_seat_active_changed(&self, _: bool) {
+                self.check();
+            }
+            fn on_auth_ui_presentation_changed(&self, _: bool) {
+                self.check();
+            }
+        }
+        let check = Rc::new(Cell::new(false));
+        let observer: Rc<dyn SessionObserver> = Rc::new(Watch(s.clone(), check.clone()));
+        s.add_observer(&observer);
+        let initial = s.last_lifecycle_transition();
+        s.set_auth_ui_presented(true);
+        s.invalidate_auth_ui();
+        s.withdraw_route_presentations();
+        s.set_outputs(vec![SecureOutput {
+            name: "head".into(),
+            ..Default::default()
+        }]);
+        assert!(s.transition_epoch() > initial);
+        assert_eq!(s.last_lifecycle_transition(), initial);
+        check.set(true);
+        let prior = s.transition_epoch();
+        s.set_seat_active(false);
+        s.set_seat_active(false);
+        s.set_seat_active(true);
+        s.set_sleeping(true);
+        s.set_sleeping(true);
+        s.set_sleeping(false);
+        assert!(s.request_unlock());
+        assert_eq!(s.state(), SessionState::Unlocking);
+        s.notify_frame_presented();
+        assert_eq!(s.state(), SessionState::Active);
+        assert_eq!(s.last_lifecycle_transition(), prior + 6);
     }
 }

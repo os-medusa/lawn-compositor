@@ -66,6 +66,7 @@ struct Device {
     reject: Cell<bool>,
     next_blob: Cell<Option<u32>>,
     ops: RefCell<Vec<FileOp>>,
+    after_disable: Cell<Option<Box<dyn FnOnce()>>>,
 }
 impl DrmFramebufferDevice for Device {
     fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
@@ -103,10 +104,10 @@ impl DrmFramebufferDevice for Device {
                 .iter()
                 .any(|p| p.object_id == object && p.property_id == property && p.value == 0)
         };
-        if request.flags() & drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY == 0
+        let is_disable = request.flags() & drm_ffi::DRM_MODE_ATOMIC_TEST_ONLY == 0
             && zero(CRTC, 21)
-            && zero(CONNECTOR, 22)
-        {
+            && zero(CONNECTOR, 22);
+        if is_disable {
             self.ops.borrow_mut().push(FileOp::Disable);
         }
         let receipt = request
@@ -115,6 +116,12 @@ impl DrmFramebufferDevice for Device {
         self.log
             .borrow_mut()
             .push((self.index, token, receipt.is_some()));
+        if receipt.is_some()
+            && is_disable
+            && let Some(after) = self.after_disable.take()
+        {
+            after();
+        }
         receipt
     }
 }
@@ -217,6 +224,7 @@ impl Card {
                 reject: Cell::new(false),
                 next_blob: Cell::new(Some(101)),
                 ops: RefCell::default(),
+                after_disable: Cell::default(),
             }),
             source,
         }
@@ -759,17 +767,17 @@ fn initial_commit_driver_busy_preserves_earlier_live_service() {
     initial_plan_with_pending_disable(ConfigureMode::Commit, false);
 }
 
-#[test]
-fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
-    use crate::display::{
-        display_types::{
-            DisplayConfiguration, DisplayConfigurationBase, DisplayMode, DisplayRequest,
-            DisplaySnapshot,
-        },
-        native_exact_configuration::plan_exact_native_configuration,
+fn exact_request_for(
+    head: &NativeBoundHead,
+) -> (
+    HardwareSnapshot,
+    crate::display::display_types::DisplayConfiguration,
+    smithay::reexports::drm::control::Mode,
+) {
+    use crate::display::display_types::{
+        DisplayConfiguration, DisplayConfigurationBase, DisplayMode, DisplayRequest,
+        DisplaySnapshot,
     };
-    let card = Card::new(0, Default::default());
-    let head = Rc::new(card.head(Default::default()));
     let id = DisplayId::new(head.output.binding.model().display_id);
     // Real head starts disabled. Request a valid, advertised timing so the
     // successful plan is nonempty and the driver/color facts affect its contents.
@@ -820,6 +828,16 @@ fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
         }],
         ..Default::default()
     };
+    (hardware, request, native)
+}
+
+#[test]
+fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
+    use crate::display::native_exact_configuration::plan_exact_native_configuration;
+    let card = Card::new(0, Default::default());
+    let head = Rc::new(card.head(Default::default()));
+    let (hardware, request, native) = exact_request_for(&head);
+    let id = request.primary.clone();
     for mode in [ConfigureMode::TestOnly, ConfigureMode::Commit] {
         let states = initial_native_output_states(std::slice::from_ref(&head), mode).unwrap();
         let plan = plan_exact_native_configuration(
@@ -840,4 +858,67 @@ fn initial_idle_test_and_commit_plan_the_same_native_modeset() {
         assert_eq!(change.reference_white, 203);
     }
     assert!(card.device.log.borrow().is_empty());
+}
+
+#[test]
+fn lifecycle_change_in_live_facts_rejects_modeset_and_logical_noop_but_preserves_prior_disable() {
+    use crate::{
+        display::{
+            native_display_delegate::{ConfigureOperation, PowerState},
+            native_exact_configuration::NativeColorPowerPolicy,
+        },
+        session::{session_controller::SessionController, session_state::SessionState},
+    };
+    for noop in [false, true] {
+        let card = Card::new(0, Default::default());
+        let hook = CaptureHook::default();
+        let head = Rc::new(card.head_with_capture_hook(Default::default(), hook.clone()));
+        let heads = std::slice::from_ref(&head);
+        let (hardware, request, native) = exact_request_for(&head);
+        head.config.borrow_mut().mode = native;
+        let runtime = &head.output.runtime;
+        assert!(runtime.enable().unwrap());
+        card.flip(&head, 1);
+        let mut policy = NativeColorPowerPolicy::default();
+        if !noop {
+            policy
+                .power_states
+                .insert(request.primary.clone(), PowerState::Off);
+        }
+        let session = SessionController::new(None, None, SessionState::Active);
+        let origin = || ConfigureOperation::capture(Some(&Rc::downgrade(&session)));
+        let operation = origin();
+        let plan = |mode, origin: &ConfigureOperation| {
+            policy.prepare_exact_plan(&hardware, None, &request, heads, mode, origin)
+        };
+        let disable = runtime.clone();
+        hook.set(Some(Box::new(move || disable.disable())));
+        assert!(runtime.capture_transition(&mut |_| {}).is_err());
+        let s = session.clone();
+        card.device.after_disable.set(Some(Box::new(move || {
+            s.set_sleeping(true);
+            s.set_sleeping(false);
+        })));
+        let (_, tested) = plan(ConfigureMode::TestOnly, &operation).unwrap();
+        assert_eq!(tested.changes.is_empty(), noop);
+        let before = card.device.log.borrow().len();
+        let err = plan(ConfigureMode::Commit, &operation)
+            .err()
+            .expect("stale live facts");
+        assert_eq!(err.code, DisplayErrorCode::StaleConfiguration);
+        assert_eq!(card.device.log.borrow().len(), before + 1);
+        assert_eq!(card.device.log.borrow().last(), Some(&(0, 0, true)));
+        assert!(plan(ConfigureMode::Commit, &origin()).is_ok());
+        card.main.event_loop().dispatch().unwrap();
+        assert_eq!(card.device.log.borrow().len(), before + 1);
+        assert_eq!(
+            card.device
+                .ops
+                .borrow()
+                .iter()
+                .filter(|op| **op == FileOp::Disable)
+                .count(),
+            1
+        );
+    }
 }
