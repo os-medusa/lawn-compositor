@@ -23,7 +23,6 @@ jobs:
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
-      LAWN_TOOLKIT_REV: 6e6d8d84eb244cd2f2b67abc627f556a378a10b1
       # The job is a fresh Docker container, with its own /tmp and network.
       LAWN_DISPOSABLE_X11_NAMESPACE: "1"
     steps:
@@ -53,11 +52,18 @@ jobs:
         with:
           path: source
           persist-credentials: false
-      - name: Checkout exact public Toolkit dependency
+      - name: Read the locked Toolkit main revision
+        id: toolkit-lock
+        working-directory: source
+        run: |
+          python3 ci/test-toolkit-lock.py
+          revision=$(python3 ci/toolkit-lock.py)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Checkout exact locked Toolkit main dependency
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: os-medusa/lawn-toolkit
-          ref: ${{ env.LAWN_TOOLKIT_REV }}
+          ref: ${{ steps.toolkit-lock.outputs.revision }}
           path: toolkit-source
           persist-credentials: false
       - name: Install verified Rust toolchain

@@ -22,7 +22,9 @@ test -z "$(git status --porcelain --untracked-files=no)"
     rustc --version --verbose
     cargo --version
     sha256sum Cargo.lock
-    git -C "$LAWN_TOOLKIT_CHECKOUT" rev-parse "${LAWN_TOOLKIT_REV:-6e6d8d84eb244cd2f2b67abc627f556a378a10b1}^{tree}"
+    revision=$(python3 ci/toolkit-lock.py)
+    printf 'Toolkit main lock: %s\n' "$revision"
+    git -C "$LAWN_TOOLKIT_CHECKOUT" rev-parse "$revision^{tree}"
     dpkg-query -W
 } > "$LAWN_EVIDENCE_DIR/build-inputs.txt"
 report package-metadata-fixtures python3 packaging/package_metadata.py --self-test

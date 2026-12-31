@@ -24,7 +24,7 @@ gpui-content-test = ["gpui-content", "gpui/test-support"]
 [dependencies]
 lawn-launcher-selection = { git = "https://github.com/os-medusa/lawn-launcher", rev = "f995796cc854313271f74624aa1cb93cc513f188", features = ["bus"] }
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
-lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1", default-features = false, features = ["dbus", "native-locale"] }
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false, features = ["dbus", "native-locale"] }
 libc = "=0.2.192"
 # Smithay 0.7.1 locks x11rb 0.13.2; XFixes is required for selection ownership.
 x11rb = { version = "=0.13.2", default-features = false, features = ["xfixes", "dl-libxcb", "composite", "shape", "sync", "res", "render"] }

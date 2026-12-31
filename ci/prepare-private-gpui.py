@@ -7,6 +7,7 @@ Git packages represented as stock. No dependency version is re-resolved.
 """
 import argparse
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -18,10 +19,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent
 PATCHES = ROOT / "private-gpui-overlays"
-TOOLKIT_REV = "6e6d8d84eb244cd2f2b67abc627f556a378a10b1"
-TOOLKIT_TREE = "5832c79c7e534a72a787861ed41cee32886835b0"
 TOOLKIT_URL = "https://github.com/os-medusa/lawn-toolkit.git"
-TOOLKIT_SOURCE = f"git+{TOOLKIT_URL}?rev={TOOLKIT_REV}#{TOOLKIT_REV}"
 WGPU_VERSION = "0.1.24"
 WGPU_NAME = "gpui-fast-wgpu"
 WGPU_SHA256 = "7df1e27a9689cb0d26b5107473baacd1210dae6ef12913b98f5f253a683731e9"
@@ -29,12 +27,53 @@ GPUI_SHA256 = "f7124dfc2d1ac20f672de5723b8bbe9d13e25e7c099854c80f9e8f9a86324c69"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 WGPU_PATCH = ("gpui-fast-wgpu-0.1.24-offscreen.patch",
               "ebd62ed2db61599cd765bf60fb3935af2c79c22fe3112ec2204001e455110eab")
-TOOLKIT_PATCH = ("lawn-toolkit-6e6d8d84-preferred-size.patch",
-                 "3e777a9814d42be6ea269cd9af5f1ca9da57fe124aa057da5644d156af454826")
-CONFIG = f"""# Disposable private qualification only. Never apply to the stock Cargo.lock.
+
+
+@dataclass(frozen=True)
+class ToolkitInput:
+    revision: str
+    tree: str
+    selector: str
+    value: str
+    patch: tuple
+
+    @property
+    def source(self):
+        return f"git+{TOOLKIT_URL}?{self.selector}={self.value}#{self.revision}"
+
+
+# Preserve the verified historical proof; admit a new Toolkit tree only when
+# its exact preferred-size overlay has explicitly been prepared and checked.
+TOOLKIT_INPUTS = (
+    ToolkitInput("6e6d8d84eb244cd2f2b67abc627f556a378a10b1",
+                 "5832c79c7e534a72a787861ed41cee32886835b0", "rev",
+                 "6e6d8d84eb244cd2f2b67abc627f556a378a10b1",
+                 ("lawn-toolkit-6e6d8d84-preferred-size.patch",
+                  "3e777a9814d42be6ea269cd9af5f1ca9da57fe124aa057da5644d156af454826")),
+    ToolkitInput("85f7dcd1fc710a57471da3f6140fc446ff237be4",
+                 "6a1889549ae49ba350ee43c24b2823a1f18c05d2", "branch", "main",
+                 ("lawn-toolkit-85f7dcd-preferred-size.patch",
+                  "8c02da01b02cbc4f244676667b57d444b5416b6d79c486dead0a4c38aad6959d")),
+)
+
+
+def toolkit_input(lock):
+    packages = tomllib.loads(lock.read_text())["package"]
+    sources = []
+    for name in ("lawn-toolkit", "lawn-locale-icu"):
+        matches = [p for p in packages if p["name"] == name]
+        require(len(matches) == 1, f"expected one stock {name} package")
+        sources.append(matches[0].get("source"))
+    matches = [item for item in TOOLKIT_INPUTS if sources == [item.source] * 2]
+    require(len(matches) == 1, "Toolkit lock does not select one verified overlay input")
+    return matches[0]
+
+
+def source_config(inputs):
+    return f"""# Disposable private qualification only. Never apply to the stock Cargo.lock.
 [source.toolkit]
 git = "{TOOLKIT_URL}"
-rev = "{TOOLKIT_REV}"
+{inputs.selector} = "{inputs.value}"
 replace-with = "toolkit-stock"
 
 [source.toolkit-stock]
@@ -144,15 +183,15 @@ def stock_checksums(package):
         json.dumps({"files": file_manifest(package), "package": None}, sort_keys=True) + "\n")
 
 
-def qualification_lock(lock):
+def qualification_lock(lock, toolkit):
     text = lock.read_text()
     old = tomllib.loads(text)
     entries = old["package"]
     # Names are unique, so dependency references need no source qualifier
     # rewriting. If this premise changes, stop rather than change the graph.
     for name, version, source in (
-            ("lawn-toolkit", "0.1.0", TOOLKIT_SOURCE),
-            ("lawn-locale-icu", "0.1.0", TOOLKIT_SOURCE),
+            ("lawn-toolkit", "0.1.0", toolkit.source),
+            ("lawn-locale-icu", "0.1.0", toolkit.source),
             (WGPU_NAME, WGPU_VERSION, REGISTRY),
             ("gpui-fast", WGPU_VERSION, REGISTRY)):
         matching = [p for p in entries if p["name"] == name]
@@ -212,15 +251,16 @@ def verify_metadata(out, feature):
 def verify_prepared(out, expected_sha, metadata):
     recorded = json.loads((out / "inputs.json").read_text())
     require(recorded["candidate"] == expected_sha, "prepared candidate SHA mismatch")
-    require(recorded["toolkit"] == TOOLKIT_REV and recorded["toolkit_tree"] == TOOLKIT_TREE,
+    toolkit = toolkit_input(out / "inputs/Cargo.lock.stock")
+    require(recorded["toolkit"] == toolkit.revision and recorded["toolkit_tree"] == toolkit.tree,
             "prepared Toolkit provenance mismatch")
-    require(recorded["patches"] == dict((WGPU_PATCH, TOOLKIT_PATCH)), "prepared patch mismatch")
+    require(recorded["patches"] == dict((WGPU_PATCH, toolkit.patch)), "prepared patch mismatch")
     require(all(digest(PATCHES / name) == checksum for name, checksum in recorded["patches"].items()),
             "prep source patch changed")
     source = out / "qualification"
     inputs = out / "inputs"
     for path, key in (
-            (inputs / f"lawn-toolkit-{TOOLKIT_REV}.tar", "toolkit_archive_sha256"),
+            (inputs / f"lawn-toolkit-{toolkit.revision}.tar", "toolkit_archive_sha256"),
             (inputs / f"compositor-{expected_sha}.tar", "candidate_archive_sha256"),
             (inputs / "Cargo.lock.stock", "stock_lock_sha256"),
             (source / "Cargo.lock", "qualification_lock_sha256")):
@@ -236,7 +276,7 @@ def verify_prepared(out, expected_sha, metadata):
         require(digest(manifest) == recorded[f"{name}_manifest_sha256"]
                 and json.loads(manifest.read_text()) == actual,
                 f"changed prepared {name} tree")
-    require((out / ".cargo/config.toml").read_text() == CONFIG,
+    require((out / ".cargo/config.toml").read_text() == source_config(toolkit),
             "prepared source configuration changed")
     if metadata:
         verify_metadata(out, recorded["feature"])
@@ -265,30 +305,31 @@ def main():
     require(all((args.candidate, args.toolkit_checkout, args.wgpu_crate,
                  args.feature, args.output)), "all preparation arguments required")
     candidate = args.candidate.resolve(strict=True)
-    toolkit = args.toolkit_checkout.resolve(strict=True)
+    checkout = args.toolkit_checkout.resolve(strict=True)
     require(git(candidate, "rev-parse", "--show-toplevel") == str(candidate),
             "candidate must be the Git checkout root")
     require(git(candidate, "rev-parse", "HEAD") == args.candidate_sha,
             "candidate SHA mismatch")
     require(not git(candidate, "status", "--porcelain"), "candidate checkout is modified")
-    require(git(toolkit, "rev-parse", f"{TOOLKIT_REV}^{{commit}}") == TOOLKIT_REV
-            and git(toolkit, "rev-parse", f"{TOOLKIT_REV}^{{tree}}") == TOOLKIT_TREE,
+    toolkit = toolkit_input(candidate / "Cargo.lock")
+    require(git(checkout, "rev-parse", f"{toolkit.revision}^{{commit}}") == toolkit.revision
+            and git(checkout, "rev-parse", f"{toolkit.revision}^{{tree}}") == toolkit.tree,
             "Toolkit exact committed revision/tree mismatch")
     require(digest(args.wgpu_crate) == WGPU_SHA256, "registry archive checksum mismatch")
     out = args.output.resolve()
     require(out != candidate and candidate not in out.parents
-            and out != toolkit and toolkit not in out.parents
+            and out != checkout and checkout not in out.parents
             and ROOT.parent not in out.parents,
             "output must be separate from both source checkouts and the prep repository")
     out.mkdir(mode=0o700)
     for name in ("inputs", "overlays", "stock-toolkit", ".cargo"):
         (out / name).mkdir()
-    tk_archive = out / "inputs" / f"lawn-toolkit-{TOOLKIT_REV}.tar"
+    tk_archive = out / "inputs" / f"lawn-toolkit-{toolkit.revision}.tar"
     source_archive = out / "inputs" / f"compositor-{args.candidate_sha}.tar"
     crate = out / "inputs" / f"{WGPU_NAME}-{WGPU_VERSION}.crate"
     shutil.copyfile(args.wgpu_crate, crate)
     require(digest(crate) == WGPU_SHA256, "copied registry archive mismatch")
-    archive(toolkit, TOOLKIT_REV, tk_archive)
+    archive(checkout, toolkit.revision, tk_archive)
     archive(candidate, args.candidate_sha, source_archive)
     unpack(tk_archive, out / "stock-toolkit/lawn-toolkit")
     shutil.copytree(out / "stock-toolkit/lawn-toolkit/native/lawn-locale-icu",
@@ -297,23 +338,26 @@ def main():
         stock_checksums(package)
     unpack(tk_archive, out / "overlays/lawn-toolkit")
     unpack(crate, out / "overlays/gpui-fast-wgpu", f"{WGPU_NAME}-{WGPU_VERSION}")
-    apply(out / "overlays/lawn-toolkit", TOOLKIT_PATCH)
+    apply(out / "overlays/lawn-toolkit", toolkit.patch)
     apply(out / "overlays/gpui-fast-wgpu", WGPU_PATCH)
     unpack(source_archive, out / "qualification", allowed_links=CANDIDATE_LINKS)
     source = out / "qualification"
     manifest = tomllib.loads((source / "Cargo.toml").read_text())
     deps = manifest["dependencies"]
     require(args.feature in manifest["features"], "candidate lacks requested private host feature")
-    require(deps["lawn-toolkit"]["git"] == TOOLKIT_URL and deps["lawn-toolkit"]["rev"] == TOOLKIT_REV,
-            "candidate's stock Toolkit pin changed")
+    dependency = deps["lawn-toolkit"]
+    require(dependency["git"] == TOOLKIT_URL
+            and dependency.get(toolkit.selector) == toolkit.value
+            and not (set(dependency) & ({"rev", "branch", "tag"} - {toolkit.selector})),
+            "candidate's stock Toolkit selector changed")
     wgpu = deps["gpui-wgpu"]
     require(wgpu["package"] == WGPU_NAME and wgpu["version"] == "=" + WGPU_VERSION
             and "offscreen-renderer" in wgpu["features"], "candidate's host WGPU contract changed")
     lock = source / "Cargo.lock"
     original_lock = out / "inputs" / "Cargo.lock.stock"
     shutil.copyfile(lock, original_lock)
-    qualification_lock(lock)
-    (out / ".cargo/config.toml").write_text(CONFIG)
+    qualification_lock(lock, toolkit)
+    (out / ".cargo/config.toml").write_text(source_config(toolkit))
     # These manifests attest the actual reconstructed source, in addition to
     # the original source/archive and patch identities. Relative path keys.
     overlay_hash = write_manifest(out / "overlay-files.json", file_manifest(out / "overlays"))
@@ -321,11 +365,11 @@ def main():
     qualification_hash = write_manifest(out / "qualification-files.json", qualification_manifest(source))
     evidence = dict(candidate=args.candidate_sha,
                     candidate_tree=git(candidate, "rev-parse", "HEAD^{tree}"),
-                    toolkit=TOOLKIT_REV, toolkit_tree=TOOLKIT_TREE,
+                    toolkit=toolkit.revision, toolkit_tree=toolkit.tree,
                     toolkit_archive_sha256=digest(tk_archive),
                     candidate_archive_sha256=digest(source_archive),
                     registry_crate_sha256=digest(crate),
-                    patches=dict((WGPU_PATCH, TOOLKIT_PATCH)),
+                    patches=dict((WGPU_PATCH, toolkit.patch)),
                     stock_lock_sha256=digest(original_lock),
                     qualification_lock_sha256=digest(lock),
                     overlay_manifest_sha256=overlay_hash,

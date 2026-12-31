@@ -17,9 +17,15 @@ The inputs are:
   dependencies remain the exact registry checksums in the qualification
   lock. The external Panel and Dock's different GPUI Linux patches are **not**
   applied to this compositor-owned offscreen host.
-- Exact Toolkit Git commit `6e6d8d84eb244cd2f2b67abc627f556a378a10b1`, tree
-  `5832c79c7e534a72a787861ed41cee32886835b0`, from an authenticated
-  local Git checkout. The script obtains committed bytes with `git archive`,
+- Exact Toolkit Git commit from the host candidate's stock lock, from an
+  authenticated local Git checkout. The known overlay inputs are the original
+  historical revision `6e6d8d84eb244cd2f2b67abc627f556a378a10b1`, tree
+  `5832c79c7e534a72a787861ed41cee32886835b0`, and main branch lock
+  `85f7dcd1fc710a57471da3f6140fc446ff237be4`, tree
+  `6a1889549ae49ba350ee43c24b2823a1f18c05d2`. The main overlay's exact
+  preferred-size native hitbox test passes on the locked Toolkit; this is not
+  a complete compositor host qualification. Unknown revisions are rejected
+  until their exact overlay is checked. The script obtains committed bytes with `git archive`,
   creates a **stock** directory source (both Toolkit and ICU package), then
   separately applies the exact preferred-size patch to the **path overlay**.
   The original Toolkit source/archive and its Git source replacement are

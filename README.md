@@ -128,8 +128,10 @@ source changes require their own validation; see [validation gates](docs/validat
 
 ## Check the current slice
 
-The crate depends on the public Lawn Toolkit repository at revision
-`6e6d8d84eb244cd2f2b67abc627f556a378a10b1` with GUI features disabled.
+The crate depends on the public Lawn Toolkit repository's `main` branch with
+GUI features disabled. Cargo.lock selects a reproducible exact commit; use
+`cargo update -p lawn-toolkit` to intentionally refresh it to the latest main
+commit, then validate and commit the lock update.
 The Linux native dependencies include DRM/GBM, EGL/GLES, Wayland, xkbcommon,
 udev, libseat, libinput and fontconfig. Install the corresponding development packages
 for your distribution (for Debian, libdrm-dev, libgbm-dev, libegl-dev,
