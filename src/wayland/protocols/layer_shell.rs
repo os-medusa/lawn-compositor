@@ -37,7 +37,10 @@ use crate::{
         window_manager_observer::WindowManagerObserver,
     },
 };
-use lawn_toolkit::base::geometry::{Point, Rect, Size};
+use lawn_toolkit::base::{
+    geometry::{Point, Rect, Size},
+    signal::{Signal, Subscription},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -120,6 +123,22 @@ pub(crate) struct SettledRestingGeometry {
     pub applied_revision: u64,
     pub outputs: Vec<SettledRestingOutput>,
 }
+impl SettledRestingGeometry {
+    /// Applied revision can advance for HDR alone. It is still fresh
+    /// correlation metadata, not a separate resting-geometry epoch.
+    pub(crate) fn same_geometry(&self, other: &Self) -> bool {
+        self.instance == other.instance
+            && self.seat == other.seat
+            && self.topology_generation == other.topology_generation
+            && self.outputs == other.outputs
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LayerGeometrySample {
+    Busy,
+    Unavailable,
+    Ready(SettledRestingGeometry),
+}
 
 /// Crate-local observation of the existing layer owner; obtain it outside
 /// the Wayland server state borrow before querying. No presentation receipt.
@@ -127,7 +146,20 @@ pub(crate) struct SettledRestingGeometry {
 pub(crate) struct LayerGeometryObservation(Weak<LayerRegistry>);
 impl LayerGeometryObservation {
     pub(crate) fn current(&self) -> Option<SettledRestingGeometry> {
-        self.0.upgrade()?.settled_geometry()
+        match self.0.upgrade()?.sample_geometry(None) {
+            LayerGeometrySample::Ready(value) => Some(value),
+            LayerGeometrySample::Busy | LayerGeometrySample::Unavailable => None,
+        }
+    }
+    pub(crate) fn sample_for(&self, expected: &Rc<DisplayManager>) -> LayerGeometrySample {
+        self.0
+            .upgrade()
+            .map_or(LayerGeometrySample::Unavailable, |registry| {
+                registry.sample_geometry(Some(expected))
+            })
+    }
+    pub(crate) fn on_invalidated(&self, changed: impl Fn(()) + 'static) -> Option<Subscription> {
+        Some(self.0.upgrade()?.geometry_invalidated.connect(changed))
     }
 }
 
@@ -145,6 +177,9 @@ pub(super) struct LayerRegistry {
     dock_reflow_pending: Cell<bool>,
     settlement: RefCell<Option<LayerSettlement>>,
     geometry_views: RefCell<Option<Rc<OutputViewsObserver>>>,
+    view_basis_disagreed: Cell<bool>,
+    geometry_invalidated: Signal<()>,
+    geometry_sources: RefCell<Vec<Subscription>>,
 }
 
 struct ReflowGuard<'a>(&'a Cell<bool>);
@@ -173,9 +208,26 @@ impl LayerRegistry {
             dock_reflow_pending: Cell::new(false),
             settlement: RefCell::default(),
             geometry_views: RefCell::default(),
+            view_basis_disagreed: Cell::new(false),
+            geometry_invalidated: Signal::default(),
+            geometry_sources: RefCell::default(),
         });
         let erased: Rc<dyn WindowManagerObserver> = this.clone();
         this.observer.set(Some(manager.add_observer(&erased)));
+        let weak = Rc::downgrade(&this);
+        let output_geometry = this.outputs.on_geometry_changed(move |_| {
+            if let Some(registry) = weak.upgrade() {
+                registry.geometry_invalidated.emit(());
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        let wm_geometry = manager.on_layer_geometry_changed(move |_| {
+            if let Some(registry) = weak.upgrade() {
+                registry.geometry_invalidated.emit(());
+            }
+        });
+        this.geometry_sources
+            .replace(vec![output_geometry, wm_geometry]);
         let weak = Rc::downgrade(&this);
         let dispatcher = manager.surface_dispatcher();
         this.output_subscription
@@ -201,6 +253,7 @@ impl LayerRegistry {
                         if registry.dock_reflow_pending.replace(true) {
                             return;
                         }
+                        registry.geometry_invalidated.emit(());
                         let weak = weak.clone();
                         dispatcher.mutate_when_idle(move |t| {
                             if let Some(registry) = weak.upgrade() {
@@ -224,7 +277,28 @@ impl LayerRegistry {
             let Some(registry) = weak.upgrade() else {
                 return;
             };
-            if registry.needs_geometry_reflow(t) {
+            let Some(manager) = registry.manager.upgrade() else {
+                registry.geometry_invalidated.emit(());
+                return;
+            };
+            let basis = registry.geometry_basis(&manager, t);
+            // The actual source views are keyed by logical identity in the
+            // proof. A traversal-only reorder must not invalidate geometry.
+            let differs = !registry.same_settlement_basis(basis.as_ref());
+            // A transient view-only mismatch does not necessarily retire
+            // the actual layer receipt. Remember that observed disagreement:
+            // returning to exactly the retained basis is also an availability
+            // transition, even when no new aggregate install is necessary.
+            let was_disagreed = registry.view_basis_disagreed.replace(differs);
+            if differs || was_disagreed {
+                registry.geometry_invalidated.emit(());
+            }
+            if !registry.reflowing.get()
+                && !registry.dock_reflow_pending.get()
+                && basis
+                    .as_ref()
+                    .is_some_and(|basis| !registry.matches_settlement(&manager, basis))
+            {
                 registry.reflow_geometry_when_idle(&source_dispatcher);
             }
         });
@@ -232,7 +306,7 @@ impl LayerRegistry {
         self.geometry_views.replace(Some(view_observer));
         // Registration may drain deferred source edits. The registry and
         // global are installed and the server's mutable borrow is over.
-        dispatcher.mutate_when_idle(move |t| t.observe_output_views(&register));
+        dispatcher.mutate_when_idle(move |t| t.observe_output_view_knowledge(&register));
     }
 
     /// Exact current view and active registry rows must agree before a
@@ -350,6 +424,13 @@ impl LayerRegistry {
             manager.layer_zone_install_id() == Some(settled.install) && settled.basis.same(basis)
         })
     }
+    fn same_settlement_basis(&self, proposed: Option<&LayerLayoutBasis>) -> bool {
+        match (self.settlement.borrow().as_ref(), proposed) {
+            (Some(old), Some(new)) => old.basis.same(new),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 
     fn needs_geometry_reflow(&self, t: &SurfaceHierarchy) -> bool {
         if self.reflowing.get() || self.dock_reflow_pending.get() {
@@ -372,42 +453,53 @@ impl LayerRegistry {
         });
     }
 
-    fn settled_geometry(&self) -> Option<SettledRestingGeometry> {
-        let manager = self.manager.upgrade()?;
-        let dispatcher = manager.surface_dispatcher();
-        let idle = || {
-            !self.reflowing.get()
-                && !self.dock_reflow_pending.get()
-                && dispatcher.observation_idle()
-                && manager
-                    .display_manager()
-                    .is_some_and(|d| !d.is_publishing())
+    fn sample_geometry(&self, expected: Option<&Rc<DisplayManager>>) -> LayerGeometrySample {
+        use LayerGeometrySample::{Busy, Ready, Unavailable};
+        let Some(manager) = self.manager.upgrade() else {
+            return Unavailable;
         };
-        if !idle() {
-            return None;
+        let Some(display) = manager.display_manager() else {
+            return Unavailable;
+        };
+        if expected.is_some_and(|expected| !Rc::ptr_eq(expected, &display)) {
+            return Unavailable;
         }
-        let install = manager.layer_zone_install_id()?;
-        let (basis, snapshot) = dispatcher
-            .try_read(|t| self.geometry_snapshot(&manager, t))
-            .ok()??;
-        // try_read may drain deferred source work. Revalidate the exact
-        // aggregate receipt and current owner/basis after that boundary.
-        if !idle()
-            || manager.layer_zone_install_id() != Some(install)
-            || !self.matches_settlement(&manager, &basis)
-            || manager.display_manager().is_none_or(|d| {
-                !basis.display.ptr_eq(&Rc::downgrade(&d))
-                    || d.read_applied_geometry(|instance, seat, generation, revision, _| {
-                        instance == snapshot.instance
-                            && seat == snapshot.seat
-                            && generation == snapshot.topology_generation
-                            && revision == snapshot.applied_revision
-                    }) != Some(true)
-            })
+        let dispatcher = manager.surface_dispatcher();
+        if self.reflowing.get()
+            || self.dock_reflow_pending.get()
+            || display.is_publishing()
+            || !dispatcher.observation_idle()
         {
-            return None;
+            return Busy;
         }
-        Some(snapshot)
+        let Some(install) = manager.layer_zone_install_id() else {
+            return Unavailable;
+        };
+        // A pure observation must not drain deferred edits, change fences or
+        // wake the loop. With the owner tree exclusively observed and no
+        // callbacks in this projection, the snapshot cannot run nested work.
+        let Some(snapshot) = dispatcher.try_observe(|t| self.geometry_snapshot(&manager, t)) else {
+            return Busy;
+        };
+        let Some((basis, snapshot)) = snapshot else {
+            return Unavailable;
+        };
+        if manager.layer_zone_install_id() != Some(install)
+            || !self.matches_settlement(&manager, &basis)
+            || !basis.display.ptr_eq(&Rc::downgrade(&display))
+            || manager
+                .display_manager()
+                .is_none_or(|current| !Rc::ptr_eq(&current, &display))
+            || display.read_applied_geometry(|instance, seat, generation, revision, _| {
+                instance == snapshot.instance
+                    && seat == snapshot.seat
+                    && generation == snapshot.topology_generation
+                    && revision == snapshot.applied_revision
+            }) != Some(true)
+        {
+            return Unavailable;
+        }
+        Ready(snapshot)
     }
     fn entries(&self) -> Vec<Rc<LayerSurface>> {
         let mut entries = self.entries.borrow_mut();
@@ -427,6 +519,12 @@ impl LayerRegistry {
             return;
         };
         let basis = self.geometry_basis(&manager, t);
+        let previously_proven = basis
+            .as_ref()
+            .is_some_and(|basis| self.matches_settlement(&manager, basis));
+        if !self.same_settlement_basis(basis.as_ref()) {
+            self.geometry_invalidated.emit(());
+        }
         let outputs = manager.output_areas();
         // An unapplied display layout produces an empty output_areas snapshot.
         let primary = outputs
@@ -607,7 +705,15 @@ impl LayerRegistry {
                         .is_some_and(|after| before.same(&after))
             })
             .map(|basis| LayerSettlement { install, basis });
+        let changed = !self.same_settlement_basis(settled.as_ref().map(|value| &value.basis))
+            || previously_proven != settled.is_some();
+        if settled.is_some() {
+            self.view_basis_disagreed.set(false);
+        }
         self.settlement.replace(settled);
+        if changed {
+            self.geometry_invalidated.emit(());
+        }
     }
 }
 impl WindowManagerObserver for LayerRegistry {
@@ -623,6 +729,7 @@ impl WindowManagerObserver for LayerRegistry {
 }
 impl Drop for LayerRegistry {
     fn drop(&mut self) {
+        self.geometry_invalidated.emit(());
         if let Some(manager) = self.manager.upgrade() {
             if let Some(id) = self.observer.take() {
                 manager.remove_observer(id);

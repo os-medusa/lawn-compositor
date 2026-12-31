@@ -82,6 +82,148 @@ impl Ready {
         true
     }
 }
+fn peer_pair(uid: &Arc<AtomicU32>, calls: &Arc<AtomicU32>) -> (Connection, Connection) {
+    async_io::block_on(async {
+        use zbus::{
+            Guid,
+            connection::{Builder, socket::Channel},
+        };
+        let (a, b) = Channel::pair();
+        let guid = Guid::generate();
+        let server = Builder::authenticated_socket(a, guid.clone())
+            .unwrap()
+            .p2p()
+            .unique_name(":1.10")
+            .unwrap()
+            .serve_at("/org/lawn/Ready", Ready)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = Builder::authenticated_socket(b, guid)
+            .unwrap()
+            .p2p()
+            .unique_name(":1.11")
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/DBus",
+                Authority {
+                    uid: uid.clone(),
+                    calls: calls.clone(),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        (
+            Connection::from_native(server),
+            Connection::from_native(client),
+        )
+    })
+}
+fn run_peer<T: Send + 'static>(
+    ev: &EventLoop,
+    future: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        let _ = tx.send(async_io::block_on(future));
+    });
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        match rx.try_recv() {
+            Ok(result) => {
+                worker.join().unwrap();
+                return result;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => panic!("peer worker failed"),
+            _ => {}
+        }
+        ev.dispatch().unwrap();
+        assert!(Instant::now() < end, "D-Bus reply timeout");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Real D-Bus peer using the exact event loop and display owner of the
+/// separate mapped LayerShell test fixture. No app session bus or hardware.
+pub(crate) struct GeometryPeer {
+    pub(crate) service: Rc<DisplayConfigService>,
+    client: Connection,
+    ev: Rc<EventLoop>,
+    directory: std::path::PathBuf,
+}
+impl GeometryPeer {
+    pub(crate) fn new(ev: &Rc<EventLoop>, manager: Rc<DisplayManager>) -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("lawn-geometry-peer-{}", Uuid::generate()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let controller = DisplayConfigurationController::new(
+            ev,
+            manager.clone(),
+            Rc::new(FakeDelegate::default()),
+            DisplayPreferences::new(directory.join("display.json")),
+        );
+        let service = DisplayConfigService::new(ev, manager, controller, Rc::new(|| false));
+        let uid = Arc::new(AtomicU32::new(rustix::process::getuid().as_raw()));
+        let calls = Arc::new(AtomicU32::new(0));
+        let (server, client) = peer_pair(&uid, &calls);
+        assert!(service.register_service_inner(server, SERVICE, ":1.11"));
+        Self {
+            service,
+            client,
+            ev: ev.clone(),
+            directory,
+        }
+    }
+    pub(crate) fn subscribe(&self) -> zbus::MessageStream {
+        zbus::MessageStream::from(self.client.native())
+    }
+    pub(crate) fn prepare_state(&self) -> (bool, usize) {
+        (
+            self.service.geometry.borrow().prepare.is_some(),
+            self.service.geometry_prepare_calls.get(),
+        )
+    }
+    pub(crate) fn read_state(&self, mut stream: zbus::MessageStream) -> (Vec<u8>, Vec<(u64, u64)>) {
+        let client = self.client.clone();
+        run_peer(&self.ev, async move {
+            let reply = client
+                .native()
+                .call_method(Some(":1.10"), PATH, Some(INTERFACE), "GetState", &())
+                .await
+                .unwrap();
+            // The actual reply body stays byte-identical, including tuple
+            // fields not expressible as a std PartialEq/Debug tuple.
+            let bytes = reply.body().data().bytes().to_vec();
+            assert!(reply.body().deserialize::<wire::State>().is_ok());
+            let serial = reply.header().reply_serial();
+            let mut changed = vec![];
+            loop {
+                let message = stream.next().await.expect("live D-Bus stream").unwrap();
+                let h = message.header();
+                if h.message_type() == zbus::message::Type::Signal
+                    && h.member().is_some_and(|m| m.as_str() == "StateChanged")
+                {
+                    changed.push(message.body().deserialize::<(u64, u64)>().unwrap());
+                }
+                if h.message_type() == zbus::message::Type::MethodReturn
+                    && h.reply_serial() == serial
+                {
+                    break;
+                }
+            }
+            (bytes, changed)
+        })
+    }
+}
+impl Drop for GeometryPeer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
 struct Fixture {
     service: Rc<DisplayConfigService>,
     client: Connection,
@@ -126,44 +268,7 @@ impl Fixture {
         );
         let uid = Arc::new(AtomicU32::new(rustix::process::getuid().as_raw()));
         let calls = Arc::new(AtomicU32::new(0));
-        let (server, client) = async_io::block_on(async {
-            use zbus::{
-                Guid,
-                connection::{Builder, socket::Channel},
-            };
-            let (a, b) = Channel::pair();
-            let guid = Guid::generate();
-            let server = Builder::authenticated_socket(a, guid.clone())
-                .unwrap()
-                .p2p()
-                .unique_name(":1.10")
-                .unwrap()
-                .serve_at("/org/lawn/Ready", Ready)
-                .unwrap()
-                .build()
-                .await
-                .unwrap();
-            let client = Builder::authenticated_socket(b, guid)
-                .unwrap()
-                .p2p()
-                .unique_name(":1.11")
-                .unwrap()
-                .serve_at(
-                    "/org/freedesktop/DBus",
-                    Authority {
-                        uid: uid.clone(),
-                        calls: calls.clone(),
-                    },
-                )
-                .unwrap()
-                .build()
-                .await
-                .unwrap();
-            (
-                Connection::from_native(server),
-                Connection::from_native(client),
-            )
-        });
+        let (server, client) = peer_pair(&uid, &calls);
         (
             Self {
                 service,
@@ -181,24 +286,7 @@ impl Fixture {
         )
     }
     fn run<T: Send + 'static>(&self, future: impl Future<Output = T> + Send + 'static) -> T {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let worker = thread::spawn(move || {
-            let _ = tx.send(async_io::block_on(future));
-        });
-        let end = Instant::now() + Duration::from_secs(8);
-        loop {
-            match rx.try_recv() {
-                Ok(result) => {
-                    worker.join().unwrap();
-                    return result;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => panic!("peer worker failed"),
-                _ => {}
-            }
-            self.main.event_loop().dispatch().unwrap();
-            assert!(Instant::now() < end, "D-Bus reply timeout");
-            thread::sleep(Duration::from_millis(1));
-        }
+        run_peer(self.main.event_loop(), future)
     }
     fn call<B, R>(&self, method: &'static str, body: B) -> std::result::Result<R, Error>
     where

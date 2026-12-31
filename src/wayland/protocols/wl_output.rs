@@ -91,6 +91,7 @@ struct RegistryState {
 pub struct OutputRegistry(
     Rc<RefCell<RegistryState>>,
     Rc<lawn_toolkit::base::signal::Signal<OutputId>>,
+    Rc<lawn_toolkit::base::signal::Signal<()>>,
 );
 impl OutputRegistry {
     fn get(&self, id: OutputId) -> Option<Rc<OutputState>> {
@@ -133,6 +134,7 @@ impl OutputRegistry {
             }),
         );
         drop(registry);
+        self.2.emit(());
         self.notify_preferred_output_color(false);
         id
     }
@@ -148,8 +150,19 @@ impl OutputRegistry {
         let Some(output) = self.get(id).filter(|o| o.active.get()) else {
             return false;
         };
+        let geometry_changed = {
+            let current = output.metrics.borrow();
+            current.name != metrics.name
+                || current.display_id != metrics.display_id
+                || current.logical_bounds() != metrics.logical_bounds()
+                || current.scale != metrics.scale
+                || current.transform != metrics.transform
+        };
         output.capture.output.replace(metrics.clone());
         *output.metrics.borrow_mut() = metrics.clone();
+        if geometry_changed {
+            self.2.emit(());
+        }
         if output.color.description.replace(metrics.color_description) != metrics.color_description
         {
             output.color.changed.emit(());
@@ -168,7 +181,18 @@ impl OutputRegistry {
         let Some(output) = self.get(id).filter(|o| o.active.get()) else {
             return false;
         };
-        output.metrics.borrow_mut().display_id = display_id.to_owned();
+        let changed = {
+            let mut metrics = output.metrics.borrow_mut();
+            if metrics.display_id == display_id {
+                false
+            } else {
+                metrics.display_id = display_id.to_owned();
+                true
+            }
+        };
+        if changed {
+            self.2.emit(());
+        }
         true
     }
     pub fn update_membership(
@@ -254,6 +278,7 @@ impl OutputRegistry {
         })?;
         output.removal.set(Some(timer));
         output.active.set(false);
+        self.2.emit(());
         output.color.active.set(false);
         self.notify_preferred_output_color(false);
         output.capture.active.set(false);
@@ -365,6 +390,14 @@ impl OutputRegistry {
         }
         let metrics = output.metrics.borrow().clone();
         Some((*id, metrics))
+    }
+    /// Notify only live mapping changes; color, membership and identical
+    /// metric updates do not invalidate ordinary resting geometry.
+    pub(super) fn on_geometry_changed(
+        &self,
+        changed: impl Fn(()) + 'static,
+    ) -> lawn_toolkit::base::signal::Subscription {
+        self.2.connect(changed)
     }
     pub(super) fn active_output_count(&self) -> usize {
         self.0

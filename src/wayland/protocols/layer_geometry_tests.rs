@@ -14,6 +14,7 @@ use crate::{
         display_types::{DisplayId, DisplayRotation},
     },
     input::{input_manager::InputManager, seat::Seat},
+    ipc::display_config_service::tests::GeometryPeer,
     scene::scene::Scene,
 };
 
@@ -131,6 +132,522 @@ impl Fixture {
     }
 }
 
+fn attach_publication(f: &Fixture) -> (GeometryPeer, Rc<RefCell<Vec<u64>>>, Subscription) {
+    let peer = GeometryPeer::new(f.main.event_loop(), f.display.clone());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let received = events.clone();
+    let subscription = peer.service.on_geometry_published(move |revision| {
+        received.borrow_mut().push(revision);
+    });
+    let missing = peer.service.geometry_snapshot().unwrap();
+    assert!(missing.ready.is_none());
+    assert_eq!(peer.prepare_state(), (false, 0));
+    peer.service.attach_geometry_observation(f.observation());
+    let pending = peer.service.geometry_snapshot().unwrap();
+    assert!(pending.ready.is_none());
+    assert!(pending.revision > missing.revision);
+    assert!(peer.prepare_state().0);
+    f.main.event_loop().dispatch().unwrap();
+    let ready = peer.service.geometry_snapshot().unwrap();
+    assert!(ready.ready.is_some());
+    assert!(ready.revision > pending.revision);
+    assert_eq!(&*events.borrow(), &[ready.revision]);
+    assert_eq!(peer.prepare_state(), (false, 1));
+    (peer, events, subscription)
+}
+
+#[test]
+fn geometry_publication_is_pure_coalesced_and_retries_only_pending_source() {
+    let f = Fixture::new(false);
+    let (peer, events, _subscription) = attach_publication(&f);
+    let initial = peer.service.geometry_snapshot().unwrap();
+    let before_token = f.manager.layer_zone_install_id();
+
+    // A nested read during unrelated tree work is not a contradictory
+    // unavailable row at the old Ready revision. Reading posts nothing and
+    // does not execute unrelated deferred source work.
+    let deferred = Rc::new(Cell::new(false));
+    f.dispatcher
+        .mutate(|_| {
+            let deferred_edit = deferred.clone();
+            f.dispatcher
+                .mutate_when_idle(move |_| deferred_edit.set(true));
+            assert!(peer.service.geometry_snapshot().is_err());
+            assert!(!deferred.get());
+            assert_eq!(peer.prepare_state(), (false, 1));
+            assert_eq!(f.manager.layer_zone_install_id(), before_token);
+        })
+        .unwrap();
+    assert!(deferred.get());
+    assert_eq!(peer.service.geometry_snapshot().unwrap(), initial);
+
+    // The actual owner may renew its equal aggregate and view traversal can
+    // reorder without changing logical rows. A pure metric non-geometry
+    // update (refresh here) is also not an advisory geometry event.
+    f.actual_reflow();
+    assert_ne!(f.manager.layer_zone_install_id(), before_token);
+    f.dispatcher
+        .mutate(|t| {
+            let mut views = Fixture::views(&f.models);
+            views.reverse();
+            assert!(t.set_output_views(views));
+        })
+        .unwrap();
+    let mut unchanged = f.models[1].clone();
+    unchanged.refresh_milli_hz += 1;
+    assert!(f.outputs.update(&f.server, f.globals[1], unchanged));
+    for _ in 0..100 {
+        f.main.event_loop().dispatch().unwrap();
+        assert_eq!(peer.service.geometry_snapshot().unwrap(), initial);
+    }
+    assert_eq!(peer.prepare_state(), (false, 1));
+    assert_eq!(&*events.borrow(), &[initial.revision]);
+
+    // An independent equal install invalidates even though old WM changed
+    // signals were silent. A nested prepare during the actual borrow must
+    // not consume that source request or emit a false-ready publication.
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_layer_zones(t, BTreeMap::new());
+            let pending = peer.service.geometry_snapshot().unwrap();
+            assert!(pending.ready.is_none());
+            assert!(pending.revision > initial.revision);
+            assert!(peer.prepare_state().0);
+            f.main.event_loop().dispatch().unwrap();
+            assert!(peer.prepare_state().0);
+            assert_eq!(peer.service.geometry_snapshot().unwrap(), pending);
+            assert_eq!(&*events.borrow(), &[initial.revision]);
+        })
+        .unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    let unavailable = peer.service.geometry_snapshot().unwrap();
+    assert!(unavailable.ready.is_none());
+    assert!(unavailable.revision > initial.revision);
+    assert!(!peer.prepare_state().0);
+    assert_eq!(&*events.borrow(), &[initial.revision, unavailable.revision]);
+
+    // The actual owner makes a fresh equal installation. Availability, not
+    // just changed rectangles or a new applied revision, must be published.
+    f.actual_reflow();
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let recovered = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(recovered.ready, initial.ready);
+    assert!(recovered.revision > unavailable.revision);
+    assert_eq!(
+        &*events.borrow(),
+        &[initial.revision, unavailable.revision, recovered.revision]
+    );
+
+    // Actual mapping ABA in a single source burst: an extra active global
+    // appears, making the complete observation unknown, and is withdrawn.
+    // Final bytes are identical; the real invalidation epoch still advances
+    // and only one settled publication is emitted.
+    let mut extra = f.models[1].clone();
+    extra.name = "temporary-output".into();
+    extra.display_id = "temporary-output".into();
+    let extra = f
+        .outputs
+        .create(&f.server.handle(), extra, f.main.event_loop());
+    let pending = peer.service.geometry_snapshot().unwrap();
+    assert!(pending.ready.is_none());
+    assert!(pending.revision > recovered.revision);
+    assert!(f.outputs.remove(&f.server.handle(), extra).unwrap());
+    assert_eq!(peer.service.geometry_snapshot().unwrap(), pending);
+    assert_eq!(events.borrow().len(), 3);
+    let calls = peer.prepare_state().1;
+    f.main.event_loop().dispatch().unwrap();
+    let restored = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(restored.ready, initial.ready);
+    assert!(restored.revision > pending.revision);
+    assert_eq!(events.borrow().len(), 4);
+    assert_eq!(peer.prepare_state(), (false, calls + 1));
+
+    // Real display publication may itself dispatch the loop while the
+    // manager's publishing guard is held. No final sample until it unwinds.
+    let observed = Rc::new(Cell::new(false));
+    let observed_cb = observed.clone();
+    let service = peer.service.clone();
+    let display = f.display.clone();
+    let event_loop = f.main.event_loop().clone();
+    let event_count = events.clone();
+    let callback = f.display.displays_changed.connect(move |_| {
+        assert!(display.is_publishing());
+        let pending = service.geometry_snapshot().unwrap();
+        assert!(pending.ready.is_none());
+        event_loop.dispatch().unwrap();
+        assert_eq!(service.geometry_snapshot().unwrap(), pending);
+        assert_eq!(event_count.borrow().len(), 4);
+        observed_cb.set(true);
+    });
+    let mut applied = f.display.applied().unwrap();
+    applied.revision += 1;
+    assert!(f.display.install_applied(applied, None));
+    assert!(observed.get());
+    drop(callback);
+    assert!(peer.prepare_state().0);
+    f.main.event_loop().dispatch().unwrap();
+    let final_state = peer.service.geometry_snapshot().unwrap();
+    assert!(final_state.revision > restored.revision);
+    assert_eq!(
+        final_state.ready.as_ref().unwrap().outputs,
+        initial.ready.unwrap().outputs
+    );
+    assert_eq!(events.borrow().len(), 5);
+    assert!(!peer.prepare_state().0);
+    let calls = peer.prepare_state().1;
+    for _ in 0..100 {
+        assert_eq!(peer.service.geometry_snapshot().unwrap(), final_state);
+        f.main.event_loop().dispatch().unwrap();
+    }
+    assert_eq!(peer.prepare_state(), (false, calls));
+    assert_eq!(events.borrow().len(), 5);
+}
+
+#[test]
+fn geometry_publication_first_known_empty_requires_actual_applied_and_layer_install() {
+    // Real existing initial-display path with zero native output models. A
+    // registry already registered before initial publication and a registry
+    // registered afterwards must prove the same *empty* actual aggregate.
+    for late_registry in [false, true] {
+        let main = MainLoop::new().unwrap();
+        let scene = Scene::default();
+        let dispatcher =
+            SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+        let seat = Seat::new();
+        let manager = WindowManager::new(
+            dispatcher.clone(),
+            main.event_loop().clone(),
+            Some(seat.clone()),
+        );
+        let input = InputManager::new(seat, dispatcher.clone(), main.event_loop().clone());
+        let display = Rc::new(DisplayManager::default());
+        let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+        dispatcher
+            .mutate(|t| manager.set_display_manager(t, Some(&display)))
+            .unwrap();
+        let peer = GeometryPeer::new(main.event_loop(), display.clone());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let _subscription = peer.service.on_geometry_published(move |revision| {
+            received.borrow_mut().push(revision);
+        });
+        if !late_registry {
+            create_layer_shell_global(&server, &manager).unwrap();
+            peer.service.attach_geometry_observation(
+                server
+                    .with_state(|s| s.layer_geometry_observation())
+                    .unwrap()
+                    .unwrap(),
+            );
+            main.event_loop().dispatch().unwrap();
+            assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+            assert!(manager.layer_zone_install_id().is_none());
+        }
+        assert!(!dispatcher.read(SurfaceHierarchy::have_output_views));
+        let mut models: [Output; 0] = [];
+        dispatcher
+            .mutate(|t| {
+                assert!(initialize_virtual(
+                    &display,
+                    &mut models,
+                    "actual-empty-view",
+                    &[],
+                    t,
+                    &input,
+                ));
+                assert!(t.have_output_views());
+                assert!(t.output_views().is_empty());
+            })
+            .unwrap();
+        assert!(display.applied().unwrap().logical_displays.is_empty());
+        assert_eq!(
+            server
+                .with_state(|s| s.outputs.active_output_count())
+                .unwrap(),
+            0
+        );
+        if late_registry {
+            create_layer_shell_global(&server, &manager).unwrap();
+            peer.service.attach_geometry_observation(
+                server
+                    .with_state(|s| s.layer_geometry_observation())
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        main.event_loop().dispatch().unwrap();
+        let empty = peer.service.geometry_snapshot().unwrap();
+        assert!(
+            empty
+                .ready
+                .as_ref()
+                .is_some_and(|value| value.outputs.is_empty()),
+            "first known empty views must permit actual owner settlement (late registry={late_registry})"
+        );
+        assert!(manager.layer_zone_install_id().is_some());
+        assert_eq!(events.borrow().last().copied(), Some(empty.revision));
+        assert!(!peer.prepare_state().0);
+        let calls = peer.prepare_state().1;
+        dispatcher
+            .mutate(|t| assert!(!t.set_output_views(Vec::new())))
+            .unwrap();
+        main.event_loop().dispatch().unwrap();
+        assert_eq!(peer.service.geometry_snapshot().unwrap(), empty);
+        assert_eq!(peer.prepare_state(), (false, calls));
+    }
+
+    // Native zero-head discovery can intentionally have no applied
+    // configuration. Known empty views/globals are not an applied receipt.
+    let main = MainLoop::new().unwrap();
+    let scene = Scene::default();
+    let dispatcher =
+        SurfaceDispatcher::with_surface_container(main.event_loop().clone(), scene.root());
+    let manager = WindowManager::new(dispatcher.clone(), main.event_loop().clone(), None);
+    let display = Rc::new(DisplayManager::default());
+    let server = ProtocolState::create_server(dispatcher.clone(), false).unwrap();
+    dispatcher
+        .mutate(|t| manager.set_display_manager(t, Some(&display)))
+        .unwrap();
+    create_layer_shell_global(&server, &manager).unwrap();
+    let peer = GeometryPeer::new(main.event_loop(), display.clone());
+    peer.service.attach_geometry_observation(
+        server
+            .with_state(|s| s.layer_geometry_observation())
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(display.install_hardware(
+        crate::display::display_types::HardwareSnapshot {
+            compositor_instance_id: "no-applied-zero-head".into(),
+            seat_id: "seat0".into(),
+            topology_generation: 1,
+            displays: Vec::new(),
+        },
+        None,
+    ));
+    let legacy_calls = Rc::new(Cell::new(0));
+    let proof_calls = Rc::new(Cell::new(0));
+    let repaint_calls = Rc::new(Cell::new(0));
+    let visibility_calls = Rc::new(Cell::new(0));
+    let own = legacy_calls.clone();
+    let legacy: Rc<OutputViewsObserver> = Rc::new(move |_| own.set(own.get() + 1));
+    let own = proof_calls.clone();
+    let proof: Rc<OutputViewsObserver> = Rc::new(move |_| own.set(own.get() + 1));
+    let own = repaint_calls.clone();
+    let repaint =
+        dispatcher.read(|tree| tree.repaint_needed.connect(move |_| own.set(own.get() + 1)));
+    let own = visibility_calls.clone();
+    let visibility = dispatcher.read(|tree| {
+        tree.output_visibility_changed
+            .connect(move |_| own.set(own.get() + 1))
+    });
+    dispatcher
+        .mutate(|t| {
+            t.observe_output_views(&legacy);
+            t.observe_output_view_knowledge(&proof);
+            let scale = t.output_scale();
+            assert!(!t.set_output_views(Vec::new()));
+            assert!(t.have_output_views());
+            assert!(!t.set_output_views(Vec::new()));
+            assert_eq!(t.output_scale(), scale);
+        })
+        .unwrap();
+    assert_eq!(
+        legacy_calls.get(),
+        0,
+        "legacy preview/geometry observer is unchanged"
+    );
+    assert_eq!(proof_calls.get(), 1, "only first knowledge was announced");
+    assert_eq!(repaint_calls.get(), 0);
+    assert_eq!(visibility_calls.get(), 0);
+    drop((repaint, visibility));
+    main.event_loop().dispatch().unwrap();
+    assert!(display.applied().is_none());
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    assert!(manager.layer_zone_install_id().is_none());
+    assert!(!peer.prepare_state().0);
+}
+
+#[test]
+fn geometry_publication_restores_retained_receipt_after_view_only_mismatch() {
+    let f = Fixture::new(false);
+    let (peer, events, _subscription) = attach_publication(&f);
+    let initial = peer.service.geometry_snapshot().unwrap();
+    let install = f.manager.layer_zone_install_id();
+    let actual_views = Fixture::views(&f.models);
+    let mut mismatched = actual_views.clone();
+    // Neither the actual wl_output registry nor the applied state changed.
+    // The hierarchy view alone temporarily loses its exact name proof.
+    mismatched[1].wayland_name = "wrong-view-name".into();
+    f.dispatcher
+        .mutate(|t| assert!(t.set_output_views(mismatched)))
+        .unwrap();
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let unavailable = peer.service.geometry_snapshot().unwrap();
+    assert!(unavailable.ready.is_none());
+    assert!(unavailable.revision > initial.revision);
+    assert_eq!(f.manager.layer_zone_install_id(), install);
+    assert!(!peer.prepare_state().0);
+
+    // This is not a new output or changed reservation. The live coherent
+    // view proves the still-retained actual layer installation again.
+    f.dispatcher
+        .mutate(|t| assert!(t.set_output_views(actual_views.clone())))
+        .unwrap();
+    assert_eq!(f.observation().current(), initial.ready);
+    assert_eq!(f.manager.layer_zone_install_id(), install);
+    let pending = peer.service.geometry_snapshot().unwrap();
+    assert!(pending.ready.is_none());
+    assert!(pending.revision > unavailable.revision);
+    assert!(peer.prepare_state().0);
+    f.main.event_loop().dispatch().unwrap();
+    let restored = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(restored.ready, initial.ready);
+    assert!(restored.revision > pending.revision);
+    assert_eq!(f.manager.layer_zone_install_id(), install);
+    assert_eq!(
+        &*events.borrow(),
+        &[initial.revision, unavailable.revision, restored.revision]
+    );
+    let calls = peer.prepare_state().1;
+    f.dispatcher
+        .mutate(|t| {
+            let mut reordered = actual_views;
+            reordered.reverse();
+            assert!(t.set_output_views(reordered));
+        })
+        .unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(peer.service.geometry_snapshot().unwrap(), restored);
+    assert_eq!(peer.prepare_state(), (false, calls));
+    assert_eq!(events.borrow().len(), 3);
+}
+
+#[test]
+fn geometry_publication_legacy_base_and_equal_name_incarnation_are_current() {
+    let f = Fixture::new(false);
+    let (peer, events, _subscription) = attach_publication(&f);
+    let initial = peer.service.geometry_snapshot().unwrap();
+    f.dispatcher
+        .mutate(|t| {
+            f.manager
+                .set_exclusive_zone(t, 42, ScreenEdge::Bottom, 20, "settled-B", false);
+        })
+        .unwrap();
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let legacy = peer.service.geometry_snapshot().unwrap();
+    assert!(legacy.revision > initial.revision);
+    let rows = &legacy.ready.as_ref().unwrap().outputs;
+    assert_eq!(rows[0], initial.ready.as_ref().unwrap().outputs[0]);
+    assert_eq!(rows[1].logical.work_area, Rect::new(1000, 0, 600, 780));
+    assert_eq!(events.borrow().len(), 2);
+    f.dispatcher
+        .mutate(|t| {
+            f.manager
+                .set_exclusive_zone(t, 42, ScreenEdge::Bottom, 20, "settled-B", false);
+        })
+        .unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(peer.service.geometry_snapshot().unwrap(), legacy);
+    assert_eq!(events.borrow().len(), 2);
+    f.dispatcher
+        .mutate(|t| f.manager.clear_exclusive_zone(t, 42))
+        .unwrap();
+    f.main.event_loop().dispatch().unwrap();
+    let restored = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(restored.ready, initial.ready);
+    assert!(restored.revision > legacy.revision);
+
+    // Same names, logical IDs and rectangles alone cannot certify another
+    // output resource. Replace only the real global, without forging a new
+    // applied revision. The service must withdraw until actual layer-owner
+    // reflow has installed the new source basis.
+    assert!(f.outputs.remove(&f.server.handle(), f.globals[1]).unwrap());
+    let replacement =
+        f.outputs
+            .create(&f.server.handle(), f.models[1].clone(), f.main.event_loop());
+    assert_ne!(replacement, f.globals[1]);
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let unknown = peer.service.geometry_snapshot().unwrap();
+    assert!(unknown.ready.is_none());
+    assert!(unknown.revision > restored.revision);
+    assert!(!peer.prepare_state().0);
+    // Explicit real owner reflow in this artificial registry-only case,
+    // not a claim that native topology with unchanged views triggers one.
+    f.actual_reflow();
+    f.main.event_loop().dispatch().unwrap();
+    let successor = peer.service.geometry_snapshot().unwrap();
+    assert!(successor.revision > unknown.revision);
+    let successor = successor.ready.unwrap();
+    let original = initial.ready.unwrap();
+    assert_eq!(successor.applied_revision, original.applied_revision);
+    assert_eq!(successor.outputs[0], original.outputs[0]);
+    assert_eq!(successor.outputs[1].logical, original.outputs[1].logical);
+    assert_eq!(successor.outputs[1].output, replacement);
+}
+
+#[test]
+fn geometry_publication_uses_exact_display_and_weak_layer_owner() {
+    let f = Fixture::new(true);
+    let (peer, events, _subscription) = attach_publication(&f);
+    let initial = peer.service.geometry_snapshot().unwrap();
+    let other_display = Rc::new(DisplayManager::default());
+    let unrelated = GeometryPeer::new(f.main.event_loop(), other_display.clone());
+    unrelated
+        .service
+        .attach_geometry_observation(f.observation());
+    f.main.event_loop().dispatch().unwrap();
+    assert!(
+        unrelated
+            .service
+            .geometry_snapshot()
+            .unwrap()
+            .ready
+            .is_none()
+    );
+    assert!(!unrelated.prepare_state().0);
+
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_display_manager(t, Some(&other_display));
+        })
+        .unwrap();
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let lost = peer.service.geometry_snapshot().unwrap();
+    assert!(lost.ready.is_none());
+    assert!(lost.revision > initial.revision);
+    assert!(!peer.prepare_state().0);
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_display_manager(t, Some(&f.display));
+        })
+        .unwrap();
+    f.actual_reflow();
+    f.main.event_loop().dispatch().unwrap();
+    assert_eq!(
+        peer.service.geometry_snapshot().unwrap().ready,
+        initial.ready
+    );
+
+    // Drop the actual source owner (not a fake null snapshot), keeping the
+    // existing DisplayConfig service and loop alive for observation.
+    let ev = f.main.event_loop().clone();
+    let old = peer.service.geometry_snapshot().unwrap().revision;
+    drop(f);
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    ev.dispatch().unwrap();
+    let withdrawn = peer.service.geometry_snapshot().unwrap();
+    assert!(withdrawn.ready.is_none());
+    assert!(withdrawn.revision > old);
+    assert_eq!(events.borrow().last().copied(), Some(withdrawn.revision));
+    assert!(!peer.prepare_state().0);
+}
+
 #[test]
 fn late_empty_owner_equal_install_and_busy_geometry_are_distinct() {
     let f = Fixture::new(true);
@@ -213,11 +730,14 @@ fn reentrant_equal_install_does_not_become_the_outer_layer_receipt() {
 fn retained_global_metadata_and_actual_same_name_replacement() {
     let mut f = Fixture::new(false);
     let observation = f.observation();
+    let (peer, geometry_events, _subscription) = attach_publication(&f);
+    let original_publication = peer.service.geometry_snapshot().unwrap();
     let initial = observation
         .current()
         .expect("settled empty registry before first layer maps");
     let install = f.manager.layer_zone_install_id();
     let mut old_id = DisplayId::new(&f.models[1].display_id);
+    let hdr_stream = peer.subscribe();
     f.display.record_hdr_preference(&old_id, true);
     let after_hdr = observation
         .current()
@@ -225,6 +745,13 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     assert_eq!(after_hdr.applied_revision, initial.applied_revision + 1);
     assert_eq!(after_hdr.outputs, initial.outputs);
     assert_eq!(f.manager.layer_zone_install_id(), install);
+    let (_, state_changes) = peer.read_state(hdr_stream);
+    assert_eq!(state_changes.len(), 1);
+    let hdr_publication = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(hdr_publication.revision, original_publication.revision);
+    assert_eq!(hdr_publication.ready, Some(after_hdr.clone()));
+    assert_eq!(&*geometry_events.borrow(), &[original_publication.revision]);
+    assert_eq!(peer.prepare_state(), (false, 1));
 
     // The actual Wayland resource is retained even though discovery changes
     // its internal logical/destination identity. The layer inputs are the
@@ -266,6 +793,11 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     assert_eq!(rebound.outputs[1].logical.id, retained);
     assert_eq!(rebound.outputs[1].output, f.globals[1]);
     assert_eq!(f.manager.layer_zone_install_id(), install);
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let rebound_publication = peer.service.geometry_snapshot().unwrap();
+    assert!(rebound_publication.revision > hdr_publication.revision);
+    assert_eq!(rebound_publication.ready, Some(rebound));
     old_id = retained;
 
     // Same resource, same logical area and legacy inputs, new metadata only.
@@ -291,6 +823,10 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
         DisplayRotation::Rotate180
     );
     assert_eq!(f.manager.layer_zone_install_id(), install);
+    f.main.event_loop().dispatch().unwrap();
+    let rotation_publication = peer.service.geometry_snapshot().unwrap();
+    assert!(rotation_publication.revision > rebound_publication.revision);
+    assert_eq!(rotation_publication.ready, Some(rotated));
 
     // A duplicate active name cannot justify current output membership.
     let duplicate = f
@@ -345,6 +881,16 @@ fn retained_global_metadata_and_actual_same_name_replacement() {
     assert_eq!(settled.outputs[1].output, current_global);
     assert_ne!(current_global, old_global);
     assert_ne!(f.manager.layer_zone_install_id(), install);
+    assert!(peer.service.geometry_snapshot().unwrap().ready.is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let replacement = peer.service.geometry_snapshot().unwrap();
+    assert!(replacement.revision > rotation_publication.revision);
+    assert_eq!(replacement.ready, Some(settled));
+    assert_eq!(
+        geometry_events.borrow().last().copied(),
+        Some(replacement.revision)
+    );
+    assert!(!peer.prepare_state().0);
 }
 
 #[test]
@@ -405,7 +951,9 @@ fn deferred_view_publication_settles_and_mirror_has_one_current_output() {
 fn extra_active_globals_and_retained_recovery_globals_are_unknown() {
     let f = Fixture::new(false);
     let observation = f.observation();
+    let (peer, events, _subscription) = attach_publication(&f);
     let initial = observation.current().unwrap();
+    let original_epoch = peer.service.geometry_snapshot().unwrap().revision;
     let mut unrelated = f.models[1].clone();
     unrelated.name = "unrelated-global".into();
     unrelated.display_id = "unrelated-global".into();
@@ -416,8 +964,17 @@ fn extra_active_globals_and_retained_recovery_globals_are_unknown() {
         observation.current().is_none(),
         "complete projection must not ignore an extra active global"
     );
+    f.main.event_loop().dispatch().unwrap();
+    let extra_unknown = peer.service.geometry_snapshot().unwrap();
+    assert!(extra_unknown.ready.is_none());
+    assert!(extra_unknown.revision > original_epoch);
+    assert!(!peer.prepare_state().0);
     assert!(f.outputs.remove(&f.server.handle(), extra).unwrap());
-    assert_eq!(observation.current(), Some(initial));
+    assert_eq!(observation.current(), Some(initial.clone()));
+    f.main.event_loop().dispatch().unwrap();
+    let recovered = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(recovered.ready, Some(initial));
+    assert!(recovered.revision > extra_unknown.revision);
 
     let mut empty = f.display.applied().unwrap();
     empty.revision += 1;
@@ -434,6 +991,11 @@ fn extra_active_globals_and_retained_recovery_globals_are_unknown() {
     assert!(f.outputs.metrics(f.globals[0]).is_some());
     assert!(f.outputs.metrics(f.globals[1]).is_some());
     assert!(observation.current().is_none());
+    f.main.event_loop().dispatch().unwrap();
+    let recovery_unknown = peer.service.geometry_snapshot().unwrap();
+    assert!(recovery_unknown.ready.is_none());
+    assert!(recovery_unknown.revision > recovered.revision);
+    assert!(!peer.prepare_state().0);
     for global in f.globals {
         assert!(f.outputs.remove(&f.server.handle(), global).unwrap());
     }
@@ -441,6 +1003,15 @@ fn extra_active_globals_and_retained_recovery_globals_are_unknown() {
         .current()
         .expect("actual zero active globals and settled empty aggregate");
     assert!(empty.outputs.is_empty());
+    f.main.event_loop().dispatch().unwrap();
+    let settled_empty = peer.service.geometry_snapshot().unwrap();
+    assert_eq!(settled_empty.ready, Some(empty));
+    assert!(settled_empty.revision > recovery_unknown.revision);
+    assert_eq!(
+        events.borrow().last().copied(),
+        Some(settled_empty.revision)
+    );
+    assert!(!peer.prepare_state().0);
 }
 
 #[test]
@@ -562,7 +1133,12 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
 
     let f = Fixture::new(false);
     let observation = f.observation();
+    let (peer, publish_events, _subscription) = attach_publication(&f);
     let initial = observation.current().unwrap();
+    let initial_publication = peer.service.geometry_snapshot().unwrap();
+    let (old_state, old_events) = peer.read_state(peer.subscribe());
+    assert!(old_events.is_empty());
+    let configure_stream = peer.subscribe();
     create_compositor_global(&f.server.handle());
     create_shm_global(&f.server.handle());
     let (server_socket, client_socket) = UnixStream::pair().unwrap();
@@ -648,6 +1224,15 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
     };
     assert_eq!(receive(), 1);
     assert_eq!(observation.current(), Some(initial.clone()));
+    assert_eq!(
+        peer.service.geometry_snapshot().unwrap(),
+        initial_publication
+    );
+    let (configured_state, configured_events) = peer.read_state(configure_stream);
+    assert_eq!(configured_state, old_state);
+    assert!(configured_events.is_empty());
+    assert_eq!(&*publish_events.borrow(), &[initial_publication.revision]);
+    let map_stream = peer.subscribe();
     go.send(()).unwrap();
     assert_eq!(receive(), 2);
     let reserved = observation
@@ -660,9 +1245,41 @@ fn settled_geometry_observes_actual_mapped_layer_reservation() {
     );
     assert_eq!(reserved.outputs[1].output, f.globals[1]);
     assert_eq!(reserved.applied_revision, initial.applied_revision);
+    let pending_map = peer.service.geometry_snapshot().unwrap();
+    assert!(pending_map.ready.is_none());
+    assert!(pending_map.revision > initial_publication.revision);
+    let (mapped_state, mapped_events) = peer.read_state(map_stream);
+    assert_eq!(mapped_state, old_state);
+    assert!(mapped_events.is_empty());
+    let mapped = peer.service.geometry_snapshot().unwrap();
+    assert!(mapped.revision > pending_map.revision);
+    assert_eq!(mapped.ready, Some(reserved));
+    assert_eq!(
+        &*publish_events.borrow(),
+        &[initial_publication.revision, mapped.revision]
+    );
+    let unmap_stream = peer.subscribe();
     go.send(()).unwrap();
     assert_eq!(receive(), 3);
-    assert_eq!(observation.current(), Some(initial));
+    assert_eq!(observation.current(), Some(initial.clone()));
+    let pending_unmap = peer.service.geometry_snapshot().unwrap();
+    assert!(pending_unmap.ready.is_none());
+    assert!(pending_unmap.revision > mapped.revision);
+    let (unmapped_state, unmapped_events) = peer.read_state(unmap_stream);
+    assert_eq!(unmapped_state, old_state);
+    assert!(unmapped_events.is_empty());
+    let unmapped = peer.service.geometry_snapshot().unwrap();
+    assert!(unmapped.revision > pending_unmap.revision);
+    assert_eq!(unmapped.ready, Some(initial));
+    assert_eq!(
+        &*publish_events.borrow(),
+        &[
+            initial_publication.revision,
+            mapped.revision,
+            unmapped.revision
+        ]
+    );
+    assert!(!peer.prepare_state().0);
     go.send(()).unwrap();
     worker.join().unwrap();
 }

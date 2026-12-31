@@ -318,7 +318,7 @@ pub struct SurfaceHierarchy {
     pending_uploads: PendingSurfaceUploads,
     output_scale: OutputScale,
     output_views: Vec<OutputView>,
-    output_views_observers: Vec<Weak<OutputViewsObserver>>,
+    output_views_observers: Vec<(Weak<OutputViewsObserver>, bool)>,
     have_output_views: bool,
     unlit_views: Vec<String>,
     extra_visibility: Option<Rc<dyn Fn(&NodeRef, VisibilityUse) -> bool>>,
@@ -923,15 +923,30 @@ impl SurfaceHierarchy {
         self.output_scale
     }
     pub fn observe_output_views(&mut self, observer: &Rc<OutputViewsObserver>) {
+        self.observe_output_views_inner(observer, false);
+    }
+    /// A visibility/placement proof distinguishes unknown views from an
+    /// authoritative empty set. Opt in without changing existing observers'
+    /// behavior on a vector-equal initial publication.
+    pub(crate) fn observe_output_view_knowledge(&mut self, observer: &Rc<OutputViewsObserver>) {
+        self.observe_output_views_inner(observer, true);
+    }
+    fn observe_output_views_inner(
+        &mut self,
+        observer: &Rc<OutputViewsObserver>,
+        first_empty: bool,
+    ) {
         self.output_views_observers
-            .retain(|weak| weak.strong_count() != 0);
+            .retain(|(weak, _)| weak.strong_count() != 0);
         let weak = Rc::downgrade(observer);
-        if !self
+        if let Some((_, notify_empty)) = self
             .output_views_observers
-            .iter()
-            .any(|existing| existing.ptr_eq(&weak))
+            .iter_mut()
+            .find(|(existing, _)| existing.ptr_eq(&weak))
         {
-            self.output_views_observers.push(weak);
+            *notify_empty |= first_empty;
+        } else {
+            self.output_views_observers.push((weak, first_empty));
         }
     }
     pub fn output_views(&self) -> &[OutputView] {
@@ -957,18 +972,31 @@ impl SurfaceHierarchy {
         true
     }
     pub fn set_output_views(&mut self, views: Vec<OutputView>) -> bool {
+        let first_publication = !self.have_output_views;
         self.have_output_views = true;
-        if self.output_views == views {
+        let changed = self.output_views != views;
+        if !changed && !first_publication {
             return false;
         }
-        self.output_views = views;
+        if changed {
+            self.output_views = views;
+        }
+        // An explicitly published empty set is different from unknown views.
+        // Notify opted-in proof observers on this first proof even without
+        // a vector difference; legacy geometry/preview observers only see
+        // vector changes. Preserve geometry-change/repaint semantics.
         // Source emits outputViewsChanged before per-surface scale updates.
         self.output_views_observers
-            .retain(|weak| weak.strong_count() != 0);
-        for weak in self.output_views_observers.clone() {
-            if let Some(observer) = weak.upgrade() {
+            .retain(|(weak, _)| weak.strong_count() != 0);
+        for (weak, notify_empty) in self.output_views_observers.clone() {
+            if (changed || notify_empty)
+                && let Some(observer) = weak.upgrade()
+            {
                 observer(self);
             }
+        }
+        if !changed {
+            return false;
         }
         self.output_visibility_changed.emit(());
         self.refresh_output_scales();

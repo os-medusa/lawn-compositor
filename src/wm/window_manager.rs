@@ -45,7 +45,7 @@ use crate::{
 use lawn_toolkit::base::{
     event_loop::EventLoop,
     geometry::{Point, PointF, Rect, Size},
-    signal::Subscription,
+    signal::{Signal, Subscription},
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -165,6 +165,7 @@ pub struct WindowManager {
     window_outputs: RefCell<HashMap<u64, String>>,
     zones: RefCell<ExclusiveZones>,
     layer_zone_install: Cell<Option<LayerZoneInstallId>>,
+    layer_geometry_changed: Signal<()>,
     placement: Placement,
     remembered: RefCell<HashMap<(String, String), RememberedPlacement>>,
     shell_metadata: RefCell<HashMap<SurfaceId, ShellWindowMetadata>>,
@@ -232,6 +233,7 @@ impl WindowManager {
             window_outputs: RefCell::default(),
             zones: RefCell::default(),
             layer_zone_install: Cell::new(None),
+            layer_geometry_changed: Signal::default(),
             placement: Placement,
             remembered: RefCell::default(),
             shell_metadata: RefCell::default(),
@@ -541,6 +543,7 @@ impl WindowManager {
         self.display_manager
             .replace(manager.map_or_else(Weak::new, Rc::downgrade));
         self.previous_displays.borrow_mut().clear();
+        self.layer_geometry_changed.emit(());
         self.notify_outputs_changed(t);
         let Some(manager) = manager else {
             return;
@@ -936,6 +939,7 @@ impl WindowManager {
             .borrow_mut()
             .set(token, edge, thickness, output_name, yields)
         {
+            self.layer_geometry_changed.emit(());
             self.apply_exclusive_zones(t);
             if !output_name.is_empty() {
                 self.notify_work_area_changed(t);
@@ -950,7 +954,7 @@ impl WindowManager {
         t: &mut SurfaceHierarchy,
         zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
     ) {
-        self.set_layer_zone_views(t, zones.clone(), zones);
+        self.install_layer_zone_views(t, zones.clone(), zones, true);
     }
     /// The ordinary and overview reservations are published atomically.
     /// Changing only an overview declaration never resizes desktop clients.
@@ -959,6 +963,15 @@ impl WindowManager {
         t: &mut SurfaceHierarchy,
         zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
         overview: std::collections::BTreeMap<String, super::layer_shell::Margins>,
+    ) -> LayerZoneInstallId {
+        self.install_layer_zone_views(t, zones, overview, false)
+    }
+    fn install_layer_zone_views(
+        &self,
+        t: &mut SurfaceHierarchy,
+        zones: std::collections::BTreeMap<String, super::layer_shell::Margins>,
+        overview: std::collections::BTreeMap<String, super::layer_shell::Margins>,
+        independently_installed: bool,
     ) -> LayerZoneInstallId {
         let install = LayerZoneInstallId(self.layer_zone_install.get().map_or(1, |current| {
             current
@@ -976,6 +989,12 @@ impl WindowManager {
         // Record before notifying anyone. Reentrant installs must not return
         // the newer receipt as though it belonged to this outer aggregate.
         self.layer_zone_install.set(Some(install));
+        // The actual layer owner may renew its receipt without changing the
+        // ordinary layout. An independent equal install instead invalidates
+        // its prior settlement, even when other WM observers are silent.
+        if ordinary_changed || independently_installed {
+            self.layer_geometry_changed.emit(());
+        }
         if ordinary_changed {
             self.apply_exclusive_zones(t);
             if self.display_manager().is_some() {
@@ -989,6 +1008,9 @@ impl WindowManager {
     }
     pub(crate) fn layer_zone_install_id(&self) -> Option<LayerZoneInstallId> {
         self.layer_zone_install.get()
+    }
+    pub(crate) fn on_layer_geometry_changed(&self, changed: impl Fn(()) + 'static) -> Subscription {
+        self.layer_geometry_changed.connect(changed)
     }
     pub fn layer_base_work_area(&self, output: Rect) -> Rect {
         if let Some(logical) = self.logical_for_output(output) {
@@ -1012,6 +1034,7 @@ impl WindowManager {
     }
     pub fn clear_exclusive_zone(&self, t: &mut SurfaceHierarchy, token: u64) {
         if self.zones.borrow_mut().clear(token) {
+            self.layer_geometry_changed.emit(());
             self.apply_exclusive_zones(t);
             if self.display_manager().is_some() {
                 self.notify_work_area_changed(t);

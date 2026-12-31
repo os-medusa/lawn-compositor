@@ -146,6 +146,13 @@ impl NativeDisplayController {
             ..Default::default()
         }));
         publisher_context.policy = policy.clone();
+        // Advisory only: capture the existing weak layer observation before
+        // moving the publisher context. Failure does not gate native startup.
+        let geometry_observation = publisher_context
+            .server
+            .with_state(|state| state.layer_geometry_observation())
+            .ok()
+            .flatten();
         let publisher = NativeOutputPublisher::new(publisher_context);
         publisher.set_startup_cover(startup_cover, !login)?;
         let color_changed: Rc<Signal<()>> = Rc::new(Signal::default());
@@ -422,6 +429,9 @@ impl NativeDisplayController {
                     }
                 }),
             );
+            if let Some(source) = geometry_observation {
+                service.attach_geometry_observation(source);
+            }
             let color_notification = color_changed.connect({
                 let service = Rc::downgrade(&service);
                 let feedback = globals

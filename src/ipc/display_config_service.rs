@@ -9,19 +9,24 @@ use super::{
     display_dbus_types as wire,
     local_dispatch::{LocalEndpoint, LocalProxy},
 };
-use crate::display::{
-    display_configuration_controller::DisplayConfigurationController,
-    display_manager::DisplayManager,
-    display_types::*,
-    hdr_state::{HdrOutputState, HdrRequestResult},
-    native_display_delegate::PowerState,
+use crate::{
+    display::{
+        display_configuration_controller::DisplayConfigurationController,
+        display_manager::DisplayManager,
+        display_types::*,
+        hdr_state::{HdrOutputState, HdrRequestResult},
+        native_display_delegate::PowerState,
+    },
+    wayland::protocols::layer_shell::{
+        LayerGeometryObservation, LayerGeometrySample, SettledRestingGeometry,
+    },
 };
 use futures_lite::StreamExt;
 use lawn_toolkit::base::{
     dbus::{Connection, Match, MatchRule, Object},
     event_loop::EventLoop,
     json::Value,
-    signal::Subscription,
+    signal::{Signal, Subscription},
     uuid::Uuid,
 };
 use std::{
@@ -84,6 +89,46 @@ type Result<T> = std::result::Result<T, ServiceError>;
 pub type NightLightHandler = Rc<dyn Fn(f64, u32)>;
 pub type ReadHdr = Rc<dyn Fn(&DisplayId) -> HdrOutputState>;
 pub type WriteHdr = Rc<dyn Fn(&DisplayId, bool) -> HdrRequestResult>;
+
+/// Private publication state for advisory resting geometry, owned by the
+/// existing service. Never a second display manager or a configuration token.
+enum GeometryPhase {
+    Unavailable,
+    Pending,
+    Ready(SettledRestingGeometry),
+}
+struct GeometryPublication {
+    revision: u64,
+    phase: GeometryPhase,
+    source: Option<LayerGeometryObservation>,
+    subscription: Subscription,
+    prepare: Option<u64>,
+}
+impl Default for GeometryPublication {
+    fn default() -> Self {
+        Self {
+            revision: 1,
+            phase: GeometryPhase::Unavailable,
+            source: None,
+            subscription: Subscription::default(),
+            prepare: None,
+        }
+    }
+}
+impl GeometryPublication {
+    fn advance_revision(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("geometry revision exhaustion");
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GeometrySnapshot {
+    pub revision: u64,
+    pub ready: Option<SettledRestingGeometry>,
+}
+
 pub struct DisplayConfigService {
     manager: Rc<DisplayManager>,
     controller: Rc<DisplayConfigurationController>,
@@ -97,6 +142,11 @@ pub struct DisplayConfigService {
     night_light: RefCell<Option<NightLightHandler>>,
     read_hdr: RefCell<Option<ReadHdr>>,
     write_hdr: RefCell<Option<WriteHdr>>,
+    geometry: RefCell<GeometryPublication>,
+    geometry_loop: Weak<EventLoop>,
+    geometry_published: Signal<u64>,
+    #[cfg(test)]
+    geometry_prepare_calls: std::cell::Cell<usize>,
 }
 fn unavailable_hdr() -> HdrOutputState {
     HdrOutputState {
@@ -134,6 +184,18 @@ impl DisplayConfigService {
                         this.emit("StateChanged", &(generation, revision));
                     }
                 });
+            // Every accepted native install has a real uncertain publication
+            // interval, even if its final geometry is byte-identical; withdraw
+            // that observation conservatively. Direct record_hdr_preference
+            // only emits displays_changed and changes correlation, not the
+            // resting geometry epoch. Do not infer this for a whole modeset
+            // or an HDR operation that actually installs configuration.
+            let w = weak.clone();
+            let geometry_dirty = manager.display_change_started.connect(move |_| {
+                if let Some(this) = w.upgrade() {
+                    this.invalidate_geometry();
+                }
+            });
             let w = weak.clone();
             let preview = controller
                 .preview_changed
@@ -165,16 +227,147 @@ impl DisplayConfigService {
                 service_name: RefCell::default(),
                 object: RefCell::default(),
                 owner_changes: RefCell::default(),
-                _subscriptions: vec![changed, preview, operation],
+                _subscriptions: vec![changed, preview, operation, geometry_dirty],
                 night_light: RefCell::default(),
                 read_hdr: RefCell::default(),
                 write_hdr: RefCell::default(),
+                geometry: RefCell::default(),
+                geometry_loop: Rc::downgrade(ev),
+                geometry_published: Signal::default(),
+                #[cfg(test)]
+                geometry_prepare_calls: std::cell::Cell::new(0),
             }
         });
         this.endpoint
             .replace(Some(LocalEndpoint::register(&this, ev)));
         this
     }
+    /// Native wiring attaches the one existing layer registry, outside the
+    /// Wayland server's state borrow. Missing/lost owner stays unavailable.
+    pub(crate) fn attach_geometry_observation(self: &Rc<Self>, source: LayerGeometryObservation) {
+        if self.geometry.borrow().source.is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let Some(subscription) = source.on_invalidated(move |_| {
+            if let Some(service) = weak.upgrade() {
+                service.invalidate_geometry();
+            }
+        }) else {
+            return;
+        };
+        {
+            let mut geometry = self.geometry.borrow_mut();
+            geometry.source = Some(source);
+            geometry.subscription = subscription;
+        }
+        self.invalidate_geometry();
+    }
+
+    fn invalidate_geometry(self: &Rc<Self>) {
+        let Some(ev) = self.geometry_loop.upgrade() else {
+            return;
+        };
+        {
+            let mut geometry = self.geometry.borrow_mut();
+            if geometry.source.is_none() || matches!(geometry.phase, GeometryPhase::Pending) {
+                return;
+            }
+            geometry.advance_revision();
+            geometry.phase = GeometryPhase::Pending;
+            // A real source transition invalidates even an ABA that settles
+            // to byte-identical geometry. Coalesce the entire pending burst.
+            let weak = Rc::downgrade(self);
+            geometry.prepare = Some(ev.add_prepare_hook(move |event_loop| {
+                if let Some(service) = weak.upgrade() {
+                    service.prepare_geometry(event_loop);
+                }
+            }));
+        }
+        // Wake once, not on every source event. A nested dispatch may still
+        // be busy; its outer normal prepare runs the retained one-shot hook.
+        ev.post(|_| {});
+    }
+
+    fn prepare_geometry(&self, ev: &EventLoop) {
+        #[cfg(test)]
+        self.geometry_prepare_calls
+            .set(self.geometry_prepare_calls.get() + 1);
+        let (source, revision) = {
+            let geometry = self.geometry.borrow();
+            if !matches!(geometry.phase, GeometryPhase::Pending) {
+                return;
+            }
+            (geometry.source.clone(), geometry.revision)
+        };
+        // Sampling is pure. Neither Busy nor true lack of proof is permission
+        // to reflow. Busy retains the hook without a new post or timer.
+        let phase = match source.map_or(LayerGeometrySample::Unavailable, |source| {
+            source.sample_for(&self.manager)
+        }) {
+            LayerGeometrySample::Busy => return,
+            LayerGeometrySample::Unavailable => GeometryPhase::Unavailable,
+            LayerGeometrySample::Ready(value) => GeometryPhase::Ready(value),
+        };
+        let (hook, published_revision) = {
+            let mut geometry = self.geometry.borrow_mut();
+            if geometry.revision != revision || !matches!(geometry.phase, GeometryPhase::Pending) {
+                return;
+            }
+            geometry.advance_revision();
+            geometry.phase = phase;
+            (geometry.prepare.take(), geometry.revision)
+        };
+        if let Some(hook) = hook {
+            ev.remove_prepare_hook(hook);
+        }
+        // Not a legacy StateChanged, nor a wire event in this internal slice.
+        // Run after the cache/guard update, never from a borrowed reflow.
+        self.geometry_published.emit(published_revision);
+    }
+
+    /// The caller receives current correlation metadata only while the exact
+    /// published rows and owner are still proven. Pending is explicitly
+    /// unavailable at its own revision. A transient mismatch at a Ready
+    /// revision is a read failure, not a contradictory revisioned snapshot.
+    /// No reflow, deferred drain, extra eventfd wake or publication on read.
+    pub(crate) fn geometry_snapshot(&self) -> Result<GeometrySnapshot> {
+        let geometry = self.geometry.borrow();
+        let ready = match &geometry.phase {
+            GeometryPhase::Pending => None,
+            GeometryPhase::Unavailable => {
+                if geometry.source.as_ref().is_some_and(|source| {
+                    matches!(
+                        source.sample_for(&self.manager),
+                        LayerGeometrySample::Ready(_)
+                    )
+                }) {
+                    return Err(ServiceError::unavailable());
+                }
+                None
+            }
+            GeometryPhase::Ready(published) => {
+                let Some(source) = geometry.source.as_ref() else {
+                    return Err(ServiceError::unavailable());
+                };
+                match source.sample_for(&self.manager) {
+                    LayerGeometrySample::Ready(current) if published.same_geometry(&current) => {
+                        Some(current)
+                    }
+                    _ => return Err(ServiceError::unavailable()),
+                }
+            }
+        };
+        Ok(GeometrySnapshot {
+            revision: geometry.revision,
+            ready,
+        })
+    }
+
+    pub(crate) fn on_geometry_published(&self, callback: impl Fn(u64) + 'static) -> Subscription {
+        self.geometry_published.connect(callback)
+    }
+
     pub fn register_service(&self, connection: Connection, service_name: &str) -> bool {
         self.register_service_inner(connection, service_name, "org.freedesktop.DBus")
     }
@@ -538,6 +731,11 @@ impl DisplayConfigService {
 }
 impl Drop for DisplayConfigService {
     fn drop(&mut self) {
+        let geometry = self.geometry.get_mut();
+        geometry.subscription.reset();
+        if let (Some(ev), Some(hook)) = (self.geometry_loop.upgrade(), geometry.prepare.take()) {
+            ev.remove_prepare_hook(hook);
+        }
         self.owner_changes.get_mut().reset();
         self.endpoint.get_mut().take();
         if let Some(connection) = self.connection.get_mut().take() {
@@ -905,4 +1103,4 @@ impl WireService {
 
 #[cfg(test)]
 #[path = "display_config_service_tests.rs"]
-mod tests;
+pub(crate) mod tests;

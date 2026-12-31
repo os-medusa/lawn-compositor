@@ -269,6 +269,16 @@ impl SurfaceDispatcher {
     pub(crate) fn observation_idle(&self) -> bool {
         self.can_mutate_now() && self.0.deferred.borrow().is_empty()
     }
+    /// Observation must not drain edits or post work as try_read does.
+    /// Refuse even another reader: only the unborrowed, settled source is
+    /// eligible for an advisory geometry snapshot.
+    pub(crate) fn try_observe<T>(&self, read: impl FnOnce(&SurfaceHierarchy) -> T) -> Option<T> {
+        if !self.0.deferred.borrow().is_empty() {
+            return None;
+        }
+        let tree = self.0.tree.try_borrow_mut().ok()?;
+        Some(read(&tree))
+    }
     /// Destruction cannot be lost just because shutdown occurs during a
     /// nested scene callback. Keep the cleanup on this same dispatcher and
     /// drain immediately once its outer operation releases the tree.
