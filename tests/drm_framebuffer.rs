@@ -7793,18 +7793,30 @@ fn source_output_prepare_renders_real_shm_pixels_and_native_frame_feedback() {
     f.flip(2, 2);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneDrawFixtureMode {
+    Precommitted,
+    Producer,
+    EmptyCommits,
+}
+
 #[test]
 fn source_scene_draw_host_renders_native_frame_and_presented_feedback() {
-    source_scene_draw_host_fixture(false);
+    source_scene_draw_host_fixture(SceneDrawFixtureMode::Precommitted);
 }
 
 #[test]
 fn source_scene_draw_host_produces_content_before_upload_and_submit() {
-    source_scene_draw_host_fixture(true);
+    source_scene_draw_host_fixture(SceneDrawFixtureMode::Producer);
+}
+
+#[test]
+fn source_scene_draw_host_empty_commits_do_not_schedule_output_work() {
+    source_scene_draw_host_fixture(SceneDrawFixtureMode::EmptyCommits);
 }
 
 #[allow(unsafe_code)]
-fn source_scene_draw_host_fixture(produce_first: bool) {
+fn source_scene_draw_host_fixture(mode: SceneDrawFixtureMode) {
     use glow::HasContext;
     use lawn_compositor::{
         backend::drm::{
@@ -7835,6 +7847,7 @@ fn source_scene_draw_host_fixture(produce_first: bool) {
     };
     use lawn_toolkit::base::geometry::Point;
     use std::io::Write;
+    let produce_first = mode == SceneDrawFixtureMode::Producer;
     struct Storage;
     impl CompositedFrameStorage for Storage {}
     struct PbufferTarget {
@@ -8047,6 +8060,114 @@ fn source_scene_draw_host_fixture(produce_first: bool) {
     // The content producer's commit legitimately requests another repaint.
     // Its first prepared frame already proved native upload and presentation.
     // The independent precommitted case below checks unchanged-frame tinting.
+    if mode == SceneDrawFixtureMode::EmptyCommits {
+        // Establish actual client damage and retire its exact native
+        // frame. No manual scheduler request: the source binding should
+        // become idle after the real 1×1 commit and its flip receipt.
+        let first = Rect::new(1, 1, 1, 1);
+        compositor
+            .mutate(|tree| {
+                let s = tree.surface_mut(id).unwrap();
+                s.attach(Some(&buffer), Point::default());
+                s.damage_buffer(first);
+                tree.commit(id);
+            })
+            .unwrap();
+        f.drive_to_commit(2);
+        f.raw_flip(commits(&f.device)[1].2, 2);
+        f.main.event_loop().dispatch().unwrap();
+        assert!(f.runtime.wakeup_armed().is_none());
+        assert!(f.runtime.timeout_armed().is_none());
+        let read = || {
+            f.runtime
+                .inspect(|d| (d.statistics(), d.scheduler().stats().requests))
+                .unwrap()
+        };
+        let before = read();
+        let frames = captured.borrow().len();
+        let rendered = produced.get();
+        let started = timestamps.borrow().len();
+        let committed = commits(&f.device).len();
+        let repaints = Rc::new(Cell::new(0));
+        let _repaint = compositor.read(|tree| {
+            let repaints = repaints.clone();
+            tree.repaint_needed
+                .connect(move |_| repaints.set(repaints.get() + 1))
+        });
+        let revision = compositor.read(|tree| {
+            assert!(tree.effectively_visible(id));
+            assert_eq!(
+                tree.surface(id).unwrap().current_commit_damage(),
+                &lawn_toolkit::base::region::Region::from(first)
+            );
+            assert!(buffer.buffer().is_released());
+            tree.surface_node(id)
+                .unwrap()
+                .with(|n| n.content_revision())
+                .unwrap()
+        });
+        // Every empty CU gets its own real event-loop turn, so batching
+        // cannot disguise 120 redundant demand probes.
+        for _ in 0..120 {
+            compositor
+                .mutate(|tree| {
+                    tree.commit(id);
+                    assert!(tree.surface(id).unwrap().current_commit_damage().is_empty());
+                    assert_eq!(
+                        tree.surface_node(id)
+                            .unwrap()
+                            .with(|n| n.content_revision()),
+                        Some(revision)
+                    );
+                })
+                .unwrap();
+            f.main.event_loop().dispatch().unwrap();
+            assert!(f.runtime.wakeup_armed().is_none());
+            assert!(f.runtime.timeout_armed().is_none());
+        }
+        let after = read();
+        let empty_repaints = repaints.get();
+        assert_eq!(after.0.frame_plans, before.0.frame_plans);
+        assert_eq!(after.0.renders, before.0.renders);
+        assert_eq!(after.0.kms_commits, before.0.kms_commits);
+        assert_eq!(after.0.unique_completions, before.0.unique_completions);
+        assert_eq!(after.1, before.1);
+        assert_eq!(captured.borrow().len(), frames);
+        assert_eq!(produced.get(), rendered);
+        assert_eq!(timestamps.borrow().len(), started);
+        assert_eq!(commits(&f.device).len(), committed);
+
+        // A nonempty commit must remain a true positive on this same
+        // binding: no manual scheduler request after client damage.
+        let next = Rect::new(2, 2, 3, 3);
+        compositor
+            .mutate(|tree| {
+                let s = tree.surface_mut(id).unwrap();
+                s.attach(Some(&buffer), Point::default());
+                s.damage_buffer(next);
+                tree.commit(id);
+            })
+            .unwrap();
+        f.drive_to_commit(committed + 1);
+        f.raw_flip(commits(&f.device)[committed].2, (committed + 1) as u32);
+        assert_eq!(captured.borrow().len(), frames + 1);
+        assert_eq!(commits(&f.device).len(), committed + 1);
+        assert!(buffer.buffer().is_released());
+        assert!(read().0.demand_probes > after.0.demand_probes);
+
+        // Repaint hints can also feed scene/role synchronization. They
+        // are not frame-clock requests. Observe that raw CPU work without
+        // prescribing its count; every output demand probe during this
+        // interval must be suppressed, with the hard no-render/no-flip
+        // invariants above. Fewer or zero hints are also valid.
+        let probes = after.0.demand_probes - before.0.demand_probes;
+        let suppressed = after.0.demand_suppressed - before.0.demand_suppressed;
+        eprintln!(
+            "empty commits: repaint_hints={empty_repaints} demand_probes={probes} suppressed_probes={suppressed}"
+        );
+        assert_eq!(probes, suppressed);
+        return;
+    }
     if produce_first {
         return;
     }

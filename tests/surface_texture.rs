@@ -154,6 +154,110 @@ fn native_shm_bytes_create_then_partial_update_and_release() {
 }
 
 #[test]
+fn empty_commits_do_not_republish_pending_upload_damage() {
+    // A real SHM copy remains pending while commits continue. A fresh
+    // scene mutation must not be derived from that cumulative upload debt.
+    for synchronized in [false, true] {
+        let scene = Scene::default();
+        scene.set_size(Size::new(64, 64));
+        let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
+        let parent = tree.create_surface();
+        let id = if synchronized {
+            let child = tree.create_surface();
+            tree.create_subsurface(child, parent).unwrap();
+            child
+        } else {
+            parent
+        };
+        let size = Size::new(32, 32);
+        let (first, _) = buffer(size, 0x21);
+        let (parent_buffer, _) = buffer(size, 0x10);
+        let mut renderer = UploadRecorder::default();
+        let commit = |tree: &mut SurfaceHierarchy| {
+            tree.commit(id);
+            if synchronized {
+                tree.commit(parent);
+            }
+        };
+        tree.surface_mut(id)
+            .unwrap()
+            .attach(Some(&first), Point::default());
+        if synchronized {
+            tree.surface_mut(parent)
+                .unwrap()
+                .attach(Some(&parent_buffer), Point::default());
+        }
+        commit(&mut tree);
+        tree.update_surface_textures(&mut renderer, None);
+        assert!(first.buffer().is_released());
+        let creates = renderer.creates.len();
+        let node = tree.surface_node(id).unwrap();
+        let revision = node.with(|n| n.content_revision()).unwrap();
+        let (second, _) = buffer(size, 0x42);
+        let a = Rect::new(2, 3, 1, 1);
+        let surface = tree.surface_mut(id).unwrap();
+        surface.attach(Some(&second), Point::default());
+        surface.damage_buffer(a);
+        commit(&mut tree);
+        assert_eq!(
+            tree.surface(id).unwrap().current_commit_damage(),
+            &Region::from(a)
+        );
+        assert_eq!(
+            node.with(|n| n.damage_since(revision)).unwrap(),
+            Region::from(a)
+        );
+        let after_a = node.with(|n| n.content_revision()).unwrap();
+        assert_ne!(after_a, revision);
+        assert!(!second.buffer().is_released());
+        let pending = tree.texture_upload_work();
+        assert_eq!(pending.pending, 1);
+        assert!(renderer.updates.is_empty());
+
+        // More than the retained 32-entry node history: old damage must
+        // neither advance the revision nor fall back to the whole surface.
+        for _ in 0..120 {
+            commit(&mut tree);
+            assert!(tree.surface(id).unwrap().current_commit_damage().is_empty());
+            assert_eq!(node.with(|n| n.content_revision()), Some(after_a));
+            assert_eq!(tree.texture_upload_work(), pending);
+            assert!(!second.buffer().is_released());
+        }
+        assert_eq!(
+            node.with(|n| n.damage_since(revision)).unwrap(),
+            Region::from(a)
+        );
+
+        let (third, _) = buffer(size, 0x63);
+        let b = Rect::new(17, 19, 3, 4);
+        let surface = tree.surface_mut(id).unwrap();
+        surface.attach(Some(&third), Point::default());
+        surface.damage_buffer(b);
+        commit(&mut tree);
+        assert_eq!(
+            tree.surface(id).unwrap().current_commit_damage(),
+            &Region::from(b)
+        );
+        assert_eq!(
+            node.with(|n| n.damage_since(after_a)).unwrap(),
+            Region::from(b)
+        );
+        assert!(second.buffer().is_released());
+        assert!(!third.buffer().is_released());
+        assert_eq!(tree.texture_upload_work().pending, 1);
+        tree.update_surface_textures(&mut renderer, None);
+        assert_eq!(renderer.creates.len(), creates);
+        assert_eq!(
+            renderer.updates,
+            [(Region::from(a).united(&Region::from(b)), 0x63)]
+        );
+        assert!(third.buffer().is_released());
+        assert_eq!(tree.texture_upload_work().pending, 0);
+        assert!(tree.surface(id).unwrap().damage_region().is_empty());
+    }
+}
+
+#[test]
 fn creation_failure_releases_then_recovers_and_update_failure_recreates() {
     let scene = Scene::default();
     let mut tree = SurfaceHierarchy::with_surface_container(scene.root());
