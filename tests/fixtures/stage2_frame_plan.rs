@@ -1141,3 +1141,6 @@ fn native_session_drag_snapshots_follow_the_output_clock() {
     drop(shell);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "stage2_workspace_reveal.rs"]
+mod workspace_reveal;
