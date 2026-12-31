@@ -10,7 +10,9 @@ use crate::{
         },
         drm_framebuffer::DrmFramebufferImporter,
         drm_output_discovery::NativeOutputConfig,
-        drm_output_frames::{DrawRequest, DrmOutputFrames, OutputDrawHost, PreparedFrame},
+        drm_output_frames::{
+            ConfigurationReservation, DrawRequest, DrmOutputFrames, OutputDrawHost, PreparedFrame,
+        },
         drm_output_runtime::DrmOutputRuntime,
         drm_plane::DrmPlane,
         drm_properties::DrmPropertyMap,
@@ -26,7 +28,10 @@ use crate::{
         native_scene_output::SceneOutputBinding,
         output_frame_binding::{FrameTokens, OutputFrameBinding},
     },
-    render::output_scheduler::{Reason, monotonic_now},
+    render::{
+        dmabuf::{DmaBufAttributes, DmaBufPlane},
+        output_scheduler::{Reason, monotonic_now},
+    },
     scene::scene::Scene,
 };
 use lawn_toolkit::base::geometry::{Rect, Size};
@@ -42,25 +47,48 @@ const CRTC: u32 = 5;
 const CONNECTOR: u32 = 6;
 const PLANE: u32 = 10;
 type Log = Rc<RefCell<Vec<(usize, u64, bool)>>>;
+#[derive(Debug, PartialEq, Eq)]
+enum FileOp {
+    CreateBlob(Option<u32>),
+    DestroyBlob(u32),
+    AddFb,
+    RemoveFb(u32),
+    Test,
+}
+
 struct Device {
     index: usize,
     log: Log,
     reject: Cell<bool>,
+    next_blob: Cell<Option<u32>>,
+    ops: RefCell<Vec<FileOp>>,
 }
 impl DrmFramebufferDevice for Device {
     fn prime_fd_to_handle(&self, _: BorrowedFd<'_>) -> Option<u32> {
-        None
+        Some(9)
     }
     fn close_handle(&self, _: u32) -> bool {
         true
     }
-    fn add_framebuffer(&self, _: &FramebufferParams) -> Option<u32> {
-        None
+    fn create_property_blob(&self, _: &mut [u8]) -> Option<u32> {
+        let id = self.next_blob.get();
+        self.ops.borrow_mut().push(FileOp::CreateBlob(id));
+        self.next_blob.set(id.map(|id| id + 1));
+        id
     }
-    fn remove_framebuffer(&self, _: u32) -> bool {
+    fn destroy_property_blob(&self, id: u32) {
+        self.ops.borrow_mut().push(FileOp::DestroyBlob(id));
+    }
+    fn add_framebuffer(&self, _: &FramebufferParams) -> Option<u32> {
+        self.ops.borrow_mut().push(FileOp::AddFb);
+        Some(11)
+    }
+    fn remove_framebuffer(&self, id: u32) -> bool {
+        self.ops.borrow_mut().push(FileOp::RemoveFb(id));
         true
     }
     fn test_atomic(&self, _: AtomicTestRequest<'_>) -> bool {
+        self.ops.borrow_mut().push(FileOp::Test);
         true
     }
     fn commit_atomic(&self, request: AtomicCommitRequest<'_>) -> Option<AtomicCommitReceipt> {
@@ -160,6 +188,8 @@ impl Card {
                 index,
                 log,
                 reject: Cell::new(false),
+                next_blob: Cell::new(Some(101)),
+                ops: RefCell::default(),
             }),
             source,
         }
@@ -514,4 +544,103 @@ fn already_removed_device_is_not_issued_again_by_surviving_stage() {
     assert_eq!(retired.replacement.len(), 1);
     assert!(Rc::ptr_eq(&retired.replacement[0], &p.replacement[0]));
     assert_eq!(&p.log.borrow()[before..], &[(0, 0, true)]);
+}
+
+fn reserve(
+    head: &NativeBoundHead,
+    enabled: bool,
+    blanked: bool,
+) -> Option<ConfigurationReservation> {
+    let mode = head.config.borrow().mode;
+    head.output
+        .runtime
+        .inspect(|d| d.reserve_configuration(mode, enabled, blanked, 100, None))
+        .unwrap()
+}
+
+#[test]
+fn configuration_framebuffer_belongs_to_reserved_file_not_installed_namesake() {
+    use FileOp::*;
+    let mut p = Pair::new();
+    let new = Card::new(0, Default::default());
+    p.replacement[0] = Rc::new(new.head(Default::default()));
+    let staged = p.stage(|_| false).unwrap();
+    let old = &staged.old[0];
+    let candidate = &staged.replacement[0];
+    let old_device = &p.cards[0].device;
+    assert!(!Rc::ptr_eq(old_device, &new.device));
+    assert!(!Rc::ptr_eq(&p.cards[0].source, &new.source));
+    assert_eq!(old.config.borrow().name, candidate.config.borrow().name);
+    assert_eq!(
+        ReprobeRoute::from_config(&old.device.path, &old.config.borrow()),
+        ReprobeRoute::from_config(&candidate.device.path, &candidate.config.borrow())
+    );
+    let old_commits = p.log.borrow().clone();
+    old_device.ops.borrow_mut().clear(); // Bootstrap has already confirmed frame 1.
+    let old_guard = old.output.runtime.configuration_guard().unwrap();
+    let new_guard = candidate.output.runtime.configuration_guard().unwrap();
+    let original = reserve(old, true, false).unwrap();
+    let replacement = reserve(candidate, true, false).unwrap();
+    let importer = replacement.framebuffer_importer().unwrap();
+    assert_ne!(
+        importer.device_id(),
+        original.framebuffer_importer().unwrap().device_id()
+    );
+    // Synthetic PRIME imports at the DRM boundary, not real GBM allocation.
+    let fb = importer
+        .from_dma_buf(&DmaBufAttributes::new(
+            SIZE,
+            FORMAT,
+            0,
+            false,
+            vec![DmaBufPlane {
+                fd: new.writer.try_clone().unwrap().into(),
+                offset: 0,
+                stride: 4 * SIZE.width as u32,
+            }],
+        ))
+        .unwrap();
+    assert_eq!(fb.info().id, 11);
+    drop(fb);
+    drop(replacement);
+    drop(new_guard);
+    assert_eq!(
+        *new.device.ops.borrow(),
+        [CreateBlob(Some(101)), AddFb, RemoveFb(11), DestroyBlob(101)]
+    );
+    assert_eq!(*old_device.ops.borrow(), [CreateBlob(Some(101))]);
+    p.assert_retained(0, old);
+    drop(original);
+    drop(old_guard);
+    drop(staged);
+    assert_eq!(
+        *old_device.ops.borrow(),
+        [CreateBlob(Some(101)), DestroyBlob(101)]
+    );
+    assert_eq!(*p.log.borrow(), old_commits);
+    assert!(new.device.log.borrow().is_empty());
+    p.assert_retained(0, &p.old.heads()[0]);
+}
+
+#[test]
+fn configuration_framebuffer_only_for_successfully_reserved_enabled_modes() {
+    use FileOp::*;
+    let card = Card::new(0, Default::default());
+    let head = card.head(Default::default());
+    let guard = head.output.runtime.configuration_guard().unwrap();
+    let disabled = reserve(&head, false, false).unwrap();
+    assert!(disabled.framebuffer_importer().is_none());
+    drop(disabled);
+    assert!(card.device.ops.borrow().is_empty());
+    let blanked = reserve(&head, true, true).unwrap();
+    assert!(blanked.framebuffer_importer().is_some());
+    drop(blanked);
+    card.device.next_blob.set(None);
+    assert!(reserve(&head, true, false).is_none());
+    drop(guard);
+    assert_eq!(
+        *card.device.ops.borrow(),
+        [CreateBlob(Some(101)), DestroyBlob(101), CreateBlob(None)]
+    );
+    assert!(card.device.log.borrow().is_empty());
 }

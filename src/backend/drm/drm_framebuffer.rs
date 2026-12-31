@@ -146,6 +146,9 @@ pub(super) struct PropertyBlob {
     owner: Rc<Importer>,
 }
 impl PropertyBlob {
+    pub(super) fn framebuffer_importer(&self) -> DrmFramebufferImporter {
+        DrmFramebufferImporter(self.owner.clone())
+    }
     pub fn id(&self) -> u32 {
         self.id
     }

@@ -8,7 +8,7 @@
 use super::{
     composited_buffer::CompositedBuffer,
     drm_cursor::DrmCursor,
-    drm_framebuffer::PropertyBlob,
+    drm_framebuffer::{DrmFramebufferImporter, PropertyBlob},
     drm_output_configuration::{ConfigurationRoute, PreparedOutputRequest},
     drm_properties::make_hdr10_metadata,
     frame_plan::{FrameDemand, FramePlan, PresentRoute},
@@ -200,6 +200,15 @@ pub struct ConfigurationReservation {
     reference_white: i32,
     hdr_peak: Option<u16>,
     mode_blob: Option<PropertyBlob>,
+}
+impl ConfigurationReservation {
+    /// Register the candidate on the same DRM file that owns its mode blob.
+    /// A reopened device can reuse both the path and all numeric KMS IDs.
+    pub(crate) fn framebuffer_importer(&self) -> Option<DrmFramebufferImporter> {
+        self.mode_blob
+            .as_ref()
+            .map(PropertyBlob::framebuffer_importer)
+    }
 }
 pub struct PreparedDriverConfiguration {
     reservation: ConfigurationReservation,

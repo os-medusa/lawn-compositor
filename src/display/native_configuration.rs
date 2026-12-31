@@ -132,10 +132,8 @@ impl NativeBackendSession {
                 park,
             });
         }
-        let secondary = self.backend.secondary_devices();
-        let device = std::iter::once(&self.backend.primary)
-            .chain(secondary.iter().map(Rc::as_ref))
-            .find(|device| device.path.to_string_lossy() == head.device.path)
+        let importer = reservation
+            .framebuffer_importer()
             .ok_or(PreparationFailed)?;
         let mut config = head.config.borrow().clone();
         config.mode = change.mode;
@@ -174,7 +172,7 @@ impl NativeBackendSession {
             };
             let mut target = GbmCompositedTarget::new(
                 Rc::new(RefCell::new(target)),
-                device.importer.clone(),
+                importer.clone(),
                 config.primary_plane_id,
             );
             let old_hdr = runtime
