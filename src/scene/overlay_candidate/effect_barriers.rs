@@ -47,10 +47,6 @@ impl EffectPlan {
         }
     }
 
-    pub(super) fn skips_output(&self, node: &NodeView) -> bool {
-        node.skips_output_for_clip(self.viewport)
-    }
-
     pub(super) fn off_output_animation_leaf(&self, node: &NodeView, bounds: Rect) -> bool {
         // is_window_animation is an explicit WindowAnimation role contract:
         // its leaf has no live client backdrop effects; its Launchpad underlay

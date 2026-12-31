@@ -43,6 +43,15 @@ impl DamageId {
     }
 }
 
+/// A rejected output never visits the subtree. A shader clip draws the
+/// subtree and attenuates fragments; its logical edges are not scissors.
+#[derive(Clone, Copy)]
+pub(super) enum OutputClip {
+    Rejected,
+    Unclipped,
+    Shader(Rect),
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Content {
     #[default]
@@ -758,22 +767,18 @@ impl NodeView {
                 }))
     }
     pub fn render(&self, renderer: &mut dyn Renderer) {
-        if let Some(clip) = self.overview_clip() {
-            let viewport = renderer.state().output_context().logical_viewport;
-            if Self::clip_rejects_output(clip, viewport) {
-                return;
-            }
-            if viewport.is_empty() || !clip.contains_rect(viewport) {
+        match self.clip_for_output(|| renderer.state().output_context().logical_viewport) {
+            OutputClip::Rejected => (),
+            OutputClip::Unclipped => self.virtual_behavior().render(self, renderer),
+            OutputClip::Shader(clip) => {
                 renderer.push_rounded_clip(crate::render::rounded_shape::RoundedShape {
                     bounds: lawn_toolkit::base::geometry::RectF::from(clip),
                     ..Default::default()
                 });
                 self.virtual_behavior().render(self, renderer);
                 renderer.pop_rounded_clip();
-                return;
             }
         }
-        self.virtual_behavior().render(self, renderer);
     }
 
     /// Source Node::renderSubtree: draw backdrop, children below, the body,
@@ -889,18 +894,27 @@ impl NodeView {
         let state = self.inner.borrow();
         state.event_targeting_blocked || state.overview_input_blocked
     }
-    /// Bound scene-space writes by an actual inherited clip, not the
-    /// parent's body geometry. This intersection is not an opacity proof.
+    /// Logical clipping only. Not a physical write or opacity proof at
+    /// fractionally placed antialiased edges.
     pub(super) fn clipped_area(&self, inherited: Rect) -> Rect {
         self.overview_clip()
             .map_or(inherited, |clip| inherited.intersected(clip))
     }
-    fn clip_rejects_output(clip: Rect, viewport: Rect) -> bool {
-        !viewport.is_empty() && !clip.intersects(viewport)
+    pub(super) fn clip_for_output(&self, viewport: impl FnOnce() -> Rect) -> OutputClip {
+        let Some(clip) = self.overview_clip() else {
+            return OutputClip::Unclipped;
+        };
+        let viewport = viewport();
+        if !viewport.is_empty() && !clip.intersects(viewport) {
+            OutputClip::Rejected
+        } else if viewport.is_empty() || !clip.contains_rect(viewport) {
+            OutputClip::Shader(clip)
+        } else {
+            OutputClip::Unclipped
+        }
     }
     pub(super) fn skips_output_for_clip(&self, viewport: Rect) -> bool {
-        self.overview_clip()
-            .is_some_and(|clip| Self::clip_rejects_output(clip, viewport))
+        matches!(self.clip_for_output(|| viewport), OutputClip::Rejected)
     }
     pub(crate) fn overview_clip(&self) -> Option<Rect> {
         self.inner.borrow().overview_clip
