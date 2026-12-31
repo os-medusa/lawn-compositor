@@ -3,9 +3,11 @@ use lawn_compositor::{
     display::{
         callback_native_display_delegate::CallbackNativeDisplayDelegate,
         display_configuration_controller::DisplayConfigurationController,
-        display_manager::DisplayManager, display_preferences::DisplayPreferences,
-        display_topology_coordinator::DisplayTopologyCoordinator, display_types::*,
-        native_display_delegate::PowerState,
+        display_manager::DisplayManager,
+        display_preferences::DisplayPreferences,
+        display_topology_coordinator::DisplayTopologyCoordinator,
+        display_types::*,
+        native_display_delegate::{ConfigureMode, NativeDisplayDelegate, PowerState},
     },
 };
 use lawn_toolkit::base::{
@@ -16,7 +18,7 @@ use std::{
     cell::{Cell, RefCell},
     fs,
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -70,6 +72,7 @@ struct Fixture {
     hardware: HardwareSnapshot,
     manager: Rc<DisplayManager>,
     native: Rc<CallbackNativeDisplayDelegate>,
+    configured: Rc<RefCell<Vec<(u64, ConfigureMode)>>>,
     controller: Rc<DisplayConfigurationController>,
 }
 impl Fixture {
@@ -101,12 +104,19 @@ impl Fixture {
             },
             None
         ));
+        let configured = Rc::new(RefCell::new(Vec::new()));
+        let calls = configured.clone();
         let native = CallbackNativeDisplayDelegate::new(
             main.event_loop(),
             hardware.clone(),
-            Some(Rc::new(|_, _| ConfigurationResult {
-                succeeded: true,
-                ..Default::default()
+            Some(Rc::new(move |request, mode| {
+                calls
+                    .borrow_mut()
+                    .push((request.base.topology_generation, mode));
+                ConfigurationResult {
+                    succeeded: true,
+                    ..Default::default()
+                }
             })),
             Some(Rc::new(|_, _| ConfigurationResult {
                 succeeded: true,
@@ -125,6 +135,7 @@ impl Fixture {
             hardware,
             manager,
             native,
+            configured,
             controller,
         }
     }
@@ -325,4 +336,257 @@ fn source_hotplug_insertion_reorder_preserves_ids_and_rejects_concurrent_power()
     for name in ["a", "b", "injected-third"] {
         assert!(f.manager.display(&id(name)).is_some());
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvalidateDuring {
+    Probe,
+    Hardware,
+    DelegateSnapshot,
+    EmptyBaseline,
+    Applied,
+}
+
+// Use actual manager/delegate callbacks: a new invalidation is not a request to
+// undo a published hardware receipt, but an old plan must not be issued as new.
+fn invalidation_scenario(point: InvalidateDuring, unplug: bool) {
+    use ConfigureMode::{Commit, TestOnly};
+    let f = Fixture::new();
+    let hook = Rc::new(RefCell::new(Weak::<DisplayTopologyCoordinator>::new()));
+    let probes = Rc::new(Cell::new(0));
+    let coordinator = f.coordinator(Rc::new({
+        let hook = hook.clone();
+        let probes = probes.clone();
+        let hardware = f.hardware.clone();
+        let manager = f.manager.clone();
+        let controller = f.controller.clone();
+        let ev = f.main.event_loop().clone();
+        move || {
+            assert!(
+                !controller.can_change_output_color_mode(),
+                "gate between generations"
+            );
+            let before = probes.get();
+            probes.set(before + 1);
+            if before == 0 && point == InvalidateDuring::Probe {
+                hook.borrow().upgrade().unwrap().invalidate();
+                // A rejected unrelated operation wakes a blocked coordinator.
+                // Pump it inside the probe; it must not recursively probe.
+                controller.set_power(&[], PowerState::Off);
+                ev.dispatch().unwrap();
+                ev.dispatch().unwrap();
+                assert_eq!(probes.get(), 1, "nested probe");
+            }
+            let mut next = hardware.clone();
+            next.topology_generation = manager.hardware().unwrap().topology_generation + 1;
+            if before == 0 && unplug {
+                next.displays.clear();
+            }
+            Some(next)
+        }
+    }));
+    hook.replace(Rc::downgrade(&coordinator));
+    let publications = Rc::new(RefCell::new(Vec::new()));
+    let _changes = f.manager.displays_changed.connect({
+        let publications = publications.clone();
+        let coordinator = coordinator.clone();
+        move |receipt| {
+            publications.borrow_mut().push(receipt);
+            if matches!(
+                (point, receipt),
+                (InvalidateDuring::Hardware, (2, 0))
+                    | (InvalidateDuring::EmptyBaseline, (2, 2))
+                    | (InvalidateDuring::Applied, (2, 3))
+            ) {
+                coordinator.invalidate();
+            }
+        }
+    });
+    let _delegate = f.native.hardware_invalidated().connect({
+        let coordinator = coordinator.clone();
+        let manager = f.manager.clone();
+        move |generation| {
+            // The initial invalidate also says "2", but hardware is still 1 then.
+            if point == InvalidateDuring::DelegateSnapshot
+                && generation == 2
+                && manager.hardware().unwrap().topology_generation == 2
+            {
+                coordinator.invalidate();
+            }
+        }
+    });
+    let outcomes = Rc::new(RefCell::new(Vec::new()));
+    let _operation = f.controller.operation_finished.connect({
+        let outcomes = outcomes.clone();
+        move |(token, result)| {
+            if token.starts_with("apply-") {
+                outcomes.borrow_mut().push(result);
+            }
+        }
+    });
+    let (ready, _ready) = record(&coordinator);
+    coordinator.invalidate();
+    f.wait(|| !ready.borrow().is_empty());
+    assert_eq!(*ready.borrow(), [true]);
+    assert_eq!(probes.get(), 2);
+    let changes = publications.borrow();
+    assert_eq!(
+        changes.first(),
+        Some(&(2, 0)),
+        "accepted hardware still published"
+    );
+    assert_eq!(
+        changes.contains(&(2, 2)),
+        matches!(
+            point,
+            InvalidateDuring::EmptyBaseline | InvalidateDuring::Applied
+        )
+    );
+    let mut configured = vec![];
+    if point == InvalidateDuring::Applied {
+        configured.extend([(2, TestOnly), (2, Commit)]);
+        // This physical apply had already committed. Keep the controller's
+        // actual stale-publication receipt, but not a reconciliation for it.
+        assert_eq!(outcomes.borrow().len(), 2);
+        assert_eq!(
+            outcomes.borrow()[0].error.code,
+            DisplayErrorCode::StaleConfiguration
+        );
+        assert!(outcomes.borrow()[0].applied.is_some());
+    } else {
+        assert_eq!(outcomes.borrow().len(), 1);
+    }
+    configured.extend([(3, TestOnly), (3, Commit)]);
+    assert_eq!(*f.configured.borrow(), configured);
+    let latest = f.manager.applied().unwrap();
+    assert_eq!(latest.topology_generation, 3);
+    assert_eq!(latest.logical_displays.len(), 2);
+    assert!(f.controller.can_change_output_color_mode());
+}
+
+#[test]
+fn invalidate_inside_probe_preserves_accepted_hardware_and_has_one_probe_owner() {
+    invalidation_scenario(InvalidateDuring::Probe, false);
+}
+
+#[test]
+fn invalidate_during_hardware_publication_skips_old_baseline_and_apply() {
+    invalidation_scenario(InvalidateDuring::Hardware, false);
+}
+
+#[test]
+fn invalidate_during_delegate_snapshot_skips_old_baseline_and_apply() {
+    invalidation_scenario(InvalidateDuring::DelegateSnapshot, false);
+}
+
+#[test]
+fn invalidate_during_empty_baseline_skips_old_apply() {
+    invalidation_scenario(InvalidateDuring::EmptyBaseline, false);
+}
+
+#[test]
+fn invalidate_during_last_output_removal_never_announces_stale_empty_ready() {
+    invalidation_scenario(InvalidateDuring::EmptyBaseline, true);
+}
+
+#[test]
+fn invalidate_during_recovery_commit_preserves_receipt_without_stale_reconciled() {
+    invalidation_scenario(InvalidateDuring::Applied, false);
+}
+
+#[test]
+fn stale_failed_probe_does_not_spend_one_of_three_fresh_attempts() {
+    let f = Fixture::new();
+    let hook = Rc::new(RefCell::new(Weak::<DisplayTopologyCoordinator>::new()));
+    let probes = Rc::new(Cell::new(0));
+    let coordinator = f.coordinator(Rc::new({
+        let hook = hook.clone();
+        let probes = probes.clone();
+        move || {
+            probes.set(probes.get() + 1);
+            if probes.get() == 1 {
+                hook.borrow().upgrade().unwrap().invalidate();
+            }
+            None
+        }
+    }));
+    hook.replace(Rc::downgrade(&coordinator));
+    let (ready, _ready) = record(&coordinator);
+    coordinator.invalidate();
+    f.wait(|| !ready.borrow().is_empty());
+    assert_eq!(*ready.borrow(), [false]);
+    assert_eq!(
+        probes.get(),
+        4,
+        "one stale failure, then three current failures"
+    );
+    assert!(f.configured.borrow().is_empty());
+    assert_eq!(f.manager.applied().unwrap().topology_generation, 1);
+    assert!(f.controller.can_change_output_color_mode());
+}
+
+#[test]
+fn synchronous_apply_failure_survives_nested_dispatch_before_apply_returns() {
+    let f = Fixture::new();
+    let mut hardware = f.hardware.clone();
+    hardware.topology_generation = 2;
+    // A valid hardware snapshot, but its request exceeds the layout limit;
+    // apply reports an ordinary validation failure before returning its token.
+    hardware.displays = (0..=lawn_compositor::display::display_layout::MAXIMUM_DISPLAY_COUNT)
+        .map(|i| physical(&format!("p{i}")))
+        .collect();
+    assert!(hardware.is_valid());
+    let coordinator = f.coordinator(Rc::new(move || Some(hardware.clone())));
+    let (ready, _ready) = record(&coordinator);
+    let observed = Rc::new(Cell::new(false));
+    let _op = f.controller.operation_finished.connect({
+        let ev = f.main.event_loop().clone();
+        let observed = observed.clone();
+        move |(_, result)| {
+            assert_eq!(result.error.code, DisplayErrorCode::InvalidLayout);
+            ev.dispatch().unwrap();
+            observed.set(true);
+        }
+    });
+    coordinator.invalidate();
+    f.wait(|| observed.get());
+    assert_eq!(*ready.borrow(), [false]);
+    assert!(f.configured.borrow().is_empty());
+    assert!(f.controller.can_change_output_color_mode());
+}
+
+#[test]
+fn preference_changed_by_hardware_publication_is_sampled_on_the_next_run() {
+    let f = Fixture::new();
+    let mut saved = f.controller.current_request().unwrap();
+    saved.primary = id("b");
+    saved.placements.clear();
+    saved.mirror_groups = vec![vec![id("b"), id("a")]];
+    let _changes = f.manager.displays_changed.connect({
+        let hardware = f.hardware.clone();
+        let path = f.path();
+        move |receipt| {
+            if receipt == (2, 0) {
+                assert!(DisplayPreferences::new(path.clone()).save(&hardware, &saved, None));
+            }
+        }
+    });
+    let coordinator = f.coordinator(Rc::new({
+        let hardware = f.hardware.clone();
+        let manager = f.manager.clone();
+        move || {
+            Some(HardwareSnapshot {
+                topology_generation: manager.hardware().unwrap().topology_generation + 1,
+                ..hardware.clone()
+            })
+        }
+    }));
+    let (ready, _ready) = record(&coordinator);
+    coordinator.start();
+    f.wait(|| ready.borrow().len() == 1);
+    assert_eq!(f.manager.primary_display().unwrap().id, id("a"));
+    coordinator.invalidate();
+    f.wait(|| ready.borrow().len() == 2);
+    assert_eq!(f.manager.primary_display().unwrap().id, id("b"));
+    assert_eq!(*ready.borrow(), [true, true]);
 }

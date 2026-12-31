@@ -208,7 +208,26 @@ impl DisplayConfigurationController {
         token
     }
     pub fn apply(&self, request: &DisplayConfiguration, owner: &str, timeout_ms: i32) -> String {
+        self.apply_with_token(request, owner, timeout_ms, next_token("apply"))
+    }
+    // Reconciliation must own the operation before even a synchronous rejection
+    // can publish its receipt and a subscriber can dispatch the event loop.
+    pub(super) fn apply_topology(
+        &self,
+        request: &DisplayConfiguration,
+        register: impl FnOnce(&str),
+    ) {
         let token = next_token("apply");
+        register(&token);
+        self.apply_with_token(request, "topology", -1, token);
+    }
+    fn apply_with_token(
+        &self,
+        request: &DisplayConfiguration,
+        owner: &str,
+        timeout_ms: i32,
+        token: String,
+    ) -> String {
         if self.busy()
             || self.preview.borrow().is_some()
             || self.manager.is_publishing()
