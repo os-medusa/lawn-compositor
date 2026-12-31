@@ -378,6 +378,218 @@ fn lawn_interface_is_published_without_cutefish_alias() {
     });
     assert!(legacy.is_err());
 }
+
+// Characterize the two existing geometry contracts before changing an IPC
+// interface. This fixture uses the real DisplayManager, WindowManager zone
+// reducer and D-Bus GetState/StateChanged endpoint. It does not simulate a
+// physical KMS modeset or claim that a Wayland surface has been reconfigured.
+#[test]
+fn display_state_is_base_geometry_while_live_work_areas_change() {
+    use crate::{
+        compositor::{fence_watch::SurfaceDispatcher, output_scale::OutputScale},
+        input::seat::Seat,
+        scene::scene::Scene,
+        wm::{layer_shell::Margins, window_manager::WindowManager},
+    };
+    use std::collections::BTreeMap;
+
+    let f = Fixture::new();
+    f.install(true, true, Some((true, true)));
+    let a = Rect::new(0, 0, 1920, 1080);
+    let b = Rect::new(1920, 0, 720, 1280);
+    let mut applied = f.manager.applied().unwrap();
+    applied.revision = 2;
+    let other = applied
+        .logical_displays
+        .iter_mut()
+        .find(|logical| logical.id == DisplayId::new("external"))
+        .unwrap();
+    other.bounds = b;
+    other.work_area = b;
+    other.scale = OutputScale::from_numerator(180).unwrap();
+    other.rotation = DisplayRotation::Rotate90;
+    assert!(f.manager.install_applied(applied.clone(), None));
+
+    let scene = Scene::default();
+    scene.set_size(Size::new(2640, 1280));
+    let tree = SurfaceDispatcher::with_surface_container(f.main.event_loop().clone(), scene.root());
+    let wm = WindowManager::new(tree.clone(), f.main.event_loop().clone(), Some(Seat::new()));
+    tree.mutate(|t| {
+        wm.set_display_manager(t, Some(&f.manager));
+        wm.set_output_bounds(t, Rect::new(0, 0, 2640, 1280));
+    })
+    .unwrap();
+
+    fn logical_row<'a>(state: &'a wire::State, name: &str) -> &'a wire::LogicalDisplay {
+        state.5.iter().find(|row| row.1 == name).unwrap()
+    }
+    // The physical/logical wire tuples exceed the arity of Rust's standard
+    // Debug and PartialEq implementations. Compare every field, including
+    // destination IDs, mode details, ordering, and preview state.
+    fn assert_same_state(a: &wire::State, b: &wire::State) {
+        assert_eq!(
+            (&a.0, &a.1, a.2, a.3, &a.6, &a.7, a.8),
+            (&b.0, &b.1, b.2, b.3, &b.6, &b.7, b.8)
+        );
+        assert_eq!(a.4.len(), b.4.len());
+        for (a, b) in a.4.iter().zip(&b.4) {
+            assert_eq!(
+                (&a.0, &a.1, &a.2, &a.3, &a.4, &a.5, &a.6, &a.7, &a.8, &a.9),
+                (&b.0, &b.1, &b.2, &b.3, &b.4, &b.5, &b.6, &b.7, &b.8, &b.9)
+            );
+            assert_eq!(
+                (a.10, a.11, a.12, a.13, a.14, &a.15),
+                (b.10, b.11, b.12, b.13, b.14, &b.15)
+            );
+        }
+        assert_eq!(a.5.len(), b.5.len());
+        for (a, b) in a.5.iter().zip(&b.5) {
+            assert_eq!((&a.0, &a.1, &a.2), (&b.0, &b.1, &b.2));
+            assert_eq!(
+                (a.3, a.4, a.5, a.6, a.7, a.8, a.9, a.10, a.11, a.12, a.13),
+                (b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, b.13)
+            );
+        }
+    }
+    let areas = || {
+        wm.output_areas()
+            .into_iter()
+            .map(|area| (area.name, (area.bounds, area.work_area, area.scale)))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    // A reply on the same connection is the ordering barrier: StateChanged
+    // is emitted synchronously by the actual service, not sampled with a
+    // timer or inferred from a mock transport. Subscribe before each mutation.
+    let read_state = |mut stream: zbus::MessageStream| {
+        let client = f.client.clone();
+        f.run(async move {
+            let reply = client
+                .native()
+                .call_method(Some(":1.10"), PATH, Some(INTERFACE), "GetState", &())
+                .await
+                .unwrap();
+            let state = reply.body().deserialize::<wire::State>().unwrap();
+            let serial = reply.header().reply_serial();
+            let mut changed = vec![];
+            loop {
+                let message = stream.next().await.expect("live D-Bus stream").unwrap();
+                let h = message.header();
+                if h.message_type() == zbus::message::Type::Signal
+                    && h.member().is_some_and(|m| m.as_str() == "StateChanged")
+                {
+                    changed.push(message.body().deserialize::<(u64, u64)>().unwrap());
+                }
+                if h.message_type() == zbus::message::Type::MethodReturn
+                    && h.reply_serial() == serial
+                {
+                    break;
+                }
+            }
+            (state, changed)
+        })
+    };
+
+    let initial = f.call::<_, wire::State>("GetState", ()).unwrap();
+    assert_eq!(
+        (initial.0.as_str(), initial.1.as_str(), initial.2, initial.3),
+        ("instance", "seat0", 1, 2)
+    );
+    assert_eq!(areas()["internal"], (a, a, 1.0));
+    assert_eq!(areas()["external"], (b, b, 1.5));
+    let row = logical_row(&initial, "external");
+    assert_eq!(row.0, "external");
+    assert_eq!(row.2, ["external"]);
+    assert_eq!((row.3, row.4, row.5, row.6), (1920, 0, 720, 1280));
+    assert_eq!((row.7, row.8, row.9, row.10), (1920, 0, 720, 1280));
+    assert_eq!((row.11, row.12), (180, DisplayRotation::Rotate90.raw()));
+    let row = logical_row(&initial, "internal");
+    assert_eq!(row.0, "internal");
+    assert_eq!((row.7, row.8, row.9, row.10), (0, 0, 1920, 1080));
+
+    // The layer owner publishes its ordinary and overview margin aggregates
+    // through set_layer_zone_views. Here set_layer_zones is the existing
+    // wrapper passing the same margins for both; it exercises that reducer
+    // without recreating the Wayland layer owner's surface lifecycle.
+    let zones = BTreeMap::from([
+        (
+            "internal".to_owned(),
+            Margins {
+                top: 32,
+                ..Default::default()
+            },
+        ),
+        (
+            "external".to_owned(),
+            Margins {
+                bottom: 40,
+                ..Default::default()
+            },
+        ),
+    ]);
+    let stream = zbus::MessageStream::from(f.client.native());
+    tree.mutate(|t| wm.set_layer_zones(t, zones.clone()))
+        .unwrap();
+    assert_eq!(areas()["internal"], (a, Rect::new(0, 32, 1920, 1048), 1.0));
+    assert_eq!(areas()["external"], (b, Rect::new(1920, 0, 720, 1240), 1.5));
+    let (reserved, notifications) = read_state(stream);
+    assert!(notifications.is_empty());
+    // The existing wire snapshot remains base geometry, not live reserved
+    // work area, although the real WindowManager above has changed.
+    assert_same_state(&reserved, &initial);
+    assert_eq!(f.manager.applied().unwrap().revision, 2);
+
+    // Remove only B's reservation. Neither its unchanged output identity nor
+    // A's reserved work area is reconstructed from an applied KMS revision.
+    let a_only = BTreeMap::from([("internal".to_owned(), zones["internal"])]);
+    let stream = zbus::MessageStream::from(f.client.native());
+    tree.mutate(|t| wm.set_layer_zones(t, a_only)).unwrap();
+    assert_eq!(areas()["external"], (b, b, 1.5));
+    assert_eq!(areas()["internal"].1, Rect::new(0, 32, 1920, 1048));
+    let (unreserved, notifications) = read_state(stream);
+    assert!(notifications.is_empty());
+    assert_same_state(&unreserved, &initial);
+
+    // Positive wire control: replacing an actual logical identity at the same
+    // connector name advances topology and emits real StateChanged events.
+    // B's reservation was withdrawn above, modeling a settled layer-owner
+    // aggregate. This is not proof of automatic Wayland reflow on hotplug.
+    let stream = zbus::MessageStream::from(f.client.native());
+    let mut hardware = f.manager.hardware().unwrap();
+    hardware.topology_generation += 1;
+    let replacement = hardware
+        .displays
+        .iter_mut()
+        .find(|d| d.session_id == DisplayId::new("external"))
+        .unwrap();
+    replacement.session_id = DisplayId::new("replacement");
+    replacement.persistent_key = "edid-replacement".into();
+    assert!(f.manager.install_hardware(hardware.clone(), None));
+    assert!(
+        wm.output_areas().is_empty(),
+        "no fabricated fallback while applied topology is absent"
+    );
+    applied.topology_generation = hardware.topology_generation;
+    applied.revision = 1;
+    applied.physical_displays = hardware.displays;
+    let other = applied
+        .logical_displays
+        .iter_mut()
+        .find(|d| d.wayland_name == "external")
+        .unwrap();
+    other.id = DisplayId::new("replacement");
+    other.destinations = vec![other.id.clone()];
+    applied.placements[0].display = other.id.clone();
+    assert!(f.manager.install_applied(applied, None));
+    let (replaced, notifications) = read_state(stream);
+    assert_eq!(notifications, [(2, 0), (2, 1)]);
+    assert_eq!((replaced.2, replaced.3), (2, 1));
+    assert_eq!(logical_row(&replaced, "external").0, "replacement");
+    assert_eq!(logical_row(&replaced, "external").2, ["replacement"]);
+    assert_eq!(areas()["external"], (b, b, 1.5));
+    assert_eq!(areas()["internal"].1, Rect::new(0, 32, 1920, 1048));
+}
+
 #[test]
 fn source_night_light_inactive_clamped_and_authorized() {
     let f = Fixture::new();
