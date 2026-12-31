@@ -327,11 +327,59 @@ pub(super) struct CaptureWrite {
     lease: Option<SampledBufferLease>,
     failed_after_proof: RefCell<Option<Box<dyn FnOnce()>>>,
 }
+enum CaptureImage {
+    Retained(GlTexture),
+    Fresh(Rc<EglImage>),
+}
+
+struct CaptureTarget {
+    framebuffer: GlFramebuffer,
+    _sibling: GlTexture,
+    _image: CaptureImage,
+}
+
+impl CaptureTarget {
+    fn bind(
+        context: &Rc<EglContext>,
+        size: Size,
+        retained: Option<&GlTexture>,
+        fresh: impl FnOnce() -> Option<Rc<EglImage>>,
+    ) -> Option<Self> {
+        if context.checked_gl_error() != glow::NO_ERROR {
+            return None;
+        }
+        let bind = |backing: CaptureImage| {
+            let image = match &backing {
+                CaptureImage::Retained(texture) => texture.backing_image()?,
+                CaptureImage::Fresh(image) => image.as_ref(),
+            };
+            let sibling = image.bind_2d(context, size, true)?;
+            let framebuffer = GlFramebuffer::new(context)?;
+            let complete = framebuffer.attach(sibling.name());
+            let error = context.checked_gl_error();
+            (complete && error == glow::NO_ERROR).then_some(Self {
+                framebuffer,
+                _sibling: sibling,
+                _image: backing,
+            })
+        };
+        // Some sampling imports cannot be attached for writes. Retry the
+        // legacy fresh import only before any command writes client storage.
+        retained
+            .filter(|t| Rc::ptr_eq(t.context(), context))
+            .and_then(|t| bind(CaptureImage::Retained(t.clone())))
+            .or_else(|| {
+                if context.checked_gl_error() != glow::NO_ERROR {
+                    return None;
+                }
+                bind(CaptureImage::Fresh(fresh()?))
+            })
+    }
+}
+
 struct CaptureWriteResources {
-    _framebuffer: GlFramebuffer,
-    _target: GlTexture,
+    _target: CaptureTarget,
     source: Box<GlTexture>,
-    _image: Rc<EglImage>,
     _destination: Option<Rc<dyn SurfaceBuffer>>,
 }
 impl Drop for CaptureWrite {
@@ -760,14 +808,19 @@ impl EglRenderer {
             lease.complete(super::sync_fence::SyncFence::default());
             return CaptureWriteOutcome::Rejected;
         }
-        let Some(image) = self.importer.create_image(attributes) else {
-            lease.complete(super::sync_fence::SyncFence::default());
-            return CaptureWriteOutcome::Rejected;
-        };
+        let imported = buffer.imported_texture();
+        let retained = imported
+            .as_deref()
+            .filter(|i| std::ptr::eq(i.attributes(), attributes))
+            .and_then(|i| i.texture().downcast_ref::<GlTexture>());
         self.capture_to_owned_image(
             output,
             size,
-            Rc::new(image),
+            |renderer| {
+                CaptureTarget::bind(&renderer.context, size, retained, || {
+                    renderer.importer.create_image(attributes).map(Rc::new)
+                })
+            },
             Some((buffer.clone(), lease)),
             paint,
             authorize_write,
@@ -802,20 +855,25 @@ impl EglRenderer {
         let Some(image) = self.importer.create_image(attributes) else {
             return false;
         };
-        self.capture_to_image(output, size, &Rc::new(image), paint)
+        self.capture_to_test_target(
+            output,
+            size,
+            |r| CaptureTarget::bind(&r.context, size, None, || Some(Rc::new(image))),
+            paint,
+        )
     }
     #[cfg(test)]
-    fn capture_to_image(
+    fn capture_to_test_target(
         &mut self,
         output: &OutputRenderContext,
         size: Size,
-        image: &Rc<EglImage>,
+        bind: impl FnOnce(&Self) -> Option<CaptureTarget>,
         paint: impl FnOnce(&mut Self),
     ) -> bool {
         self.capture_to_owned_image(
             output,
             size,
-            image.clone(),
+            bind,
             None,
             paint,
             || true,
@@ -828,7 +886,7 @@ impl EglRenderer {
         &mut self,
         output: &OutputRenderContext,
         size: Size,
-        image: Rc<EglImage>,
+        bind: impl FnOnce(&Self) -> Option<CaptureTarget>,
         destination: Option<(Rc<dyn SurfaceBuffer>, SampledBufferLease)>,
         paint: impl FnOnce(&mut Self),
         authorize_write: impl FnOnce() -> bool,
@@ -856,6 +914,16 @@ impl EglRenderer {
         let Some(_state) = ScopedGlState::new(context.clone()) else {
             return CaptureWriteOutcome::Rejected;
         };
+        let Some(target) = bind(self) else {
+            return CaptureWriteOutcome::Rejected;
+        };
+        // Preflight must not consume the one-shot paint on failure. Disarm
+        // the client FBO; only the private capture texture may receive paint.
+        let gl = context.gl().expect("current capture context");
+        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+        if context.checked_gl_error() != glow::NO_ERROR {
+            return CaptureWriteOutcome::Rejected;
+        }
         let mut guard = RendererStateGuard::new(self, true);
         let renderer = guard.renderer();
         let Some(texture) = capture_texture(renderer, &context, output, size, paint) else {
@@ -870,15 +938,11 @@ impl EglRenderer {
         if renderer.frame_failed {
             return CaptureWriteOutcome::Rejected;
         }
-        let Some(target) = image.bind_2d(&context, size, true) else {
+        // Paint and the authorization callback ran external code. Recheck
+        // the current context before rebinding this context's framebuffer.
+        let Some(gl) = context.gl().filter(|_| !context.observed_loss()) else {
             return CaptureWriteOutcome::Rejected;
         };
-        let Some(framebuffer) = GlFramebuffer::new(&context) else {
-            return CaptureWriteOutcome::Rejected;
-        };
-        if !framebuffer.attach(target.name()) {
-            return CaptureWriteOutcome::Rejected;
-        }
         renderer.state.set_output_context(OutputRenderContext {
             output_id: output.output_id.clone(),
             logical_viewport: Rect::from(size),
@@ -888,8 +952,8 @@ impl EglRenderer {
         });
         renderer.pass.set_geometry(size, PointF::default());
         renderer.pass.set_blend_mode(BlendMode::Copy);
-        let gl = context.gl().expect("current capture context");
         unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer.name));
             gl.viewport(0, 0, size.width, size.height);
             gl.disable(glow::SCISSOR_TEST);
         }
@@ -901,10 +965,8 @@ impl EglRenderer {
         // exact native storage before submitting its first write.
         texture.properties().inverted.set(false);
         reservation.native = Some(CaptureWriteResources {
-            _framebuffer: framebuffer,
             _target: target,
             source: texture,
-            _image: image,
             _destination: destination,
         });
         let reservation = Rc::new(reservation);
@@ -1477,9 +1539,20 @@ mod image_capture_tests {
                 PixelFormat::Rgba8888,
             )
             .unwrap();
-        let image = Rc::new(
-            EglImage::from_gl_texture(&context, &destination).expect("native GL-backed image"),
-        );
+        let image = EglImage::from_gl_texture(&context, &destination).expect("native GL image");
+        let mut owner = image.bind_2d(&context, size, true).unwrap();
+        owner.own_image(image);
+        let retained = |r: &EglRenderer| {
+            CaptureTarget::bind(&r.context, size, Some(&owner), || {
+                panic!("same-context capture must not import again")
+            })
+        };
+        assert!(!renderer.capture_to_test_target(
+            &display,
+            size,
+            |r| CaptureTarget::bind(&r.context, size, None, || None),
+            |_| panic!("refused target must not consume the scene paint")
+        ));
         let gl = context.gl().unwrap();
         let saved_framebuffer = unsafe { gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING) };
         unsafe {
@@ -1528,7 +1601,7 @@ mod image_capture_tests {
                 };
                 let expected = renderer.capture_image(&output, size, paint);
                 assert_eq!(expected.size(), size);
-                assert!(renderer.capture_to_image(&output, size, &image, paint));
+                assert!(renderer.capture_to_test_target(&output, size, retained, paint));
                 assert_eq!(renderer.state.output_context(), &display);
                 assert!(!renderer.state.capturing);
                 assert_eq!(renderer.pass.blend_mode(), BlendMode::SourceOver);
@@ -1600,7 +1673,72 @@ mod image_capture_tests {
         }
         assert_eq!(pixel, [0, 0, 255, 255]);
         renderer.cancel_frame();
-        assert!(!renderer.capture_to_image(&display, size, &image, |_| panic!("no active frame")));
+        assert!(
+            !renderer
+                .capture_to_test_target(&display, size, retained, |_| panic!("no active frame"))
+        );
+    }
+
+    #[test]
+    fn capture_falls_back_for_unrenderable_or_foreign_retained_images() {
+        let first = EglContext::create_surfaceless(8).unwrap();
+        let other = EglContext::create_surfaceless(8).unwrap();
+        let size = Size::new(4, 4);
+        let texture = |context: &Rc<EglContext>| {
+            EglRenderer::new(context.clone())
+                .uploader()
+                .create(size, &[255; 64], 16, PixelFormat::Rgba8888)
+                .unwrap()
+        };
+        let _first = first.scoped_current().unwrap();
+        let mut owner = texture(&first);
+        let image = EglImage::from_gl_texture(&first, &owner).expect("software EGLImage");
+        owner.own_image(image);
+        // A depth EGLImage can be sampled but cannot be a color attachment.
+        // Use a real driver refusal where Mesa supports depth image export.
+        let mut depth = texture(&first);
+        let gl = first.gl().unwrap();
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(depth.name()));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::DEPTH_COMPONENT as i32,
+                size.width,
+                size.height,
+                0,
+                glow::DEPTH_COMPONENT,
+                glow::UNSIGNED_SHORT,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        if first.checked_gl_error() == glow::NO_ERROR
+            && let Some(image) = EglImage::from_gl_texture(&first, &depth)
+        {
+            depth.own_image(image);
+            let fallback = texture(&first);
+            let imports = Cell::new(0);
+            let _target = CaptureTarget::bind(&first, size, Some(&depth), || {
+                imports.set(imports.get() + 1);
+                EglImage::from_gl_texture(&first, &fallback).map(Rc::new)
+            })
+            .unwrap();
+            assert_eq!(
+                imports.get(),
+                1,
+                "incomplete retained FBO needs a fresh image"
+            );
+        }
+        let _other = other.scoped_current().unwrap();
+        let other_storage = texture(&other);
+        let imports = Cell::new(0);
+        let _target = CaptureTarget::bind(&other, size, Some(&owner), || {
+            imports.set(imports.get() + 1);
+            EglImage::from_gl_texture(&other, &other_storage).map(Rc::new)
+        })
+        .unwrap();
+        assert_eq!(imports.get(), 1);
     }
 
     #[test]
@@ -1637,7 +1775,7 @@ mod image_capture_tests {
         let outcome = renderer.capture_to_owned_image(
             &output,
             size,
-            image,
+            |r| CaptureTarget::bind(&r.context, size, None, || Some(image)),
             None,
             |r| {
                 r.clear(Color {
@@ -1693,7 +1831,7 @@ mod image_capture_tests {
         let outcome = renderer.capture_to_owned_image(
             &output,
             size,
-            image,
+            |r| CaptureTarget::bind(&r.context, size, None, || Some(image)),
             None,
             |r| {
                 r.clear(Color {
@@ -1871,27 +2009,40 @@ mod image_capture_tests {
                 (32, 24, [0, 0, 255, 255], 0),
             ],
         );
-        assert!(
-            renderer.capture_to_dma_buf(&output, size, &attrs, |r| r.clear(Color {
-                r: 1.,
-                g: 0.,
-                b: 1.,
-                a: 1.
-            }))
+        // Exercise the real client import and capture-write lease twice on
+        // the same GBM buffer, then verify it with a fresh consumer import.
+        let client: Rc<dyn SurfaceBuffer> = Rc::new(
+            crate::compositor::dmabuf_buffer::DmaBufBuffer::create(
+                Some(&mut renderer),
+                attrs_of(&bo),
+            )
+            .unwrap(),
         );
-        assert!(renderer.capture_to_dma_buf(&output, size, &attrs, |r| {
-            r.clear(TRANSPARENT);
-            r.fill_rect(Rect::new(0, 0, 8, 8), red);
-            r.fill_rect(
-                Rect::new(56, 40, 8, 8),
-                Color {
-                    r: 0.,
-                    g: 1.,
-                    b: 0.,
-                    a: 0.5,
-                },
+        for clear in [blue, TRANSPARENT] {
+            assert_eq!(
+                renderer.capture_to_buffer(
+                    &output,
+                    size,
+                    &client,
+                    |r| {
+                        r.clear(clear);
+                        r.fill_rect(Rect::new(0, 0, 8, 8), red);
+                        r.fill_rect(
+                            Rect::new(56, 40, 8, 8),
+                            Color {
+                                r: 0.,
+                                g: 1.,
+                                b: 0.,
+                                a: 0.5,
+                            },
+                        );
+                    },
+                    || true,
+                    || panic!("GBM completion was not established")
+                ),
+                CaptureWriteOutcome::Complete
             );
-        }));
+        }
         check(
             &renderer,
             &attrs,

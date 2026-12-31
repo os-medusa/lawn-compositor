@@ -148,6 +148,9 @@ impl GlTexture {
             .expect("new EGLImage texture")
             .image = Some(image);
     }
+    pub(super) fn backing_image(&self) -> Option<&super::egl_dmabuf_importer::EglImage> {
+        self.owner.image.as_ref()
+    }
     pub fn name(&self) -> glow::Texture {
         self.owner.name
     }
