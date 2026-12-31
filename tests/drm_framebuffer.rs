@@ -10002,38 +10002,38 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert_eq!(vrr_gate(1), (false, false));
     // The mirror has one advertised wl_output for the first destination.
     // Its logical identity does not depend on the physical heads' order.
-    // Characterize the current SurfaceHierarchy view-name selection as well:
-    // it follows the first *iterated* head for a mirror, which need not be the
-    // advertised first destination. A geometry observer cannot treat that
-    // name as proof of a current wl_output binding.
+    // The SurfaceHierarchy logical view must name the same actual output as
+    // the applied layout and registry, even when a different physical head
+    // is iterated first. The remaining mirror destination is not advertised.
     let mirror_global = publisher.globals()[0].unwrap();
     assert_eq!(publisher.globals()[1], None);
-    let expected_name = &cloned.logical_displays[0].wayland_name;
-    assert_eq!(
-        registry.metrics(mirror_global).unwrap().name,
-        *expected_name
-    );
+    let logical = &cloned.logical_displays[0];
+    let assert_mirror_view = || {
+        let metrics = registry.metrics(mirror_global).unwrap();
+        assert_eq!(metrics.name, logical.wayland_name);
+        assert_eq!(metrics.display_id, logical.destinations[0].value());
+        compositor.read(|tree| {
+            let views = tree.output_views();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].id, logical.id.value());
+            assert_eq!(views[0].bounds, logical.bounds);
+            assert_eq!(views[0].scale, logical.scale);
+            assert_eq!(views[0].wayland_name, logical.wayland_name);
+        });
+    };
+    assert_mirror_view();
     let mut reversed = bound.heads();
     reversed.reverse();
     let original_heads = publisher.replace_outputs(reversed).unwrap();
     native_runtime.rebind_head_subscriptions();
     publisher.publish().unwrap();
     assert_eq!(publisher.globals(), [None, Some(mirror_global)]);
-    compositor.read(|tree| {
-        let views = tree.output_views();
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].id, cloned.logical_displays[0].id.value());
-        assert_eq!(views[0].wayland_name, models[1].name);
-        assert_ne!(&views[0].wayland_name, expected_name);
-    });
-    assert_eq!(
-        registry.metrics(mirror_global).unwrap().name,
-        *expected_name
-    );
+    assert_mirror_view();
     publisher.replace_outputs(original_heads).unwrap();
     native_runtime.rebind_head_subscriptions();
     publisher.publish().unwrap();
     assert_eq!(publisher.globals(), [Some(mirror_global), None]);
+    assert_mirror_view();
     single.revision = cloned.revision + 1;
     assert!(manager.install_applied(single.clone(), None));
     assert_eq!(vrr_gate(0), (true, true));
@@ -10091,10 +10091,28 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         [restored_globals[1], restored_globals[0]]
     );
     assert_eq!(publisher.output_global(), None);
+    let assert_independent_views = || {
+        compositor.read(|tree| {
+            let views = tree.output_views();
+            assert_eq!(views.len(), applied.logical_displays.len());
+            for logical in &applied.logical_displays {
+                let view = views
+                    .iter()
+                    .find(|view| view.id == logical.id.value())
+                    .unwrap();
+                assert_eq!(view.wayland_name, logical.wayland_name);
+                assert_eq!(view.bounds, logical.bounds);
+                assert_eq!(view.scale, logical.scale);
+            }
+        });
+    };
+    publisher.publish().unwrap();
+    assert_independent_views();
     publisher.replace_outputs(old).unwrap();
     native_runtime.rebind_head_subscriptions();
     publisher.publish().unwrap();
     assert_eq!(publisher.globals(), restored_globals);
+    assert_independent_views();
     assert_eq!(
         bound.models()[0].color_description.transfer,
         lawn_compositor::render::color_description::ColorTransfer::Srgb

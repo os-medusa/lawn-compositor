@@ -697,7 +697,9 @@ impl NativeOutputPublisher {
                         id: logical.id.value().into(),
                         bounds: logical.bounds,
                         scale: logical.scale,
-                        wayland_name: model.name.clone(),
+                        // A mirrored logical view names the advertised first
+                        // destination, regardless of physical head order.
+                        wayland_name: logical.wayland_name.clone(),
                     });
                     topology.push(logical.bounds);
                 }
