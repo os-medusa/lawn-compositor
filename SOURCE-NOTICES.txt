@@ -404,10 +404,8 @@ tests/xwayland_xcb_replies.rs : 1,2,3
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // SPDX-License-Identifier: BSD-3-Clause
 Paths (original nonblank line numbers):
-src/backend/drm/amdgpu_boost.rs : 1,2
 src/backend/drm/crtc_framebuffer.rs : 1,2
 src/backend/drm/drm_output_configuration.rs : 1,2
-src/backend/drm/gpu_boost_policy.rs : 1,2
 src/backend/drm/modeset_buffer.rs : 1,2
 src/backend/drm/native_backend_device.rs : 1,2
 src/backend/drm/native_backend_startup.rs : 1,2
@@ -479,10 +477,8 @@ src/wayland/security_delegate.rs : 1,2
 src/wm/display_follow.rs : 1,2
 src/xwayland/runtime.rs : 1,2
 tests/accelerator_delegate.rs : 1,2
-tests/amdgpu_boost.rs : 1,2
 tests/cursor_scene.rs : 1,2
 tests/cursor_theme.rs : 1,2
-tests/gpu_boost_policy.rs : 1,2
 tests/gpui_keyboard_input.rs : 1,2
 tests/gpui_pointer_input.rs : 1,2
 tests/gpui_touch_input.rs : 1,2
@@ -510,7 +506,6 @@ src/auth/pam_backend/event_loop.rs : 1
 src/auth/runtime.rs : 1
 src/backend/drm/frame_plan.rs : 1
 src/backend/drm/mod.rs : 1
-src/backend/drm/power_profile_monitor.rs : 1
 src/backend/drm/primary_damage.rs : 1
 src/backend/headless/mod.rs : 1
 src/backend/input/mod.rs : 1

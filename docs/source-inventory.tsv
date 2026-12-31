@@ -59,8 +59,8 @@ src/auth/login_sessions.h	partial	src/auth/login_sessions.rs — source-faithful
 src/auth/pam_backend.cpp	partial	src/auth/pam_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/auth/pam_backend.h	partial	src/auth/pam_backend.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
 src/auth/secret.h	partial	src/auth/secret.rs — source-faithful initial slice, controlled native/model/peer tests; see stage 256 boundary notes
-src/backend/drm/amdgpu_boost.cpp	ported	src/backend/drm/amdgpu_boost.rs — source Performance/session/sleep gates, native Toolkit timer, blocking worker, libdrm AMDGPU context and fan-family exclusion; runtime wiring and physical GPU unverified
-src/backend/drm/amdgpu_boost.h	ported	src/backend/drm/amdgpu_boost.rs — source Performance/session/sleep gates, native Toolkit timer, blocking worker, libdrm AMDGPU context and fan-family exclusion; runtime wiring and physical GPU unverified
+src/backend/drm/amdgpu_boost.cpp	removed	Intentionally unsupported: compositor does not request a fixed/peak GPU clock; retain driver-managed DVFS.
+src/backend/drm/amdgpu_boost.h	removed	Intentionally unsupported: compositor does not request a fixed/peak GPU clock; retain driver-managed DVFS.
 src/backend/drm/drm_backend.cpp	partial	src/backend/drm/drm_plane.rs — native plane enumeration/raw IN_FORMATS, token-preserving pageflip and queryOutputs native resource discovery; native_backend_device.rs — source seat file open/close, atomic capability selection, shared GBM/importer/event source, native discovery; native_renderer_outputs.rs — source primary renderer and all target initialization, managed-to-SDR fallback; native_backend_startup.rs initial primary and secondary source device assembly, shared renderer and native output order; native_session_runtime.rs session active/scene/secure callbacks; runtime hotplug/reprobe pending
 src/backend/drm/drm_backend.h	partial	src/backend/drm/native_backend_device.rs — native seat/device/GBM/event owners; remaining multi-device topology and output lifecycle pending
 src/backend/drm/drm_commit_coordinator.cpp	ported	src/backend/drm/drm_commit_coordinator.rs — original two-phase TEST_ONLY and commit publication, revision and invalidation
@@ -88,8 +88,8 @@ src/backend/drm/drm_properties.cpp	ported	src/backend/drm/drm_properties.rs — 
 src/backend/drm/drm_properties.h	ported	src/backend/drm/drm_properties.rs — native property map, HDR properties and exact HDR metadata UAPI bytes
 src/backend/drm/drm_selection.cpp	ported	src/backend/drm/drm_selection.rs — original desktop output/mode/device/CRTC policy using drm-rs Mode/Interface
 src/backend/drm/drm_selection.h	ported	src/backend/drm/drm_selection.rs — native typed connector/mode and original selection API
-src/backend/drm/gpu_boost_policy.cpp	ported	src/backend/drm/gpu_boost_policy.rs — source monotonic 100ms streak and 500ms linger, explicit expected animation, active gate
-src/backend/drm/gpu_boost_policy.h	ported	src/backend/drm/gpu_boost_policy.rs — source monotonic 100ms streak and 500ms linger, explicit expected animation, active gate
+src/backend/drm/gpu_boost_policy.cpp	removed	Intentionally unsupported: compositor does not request a fixed/peak GPU clock; retain driver-managed DVFS.
+src/backend/drm/gpu_boost_policy.h	removed	Intentionally unsupported: compositor does not request a fixed/peak GPU clock; retain driver-managed DVFS.
 src/backend/drm/plane_assignment.cpp	ported	src/backend/drm/plane_assignment.rs — primary first and ascending ordered overlays
 src/backend/drm/plane_assignment.h	ported	src/backend/drm/plane_assignment.rs — original request and assignment contracts
 src/backend/drm/presentation_tracker.h	ported	src/backend/drm/presentation_tracker.rs (tracker logic; page-flip source pending)
@@ -890,7 +890,7 @@ tests/accelerator_dispatch_test.cpp	pending	-
 tests/accelerator_switching_test.cpp	partial	tests/window_cycle.rs — eight actual controller/WM/Seat source switching cases and native timer; physical chord filter and shortcut-inhibitor precedence pending
 tests/accelerator_test.cpp	pending	-
 tests/accelerator_test_fixture.h	pending	-
-tests/amdgpu_boost_test.cpp	ported	tests/amdgpu_boost.rs — five source worker cases, real release timer and non-DRM descriptor refusal
+tests/amdgpu_boost_test.cpp	removed	Obsolete forced-clock worker/policy tests removed; independent scheduler timing and logind sleep-presentation tests remain.
 tests/applications_service_test.cpp	pending	-
 tests/auth_controller_test.cpp	pending	-
 tests/auth_ui_test.cpp	pending	-
@@ -955,7 +955,7 @@ tests/foreign_toplevel_list_test.cpp	partial	tests/xdg_shell_protocol.rs — fiv
 tests/fractional_scale_pixel_test.cpp	pending	-
 tests/fractional_scale_protocol_test.cpp	partial	tests/wl_shm_protocol.rs; tests/output_metrics.rs — real preferred_scale initial/live views/unmapped/moved, manager/duplicate/child roles; core wl_output wired Stage 89; xdg-output cases wired Stage 90; other rendering/output integration pending
 tests/genie_test.cpp	implemented	tests/genie.rs — source geometry, envelope, reverse and actual native grid pixel test
-tests/gpu_boost_policy_test.cpp	ported	tests/gpu_boost_policy.rs — all eight source time vectors
+tests/gpu_boost_policy_test.cpp	removed	Obsolete forced-clock worker/policy tests removed; independent scheduler timing and logind sleep-presentation tests remain.
 tests/greetd_backend_test.cpp	pending	-
 tests/gtest_toolkit_main.cpp	pending	-
 tests/gtk_shell_protocol_test.cpp	ported	tests/menu_protocol.rs — native registry/capability, exact properties, invalid names/paths and root lifetime; KDE appmenu fallback included

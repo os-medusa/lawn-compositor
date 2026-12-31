@@ -1075,7 +1075,6 @@ mod terminal_reprobe_rescue {
                     input_backend: None,
                     scene_sync: None,
                 },
-                None,
             );
             // Use the real binding/authority boundary of the native owner.
             runtime.rebind_head_subscriptions();

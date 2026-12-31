@@ -477,104 +477,37 @@ fn sleep_inhibitor_wire_fd_released_only_after_all_outputs_and_reacquired() {
     f.until(|| f.logind.hints.lock().unwrap().as_slice() == [true, false]);
 }
 #[test]
-fn sleep_inhibitor_waits_for_worker_and_lock_presentation() {
-    use lawn_compositor::{
-        backend::drm::{amdgpu_boost::AmdgpuBoost, gpu_boost_policy::GpuBoostPolicy},
-        core::session_policies::GpuSleepPolicy,
-    };
+fn sleep_delay_waits_for_lock_presentation_without_gpu_clock_timeout() {
     let f = Fixture::new(SessionState::Active);
-    let (release, wait) = mpsc::channel();
-    let peak = Arc::new(AtomicBool::new(false));
-    let held = peak.clone();
-    let boost = AmdgpuBoost::new(f.main.event_loop(), move |raised| {
-        if raised {
-            held.store(true, Ordering::SeqCst);
-            true
-        } else {
-            let accepted = wait.recv_timeout(Duration::from_secs(3)).is_ok();
-            held.store(false, Ordering::SeqCst);
-            accepted
-        }
-    })
-    .unwrap();
-    boost.set_active(true);
-    boost.set_performance_profile(true);
-    let policy = GpuSleepPolicy::new(&f.session);
-    policy.set_boost(Some(&boost));
-    let lock = SleepLock::new(f.main.event_loop(), f.session.clone(), Some(f.host.clone()));
-    lock.set_display_preparation(
-        Rc::new({
-            let boost = Rc::downgrade(&boost);
-            move || {
-                boost
-                    .upgrade()
-                    .is_none_or(|boost| boost.sleep_release_confirmed())
-            }
-        }),
-        &boost.sleep_release_changed,
-    );
-    assert!(lock.start(true));
+    let lock = SleepLock::start_native(f.main.event_loop(), &f.session, f.host.clone()).unwrap();
     f.until(|| lock.holds_inhibitor());
-    for _ in 0..GpuBoostPolicy::MIN_PRESSURE_SAMPLES {
-        boost.observe_deadline_pressure(0, true);
-        thread::sleep(Duration::from_millis(1));
-    }
-    f.until(|| peak.load(Ordering::SeqCst));
     f.prepare(true);
     f.until(|| f.session.is_sleeping());
     assert_eq!(f.session.state(), SessionState::Locking);
-    f.session.notify_frame_presented();
-    assert_eq!(f.session.state(), SessionState::Locked);
-    // Lock presentation must finish without waiting on the GPU, but is not
-    // itself sufficient to discard the delay fd.
-    assert!(lock.holds_inhibitor());
-    assert!(!boost.sleep_release_confirmed());
-    release.send(()).unwrap();
-    f.until(|| boost.sleep_release_confirmed() && !lock.holds_inhibitor());
-    f.until(|| rustix::io::read(&f.logind.readers.lock().unwrap()[0], &mut [0u8; 1]) == Ok(0));
-}
 
-#[test]
-fn display_preparation_timeout_never_bypasses_lock_or_survives_wake() {
-    use lawn_toolkit::base::signal::Signal;
-    let f = Fixture::new(SessionState::Active);
-    let lock = SleepLock::new(f.main.event_loop(), f.session.clone(), Some(f.host.clone()));
-    let ready = Rc::new(Cell::new(false));
-    let changed = Signal::default();
-    lock.set_display_preparation(
-        Rc::new({
-            let ready = ready.clone();
-            move || ready.get()
-        }),
-        &changed,
-    );
-    assert!(lock.start(true));
-    f.until(|| lock.holds_inhibitor());
-    f.prepare(true);
-    f.until(|| f.session.is_sleeping());
-    assert_eq!(f.session.state(), SessionState::Locking);
+    // A display/GPU policy cannot shortcut the secure presentation barrier.
+    // Wait past the former clock-release deadline while Locking is still
+    // waiting for its real presentation acknowledgement.
     let end = Instant::now() + Duration::from_millis(1100);
     while Instant::now() < end {
         f.main.event_loop().dispatch().unwrap();
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        lock.holds_inhibitor(),
-        "timeout cannot substitute for lock presentation"
-    );
-    f.session.notify_frame_presented();
-    assert!(!lock.holds_inhibitor());
-    f.prepare(false);
-    f.until(|| lock.holds_inhibitor());
-    // The next sleep has its own preparation deadline, even though the screen
-    // remains locked. A stale completion cannot release this new inhibitor.
-    f.prepare(true);
-    f.until(|| f.session.is_sleeping());
-    changed.emit(());
+    assert_eq!(f.session.state(), SessionState::Locking);
     assert!(lock.holds_inhibitor());
-    ready.set(true);
-    changed.emit(());
+    f.session.notify_frame_presented();
+    assert_eq!(f.session.state(), SessionState::Locked);
     assert!(!lock.holds_inhibitor());
+    f.until(|| rustix::io::read(&f.logind.readers.lock().unwrap()[0], &mut [0u8; 1]) == Ok(0));
+
+    f.prepare(false);
+    f.until(|| !f.session.is_sleeping() && lock.holds_inhibitor());
+    // A new sleep while already securely locked has no additional GPU
+    // worker/deadline to wait for, but still owns a fresh logind delay fd.
+    f.prepare(true);
+    f.until(|| f.session.is_sleeping() && !lock.holds_inhibitor());
+    assert_eq!(f.session.state(), SessionState::Locked);
+    f.until(|| rustix::io::read(&f.logind.readers.lock().unwrap()[1], &mut [0u8; 1]) == Ok(0));
 }
 
 #[test]

@@ -11,8 +11,9 @@ session routes**, not API marketing claims or CPU-ICD timing.
 - Use one exact Vulkan-capable RC build/package that supports both its normal
   GLES session and its experimental Vulkan session. Select the desired session
   normally from the display manager; do not alter the renderer's admission,
-  scanout, synchronization, GPU boost, device policy or system settings for this
-  test. Retain the known working Cutefish session for recovery.
+  scanout, synchronization, driver-managed DVFS, device policy or system
+  settings for this test. The former compositor GPU boost is retired, not a
+  test toggle. Retain the known working Cutefish session for recovery.
 - Record source SHA, package SHA256 and expected compositor executable SHA256
   from that candidate's verified build/staging evidence. The read-only tool
   checks the exact running WindowDebug1 service owner's executable hash and

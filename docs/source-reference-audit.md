@@ -130,5 +130,8 @@ C++ fork head b9331feaf41b332672d4f0d4302056552a5a8323 adds scene-damage and
 callback-only scheduling changes, DisplayID/ICC and HDR Night Light and
 luminance work. The existing Lawn issues #1–#7 track follow-up parity, including
 physical inhibited modifier identity, animation-only GPU boost and bounded
-performance counters. They must be reconciled against the port and verified
-before release; no measured battery or hardware savings are claimed here.
+performance counters. This is historical source-parity context: the former
+GPU-boost parity target is intentionally retired in Lawn in favor of
+driver-managed DVFS, not a release prerequisite. Remaining parity work must
+be reconciled against the port and verified before release; no measured
+battery or hardware savings are claimed here.

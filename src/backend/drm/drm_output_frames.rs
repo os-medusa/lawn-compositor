@@ -175,9 +175,6 @@ pub enum OutputFrameEvent {
         frame: u64,
     },
     CompositorFrameDrawn,
-    /// True only on a matching measured missed deadline; false withdraws
-    /// an earlier pressure streak. Ordinary frames emit no extra event.
-    DeadlinePressure(bool),
     HdrRenderFailed,
     /// A blocking secure detach succeeded. This is a hint to resample the
     /// live physical route, not a presentation/refresh or credential receipt.
@@ -478,7 +475,6 @@ pub struct DrmOutputFrames {
     full_repaint_query: Option<Rc<dyn Fn() -> bool>>,
     retry_full_repaint: bool,
     compositor_change: bool,
-    last_deadline_pressure: bool,
     // Backend support is a one-way construction restriction; topology
     // publication may only change the requested direct/overlay policy.
     backend_plane_promotion: bool,
@@ -565,7 +561,6 @@ impl DrmOutputFrames {
             full_repaint_query: None,
             retry_full_repaint: false,
             compositor_change: false,
-            last_deadline_pressure: false,
             backend_plane_promotion: true,
             direct_scanout: true,
             secure_scanout: false,
@@ -1962,15 +1957,7 @@ impl DrmOutputFrames {
         self.events.push(OutputFrameEvent::Drawn { frame });
         true
     }
-    fn report_deadline_pressure(&mut self, pressured: bool) {
-        let previous = std::mem::replace(&mut self.last_deadline_pressure, pressured);
-        if pressured || previous {
-            self.events
-                .push(OutputFrameEvent::DeadlinePressure(pressured));
-        }
-    }
     fn discard(&mut self, frame: u64) {
-        self.report_deadline_pressure(false);
         self.outstanding.retain(|f| *f != frame);
         self.events.push(OutputFrameEvent::Discarded { frame });
     }
@@ -2220,7 +2207,6 @@ impl DrmOutputFrames {
                 }
                 self.counters.frame_plans.copies_only =
                     self.counters.frame_plans.copies_only.saturating_add(1);
-                self.report_deadline_pressure(false);
                 if callbacks && !deferred {
                     self.scheduler.callbacks_only_completed(frame);
                 } else if !callbacks {
@@ -2233,20 +2219,17 @@ impl DrmOutputFrames {
         match plan {
             FramePlan::Idle => {
                 self.counters.frame_plans.idle = self.counters.frame_plans.idle.saturating_add(1);
-                self.report_deadline_pressure(false);
                 self.scheduler.skipped(frame);
                 return;
             }
             FramePlan::CallbacksOnly => {
                 if !self.scheduler.callbacks_only_ready(frame) {
-                    self.report_deadline_pressure(false);
                     return;
                 }
                 if host.dispatch_callbacks_only(sample_time) {
                     // No presentation event, GPU draw, or atomic submission.
                     self.counters.frame_plans.callbacks_only =
                         self.counters.frame_plans.callbacks_only.saturating_add(1);
-                    self.report_deadline_pressure(false);
                     self.scheduler.callbacks_only_completed(frame);
                     return;
                 }
@@ -2265,7 +2248,6 @@ impl DrmOutputFrames {
             // This previously variable route is no longer known-current.
             // Do not relight it merely because a source hint arrived;
             // rebind requests a genuine fixed image from the new authority.
-            self.report_deadline_pressure(false);
             self.scheduler.skipped(frame);
             return;
         }
@@ -2277,8 +2259,7 @@ impl DrmOutputFrames {
             self.route_proof = RouteProof::Configured;
             self.force_frame = false;
             self.retry_full_repaint = false;
-            self.scheduler
-                .submitted_with_compositor_work(frame, compositor_change);
+            self.scheduler.submitted(frame);
             self.events.push(OutputFrameEvent::Drawn { frame });
             if compositor_change {
                 self.events.push(OutputFrameEvent::CompositorFrameDrawn);
@@ -2444,11 +2425,7 @@ impl DrmOutputFrames {
         let paced_stamp = presented
             .filter(|_| self.accepted_refresh_mode().is_some())
             .map(PresentationTimestamp::nanos);
-        let pressured = self
-            .scheduler
-            .compositor_deadline_pressure(frame, paced_stamp);
         if self.scheduler.complete(frame, paced_stamp) {
-            self.report_deadline_pressure(pressured);
             self.outstanding.retain(|f| *f != frame);
             self.events.push(OutputFrameEvent::ImagePresented {
                 frame,
@@ -2461,7 +2438,6 @@ impl DrmOutputFrames {
     /// Stop pacing and abandon presentation feedback, not native storage.
     fn quarantine_flip(&mut self) {
         if !self.recovering_flip {
-            self.report_deadline_pressure(false);
             self.recovering_flip = true;
             self.invalidate_vrr_clock();
             self.route_proof = RouteProof::Unknown;
@@ -2696,7 +2672,6 @@ impl DrmOutputFrames {
         self.event_ready = None;
     }
     pub fn disable(&mut self) {
-        self.report_deadline_pressure(false);
         self.invalidate_vrr_clock();
         let session_active = (self.session_active)();
         if !session_active {
