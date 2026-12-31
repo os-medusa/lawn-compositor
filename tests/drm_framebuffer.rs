@@ -10000,6 +10000,40 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
     assert!(manager.install_applied(cloned.clone(), None));
     assert_eq!(vrr_gate(0), (true, false));
     assert_eq!(vrr_gate(1), (false, false));
+    // The mirror has one advertised wl_output for the first destination.
+    // Its logical identity does not depend on the physical heads' order.
+    // Characterize the current SurfaceHierarchy view-name selection as well:
+    // it follows the first *iterated* head for a mirror, which need not be the
+    // advertised first destination. A geometry observer cannot treat that
+    // name as proof of a current wl_output binding.
+    let mirror_global = publisher.globals()[0].unwrap();
+    assert_eq!(publisher.globals()[1], None);
+    let expected_name = &cloned.logical_displays[0].wayland_name;
+    assert_eq!(
+        registry.metrics(mirror_global).unwrap().name,
+        *expected_name
+    );
+    let mut reversed = bound.heads();
+    reversed.reverse();
+    let original_heads = publisher.replace_outputs(reversed).unwrap();
+    native_runtime.rebind_head_subscriptions();
+    publisher.publish().unwrap();
+    assert_eq!(publisher.globals(), [None, Some(mirror_global)]);
+    compositor.read(|tree| {
+        let views = tree.output_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, cloned.logical_displays[0].id.value());
+        assert_eq!(views[0].wayland_name, models[1].name);
+        assert_ne!(&views[0].wayland_name, expected_name);
+    });
+    assert_eq!(
+        registry.metrics(mirror_global).unwrap().name,
+        *expected_name
+    );
+    publisher.replace_outputs(original_heads).unwrap();
+    native_runtime.rebind_head_subscriptions();
+    publisher.publish().unwrap();
+    assert_eq!(publisher.globals(), [Some(mirror_global), None]);
     single.revision = cloned.revision + 1;
     assert!(manager.install_applied(single.clone(), None));
     assert_eq!(vrr_gate(0), (true, true));
@@ -10024,7 +10058,26 @@ fn source_native_initial_outputs_bind_shared_renderer_models_and_cursor_router_b
         .unwrap();
     let mut applied = applied;
     applied.revision = single.revision + 1;
-    assert!(manager.install_applied(applied.clone(), None));
+    compositor
+        .mutate(|tree| {
+            assert!(manager.install_applied(applied.clone(), None));
+            // The real publisher cannot enter the already borrowed tree.
+            // DisplayManager has accepted the new logical layout, but both
+            // the live registry and installed surface views are still old.
+            assert_eq!(manager.applied().unwrap().logical_displays.len(), 2);
+            assert_eq!(tree.output_views().len(), 1);
+            assert_eq!(publisher.globals(), single_globals);
+        })
+        .unwrap();
+    assert_eq!(
+        publisher.take_error().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    // Invoke the same publication path once the tree is idle, rather than
+    // dispatching unrelated frame timers in this recording-KMS fixture.
+    // This proves convergence of the actual owner, not scheduling latency.
+    publisher.publish().unwrap();
+    compositor.read(|tree| assert_eq!(tree.output_views().len(), 2));
     let restored_globals = publisher.globals();
     assert_eq!(restored_globals[0], original_globals[0]);
     assert_ne!(restored_globals[1], original_globals[1]);

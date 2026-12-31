@@ -90,6 +90,7 @@ struct State {
     closed: Vec<u32>,
     xdg_serials: Vec<u32>,
     popup_bounds: Vec<(i32, i32, i32, i32)>,
+    output_names: std::collections::BTreeMap<u32, String>,
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
@@ -119,7 +120,20 @@ macro_rules! no_events {
 }
 no_events!(wl_compositor, WlCompositor);
 no_events!(wl_surface, WlSurface);
-no_events!(wl_output, WlOutput);
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            state.output_names.insert(output.id().protocol_id(), name);
+        }
+    }
+}
 no_events!(wl_shm, WlShm);
 no_events!(wl_shm_pool, WlShmPool);
 no_events!(wl_buffer, WlBuffer);
@@ -832,5 +846,334 @@ fn overview_hidden_edge_layer_does_not_occlude_adjacent_output_input() {
     );
     assert_adjacent();
     done.send(()).unwrap();
+    client.join().unwrap();
+}
+
+#[test]
+fn named_layer_reservations_settle_after_same_name_output_replacement() {
+    use lawn_compositor::{
+        compositor::{
+            output::{OutputTransform, OutputView},
+            output_scale::OutputScale,
+        },
+        display::{
+            display_manager::DisplayManager,
+            display_runtime::initialize_virtual,
+            display_types::{DisplayId, DisplayRotation},
+        },
+        input::input_manager::InputManager,
+    };
+    use std::collections::BTreeMap;
+    use wayland_client::{EventQueue, globals::GlobalList};
+
+    fn named_outputs(
+        globals: &GlobalList,
+        q: &mut EventQueue<State>,
+        state: &mut State,
+    ) -> BTreeMap<String, (u32, wl_output::WlOutput)> {
+        let qh = q.handle();
+        let mut result = BTreeMap::new();
+        for global in globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|g| g.interface == "wl_output")
+        {
+            let output: wl_output::WlOutput = globals.registry().bind(global.name, 4, &qh, ());
+            q.roundtrip(state).unwrap();
+            let name = state.output_names[&output.id().protocol_id()].clone();
+            assert!(result.insert(name, (global.name, output)).is_none());
+        }
+        result
+    }
+
+    let f = Fixture::new();
+    let display = Rc::new(DisplayManager::default());
+    let input = InputManager::new(
+        f.manager.seat().unwrap(),
+        f.dispatcher.clone(),
+        f._main.event_loop().clone(),
+    );
+    let a = Rect::new(0, 0, 1000, 800);
+    let b = Rect::new(1000, 0, 600, 800);
+    let mut models = [
+        Output {
+            name: "Geometry-A".into(),
+            model: "Geometry-A".into(),
+            position: a.top_left(),
+            pixel_size: a.size(),
+            logical_extent: a.size(),
+            physical_size_mm: Size::new(265, 212),
+            refresh_milli_hz: 60000,
+            preferred: true,
+            ..Default::default()
+        },
+        Output {
+            name: "Geometry-B".into(),
+            model: "Geometry-B".into(),
+            position: b.top_left(),
+            pixel_size: Size::new(1200, 900),
+            logical_extent: b.size(),
+            scale: OutputScale::from_numerator(180).unwrap(),
+            transform: OutputTransform::Rotate90,
+            physical_size_mm: Size::new(320, 240),
+            refresh_milli_hz: 60000,
+            preferred: true,
+            ..Default::default()
+        },
+    ];
+    f._scene.set_size(a.united(b).size());
+    f.dispatcher
+        .mutate(|t| {
+            f.manager.set_display_manager(t, Some(&display));
+            f.manager.set_output_bounds(t, a.united(b));
+            assert!(initialize_virtual(
+                &display,
+                &mut models,
+                "native-usable-geometry-test",
+                &[],
+                t,
+                &input,
+            ));
+            // The virtual initialization uses a normal rotation by default;
+            // explicitly publish the selected mixed-scale rotated layout.
+            let mut applied = display.applied().unwrap();
+            applied.revision += 1;
+            applied.logical_displays[1].rotation = DisplayRotation::Rotate90;
+            assert!(display.install_applied(applied, None));
+        })
+        .unwrap();
+    assert!(f.outputs.remove(&f.server.handle(), f.output).unwrap());
+    let old_a = f
+        .outputs
+        .create(&f.server.handle(), models[0].clone(), f._main.event_loop());
+    let old_b = f
+        .outputs
+        .create(&f.server.handle(), models[1].clone(), f._main.event_loop());
+    let old_b_display = DisplayId::new(&models[1].display_id);
+    let a_reserved = Rect::new(0, 32, 1000, 768);
+    let b_reserved = Rect::new(1000, 0, 600, 760);
+    let work_areas = || {
+        f.manager
+            .output_areas()
+            .into_iter()
+            .map(|area| (area.name, area.work_area))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let peer = f.peer();
+    let client = thread::spawn(move || {
+        let conn = Connection::from_socket(peer).unwrap();
+        let (globals, mut q) = registry_queue_init::<State>(&conn).unwrap();
+        let qh = q.handle();
+        let mut state = State::default();
+        let co: wl_compositor::WlCompositor = globals.bind(&qh, 4..=4, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let ls: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+        let outputs = named_outputs(&globals, &mut q, &mut state);
+        assert_eq!(outputs.len(), 2);
+        let surface_a = co.create_surface(&qh, ());
+        let role_a = ls.get_layer_surface(
+            &surface_a,
+            Some(&outputs["Geometry-A"].1),
+            shell::Layer::Top,
+            "geometry-a".into(),
+            &qh,
+            (),
+        );
+        init_panel(&role_a, &surface_a);
+        let surface_b = co.create_surface(&qh, ());
+        let role_b = ls.get_layer_surface(
+            &surface_b,
+            Some(&outputs["Geometry-B"].1),
+            shell::Layer::Top,
+            "geometry-b".into(),
+            &qh,
+            (),
+        );
+        role_b.set_size(0, 40);
+        role_b.set_anchor(layer::Anchor::Bottom | layer::Anchor::Left | layer::Anchor::Right);
+        role_b.set_exclusive_zone(40);
+        role_b.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        surface_b.commit();
+        q.roundtrip(&mut state).unwrap();
+        let a_cfg = *state
+            .configs
+            .iter()
+            .rev()
+            .find(|c| c.0 == role_a.id().protocol_id())
+            .unwrap();
+        let b_cfg = *state
+            .configs
+            .iter()
+            .rev()
+            .find(|c| c.0 == role_b.id().protocol_id())
+            .unwrap();
+        assert_eq!((a_cfg.2, a_cfg.3), (1000, 32));
+        assert_eq!((b_cfg.2, b_cfg.3), (600, 40));
+        tx.send(1).unwrap();
+        wait.recv().unwrap();
+
+        role_a.ack_configure(a_cfg.1);
+        role_b.ack_configure(b_cfg.1);
+        let buffer_a = buffer(&shm, &qh, 1000, 32);
+        let buffer_b = buffer(&shm, &qh, 600, 40);
+        surface_a.attach(Some(&buffer_a), 0, 0);
+        surface_a.commit();
+        surface_b.attach(Some(&buffer_b), 0, 0);
+        surface_b.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(2).unwrap();
+        wait.recv().unwrap();
+        q.roundtrip(&mut state).unwrap();
+        assert!(state.closed.is_empty());
+        tx.send(3).unwrap();
+        wait.recv().unwrap();
+
+        q.roundtrip(&mut state).unwrap();
+        assert_eq!(state.closed, [role_b.id().protocol_id()]);
+        let current = named_outputs(&globals, &mut q, &mut state);
+        assert_eq!(current.len(), 2);
+        assert_eq!(current["Geometry-A"].0, outputs["Geometry-A"].0);
+        assert_ne!(current["Geometry-B"].0, outputs["Geometry-B"].0);
+        let replacement = co.create_surface(&qh, ());
+        let new_role = ls.get_layer_surface(
+            &replacement,
+            Some(&current["Geometry-B"].1),
+            shell::Layer::Top,
+            "geometry-b-replacement".into(),
+            &qh,
+            (),
+        );
+        new_role.set_size(0, 20);
+        new_role.set_anchor(layer::Anchor::Bottom | layer::Anchor::Left | layer::Anchor::Right);
+        new_role.set_exclusive_zone(20);
+        new_role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        replacement.commit();
+        q.roundtrip(&mut state).unwrap();
+        let config = *state
+            .configs
+            .iter()
+            .rev()
+            .find(|c| c.0 == new_role.id().protocol_id())
+            .unwrap();
+        assert_eq!((config.2, config.3), (600, 20));
+        tx.send(4).unwrap();
+        wait.recv().unwrap();
+        new_role.ack_configure(config.1);
+        let replacement_buffer = buffer(&shm, &qh, 600, 20);
+        replacement.attach(Some(&replacement_buffer), 0, 0);
+        replacement.commit();
+        q.roundtrip(&mut state).unwrap();
+        tx.send(5).unwrap();
+        wait.recv().unwrap();
+    });
+
+    assert_eq!(f.recv(&rx), 1);
+    assert_eq!(work_areas()["Geometry-A"], a);
+    assert_eq!(work_areas()["Geometry-B"], b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 2);
+    assert_eq!(work_areas()["Geometry-A"], a_reserved);
+    assert_eq!(work_areas()["Geometry-B"], b_reserved);
+
+    // Source color preference updates the applied revision without changing
+    // geometry or the actual wl_output resources. No real HDR operation.
+    let revision = display.applied().unwrap().revision;
+    display.record_hdr_preference(&old_b_display, true);
+    assert_eq!(display.applied().unwrap().revision, revision + 1);
+    assert_eq!(
+        f.outputs.metrics(old_b).unwrap().display_id,
+        old_b_display.value()
+    );
+    assert_eq!(work_areas()["Geometry-A"], a_reserved);
+    assert_eq!(work_areas()["Geometry-B"], b_reserved);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 3);
+
+    let mut new_hardware = display.hardware().unwrap();
+    let mut new_applied = display.applied().unwrap();
+    new_hardware.topology_generation += 1;
+    let new_id = DisplayId::new("geometry-new-b");
+    let replaced = new_hardware
+        .displays
+        .iter_mut()
+        .find(|d| d.session_id == old_b_display)
+        .unwrap();
+    replaced.session_id = new_id.clone();
+    replaced.persistent_key = "geometry-new-edid".into();
+    new_applied.topology_generation = new_hardware.topology_generation;
+    new_applied.revision = 1;
+    new_applied.physical_displays = new_hardware.displays.clone();
+    let logical = new_applied
+        .logical_displays
+        .iter_mut()
+        .find(|d| d.id == old_b_display)
+        .unwrap();
+    logical.id = new_id.clone();
+    logical.destinations = vec![new_id.clone()];
+    new_applied.placements[0].display = new_id.clone();
+    models[1].display_id = new_id.value().into();
+
+    let replacement_global = f
+        .dispatcher
+        .mutate(|t| {
+            // A real geometry source transaction holds the tree across publish
+            // and output-registry changes. WM and layer removal observers defer
+            // to this dispatcher's idle boundary. Characterize the intermediate
+            // observation before their real work-area reflow has settled.
+            assert!(display.install_hardware(new_hardware, None));
+            assert!(display.install_applied(new_applied, None));
+            assert!(f.outputs.remove(&f.server.handle(), old_b).unwrap());
+            let id = f
+                .outputs
+                .create(&f.server.handle(), models[1].clone(), f._main.event_loop());
+            assert_ne!(id, old_b);
+            assert!(f.outputs.metrics(old_b).is_none());
+            assert_eq!(f.outputs.metrics(id).unwrap().display_id, new_id.value());
+            let views: Vec<_> = models
+                .iter()
+                .map(|model| OutputView {
+                    id: model.display_id.clone(),
+                    bounds: model.logical_bounds(),
+                    scale: model.scale,
+                    wayland_name: model.name.clone(),
+                })
+                .collect();
+            t.set_output_views(views);
+            assert_eq!(t.output_views()[1].id, new_id.value());
+            assert_eq!(display.applied().unwrap().logical_displays[1].id, new_id);
+            assert_eq!(
+                work_areas()["Geometry-B"],
+                b_reserved,
+                "same-name old reservation survives until actual layer reflow"
+            );
+            id
+        })
+        .unwrap();
+    assert_eq!(
+        f.outputs.metrics(old_a).unwrap().display_id,
+        models[0].display_id
+    );
+    assert_eq!(
+        f.outputs.metrics(replacement_global).unwrap().display_id,
+        models[1].display_id
+    );
+    assert_eq!(work_areas()["Geometry-A"], a_reserved);
+    assert_eq!(work_areas()["Geometry-B"], b);
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 4);
+    assert_eq!(
+        work_areas()["Geometry-B"],
+        b,
+        "configure alone doesn't reserve the new output"
+    );
+    go.send(()).unwrap();
+    assert_eq!(f.recv(&rx), 5);
+    assert_eq!(work_areas()["Geometry-A"], a_reserved);
+    assert_eq!(work_areas()["Geometry-B"], Rect::new(1000, 0, 600, 780));
+    go.send(()).unwrap();
     client.join().unwrap();
 }
