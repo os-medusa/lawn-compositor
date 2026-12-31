@@ -24,6 +24,34 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
+// Decoration-specific presentation inputs. Client pixel damage, buffer
+// identity and frame callbacks are deliberately not part of this state.
+// Title, activation, theme and control interaction have their own observers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FramePresentation {
+    presented: Rect,
+    shape: RoundedShape,
+    insets: Insets,
+    restore_button: bool,
+}
+impl FramePresentation {
+    fn evaluate(t: &SurfaceHierarchy, w: &Window, theme: &Theme) -> Self {
+        let presented = w.presented_bounds(t);
+        let mut shape = WindowVisualController::evaluate(w, t, &theme.visual_style()).shape;
+        let p = presented.top_left();
+        shape.bounds = shape.bounds.translated(-f64::from(p.x), -f64::from(p.y));
+        Self {
+            presented,
+            shape,
+            insets: w.frame_insets(),
+            restore_button: Self::restore_button(w),
+        }
+    }
+
+    fn restore_button(w: &Window) -> bool {
+        w.state().is_maximized() || (w.state().is_snapped() && !w.is_restoring_from_drag())
+    }
+}
 pub struct Decoration {
     window: RefCell<Weak<Window>>,
     manager: Weak<WindowManager>,
@@ -31,8 +59,7 @@ pub struct Decoration {
     theme: Rc<Theme>,
     node: RefCell<Option<NodeRef>>,
     observer: Cell<Option<WindowObserverId>>,
-    presented: Cell<Rect>,
-    shape: Cell<RoundedShape>,
+    presentation: Cell<FramePresentation>,
     buttons: RefCell<[CaptionButton; 3]>,
     hovered_button: Cell<Option<usize>>,
     controls_hovered: Cell<bool>,
@@ -55,8 +82,12 @@ impl Decoration {
             theme: theme.clone(),
             node: Default::default(),
             observer: Default::default(),
-            presented: Cell::new(Rect::from(window.bounds().size())),
-            shape: Default::default(),
+            presentation: Cell::new(FramePresentation {
+                presented: Rect::from(window.bounds().size()),
+                shape: RoundedShape::default(),
+                insets: window.frame_insets(),
+                restore_button: FramePresentation::restore_button(window),
+            }),
             buttons: RefCell::new([
                 CaptionButton::new(CaptionButtonType::Close),
                 CaptionButton::new(CaptionButtonType::Minimize),
@@ -103,16 +134,15 @@ impl Decoration {
         self.node.borrow().clone()
     }
     pub fn is_restore_button(&self) -> bool {
-        self.window().is_some_and(|w| {
-            w.state().is_maximized() || (w.state().is_snapped() && !w.is_restoring_from_drag())
-        })
+        self.window()
+            .is_some_and(|w| FramePresentation::restore_button(&w))
     }
     pub fn controls_hovered(&self) -> bool {
         self.controls_hovered.get()
     }
     fn frame_rect(&self) -> Rect {
         if self.window().is_some() {
-            Rect::from(self.presented.get().size())
+            Rect::from(self.presentation.get().presented.size())
         } else {
             Rect::default()
         }
@@ -148,32 +178,32 @@ impl Decoration {
     fn update_node(&self) {
         if let (Some(n), Some(w)) = (self.node(), self.window()) {
             n.with(|n| {
-                n.set_geometry(self.presented.get());
+                n.set_geometry(self.presentation.get().presented);
                 n.set_visible(!w.frame_insets().is_null());
             });
         }
     }
     fn sync(&self, t: &SurfaceHierarchy, w: &Window) {
-        self.presented.set(w.presented_bounds(t));
-        let mut shape = WindowVisualController::evaluate(w, t, &self.theme.visual_style()).shape;
-        let p = self.presented.get().top_left();
-        shape.bounds = shape.bounds.translated(-f64::from(p.x), -f64::from(p.y));
-        self.shape.set(shape);
+        let presentation = FramePresentation::evaluate(t, w, &self.theme);
+        if self.presentation.replace(presentation) == presentation {
+            return;
+        }
         self.layout();
         self.update_node();
         self.schedule_repaint();
     }
     fn schedule_repaint(&self) {
+        // Decoration edits are retained scene damage, not animation clock
+        // edges. The node records them even when hidden; its ordinary change
+        // callback wakes visible output demand, and the next reveal repairs
+        // hidden edits. WindowAnimation owns its own frame clock.
         if let Some(n) = self.node() {
             n.with(|n| n.notify_changed());
-        }
-        if let Some(h) = self.window().and_then(|w| w.host()) {
-            h.schedule_repaint();
         }
     }
     fn origin(&self) -> Point {
         self.window()
-            .map(|w| w.bounds().top_left() + self.presented.get().top_left())
+            .map(|w| w.bounds().top_left() + self.presentation.get().presented.top_left())
             .unwrap_or_default()
     }
     fn to_frame(&self, at: PointF) -> Point {
@@ -187,7 +217,7 @@ impl Decoration {
         }
         let m = self.theme.metrics();
         resize_edge_for(
-            &self.shape.get(),
+            &self.presentation.get().shape,
             self.frame_rect(),
             p,
             m.resize_margin,
@@ -525,8 +555,8 @@ impl Drop for Decoration {
         if let (Some(w), Some(id)) = (self.window(), self.observer.take()) {
             w.remove_observer(id);
         }
+        // remove_child notifies the old scene ancestry before detaching.
         self.detach_node();
-        self.schedule_repaint();
     }
 }
 pub struct DecorationProvider {
