@@ -339,9 +339,11 @@ impl EglRenderer {
                 vertices.extend_from_slice(&quad[2 * i..2 * i + 2]);
             }
         }
-        if vertices.is_empty() {
-            return;
+        if !vertices.is_empty() {
+            self.draw_color_mesh(&vertices, glow::TRIANGLES, color);
         }
+    }
+    fn draw_color_mesh(&self, vertices: &[f32], mode: u32, color: Color) {
         let gl = self.context.gl().unwrap();
         let program = &self.programs.as_ref().unwrap().color;
         unsafe {
@@ -363,7 +365,7 @@ impl EglRenderer {
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             }
         }
-        self.draw_arrays(gl, &vertices, None, None, glow::TRIANGLES);
+        self.draw_arrays(gl, vertices, None, None, mode);
         unsafe {
             gl.disable(glow::BLEND);
         }
@@ -467,11 +469,12 @@ impl EglRenderer {
         }
         (vertices, coords)
     }
-    fn texture_triangles(
+    fn draw_textured_mesh(
         &mut self,
         texture: &GlTexture,
         vertices: &[f32],
         coords: &[f32],
+        mode: u32,
         indices: Option<&[u16]>,
         alpha: f32,
     ) {
@@ -579,7 +582,7 @@ impl EglRenderer {
                 gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             }
         }
-        self.draw_arrays(gl, vertices, Some(coords), indices, glow::TRIANGLES);
+        self.draw_arrays(gl, vertices, Some(coords), indices, mode);
         unsafe {
             gl.disable(glow::BLEND);
             gl.bind_texture(texture.target(), None);
@@ -597,13 +600,14 @@ impl EglRenderer {
             return;
         }
         let (vertices, coords) = self.texture_quad(texture, target, mapping, geometry);
-        let mut v = [0.; 12];
-        let mut t = [0.; 12];
-        for (n, i) in QUAD_TRIANGLES.into_iter().enumerate() {
-            v[2 * n..2 * n + 2].copy_from_slice(&vertices[2 * i..2 * i + 2]);
-            t[2 * n..2 * n + 2].copy_from_slice(&coords[2 * i..2 * i + 2]);
-        }
-        self.texture_triangles(texture, &v, &t, None, alpha);
+        self.draw_textured_mesh(
+            texture,
+            &vertices,
+            &coords,
+            glow::TRIANGLE_STRIP,
+            None,
+            alpha,
+        );
     }
 }
 impl EglRenderer {
@@ -815,7 +819,9 @@ impl Renderer for EglRenderer {
         self.fill_rect_f(RectF::from(rect), color);
     }
     fn fill_rect_f(&mut self, rect: RectF, color: Color) {
-        self.fill_color_rects(&[rect], color);
+        if self.current_draw() && !rect.is_empty() {
+            self.draw_color_mesh(&self.quad_rect(rect), glow::TRIANGLE_STRIP, color);
+        }
     }
     fn draw_rounded_outline(&mut self, shape: RoundedShape, color: Color, width: f64) {
         if width <= 0. || self.state.raster_scale() <= 0. {
@@ -1008,7 +1014,14 @@ impl Renderer for EglRenderer {
             }
         }
         if count != 0 {
-            self.texture_triangles(texture, &vertices[..count], &coords[..count], None, alpha);
+            self.draw_textured_mesh(
+                texture,
+                &vertices[..count],
+                &coords[..count],
+                glow::TRIANGLES,
+                None,
+                alpha,
+            );
         }
         true
     }
@@ -1038,7 +1051,7 @@ impl Renderer for EglRenderer {
                 }
             }
             if !vertices.is_empty() {
-                self.texture_triangles(texture, &vertices, &coords, None, alpha);
+                self.draw_textured_mesh(texture, &vertices, &coords, glow::TRIANGLES, None, alpha);
             }
         }
     }
@@ -1261,7 +1274,14 @@ impl Renderer for EglRenderer {
             }
         }
         let indices = std::mem::take(&mut self.grid_indices);
-        self.texture_triangles(texture, &vertices, &coords, Some(&indices), alpha);
+        self.draw_textured_mesh(
+            texture,
+            &vertices,
+            &coords,
+            glow::TRIANGLES,
+            Some(&indices),
+            alpha,
+        );
         self.grid_indices = indices;
     }
     fn keeps_backdrop(&self, scope: u64, owner: u64) -> bool {
@@ -1413,5 +1433,56 @@ impl Renderer for EglRenderer {
             Rc::ptr_eq(gl.context(), &self.context)
                 && compatible_working_texture(gl, self.state.output_context())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{
+        egl_context::EglContext, egl_render_target::EglRenderTarget, texture::PixelFormat,
+    };
+    use std::cell::RefCell;
+
+    #[test]
+    fn independent_quads_stream_only_four_corners() {
+        let context = EglContext::create_surfaceless(8).unwrap();
+        let size = Size::new(8, 8);
+        let target = Rc::new(RefCell::new(
+            EglRenderTarget::create_pbuffer(&context, size).unwrap(),
+        ));
+        let mut renderer = EglRenderer::new(context.clone());
+        renderer.set_output_context(OutputRenderContext {
+            output_id: "quad".into(),
+            logical_viewport: Rect::from(size),
+            native_target_size: size,
+            ..Default::default()
+        });
+        assert!(renderer.begin_frame(target.clone()));
+        let vertex_buffer = renderer.buffers.as_ref().unwrap().vertex;
+        let gl = context.gl().unwrap();
+        let buffer_size = || unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertex_buffer));
+            let bytes = gl.get_buffer_parameter_i32(glow::ARRAY_BUFFER, glow::BUFFER_SIZE);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            bytes
+        };
+        let texture = renderer
+            .uploader()
+            .create(Size::new(1, 1), &[255; 4], 4, PixelFormat::Bgrx8888)
+            .unwrap();
+        renderer.draw_texture(texture.as_ref(), Rect::from(size), 1.);
+        let textured_bytes = buffer_size();
+        renderer.fill_rect(
+            Rect::from(size),
+            Color {
+                r: 1.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+        );
+        assert_eq!((textured_bytes, buffer_size()), (64, 32));
+        assert!(renderer.end_frame(&target));
     }
 }

@@ -184,7 +184,7 @@ impl CommitRequest {
         self.fences.iter().flat_map(SyncFence::watch_fds)
     }
 
-    pub(super) fn is_ready(&mut self) -> bool {
+    fn poll_fences(&mut self) {
         self.fences.retain_mut(|fence| {
             if self.wait_failed {
                 return true;
@@ -198,6 +198,10 @@ impl CommitRequest {
                 }
             }
         });
+    }
+
+    pub(super) fn is_ready(&mut self) -> bool {
+        self.poll_fences();
         self.wait_failed || self.fences.is_empty()
     }
 }
@@ -1148,14 +1152,11 @@ impl Surface {
             } else if timeline.is_none() {
                 request.fences = buffer.implicit_fences();
             }
-            request.wait_failed |= request
-                .fences
-                .iter()
-                .any(|fence| fence.status() == FenceStatus::Failed);
             // An ext-image-copy destination may still be written by a lost
             // GL context. Do not let a reattach bypass its independent
             // capture completion claim, even with a new acquire point.
             request.wait_failed |= buffer.buffer().capture_write_active();
+            request.poll_fences();
         }
         request
     }
@@ -1523,21 +1524,28 @@ mod commit_wait_tests {
     use std::{io::Write, os::unix::net::UnixStream};
 
     #[test]
-    fn completed_members_retire_from_the_wait_set_not_the_original_acquire_fence() {
+    fn receipt_retires_completed_members_only_from_the_private_wait_set() {
+        use crate::compositor::shell_buffer::ShellBitmapBuffer;
+        use lawn_toolkit::ui::bitmap::{Bitmap, Format};
+
         let (first, mut first_signal) = UnixStream::pair().unwrap();
         let (second, second_signal) = UnixStream::pair().unwrap();
         let acquire = SyncFence::merge(vec![
             SyncFence::new(first.into()),
             SyncFence::new(second.into()),
         ]);
-        let mut request = Surface::default().take_commit_request(true);
-        request.fences.push(acquire.duplicate());
-
         first_signal.write_all(&[1]).unwrap();
+        let mut surface = Surface::default();
+        let buffer: Rc<dyn SurfaceBuffer> =
+            ShellBitmapBuffer::new(Bitmap::new(1, 1, Format::Argb32Premultiplied));
+        surface.attach(Some(&buffer), Point::default());
+        surface.set_acquire_fence(acquire);
+
+        let mut request = surface.take_commit_request(true);
+        assert_eq!(request.fences().count(), 1);
+        assert_eq!(request.state.acquire_fence.watch_fds().count(), 2);
         assert!(!request.is_ready());
         assert!(!request.wait_failed);
-        assert_eq!(request.fences().count(), 1);
-        assert_eq!(acquire.watch_fds().count(), 2);
 
         drop(second_signal);
         assert!(request.is_ready());

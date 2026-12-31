@@ -218,6 +218,9 @@ pub fn remove_occluded_presentation_in_viewport(
     viewport: Rect,
     submission: &mut PresentationSubmission,
 ) {
+    if submission.is_empty() {
+        return;
+    }
     let mut items = Vec::new();
     flatten(root, viewport, &mut items, &mut ContentSource::Sampled);
     let mut covered = Region::default();
@@ -761,6 +764,25 @@ mod projection_tests {
         assert_eq!(items, expected);
         assert_eq!(effects, expected_effects);
         (visits, baseline)
+    }
+
+    #[test]
+    fn empty_feedback_skips_sampled_scene_walk() {
+        let root = Node::default();
+        let viewport = Rect::new(0, 0, 128, 32);
+        for x in 0..128 {
+            color(&root, Rect::new(x, 0, 1, 32));
+        }
+        let mut submission = PresentationSubmission::default();
+        FLATTEN_VISITS.set(0);
+        remove_occluded_presentation_in_viewport(&root, viewport, &mut submission);
+        assert_eq!(FLATTEN_VISITS.get(), 0);
+
+        let participant = Rc::new(PresentationContent::default());
+        submission.add(Some(&participant), false);
+        remove_occluded_presentation_in_viewport(&root, viewport, &mut submission);
+        assert!(FLATTEN_VISITS.get() > 0);
+        assert!(submission.contains(Some(&participant)));
     }
 
     #[test]
