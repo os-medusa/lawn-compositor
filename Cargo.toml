@@ -1,16 +1,26 @@
 [package]
-name = "lawn-compositor"
-default-run = "lawn-compositor"
+name = "compositor"
+default-run = "compositor"
 version = "0.1.0"
 edition = "2024"
 # The locked dependencies require at least Rust 1.89; exact MSRV is not yet verified.
 publish = false
 license = "GPL-3.0-only"
-description = "Lawn Wayland compositor and window manager for Medusa OS"
+description = "Wayland compositor and window manager for Medusa OS"
 repository = "https://github.com/os-medusa/lawn-compositor"
 
+# Product identity, not a D-Bus name, protocol or authorization grant.
+[package.metadata.medusium]
+system-id = "ru.medusium.compositor"
+
+# Preserve the library target/API used by native Dock and Panel E2E tooling.
 [lib]
+name = "lawn_compositor"
 path = "src/lib.rs"
+
+[[bin]]
+name = "compositor"
+path = "src/main.rs"
 
 [lints.rust]
 unsafe_code = "deny"

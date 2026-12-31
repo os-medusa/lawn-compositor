@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only package metadata gates shared by stage and internal VM archive."""
 import hashlib
+import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -11,11 +12,16 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 EXECUTABLES = {
-    "usr/bin/lawn-compositor",
+    "usr/bin/compositor",
     "usr/bin/lawn-session",
     "usr/libexec/lawn-compositor/cutefish-auth-helper",
     "usr/lib/lawn-compositor/bin/cutefish-displayctl",
     "usr/lib/lawn-compositor/bin/cutefish-screenshot",
+}
+COMMAND_LINKS = {
+    "usr/bin/lawn-compositor": "compositor",
+    "usr/bin/lawn-displayctl": "../lib/lawn-compositor/bin/cutefish-displayctl",
+    "usr/bin/lawn-screenshot": "../lib/lawn-compositor/bin/cutefish-screenshot",
 }
 LICENSE_DIR = "usr/share/licenses/lawn-compositor"
 BASE_NOTICES = {
@@ -69,6 +75,10 @@ def verify_stage(root, renderer):
                 f"not an ordinary executable 0755: {name}")
         with path.open("rb") as file:
             require(valid_native_elf(file.read(20)), f"not an x86_64 ELF executable: {name}")
+    for name, target in COMMAND_LINKS.items():
+        path = root / name
+        require(path.is_symlink() and os.readlink(path) == target,
+                f"missing or incorrect compatibility command link: {name}")
     expected = BASE_NOTICES
     actual = {p.name for p in (root / LICENSE_DIR).glob("LICENSE*")}
     require(actual == expected, "incorrect exact renderer license inventory")
@@ -97,32 +107,65 @@ class Tests(unittest.TestCase):
         self.assertFalse(valid_native_elf(b"#!/bin/sh"))
 
     def test_exact_ledger_parser(self):
-        valid = "a" * 64 + "  ./usr/bin/lawn-compositor\n"
-        self.assertEqual(parse_ledger(valid), {"usr/bin/lawn-compositor": "a" * 64})
+        valid = "a" * 64 + "  ./usr/bin/compositor\n"
+        self.assertEqual(parse_ledger(valid), {"usr/bin/compositor": "a" * 64})
         for bad in (valid + valid, valid.replace("./usr/", "./../usr/"),
                     valid.replace("./usr/", "./usr/./"), valid.replace("./usr/", "/usr/")):
             with self.assertRaises(ValueError):
                 parse_ledger(bad)
 
-    def test_stage_modes_notice_and_ledger_coverage(self):
+    @staticmethod
+    def stage_fixture(root):
         # Synthetic metadata fixture only; never a runnable package or RC.
         header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HH", 3, 62)
+        # The migration contract is independent of the validator's inventory.
+        for name in (EXECUTABLES - {"usr/bin/lawn-compositor"}) | {"usr/bin/compositor"}:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(header)
+            target.chmod(0o755)
+        for name, link in {
+            "usr/bin/lawn-compositor": "compositor",
+            "usr/bin/lawn-displayctl": "../lib/lawn-compositor/bin/cutefish-displayctl",
+            "usr/bin/lawn-screenshot": "../lib/lawn-compositor/bin/cutefish-screenshot",
+        }.items():
+            (root / name).symlink_to(link)
+        for name in BASE_NOTICES:
+            target = root / LICENSE_DIR / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / name).read_bytes())
+            target.chmod(0o644)
+        ledger = root / LEDGER
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  ./{p.relative_to(root)}\n"
+                                  for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink()))
+
+    def test_canonical_compositor_and_exact_legacy_alias(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in EXECUTABLES:
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(header)
-                target.chmod(0o755)
-            for name in BASE_NOTICES:
-                target = root / LICENSE_DIR / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes((ROOT / name).read_bytes())
-                target.chmod(0o644)
-            ledger = root / LEDGER
-            ledger.parent.mkdir(parents=True, exist_ok=True)
-            ledger.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  ./{p.relative_to(root)}\n"
-                                      for p in sorted(root.rglob("*")) if p.is_file()))
+            self.stage_fixture(root)
+            verify_stage(root, "gles")
+            alias = root / "usr/bin/lawn-compositor"
+            alias.unlink()
+            with self.assertRaises((OSError, ValueError)):
+                verify_stage(root, "gles")
+            for wrong in ("lawn-session", "./compositor", "/usr/bin/compositor"):
+                alias.symlink_to(wrong)
+                with self.assertRaises(ValueError):
+                    verify_stage(root, "gles")
+                alias.unlink()
+            alias.write_bytes((root / "usr/bin/compositor").read_bytes())
+            alias.chmod(0o755)
+            with self.assertRaises(ValueError):
+                verify_stage(root, "gles")
+            alias.unlink()
+            alias.symlink_to("compositor")
+            verify_stage(root, "gles")
+
+    def test_stage_modes_notice_and_ledger_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.stage_fixture(root)
             verify_stage(root, "gles")
             compat = root / "usr/lib/lawn-compositor/bin/cutefish-screenshot"
             compat.chmod(0o644)

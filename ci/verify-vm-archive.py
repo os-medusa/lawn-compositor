@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "packaging"))
-from package_metadata import (BASE_NOTICES, EXECUTABLES, LEDGER, LICENSE_DIR,
+from package_metadata import (BASE_NOTICES, COMMAND_LINKS, EXECUTABLES, LEDGER, LICENSE_DIR,
                               ROOT, base_notice_hashes, parse_ledger, require,
                               valid_native_elf)
 
@@ -31,8 +31,7 @@ required = EXECUTABLES | {
     f"{LICENSE_DIR}/xwayland-shell-v1.xml",
 } | {f"{LICENSE_DIR}/{name}" for name in BASE_NOTICES}
 allowed_links = {
-    "usr/bin/lawn-displayctl": "../lib/lawn-compositor/bin/cutefish-displayctl",
-    "usr/bin/lawn-screenshot": "../lib/lawn-compositor/bin/cutefish-screenshot",
+    **COMMAND_LINKS,
     "usr/share/lawn-compositor/shell/controlcenter/dark/network-wired-symbolic.svg":
         "../../menubar/dark/network-wired-symbolic.svg",
     "usr/share/lawn-compositor/shell/controlcenter/light/network-wired-symbolic.svg":
@@ -218,6 +217,42 @@ class Tests(unittest.TestCase):
             p = Path(directory) / "stage.tar.gz"
             self.fixture(p)
             verify_archive(p)
+
+    def test_canonical_compositor_and_exact_legacy_alias(self):
+        # Exercise the migration inventory through the actual archive verifier.
+        def renamed(files, modes, directories, links):
+            old = "usr/bin/lawn-compositor"
+            new = "usr/bin/compositor"
+            if old in files:
+                files[new], modes[new] = files.pop(old), modes.pop(old)
+            links[old] = "compositor"
+
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "stage.tar.gz"
+            self.fixture(p, renamed)
+            verify_archive(p)
+
+            def without_alias(files, modes, directories, links):
+                renamed(files, modes, directories, links)
+                links.pop("usr/bin/lawn-compositor")
+
+            def wrong_alias(files, modes, directories, links):
+                renamed(files, modes, directories, links)
+                links["usr/bin/lawn-compositor"] = "lawn-session"
+
+            def noncanonical_alias(files, modes, directories, links):
+                renamed(files, modes, directories, links)
+                links["usr/bin/lawn-compositor"] = "./compositor"
+
+            def duplicate_binary(files, modes, directories, links):
+                without_alias(files, modes, directories, links)
+                files["usr/bin/lawn-compositor"] = files["usr/bin/compositor"]
+                modes["usr/bin/lawn-compositor"] = 0o755
+
+            for mutation in (without_alias, wrong_alias, noncanonical_alias, duplicate_binary):
+                with self.subTest(mutation=mutation.__name__), self.assertRaises(ValueError):
+                    self.fixture(p, mutation)
+                    verify_archive(p)
 
     def test_reject_incomplete_or_changed_checksum_ledger(self):
         with tempfile.TemporaryDirectory() as directory:

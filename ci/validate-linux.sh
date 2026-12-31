@@ -53,7 +53,7 @@ report package-provenance python3 ci/verify-vm-archive.py --write-provenance "$p
 report package-provenance-verify python3 ci/verify-vm-archive.py --verify-provenance "$package_artifact" "$source_sha"
 cp "$package_artifact/SHA256SUMS" "$LAWN_EVIDENCE_DIR/package-sha256.txt"
 cp "$package_artifact/source.json" "$LAWN_EVIDENCE_DIR/package-source.json"
-sha256sum "$build_bins/lawn-compositor" "$build_bins/lawn-session" "$build_bins/cutefish-auth-helper" \
+sha256sum "$build_bins/compositor" "$build_bins/lawn-session" "$build_bins/cutefish-auth-helper" \
     "$build_bins/cutefish-displayctl" "$build_bins/cutefish-screenshot" > "$LAWN_EVIDENCE_DIR/binary-sha256.txt"
 # Run precisely the filesystem-socket tests, not all ignored tests. The inherited
 # socket helper is invoked by its parent; the DRM capture test has a hardware gate.
@@ -74,5 +74,5 @@ export LAWN_TEST_XWAYLAND=$(command -v Xwayland)
 live_test=xwayland::server_session::tests::real_xwayland_on_private_listeners_maps_and_retires_window
 report live-xwayland timeout 120 bash ci/with-toolkit-source.sh test --locked --lib "$live_test" -- --ignored --exact
 grep -F "test $live_test ... ok" "$LAWN_EVIDENCE_DIR/live-xwayland.log"
-report entry dbus-run-session -- python3 ci/smoke-entry.py "$build_bins/lawn-compositor"
+report entry dbus-run-session -- python3 ci/smoke-entry.py "$build_bins/compositor"
 git diff --exit-code -- Cargo.lock

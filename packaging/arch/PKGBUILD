@@ -1,10 +1,10 @@
 # Maintainer: os-medusa maintainers
 # Build from this recipe with LAWN_SOURCE_COMMIT set to the verified compositor
 # commit. This package intentionally does not replace Cutefish.
-pkgname=lawn-compositor
+pkgname=compositor
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Lawn native Wayland compositor and selectable desktop session"
+pkgdesc="Medusa OS Wayland compositor and selectable Lawn desktop session"
 arch=('x86_64')
 url="https://github.com/os-medusa/lawn-compositor"
 license=('GPL-3.0-only' 'BSD-3-Clause' 'MIT')
@@ -18,6 +18,11 @@ optdepends=('cutefish-core: existing shared system appearance, AppRuntime, polic
             'cutefish-wallpapers: default wallpaper'
             'cutefish-qt-plugins: compatible Qt appearance'
             'cutefish-filemanager: external native desktop/file manager')
+# Migrate the existing package without co-installing duplicate owned paths.
+# The original Cutefish package is separate and is not replaced.
+provides=("lawn-compositor=$pkgver")
+conflicts=('lawn-compositor')
+replaces=('lawn-compositor')
 backup=('etc/pam.d/lawn-auth')
 # Fail early: no mutable branch-based "release" source.
 : "${LAWN_SOURCE_COMMIT:?Set LAWN_SOURCE_COMMIT to the exact approved source commit}"

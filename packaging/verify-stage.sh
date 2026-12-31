@@ -8,7 +8,7 @@ renderer=${2:-gles}
 dest=$(realpath -e "$1")
 [[ "$dest" != / ]]
 source "$root/packaging/build-env.sh"
-compositor="$dest/usr/bin/lawn-compositor"
+compositor="$dest/usr/bin/compositor"
 helper="$dest/usr/libexec/lawn-compositor/cutefish-auth-helper"
 python3 "$root/packaging/package_metadata.py" "$dest" "$renderer"
 # These fixed absolute paths must exist in the compiled executable. Checking
@@ -40,6 +40,7 @@ test -f "$dest/usr/share/licenses/lawn-compositor/wlr-layer-shell-unstable-v1.xm
     sha256sum -c usr/share/lawn-compositor/package-files.sha256
 )
 # Verify compatibility command targets and exact scoped artwork symlinks.
+test "$(readlink "$dest/usr/bin/lawn-compositor")" = compositor
 test "$(readlink "$dest/usr/bin/lawn-displayctl")" = '../lib/lawn-compositor/bin/cutefish-displayctl'
 test "$(readlink "$dest/usr/bin/lawn-screenshot")" = '../lib/lawn-compositor/bin/cutefish-screenshot'
 for tone in dark light; do

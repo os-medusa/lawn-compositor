@@ -4,7 +4,7 @@ The display manager starts `lawn-session`. A user can request a new
 compositor generation with:
 
 ```sh
-lawn-compositor --replace
+compositor --replace
 ```
 
 This is a request to the running session's supervisor, not a second

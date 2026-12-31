@@ -133,7 +133,7 @@ fn replace() -> io::Result<i32> {
         ));
     }
     session_supervision::request_replace(&runtime)?;
-    println!("Lawn compositor restart requested");
+    println!("Compositor restart requested");
     Ok(0)
 }
 fn run() -> io::Result<i32> {
@@ -217,7 +217,7 @@ fn run() -> io::Result<i32> {
     }
     cf_wayland().log(LogLevel::Info, |log| {
         log.append(&format!(
-            "lawn-compositor started ({}), WAYLAND_DISPLAY={}",
+            "compositor started ({}), WAYLAND_DISPLAY={}",
             shell.backend_name(),
             shell.wayland.server.socket_name()
         ));
@@ -237,7 +237,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(error) => {
-            eprintln!("lawn-compositor: {error}");
+            eprintln!("compositor: {error}");
             ExitCode::FAILURE
         }
     }

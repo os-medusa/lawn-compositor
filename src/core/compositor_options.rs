@@ -51,7 +51,7 @@ impl CompositorOptions {
     /// compiled in. Do not advertise unavailable frontend options.
     pub fn parse<S: AsRef<str>>(arguments: &[S], xwayland_supported: bool) -> Option<Self> {
         let mut parser = CommandLineParser::default();
-        parser.set_application_description("Cutefish Wayland compositor");
+        parser.set_application_description("Medusa OS Wayland compositor");
         parser.set_application_version("1.0");
         parser.add_help_option();
         parser.add_version_option();

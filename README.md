@@ -1,11 +1,11 @@
-# Lawn Compositor
+# Compositor
 
 A Rust Wayland compositor for Lawn on Medusa OS, ported from Cutefish.
 It owns windows, input, retained scene state and display hardware. The optional Lawn
 dock and panel run as separate Wayland clients.
 
 Source baseline: [os-medusa/cutefish-compositor at e6f5c43](https://github.com/os-medusa/cutefish-compositor/tree/e6f5c43e3d4bf772a574af28801e6d5046f64766).
-The Lawn Compositor distribution is licensed under **GPL-3.0-only**,
+The Compositor distribution is licensed under **GPL-3.0-only**,
 with the original permissive notices retained for third-party material.
 See [LICENSE](LICENSE) and [licensing and source notices](docs/licensing.md).
 The former Apple APSL-covered pointer acceleration implementation has been
@@ -91,8 +91,8 @@ Historical port documents may describe the deferred Vulkan implementation.
 Build and use the headless source startup on a normal Linux host:
 
 ```sh
-cargo build --locked --bin lawn-compositor
-target/debug/lawn-compositor --no-drm --socket lawn-test --headless-outputs 1
+cargo build --locked --bin compositor
+target/debug/compositor --no-drm --socket lawn-test --headless-outputs 1
 ```
 
 The original headless backend provides virtual outputs, XDG toplevels, SHM,
@@ -110,10 +110,22 @@ The locked dependency metadata requires at least Rust 1.89. The verified
 build uses Rust 1.101.0; the exact minimum supported compiler has not been
 measured and is not advertised.
 
+## Project and package identity
+
+The project, Cargo/Arch package and default executable are named
+`compositor`. Its declared Medusa OS system ID is
+`ru.medusium.compositor` (Cargo package metadata, not a new D-Bus name).
+The repository URL is unchanged. Existing Lawn components keep their
+IPC, Wayland protocol and settings identities; the Rust library target
+remains `lawn_compositor`. The installed legacy command
+`/usr/bin/lawn-compositor` is a compatibility link to
+`/usr/bin/compositor`, not another worker or session. See
+[package migration](docs/packaging.md#project-and-package-migration).
+
 ## Session restart
 
 For a desktop started via `lawn-session`, request compositor replacement
-with `lawn-compositor --replace`. The supervisor retains the Wayland
+with `compositor --replace`. The supervisor retains the Wayland
 listener and replacement starts locked; client recovery depends on client
 support. See [session restart architecture and qualification](docs/architecture/session-restart.md).
 

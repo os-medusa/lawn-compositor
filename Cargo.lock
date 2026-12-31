@@ -736,6 +736,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "compositor"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "bitflags 2.13.2",
+ "downcast-rs",
+ "drm-ffi",
+ "futures-lite",
+ "futures-util",
+ "gbm-sys",
+ "glow",
+ "gpui-fast",
+ "input",
+ "khronos-egl",
+ "kurbo",
+ "lawn-launcher-selection",
+ "lawn-toolkit",
+ "libc",
+ "libloading",
+ "libseat",
+ "linesweeper",
+ "linux-raw-sys 0.12.1",
+ "resvg",
+ "rustix 1.1.7",
+ "serde",
+ "smithay",
+ "udev",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
+ "wayland-server",
+ "x11rb",
+ "xkbcommon",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2384,45 +2423,6 @@ dependencies = [
  "polycool",
  "serde",
  "smallvec",
-]
-
-[[package]]
-name = "lawn-compositor"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "async-io",
- "bitflags 2.13.2",
- "downcast-rs",
- "drm-ffi",
- "futures-lite",
- "futures-util",
- "gbm-sys",
- "glow",
- "gpui-fast",
- "input",
- "khronos-egl",
- "kurbo",
- "lawn-launcher-selection",
- "lawn-toolkit",
- "libc",
- "libloading",
- "libseat",
- "linesweeper",
- "linux-raw-sys 0.12.1",
- "resvg",
- "rustix 1.1.7",
- "serde",
- "smithay",
- "udev",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-scanner",
- "wayland-server",
- "x11rb",
- "xkbcommon",
- "zbus 5.19.0",
 ]
 
 [[package]]

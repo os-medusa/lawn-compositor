@@ -553,7 +553,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o1700)).unwrap();
 
         let main = MainLoop::new().unwrap();
-        let options = CompositorOptions::parse(&["lawn-compositor", "--no-drm"], false).unwrap();
+        let options = CompositorOptions::parse(&["compositor", "--no-drm"], false).unwrap();
         let shell = HeadlessShell::new(HeadlessShellDependencies {
             options: &options,
             event_loop: main.event_loop(),

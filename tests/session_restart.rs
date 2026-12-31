@@ -89,7 +89,7 @@ fn real_launcher_replace_crash_and_logout_keep_one_session_owner() {
     fs::create_dir(&bin).unwrap();
     fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_lawn-session"), bin.join("lawn-session")).unwrap();
-    let worker = bin.join("lawn-compositor");
+    let worker = bin.join("compositor");
     fs::write(&worker, r#"#!/usr/bin/python3
 import os, signal, socket, sys
 def arg(flag): return sys.argv[sys.argv.index(flag) + 1]
@@ -139,7 +139,7 @@ while True: signal.pause()
     // Invoke the installed CLI, not a test-only control implementation.
     // A request during initial startup may correctly receive "busy".
     wait_for(|| {
-        let output = Command::new(env!("CARGO_BIN_EXE_lawn-compositor"))
+        let output = Command::new(env!("CARGO_BIN_EXE_compositor"))
             .arg("--replace")
             .env("WAYLAND_DISPLAY", SESSION_SOCKET)
             .env("XDG_RUNTIME_DIR", &runtime)
@@ -194,7 +194,7 @@ while True: signal.pause()
 
 #[test]
 fn real_replace_cli_rejects_missing_runtime_and_other_desktop() {
-    let binary = env!("CARGO_BIN_EXE_lawn-compositor");
+    let binary = env!("CARGO_BIN_EXE_compositor");
     let absent = Command::new(binary)
         .arg("--replace")
         .env_remove("XDG_RUNTIME_DIR")

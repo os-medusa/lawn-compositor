@@ -25,7 +25,7 @@ if [[ "$dest" = / || -n "$(find "$dest" -mindepth 1 -maxdepth 1 -print -quit)" ]
     exit 2
 fi
 bins=$(realpath -e "$bins")
-for name in lawn-compositor lawn-session cutefish-auth-helper cutefish-displayctl cutefish-screenshot; do
+for name in compositor lawn-session cutefish-auth-helper cutefish-displayctl cutefish-screenshot; do
     test -f "$bins/$name" && test -x "$bins/$name" || { echo "Missing built executable $name" >&2; exit 1; }
 done
 command -v msgfmt >/dev/null
@@ -34,7 +34,9 @@ python3 "$root/packaging/verify-source-assets.py"
 # Private resources/apps are isolated from the installed C++ Cutefish package.
 # The session prepends this private XDG data/bin directory so original desktop
 # IDs/commands resolve to the Lawn-compatible copies inside this session only.
-install -Dm755 "$bins/lawn-compositor" "$dest/usr/bin/lawn-compositor"
+install -Dm755 "$bins/compositor" "$dest/usr/bin/compositor"
+# Keep the old command as an alias to the same installed ELF, not a second bin.
+ln -s compositor "$dest/usr/bin/lawn-compositor"
 install -Dm755 "$bins/lawn-session" "$dest/usr/bin/lawn-session"
 install -Dm755 "$bins/cutefish-auth-helper" "$dest/usr/libexec/lawn-compositor/cutefish-auth-helper"
 install -Dm755 "$bins/cutefish-displayctl" "$dest/usr/lib/lawn-compositor/bin/cutefish-displayctl"

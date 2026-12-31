@@ -5,6 +5,27 @@ replace the original Cutefish compositor, its display manager, or files under
 its packaging namespace. Source integration is separate from qualification on a
 virtual or physical display.
 
+## Project and package migration
+
+The canonical Cargo package, Arch package and executable are now
+`compositor`. The declarative Medusa OS system ID is
+`ru.medusium.compositor`; it is not a new bus owner, desktop session ID or
+authorization policy. The Arch recipe provides, replaces and conflicts
+with the former `lawn-compositor` package; both cannot own the same staged
+paths simultaneously. The installed `/usr/bin/lawn-compositor` command
+remains an exact relative link to the canonical ELF. Developers must use
+`cargo build --bin compositor` for new builds; no duplicate Rust binary
+target is produced. Native startup and replacement are still supervised
+by `lawn-session`.
+
+The Rust library target `lawn_compositor`, Wayland globals and protocol
+names, D-Bus service/interface/object identities, stored preferences,
+Lawn session desktop ID, runtime socket names, private resource prefixes,
+gettext domain and authentication helper/PAM contract are intentionally
+retained. They are integration contracts, not product branding. The
+repository URL and external component repositories are unchanged. The
+Arch recipe is not a claim of a tested live package-manager upgrade.
+
 ## Build and stage
 
 Build a pinned checkout using the locked Cargo graph (Rust 1.101.0 used in CI).
@@ -59,7 +80,8 @@ Lawn does not load, migrate, or update the Cutefish display settings file.
 
 Separate namespaces avoid file conflicts:
 
-- /usr/bin/lawn-session and /usr/bin/lawn-compositor
+- /usr/bin/lawn-session and the canonical /usr/bin/compositor executable;
+  /usr/bin/lawn-compositor is a relative compatibility link to compositor.
 - /usr/lib/lawn-compositor/bin contains the compatible screenshot and display
   commands, with public **lawn-screenshot** / **lawn-displayctl** aliases.
 - /usr/share/lawn-compositor contains shell data, private XDG application

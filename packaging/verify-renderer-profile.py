@@ -29,26 +29,29 @@ def verify(root, profile):
                    DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus",
                    DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/no-system-bus",
                    LIBSEAT_BACKEND="lawn-package-no-seat")
-        read_fd, write_fd = os.pipe()
-        try:
+        # Both the canonical program and its exact package alias must run
+        # the same fail-closed compiled renderer path.
+        for binary in ("compositor", "lawn-compositor"):
+            read_fd, write_fd = os.pipe()
             try:
-                result = subprocess.run(
-                    [str(root / "usr/bin/lawn-compositor"),
-                     "--renderer=vulkan", "--drm-device", str(runtime / "absent-card"),
-                     "--no-xwayland", "--socket", "lawn-profile-check",
-                     "--ready-fd", str(write_fd)],
-                    env=env, pass_fds=(write_fd,), capture_output=True, text=True,
-                    timeout=15)
+                try:
+                    result = subprocess.run(
+                        [str(root / "usr/bin" / binary),
+                         "--renderer=vulkan", "--drm-device", str(runtime / "absent-card"),
+                         "--no-xwayland", "--socket", "lawn-profile-check",
+                         "--ready-fd", str(write_fd)],
+                        env=env, pass_fds=(write_fd,), capture_output=True, text=True,
+                        timeout=15)
+                finally:
+                    os.close(write_fd)
+                ready = os.read(read_fd, 2) if select.select([read_fd], [], [], 0)[0] else b""
             finally:
-                os.close(write_fd)
-            ready = os.read(read_fd, 2) if select.select([read_fd], [], [], 0)[0] else b""
-        finally:
-            os.close(read_fd)
-        expected = NOT_COMPILED
-        log = result.stdout + result.stderr
-        if result.returncode == 0 or ready or list(runtime.glob("lawn-profile-check*")) or expected not in log:
-            raise RuntimeError(f"Wrong compositor profile or unexpected session start: {log[-2000:]}")
-        print(f"PASS: lawn-compositor: {expected}; no ready/socket")
+                os.close(read_fd)
+            expected = NOT_COMPILED
+            log = result.stdout + result.stderr
+            if result.returncode == 0 or ready or list(runtime.glob("lawn-profile-check*")) or expected not in log:
+                raise RuntimeError(f"Wrong compositor profile or unexpected session start: {log[-2000:]}")
+            print(f"PASS: {binary}: {expected}; no ready/socket")
         # Launcher validates compiled renderer before requiring a runtime dir.
         # Omitting XDG_RUNTIME_DIR therefore safely distinguishes profiles
         # without a device, real user session, seat or D-Bus re-exec.

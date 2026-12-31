@@ -206,7 +206,7 @@ fn compositor_command(
     ready_fd: i32,
     options: &SessionOptions,
 ) -> Command {
-    let mut command = Command::new(bin.join("lawn-compositor"));
+    let mut command = Command::new(bin.join("compositor"));
     command
         .args(options.arguments())
         .args([
@@ -1289,10 +1289,10 @@ mod tests {
             ready_fd,
             &options,
         );
-        assert_eq!(child.get_program(), "/usr/bin/lawn-compositor");
+        assert_eq!(child.get_program(), "/usr/bin/compositor");
         let child_args = values(&child);
         assert_eq!(&child_args[..typed.len()], typed.as_slice());
-        let mut argv = vec!["lawn-compositor".to_owned()];
+        let mut argv = vec!["compositor".to_owned()];
         argv.extend(child_args.into_iter().map(|arg| arg.into_string().unwrap()));
         let parsed = CompositorOptions::parse(&argv, true).expect("actual compositor parser");
         assert_eq!(parsed.vrr_outputs, expected);
@@ -1372,7 +1372,7 @@ mod tests {
             LauncherAction::Launch(options.clone())
         );
         let compositor = compositor_command(Path::new("/usr/bin"), runtime, 19, &options);
-        assert_eq!(compositor.get_program(), "/usr/bin/lawn-compositor");
+        assert_eq!(compositor.get_program(), "/usr/bin/compositor");
         assert_eq!(
             values(&compositor),
             [
